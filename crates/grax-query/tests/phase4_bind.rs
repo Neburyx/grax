@@ -1,0 +1,459 @@
+//! Phase 4 slice 6 gates: the binder (`plan/4/phase-4-slices.md` slice 6). Test names mirror the
+//! doc's own list where a direct match exists (`reject_disjoint_patterns`,
+//! `connectivity_across_segments`, `unknown_label_empty`, `unknown_name_errors`) even though these
+//! are slice-level unit/snapshot tests here, not the eventual whole-phase `phase4_gate` integration
+//! suite (slice 19) those names are ultimately reserved for.
+//!
+//! Uses `grax_testkit::FakeStorage` as the [`Catalog`] under test -- the same fake P0C already
+//! established for storage/topology round-trip tests, extended here (`intern_reltype`/
+//! `intern_propkey`) rather than hand-rolling a second fake `Catalog` impl.
+
+use grax_core::DatabaseId;
+use grax_query::{bind_statement, parse_statement, BindError, BoundStatement, BoundWriteClause};
+use grax_testkit::FakeStorage;
+
+/// A small pre-seeded catalog: label `Person` = 1, reltype `KNOWS` = 1, propkeys `name` = 1,
+/// `age` = 2. Deliberately does **not** intern `Company`/`WORKS_AT`/`salary` -- tests that need an
+/// "unknown name" reach for one of those instead of inventing a fresh unseeded string, so it's
+/// obvious at a glance which names are meant to resolve and which aren't.
+fn catalog() -> FakeStorage {
+    let mut s = FakeStorage::new(DatabaseId(1));
+    s.intern_label("Person", 1);
+    s.intern_reltype("KNOWS", 1);
+    s.intern_propkey("name", 1);
+    s.intern_propkey("age", 2);
+    s
+}
+
+fn bind(src: &str) -> Result<grax_query::BoundParsedStatement, BindError> {
+    let parsed = parse_statement(src).expect("fixture must parse");
+    bind_statement(&parsed, &catalog())
+}
+
+// ============================================================================================
+// Golden bound-AST snapshots.
+// ============================================================================================
+
+#[test]
+fn bind_simple_match_return() {
+    let bound = bind("MATCH (a:Person) RETURN a").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn bind_resolves_known_label_reltype_propkey() {
+    let bound = bind("MATCH (a:Person {name: 'Ann'})-[:KNOWS]->(b) RETURN b").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn bind_cyclic_pattern_shares_one_slot() {
+    // (a) appears twice -- both BoundNode entries must carry the *same* Slot.
+    let bound = bind("MATCH (a:Person)-[:KNOWS]->(b)-[:KNOWS]->(a) RETURN a, b").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn bind_with_pass_through_keeps_the_same_slot() {
+    // `a`'s slot in the second part's pattern must equal its slot in the first -- this is the
+    // structural version of "carried variables are the upstream row, not a re-scan."
+    let bound = bind("MATCH (a:Person) WITH a MATCH (a)-[:KNOWS]->(b) RETURN a, b").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn bind_with_rename_keeps_the_same_slot() {
+    let bound = bind("MATCH (a:Person) WITH a AS p MATCH (p)-[:KNOWS]->(b) RETURN p, b").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn bind_with_computed_alias_gets_a_fresh_slot() {
+    let bound = bind("MATCH (a:Person) WITH a.age + 1 AS next_age RETURN next_age").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn bind_return_order_by_own_alias() {
+    // Real Cypher lets RETURN's ORDER BY reference an alias the same RETURN just introduced --
+    // exercises `bind_return_clause`'s `combined` scope.
+    let bound = bind("MATCH (a:Person) RETURN a.age AS n ORDER BY n").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn bind_create_write_only() {
+    let bound = bind("CREATE (n:Person {name: 'Ann'})").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn bind_create_reuses_a_bound_variable() {
+    let bound = bind("MATCH (a:Person) CREATE (a)-[:KNOWS]->(b:Person) RETURN b").unwrap();
+    insta::assert_debug_snapshot!(bound);
+    // Structural check on the write clause directly: the reused node is `Reused`, the new one is
+    // `Fresh` -- see the match below rather than relying solely on eyeballing the snapshot.
+    let BoundStatement::Query(q) = &bound.statement else {
+        panic!("expected a Query statement")
+    };
+    let BoundWriteClause::Create(c) = &q.segments[0].writes[0] else {
+        panic!("expected a Create write clause")
+    };
+    assert!(matches!(
+        c.patterns[0].start.binding,
+        grax_query::NodeBinding::Reused(_)
+    ));
+    let (_, second_node) = &c.patterns[0].steps[0];
+    assert!(matches!(
+        second_node.binding,
+        grax_query::NodeBinding::Fresh(_)
+    ));
+}
+
+#[test]
+fn bind_set_remove_delete() {
+    let bound =
+        bind("MATCH (a:Person) SET a.age = 30, a:Person REMOVE a.name DETACH DELETE a").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn bind_create_index_and_drop_index() {
+    let bound = bind_statement(
+        &parse_statement("CREATE INDEX ON :Person(age)").unwrap(),
+        &catalog(),
+    )
+    .unwrap();
+    insta::assert_debug_snapshot!(bound);
+    let bound = bind_statement(
+        &parse_statement("DROP INDEX ON :Person(age)").unwrap(),
+        &catalog(),
+    )
+    .unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+// ============================================================================================
+// `reject_disjoint_patterns` (ADR-066) -- comma pattern, multi-MATCH in one part, fresh pattern
+// after a WITH; a pattern connecting to a carried variable is accepted, not rejected.
+// ============================================================================================
+
+#[test]
+fn reject_disjoint_patterns_comma() {
+    let err = bind("MATCH (a:Person), (b:Person) RETURN a, b").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn reject_disjoint_patterns_multiple_match_clauses() {
+    let err = bind("MATCH (a:Person) MATCH (b:Person) RETURN a, b").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn reject_disjoint_patterns_fresh_after_with() {
+    let err = bind("MATCH (a:Person) WITH a MATCH (b:Person) RETURN a, b").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn connectivity_across_segments() {
+    // `(a)-[:KNOWS]->(b)` connects to the carried `a` -- an expand-per-input-row, not a join, so
+    // this must bind successfully (not `PatternNotConnected`).
+    let bound = bind("MATCH (a:Person) WITH a MATCH (a)-[:KNOWS]->(b:Person) RETURN a, b").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn connectivity_is_structural_not_predicate_aware() {
+    // ADR-066's documented Cypher divergence: a WHERE equality tying a fresh pattern to a carried
+    // variable does NOT count as connectivity -- still rejected.
+    let err = bind("MATCH (a:Person) WITH a MATCH (b:Person) WHERE b = a RETURN a, b").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn a_single_bare_node_pattern_is_trivially_connected() {
+    // A lone node with no relationship steps at all is one component by definition -- distinct
+    // from `bind_simple_match_return` (same shape, different motivating reason: this one is
+    // pinned specifically because `check_connectivity` must not fire on a single-vertex graph.
+    let bound = bind("MATCH (n) RETURN n").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn zero_match_segment_skips_connectivity_entirely() {
+    let bound = bind("WITH 1 AS x RETURN x").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+// ============================================================================================
+// `unknown_label_empty` -- unknown label/rel-type/prop-key in a read pattern is not an error.
+// ============================================================================================
+
+#[test]
+fn unknown_label_empty() {
+    let bound = bind("MATCH (a:Company) RETURN a").unwrap();
+    let BoundStatement::Query(q) = &bound.statement else {
+        panic!("expected a Query statement")
+    };
+    assert!(q.segments[0].pattern.has_unknown_name());
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn unknown_reltype_empty() {
+    let bound = bind("MATCH (a:Person)-[:WORKS_AT]->(b) RETURN b").unwrap();
+    let BoundStatement::Query(q) = &bound.statement else {
+        panic!("expected a Query statement")
+    };
+    assert!(q.segments[0].pattern.has_unknown_name());
+}
+
+#[test]
+fn unknown_propkey_in_pattern_empty() {
+    let bound = bind("MATCH (a:Person {salary: 100000}) RETURN a").unwrap();
+    let BoundStatement::Query(q) = &bound.statement else {
+        panic!("expected a Query statement")
+    };
+    assert!(q.segments[0].pattern.has_unknown_name());
+}
+
+#[test]
+fn known_names_are_not_flagged_unknown() {
+    let bound = bind("MATCH (a:Person {name: 'Ann'})-[:KNOWS]->(b) RETURN b").unwrap();
+    let BoundStatement::Query(q) = &bound.statement else {
+        panic!("expected a Query statement")
+    };
+    assert!(!q.segments[0].pattern.has_unknown_name());
+}
+
+#[test]
+fn unknown_label_in_create_is_also_not_an_error() {
+    // Write-position names stay symbolic (interned by the Coordinator at execution, per the doc) --
+    // an unresolved label there is exactly as unremarkable as in a read pattern.
+    let bound = bind("CREATE (n:Company {name: 'Acme'})").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn unknown_names_in_ddl_are_also_not_an_error() {
+    let bound = bind_statement(
+        &parse_statement("CREATE INDEX ON :Company(salary)").unwrap(),
+        &catalog(),
+    )
+    .unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+// ============================================================================================
+// `unknown_name_errors` -- undefined variable / unknown function *does* error.
+// ============================================================================================
+
+#[test]
+fn unknown_name_errors_undefined_variable_in_where() {
+    let err = bind("MATCH (a:Person) WHERE b.age > 21 RETURN a").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn unknown_name_errors_undefined_variable_in_return() {
+    let err = bind("MATCH (a:Person) RETURN b").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn unknown_name_errors_unknown_function() {
+    let err = bind("MATCH (a:Person) RETURN nope(a)").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn known_scalar_and_aggregate_function_names_are_accepted() {
+    let bound =
+        bind("MATCH (a:Person) RETURN id(a), labels(a), coalesce(a.name, 'x'), count(a)").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn wildcard_valid_only_for_count() {
+    let bound = bind("MATCH (a:Person) RETURN count(*)").unwrap();
+    insta::assert_debug_snapshot!(bound);
+    let err = bind("MATCH (a:Person) RETURN sum(*)").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn undefined_variable_in_set_target() {
+    let err = bind("MATCH (a:Person) SET b.age = 1").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn undefined_variable_in_remove_target() {
+    let err = bind("MATCH (a:Person) REMOVE b.age").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn undefined_variable_in_delete_target() {
+    let err = bind("MATCH (a:Person) DELETE b").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn undefined_variable_in_set_value_expression() {
+    let err = bind("MATCH (a:Person) SET a.age = b.age").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+// ============================================================================================
+// Variable-reuse rules: cyclic node reuse is fine; relationship reuse, node/edge kind conflicts,
+// and CREATE re-declaration are all `VariableAlreadyBound`.
+// ============================================================================================
+
+#[test]
+fn reusing_a_relationship_variable_is_rejected() {
+    let err = bind("MATCH (a:Person)-[r:KNOWS]->(b)-[r:KNOWS]->(c) RETURN r").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn a_name_cannot_switch_between_node_and_edge_kind() {
+    let err = bind("MATCH (a:Person)-[a:KNOWS]->(b) RETURN a").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn create_redeclaring_an_existing_variables_shape_is_rejected() {
+    let err = bind("MATCH (a:Person) CREATE (a:Company)").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn create_reusing_a_bare_variable_with_no_new_shape_is_fine() {
+    // `(a)` with no labels/props is a pure attachment point, not a re-declaration.
+    let bound = bind("MATCH (a:Person) CREATE (a)-[:KNOWS]->(b:Person)").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn create_var_length_relationship_is_rejected() {
+    let err = bind("MATCH (a:Person) CREATE (a)-[:KNOWS*1..3]->(b:Person)").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+// ============================================================================================
+// WITH scoping edge cases.
+// ============================================================================================
+
+#[test]
+fn with_item_without_alias_or_bare_variable_needs_an_alias() {
+    let err = bind("MATCH (a:Person) WITH a.age + 1 RETURN a").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn with_hides_variables_it_does_not_carry_forward() {
+    // `a` is not projected by the WITH, so it's out of scope afterward.
+    let err = bind("MATCH (a:Person) WITH 1 AS x RETURN a").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn duplicate_alias_in_one_with_is_rejected() {
+    let err = bind("MATCH (a:Person) WITH a.age AS x, a.name AS x RETURN x").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn duplicate_alias_in_one_return_is_rejected() {
+    let err = bind("MATCH (a:Person) RETURN a.age AS x, a.name AS x").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn with_where_binds_against_the_new_scope() {
+    let bound = bind("MATCH (a:Person) WITH a.age AS n WHERE n > 21 RETURN n").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn with_where_referencing_the_old_scope_is_undefined() {
+    let err = bind("MATCH (a:Person) WITH a.age AS n WHERE a.name = 'x' RETURN n").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+// ============================================================================================
+// Property-map *values* are real expressions and must be validated like any other -- a fixed
+// bug found by review: `resolve_props` originally cloned each value through unchecked.
+// ============================================================================================
+
+#[test]
+fn match_node_prop_map_value_can_reference_another_bound_variable() {
+    let bound = bind("MATCH (a:Person)-[:KNOWS]->(b:Person {name: a.name}) RETURN b").unwrap();
+    insta::assert_debug_snapshot!(bound);
+}
+
+#[test]
+fn undefined_variable_in_match_node_prop_map_value() {
+    let err = bind("MATCH (a:Person {name: b}) RETURN a").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn undefined_variable_in_match_rel_prop_map_value() {
+    let err = bind("MATCH (a:Person)-[:KNOWS {since: c}]->(b) RETURN a").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn undefined_variable_in_create_node_prop_map_value() {
+    let err = bind("CREATE (a:Person {name: zzz})").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn undefined_variable_in_set_replace_properties_value() {
+    let err = bind("MATCH (a:Person) SET a = {name: zzz}").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn undefined_variable_in_set_merge_properties_value() {
+    let err = bind("MATCH (a:Person) SET a += {name: zzz}").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}
+
+#[test]
+fn unknown_function_in_a_prop_map_value() {
+    let err = bind("MATCH (a:Person {name: nope(1)}) RETURN a").unwrap_err();
+    insta::assert_debug_snapshot!(err);
+    insta::assert_snapshot!(err.to_string());
+}

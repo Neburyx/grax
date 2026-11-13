@@ -1,0 +1,5 @@
+---
+source: crates/grax-cli/tests/phase6_snap.rs
+expression: stdout
+---
+AllNodesScan[0] rows=1 work=1 time=1ns

@@ -1,0 +1,210 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: bound
+---
+BoundParsedStatement {
+    modifier: None,
+    statement: Query(
+        BoundQuery {
+            segments: [
+                BoundSegment {
+                    unwind: None,
+                    matches: [
+                        BoundMatchClause {
+                            where_clause: None,
+                            span: Span {
+                                start: 0,
+                                end: 16,
+                            },
+                        },
+                    ],
+                    pattern: BoundPatternGraph {
+                        nodes: [
+                            BoundNode {
+                                slot: Slot(
+                                    0,
+                                ),
+                                labels: [
+                                    Known(
+                                        LabelId(1),
+                                    ),
+                                ],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 16,
+                                },
+                            },
+                        ],
+                        edges: [],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [],
+                    projection: Some(
+                        BoundProjection {
+                            distinct: false,
+                            items: [
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: FunctionCall {
+                                            name: "id",
+                                            args: [
+                                                Expr {
+                                                    kind: Variable(
+                                                        "a",
+                                                    ),
+                                                    span: Span {
+                                                        start: 27,
+                                                        end: 28,
+                                                    },
+                                                },
+                                            ],
+                                        },
+                                        span: Span {
+                                            start: 24,
+                                            end: 29,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 24,
+                                        end: 29,
+                                    },
+                                },
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: FunctionCall {
+                                            name: "labels",
+                                            args: [
+                                                Expr {
+                                                    kind: Variable(
+                                                        "a",
+                                                    ),
+                                                    span: Span {
+                                                        start: 38,
+                                                        end: 39,
+                                                    },
+                                                },
+                                            ],
+                                        },
+                                        span: Span {
+                                            start: 31,
+                                            end: 40,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 31,
+                                        end: 40,
+                                    },
+                                },
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: FunctionCall {
+                                            name: "coalesce",
+                                            args: [
+                                                Expr {
+                                                    kind: PropertyAccess(
+                                                        Expr {
+                                                            kind: Variable(
+                                                                "a",
+                                                            ),
+                                                            span: Span {
+                                                                start: 51,
+                                                                end: 52,
+                                                            },
+                                                        },
+                                                        "name",
+                                                    ),
+                                                    span: Span {
+                                                        start: 51,
+                                                        end: 57,
+                                                    },
+                                                },
+                                                Expr {
+                                                    kind: Literal(
+                                                        Str(
+                                                            "x",
+                                                        ),
+                                                    ),
+                                                    span: Span {
+                                                        start: 59,
+                                                        end: 62,
+                                                    },
+                                                },
+                                            ],
+                                        },
+                                        span: Span {
+                                            start: 42,
+                                            end: 63,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 42,
+                                        end: 63,
+                                    },
+                                },
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: FunctionCall {
+                                            name: "count",
+                                            args: [
+                                                Expr {
+                                                    kind: Variable(
+                                                        "a",
+                                                    ),
+                                                    span: Span {
+                                                        start: 71,
+                                                        end: 72,
+                                                    },
+                                                },
+                                            ],
+                                        },
+                                        span: Span {
+                                            start: 65,
+                                            end: 73,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 65,
+                                        end: 73,
+                                    },
+                                },
+                            ],
+                            order_by: [],
+                            skip: None,
+                            limit: None,
+                            where_clause: None,
+                            introduces: [],
+                            span: Span {
+                                start: 17,
+                                end: 73,
+                            },
+                        },
+                    ),
+                    scope: {
+                        "a": Slot(
+                            0,
+                        ),
+                    },
+                    carried: {},
+                    span: Span {
+                        start: 0,
+                        end: 73,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 73,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 73,
+    },
+    diagnostics: [],
+}

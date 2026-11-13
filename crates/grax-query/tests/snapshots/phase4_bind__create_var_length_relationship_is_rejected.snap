@@ -1,0 +1,10 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: err
+---
+VarLengthNotAllowedInCreate {
+    span: Span {
+        start: 27,
+        end: 43,
+    },
+}

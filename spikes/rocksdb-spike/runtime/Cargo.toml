@@ -1,0 +1,17 @@
+[package]
+name = "rocksdb-spike-runtime"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "rocksdb-spike-runtime"
+path = "../src/main.rs"
+
+[dependencies]
+rocksdb = { version = "=0.25.0", default-features = false, features = [
+    "lz4",
+    "zstd",
+    "multi-threaded-cf",
+    "bindgen-runtime",
+] }

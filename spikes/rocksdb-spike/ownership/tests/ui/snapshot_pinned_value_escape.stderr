@@ -1,0 +1,13 @@
+error[E0505]: cannot move out of `owned` because it is borrowed
+  --> tests/ui/snapshot_pinned_value_escape.rs:39:10
+   |
+20 |     let owned = build_owned_snapshot(Arc::clone(&db));
+   |         ----- binding `owned` declared here
+...
+25 |     let pinned = owned.with_snapshot_for_proof(|snapshot| {
+   |                  ----- borrow of `owned` occurs here
+...
+39 |     drop(owned);
+   |          ^^^^^ move out of `owned` occurs here
+40 |     let _use_after_drop: &[u8] = &pinned;
+   |                                  ------- borrow later used here

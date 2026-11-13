@@ -1,0 +1,107 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: bound
+---
+BoundParsedStatement {
+    modifier: None,
+    statement: Query(
+        BoundQuery {
+            segments: [
+                BoundSegment {
+                    unwind: None,
+                    matches: [
+                        BoundMatchClause {
+                            where_clause: None,
+                            span: Span {
+                                start: 0,
+                                end: 16,
+                            },
+                        },
+                    ],
+                    pattern: BoundPatternGraph {
+                        nodes: [
+                            BoundNode {
+                                slot: Slot(
+                                    0,
+                                ),
+                                labels: [
+                                    Known(
+                                        LabelId(1),
+                                    ),
+                                ],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 16,
+                                },
+                            },
+                        ],
+                        edges: [],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [],
+                    projection: Some(
+                        BoundProjection {
+                            distinct: false,
+                            items: [
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: FunctionCall {
+                                            name: "count",
+                                            args: [
+                                                Expr {
+                                                    kind: Wildcard,
+                                                    span: Span {
+                                                        start: 30,
+                                                        end: 31,
+                                                    },
+                                                },
+                                            ],
+                                        },
+                                        span: Span {
+                                            start: 24,
+                                            end: 32,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 24,
+                                        end: 32,
+                                    },
+                                },
+                            ],
+                            order_by: [],
+                            skip: None,
+                            limit: None,
+                            where_clause: None,
+                            introduces: [],
+                            span: Span {
+                                start: 17,
+                                end: 32,
+                            },
+                        },
+                    ),
+                    scope: {
+                        "a": Slot(
+                            0,
+                        ),
+                    },
+                    carried: {},
+                    span: Span {
+                        start: 0,
+                        end: 32,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 32,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 32,
+    },
+    diagnostics: [],
+}

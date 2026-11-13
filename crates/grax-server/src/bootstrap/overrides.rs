@@ -1,0 +1,223 @@
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use super::{BootstrapConfigKey, BootstrapLogDestination, BootstrapLogFormat};
+
+/// One already-captured override pair. Formatting never reveals either input string.
+#[derive(Clone, Copy)]
+pub struct BootstrapOverride<'a> {
+    key: &'a str,
+    value: &'a str,
+}
+
+impl<'a> BootstrapOverride<'a> {
+    /// Construct an input captured by the caller's single process adapter.
+    pub const fn new(key: &'a str, value: &'a str) -> Self {
+        Self { key, value }
+    }
+}
+
+impl fmt::Debug for BootstrapOverride<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BootstrapOverride(<redacted>)")
+    }
+}
+
+/// The bounded declared override layer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootstrapOverrideSource {
+    /// Already-captured allowlisted environment values.
+    Environment,
+    /// Already-captured explicit CLI values.
+    Cli,
+}
+
+/// A closed captured-override failure class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootstrapOverrideErrorKind {
+    /// The supplied name is not one of the seven overrideable schema-v1 keys.
+    NonAllowlistedKey,
+    /// One declared source supplied the same key more than once.
+    DuplicateKey,
+    /// A known key's captured value does not have its required type.
+    InvalidType,
+}
+
+/// A bounded, value-free captured-override diagnostic.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct BootstrapOverrideError {
+    source: BootstrapOverrideSource,
+    key: Option<BootstrapConfigKey>,
+    kind: BootstrapOverrideErrorKind,
+}
+
+impl BootstrapOverrideError {
+    /// The declared layer that failed.
+    pub fn source_class(&self) -> BootstrapOverrideSource {
+        self.source
+    }
+
+    /// The known schema key, or `None` when an attacker-controlled name was rejected.
+    pub fn key(&self) -> Option<BootstrapConfigKey> {
+        self.key
+    }
+
+    /// The closed failure kind.
+    pub fn kind(&self) -> BootstrapOverrideErrorKind {
+        self.kind
+    }
+}
+
+impl fmt::Debug for BootstrapOverrideError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapOverrideError")
+            .field("source", &self.source)
+            .field("key", &self.key)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl fmt::Display for BootstrapOverrideError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} bootstrap override has {:?}",
+            self.source, self.kind
+        )
+    }
+}
+
+impl std::error::Error for BootstrapOverrideError {}
+
+#[derive(Default)]
+pub(super) struct DecodedOverrides {
+    pub(super) listen: Option<SocketAddr>,
+    pub(super) database_path: Option<PathBuf>,
+    pub(super) log_filter: Option<String>,
+    pub(super) log_format: Option<BootstrapLogFormat>,
+    pub(super) log_destination: Option<BootstrapLogDestination>,
+    pub(super) default_deadline_ms: Option<u64>,
+    pub(super) max_deadline_ms: Option<u64>,
+}
+
+pub(super) fn decode_overrides(
+    source: BootstrapOverrideSource,
+    inputs: &[BootstrapOverride<'_>],
+) -> Result<DecodedOverrides, BootstrapOverrideError> {
+    let mut decoded = DecodedOverrides::default();
+    let mut seen = [false; 7];
+    for input in inputs {
+        let (key, index) = override_key(input.key).ok_or(BootstrapOverrideError {
+            source,
+            key: None,
+            kind: BootstrapOverrideErrorKind::NonAllowlistedKey,
+        })?;
+        if std::mem::replace(&mut seen[index], true) {
+            return Err(BootstrapOverrideError {
+                source,
+                key: Some(key),
+                kind: BootstrapOverrideErrorKind::DuplicateKey,
+            });
+        }
+        let invalid = || BootstrapOverrideError {
+            source,
+            key: Some(key),
+            kind: BootstrapOverrideErrorKind::InvalidType,
+        };
+        match key {
+            BootstrapConfigKey::ServerListen => {
+                decoded.listen = Some(input.value.parse().map_err(|_| invalid())?);
+            }
+            BootstrapConfigKey::DatabasePath => {
+                decoded.database_path = Some(PathBuf::from(input.value));
+            }
+            BootstrapConfigKey::LoggingFilter => decoded.log_filter = Some(input.value.to_owned()),
+            BootstrapConfigKey::LoggingFormat => {
+                decoded.log_format = Some(match input.value {
+                    "compact" => BootstrapLogFormat::Compact,
+                    "json" => BootstrapLogFormat::Json,
+                    _ => return Err(invalid()),
+                });
+            }
+            BootstrapConfigKey::LoggingDestination => {
+                decoded.log_destination = Some(match input.value {
+                    "stderr" => BootstrapLogDestination::Stderr,
+                    "stdout" => BootstrapLogDestination::Stdout,
+                    _ => return Err(invalid()),
+                });
+            }
+            BootstrapConfigKey::QueryDefaultDeadlineMs => {
+                decoded.default_deadline_ms = Some(input.value.parse().map_err(|_| invalid())?);
+            }
+            BootstrapConfigKey::QueryMaxDeadlineMs => {
+                decoded.max_deadline_ms = Some(input.value.parse().map_err(|_| invalid())?);
+            }
+            _ => unreachable!("override_key returns only leaf keys"),
+        }
+    }
+    Ok(decoded)
+}
+
+fn override_key(key: &str) -> Option<(BootstrapConfigKey, usize)> {
+    Some(match key {
+        "server.listen" => (BootstrapConfigKey::ServerListen, 0),
+        "database.path" => (BootstrapConfigKey::DatabasePath, 1),
+        "logging.filter" => (BootstrapConfigKey::LoggingFilter, 2),
+        "logging.format" => (BootstrapConfigKey::LoggingFormat, 3),
+        "logging.destination" => (BootstrapConfigKey::LoggingDestination, 4),
+        "query.default_deadline_ms" => (BootstrapConfigKey::QueryDefaultDeadlineMs, 5),
+        "query.max_deadline_ms" => (BootstrapConfigKey::QueryMaxDeadlineMs, 6),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3a_f_override_failures_are_closed_and_redacted() {
+        let sentinel = "s3a_f_override_secret";
+        for (inputs, kind, key) in [
+            (
+                vec![BootstrapOverride::new(sentinel, sentinel)],
+                BootstrapOverrideErrorKind::NonAllowlistedKey,
+                None,
+            ),
+            (
+                vec![
+                    BootstrapOverride::new("server.listen", "127.0.0.1:1"),
+                    BootstrapOverride::new("server.listen", "127.0.0.1:2"),
+                ],
+                BootstrapOverrideErrorKind::DuplicateKey,
+                Some(BootstrapConfigKey::ServerListen),
+            ),
+            (
+                vec![BootstrapOverride::new("query.max_deadline_ms", sentinel)],
+                BootstrapOverrideErrorKind::InvalidType,
+                Some(BootstrapConfigKey::QueryMaxDeadlineMs),
+            ),
+        ] {
+            let error = decode_overrides(BootstrapOverrideSource::Cli, &inputs)
+                .err()
+                .expect("invalid captured inputs must fail");
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.key(), key);
+            for text in [format!("{error:?}"), error.to_string()] {
+                assert!(!text.contains(sentinel));
+            }
+        }
+        assert_eq!(
+            decode_overrides(
+                BootstrapOverrideSource::Environment,
+                &[BootstrapOverride::new("RUST_LOG", sentinel)]
+            )
+            .err()
+            .expect("ambient RUST_LOG must be rejected")
+            .kind(),
+            BootstrapOverrideErrorKind::NonAllowlistedKey
+        );
+    }
+}

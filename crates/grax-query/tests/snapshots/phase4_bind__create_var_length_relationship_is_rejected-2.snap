@@ -1,0 +1,5 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: err.to_string()
+---
+variable-length relationships cannot be created at 27..43

@@ -1,0 +1,11 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 84
+expression: err
+---
+UnterminatedParam {
+    span: Span {
+        start: 7,
+        end: 8,
+    },
+}

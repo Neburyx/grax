@@ -1,0 +1,13 @@
+error[E0505]: cannot move out of `txn` because it is borrowed
+  --> tests/ui/transaction_pinned_value_escape.rs:29:5
+   |
+20 |     let txn = db.transaction();
+   |         --- binding `txn` declared here
+21 |     txn.put_cf(&cf, b"k", b"v").expect("transactional put must succeed");
+22 |     let pinned = txn
+   |                  --- borrow of `txn` occurs here
+...
+29 |     txn.commit().expect("commit must succeed");
+   |     ^^^ move out of `txn` occurs here
+30 |     let _use_after_commit: &[u8] = &pinned;
+   |                                    ------- borrow later used here

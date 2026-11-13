@@ -1,0 +1,20 @@
+//! Backend-neutral storage vocabulary. See `BACKEND_ADDITION.md` (in this same directory) for the
+//! checked map from every obligation this module declares to its currently selected `redb`
+//! implementation.
+
+pub(crate) mod batch;
+pub(crate) mod codec;
+pub(crate) mod family;
+#[cfg(any(test, feature = "fault-injection"))]
+pub(crate) mod fault;
+pub(crate) mod lifecycle;
+pub(crate) mod owner;
+pub(crate) mod point;
+pub(crate) mod redb;
+pub(crate) mod traversal;
+pub(crate) mod write;
+
+pub(crate) type SelectedLocalRead<'txn> = redb::RedbLocalRead<'txn>;
+pub(crate) type SelectedLocalTraversal<'txn> = redb::RedbLocalTraversal<'txn>;
+pub(crate) type SelectedOwnedTraversal =
+    redb::RedbTraversal<std::sync::Arc<crate::db::SnapshotPin>>;

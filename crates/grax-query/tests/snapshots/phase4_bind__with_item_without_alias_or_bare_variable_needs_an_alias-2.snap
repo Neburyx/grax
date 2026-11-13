@@ -1,0 +1,5 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: err.to_string()
+---
+WITH item at 22..31 needs an alias (AS name) since it isn't a bare variable reference

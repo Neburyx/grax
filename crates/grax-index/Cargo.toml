@@ -1,0 +1,16 @@
+[package]
+name = "grax-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax index trait (planner-facing): seek/DDL/cardinality. Consumes storage's OrderKey."
+
+[dependencies]
+grax-core.workspace = true
+grax-storage.workspace = true
+grax-topology.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+grax-testkit.workspace = true

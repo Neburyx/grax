@@ -1,0 +1,122 @@
+---
+source: crates/grax-query/tests/phase4_logical.rs
+expression: plan
+---
+LogicalParsedStatement {
+    modifier: None,
+    statement: Query(
+        LogicalQuery {
+            segments: [
+                Delete {
+                    input: Remove {
+                        input: SetProp {
+                            input: PatternScan(
+                                PatternGraphPlan {
+                                    scans: [
+                                        LogicalScan {
+                                            slot: Slot(
+                                                0,
+                                            ),
+                                            labels: [
+                                                Known(
+                                                    LabelId(1),
+                                                ),
+                                            ],
+                                            prop_filters: [],
+                                            pushed_where: [],
+                                            span: Span {
+                                                start: 6,
+                                                end: 16,
+                                            },
+                                        },
+                                    ],
+                                    relationships: [],
+                                    order: [],
+                                    driving: None,
+                                    selection: NotRun,
+                                },
+                            ),
+                            clause: BoundSetClause {
+                                items: [
+                                    Property {
+                                        slot: Slot(
+                                            0,
+                                        ),
+                                        key: Known(
+                                            PropKeyId(2),
+                                        ),
+                                        value: Expr {
+                                            kind: Literal(
+                                                Int(
+                                                    1,
+                                                ),
+                                            ),
+                                            span: Span {
+                                                start: 29,
+                                                end: 30,
+                                            },
+                                        },
+                                        span: Span {
+                                            start: 21,
+                                            end: 30,
+                                        },
+                                    },
+                                ],
+                                span: Span {
+                                    start: 17,
+                                    end: 30,
+                                },
+                            },
+                        },
+                        clause: BoundRemoveClause {
+                            items: [
+                                Property {
+                                    slot: Slot(
+                                        0,
+                                    ),
+                                    key: Known(
+                                        PropKeyId(1),
+                                    ),
+                                    span: Span {
+                                        start: 38,
+                                        end: 44,
+                                    },
+                                },
+                            ],
+                            span: Span {
+                                start: 31,
+                                end: 44,
+                            },
+                        },
+                    },
+                    clause: BoundDeleteClause {
+                        detach: true,
+                        items: [
+                            Expr {
+                                kind: Variable(
+                                    "a",
+                                ),
+                                span: Span {
+                                    start: 59,
+                                    end: 60,
+                                },
+                            },
+                        ],
+                        span: Span {
+                            start: 45,
+                            end: 60,
+                        },
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 60,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 60,
+    },
+}

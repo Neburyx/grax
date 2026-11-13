@@ -1,0 +1,228 @@
+---
+source: crates/grax-query/tests/phase4_logical.rs
+expression: plan
+---
+LogicalParsedStatement {
+    modifier: None,
+    statement: Query(
+        LogicalQuery {
+            segments: [
+                Projection {
+                    input: Selection {
+                        input: PatternScan(
+                            PatternGraphPlan {
+                                scans: [
+                                    LogicalScan {
+                                        slot: Slot(
+                                            0,
+                                        ),
+                                        labels: [
+                                            Known(
+                                                LabelId(1),
+                                            ),
+                                        ],
+                                        prop_filters: [],
+                                        pushed_where: [],
+                                        span: Span {
+                                            start: 6,
+                                            end: 16,
+                                        },
+                                    },
+                                    LogicalScan {
+                                        slot: Slot(
+                                            0,
+                                        ),
+                                        labels: [],
+                                        prop_filters: [],
+                                        pushed_where: [],
+                                        span: Span {
+                                            start: 40,
+                                            end: 43,
+                                        },
+                                    },
+                                    LogicalScan {
+                                        slot: Slot(
+                                            1,
+                                        ),
+                                        labels: [
+                                            Known(
+                                                LabelId(1),
+                                            ),
+                                        ],
+                                        prop_filters: [],
+                                        pushed_where: [],
+                                        span: Span {
+                                            start: 54,
+                                            end: 64,
+                                        },
+                                    },
+                                ],
+                                relationships: [
+                                    LogicalRelationship {
+                                        slot: None,
+                                        rel_type: Known(
+                                            RelTypeId(1),
+                                        ),
+                                        direction: Outgoing,
+                                        var_length: None,
+                                        prop_filters: [],
+                                        pushed_where: [],
+                                        from: Slot(
+                                            0,
+                                        ),
+                                        to: Slot(
+                                            1,
+                                        ),
+                                        span: Span {
+                                            start: 43,
+                                            end: 54,
+                                        },
+                                    },
+                                ],
+                                order: [],
+                                driving: None,
+                                selection: NotRun,
+                            },
+                        ),
+                        predicate: Expr {
+                            kind: Binary {
+                                op: And,
+                                lhs: Expr {
+                                    kind: Binary {
+                                        op: Gt,
+                                        lhs: Expr {
+                                            kind: PropertyAccess(
+                                                Expr {
+                                                    kind: Variable(
+                                                        "a",
+                                                    ),
+                                                    span: Span {
+                                                        start: 23,
+                                                        end: 24,
+                                                    },
+                                                },
+                                                "age",
+                                            ),
+                                            span: Span {
+                                                start: 23,
+                                                end: 28,
+                                            },
+                                        },
+                                        rhs: Expr {
+                                            kind: Literal(
+                                                Int(
+                                                    21,
+                                                ),
+                                            ),
+                                            span: Span {
+                                                start: 31,
+                                                end: 33,
+                                            },
+                                        },
+                                    },
+                                    span: Span {
+                                        start: 23,
+                                        end: 33,
+                                    },
+                                },
+                                rhs: Expr {
+                                    kind: Binary {
+                                        op: Eq,
+                                        lhs: Expr {
+                                            kind: PropertyAccess(
+                                                Expr {
+                                                    kind: Variable(
+                                                        "b",
+                                                    ),
+                                                    span: Span {
+                                                        start: 71,
+                                                        end: 72,
+                                                    },
+                                                },
+                                                "name",
+                                            ),
+                                            span: Span {
+                                                start: 71,
+                                                end: 77,
+                                            },
+                                        },
+                                        rhs: Expr {
+                                            kind: Literal(
+                                                Str(
+                                                    "x",
+                                                ),
+                                            ),
+                                            span: Span {
+                                                start: 80,
+                                                end: 83,
+                                            },
+                                        },
+                                    },
+                                    span: Span {
+                                        start: 71,
+                                        end: 83,
+                                    },
+                                },
+                            },
+                            span: Span {
+                                start: 23,
+                                end: 83,
+                            },
+                        },
+                        span: Span {
+                            start: 23,
+                            end: 83,
+                        },
+                    },
+                    items: [
+                        ReturnItem {
+                            expr: Expr {
+                                kind: Variable(
+                                    "a",
+                                ),
+                                span: Span {
+                                    start: 91,
+                                    end: 92,
+                                },
+                            },
+                            alias: None,
+                            span: Span {
+                                start: 91,
+                                end: 92,
+                            },
+                        },
+                        ReturnItem {
+                            expr: Expr {
+                                kind: Variable(
+                                    "b",
+                                ),
+                                span: Span {
+                                    start: 94,
+                                    end: 95,
+                                },
+                            },
+                            alias: None,
+                            span: Span {
+                                start: 94,
+                                end: 95,
+                            },
+                        },
+                    ],
+                    distinct: false,
+                    span: Span {
+                        start: 84,
+                        end: 95,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 95,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 95,
+    },
+}

@@ -1,0 +1,24 @@
+[package]
+name = "grax-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax dev-only testkit: oracle model, generators, fakes, P0A vector loader."
+
+[dependencies]
+grax-core.workspace = true
+grax-topology.workspace = true
+grax-storage.workspace = true
+grax-index.workspace = true
+# Stage S3a, sub-slice S3a-g, Story 6: downstream Rust discovery of the generated fixture corpus
+# (`src/fixtures.rs`). A normal, one-way leaf-to-leaf edge (both `grax-testkit` and `grax-wire` sit
+# over `grax-core` only) -- introduces no cycle.
+grax-wire.workspace = true
+getrandom.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+grax.workspace = true
+trybuild.workspace = true

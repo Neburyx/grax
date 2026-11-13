@@ -1,0 +1,11 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: err
+---
+VariableAlreadyBound {
+    name: "r",
+    span: Span {
+        start: 31,
+        end: 43,
+    },
+}

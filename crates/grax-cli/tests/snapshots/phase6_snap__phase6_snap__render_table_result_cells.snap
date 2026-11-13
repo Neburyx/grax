@@ -1,0 +1,8 @@
+---
+source: crates/grax-cli/tests/phase6_snap.rs
+expression: rendered
+---
+value | node                   | edge                  | path                                                                 | list                        | map
+42    | (:Person {name:"Ada"}) | [:KNOWS {since:2020}] | (:Person {name:"Ada"})-[:KNOWS {since:2020}]->(:Person {name:"Bob"}) | [1, (:Person {name:"Bob"})] | {"n": (:Person {name:"Bob"})}
+
+Rows: 1 | Elapsed: 1.5ms

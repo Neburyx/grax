@@ -1,0 +1,192 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: bound
+---
+BoundParsedStatement {
+    modifier: None,
+    statement: Query(
+        BoundQuery {
+            segments: [
+                BoundSegment {
+                    unwind: None,
+                    matches: [
+                        BoundMatchClause {
+                            where_clause: None,
+                            span: Span {
+                                start: 0,
+                                end: 16,
+                            },
+                        },
+                    ],
+                    pattern: BoundPatternGraph {
+                        nodes: [
+                            BoundNode {
+                                slot: Slot(
+                                    0,
+                                ),
+                                labels: [
+                                    Known(
+                                        LabelId(1),
+                                    ),
+                                ],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 16,
+                                },
+                            },
+                        ],
+                        edges: [],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [],
+                    projection: Some(
+                        BoundProjection {
+                            distinct: false,
+                            items: [
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: Binary {
+                                            op: Add,
+                                            lhs: Expr {
+                                                kind: PropertyAccess(
+                                                    Expr {
+                                                        kind: Variable(
+                                                            "a",
+                                                        ),
+                                                        span: Span {
+                                                            start: 22,
+                                                            end: 23,
+                                                        },
+                                                    },
+                                                    "age",
+                                                ),
+                                                span: Span {
+                                                    start: 22,
+                                                    end: 27,
+                                                },
+                                            },
+                                            rhs: Expr {
+                                                kind: Literal(
+                                                    Int(
+                                                        1,
+                                                    ),
+                                                ),
+                                                span: Span {
+                                                    start: 30,
+                                                    end: 31,
+                                                },
+                                            },
+                                        },
+                                        span: Span {
+                                            start: 22,
+                                            end: 31,
+                                        },
+                                    },
+                                    alias: Some(
+                                        "next_age",
+                                    ),
+                                    span: Span {
+                                        start: 22,
+                                        end: 43,
+                                    },
+                                },
+                            ],
+                            order_by: [],
+                            skip: None,
+                            limit: None,
+                            where_clause: None,
+                            introduces: [
+                                (
+                                    "next_age",
+                                    Slot(
+                                        1,
+                                    ),
+                                ),
+                            ],
+                            span: Span {
+                                start: 17,
+                                end: 43,
+                            },
+                        },
+                    ),
+                    scope: {
+                        "a": Slot(
+                            0,
+                        ),
+                    },
+                    carried: {},
+                    span: Span {
+                        start: 0,
+                        end: 43,
+                    },
+                },
+                BoundSegment {
+                    unwind: None,
+                    matches: [],
+                    pattern: BoundPatternGraph {
+                        nodes: [],
+                        edges: [],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [],
+                    projection: Some(
+                        BoundProjection {
+                            distinct: false,
+                            items: [
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: Variable(
+                                            "next_age",
+                                        ),
+                                        span: Span {
+                                            start: 51,
+                                            end: 59,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 51,
+                                        end: 59,
+                                    },
+                                },
+                            ],
+                            order_by: [],
+                            skip: None,
+                            limit: None,
+                            where_clause: None,
+                            introduces: [],
+                            span: Span {
+                                start: 44,
+                                end: 59,
+                            },
+                        },
+                    ),
+                    scope: {
+                        "next_age": Slot(
+                            1,
+                        ),
+                    },
+                    carried: {
+                        Slot(
+                            1,
+                        ),
+                    },
+                    span: Span {
+                        start: 0,
+                        end: 59,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 59,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 59,
+    },
+    diagnostics: [],
+}

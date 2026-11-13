@@ -1,0 +1,15 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 375
+expression: err
+---
+UnexpectedToken {
+    expected: "an identifier",
+    found: Int(
+        1,
+    ),
+    span: Span {
+        start: 2,
+        end: 3,
+    },
+}

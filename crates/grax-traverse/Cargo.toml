@@ -1,0 +1,10 @@
+[package]
+name = "grax-traverse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax traversal engine (placeholder stub)."
+
+[features]
+control-test = []

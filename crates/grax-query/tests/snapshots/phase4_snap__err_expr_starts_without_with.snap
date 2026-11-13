@@ -1,0 +1,15 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 282
+expression: err
+---
+UnexpectedToken {
+    expected: "With",
+    found: Str(
+        "x",
+    ),
+    span: Span {
+        start: 9,
+        end: 12,
+    },
+}

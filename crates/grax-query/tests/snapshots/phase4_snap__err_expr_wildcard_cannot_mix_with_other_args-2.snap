@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 304
+expression: err.to_string()
+---
+expected RParen but found Comma at 7..8

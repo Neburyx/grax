@@ -1,0 +1,84 @@
+---
+source: crates/grax-query/tests/phase4_logical.rs
+expression: plan
+---
+LogicalParsedStatement {
+    modifier: None,
+    statement: Query(
+        LogicalQuery {
+            segments: [
+                Aggregate {
+                    input: PatternScan(
+                        PatternGraphPlan {
+                            scans: [
+                                LogicalScan {
+                                    slot: Slot(
+                                        0,
+                                    ),
+                                    labels: [
+                                        Known(
+                                            LabelId(1),
+                                        ),
+                                    ],
+                                    prop_filters: [],
+                                    pushed_where: [],
+                                    span: Span {
+                                        start: 6,
+                                        end: 16,
+                                    },
+                                },
+                            ],
+                            relationships: [],
+                            order: [],
+                            driving: None,
+                            selection: NotRun,
+                        },
+                    ),
+                    items: [
+                        AggregateItem {
+                            expr: Expr {
+                                kind: FunctionCall {
+                                    name: "count",
+                                    args: [
+                                        Expr {
+                                            kind: Variable(
+                                                "a",
+                                            ),
+                                            span: Span {
+                                                start: 30,
+                                                end: 31,
+                                            },
+                                        },
+                                    ],
+                                },
+                                span: Span {
+                                    start: 24,
+                                    end: 32,
+                                },
+                            },
+                            alias: None,
+                            is_aggregate: true,
+                            span: Span {
+                                start: 24,
+                                end: 32,
+                            },
+                        },
+                    ],
+                    distinct: false,
+                    span: Span {
+                        start: 17,
+                        end: 32,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 32,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 32,
+    },
+}

@@ -1,0 +1,4 @@
+/target/
+/rocksdb-spike-*/
+/*.log
+/*.time

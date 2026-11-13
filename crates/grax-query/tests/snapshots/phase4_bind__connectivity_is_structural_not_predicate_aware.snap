@@ -1,0 +1,10 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: err
+---
+PatternNotConnected {
+    span: Span {
+        start: 30,
+        end: 40,
+    },
+}

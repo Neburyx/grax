@@ -1,0 +1,137 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: bound
+---
+BoundParsedStatement {
+    modifier: None,
+    statement: Query(
+        BoundQuery {
+            segments: [
+                BoundSegment {
+                    unwind: None,
+                    matches: [],
+                    pattern: BoundPatternGraph {
+                        nodes: [],
+                        edges: [],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [],
+                    projection: Some(
+                        BoundProjection {
+                            distinct: false,
+                            items: [
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: Literal(
+                                            Int(
+                                                1,
+                                            ),
+                                        ),
+                                        span: Span {
+                                            start: 5,
+                                            end: 6,
+                                        },
+                                    },
+                                    alias: Some(
+                                        "x",
+                                    ),
+                                    span: Span {
+                                        start: 5,
+                                        end: 11,
+                                    },
+                                },
+                            ],
+                            order_by: [],
+                            skip: None,
+                            limit: None,
+                            where_clause: None,
+                            introduces: [
+                                (
+                                    "x",
+                                    Slot(
+                                        0,
+                                    ),
+                                ),
+                            ],
+                            span: Span {
+                                start: 0,
+                                end: 11,
+                            },
+                        },
+                    ),
+                    scope: {},
+                    carried: {},
+                    span: Span {
+                        start: 0,
+                        end: 11,
+                    },
+                },
+                BoundSegment {
+                    unwind: None,
+                    matches: [],
+                    pattern: BoundPatternGraph {
+                        nodes: [],
+                        edges: [],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [],
+                    projection: Some(
+                        BoundProjection {
+                            distinct: false,
+                            items: [
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: Variable(
+                                            "x",
+                                        ),
+                                        span: Span {
+                                            start: 19,
+                                            end: 20,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 19,
+                                        end: 20,
+                                    },
+                                },
+                            ],
+                            order_by: [],
+                            skip: None,
+                            limit: None,
+                            where_clause: None,
+                            introduces: [],
+                            span: Span {
+                                start: 12,
+                                end: 20,
+                            },
+                        },
+                    ),
+                    scope: {
+                        "x": Slot(
+                            0,
+                        ),
+                    },
+                    carried: {
+                        Slot(
+                            0,
+                        ),
+                    },
+                    span: Span {
+                        start: 0,
+                        end: 20,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 20,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 20,
+    },
+    diagnostics: [],
+}

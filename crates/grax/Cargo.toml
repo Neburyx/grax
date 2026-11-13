@@ -1,0 +1,28 @@
+[package]
+name = "grax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax embedded facade: public API + structured logging setup."
+
+[dependencies]
+grax-core.workspace = true
+grax-storage.workspace = true
+grax-topology.workspace = true
+grax-traverse.workspace = true
+grax-index.workspace = true
+grax-query.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+grax-testkit.workspace = true
+# Test-only (Phase R Slice 6 sub-slice 6b): the `ddl_pre_commit_failure_matrix_exposes_no_outcome_or_job`
+# gate test's commit-failure leg arms a backend-neutral `grax_storage::FaultPlan` via
+# `grax_storage::Database::create_with_fault_plan_for_test`, wrapped with
+# `grax::Database::from_storage_for_test`. `fault-injection` unifies on for this crate's own test
+# targets under a `--workspace` build (mirrors `grax-query`'s identical
+# `grax-traverse`/`control-test` self-reference); no xtask/CI wiring needed.
+grax-storage = { workspace = true, features = ["fault-injection"] }

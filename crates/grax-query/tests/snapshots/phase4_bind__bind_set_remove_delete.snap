@@ -1,0 +1,157 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: bound
+---
+BoundParsedStatement {
+    modifier: None,
+    statement: Query(
+        BoundQuery {
+            segments: [
+                BoundSegment {
+                    unwind: None,
+                    matches: [
+                        BoundMatchClause {
+                            where_clause: None,
+                            span: Span {
+                                start: 0,
+                                end: 16,
+                            },
+                        },
+                    ],
+                    pattern: BoundPatternGraph {
+                        nodes: [
+                            BoundNode {
+                                slot: Slot(
+                                    0,
+                                ),
+                                labels: [
+                                    Known(
+                                        LabelId(1),
+                                    ),
+                                ],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 16,
+                                },
+                            },
+                        ],
+                        edges: [],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [
+                        Set(
+                            BoundSetClause {
+                                items: [
+                                    Property {
+                                        slot: Slot(
+                                            0,
+                                        ),
+                                        key: Known(
+                                            PropKeyId(2),
+                                        ),
+                                        value: Expr {
+                                            kind: Literal(
+                                                Int(
+                                                    30,
+                                                ),
+                                            ),
+                                            span: Span {
+                                                start: 29,
+                                                end: 31,
+                                            },
+                                        },
+                                        span: Span {
+                                            start: 21,
+                                            end: 31,
+                                        },
+                                    },
+                                    Label {
+                                        slot: Slot(
+                                            0,
+                                        ),
+                                        labels: [
+                                            Known(
+                                                LabelId(1),
+                                            ),
+                                        ],
+                                        span: Span {
+                                            start: 33,
+                                            end: 41,
+                                        },
+                                    },
+                                ],
+                                span: Span {
+                                    start: 17,
+                                    end: 41,
+                                },
+                            },
+                        ),
+                        Remove(
+                            BoundRemoveClause {
+                                items: [
+                                    Property {
+                                        slot: Slot(
+                                            0,
+                                        ),
+                                        key: Known(
+                                            PropKeyId(1),
+                                        ),
+                                        span: Span {
+                                            start: 49,
+                                            end: 55,
+                                        },
+                                    },
+                                ],
+                                span: Span {
+                                    start: 42,
+                                    end: 55,
+                                },
+                            },
+                        ),
+                        Delete(
+                            BoundDeleteClause {
+                                detach: true,
+                                items: [
+                                    Expr {
+                                        kind: Variable(
+                                            "a",
+                                        ),
+                                        span: Span {
+                                            start: 70,
+                                            end: 71,
+                                        },
+                                    },
+                                ],
+                                span: Span {
+                                    start: 56,
+                                    end: 71,
+                                },
+                            },
+                        ),
+                    ],
+                    projection: None,
+                    scope: {
+                        "a": Slot(
+                            0,
+                        ),
+                    },
+                    carried: {},
+                    span: Span {
+                        start: 0,
+                        end: 71,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 71,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 71,
+    },
+    diagnostics: [],
+}

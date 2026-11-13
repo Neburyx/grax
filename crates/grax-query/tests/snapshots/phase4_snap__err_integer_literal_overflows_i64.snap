@@ -1,0 +1,12 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 92
+expression: err
+---
+InvalidNumber {
+    span: Span {
+        start: 0,
+        end: 20,
+    },
+    reason: "number too large to fit in target type",
+}

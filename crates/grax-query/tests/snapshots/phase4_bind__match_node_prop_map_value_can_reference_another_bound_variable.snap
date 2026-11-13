@@ -1,0 +1,160 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: bound
+---
+BoundParsedStatement {
+    modifier: None,
+    statement: Query(
+        BoundQuery {
+            segments: [
+                BoundSegment {
+                    unwind: None,
+                    matches: [
+                        BoundMatchClause {
+                            where_clause: None,
+                            span: Span {
+                                start: 0,
+                                end: 52,
+                            },
+                        },
+                    ],
+                    pattern: BoundPatternGraph {
+                        nodes: [
+                            BoundNode {
+                                slot: Slot(
+                                    0,
+                                ),
+                                labels: [
+                                    Known(
+                                        LabelId(1),
+                                    ),
+                                ],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 16,
+                                },
+                            },
+                            BoundNode {
+                                slot: Slot(
+                                    1,
+                                ),
+                                labels: [
+                                    Known(
+                                        LabelId(1),
+                                    ),
+                                ],
+                                props: [
+                                    (
+                                        Known(
+                                            PropKeyId(1),
+                                        ),
+                                        Expr {
+                                            kind: PropertyAccess(
+                                                Expr {
+                                                    kind: Variable(
+                                                        "a",
+                                                    ),
+                                                    span: Span {
+                                                        start: 44,
+                                                        end: 45,
+                                                    },
+                                                },
+                                                "name",
+                                            ),
+                                            span: Span {
+                                                start: 44,
+                                                end: 50,
+                                            },
+                                        },
+                                    ),
+                                ],
+                                span: Span {
+                                    start: 27,
+                                    end: 52,
+                                },
+                            },
+                        ],
+                        edges: [
+                            BoundEdge {
+                                slot: None,
+                                rel_type: Known(
+                                    RelTypeId(1),
+                                ),
+                                direction: Outgoing,
+                                var_length: None,
+                                props: [],
+                                from: Slot(
+                                    0,
+                                ),
+                                to: Slot(
+                                    1,
+                                ),
+                                span: Span {
+                                    start: 16,
+                                    end: 27,
+                                },
+                            },
+                        ],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [],
+                    projection: Some(
+                        BoundProjection {
+                            distinct: false,
+                            items: [
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: Variable(
+                                            "b",
+                                        ),
+                                        span: Span {
+                                            start: 60,
+                                            end: 61,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 60,
+                                        end: 61,
+                                    },
+                                },
+                            ],
+                            order_by: [],
+                            skip: None,
+                            limit: None,
+                            where_clause: None,
+                            introduces: [],
+                            span: Span {
+                                start: 53,
+                                end: 61,
+                            },
+                        },
+                    ),
+                    scope: {
+                        "a": Slot(
+                            0,
+                        ),
+                        "b": Slot(
+                            1,
+                        ),
+                    },
+                    carried: {},
+                    span: Span {
+                        start: 0,
+                        end: 61,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 61,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 61,
+    },
+    diagnostics: [],
+}

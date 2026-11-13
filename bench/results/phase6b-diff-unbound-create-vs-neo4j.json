@@ -1,0 +1,46 @@
+{
+  "checks": 1,
+  "failures": [],
+  "statement": "MATCH (a:Person {key: 1}) CREATE (a)-[:KNOWS]->(b:Person {key: 2})",
+  "verdict": "agreement",
+  "grax": {
+    "engine_name": "grax",
+    "engine_version": "0.0.0",
+    "engine_edition": null,
+    "seed_key1_id": 0,
+    "seed_key2_id": 1,
+    "hazard_ok": true,
+    "hazard_returned_id": 2,
+    "hazard_error": null,
+    "key2_ids_after": [
+      1,
+      2
+    ],
+    "total_person_after": 3,
+    "disposition": "fresh_creation",
+    "endpoint_role": "fresh"
+  },
+  "neo4j": {
+    "engine_name": "neo4j",
+    "engine_version": "5.26.30",
+    "engine_edition": "community",
+    "seed_key1_id": 0,
+    "seed_key2_id": 1,
+    "hazard_ok": true,
+    "hazard_returned_id": 2,
+    "hazard_error": null,
+    "key2_ids_after": [
+      1,
+      2
+    ],
+    "total_person_after": 3,
+    "disposition": "fresh_creation",
+    "endpoint_role": "fresh"
+  },
+  "provenance": {
+    "observed_at": "2026-09-03T15:57:15Z",
+    "source_revision": "21c473a651efabe8ce064714cbd3418fe2ce0449",
+    "neo4j_image_reference": "neo4j:5.26-community",
+    "neo4j_image_digest": "sha256:037cf5756f0135cbfd66b739b6df7c7c4bb100f9ce11602f6f9538e17e02c74d"
+  }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "rocksdb-spike-ownership"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rocksdb = { version = "=0.25.0", default-features = false, features = [
+    "lz4",
+    "zstd",
+    "multi-threaded-cf",
+    "bindgen-runtime",
+] }
+ouroboros = "=0.18.5"
+static_assertions = "=1.1.0"
+
+[dev-dependencies]
+trybuild = "=1.0.118"

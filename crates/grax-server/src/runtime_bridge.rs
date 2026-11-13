@@ -1,0 +1,582 @@
+//! The caller-runtime shutdown bridge: a listener-free public trigger plus the shutdown-and-
+//! listener-join bridge (Phase 5 Slices 20.2-S3t, S4d).
+//!
+//! This is the first crate-level orchestration API that ties the service's synchronous D7 shutdown
+//! coordinator ([`crate::service::ExecutionService::shutdown`]) to the separately owned, asynchronous
+//! HTTP/gRPC listener serve tasks ([`crate::listener::HttpListenerJoin`] /
+//! [`crate::grpc::GrpcListenerJoin`], from Slices 20.2-S3j/S3k). Locked design decision ("Option (a),
+//! caller-runtime bridge", `plan/5/stories/20.2-status.md`): `StopListeners` signals only; this module
+//! awaits HTTP/gRPC listener joins asynchronously, OUTSIDE the coordinator's own call stack. No
+//! coordinator action ever blocks the caller's current-thread runtime.
+//!
+//! Deliberately its own module rather than living on `ExecutionService`/in `service.rs` (which would
+//! import HTTP/gRPC task/error types into the transport-neutral service module) or in `listener.rs`/
+//! `grpc.rs` (which would make one transport module own the other's orchestration). Neither the service
+//! nor either listener module depends back on this one — dependency direction stays one-way.
+//!
+//! `grax-server` has no host/binary yet (P6 CLI is a stub), so the listener-owning bridge
+//! ([`shutdown_and_join`]), its outcome/error types, and the listener spawn/join wrappers all stay
+//! `pub(crate)`: a future host story must choose and review its own public facade for those
+//! deliberately, rather than this story speculatively exporting them. Slice 20.2-S4d is the one
+//! narrow, deliberate exception: [`shutdown`] is production-public because the approved minimal
+//! shutdown facade (`plan/5/stories/20.2-status.md`) needs exactly one listener-free trigger reachable
+//! from outside the crate — it takes no listener join and awaits no listener task.
+
+use std::sync::Arc;
+
+use crate::grpc::{GrpcListenerError, GrpcListenerJoin};
+use crate::lifecycle::{ShutdownReport, ShutdownResult};
+use crate::listener::{HttpListenerJoin, ListenerError};
+use crate::service::ExecutionService;
+
+/// The HTTP listener task's completion: the outer [`tokio::task::JoinError`] preserves Tokio
+/// cancellation/panic information, the inner `Result` preserves the transport's own [`ListenerError`].
+/// Named only for readability here — the shape is unchanged from [`HttpListenerJoin::join`].
+pub(crate) type HttpListenerCompletion = Result<Result<(), ListenerError>, tokio::task::JoinError>;
+
+/// The gRPC listener task's completion, mirroring [`HttpListenerCompletion`] exactly.
+pub(crate) type GrpcListenerCompletion =
+    Result<Result<(), GrpcListenerError>, tokio::task::JoinError>;
+
+/// The bridge's successful outcome: the coordinator's real terminal result plus each provided
+/// listener's real completion. `http`/`grpc` are `None` iff the caller passed `None` for that
+/// transport — a pure-embedded/no-listener deployment is a valid shape, not an error. A
+/// `ShutdownResult::Failed(..)` is still a completed coordinator result (the coordinator attempted all
+/// nine D7 slots, including listener signaling), so it is carried here, never treated as a bridge error.
+///
+/// Every field here is read by this story's own test, but only through `shutdown_and_join` — itself
+/// unreachable in the plain (non-test) library target until a future P6 host calls it.
+pub(crate) struct ShutdownAndJoinOutcome {
+    #[allow(dead_code)]
+    // read only via the #[cfg(test)]-only bridge call site; a future P6 host reads it too
+    pub(crate) shutdown: ShutdownResult,
+    #[allow(dead_code)]
+    // read only via the #[cfg(test)]-only bridge call site; a future P6 host reads it too
+    pub(crate) http: Option<HttpListenerCompletion>,
+    #[allow(dead_code)]
+    // read only via the #[cfg(test)]-only bridge call site; a future P6 host reads it too
+    pub(crate) grpc: Option<GrpcListenerCompletion>,
+}
+
+/// The bridge's only error case: the `spawn_blocking` task running the synchronous coordinator itself
+/// failed to complete (cancelled or panicked) — categorically different from `ShutdownResult::Failed`,
+/// since here the coordinator closure never returned a `ShutdownResult` at all. `http`/`grpc` retain
+/// whichever joins the caller provided, still fully owned and unconsumed: this bridge never detaches a
+/// caller's listener-completion ownership by dropping a live `JoinHandle`, independently signals
+/// `StopListeners`, or guesses that D7 slot 1 ran. The caller decides what to do with the returned
+/// joins (e.g. await them directly, knowing shutdown may not have been signaled).
+///
+/// This branch is deliberately never exercised, even by this story's own test (§7.3: the success-path
+/// test does not manufacture a `spawn_blocking` panic/cancellation merely to reach it — S3e/lifecycle
+/// tests already own that panic/action-failure matrix). Its fields are therefore compiled and
+/// structurally preserved but unread by anything in-crate; a future P6 host is this seam's real reader.
+pub(crate) struct ShutdownTaskJoinError {
+    #[allow(dead_code)]
+    // unread anywhere in-crate by design (see the struct doc); a future P6 host reads it
+    pub(crate) source: tokio::task::JoinError,
+    #[allow(dead_code)]
+    // unread anywhere in-crate by design (see the struct doc); a future P6 host reads it
+    pub(crate) http: Option<HttpListenerJoin>,
+    #[allow(dead_code)]
+    // unread anywhere in-crate by design (see the struct doc); a future P6 host reads it
+    pub(crate) grpc: Option<GrpcListenerJoin>,
+}
+
+/// The approved minimal public shutdown facade (Phase 5 Slice 20.2-S4d): run `service`'s complete
+/// synchronous D7 shutdown coordinator on Tokio's blocking pool, then — only after that call returns
+/// — project the coordinator's immutable terminal [`ShutdownReport`]. Takes no listener join, awaits
+/// no listener task, and does not expose [`shutdown_and_join`]'s internal outcome/error types. A
+/// caller that also owns real HTTP/gRPC listener tasks runs `serve_http`/`serve_grpc` on its own
+/// `tokio::spawn` tasks and awaits them independently — this function's signature does not change to
+/// accommodate that.
+///
+/// Mirrors [`shutdown_and_join`]'s exact `spawn_blocking` step: never call
+/// [`ExecutionService::shutdown`] directly on the async task's own thread. A coordinator action
+/// failure is still a successfully completed blocking task, so it surfaces as
+/// `Ok(ShutdownReport { status: Failed, .. })`; only the blocking task itself failing to complete
+/// (panicked/cancelled) is `Err(tokio::task::JoinError)`.
+pub async fn shutdown(
+    service: Arc<ExecutionService>,
+) -> Result<ShutdownReport, tokio::task::JoinError> {
+    let report_service = Arc::clone(&service);
+    tokio::task::spawn_blocking(move || service.shutdown()).await?;
+    Ok(report_service
+        .shutdown_coordinator()
+        .project_shutdown_report())
+}
+
+/// Run `service`'s complete synchronous D7 shutdown coordinator on Tokio's blocking pool, then —
+/// only after that coordinator invocation returns a real [`ShutdownResult`] — asynchronously await
+/// every listener join the caller already owns. Never stores `http`/`grpc` anywhere (not in
+/// `ExecutionService`, `StopListeners`, the coordinator, an adapter, or router/service state): the
+/// caller retains ownership and passes it in here.
+///
+/// The one required sequence (Phase 5 Slice 20.2-S3t):
+///
+/// 1. Offload [`ExecutionService::shutdown`] with [`tokio::task::spawn_blocking`] — never call it
+///    directly on the async task's own thread, and never use `block_in_place` (invalid on the
+///    current-thread runtime every test/host here uses; `spawn_blocking` needs only Tokio's `rt`
+///    feature and works correctly on a current-thread runtime by spawning a dedicated blocking-pool
+///    thread).
+/// 2. Await that blocking handle FIRST. By the time it resolves, every D7 action has been attempted —
+///    including slot 1's `signal_stop()` — so every listener's serve task has already been asked to
+///    stop before its join is ever awaited here.
+/// 3. Only then consume the provided listener joins, HTTP then gRPC. Sequential awaits do not serialize
+///    listener execution (both tasks keep running independently regardless of await order) — they only
+///    serialize this function's own OBSERVATION of two already-running tasks. Do not add `tokio::join!`
+///    or any other concurrency purely for cosmetic reasons.
+///
+/// A listener's completion never mutates `ShutdownResult` or lifecycle state — coordinator terminal
+/// truth and transport completion truth stay separate fields of the returned outcome. This function
+/// creates no runtime, OS thread directly, channel, timeout, retry, or abort; it borrows the caller's
+/// already-entered Tokio runtime and its existing blocking pool.
+#[allow(dead_code)] // crate-level host seam; exercised end-to-end in S3t, external host deferred to P6
+pub(crate) async fn shutdown_and_join(
+    service: Arc<ExecutionService>,
+    http: Option<HttpListenerJoin>,
+    grpc: Option<GrpcListenerJoin>,
+) -> Result<ShutdownAndJoinOutcome, ShutdownTaskJoinError> {
+    let shutdown = match tokio::task::spawn_blocking(move || service.shutdown()).await {
+        Ok(shutdown) => shutdown,
+        Err(source) => return Err(ShutdownTaskJoinError { source, http, grpc }),
+    };
+
+    let http = match http {
+        Some(join) => Some(join.join().await),
+        None => None,
+    };
+    let grpc = match grpc {
+        Some(join) => Some(join.join().await),
+        None => None,
+    };
+
+    Ok(ShutdownAndJoinOutcome {
+        shutdown,
+        http,
+        grpc,
+    })
+}
+
+#[cfg(test)]
+mod phase5_tests {
+    use super::*;
+
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    use crate::grpc::{spawn_grpc_listener, GrpcConfig};
+    use crate::http::DEFAULT_MAX_REQUEST_BYTES;
+    use crate::lifecycle::{
+        Lifecycle, LifecycleState, ShutdownStep, ShutdownStepOutcome, TestEvent, WorkClass,
+    };
+    use crate::listener::{spawn_http_listener, HttpConfig};
+    use crate::read_executor::{CapLatch, TestHook};
+    use crate::writer::WriterHook;
+    use crate::ServerConfig;
+    use grax::Database;
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+    use grax_wire::{to_json, WireExecutionMode, WireFramingPreference, WireRequest, WIRE_VERSION};
+
+    const FAILSAFE: Duration = Duration::from_secs(10);
+
+    struct TemporaryDatabase(Option<OwnedTemporaryDatabase<Database>>);
+
+    impl TemporaryDatabase {
+        fn create(tag: &str) -> Self {
+            let cleanup = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve(&format!("runtime-bridge-{tag}")).unwrap(),
+            );
+            Self(Some(
+                OwnedTemporaryDatabase::create(&cleanup, |path| Database::create(path))
+                    .expect("create db"),
+            ))
+        }
+    }
+
+    impl std::ops::Deref for TemporaryDatabase {
+        type Target = Database;
+
+        fn deref(&self) -> &Self::Target {
+            self.0.as_ref().unwrap().handle()
+        }
+    }
+
+    impl Drop for TemporaryDatabase {
+        fn drop(&mut self) {
+            let Some(owned) = self.0.take() else {
+                return;
+            };
+            let result = owned.close();
+            if !std::thread::panicking() {
+                result.expect("close temporary database");
+            }
+        }
+    }
+
+    /// A minimal RAII guard that opens `hold` on drop (including on an unwinding panic), mirroring
+    /// `listener::phase5_tests::OpenOnDrop`/`grpc::phase5_tests::OpenOnDrop` — a failed assertion between arming the
+    /// held request and releasing it must never strand the blocking-pool client thread or either
+    /// spawned listener task.
+    struct OpenOnDrop<'a>(&'a CapLatch);
+    impl Drop for OpenOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// The raw HTTP/1.1 bytes for one `POST /query` executing a trivial literal read
+    /// (`RETURN 1 AS n`, no data dependency), with a correct `Content-Length` and `Connection: close`
+    /// so a blocking `read_to_end` client observes a clean EOF after exactly one response.
+    fn post_query_request_bytes() -> Vec<u8> {
+        let request = WireRequest {
+            query_handle: grax_wire::WireQueryHandle::from_bytes([1; 16]),
+            requested_deadline: None,
+            statement: "RETURN 1 AS n".to_owned(),
+            params: Default::default(),
+            mode: WireExecutionMode::Read,
+            framing: WireFramingPreference::Json,
+            format_version: WIRE_VERSION,
+        };
+        let body = to_json(&request).expect("encode request");
+        format!(
+            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    /// Probe-bind a free loopback port, skipping (returning `None`) only on a socket-denying sandbox's
+    /// `PermissionDenied`; any other probe-bind error is a hard failure. `avoid_port` re-probes away
+    /// from an already-claimed port so the two transports never collide on a just-released ephemeral
+    /// port (mirrors `grpc::phase5_tests::probe_bind_or_skip`).
+    fn probe_bind_or_skip(label: &str, avoid_port: Option<u16>) -> Option<SocketAddr> {
+        loop {
+            match std::net::TcpListener::bind(("127.0.0.1", 0)) {
+                Ok(l) => {
+                    let addr = l.local_addr().expect("probe local_addr");
+                    drop(l);
+                    if Some(addr.port()) == avoid_port {
+                        continue;
+                    }
+                    return Some(addr);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    eprintln!(
+                        "SKIP: shutdown_bridge_runs_coordinator_then_joins_both_listeners: the \
+                         {label} probe bind is denied ({e})"
+                    );
+                    return None;
+                }
+                Err(e) => panic!(
+                    "unexpected {label} probe-bind failure (not a skippable PermissionDenied): {e}"
+                ),
+            }
+        }
+    }
+
+    /// The outcome of one post-join closure-probe attempt (story §7.4): never treat a timeout as
+    /// evidence either way.
+    enum ProbeAttempt {
+        /// A definitive signal that acceptance is closed: a connect-time refusal/reset/abort/broken
+        /// pipe.
+        Refused,
+        /// A fresh TCP connection still succeeded. Because both listener tasks have already joined by
+        /// the time this probe runs, this is never closure evidence — retry within the bounded cap
+        /// (story §7.4: "a simple fresh TCP-connect classifier is enough: a successful connect is
+        /// `ValidResponse`, never closure evidence").
+        ValidResponse,
+        /// Neither of the above: a connect timeout/`WouldBlock` or any other unclassified error. This
+        /// is silence, not evidence, and must never stand in for a refusal.
+        Inconclusive(String),
+    }
+
+    fn is_definitive_refusal(kind: std::io::ErrorKind) -> bool {
+        matches!(
+            kind,
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+        )
+    }
+
+    fn classify_connect_probe(addr: SocketAddr) -> ProbeAttempt {
+        match TcpStream::connect(addr) {
+            Ok(_) => ProbeAttempt::ValidResponse,
+            Err(e) if is_definitive_refusal(e.kind()) => ProbeAttempt::Refused,
+            Err(e) => ProbeAttempt::Inconclusive(format!("connect: {e}")),
+        }
+    }
+
+    /// A bounded retry-until-refused loop (story §7.4): stops at the first definitive refusal, panics
+    /// immediately on any `Inconclusive` result (never folds a timeout into a refusal), and panics if
+    /// the fixed attempt cap is exhausted without ever observing a definitive refusal.
+    fn probe_until_refused(label: &str, addr: SocketAddr) {
+        const MAX_ATTEMPTS: usize = 500;
+        for attempt in 0..MAX_ATTEMPTS {
+            match classify_connect_probe(addr) {
+                ProbeAttempt::Refused => return,
+                ProbeAttempt::ValidResponse => {}
+                ProbeAttempt::Inconclusive(reason) => panic!(
+                    "{label} post-join probe attempt {attempt} produced no definitive evidence of \
+                     refusal (a timeout or unclassified error is not evidence that acceptance \
+                     closed): {reason}"
+                ),
+            }
+        }
+        panic!(
+            "{label}: the bounded post-join retry-until-refused probe exhausted {MAX_ATTEMPTS} \
+             attempts without observing a definitive refusal"
+        );
+    }
+
+    /// S3t-AC1 (`plan/5/stories/20.2-s3t-caller-runtime-bridge.md` §1): the first caller-facing proof
+    /// that composes S3e's coordinator single flight (A5), S3s's real nine-action D7 trace (A6), and
+    /// S3j/S3k's separately owned HTTP/gRPC listener joins (A8) through this story's own bridge —
+    /// never `ExecutionService::shutdown()` called directly, and never a synthetic/injected action
+    /// table.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_bridge_runs_coordinator_then_joins_both_listeners() {
+        let db = TemporaryDatabase::create("bridge-reader-drain");
+
+        // The held request parks BEFORE columns are published over HTTP (mirrors
+        // `listener::phase5_tests::http_listener_graceful_stop_drains_then_joins`), so its registration is
+        // live for the entire hold. Left CLOSED and released via a panic-safe RAII guard constructed
+        // before any fallible step.
+        let (pre_columns_tx, pre_columns_rx) = std::sync::mpsc::channel::<()>();
+        let pre_columns_hold = Arc::new(CapLatch::new(pre_columns_tx));
+        let _release_guard = OpenOnDrop(&pre_columns_hold);
+
+        let mut read_hook = TestHook::default();
+        read_hook.pre_columns_hold = Some(Arc::clone(&pre_columns_hold));
+
+        // The hook-wired lifecycle observes the REAL default coordinator's own events (mirrors S3s):
+        // `start_with_test_hooks_and_lifecycle` still selects `default_shutdown_coordinator`, never a
+        // substitute table.
+        let (lifecycle_events_tx, lifecycle_events_rx) = std::sync::mpsc::channel::<TestEvent>();
+        let lifecycle = Lifecycle::new_with_test_event_sender(lifecycle_events_tx);
+
+        let service = ExecutionService::start_with_test_hooks_and_lifecycle(
+            db.clone(),
+            ServerConfig::default(),
+            read_hook,
+            WriterHook::default(),
+            lifecycle,
+        )
+        .expect("service starts");
+
+        let Some(http_addr) = probe_bind_or_skip("HTTP", None) else {
+            return;
+        };
+        let Some(grpc_addr) = probe_bind_or_skip("gRPC", Some(http_addr.port())) else {
+            return;
+        };
+
+        let http_cfg = HttpConfig {
+            bind_addr: http_addr,
+            allow_insecure_remote: false,
+            max_response_bytes: 1_000_000,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+        };
+        let grpc_cfg = GrpcConfig {
+            bind_addr: grpc_addr,
+            ..GrpcConfig::default()
+        };
+
+        // Eager startup (S3j/S3k): each bind completes and each non-async builder subscribes before
+        // spawning, so a successful return proves two ready sockets without a readiness sleep/retry.
+        let http_join = spawn_http_listener(Arc::clone(&service), http_cfg)
+            .await
+            .expect("the HTTP listener binds and starts");
+        let grpc_join = spawn_grpc_listener(Arc::clone(&service), grpc_cfg)
+            .await
+            .expect("the gRPC listener binds and starts");
+
+        // --- Admit and hold one real HTTP request (story §7.1 point 5). ---
+        let request_bytes = post_query_request_bytes();
+        let client = tokio::task::spawn_blocking(move || {
+            let mut stream =
+                TcpStream::connect(http_addr).expect("connect to the spawned listener");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set read timeout");
+            stream.write_all(&request_bytes).expect("write the request");
+            stream.flush().expect("flush the request");
+            let mut buf = Vec::new();
+            // `Connection: close` makes hyper close the socket after the full response, so
+            // `read_to_end` returns cleanly at EOF once (and only once) the held drive is released.
+            stream.read_to_end(&mut buf).expect("read the response");
+            buf
+        });
+
+        // The arrival — not elapsed time — proves the request is admitted, registered, and parked.
+        tokio::task::spawn_blocking(move || {
+            pre_columns_rx
+                .recv()
+                .expect("the held request arrives at the pre-columns latch")
+        })
+        .await
+        .expect("the blocking-pool arrival wait joins");
+
+        assert_eq!(
+            service
+                .shutdown_coordinator()
+                .lifecycle()
+                .registered_work_count(WorkClass::Reader),
+            1,
+            "the held HTTP read is the sole live Reader registration"
+        );
+
+        // --- Drive the real bridge (story §7.2): one call owns both listener joins, a concurrent
+        // second call owns neither, proving the pure-embedded/no-listener shape is valid. Do not
+        // assume which becomes coordinator leader. ---
+        let join_owning_bridge = tokio::spawn(shutdown_and_join(
+            Arc::clone(&service),
+            Some(http_join),
+            Some(grpc_join),
+        ));
+        let no_join_bridge = tokio::spawn(shutdown_and_join(Arc::clone(&service), None, None));
+
+        // Consume lifecycle events until the production wait genuinely parks at the Reader drain —
+        // `ClassWaitParked(Reader)` fires only from inside the real predicate loop, under the state
+        // lock, immediately before `Condvar::wait` (never merely because slot 6 was entered).
+        let lifecycle_events_rx = tokio::task::spawn_blocking(move || loop {
+            match lifecycle_events_rx.recv_timeout(FAILSAFE) {
+                Ok(TestEvent::ClassWaitParked(WorkClass::Reader)) => return lifecycle_events_rx,
+                Ok(_other) => continue,
+                Err(_) => panic!(
+                    "timed out waiting for TestEvent::ClassWaitParked(Reader): the production \
+                         wait_for_class_drained call must genuinely park"
+                ),
+            }
+        })
+        .await
+        .expect("the blocking-pool event wait joins");
+        drop(lifecycle_events_rx);
+
+        // At this checkpoint: the service is Draining, the barrier trace is exactly the completed
+        // prefix through slot 5 (no slot-6 barrier yet), and the held request remains registered —
+        // proof the real synchronous coordinator is genuinely blocked while this current-thread
+        // runtime remains free to run the test and both listener tasks.
+        {
+            let coordinator_lifecycle = service.shutdown_coordinator().lifecycle();
+            assert_eq!(coordinator_lifecycle.state(), LifecycleState::Draining);
+            assert_eq!(
+                coordinator_lifecycle.registered_work_count(WorkClass::Reader),
+                1
+            );
+            let barriers = service.shutdown_coordinator().barriers();
+            let steps: Vec<_> = barriers.iter().map(|barrier| barrier.step).collect();
+            assert_eq!(
+                steps,
+                ShutdownStep::ALL[..5].to_vec(),
+                "only slots 1-5 may be recorded while DrainReaders is still blocked"
+            );
+            assert!(barriers
+                .iter()
+                .all(|barrier| barrier.outcome == ShutdownStepOutcome::Completed));
+        }
+
+        // --- Release and require the held request to reach a definitive terminal, then await both
+        // bridge tasks (story §7.2 last paragraph). ---
+        //
+        // `run_shutdown` fires every registered work item's `CancellationToken` (`cancel_registered_work`)
+        // near slot 3, strictly before `ClassWaitParked(Reader)` can fire from slot 6's wait — already
+        // observed above — so by the time this latch opens, the held read's cancellation is already
+        // pending. The parked drive cannot observe it until unblocked; opening the latch is exactly that
+        // unblock, so the deterministic outcome is a `Cancelled` terminal (`ErrorCode::Cancelled` → HTTP
+        // 503), not a normal `200` completion. This still proves the drain: the connection reaches a
+        // real, complete terminal response rather than hanging.
+        pre_columns_hold.open();
+
+        let response = client.await.expect("the blocking client task joins");
+        let status_line = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            status_line.contains("503"),
+            "the pre-signal admitted request must reach the deterministic post-cancellation terminal \
+             after release, got {status_line:?}"
+        );
+
+        let join_owning_outcome = match join_owning_bridge
+            .await
+            .expect("the join-owning bridge task itself joins")
+        {
+            Ok(outcome) => outcome,
+            Err(_) => panic!(
+                "the join-owning bridge must complete via the normal coordinator-completed path, \
+                 never the spawn_blocking JoinError path"
+            ),
+        };
+        let no_join_outcome = match no_join_bridge
+            .await
+            .expect("the no-join bridge task itself joins")
+        {
+            Ok(outcome) => outcome,
+            Err(_) => panic!(
+                "the no-join bridge must complete via the normal coordinator-completed path, never \
+                 the spawn_blocking JoinError path"
+            ),
+        };
+
+        // --- Assert every result layer and the exact trace (story §7.3). ---
+        assert_eq!(join_owning_outcome.shutdown, ShutdownResult::Stopped);
+        match join_owning_outcome.http {
+            Some(Ok(Ok(()))) => {}
+            other => panic!(
+                "expected the HTTP listener's outer Tokio join and inner transport result to both \
+                 succeed, got {other:?}"
+            ),
+        }
+        match join_owning_outcome.grpc {
+            Some(Ok(Ok(()))) => {}
+            other => panic!(
+                "expected the gRPC listener's outer Tokio join and inner transport result to both \
+                 succeed, got {other:?}"
+            ),
+        }
+
+        assert_eq!(no_join_outcome.shutdown, ShutdownResult::Stopped);
+        assert!(
+            no_join_outcome.http.is_none(),
+            "the no-join bridge call must report None for the HTTP slot"
+        );
+        assert!(
+            no_join_outcome.grpc.is_none(),
+            "the no-join bridge call must report None for the gRPC slot"
+        );
+
+        assert_eq!(
+            join_owning_outcome.shutdown, no_join_outcome.shutdown,
+            "both bridge calls must observe the identical single-flight coordinator result"
+        );
+
+        let coordinator_lifecycle = service.shutdown_coordinator().lifecycle();
+        assert_eq!(coordinator_lifecycle.state(), LifecycleState::Stopped);
+        let barriers = service.shutdown_coordinator().barriers();
+        let steps: Vec<_> = barriers.iter().map(|barrier| barrier.step).collect();
+        assert_eq!(steps, ShutdownStep::ALL.to_vec());
+        assert!(barriers
+            .iter()
+            .all(|barrier| barrier.outcome == ShutdownStepOutcome::Completed));
+
+        // --- Definitive post-join closure probes (story §7.4): only now, after both joins have
+        // actually resolved, is a fresh connection attempt deterministically refused. ---
+        tokio::task::spawn_blocking(move || probe_until_refused("HTTP", http_addr))
+            .await
+            .expect("the bounded HTTP post-join refusal probe joins");
+        tokio::task::spawn_blocking(move || probe_until_refused("gRPC", grpc_addr))
+            .await
+            .expect("the bounded gRPC post-join refusal probe joins");
+
+        drop(service);
+    }
+}

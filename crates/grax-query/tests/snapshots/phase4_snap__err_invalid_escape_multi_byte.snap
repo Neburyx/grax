@@ -1,0 +1,12 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 83
+expression: err
+---
+InvalidEscape {
+    ch: 'é',
+    span: Span {
+        start: 5,
+        end: 8,
+    },
+}

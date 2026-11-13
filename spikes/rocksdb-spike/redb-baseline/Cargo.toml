@@ -1,0 +1,20 @@
+[package]
+name = "rocksdb-spike-redb-baseline"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "rocksdb_spike_redb_baseline"
+
+[[bin]]
+name = "redb-baseline"
+path = "src/main.rs"
+
+[dependencies]
+redb = "=4.2.0"
+rocksdb-spike-workload = { path = "../workload" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"

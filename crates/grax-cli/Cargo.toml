@@ -1,0 +1,31 @@
+[package]
+name = "grax-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax REPL shell (P6)."
+
+[[bin]]
+name = "grax"
+path = "src/main.rs"
+
+[dependencies]
+ctrlc.workspace = true
+grax.workspace = true
+grax-core.workspace = true
+grax-query.workspace = true
+grax-storage.workspace = true
+grax-wire.workspace = true
+getrandom.workspace = true
+rustyline.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+expectrl.workspace = true
+grax-testkit.workspace = true
+insta.workspace = true
+serde_json.workspace = true
+# Read by exactly one item, the Unix-only `tests/support/pty.rs::restore_default_signal_dispositions`.
+# Declared unconditionally, matching `expectrl`'s own treatment here (also Unix-only in practice).
+signal-hook.workspace = true

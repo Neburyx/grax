@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 276
+expression: err.to_string()
+---
+expected an expression but found Eof at 0..0

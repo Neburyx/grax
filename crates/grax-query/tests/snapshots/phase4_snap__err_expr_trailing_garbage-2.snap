@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 297
+expression: err.to_string()
+---
+expected Eof but found Int(3) at 6..7

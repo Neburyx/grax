@@ -1,0 +1,442 @@
+// The Grax gRPC contract (Phase 5 Slice 19).
+//
+// This `.proto` is the CANONICAL source for the on-the-wire tag/field numbers and the RPC surface.
+// The Rust message/enum types are HAND-AUTHORED in `grax-wire`'s `proto.rs` (decision D2), so this
+// file and those `#[prost(...)]` derives DELIBERATELY duplicate the tag declarations. The drift is
+// caught two ways: `grax-server`'s `grpc_surface_is_run_schema_health_only` decodes the compiled
+// `FileDescriptorSet` and asserts the service/method/field/oneof numbers here, and `grax-wire`'s
+// `proto_tag_numbers_match_descriptor_contract` asserts the same numbers from the derived encoders.
+//
+// `grax-server/build.rs` compiles this with server generation ON, client OFF, transport-convenience
+// OFF, and `extern_path(".grax.v1", "::grax_wire::proto")` — so the generated tonic service references
+// the hand-authored `grax-wire` types and no second logical value model is generated.
+
+syntax = "proto3";
+
+package grax.v1;
+
+// ============================================================================================
+// Requests
+// ============================================================================================
+
+// A statement-execution request (server-streaming `Run`).
+//
+// `query_handle` is mandatory in V2 and must be the canonical unpadded base64url encoding of exactly
+// 16 CSPRNG bytes. `requested_deadline` remains reserved for S3a-c and is rejected when present.
+message RunRequest {
+  uint32 format_version = 1;
+  string statement = 2;
+  // Named parameters as repeated entries (never a protobuf `map`) so duplicate names are detected
+  // and rejected during conversion (decision D3).
+  repeated Parameter parameters = 3;
+  ExecutionMode mode = 4;
+  QueryHandle query_handle = 5;
+  RequestedDeadline requested_deadline = 6;
+}
+
+// One named request parameter.
+message Parameter {
+  string name = 1;
+  Value value = 2;
+}
+
+// The execution lane a client requests. `UNSPECIFIED` (0) is rejected; a mode must be chosen.
+enum ExecutionMode {
+  EXECUTION_MODE_UNSPECIFIED = 0;
+  EXECUTION_MODE_AUTO = 1;
+  EXECUTION_MODE_READ = 2;
+  EXECUTION_MODE_WRITE = 3;
+}
+
+// The unary `Schema`/`Health` request: nothing but the version envelope.
+message AdminRequest {
+  uint32 format_version = 1;
+}
+
+// ============================================================================================
+// Logical values (an alternate encoding of `grax_wire::WireCell`)
+// ============================================================================================
+
+// A single logical value. Exactly one oneof case must be set; a missing case is rejected.
+message Value {
+  oneof kind {
+    NullValue null_value = 1;
+    bool bool_value = 2;
+    int64 int_value = 3;
+    double double_value = 4;
+    string string_value = 5;
+    bytes bytes_value = 6;
+    ListValue list_value = 7;
+    MapValue map_value = 8;
+    Node node = 9;
+    Edge edge = 10;
+    Path path = 11;
+  }
+}
+
+// An explicit logical null (an empty message so its oneof case is unambiguously present).
+message NullValue {}
+
+// An ordered list of logical values.
+message ListValue {
+  repeated Value values = 1;
+}
+
+// A logical map, as repeated entries (never a protobuf `map`) so duplicate keys are rejected;
+// canonical encoders emit ascending `BTreeMap` key order.
+message MapValue {
+  repeated MapEntry entries = 1;
+}
+
+// One logical map / property entry.
+message MapEntry {
+  string key = 1;
+  Value value = 2;
+}
+
+// ============================================================================================
+// Canonical control, deadline, and terminal-reason values plus the version-first owner-cancel
+// envelope. `CancelRequest`/`CancelResponse` are live on `service Grax`; requested-deadline behavior
+// remains reserved for S3a-c.
+// ============================================================================================
+
+// The protobuf mirror of grax-wire's WireQueryHandle.
+message QueryHandle {
+  string value = 1;
+}
+
+// The protobuf mirror of grax-wire's WireControlMetadata.
+message ControlMetadata {
+  repeated ControlMetadataEntry reserved = 1;
+}
+
+// One reserved control-metadata entry (duplicate keys rejected on decode).
+message ControlMetadataEntry {
+  string key = 1;
+  string value = 2;
+}
+
+// The protobuf mirror of grax-wire's WireRequestedDeadline.
+message RequestedDeadline {
+  uint64 timeout_ms = 1;
+}
+
+// The protobuf mirror of grax-wire's WireEffectiveDeadline.
+message EffectiveDeadline {
+  uint64 timeout_ms = 1;
+  bool clamped = 2;
+}
+
+// The durable terminal-completion cause. `UNSPECIFIED` (0) is rejected.
+enum TerminalReason {
+  TERMINAL_REASON_UNSPECIFIED = 0;
+  TERMINAL_REASON_DEADLINE = 1;
+  TERMINAL_REASON_CANCELLED = 2;
+  TERMINAL_REASON_DISCONNECT = 3;
+  TERMINAL_REASON_ADMINISTRATIVE_TERMINATION = 4;
+  TERMINAL_REASON_COMMIT_CRITICAL = 5;
+}
+
+// The protobuf request for the live `service Grax` Cancel method.
+message CancelRequest {
+  uint32 format_version = 1;
+  QueryHandle handle = 2;
+  ControlMetadata control = 3;
+}
+
+// The protobuf mirror of grax-wire's WireCancelResponse.
+message CancelResponse {
+  uint32 format_version = 1;
+}
+
+// ============================================================================================
+// S3a-a Story 3/4 (Stage S3a): the bounded, open capability-advertisement carrier and the
+// canonical terminal envelope. Story 6a (below, `RowBatch.terminal` / `HealthResponse.capabilities`)
+// embeds both live: `TerminalEnvelope` is `RowBatch`'s read-stream terminal (tag 4), and
+// `CapabilityAdvertisement` is `HealthResponse`'s mandatory-at-the-logical-level `capabilities`
+// field (tag 9). S3a-d now populates its six V2 baseline facts; future R14 facts remain additive.
+// ============================================================================================
+
+// The protobuf mirror of grax-wire's WireCapabilityId.
+message CapabilityId {
+  string value = 1;
+}
+
+// One reserved capability-metadata entry (duplicate keys rejected on decode).
+message CapabilityMetadataEntry {
+  string key = 1;
+  string value = 2;
+}
+
+// The protobuf mirror of grax-wire's WireCapabilityMetadata.
+message CapabilityMetadata {
+  repeated CapabilityMetadataEntry reserved = 1;
+}
+
+// The protobuf mirror of grax-wire's WireCapabilityEntry.
+message CapabilityEntry {
+  CapabilityId id = 1;
+  CapabilityMetadata metadata = 2;
+}
+
+// The protobuf mirror of grax-wire's WireCapabilityAdvertisement.
+message CapabilityAdvertisement {
+  uint32 format_version = 1;
+  repeated CapabilityEntry entries = 2;
+}
+
+// The protobuf mirror of grax-wire's WireTerminalStats.
+message TerminalStats {
+  uint64 rows_returned = 1;
+}
+
+// The protobuf mirror of the WireTerminalBody::Error case.
+message TerminalError {
+  ErrorCode code = 1;
+  string message = 2;
+}
+
+// The protobuf mirror of the WireTerminalBody::Reason case.
+message TerminalReasonBody {
+  TerminalReason reason = 1;
+  TerminalStats stats = 2;
+}
+
+// The protobuf mirror of grax-wire's WireTerminalEnvelope.
+message TerminalEnvelope {
+  uint32 format_version = 1;
+  QueryHandle handle = 2;
+  EffectiveDeadline effective_deadline = 3;
+  oneof body {
+    TerminalStats clean = 4;
+    TerminalError error = 5;
+    TerminalReasonBody reason = 6;
+  }
+}
+
+// A graph node. `db` is exactly 16 network-order bytes of the database UUID; `id` is the node id.
+message Node {
+  bytes db = 1;
+  uint64 id = 2;
+  repeated string labels = 3;
+  repeated MapEntry properties = 4;
+}
+
+// A graph edge. `db` is exactly 16 network-order UUID bytes; `src`/`dst` are node endpoints.
+message Edge {
+  bytes db = 1;
+  uint64 id = 2;
+  string type = 3;
+  uint64 src = 4;
+  uint64 dst = 5;
+  repeated MapEntry properties = 6;
+}
+
+// A path. `db` is exactly 16 network-order UUID bytes; decode verifies `edges.len() + 1 ==
+// nodes.len()`.
+message Path {
+  bytes db = 1;
+  repeated uint64 nodes = 2;
+  repeated uint64 edges = 3;
+}
+
+// ============================================================================================
+// Run streaming: one Header, zero or more Rows, then exactly one Terminal (a clean, sanitized-error,
+// or reason-tagged completion -- Stage S3a, sub-slice S3a-a, Story 6a activation); a non-read result
+// is a single terminal RowBatch carrying WriteResult / DdlResult / PlanDocument / Committed.
+// ============================================================================================
+
+message RowBatch {
+  uint32 format_version = 1;
+  // Present on non-read terminal records; read terminals use TerminalEnvelope.handle.
+  QueryHandle handle = 9;
+  oneof body {
+    RunHeader header = 2;
+    Rows rows = 3;
+    TerminalEnvelope terminal = 4;
+    WriteResult write_result = 5;
+    DdlResult ddl_result = 6;
+    PlanDocument plan = 7;
+    Committed committed = 8;
+  }
+}
+
+// The first Run record: the ordered column names.
+message RunHeader {
+  repeated string columns = 1;
+}
+
+// One result row, aligned to the header columns.
+message Row {
+  repeated Value values = 1;
+}
+
+// A bounded chunk of result rows.
+message Rows {
+  repeated Row rows = 1;
+}
+
+// A write's terminal tabular result (a write may still RETURN rows).
+message WriteResult {
+  repeated string columns = 1;
+  repeated Row rows = 2;
+  uint64 rows_returned = 3;
+}
+
+// The asynchronous index-DDL registration result.
+message DdlResult {
+  uint32 job_id = 1;
+  uint32 index_id = 2;
+  uint32 generation = 3;
+  IndexJobState state = 4;
+}
+
+// The durable index-job lifecycle state. `UNSPECIFIED` (0) is rejected.
+enum IndexJobState {
+  INDEX_JOB_STATE_UNSPECIFIED = 0;
+  INDEX_JOB_STATE_BUILDING = 1;
+  INDEX_JOB_STATE_ONLINE = 2;
+  INDEX_JOB_STATE_FAILED = 3;
+  INDEX_JOB_STATE_CANCELLED = 4;
+  INDEX_JOB_STATE_DROPPING = 5;
+  INDEX_JOB_STATE_REMOVED = 6;
+}
+
+// A payload-free acknowledgement that a mutation durably committed but its detailed result could not
+// be delivered (ADR-037 commit-truthfulness). A client must never treat this as a failure.
+message Committed {}
+
+// ============================================================================================
+// Plan documents (EXPLAIN / PROFILE)
+// ============================================================================================
+
+message PlanDocument {
+  repeated PlanNode segments = 1;
+}
+
+message PlanNode {
+  uint64 id = 1;
+  string name = 2;
+  repeated PlanArg args = 3;
+  repeated PlanNode children = 4;
+  PlanProfile profile = 5;
+}
+
+message PlanArg {
+  string name = 1;
+  string value = 2;
+}
+
+// PROFILE counters. `time_coarse` is a canonical decimal total-nanoseconds string because the core
+// duration can exceed a `uint64` of nanoseconds.
+message PlanProfile {
+  uint64 rows = 1;
+  uint64 work = 2;
+  string time_coarse = 3;
+}
+
+// ============================================================================================
+// Admin responses
+// ============================================================================================
+
+message SchemaResponse {
+  uint32 format_version = 1;
+  repeated string labels = 2;
+  repeated string relationship_types = 3;
+  repeated string property_keys = 4;
+}
+
+message HealthResponse {
+  uint32 format_version = 1;
+  ServiceState state = 2;
+  uint64 active_reads = 3;
+  uint64 active_writes = 4;
+  uint64 read_queue_depth = 5;
+  uint64 reserved_bytes = 6;
+  uint64 scheduler_id = 7;
+  uint64 config_fingerprint = 8;
+  // Stage S3a-d: the server-owned, bounded capability snapshot. The six V2 baseline facts are live;
+  // R14 (S4b) may add data entries later without changing this message or field.
+  CapabilityAdvertisement capabilities = 9;
+}
+
+// The service lifecycle state. `UNSPECIFIED` (0) is rejected.
+enum ServiceState {
+  SERVICE_STATE_UNSPECIFIED = 0;
+  SERVICE_STATE_RUNNING = 1;
+  SERVICE_STATE_DRAINING = 2;
+  SERVICE_STATE_STOPPING = 3;
+  SERVICE_STATE_STOPPED = 4;
+  SERVICE_STATE_FAILED = 5;
+}
+
+// ============================================================================================
+// Errors (carried in a `tonic::Status` details payload, never a clean EOF or a partial success)
+// ============================================================================================
+
+message ErrorDetail {
+  uint32 format_version = 1;
+  ErrorCode code = 2;
+  string message = 3;
+  PlanDocument partial_plan = 4;
+}
+
+// The stable, nonzero protobuf error code. `UNSPECIFIED` (0) is never emitted and is rejected on
+// decode. Values 1..=39 mirror `grax_core::ErrorCode` in declaration order.
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_SYNTAX_ERROR = 1;
+  ERROR_CODE_UNSUPPORTED_STATEMENT = 2;
+  ERROR_CODE_UNSUPPORTED_VERSION = 3;
+  ERROR_CODE_RESOURCE_LIMIT = 4;
+  ERROR_CODE_UNDEFINED_VARIABLE = 5;
+  ERROR_CODE_UNKNOWN_FUNCTION = 6;
+  ERROR_CODE_INVALID_QUERY = 7;
+  ERROR_CODE_UNKNOWN_PARAMETER = 8;
+  ERROR_CODE_INVALID_ARGUMENT = 9;
+  ERROR_CODE_TYPE_ERROR = 10;
+  ERROR_CODE_DDL_REQUIRES_AUTO_COMMIT = 11;
+  ERROR_CODE_REQUEST_TOO_LARGE = 12;
+  ERROR_CODE_WRITE_TOO_LARGE = 13;
+  ERROR_CODE_ARITHMETIC_OVERFLOW = 14;
+  ERROR_CODE_CAPACITY_ERROR = 15;
+  ERROR_CODE_CANCELLED = 16;
+  ERROR_CODE_DEADLINE_EXCEEDED = 17;
+  ERROR_CODE_BUSY = 18;
+  ERROR_CODE_DATABASE_BUSY = 19;
+  ERROR_CODE_SCHEDULER_ALREADY_RUNNING = 20;
+  ERROR_CODE_SCHEDULER_PANICKED = 21;
+  ERROR_CODE_ALREADY_SERVING = 22;
+  ERROR_CODE_INVALID_CONFIGURATION = 23;
+  ERROR_CODE_UNSUPPORTED_FILE = 24;
+  ERROR_CODE_MIGRATION_REQUIRED = 25;
+  ERROR_CODE_IO_ERROR = 26;
+  ERROR_CODE_CODEC_ERROR = 27;
+  ERROR_CODE_CORRUPTION = 28;
+  ERROR_CODE_NODE_NOT_FOUND = 29;
+  ERROR_CODE_EDGE_NOT_FOUND = 30;
+  ERROR_CODE_MISSING_ENDPOINT = 31;
+  ERROR_CODE_NODE_HAS_EDGES = 32;
+  ERROR_CODE_INDEX_ENCODING_ERROR = 33;
+  ERROR_CODE_INDEX_ALREADY_EXISTS = 34;
+  ERROR_CODE_INDEX_NOT_FOUND = 35;
+  ERROR_CODE_INDEX_JOB_NOT_FOUND = 36;
+  ERROR_CODE_INTERNAL_ERROR = 37;
+  ERROR_CODE_RESPONSE_BUFFER_OVERFLOW = 38;
+  ERROR_CODE_SCHEDULER_STOPPED = 39;
+}
+
+// ============================================================================================
+// Service
+// ============================================================================================
+
+service Grax {
+  // Execute one statement; a read streams RowBatch records, a non-read returns one terminal batch.
+  rpc Run(RunRequest) returns (stream RowBatch);
+  // Return the governed native schema lists.
+  rpc Schema(AdminRequest) returns (SchemaResponse);
+  // Return the shared live service state and counters.
+  rpc Health(AdminRequest) returns (HealthResponse);
+  // Cancel one owner-controlled query; this is control, never a DDL operation.
+  rpc Cancel(CancelRequest) returns (CancelResponse);
+}

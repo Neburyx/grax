@@ -1,0 +1,7533 @@
+//! The durable `Database`: create/open (persisted UUID + `commit_seq`, reopen-preserved), and the
+//! minimal **Mutation Coordinator** — every write applies the record + B (out/in adjacency) + E
+//! (endpoint pairs) + label-index + degree counters + the candidate `commit_seq` in **one** durable
+//! commit (ADR-036/052). Durability = `Immediate` (fsync on commit).
+//!
+//! P1 slice 1: create/open + node/edge create + reads. Full CRUD and topology land in later slices.
+
+use crate::catalog::{DictCache, DictKind, StoreCatalog};
+use crate::gate::{WriteGate, WriterClass};
+use crate::kv::batch::{MutationBatch, SelectedMutationBatch};
+use crate::kv::codec::{Codec, CodecError, DecodedValue, LogicalValue};
+use crate::kv::family::CfId;
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::fault::FaultPlan;
+use crate::kv::lifecycle::{
+    database_physical_bytes, DatabaseLifecycle, MaintenanceOutcome, MeasurementAvailability,
+    SelectedDatabaseLifecycle,
+};
+use crate::kv::owner::{
+    DatabaseOwner, InitializationSession, SelectedDatabaseOwner, SelectedInitializationSession,
+    SelectedSnapshot,
+};
+use crate::kv::point::{PointRead, ValueGuard};
+use crate::kv::traversal::{
+    BorrowingCursor, BorrowingTraversal, OwnedTraversal, SnapshotDiagnostics, SnapshotTraversal,
+    TraversalBound, TraversalBounds, TraversalEntry,
+};
+use crate::kv::write::{SelectedWriteSession, WriteSession};
+use crate::lock::{DatabaseAdmission, PathLock};
+use crate::order_key;
+use crate::prop_index::{
+    CatalogRow, Generation, IndexId, IndexJobId, IndexRegistration, IndexState, JobKind, JobRecord,
+    JobStatus,
+};
+use crate::read::IndexJobRead;
+use crate::record::{decode, encode, EdgeRecord, NodeRecord};
+use crate::registry::{TxnKind, TxnRegistry};
+use crate::scheduler::SchedulerShared;
+use crate::tables::*;
+use crate::{LocalRead, SnapshotRead, StorageError, TopologyReadProduct};
+use grax_core::{
+    CancellationToken, DatabaseId, Deadline, EdgeId, EdgeSnapshot, LabelId, MemoryGovernor,
+    MemoryOwner, NodeId, NodeSnapshot, PropKeyId, RelTypeId, Reservation, Value,
+};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+type PropMap = BTreeMap<grax_core::PropKeyId, Value>;
+
+/// Per-component **logical** byte breakdown of the B+E storage schema (space-gate seam). "Logical" =
+/// the minimal key+value bytes the schema must store; the on-disk file size ÷ [`Self::logical_total`]
+/// is the space amplification (the selected backend's physical storage overhead sits on top and is
+/// not part of this report). The `e_pair_index` field isolates the additive cost of the E
+/// endpoint-pair index (the layout choice that trades space for `edges_between` speed, ADR-057).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct SpaceReport {
+    pub node_records: u64,
+    pub edge_records: u64,
+    /// Base adjacency B: `out_adj` + `in_adj` (neighbor id in value).
+    pub b_adjacency: u64,
+    /// Endpoint-pair index E: `out_pair` (both directions -- see `TopologyReadProduct::pair`).
+    pub e_pair_index: u64,
+    /// `degree` + `self_loop_degree`.
+    pub degree_counters: u64,
+    pub label_index: u64,
+    /// `stat_*` cardinality counters + `meta` scalars.
+    pub stats_meta: u64,
+    /// `prop_index` (P3 scope item 7's "index write-amplification" gate): every physical entry's
+    /// full key length (`k_gen`'s 8-byte prefix + the encoded `OrderKey` + the trailing 8-byte
+    /// `NodeId`) across every generation currently on disk, `Online` or not — the value type is
+    /// `()`, so the key length is the entire logical cost. Isolated from the B+E fields above since
+    /// it scales with indexed properties, not with the base graph.
+    pub prop_index: u64,
+}
+
+/// Storage-neutral physical, logical, and backend-provided lifecycle measurements.
+///
+/// `physical_bytes` is an observational filesystem value. `logical` and the backend-provided
+/// fields share one counted MVCC snapshot. Unsupported backend metrics are explicit and remain
+/// distinct from both a real zero and an attempted measurement error.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct LifecycleMeasurements {
+    pub physical_bytes: u64,
+    pub logical: SpaceReport,
+    pub backend_stored_bytes: MeasurementAvailability<u64>,
+    pub backend_live_bytes: MeasurementAvailability<u64>,
+    pub wal_bytes: MeasurementAvailability<u64>,
+    pub store_file_count: MeasurementAvailability<u64>,
+}
+
+impl SpaceReport {
+    pub fn logical_total(&self) -> u64 {
+        self.node_records
+            + self.edge_records
+            + self.b_adjacency
+            + self.e_pair_index
+            + self.degree_counters
+            + self.label_index
+            + self.stats_meta
+            + self.prop_index
+    }
+}
+
+fn io<E: std::fmt::Display>(e: E) -> StorageError {
+    StorageError::Io(e.to_string())
+}
+
+/// Bounded-write caps for one explicit `WriteTxn` (durability.md §5, ADR-052). Mutation count and
+/// byte estimates are **deterministic logical admission measures** — not a promise about the
+/// selected backend's physical bytes. Provisional defaults match `spec/durability.md` §8;
+/// configurable per [`Database::create_with_limits`]/[`Database::open_with_limits`].
+#[derive(Clone, Copy, Debug)]
+pub struct WriteLimits {
+    pub max_write_mutations: u64,
+    pub max_write_bytes: u64,
+    pub max_detach_relationships: u64,
+    /// Bounds concurrent open read snapshots across embedded and server use (durability.md §5).
+    pub max_open_read_txns: u64,
+    /// Bounds queued **foreground** writers on the shared write lane (durability.md §5, ADR-025); one
+    /// additional slot is always reserved for internal maintenance. A writer that acquires
+    /// immediately consumes no slot. Exceeding this returns typed [`StorageError::Busy`]. Provisional
+    /// default `1_024` (`spec/durability.md` §8).
+    pub max_write_waiters: usize,
+    /// Bounds durable `index_jobs` history (P3 scope item 6, ADR-060): once more than this many
+    /// **terminal** (`Online`/`Failed`/`Cancelled`/`Removed`) rows exist, [`Database::prune_index_job_history`]
+    /// deletes the oldest excess by `IndexJobId` (allocation order == chronological order). Active
+    /// (`Building`/`Dropping`) rows are never counted against this bound and never pruned,
+    /// regardless of how old they are relative to newer terminal rows.
+    pub max_index_job_history: u32,
+}
+
+impl Default for WriteLimits {
+    fn default() -> Self {
+        WriteLimits {
+            max_write_mutations: 1_000_000,
+            max_write_bytes: 268_435_456, // 256 MiB
+            max_detach_relationships: 100_000,
+            max_open_read_txns: 1_024,
+            max_write_waiters: 1_024,
+            max_index_job_history: 1_000,
+        }
+    }
+}
+
+/// Why a `WriteTxn` became rollback-only. Carries what [`WriteTxn::check_not_poisoned`]/`commit()`
+/// need to reconstruct the exact original [`StorageError`] on every subsequent call, rather than
+/// collapsing every poison cause into one hardcoded variant. `pub(crate)` (not merely private) so
+/// [`crate::read::LocalRead`] can recognize the two counter-related reasons and reproduce their
+/// exact error via [`Self::into_error`] (RDB-R-BR05) — a structurally-written-but-counter-
+/// incomplete transaction must stay permanently unreadable, not only uncommittable.
+#[derive(Clone)]
+pub(crate) enum PoisonReason {
+    WriteTooLarge(String),
+    IndexEncoding {
+        label: LabelId,
+        prop: PropKeyId,
+        node: NodeId,
+        reason: String,
+    },
+    /// A single coalesced counter bump (`EdgeCounterAccumulator::bump_*`) hit a checked-add
+    /// overflow — either mid-`create_edge` (that edge's structural writes already landed) or during
+    /// `Batch`'s deferred flush at the end of `ingest()`. `Batch`'s `Drop` impl also sets this
+    /// reason if the flush never ran to completion at all (the `ingest` closure unwound before
+    /// reaching it). Either way, some of the batch's edges may already be applied in the
+    /// uncommitted write transaction without their counters having landed — the same "poison,
+    /// don't roll back the call's own writes, let `commit()` refuse" contract every other poison
+    /// reason uses.
+    CounterFlushFailed(&'static str),
+    /// A coalesced counter bump's governed-memory reservation was refused mid-`create_edge`, after
+    /// that edge's structural writes (record + adjacency) already landed in the uncommitted write
+    /// transaction. Unlike `MissingEndpoint` (refused before any structural write for that edge,
+    /// safely ordinary/retryable), there is no safe non-poisoning outcome here: the edge
+    /// structurally exists but its counter contribution may be partial.
+    CounterResourceFailed(grax_core::ResourceLimit),
+}
+
+impl PoisonReason {
+    pub(crate) fn into_error(self) -> StorageError {
+        match self {
+            PoisonReason::WriteTooLarge(reason) => StorageError::WriteTooLarge { reason },
+            PoisonReason::IndexEncoding {
+                label,
+                prop,
+                node,
+                reason,
+            } => StorageError::IndexEncodingError {
+                label,
+                prop,
+                node,
+                reason,
+            },
+            PoisonReason::CounterFlushFailed(name) => StorageError::CounterOverflow(name),
+            PoisonReason::CounterResourceFailed(limit) => StorageError::Resource(limit),
+        }
+    }
+}
+
+/// The deterministic logical cost of a coordinator operation: table writes (inserts/removes) and
+/// an estimate of the encoded key/value bytes touched. Tallied by the `apply_*` functions from
+/// what they actually write (record lengths are real encoded sizes; adjacency/pair/degree/label
+/// entries use their fixed key/value byte widths from `tables.rs`).
+#[derive(Clone, Copy, Default)]
+struct WriteCost {
+    mutations: u64,
+    bytes: u64,
+    /// Set when this write creates new **index-scheduler** work that a background scheduler should
+    /// pick up (Slice 02): a `CREATE`/`DROP INDEX` registration, or a normal mutation that transitions
+    /// a `Building` generation to `Failed` (needs asynchronous cleanup). Propagated up via `merge` and,
+    /// once the write commits, published as a post-commit wake (`WriteTxn::commit`). This is the
+    /// "resumable work" wake the periodic scan would otherwise be the sole source of.
+    scheduler_work: bool,
+}
+
+impl WriteCost {
+    fn add(&mut self, mutations: u64, bytes: u64) {
+        self.mutations += mutations;
+        self.bytes += bytes;
+    }
+    fn merge(&mut self, other: WriteCost) {
+        self.mutations += other.mutations;
+        self.bytes += other.bytes;
+        self.scheduler_work |= other.scheduler_work;
+    }
+}
+
+/// Post-commit effects produced by a successful `commit()` — **never** part of the atomic
+/// transaction itself (ADR-036: a cache mutation cannot be made atomic with the durable commit; it
+/// happens strictly after `commit()` resolves and can never turn that `Ok` into an `Err`). P1
+/// ships `NoopEffectsSink`; P7's topology cache is the real consumer (ADR-061).
+///
+/// Conservative by design: some entries here may be unnecessary invalidations (e.g. a brand-new
+/// node has nothing cached yet to invalidate) and coarse-grained for multi-edge operations (e.g.
+/// `detach_delete` reports only the detached node, not every former neighbor) — the precise
+/// invalidation contract is P7's to design against its actual cache data structure; P1 only proves
+/// the seam delivers *at least* the touched keys, in commit order, with the writer permit still
+/// held through delivery.
+#[derive(Debug, Clone, Default)]
+pub struct CommitEffects {
+    pub commit_seq: u64,
+    /// Nodes whose topology (adjacency/degree) or record changed in this commit.
+    pub topology_keys: Vec<NodeId>,
+    /// Labels added/removed anywhere in this commit (label-scan cache invalidation).
+    pub label_ids: Vec<LabelId>,
+}
+
+/// Consumes post-commit effects (`grax-storage` calls this once per successful `commit()`, while
+/// the `WriteGate` permit is still held).
+pub trait EffectsSink: Send + Sync {
+    fn consume(&self, effects: CommitEffects);
+}
+
+/// The P1 stub consumer: discards everything. P7 implements the real cache-invalidation sink.
+pub struct NoopEffectsSink;
+impl EffectsSink for NoopEffectsSink {
+    fn consume(&self, _effects: CommitEffects) {}
+}
+
+#[derive(Default)]
+struct CommitEffectsAccum {
+    topology_keys: Vec<NodeId>,
+    label_ids: Vec<LabelId>,
+}
+
+/// Fixed budget for the shared, bounded, non-authoritative dictionary read cache (ADR-041). The
+/// only other fixed floor besides `store_cache` for now — more accrete as later slices add
+/// reservations (write-staging buffers, detach-preflight staging, etc.).
+const DICT_CACHE_BUDGET_BYTES: usize = 1 << 20; // 1 MiB
+
+/// Two-knob memory configuration (ADR-070), set at open alongside [`WriteLimits`].
+///
+/// The selected adapter uses **buffered file I/O** (`std::fs::File`, no `O_DIRECT`; mmap removed in
+/// 0.14.0, ADR-055) — it does not bypass the OS page cache, so `store_cache` is a **second cache layered on
+/// top of the OS page cache** (double-caching). Consequently a large `store_cache` is *not* a
+/// performance win: it starves the OS page cache (the shared, reclaimable cache that actually
+/// holds the file) of RAM and double-stores pages. The performant, scalable posture is a modest
+/// `store_cache` and leaving the bulk of RAM to the OS page cache; the real perf/scale levers are
+/// physical-RAM provisioning (→ OS-cache hit rate), the concurrency budget, and the P7 topology
+/// cache — not this knob. Raise it only if profiling shows a store-cache miss (not an OS-cache miss)
+/// is the bottleneck.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryConfig {
+    /// The per-`Database` engine-owned RSS budget (HF-5) — the primary knob, enforced by the
+    /// [`grax_core::MemoryGovernor`].
+    pub total_ceiling: usize,
+    /// The selected store's user-space block-cache size — a fixed line item in the budget.
+    /// Kept modest by design (see the struct-level caveat above).
+    pub store_cache: usize,
+}
+
+impl MemoryConfig {
+    /// Provisional defaults (P0B-tuned).
+    pub const DEFAULT_TOTAL_CEILING: usize = 1 << 30; // 1 GiB
+    pub const DEFAULT_STORE_CACHE: usize = 256 << 20; // 256 MiB
+
+    /// A caller-chosen ceiling with `store_cache` defaulted to a quarter of it — never auto-grabbing
+    /// more than the caller's own chosen ceiling (ADR-070: "never auto-grab a fraction of host
+    /// RAM"). Matches [`MemoryConfig::default`] exactly at the default ceiling (1 GiB / 4 = 256
+    /// MiB).
+    pub fn with_ceiling(total_ceiling: usize) -> Self {
+        MemoryConfig {
+            total_ceiling,
+            store_cache: total_ceiling / 4,
+        }
+    }
+
+    /// Validate the two-knob budget against its fixed floors (ADR-070: "reject before serving").
+    /// P5's `ServerConfig` layers the `max_read_concurrency`-covering guard on top of this.
+    fn validate(&self) -> Result<(), StorageError> {
+        let floors = self.store_cache.saturating_add(DICT_CACHE_BUDGET_BYTES);
+        if floors > self.total_ceiling {
+            return Err(StorageError::MemoryConfigInvalid {
+                reason: format!(
+                    "store_cache ({}) + fixed floors ({}) = {} exceeds total_ceiling ({})",
+                    self.store_cache, DICT_CACHE_BUDGET_BYTES, floors, self.total_ceiling
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        MemoryConfig {
+            total_ceiling: Self::DEFAULT_TOTAL_CEILING,
+            store_cache: Self::DEFAULT_STORE_CACHE,
+        }
+    }
+}
+
+/// A durable Grax database over the selected storage engine (single writer / many snapshot
+/// readers): a cheap, cloneable handle over one shared database core (Phase 5 Slice 01,
+/// ADR-002/018/043/045). Cloning does **not** reopen the backend, reacquire the path lock, or create
+/// another governor/cache/registry/UUID — every clone shares the one `DatabaseInner` via `Arc`.
+/// The backend and path lock stay alive until the last `Database` clone **and** the last live
+/// [`SnapshotLease`] are gone, so a read snapshot can safely outlive the handle it was opened from.
+/// Independent `open`/`create` calls against the live path still return `DatabaseBusy` (the `Arc`
+/// holds the single [`PathLock`]).
+#[derive(Clone)]
+pub struct Database {
+    core: Arc<DatabaseInner>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+enum MaintenanceTerminalForTest {
+    Success,
+    Error,
+    Panic,
+}
+
+/// Test-only barrier that blocks *inside* an in-flight index-job segment (Slice 02 review): once
+/// armed, the next segment to reach `run_index_job_segment` records an arrival and blocks until
+/// released. Lets a test deterministically hold the scheduler worker inside a real segment — to
+/// prove `join()` is a true barrier and that a shutdown requested mid-segment finishes that segment
+/// but starts no next one. Always compiled so cross-crate tests can use the `_for_test` methods.
+#[derive(Default)]
+struct SegGateState {
+    armed: bool,
+    arrivals: u64,
+}
+
+struct SegmentGate {
+    state: Mutex<SegGateState>,
+    cv: std::sync::Condvar,
+}
+
+impl SegmentGate {
+    fn new() -> Self {
+        SegmentGate {
+            state: Mutex::new(SegGateState::default()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+    fn arm(&self) {
+        self.state.lock().unwrap().armed = true;
+    }
+    fn arrivals(&self) -> u64 {
+        self.state.lock().unwrap().arrivals
+    }
+    fn release(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.armed = false;
+        self.cv.notify_all();
+    }
+    /// If armed, record one arrival (waking any observer) and block until released.
+    fn wait_if_armed(&self) {
+        let mut st = self.state.lock().unwrap();
+        if st.armed {
+            st.arrivals += 1;
+            self.cv.notify_all();
+            while st.armed {
+                st = self.cv.wait(st).unwrap();
+            }
+        }
+    }
+}
+
+/// The shared, reference-counted database core. Owns the selected backend, the persisted lineage
+/// UUID, the canonical path lock, the memory governor + its fixed store-cache reservation, the
+/// dictionary cache, the write gate, the bounded-write limits, the effects sink, and the transaction
+/// registry. Held alive by every [`Database`] clone and every live [`SnapshotLease`]; dropping the
+/// last of either drops this and releases the backend + path lock. **Crate-private** (Slice 01
+/// review): the selected backend and shared implementation core are never public, and `Database`
+/// deliberately does not `Deref` to it — its methods reach state explicitly through
+/// `self.core.<field>`.
+struct DatabaseInner {
+    owner: SelectedDatabaseOwner,
+    uuid: DatabaseId,
+    /// Canonical target identity retained from create/open admission for lifecycle observation.
+    /// This permits a database admitted through a platform alias such as macOS `/var` to measure
+    /// itself without weakening the public measurement API's refusal to traverse caller aliases.
+    path: PathBuf,
+    gate: WriteGate,
+    governor: MemoryGovernor,
+    /// Fixed store-cache reservation held for the database lifetime (ADR-058/HF-5).
+    _cache_reservation: Reservation,
+    /// Shared, bounded, non-authoritative dictionary read cache (ADR-041).
+    dict: DictCache,
+    /// Bounded-write caps applied to every explicit `WriteTxn` (durability.md §5).
+    limits: WriteLimits,
+    /// Post-commit effects consumer (ADR-036/048/061). `NoopEffectsSink` in P1; P7's cache is the
+    /// real consumer.
+    effects_sink: Box<dyn EffectsSink>,
+    /// Process-global advisory lock on this database's canonical path (durability.md §4);
+    /// released only when the last clone and last snapshot lease are gone.
+    _path_lock: PathLock,
+    /// Open read/write handle registry (phase-1 items 6/11): kind/start-time/`commit_seq`,
+    /// unregistered on handle drop; bounds concurrent reads via `max_open_read_txns`.
+    txn_registry: TxnRegistry,
+    /// Non-owning index-scheduler registration + singleton claim (Slice 02, ADR-060). `Some(weak)`
+    /// with a live target means exactly one scheduler is active for this backend; a second
+    /// [`Database::try_register_scheduler`] is refused. The `Weak` is the post-commit DDL wake target
+    /// (upgraded and notified after a successful `create_index`/`drop_index` commit). It never owns
+    /// the scheduler, so the facade→scheduler→`Arc<Database>`→core graph cannot cycle.
+    scheduler_hook: Mutex<Option<Weak<SchedulerShared>>>,
+    /// Count of post-commit scheduler wakes published (Slice 02 observability): incremented once per
+    /// committed txn that created scheduler work (a `create_index`/`drop_index` registration, or a
+    /// foreground mutation that transitioned a building generation to `Failed`). A failed or
+    /// rolled-back txn never reaches the publish point, so it never increments this.
+    post_commit_wakes: AtomicU64,
+    /// In-segment barrier for deterministic cross-crate tests (always present; `_for_test` naming
+    /// signals test-only use). Unused in production paths.
+    seg_gate: SegmentGate,
+    /// Test-only fault hook (Slice 03): when set, the next `begin_write_with_permit` fails at the
+    /// store `begin_write` step *after* the write permit is already acquired, to prove that failure
+    /// releases the permit and all accounting. Absent from production/dependency builds.
+    #[cfg(test)]
+    fail_store_begin_write: AtomicBool,
+}
+
+impl DatabaseInner {
+    /// Publish a post-commit scheduler wake, strictly after a successful `commit()` (Slice 02): count
+    /// it, then — if a scheduler is live — upgrade the non-owning `Weak` and nudge it to re-scan. The
+    /// count advances even when no scheduler is registered, so durable work is still discoverable via
+    /// a later startup scan; the notify is best-effort (an expired `Weak` is a dropped scheduler,
+    /// whose own startup/periodic scan will find the work). Never owns the scheduler, so it cannot
+    /// keep a shut-down worker alive.
+    fn publish_scheduler_wake(&self) {
+        let wake_id = self.post_commit_wakes.fetch_add(1, Ordering::AcqRel) + 1;
+        let hook = self.scheduler_hook.lock().unwrap();
+        if let Some(weak) = hook.as_ref() {
+            if let Some(shared) = weak.upgrade() {
+                shared.notify_post_commit_wake(wake_id);
+            }
+        }
+    }
+}
+
+impl Database {
+    /// Create a new database, generating and persisting a fresh lineage UUID.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::create_with_limits(path, WriteLimits::default())
+    }
+
+    /// Create with explicit bounded-write caps (see [`WriteLimits`]).
+    pub fn create_with_limits(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+    ) -> Result<Self, StorageError> {
+        Self::create_with_limits_and_sink(path, limits, Box::new(NoopEffectsSink))
+    }
+
+    /// Create with explicit bounded-write caps **and** a post-commit effects consumer (test/P7
+    /// seam; see [`EffectsSink`]).
+    pub fn create_with_limits_and_sink(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+        effects_sink: Box<dyn EffectsSink>,
+    ) -> Result<Self, StorageError> {
+        Self::create_with_config(path, limits, MemoryConfig::default(), effects_sink)
+    }
+
+    /// Create with explicit bounded-write caps, an explicit [`MemoryConfig`] (ADR-070), **and** a
+    /// post-commit effects consumer. The most general constructor; rejects an invalid
+    /// `MemoryConfig` with [`StorageError::MemoryConfigInvalid`] before touching the filesystem.
+    pub fn create_with_config(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        effects_sink: Box<dyn EffectsSink>,
+    ) -> Result<Self, StorageError> {
+        memory.validate()?;
+        let path = path.as_ref().to_path_buf();
+        let target = SelectedDatabaseLifecycle::resolve_target(&path)?;
+        let admission = DatabaseAdmission::acquire(target)?;
+        SelectedDatabaseLifecycle::validate_create(admission.target())?;
+        let owner = SelectedDatabaseOwner::create(admission.target(), memory.store_cache)?;
+        let uuid = DatabaseId(random_u128()?);
+        initialize_fresh_database(&owner, uuid)?;
+        let path = admission.target().lock_identity().to_path_buf();
+        let path_lock = admission.into_path_lock();
+
+        Self::assemble(owner, uuid, path, limits, memory, effects_sink, path_lock)
+    }
+
+    /// **Test/fault-injection seam** (Phase R Slice 6): create a fresh database whose commits can be
+    /// armed to fail via a backend-neutral [`FaultPlan`], with no caller-supplied backend type.
+    /// Otherwise identical to [`Database::create`] (default limits/memory/`NoopEffectsSink`).
+    /// Portable -- see `kv::redb::fault::RedbFaultBackend`. Gated by the non-default
+    /// `fault-injection` feature (or `cfg(test)`): this is test-only surface, not part of the
+    /// ordinary product build.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn create_with_fault_plan_for_test(
+        path: impl AsRef<Path>,
+        plan: FaultPlan,
+    ) -> Result<Self, StorageError> {
+        let memory = MemoryConfig::default();
+        memory.validate()?;
+        let path = path.as_ref().to_path_buf();
+        let target = SelectedDatabaseLifecycle::resolve_target(&path)?;
+        let admission = DatabaseAdmission::acquire(target)?;
+        SelectedDatabaseLifecycle::validate_create(admission.target())?;
+        let owner = SelectedDatabaseOwner::create_with_fault_plan_for_test(
+            admission.target().lock_identity(),
+            memory.store_cache,
+            plan,
+        )?;
+        let uuid = DatabaseId(random_u128()?);
+        initialize_fresh_database(&owner, uuid)?;
+        let path = admission.target().lock_identity().to_path_buf();
+        let path_lock = admission.into_path_lock();
+
+        Self::assemble(
+            owner,
+            uuid,
+            path,
+            WriteLimits::default(),
+            memory,
+            Box::new(NoopEffectsSink),
+            path_lock,
+        )
+    }
+
+    /// **Test seam** (crash & disk-full gates): assert the base-storage cross-table invariants that
+    /// a torn/partial write or a drifted counter would violate. All hold by construction because
+    /// the Mutation Coordinator writes every table in **one** durable commit (ADR-036), so this must
+    /// stay `Ok` across any crash/rollback. Returns [`StorageError::Corrupt`] on any mismatch.
+    #[doc(hidden)]
+    pub fn verify_consistency_for_test(&self) -> Result<(), StorageError> {
+        let snapshot = self.snapshot_read()?;
+        let lease = snapshot.lease();
+        let edges = lease.entry_count(CfId::Edges)?;
+        let nodes = lease.entry_count(CfId::Nodes)?;
+        let stored_nodes = crate::read::meta_u64(lease, M_NODE_COUNT)?;
+        let stored_edges = crate::read::meta_u64(lease, M_EDGE_COUNT)?;
+
+        let check = |name: &str, a: u64, b: u64| -> Result<(), StorageError> {
+            if a == b {
+                Ok(())
+            } else {
+                Err(StorageError::Corrupt(format!(
+                    "consistency: {name} ({a}) != expected ({b})"
+                )))
+            }
+        };
+        // stored count == actual record count
+        check("node_count vs NODES.len", stored_nodes, nodes)?;
+        check("edge_count vs EDGES.len", stored_edges, edges)?;
+        // every edge has exactly its three adjacency entries (B out/in + one E pair) — no torn create
+        check(
+            "out_adj.len vs edges",
+            lease.entry_count(CfId::OutAdj)?,
+            edges,
+        )?;
+        check(
+            "in_adj.len vs edges",
+            lease.entry_count(CfId::InAdj)?,
+            edges,
+        )?;
+        check(
+            "out_pair.len vs edges",
+            lease.entry_count(CfId::OutPair)?,
+            edges,
+        )?;
+        // degree counters: every edge contributes one out-degree and one in-degree
+        let degree_sum = |dir: u8| -> Result<u64, StorageError> {
+            let mut cursor = lease.traverse(CfId::Degree, TraversalBounds::UNBOUNDED)?;
+            let mut sum = 0u64;
+            while let Some(entry) = cursor.next_entry()? {
+                if entry.key()[8] == dir {
+                    let value: [u8; 8] = entry
+                        .value()
+                        .try_into()
+                        .map_err(|_| StorageError::Codec("degree value not 8 bytes".to_owned()))?;
+                    sum = sum
+                        .checked_add(u64::from_be_bytes(value))
+                        .ok_or(StorageError::CounterOverflow("degree_sum"))?;
+                }
+            }
+            Ok(sum)
+        };
+        check("out-degree sum vs edges", degree_sum(0)?, edges)?;
+        check("in-degree sum vs edges", degree_sum(1)?, edges)?;
+        // reltype counts sum to the edge total
+        let mut rc_sum = 0u64;
+        let mut cursor = lease.traverse(CfId::StatReltypeCount, TraversalBounds::UNBOUNDED)?;
+        while let Some(entry) = cursor.next_entry()? {
+            let value: [u8; 8] = entry.value().try_into().map_err(|_| {
+                StorageError::Codec("stat_reltype_count value not 8 bytes".to_owned())
+            })?;
+            rc_sum = rc_sum
+                .checked_add(u64::from_be_bytes(value))
+                .ok_or(StorageError::CounterOverflow("reltype_sum"))?;
+        }
+        check("reltype_count sum vs edges", rc_sum, edges)?;
+        Ok(())
+    }
+
+    /// **Test seam** (recovery gate): overwrite the persisted schema version so a subsequent
+    /// [`Database::open`] exercises the [`StorageError::MigrationRequired`] path. Routed through the
+    /// shared gated write machinery (Slice 03): it acquires a real `WriteGate` permit like any other
+    /// writer, so this seam cannot bypass FIFO/admission/governor/cancellation with a raw backend
+    /// write.
+    #[doc(hidden)]
+    pub fn tamper_schema_version_for_test(&self, bad: u64) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        w.session().blind_put(
+            CfId::Meta,
+            LogicalValue::Utf8(M_SCHEMA_VERSION),
+            LogicalValue::Bytes(&bad.to_be_bytes()),
+        )?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// **Test seam** (space gate): reclaim free pages so the on-disk file reflects live data
+    /// (space amplification is measured **after compaction**, perf-contract §2). Runs `compact` to a
+    /// fixed point (the selected backend may need several passes).
+    #[doc(hidden)]
+    pub fn compact_for_test(&mut self) -> Result<bool, StorageError> {
+        Ok(matches!(
+            self.maintain()?,
+            MaintenanceOutcome::WorkPerformed
+        ))
+    }
+
+    /// Run bounded physical maintenance on the live selected database owner.
+    pub fn maintain(&mut self) -> Result<MaintenanceOutcome, StorageError> {
+        self.run_exclusive_maintenance_operation(DatabaseOwner::maintain)
+    }
+
+    fn run_exclusive_maintenance_operation<T>(
+        &mut self,
+        operation: impl FnOnce(&mut SelectedDatabaseOwner) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let core = Arc::get_mut(&mut self.core).ok_or_else(|| StorageError::Busy {
+            reason: "compact_for_test requires exclusive ownership (no live clones or snapshots)"
+                .to_string(),
+        })?;
+        operation(&mut core.owner)
+    }
+
+    #[cfg(test)]
+    fn run_exclusive_maintenance_terminal_for_test(
+        &mut self,
+        terminal: MaintenanceTerminalForTest,
+        observe_while_admitted: impl FnOnce(),
+    ) -> Result<(), StorageError> {
+        self.run_exclusive_maintenance_operation(|_| {
+            observe_while_admitted();
+            match terminal {
+                MaintenanceTerminalForTest::Success => Ok(()),
+                MaintenanceTerminalForTest::Error => Err(StorageError::Io(
+                    "injected maintenance terminal error".to_owned(),
+                )),
+                MaintenanceTerminalForTest::Panic => {
+                    panic!("injected maintenance terminal panic")
+                }
+            }
+        })
+    }
+
+    /// Observe physical, logical, and backend-provided lifecycle measurements.
+    pub fn lifecycle_measurements(&self) -> Result<LifecycleMeasurements, StorageError> {
+        let snapshot = self.snapshot_read()?;
+        let lease = snapshot.lease();
+        let logical = Self::logical_space_report(lease)?;
+        let backend = self.core.owner.backend_measurements(lease)?;
+        let physical_bytes = database_physical_bytes(&self.core.path)?;
+        Ok(LifecycleMeasurements {
+            physical_bytes,
+            logical,
+            backend_stored_bytes: backend.stored_bytes,
+            backend_live_bytes: backend.live_bytes,
+            wal_bytes: backend.wal_bytes,
+            store_file_count: backend.store_file_count,
+        })
+    }
+
+    /// Compatibility seam for the existing backend stored-byte diagnostic.
+    #[doc(hidden)]
+    pub fn backend_stored_bytes_for_test(&self) -> Result<u64, StorageError> {
+        match self.lifecycle_measurements()?.backend_stored_bytes {
+            MeasurementAvailability::Available(bytes) => Ok(bytes),
+            MeasurementAvailability::Unavailable => Err(StorageError::Io(
+                "selected backend did not provide stored bytes".to_owned(),
+            )),
+        }
+    }
+
+    /// Compatibility seam for the existing logical space diagnostic.
+    #[doc(hidden)]
+    pub fn space_report_for_test(&self) -> Result<SpaceReport, StorageError> {
+        Ok(self.lifecycle_measurements()?.logical)
+    }
+
+    fn logical_space_report(lease: &impl SnapshotTraversal) -> Result<SpaceReport, StorageError> {
+        // record families share the `u64 -> bytes` shape, so one closure covers both.
+        let sum_records = |family: CfId| -> Result<u64, StorageError> {
+            let mut cursor = lease.traverse(family, TraversalBounds::UNBOUNDED)?;
+            let mut total = 0u64;
+            while let Some(entry) = cursor.next_entry()? {
+                total += 8 + entry.value().len() as u64; // 8-byte key + encoded record
+            }
+            Ok(total)
+        };
+        let mut meta_bytes = 0u64;
+        let mut cursor = lease.traverse(CfId::Meta, TraversalBounds::UNBOUNDED)?;
+        while let Some(entry) = cursor.next_entry()? {
+            meta_bytes += entry.key().len() as u64 + entry.value().len() as u64;
+        }
+        // `prop_index` keys are variable-length (`k_gen`'s 8-byte prefix + the encoded `OrderKey` +
+        // an 8-byte NodeId tiebreaker); the value is `()`, so the key length is the whole cost.
+        let mut prop_index_bytes = 0u64;
+        let mut cursor = lease.traverse(CfId::PropIndex, TraversalBounds::UNBOUNDED)?;
+        while let Some(entry) = cursor.next_entry()? {
+            prop_index_bytes += entry.key().len() as u64;
+        }
+        Ok(SpaceReport {
+            node_records: sum_records(CfId::Nodes)?,
+            edge_records: sum_records(CfId::Edges)?,
+            // fixed key/value widths (tables.rs): out/in_adj 20+8, out_pair 28+0
+            b_adjacency: (lease.entry_count(CfId::OutAdj)? + lease.entry_count(CfId::InAdj)?) * 28,
+            e_pair_index: lease.entry_count(CfId::OutPair)? * 28,
+            degree_counters: lease.entry_count(CfId::Degree)? * 21
+                + lease.entry_count(CfId::SelfLoopDegree)? * 20,
+            label_index: lease.entry_count(CfId::LabelIndex)? * 12,
+            stats_meta: (lease.entry_count(CfId::StatLabelCount)?
+                + lease.entry_count(CfId::StatReltypeCount)?)
+                * 12
+                + meta_bytes,
+            prop_index: prop_index_bytes,
+        })
+    }
+
+    /// Open an existing database, restoring its UUID and `commit_seq` (reopen = same lineage).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_with_limits(path, WriteLimits::default())
+    }
+
+    /// Open with explicit bounded-write caps (see [`WriteLimits`]).
+    pub fn open_with_limits(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+    ) -> Result<Self, StorageError> {
+        Self::open_with_limits_and_sink(path, limits, Box::new(NoopEffectsSink))
+    }
+
+    /// Open with explicit bounded-write caps **and** a post-commit effects consumer.
+    pub fn open_with_limits_and_sink(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+        effects_sink: Box<dyn EffectsSink>,
+    ) -> Result<Self, StorageError> {
+        Self::open_with_config(path, limits, MemoryConfig::default(), effects_sink)
+    }
+
+    /// Open with explicit bounded-write caps, an explicit [`MemoryConfig`] (ADR-070), **and** a
+    /// post-commit effects consumer. The most general constructor; rejects an invalid
+    /// `MemoryConfig` with [`StorageError::MemoryConfigInvalid`] before touching the filesystem.
+    pub fn open_with_config(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        effects_sink: Box<dyn EffectsSink>,
+    ) -> Result<Self, StorageError> {
+        memory.validate()?;
+        let path = path.as_ref().to_path_buf();
+        let target = SelectedDatabaseLifecycle::resolve_target(&path)?;
+        let admission = DatabaseAdmission::acquire(target)?;
+        SelectedDatabaseLifecycle::validate_open(admission.target())?;
+        let owner = SelectedDatabaseOwner::open(admission.target(), memory.store_cache)?;
+        let uuid = {
+            let snapshot = owner.begin_read()?;
+            let found = crate::read::meta_u64(&snapshot, M_SCHEMA_VERSION)?;
+            if found != SCHEMA_VERSION as u64 {
+                return Err(StorageError::MigrationRequired {
+                    found,
+                    expected: SCHEMA_VERSION as u64,
+                });
+            }
+            let uuid = DatabaseId(
+                crate::read::meta_u128(&snapshot, M_UUID)?
+                    .ok_or(StorageError::Corrupt("missing uuid".into()))?,
+            );
+            for family in CfId::ALL {
+                snapshot.validate_family(family)?;
+            }
+            uuid
+        };
+        let path = admission.target().lock_identity().to_path_buf();
+        let path_lock = admission.into_path_lock();
+        Self::assemble(owner, uuid, path, limits, memory, effects_sink, path_lock)
+    }
+
+    fn assemble(
+        owner: SelectedDatabaseOwner,
+        uuid: DatabaseId,
+        path: PathBuf,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        effects_sink: Box<dyn EffectsSink>,
+        path_lock: PathLock,
+    ) -> Result<Self, StorageError> {
+        let governor = MemoryGovernor::new(memory.total_ceiling);
+        let cache_reservation = governor
+            .try_reserve(MemoryOwner::StoreCache, memory.store_cache)
+            .map_err(io)?;
+        let dict = DictCache::new(&governor, DICT_CACHE_BUDGET_BYTES)?;
+        Ok(Database {
+            core: Arc::new(DatabaseInner {
+                owner,
+                uuid,
+                path,
+                gate: WriteGate::new(limits.max_write_waiters, governor.clone()),
+                governor,
+                _cache_reservation: cache_reservation,
+                dict,
+                limits,
+                effects_sink,
+                _path_lock: path_lock,
+                txn_registry: TxnRegistry::new(limits.max_open_read_txns),
+                scheduler_hook: Mutex::new(None),
+                post_commit_wakes: AtomicU64::new(0),
+                seg_gate: SegmentGate::new(),
+                #[cfg(test)]
+                fail_store_begin_write: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// Arm the test-only in-segment barrier: the next index-job segment blocks until released.
+    pub fn arm_segment_gate_for_test(&self) {
+        self.core.seg_gate.arm();
+    }
+
+    /// How many segments have blocked on the armed test barrier (observability for the unit tests).
+    pub fn segment_gate_arrivals_for_test(&self) -> u64 {
+        self.core.seg_gate.arrivals()
+    }
+
+    /// Release the test-only in-segment barrier (disarm + wake the blocked segment).
+    pub fn release_segment_gate_for_test(&self) {
+        self.core.seg_gate.release();
+    }
+
+    /// Arm the test-only fault hook: the next `begin_write_with_permit` fails at the store
+    /// begin-write step after acquiring the permit (one-shot).
+    #[cfg(test)]
+    pub(crate) fn arm_store_begin_write_failure_for_test(&self) {
+        self.core
+            .fail_store_begin_write
+            .store(true, Ordering::Release);
+    }
+
+    /// Arm the crate-only one-shot dictionary-cache publication-panic seam (Slice 04c): the next
+    /// `DictCache::publish` panics between its forward and reverse inserts. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn arm_cache_publish_panic_for_test(&self) {
+        self.core.dict.arm_publish_panic_for_test();
+    }
+
+    /// Current reserved dictionary-cache bytes and the fixed budget (test-only accounting observers).
+    #[cfg(test)]
+    pub(crate) fn dict_cache_used_bytes_for_test(&self) -> usize {
+        self.core.dict.used_bytes_for_test()
+    }
+    #[cfg(test)]
+    pub(crate) fn dict_cache_budget_bytes_for_test(&self) -> usize {
+        self.core.dict.budget_bytes_for_test()
+    }
+
+    // ---- index-scheduler singleton claim + post-commit wake seam (Slice 02) ------------------
+
+    /// Take the backend's singleton scheduler claim, registering `shared` as the post-commit wake
+    /// target. Race-free (one mutex): a second live registration is refused with
+    /// [`StorageError::SchedulerAlreadyRunning`] *before* the caller reserves budget or spawns a
+    /// thread. A previously-registered-but-now-dropped scheduler leaves an expired `Weak`, which is
+    /// treated as free (its owner released the claim on drop; this is a defensive backstop).
+    pub(crate) fn try_register_scheduler(
+        &self,
+        shared: &Arc<SchedulerShared>,
+    ) -> Result<(), StorageError> {
+        let mut hook = self.core.scheduler_hook.lock().unwrap();
+        if let Some(existing) = hook.as_ref() {
+            if existing.strong_count() > 0 {
+                return Err(StorageError::SchedulerAlreadyRunning);
+            }
+        }
+        *hook = Some(Arc::downgrade(shared));
+        Ok(())
+    }
+
+    /// Release the singleton scheduler claim. Called exactly once when the scheduler is dropped;
+    /// idempotent (clearing an already-empty hook is a no-op).
+    pub(crate) fn unregister_scheduler(&self) {
+        *self.core.scheduler_hook.lock().unwrap() = None;
+    }
+
+    /// Number of post-commit scheduler wakes published — DDL registrations plus foreground mutations
+    /// that created cleanup work (Slice 02 observability/tests); published by the commit path via
+    /// `DatabaseInner::publish_scheduler_wake`.
+    pub fn post_commit_wake_count(&self) -> u64 {
+        self.core.post_commit_wakes.load(Ordering::Acquire)
+    }
+
+    /// Passive, read-only snapshot of the one shared write gate's grant activity (Slice 20.1,
+    /// ADR-025): total and per-class grant counts plus each class's most-recent grant sequence.
+    /// Diagnostic introspection for deterministic fairness tests; it neither exposes nor can acquire
+    /// the crate-private write gate.
+    pub fn write_gate_turns(&self) -> crate::gate::WriteGateTurns {
+        self.core.gate.turns()
+    }
+
+    /// Passive, read-only snapshot of the one shared write gate's current queue composition (Slice
+    /// 20.1): queued foreground count and whether the reserved maintenance slot is queued. Diagnostic
+    /// introspection for deterministic fairness tests; it neither exposes nor can acquire the gate.
+    pub fn write_gate_waiters(&self) -> crate::gate::WriteGateWaiters {
+        self.core.gate.waiters()
+    }
+
+    /// The persisted lineage UUID.
+    pub fn database_id(&self) -> DatabaseId {
+        self.core.uuid
+    }
+
+    /// The last durable `commit_seq`. Auto-commit convenience: opens one **counted** read snapshot
+    /// (admission-checked against `max_open_read_txns`), reads, and releases it.
+    pub fn commit_seq(&self) -> Result<u64, StorageError> {
+        self.snapshot_read()?.commit_seq()
+    }
+
+    /// Open the explicit owned snapshot-backed read product.
+    pub fn snapshot_read(&self) -> Result<SnapshotRead, StorageError> {
+        Ok(SnapshotRead::new(self.lease_snapshot()?))
+    }
+
+    /// Open a **counted** snapshot lease with cap-safe admission ordering (durability.md §5;
+    /// Slice 01): (1) atomically reserve a `max_open_read_txns` slot **before** touching the
+    /// backend, so concurrent callers can never transiently open more snapshots than the cap; (2)
+    /// open the selected snapshot; (3) capture and record its visible `commit_seq`; (4) hand the
+    /// completed lease its slot. Any error or panic between the reservation and the completed lease
+    /// releases the slot exactly once (RAII [`ReadSlotGuard`]), so a failed open never leaks a
+    /// slot. The returned lease owns an `Arc<DatabaseInner>`, so the backend/path lock/registry
+    /// outlive every `Database` clone.
+    fn lease_snapshot(&self) -> Result<SnapshotLease, StorageError> {
+        let reg_id = self.core.txn_registry.reserve_read()?; // step 1: authoritative, cap-checked reserve
+        let guard = ReadSlotGuard {
+            registry: &self.core.txn_registry,
+            reg_id,
+            committed: false,
+        };
+        let probe = self.core.owner.begin_read()?; // step 2: open snapshot (may error/panic)
+
+        // step 3: capture the visible commit_seq through the neutral boundary. `R = ()` because no
+        // pin exists yet; the raw transaction is reclaimed immediately below and rewrapped with the
+        // real retention token once the pin exists.
+        let commit_seq = crate::read::meta_u64(&probe, M_COMMIT_SEQ)?;
+        let txn = probe.into_txn();
+        self.core.txn_registry.record_commit_seq(reg_id, commit_seq);
+        // The one registration + `DatabaseInner`/path ownership live in a shared, reference-counted
+        // pin. The lease and every snapshot-backed cursor derived from this view hold a clone of this
+        // `Arc`; the slot is unregistered only when the *last* of them drops (Slice 01 review round
+        // 3 — forget-safe accounting).
+        let pin = guard.into_pin(Arc::clone(&self.core)); // step 4: slot ownership transfers to the pin
+        Ok(SnapshotLease {
+            snapshot: SelectedSnapshot::new(txn, pin),
+            commit_seq,
+        })
+    }
+
+    /// A [`Catalog`](crate::Catalog) reading through a fresh snapshot, with the shared dictionary
+    /// cache as a fast path (ADR-041).
+    pub fn catalog(&self) -> Result<StoreCatalog<'_, 'static>, StorageError> {
+        Ok(StoreCatalog::from_snapshot(
+            &self.core.dict,
+            self.snapshot_read()?,
+        ))
+    }
+
+    /// Begin an explicit, registered read transaction: admission-checked against
+    /// `max_open_read_txns` **before** opening a snapshot (fast pre-check), captures the
+    /// visible `commit_seq` at open, and registers in the shared handle registry (unregistered on
+    /// drop — durability.md §5/§6, phase-1 item 6).
+    pub fn begin_read(&self) -> Result<ReadTxn, StorageError> {
+        let lease = self.lease_snapshot()?;
+        let commit_seq = lease.commit_seq();
+        Ok(ReadTxn {
+            snapshot: Some(SnapshotRead::new(lease)),
+            commit_seq,
+        })
+    }
+
+    /// Number of currently-open registered read handles (introspection/tests).
+    pub fn open_read_txn_count(&self) -> u64 {
+        self.core.txn_registry.open_read_count()
+    }
+
+    /// Whether a write handle is currently registered (introspection/tests; P7's exclusive-drain
+    /// seam reads this too).
+    pub fn write_txn_active(&self) -> bool {
+        self.core.txn_registry.write_active()
+    }
+
+    // ---- Mutation Coordinator: explicit WriteTxn + auto-commit wrappers ---------------------
+
+    /// Begin an explicit multi-statement write transaction (holds the write lane until
+    /// commit/rollback/drop). Reads via [`WriteTxn::local_read`] observe the txn's own uncommitted
+    /// writes (read-your-own-writes, ADR-065); `commit_seq` advances by one at commit. This is the
+    /// uncancelled/no-deadline embedded convenience wrapper over the one controlled write machinery
+    /// (an inert control context) — there is no second gate or bypass path.
+    pub fn begin_write(&self) -> Result<WriteTxn<'_>, StorageError> {
+        let permit = self
+            .core
+            .gate
+            .acquire(WriterClass::Foreground, None, None)?;
+        self.begin_write_with_permit(permit, None, None)
+    }
+
+    /// Begin an explicit write transaction that is cancellable and/or deadline-bounded *while waiting
+    /// for the shared write lane* (Phase 5 Slice 03, ADR-025/037/049). A cancelled token or expired
+    /// deadline observed before the permit is acquired fails with typed [`StorageError::Cancelled`] /
+    /// [`StorageError::DeadlineExceeded`] and never mutates. The same token/deadline is re-checked
+    /// **once**, immediately before durable commit begins in [`WriteTxn::commit`]; once the durable
+    /// commit/fsync starts it is never interrupted or reinterpreted (a durable success is never turned
+    /// into cancellation/timeout). Uses the identical permit and commit machinery as [`begin_write`],
+    /// only with a live control context.
+    ///
+    /// [`begin_write`]: Database::begin_write
+    ///
+    /// The raw write gate and permit are crate-private (Slice 03): a dependency crate cannot construct
+    /// a gate, forge a permit, or acquire the lane directly — the controlled `Database` methods are the
+    /// only entrance. This is enforced at the type boundary:
+    ///
+    /// ```compile_fail
+    /// // `WriteGate`/`WritePermit` are not exported by `grax-storage`, so neither path resolves.
+    /// let _gate = grax_storage::WriteGate::new(4);
+    /// let _permit: grax_storage::WritePermit = unimplemented!();
+    /// ```
+    pub fn begin_write_controlled(
+        &self,
+        cancel: &CancellationToken,
+        deadline: Option<Deadline>,
+    ) -> Result<WriteTxn<'_>, StorageError> {
+        let permit = self
+            .core
+            .gate
+            .acquire(WriterClass::Foreground, Some(cancel), deadline)?;
+        self.begin_write_with_permit(permit, Some(cancel.clone()), deadline)
+    }
+
+    /// Claims the write lane's reserved maintenance slot (bypasses the foreground waiter bound; still
+    /// fair-FIFO once queued) for a bounded maintenance transaction. Not `pub` — the only callers are
+    /// the maintenance drivers; a maintenance slot is not something arbitrary multi-statement callers
+    /// should be able to claim. `cancel` (Slice 03) makes only the lane **wait** cancellable: the
+    /// scheduler passes its shutdown token so a maintenance acquisition still queued when shutdown is
+    /// requested is removed promptly instead of blocking behind a foreground writer; `None` is the
+    /// uncontrolled Phase 3 path. An already-acquired permit is unaffected either way — the bounded
+    /// segment runs to its definitive commit/rollback.
+    fn begin_maintenance_write_maybe_controlled(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<WriteTxn<'_>, StorageError> {
+        let permit = self
+            .core
+            .gate
+            .acquire(WriterClass::Maintenance, cancel, None)?;
+        // The token gates only the *wait*: once the maintenance permit is acquired, the bounded
+        // segment must run to its definitive commit/rollback. So the returned txn carries an INERT
+        // commit context (`None`) — cancellation never aborts an acquired maintenance segment mid-flight
+        // (ADR-037/049: do not cancel inside durable commit).
+        self.begin_write_with_permit(permit, None, None)
+    }
+
+    fn begin_write_with_permit(
+        &self,
+        permit: crate::gate::WritePermit,
+        cancel: Option<CancellationToken>,
+        deadline: Option<Deadline>,
+    ) -> Result<WriteTxn<'_>, StorageError> {
+        // Test-only: simulate the store write transaction failing to open *after* the permit was
+        // acquired. Returning here drops `permit` (releasing the lane) and never registers a txn —
+        // proving a post-acquire open failure leaks no permit or accounting. Absent in production.
+        #[cfg(test)]
+        if self
+            .core
+            .fail_store_begin_write
+            .swap(false, Ordering::AcqRel)
+        {
+            drop(permit);
+            return Err(StorageError::Io(
+                "injected store begin_write failure (test)".to_string(),
+            ));
+        }
+        let session = self.core.owner.begin_write()?;
+        let reg_id = self.core.txn_registry.register(TxnKind::Write, 0)?;
+        Ok(WriteTxn {
+            session: Some(session),
+            _permit: permit,
+            dict: &self.core.dict,
+            governor: &self.core.governor,
+            limits: self.core.limits,
+            effects_sink: self.core.effects_sink.as_ref(),
+            overlay: std::cell::RefCell::new(Vec::new()),
+            mutation_count: std::cell::Cell::new(0),
+            byte_count: std::cell::Cell::new(0),
+            poisoned: std::cell::RefCell::new(None),
+            ingest_active: std::cell::Cell::new(false),
+            effects: std::cell::RefCell::new(CommitEffectsAccum::default()),
+            registry: &self.core.txn_registry,
+            reg_id,
+            core: &self.core,
+            wake_on_commit: std::cell::Cell::new(false),
+            cancel,
+            deadline,
+        })
+    }
+
+    /// Number of writers currently queued for the shared write lane (foreground + maintenance).
+    /// Narrow read-only introspection for deterministic tests and later metrics — it cannot forge a
+    /// ticket, release another writer, or acquire the lane.
+    pub fn write_waiter_count(&self) -> usize {
+        self.core.gate.waiter_count()
+    }
+
+    /// Bytes currently reserved on the shared governor for queued write waiters
+    /// (`MemoryOwner::WriteWaiter`). Returns to zero when no writer is queued. Introspection only.
+    pub fn write_waiter_reserved_bytes(&self) -> usize {
+        self.core.governor.in_use_by(MemoryOwner::WriteWaiter)
+    }
+
+    /// Auto-commit node create.
+    pub fn create_node(
+        &self,
+        labels: Vec<LabelId>,
+        props: PropMap,
+    ) -> Result<NodeId, StorageError> {
+        let w = self.begin_write()?;
+        let id = w.create_node(labels, props)?;
+        w.commit()?;
+        Ok(id)
+    }
+
+    /// Auto-commit edge create (validates endpoints).
+    pub fn create_edge(
+        &self,
+        src: NodeId,
+        dst: NodeId,
+        ty: RelTypeId,
+        props: PropMap,
+    ) -> Result<EdgeId, StorageError> {
+        let w = self.begin_write()?;
+        let id = w.create_edge(src, dst, ty, props)?;
+        w.commit()?;
+        Ok(id)
+    }
+
+    /// Auto-commit node delete (fails with `NodeHasEdges` if edges remain).
+    pub fn delete_node(&self, node: NodeId) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        w.delete_node(node)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Auto-commit detach-delete (removes incident edges in the same commit).
+    pub fn detach_delete(&self, node: NodeId) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        w.detach_delete(node)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Auto-commit edge delete.
+    pub fn delete_edge(&self, edge: EdgeId) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        w.delete_edge(edge)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Auto-commit add a label to a node.
+    pub fn add_label(&self, node: NodeId, label: LabelId) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        w.add_label(node, label)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Auto-commit remove a label from a node.
+    pub fn remove_label(&self, node: NodeId, label: LabelId) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        w.remove_label(node, label)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// `CREATE INDEX` on `(label, prop)` (P3 scope item 6, ADR-060): registers a fresh `Building`
+    /// generation and returns its `IndexJobId`. Errors [`StorageError::IndexAlreadyExists`] if the
+    /// current definition is already `Building`/`Online`; retries transparently (a fresh
+    /// `IndexId`/`Generation`, the old one retired to `Dropping`) if it is `Failed`. V1 DDL is
+    /// auto-commit only — this is the sole entry point; there is no `WriteTxn::create_index`.
+    pub fn create_index(
+        &self,
+        label: LabelId,
+        prop: PropKeyId,
+    ) -> Result<IndexJobId, StorageError> {
+        let w = self.begin_write()?;
+        let job_id = w.create_index_impl(label, prop)?;
+        // `apply_create_index` flagged `scheduler_work`, so the wake fires from inside `commit()` at
+        // the authoritative commit boundary (Slice 02) — never here. A failed registration or failed
+        // commit returns above via `?` and never reaches a wake, so no work that did not durably land
+        // is ever advertised.
+        w.commit()?;
+        Ok(job_id)
+    }
+
+    /// Name-aware `CREATE INDEX` auto-commit primitive (Phase 5 Slice 04a, ADR-041/048/060): in
+    /// **one** write transaction — a single `WriteGate` acquisition —
+    /// resolve or intern the `label` and `prop` names, register the ADR-060 generation/catalog/job,
+    /// and capture the exact typed job record; then commit exactly once and return the typed
+    /// [`IndexRegistration`] only after that commit succeeds. Because names and registration share
+    /// the single transaction, any failure before commit rolls both back together (no durable name
+    /// is ever left with no job), and a success advances `commit_seq` by exactly one — unlike the
+    /// two-transaction query path (`resolve_names` commit + `create_index` commit) this replaces in
+    /// 04d.
+    ///
+    /// V1 DDL is auto-commit only (ADR-060): this and the numeric-id [`Database::create_index`] are
+    /// the only entry points — there is no public `WriteTxn::create_index*`. The post-commit
+    /// scheduler wake fires from inside [`WriteTxn::commit`] at the one authoritative commit boundary
+    /// (Slice 02), never before durable commit; the dictionary overlay likewise publishes only after
+    /// commit (ADR-041/048).
+    pub fn create_index_named(
+        &self,
+        label: &str,
+        prop: &str,
+    ) -> Result<IndexRegistration, StorageError> {
+        let w = self.begin_write()?;
+        let registration = w.create_index_named_impl(label, prop)?;
+        // `registration` is captured from the write view above but is NOT visible to any caller until
+        // `commit()` returns `Ok`: a failed commit propagates via `?` here and drops it unread, so no
+        // job id or record ever escapes a non-durable transaction. The scheduler wake that
+        // `apply_create_index` flagged fires from inside `commit()` at the commit boundary — never
+        // here, and never before durable commit.
+        w.commit()?;
+        Ok(registration)
+    }
+
+    /// `DROP INDEX` on `(label, prop)` (P3 scope item 6, ADR-060): withdraws the logical mapping,
+    /// cancels an in-flight `Building` create job if there is one, and returns the cleanup job's
+    /// `IndexJobId`. Errors [`StorageError::IndexNotFound`] if there is no current definition.
+    pub fn drop_index(&self, label: LabelId, prop: PropKeyId) -> Result<IndexJobId, StorageError> {
+        let w = self.begin_write()?;
+        let job_id = w.drop_index_impl(label, prop)?;
+        // The wake fires from `commit()` at the commit boundary (Slice 02); see `create_index`.
+        w.commit()?;
+        Ok(job_id)
+    }
+
+    /// Name-record-returning `DROP INDEX` auto-commit primitive (Phase 5 Slice 14c): in **one**
+    /// write transaction — a single `WriteGate` acquisition — withdraw the current `(label, prop)`
+    /// definition, cancel an in-flight `Building` create job if there is one, and capture the spawned
+    /// cleanup job's exact typed [`JobRecord`]; then commit exactly once and return the typed
+    /// [`IndexRegistration`] only after that commit succeeds. The DROP analogue of
+    /// [`Database::create_index_named`].
+    ///
+    /// Unlike [`Database::drop_index`] — which returns only the [`IndexJobId`] and leaves the caller to
+    /// read the record back through a **separate, fallible** post-commit snapshot — this captures the
+    /// record from the registering transaction's own view, removing that two-step commit-then-read
+    /// sequence entirely. So a durably-committed drop can never be turned into a failure while building
+    /// its response (Principle 4 / ADR-037): there is no post-commit read that could fail (or observe a
+    /// terminal row pruned between commit and fetch) after the drop has already landed. Errors
+    /// [`StorageError::IndexNotFound`] if there is no current definition.
+    ///
+    /// V1 DDL is auto-commit only (ADR-060): the post-commit scheduler wake that `apply_drop_index`
+    /// flagged fires from inside [`WriteTxn::commit`] at the one authoritative commit boundary, never
+    /// before durable commit.
+    pub fn drop_index_registered(
+        &self,
+        label: LabelId,
+        prop: PropKeyId,
+    ) -> Result<IndexRegistration, StorageError> {
+        let w = self.begin_write()?;
+        let registration = w.drop_index_registered_impl(label, prop)?;
+        // `registration` is captured from the write view above but is NOT visible to any caller until
+        // `commit()` returns `Ok`: a failed commit propagates via `?` here and drops it unread, so no
+        // job id or record ever escapes a non-durable transaction. The scheduler wake fires from inside
+        // `commit()` at the commit boundary — never here, and never before durable commit. Mirrors
+        // `create_index_named` exactly.
+        w.commit()?;
+        Ok(registration)
+    }
+
+    /// Run one bounded segment of `job_id`'s backfill (`Create`) or cleanup (`Drop`) work (P3 scope
+    /// item 6, ADR-060): claims the `WriteGate`'s reserved maintenance slot, scans up to
+    /// `batch_size` more of the job's `label_index`/`prop_index` range, commits, releases the gate.
+    /// Always revalidates the job and its generation's `index_catalog` row fresh before acting, so
+    /// a call against a job a concurrent `DROP INDEX` or retry has already superseded is a safe
+    /// [`SegmentOutcome::NoOp`] rather than resurrected state. This is the segment primitive a
+    /// scheduler (a later slice) drives repeatedly; it has no retry/backoff/queueing of its own —
+    /// one call is exactly one `WriteGate` turn and one commit (or, for a `NoOp`, no commit at all).
+    /// Errors [`StorageError::IndexJobNotFound`] if `job_id` names no durable `index_jobs` row.
+    pub fn run_index_job_segment(
+        &self,
+        job_id: IndexJobId,
+        batch_size: u64,
+    ) -> Result<SegmentOutcome, StorageError> {
+        self.run_index_job_segment_inner(job_id, batch_size, None)
+    }
+
+    /// [`Database::run_index_job_segment`] whose maintenance-slot **wait** is cancellable (Slice 03):
+    /// the scheduler passes its shutdown token so a segment still queued for the lane when shutdown is
+    /// requested is dropped promptly. Once the permit is acquired the segment runs to its definitive
+    /// commit/rollback regardless of cancellation. Crate-private: the scheduler is the only caller.
+    pub(crate) fn run_index_job_segment_controlled(
+        &self,
+        job_id: IndexJobId,
+        batch_size: u64,
+        cancel: &CancellationToken,
+    ) -> Result<SegmentOutcome, StorageError> {
+        self.run_index_job_segment_inner(job_id, batch_size, Some(cancel))
+    }
+
+    fn run_index_job_segment_inner(
+        &self,
+        job_id: IndexJobId,
+        batch_size: u64,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<SegmentOutcome, StorageError> {
+        let w = self.begin_maintenance_write_maybe_controlled(cancel)?;
+        // Test-only: if the in-segment barrier is armed, block here — inside a real in-flight segment
+        // that already holds the maintenance write permit — until the test releases it (Slice 02
+        // review). No-op (single lock check) in the common unarmed case.
+        self.core.seg_gate.wait_if_armed();
+        let outcome = run_index_job_segment_txn(w.session(), job_id.get(), batch_size)?;
+        if outcome == SegmentOutcome::NoOp {
+            w.rollback();
+        } else {
+            w.commit()?;
+        }
+        Ok(outcome)
+    }
+
+    /// Every `IndexJobId` currently driving a `Building` or `Dropping` generation, read from a
+    /// fresh snapshot (P3 scope item 6, ADR-060: "reopen resumes BUILDING \[and\] DROPPING ... rows").
+    /// No scheduler state is consulted — this is the durable-catalog-scan recovery path itself, so a
+    /// lost in-memory notification or a reopen after a crash finds exactly the same due work either
+    /// way. `index_catalog` is expected to stay small (one row per live-or-dying generation, bounded
+    /// by DDL activity, not graph size), so a full scan here is cheap.
+    pub fn due_index_jobs(&self) -> Result<Vec<IndexJobId>, StorageError> {
+        let snapshot = self.snapshot_read()?;
+        let mut cursor = snapshot
+            .lease()
+            .traverse(CfId::IndexCatalog, TraversalBounds::UNBOUNDED)?;
+        let mut out = Vec::new();
+        while let Some(entry) = cursor.next_entry()? {
+            let row: CatalogRow = decode(entry.value())?;
+            if matches!(row.state, IndexState::Building | IndexState::Dropping) {
+                if let Some(job_id) = row.job_id {
+                    out.push(job_id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Autonomously retire every bare `Failed` generation (one with no cleanup already driving it)
+    /// to `Dropping` with a fresh cleanup job, and return the newly spawned `IndexJobId`s. Without
+    /// this, a `Failed` generation's physical keys only get reclaimed if a caller happens to retry
+    /// `CREATE INDEX` or run `DROP INDEX` on it later — but ADR-060 says a failed build's partial
+    /// keys are "cleaned asynchronously," not "cleaned if someone asks." The background scheduler
+    /// (P3 scope item 6) calls this every tick so discovery doesn't depend on user action.
+    /// A cheap read-only pre-check skips opening a write transaction (and its fsync) on a tick where
+    /// nothing is `Failed`, which is the common case.
+    pub fn reclaim_failed_generations(&self) -> Result<Vec<IndexJobId>, StorageError> {
+        self.reclaim_failed_generations_inner(None)
+    }
+
+    /// [`Database::reclaim_failed_generations`] whose maintenance-lane wait is cancellable (Slice 03);
+    /// see [`Database::run_index_job_segment_controlled`]. Crate-private (scheduler only).
+    pub(crate) fn reclaim_failed_generations_controlled(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<IndexJobId>, StorageError> {
+        self.reclaim_failed_generations_inner(Some(cancel))
+    }
+
+    fn reclaim_failed_generations_inner(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<IndexJobId>, StorageError> {
+        {
+            let snapshot = self.snapshot_read()?;
+            if !any_catalog_row_in_state(snapshot.lease(), IndexState::Failed)? {
+                return Ok(Vec::new());
+            }
+        }
+        let w = self.begin_maintenance_write_maybe_controlled(cancel)?;
+        Self::run_reclaim_admitted_phase(w)
+    }
+
+    /// The admitted-phase body of [`Database::reclaim_failed_generations_inner`]: a fresh
+    /// transactional rescan under the already-reserved maintenance permit, acting on every
+    /// still-`Failed` generation, then one commit if any cleanup job was spawned or a rollback
+    /// (with no `commit_seq` advance) otherwise. Factored out privately (Phase R Slice 5 sub-slice
+    /// 5e Story 1) so a focused test can invoke this exact phase directly against a state
+    /// manufactured after the cheap read-only precheck already ran — proving the
+    /// advisory-precheck/fresh-rescan race without a public hook. The rescan opens a temporary
+    /// mutation batch, fully materializes the matching `(IndexId, Generation)` frontier, and drops
+    /// the batch before any per-pair point read/write begins, so a point-read family handle never
+    /// coexists with the batch's own open `index_catalog` table (see
+    /// [`apply_reclaim_failed_generation`]'s own doc comment).
+    fn run_reclaim_admitted_phase(w: WriteTxn<'_>) -> Result<Vec<IndexJobId>, StorageError> {
+        let frontier = {
+            let batch = w.session().mutation_batch()?;
+            scan_catalog_ids_by_state(&batch, IndexState::Failed)?
+        };
+        let mut spawned = Vec::new();
+        for (index_id, generation) in frontier {
+            if let Some((job_id, _cost)) =
+                apply_reclaim_failed_generation(w.session(), index_id, generation)?
+            {
+                spawned.push(IndexJobId(job_id));
+            }
+        }
+        if spawned.is_empty() {
+            w.rollback();
+        } else {
+            w.commit()?;
+        }
+        Ok(spawned)
+    }
+
+    /// Delete the oldest excess **terminal** `index_jobs` rows once there are more than
+    /// [`WriteLimits::max_index_job_history`] of them, and return how many were removed (P3 scope
+    /// item 6, ADR-060: "Terminal rows are bounded by `max_index_job_history`; active jobs are
+    /// never pruned"). `IndexJobId` allocation order is chronological order, so "oldest" is just
+    /// "lowest id among the terminal ones" — no separate timestamp is needed. `Building`/`Dropping`
+    /// rows are excluded from the count entirely and never removed, however old they are relative to
+    /// newer terminal rows (an active job id is never "in the way" of this bound).
+    /// A cheap read-only pre-check skips opening a write transaction on a tick where the bound
+    /// already holds, which is the common case once a database is caught up.
+    pub fn prune_index_job_history(&self) -> Result<u64, StorageError> {
+        self.prune_index_job_history_inner(None)
+    }
+
+    /// [`Database::prune_index_job_history`] whose maintenance-lane wait is cancellable (Slice 03);
+    /// see [`Database::run_index_job_segment_controlled`]. Crate-private (scheduler only).
+    pub(crate) fn prune_index_job_history_controlled(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<u64, StorageError> {
+        self.prune_index_job_history_inner(Some(cancel))
+    }
+
+    fn prune_index_job_history_inner(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<u64, StorageError> {
+        let cap = self.core.limits.max_index_job_history;
+        {
+            let snapshot = self.snapshot_read()?;
+            if terminal_index_job_count(snapshot.lease())? <= u64::from(cap) {
+                return Ok(0);
+            }
+        }
+        let w = self.begin_maintenance_write_maybe_controlled(cancel)?;
+        Self::run_prune_admitted_phase(w, cap)
+    }
+
+    /// The admitted-phase body of [`Database::prune_index_job_history_inner`]: a fresh
+    /// transactional rescan under the already-reserved maintenance permit, removing the lowest
+    /// `excess` terminal `IndexJobId`s if the cap is still exceeded, then one commit if anything was
+    /// removed or a rollback (with no `commit_seq` advance) otherwise. Factored out privately (Phase
+    /// R Slice 5 sub-slice 5e Story 2) so a focused test can invoke this exact phase directly
+    /// against a state manufactured after the cheap read-only precheck already ran — proving the
+    /// advisory-precheck/fresh-rescan race without a public hook. The rescan opens a temporary
+    /// mutation batch, fully materializes the terminal id list, and drops the batch before any
+    /// per-id point delete begins, so a point-write family handle never coexists with the batch's
+    /// own open `index_jobs` table.
+    fn run_prune_admitted_phase(w: WriteTxn<'_>, cap: u32) -> Result<u64, StorageError> {
+        let mut terminal: Vec<u32> = {
+            let batch = w.session().mutation_batch()?;
+            scan_terminal_index_job_ids(&batch)?
+        };
+        let excess = terminal.len().saturating_sub(cap as usize);
+        if excess == 0 {
+            w.rollback();
+            return Ok(0);
+        }
+        terminal.sort_unstable(); // ascending IndexJobId == chronological order
+        for &job_id in &terminal[..excess] {
+            ddl_remove_index_job(w.session(), job_id)?;
+        }
+        w.commit()?;
+        Ok(excess as u64)
+    }
+
+    /// The database's shared, engine-wide memory governor (ADR-058/070). This is the **single**
+    /// budget every consumer must charge against — the store cache and dictionaries already reserve
+    /// their fixed floors here at open, and query/write execution reserves its transient structures
+    /// here too, so the configured `total_ceiling` is a real ceiling across storage *and* execution.
+    /// The embedded facade and (later) the server share this one governor rather than creating their
+    /// own; [`crate::scheduler::IndexScheduler`] also reserves a small `MemoryOwner::JobStaging`
+    /// budget here.
+    pub fn governor(&self) -> &MemoryGovernor {
+        &self.core.governor
+    }
+
+    /// The fixed store block-cache reservation in bytes (ADR-070) — the actual `MemoryOwner::StoreCache`
+    /// reservation held for the database lifetime, read straight off the live [`Reservation`], **not**
+    /// a re-derived constant nor `governor().in_use()`. One of the two fixed memory floors the ADR-070
+    /// concurrency-covering guard (Phase 5 Slice 09b) budgets against; kept DISTINCT from
+    /// [`Database::fixed_floor_bytes`] (the two are separate ADR-070 terms and must not be summed).
+    pub fn block_cache_bytes(&self) -> usize {
+        self.core._cache_reservation.bytes()
+    }
+
+    /// The non-`store_cache` fixed memory floor in bytes — the dictionary read cache's actual
+    /// `MemoryOwner::Dictionaries` reservation budget (ADR-041/070). **Excludes** `store_cache` (that is
+    /// [`Database::block_cache_bytes`]); reservation-backed, never a re-derived constant.
+    pub fn fixed_floor_bytes(&self) -> usize {
+        self.core.dict.budget_bytes()
+    }
+
+    /// The configured bound on concurrently-open read snapshots (`WriteLimits::max_open_read_txns`),
+    /// as set at open — the *cap*, not the live count ([`Database::open_read_txn_count`]). The startup
+    /// read-concurrency guard (Phase 5 Slice 09b) validates `max_read_concurrency` against this.
+    pub fn max_open_read_txns(&self) -> u64 {
+        self.core.limits.max_open_read_txns
+    }
+
+    /// Auto-commit set a node property (`Null` ≡ remove, ADR-069).
+    pub fn set_node_prop(
+        &self,
+        node: NodeId,
+        key: PropKeyId,
+        value: Value,
+    ) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        w.set_node_prop(node, key, value)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Auto-commit remove a node property.
+    pub fn remove_node_prop(&self, node: NodeId, key: PropKeyId) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        w.remove_node_prop(node, key)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Auto-commit set an edge property (`Null` ≡ remove).
+    pub fn set_edge_prop(
+        &self,
+        edge: EdgeId,
+        key: PropKeyId,
+        value: Value,
+    ) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        w.set_edge_prop(edge, key, value)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Auto-commit remove an edge property.
+    pub fn remove_edge_prop(&self, edge: EdgeId, key: PropKeyId) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        w.remove_edge_prop(edge, key)?;
+        w.commit()?;
+        Ok(())
+    }
+
+    // ---- reads ------------------------------------------------------------------------------
+
+    /// Read a node record as a hydrated snapshot (lineage-stamped). Opens its **own** read txn (a
+    /// fresh snapshot); for hydration consistent with an in-flight walk, read through the walk's
+    /// a caller-held explicit product instead. Shares the single decode site.
+    pub fn node(&self, id: NodeId) -> Result<Option<NodeSnapshot>, StorageError> {
+        self.snapshot_read()?.node(id, self.core.uuid)
+    }
+
+    /// Read an edge record as a hydrated snapshot (fresh snapshot; see [`Database::node`]).
+    pub fn edge(&self, id: EdgeId) -> Result<Option<EdgeSnapshot>, StorageError> {
+        self.snapshot_read()?.edge(id, self.core.uuid)
+    }
+
+    /// Out-neighbors of a node from the B adjacency (no per-neighbor edge fetch). Returns
+    /// `(edge, neighbor, type)` through the explicit snapshot product.
+    pub fn out_neighbors(
+        &self,
+        node: NodeId,
+    ) -> Result<Vec<(EdgeId, NodeId, RelTypeId)>, StorageError> {
+        Ok(
+            crate::snapshot_out_raw(self.snapshot_read()?.lease(), node.get(), None)?
+                .into_iter()
+                .map(|(edge, other, ty)| (EdgeId(edge), NodeId(other), RelTypeId(ty)))
+                .collect(),
+        )
+    }
+
+    /// `O(1)` degree via the maintained counter (dir: 0 = outgoing, 1 = incoming).
+    pub fn degree(&self, node: NodeId, dir: u8, ty: RelTypeId) -> Result<u64, StorageError> {
+        TopologyReadProduct::degree(&self.snapshot_read()?, node.get(), dir, Some(ty.get()))
+    }
+
+    // ---- graph statistics for planning (ADR-062) -------------------------------------------
+
+    /// Exact live node count.
+    pub fn node_count(&self) -> Result<u64, StorageError> {
+        self.snapshot_read()?.node_count()
+    }
+
+    /// Exact live edge count.
+    pub fn edge_count(&self) -> Result<u64, StorageError> {
+        self.snapshot_read()?.edge_count()
+    }
+
+    /// Exact live cardinality of nodes carrying `label`. Auto-commit convenience: opens one fresh
+    /// [`crate::SnapshotRead`] for this single call — see [`crate::GraphStats`]/[`crate::StoreGraphStats`]
+    /// (P4 slice 8) for a version scoped to a caller-held view across several stat reads.
+    pub fn label_cardinality(&self, label: LabelId) -> Result<u64, StorageError> {
+        self.snapshot_read()?.label_cardinality(label)
+    }
+
+    /// Exact live edge count of relationship type `ty` (see [`Database::label_cardinality`]'s doc).
+    pub fn reltype_count(&self, ty: RelTypeId) -> Result<u64, StorageError> {
+        self.snapshot_read()?.reltype_count(ty)
+    }
+
+    /// Exact degree-sum for `ty` in either direction — every edge of that type contributes
+    /// exactly one to some node's out-degree and exactly one to some node's in-degree (self-loops
+    /// included), so this **is** [`Database::reltype_count`]; no separate table is maintained.
+    pub fn degree_sum(&self, ty: RelTypeId) -> Result<u64, StorageError> {
+        self.reltype_count(ty)
+    }
+
+    /// Average degree, derived on read (never stored): `0.0` when there are no live nodes.
+    /// `ty = None` averages total edges over nodes; `Some(ty)` averages that type's edges. Reads
+    /// both the node count and the edge/reltype count through **one** [`crate::SnapshotRead`] (not two
+    /// independent fresh reads, which could straddle a concurrent commit and divide numbers that
+    /// never coexisted in any real snapshot) — see [`crate::StoreGraphStats::avg_degree`].
+    pub fn avg_degree(&self, ty: Option<RelTypeId>) -> Result<f64, StorageError> {
+        self.snapshot_read()?.avg_degree(ty)
+    }
+
+    /// An upper bound on the current maximum node degree (scan-cost proxy: out+in adjacency-entry
+    /// count, self-loop counted twice). Only ever raised on insert, **stale-high** after deletes by
+    /// design — recomputed by P7's `ANALYZE` (ADR-062).
+    pub fn max_degree_upper_bound(&self) -> Result<u64, StorageError> {
+        self.snapshot_read()?.max_degree_upper_bound()
+    }
+}
+
+/// The shared, reference-counted **snapshot pin** (Slice 01 review round 3). Holds the *one*
+/// `max_open_read_txns` registration and an `Arc<DatabaseInner>` (keeping the backend, path lock,
+/// UUID, caches, governor, and registry alive). A [`SnapshotLease`] and every snapshot-backed cursor
+/// derived from it share one `Arc<SnapshotPin>`; the registration is released — exactly once — only
+/// when the **last** of those holders drops. This is runtime ownership, not a compile-time borrow:
+/// `std::mem::forget`-ing a cursor also forgets its `Arc<SnapshotPin>` share, so the slot stays
+/// occupied permanently (fail **closed**), and the leaked selected range still pins the same
+/// snapshot.
+pub(crate) struct SnapshotPin {
+    owner: Arc<DatabaseInner>,
+    reg_id: u64,
+}
+
+impl Drop for SnapshotPin {
+    fn drop(&mut self) {
+        // Runs only when the final lease/cursor share of this pin drops. By then every holder has
+        // already released its own selected-engine resource (the lease's read transaction and each
+        // cursor's range) *before* dropping its pin share (see their `Drop`s), so the snapshot is
+        // fully unpinned before the slot is reported free.
+        self.owner.txn_registry.unregister(self.reg_id);
+    }
+}
+
+/// An owned, counted read snapshot (durability.md §5; Slice 01). Holds a selected owned snapshot
+/// (Phase R Slice 5 sub-slice 5f) carrying the selected read transaction and a share of the
+/// `SnapshotPin` retention token that carries the one registry slot + `DatabaseInner`/path ownership.
+/// Because the pin is shared with any cursor derived from this view, the snapshot's registry slot
+/// stays occupied for as long as the lease **or** any such cursor lives — even after every
+/// [`Database`] clone is dropped. The selected snapshot's own `Drop` releases its read transaction
+/// **first**, then drops the pin share (unregistering iff it was the last), never relying on
+/// struct-field destructor order.
+///
+/// **Compile-time guard — no raw-transaction escape.** There is no public way to extract the
+/// selected snapshot's transaction (no `Deref`, and `SnapshotLease` exposes only the neutral
+/// `PointRead`/`SnapshotTraversal`/`SnapshotDiagnostics` operations), so a caller cannot obtain an
+/// Arc-backed table/range that would survive the lease:
+///
+/// ```compile_fail
+/// use grax_storage::Database;
+/// let db = Database::create("/tmp/grax-slice01-cf-escape.graxdb").unwrap();
+/// let view = db.snapshot_read().unwrap();
+/// let _lease = view.lease(); // ERROR: `lease` is private — no raw-transaction escape hatch
+/// ```
+///
+/// **Compile-time guard — cursors are opaque.** A snapshot cursor cannot be destructured to extract
+/// its `'static` selected-engine range (which would keep the snapshot pinned without carrying a pin
+/// share):
+///
+/// ```compile_fail
+/// use grax_storage::{Database, NodeCursor, TraversalScanProduct};
+/// let db = Database::create("/tmp/grax-slice01-cf-extract.graxdb").unwrap();
+/// let view = db.snapshot_read().unwrap();
+/// let cursor = view.all_nodes_cursor(None).unwrap();
+/// let NodeCursor { inner } = cursor; // ERROR: field `inner` of `NodeCursor` is private
+/// let _ = inner;
+/// ```
+pub struct SnapshotLease {
+    snapshot: SelectedSnapshot<Arc<SnapshotPin>>,
+    commit_seq: u64,
+}
+
+impl SnapshotLease {
+    /// The `commit_seq` visible at the moment this snapshot was opened.
+    pub fn commit_seq(&self) -> u64 {
+        self.commit_seq
+    }
+}
+
+impl PointRead for SnapshotLease {
+    type Guard = <SelectedSnapshot<Arc<SnapshotPin>> as PointRead>::Guard;
+
+    fn point_get(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+    ) -> Result<Option<Self::Guard>, StorageError> {
+        self.snapshot.point_get(family, key)
+    }
+}
+
+impl SnapshotTraversal for SnapshotLease {
+    type Cursor = <SelectedSnapshot<Arc<SnapshotPin>> as SnapshotTraversal>::Cursor;
+
+    fn traverse(
+        &self,
+        family: CfId,
+        bounds: TraversalBounds<'_>,
+    ) -> Result<Self::Cursor, StorageError> {
+        self.snapshot.traverse(family, bounds)
+    }
+
+    fn entry_count(&self, family: CfId) -> Result<u64, StorageError> {
+        self.snapshot.entry_count(family)
+    }
+}
+
+impl SnapshotDiagnostics for SnapshotLease {
+    fn family_stored_bytes(&self, family: CfId) -> Result<u64, StorageError> {
+        self.snapshot.family_stored_bytes(family)
+    }
+}
+
+/// RAII cleanup for a provisional read-slot reservation. If the lease it belongs to is not completed
+/// (an error or panic between reserving the slot and constructing the [`SnapshotLease`]), `Drop`
+/// releases the slot exactly once; once the lease owns the slot, the guard is disarmed.
+struct ReadSlotGuard<'a> {
+    registry: &'a TxnRegistry,
+    reg_id: u64,
+    committed: bool,
+}
+
+impl ReadSlotGuard<'_> {
+    fn disarm(mut self) {
+        self.committed = true;
+    }
+
+    /// Consuming, infallible transfer of this reservation's slot ownership into a shared
+    /// [`SnapshotPin`] -- the one completed-lease path immediately wraps a disarmed guard's slot this
+    /// way instead of disarming and separately constructing the pin.
+    fn into_pin(self, owner: Arc<DatabaseInner>) -> Arc<SnapshotPin> {
+        let reg_id = self.reg_id;
+        self.disarm();
+        Arc::new(SnapshotPin { owner, reg_id })
+    }
+}
+
+impl Drop for ReadSlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.registry.unregister(self.reg_id);
+        }
+    }
+}
+
+/// An explicit, registered read transaction (durability.md §5/§6; phase-1 item 6). Owns its
+/// [`SnapshotLease`] (and therefore an `Arc<DatabaseInner>`), so it no longer borrows the
+/// [`Database`] and is `Send + 'static` for the Phase 5 producer-thread seam. `close`/`Drop` are
+/// idempotent: they drop the snapshot (releasing the read transaction then unregistering the slot,
+/// via the lease's `Drop`) and leave no usable snapshot behind.
+pub struct ReadTxn {
+    /// `Some` while open; `None` after `close` (a closed handle exposes no usable snapshot).
+    snapshot: Option<SnapshotRead>,
+    commit_seq: u64,
+}
+
+impl ReadTxn {
+    /// The `commit_seq` visible at the moment this snapshot was opened (retained across `close`).
+    pub fn commit_seq(&self) -> u64 {
+        self.commit_seq
+    }
+
+    /// The underlying explicit snapshot product while open; `None` once closed.
+    pub fn snapshot(&self) -> Option<&SnapshotRead> {
+        self.snapshot.as_ref()
+    }
+
+    /// Idempotently close: drop the snapshot (which releases the read transaction and then
+    /// unregisters the slot, in that order, via the lease's `Drop`) and leave no usable view behind.
+    /// A second call is a no-op — no underflow, double-unregister, or panic.
+    pub fn close(&mut self) {
+        self.snapshot = None;
+    }
+}
+
+impl Drop for ReadTxn {
+    fn drop(&mut self) {
+        // Delegate to the same idempotent close path; dropping the `Option` releases the lease.
+        self.snapshot = None;
+    }
+}
+
+impl crate::Storage for Database {
+    fn database_id(&self) -> DatabaseId {
+        self.database_id()
+    }
+    fn node(&self, id: NodeId) -> Result<Option<NodeSnapshot>, StorageError> {
+        self.node(id)
+    }
+    fn edge(&self, id: EdgeId) -> Result<Option<EdgeSnapshot>, StorageError> {
+        self.edge(id)
+    }
+}
+
+// ---- meta / counter helpers ----------------------------------------------------------------
+
+fn codec_error(error: CodecError) -> StorageError {
+    StorageError::Codec(format!("{error:?}"))
+}
+
+/// Allocate the next `u32` dictionary id via the neutral write-session seam: read the current
+/// counter (defaulting to `0` when absent), check the `u32` bound (ADR-052), then write the
+/// incremented counter back through `blind_put`. Distinct from [`ddl_alloc_u32`] only in that this
+/// one is specific to the three interning functions below and returns no `WriteCost`. The raw
+/// `redb::Table`-parameterized `alloc_u32` this mirrors was removed in Phase R Slice 5 sub-slice 5e
+/// Story 1, once `apply_reclaim_failed_generation` (its last remaining caller) was converted onto
+/// [`ddl_alloc_u32`] instead.
+fn intern_alloc_id(
+    session: &SelectedWriteSession<'_>,
+    meta_key: &'static str,
+) -> Result<u32, StorageError> {
+    let cur = crate::read::meta_u64(session, meta_key)?;
+    if cur > u32::MAX as u64 {
+        return Err(StorageError::CounterOverflow(meta_key));
+    }
+    let next = cur
+        .checked_add(1)
+        .ok_or(StorageError::CounterOverflow(meta_key))?;
+    let encoded = Codec::U64
+        .encode(LogicalValue::U64(next))
+        .map_err(codec_error)?;
+    session.blind_put(
+        CfId::Meta,
+        LogicalValue::Utf8(meta_key),
+        LogicalValue::Bytes(encoded.as_bytes()),
+    )?;
+    Ok(cur as u32)
+}
+
+/// Neutral counterpart of raw `alloc_u32` (Phase R Slice 5 sub-slice 5c Story 1): same
+/// default-zero-on-absent read, same checked `u32::MAX` bound (ADR-052), same `CounterOverflow`
+/// key, same one-mutation/eight-byte `WriteCost` -- over the selected write session's `PointRead`
+/// plus `blind_put` instead of a raw `redb::Table`. Distinct from [`intern_alloc_id`] (which is
+/// scoped to the three dictionary-interning functions and returns no `WriteCost`): this one serves
+/// the standalone `WriteTxn::next_index_id`/`next_index_job_id` methods (Story 1),
+/// `apply_create_index`'s own internal calls to the same two counters (Story 4),
+/// `apply_drop_index`'s own internal call to the job-id counter for its cleanup-job allocation
+/// (Story 6), and `apply_reclaim_failed_generation`'s own internal call to the same job-id counter
+/// for its own cleanup-job allocation (Phase R Slice 5 sub-slice 5e Story 1).
+fn ddl_alloc_u32(
+    session: &SelectedWriteSession<'_>,
+    meta_key: &'static str,
+) -> Result<(u32, WriteCost), StorageError> {
+    let cur = crate::read::meta_u64(session, meta_key)?;
+    if cur > u32::MAX as u64 {
+        return Err(StorageError::CounterOverflow(meta_key));
+    }
+    let next = cur
+        .checked_add(1)
+        .ok_or(StorageError::CounterOverflow(meta_key))?;
+    let encoded = Codec::U64
+        .encode(LogicalValue::U64(next))
+        .map_err(codec_error)?;
+    session.blind_put(
+        CfId::Meta,
+        LogicalValue::Utf8(meta_key),
+        LogicalValue::Bytes(encoded.as_bytes()),
+    )?;
+    let mut cost = WriteCost::default();
+    cost.add(1, 8);
+    Ok((cur as u32, cost))
+}
+
+/// Neutral counterpart of raw `alloc_generation` (Phase R Slice 5 sub-slice 5c Story 2): same
+/// per-index default-zero-on-absent read, same checked `u32` increment, same `"next_generation"`
+/// `CounterOverflow` key, same one-mutation/eight-byte `WriteCost` -- over the selected write
+/// session's `PointRead` plus `blind_put` for `CfId::IndexNextGeneration` instead of a raw
+/// `redb::Table<u32, u32>`. Serves the standalone `WriteTxn::next_generation` method (Story 2) and,
+/// since Story 4, `apply_create_index`'s own internal per-index generation allocation too.
+fn ddl_alloc_generation(
+    session: &SelectedWriteSession<'_>,
+    index_id: u32,
+) -> Result<(u32, WriteCost), StorageError> {
+    let cur = crate::read::read_u32_optional(
+        session,
+        CfId::IndexNextGeneration,
+        LogicalValue::U32(index_id),
+    )?
+    .unwrap_or(0);
+    let next = cur
+        .checked_add(1)
+        .ok_or(StorageError::CounterOverflow("next_generation"))?;
+    session.blind_put(
+        CfId::IndexNextGeneration,
+        LogicalValue::U32(index_id),
+        LogicalValue::U32(next),
+    )?;
+    let mut cost = WriteCost::default();
+    cost.add(1, 8);
+    Ok((cur, cost))
+}
+
+/// Neutral counterparts of the raw `apply_set_index_definition`/`apply_set_index_catalog`/
+/// `apply_set_index_job` row setters (Phase R Slice 5 sub-slice 5c Story 3): identical key
+/// construction and value encoding, over `blind_put` instead of a raw `redb::Table`. Serve the
+/// three standalone `WriteTxn::set_index_definition`/`set_index_catalog`/`set_index_job` methods
+/// (Story 3), `apply_create_index`'s own internal row writes (Story 4), `apply_drop_index`'s own
+/// internal calls to `ddl_set_index_catalog`/`ddl_set_index_job` (Story 6 -- `DROP` never writes a
+/// new definition row, so it has no analogous call to `ddl_set_index_definition`), and
+/// `apply_reclaim_failed_generation`'s own internal calls to `ddl_set_index_catalog`/
+/// `ddl_set_index_job` for the same reason (Phase R Slice 5 sub-slice 5e Story 1).
+fn ddl_set_index_definition(
+    session: &SelectedWriteSession<'_>,
+    label: u32,
+    prop: u32,
+    index_id: u32,
+    generation: u32,
+) -> Result<WriteCost, StorageError> {
+    let key = k_index_def(label, prop);
+    let val = k_gen(index_id, generation);
+    session.blind_put(
+        CfId::IndexByDefinition,
+        LogicalValue::Bytes(&key),
+        LogicalValue::Bytes(&val),
+    )?;
+    let mut cost = WriteCost::default();
+    cost.add(1, 16);
+    Ok(cost)
+}
+
+/// Neutral counterpart of raw `apply_remove_index_definition` (Phase R Slice 5 sub-slice 5c
+/// Story 6): identical key construction, over the new `WriteSession::blind_delete` instead of a
+/// raw `redb::Table`. Serves `apply_drop_index`'s own definition withdrawal and
+/// `apply_reclaim_failed_generation`'s own still-mapped-only withdrawal (Phase R Slice 5 sub-slice
+/// 5e Story 1).
+fn ddl_remove_index_definition(
+    session: &SelectedWriteSession<'_>,
+    label: u32,
+    prop: u32,
+) -> Result<WriteCost, StorageError> {
+    let key = k_index_def(label, prop);
+    session.blind_delete(CfId::IndexByDefinition, LogicalValue::Bytes(&key))?;
+    let mut cost = WriteCost::default();
+    cost.add(1, 8);
+    Ok(cost)
+}
+
+/// Neutral counterpart of raw `remove_index_job` (Phase R Slice 5 sub-slice 5e Story 2): identical
+/// key construction, over `WriteSession::blind_delete` instead of a raw `redb::Table`. Serves
+/// `prune_index_job_history_inner`'s own terminal-history removal only. Unlike the DDL row
+/// setters/removers above, terminal-history pruning was never charged against `WriteCost` (see
+/// [`Database::prune_index_job_history`]'s own doc comment); this neutral counterpart preserves
+/// that and returns no cost.
+fn ddl_remove_index_job(
+    session: &SelectedWriteSession<'_>,
+    job_id: u32,
+) -> Result<(), StorageError> {
+    session.blind_delete(CfId::IndexJobs, LogicalValue::U32(job_id))
+}
+
+fn ddl_set_index_catalog(
+    session: &SelectedWriteSession<'_>,
+    index_id: u32,
+    generation: u32,
+    row: &CatalogRow,
+) -> Result<WriteCost, StorageError> {
+    let key = k_gen(index_id, generation);
+    let encoded = encode(row)?;
+    session.blind_put(
+        CfId::IndexCatalog,
+        LogicalValue::Bytes(&key),
+        LogicalValue::Bytes(&encoded),
+    )?;
+    let mut cost = WriteCost::default();
+    cost.add(1, 8 + encoded.len() as u64);
+    Ok(cost)
+}
+
+fn ddl_set_index_job(
+    session: &SelectedWriteSession<'_>,
+    job_id: u32,
+    record: &JobRecord,
+) -> Result<WriteCost, StorageError> {
+    let encoded = encode(record)?;
+    session.blind_put(
+        CfId::IndexJobs,
+        LogicalValue::U32(job_id),
+        LogicalValue::Bytes(&encoded),
+    )?;
+    let mut cost = WriteCost::default();
+    cost.add(1, 4 + encoded.len() as u64);
+    Ok(cost)
+}
+
+/// Read one `JobRecord` back through the same selected write session (Phase R Slice 5 sub-slice
+/// 5c Story 5), used by `create_index_named_impl`'s and `drop_index_registered_impl`'s (Story 7)
+/// same-transaction typed readback of the job each one just registered, by `apply_drop_index`
+/// (Story 6) to look up an **earlier**, already-committed transaction's in-flight Building create
+/// job before cancelling it -- not a same-transaction read in that case -- and, the same way, by
+/// `apply_reclaim_failed_generation` to look up the earlier, already-committed create job driving
+/// the Failed generation it is retiring (Phase R Slice 5 sub-slice 5e Story 1). Delegates to the
+/// same free function `LocalRead::index_job` itself calls (`crate::read::read_record`),
+/// deliberately skipping `LocalRead`'s `check_ingest_policy` guard in every case: DDL's auto-commit
+/// boundary never overlaps a bulk-ingest interval, regardless of which transaction produced the
+/// row being read, so the guard is redundant here whether the row was written earlier in this same
+/// transaction or committed by an earlier one.
+fn ddl_read_registered_job(
+    session: &SelectedWriteSession<'_>,
+    job_id: u32,
+) -> Result<Option<JobRecord>, StorageError> {
+    crate::read::read_record(session, CfId::IndexJobs, LogicalValue::U32(job_id))
+}
+
+/// Intern `name` in the dictionary identified by `(fwd, rev, meta_key)`: return the existing id if
+/// present, else allocate one and write both directions. Parameterized by `CfId` (a runtime value)
+/// rather than duplicated per-kind like the raw table-generic predecessor, because `CfId` -- unlike
+/// a `redb::TableDefinition` const -- is exactly the kind of value the neutral seam is designed to
+/// thread through at runtime.
+fn intern_neutral(
+    session: &SelectedWriteSession<'_>,
+    fwd: CfId,
+    rev: CfId,
+    meta_key: &'static str,
+    name: &str,
+) -> Result<(u32, WriteCost), StorageError> {
+    if let Some(id) = crate::read::read_u32_optional(session, fwd, LogicalValue::Utf8(name))? {
+        return Ok((id, WriteCost::default())); // already durable: no new mutation
+    }
+    let id = intern_alloc_id(session, meta_key)?;
+    let mut cost = WriteCost::default();
+    session.blind_put(fwd, LogicalValue::Utf8(name), LogicalValue::U32(id))?;
+    cost.add(1, name.len() as u64 + 4);
+    session.blind_put(rev, LogicalValue::U32(id), LogicalValue::Utf8(name))?;
+    cost.add(1, name.len() as u64 + 4);
+    Ok((id, cost))
+}
+
+/// Initialize a freshly created, empty database: open every family once (auto-creating it) and
+/// write the 13 fresh metadata values in one Immediate transaction, committed exactly once with
+/// `commit_seq == 0` (`WriteSession::commit`'s own read-then-increment semantics would otherwise
+/// turn a freshly written `0` into `1`). Shared by `create_with_config` and
+/// `create_with_fault_plan_for_test` so the two constructors cannot drift.
+fn initialize_fresh_database(
+    owner: &SelectedDatabaseOwner,
+    uuid: DatabaseId,
+) -> Result<(), StorageError> {
+    let session = SelectedInitializationSession::begin(owner)?;
+    for family in CfId::ALL {
+        session.initialize_family(family)?;
+    }
+    write_fresh_meta(&session, uuid)?;
+    session.commit()
+}
+
+/// Write the fresh-database `meta` scalars (schema version, UUID, all counters at 0).
+fn write_fresh_meta(
+    session: &impl InitializationSession,
+    uuid: DatabaseId,
+) -> Result<(), StorageError> {
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_SCHEMA_VERSION),
+        LogicalValue::Bytes(&(SCHEMA_VERSION as u64).to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_UUID),
+        LogicalValue::Bytes(&uuid.0.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_COMMIT_SEQ),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_NEXT_NODE),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_NEXT_EDGE),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_NEXT_LABEL),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_NEXT_RELTYPE),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_NEXT_PROPKEY),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_NEXT_INDEX),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_NEXT_INDEX_JOB),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_NODE_COUNT),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_EDGE_COUNT),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )?;
+    // Written once at creation and never read or updated since `NODE_TOTAL_DEGREE`'s removal --
+    // `max_degree_upper_bound` is now derived from the explicit product. Retained so a
+    // database created by this version still carries every `meta` key an older build expects to
+    // find, rather than changing the on-disk key set as a side effect of a write-path change.
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_MAX_DEGREE_UPPER_BOUND),
+        LogicalValue::Bytes(&0u64.to_be_bytes()),
+    )
+}
+
+// ---- ownership ------------------------------------------------------------------------------
+
+/// Strip `Value::Null` entries so a stored `PropMap` never contains null (ADR-069, defense-in-depth
+/// at the storage boundary; `SET p = null` is equivalent to `REMOVE p`).
+fn strip_nulls(mut props: PropMap) -> PropMap {
+    props.retain(|_, v| !v.is_null());
+    props
+}
+
+/// A random 128-bit lineage id from the OS CSPRNG (ADR-043 treats it as a collision-free identity).
+fn random_u128() -> Result<u128, StorageError> {
+    let mut buf = [0u8; 16];
+    getrandom::getrandom(&mut buf).map_err(|e| StorageError::Io(format!("OS RNG: {e}")))?;
+    Ok(u128::from_be_bytes(buf))
+}
+
+// ---- batch-scoped ingest (P3 slice 5, P1-origin ingest optimization) ------------------------
+
+// Every family `Batch::create_node`/`Batch::create_edge` (and their property-index maintenance)
+// can touch is opened once per `WriteTxn::ingest`, rather than once per operation. The concrete
+// typed-table bundle is sealed behind `SelectedMutationBatch`; these helpers depend only on
+// `MutationBatch`.
+
+fn batch_read_u64(
+    tables: &impl MutationBatch,
+    family: CfId,
+    key: LogicalValue<'_>,
+) -> Result<u64, StorageError> {
+    tables
+        .point_get(family, key)?
+        .map(
+            |guard| match Codec::U64.decode(guard.as_bytes()).map_err(codec_error)? {
+                DecodedValue::U64(value) => Ok(value),
+                _ => unreachable!("u64 codec returned another logical kind"),
+            },
+        )
+        .transpose()
+        .map(|value| value.unwrap_or(0))
+}
+
+fn batch_write_u64(
+    tables: &mut impl MutationBatch,
+    family: CfId,
+    key: LogicalValue<'_>,
+    value: u64,
+) -> Result<(), StorageError> {
+    tables.blind_put(family, key, LogicalValue::U64(value))
+}
+
+fn batch_alloc_meta(
+    tables: &mut impl MutationBatch,
+    key: &'static str,
+) -> Result<u64, StorageError> {
+    let cur = batch_read_u64(tables, CfId::Meta, LogicalValue::Utf8(key))?;
+    let next = cur
+        .checked_add(1)
+        .ok_or(StorageError::CounterOverflow(key))?;
+    let encoded = next.to_be_bytes();
+    tables.blind_put(
+        CfId::Meta,
+        LogicalValue::Utf8(key),
+        LogicalValue::Bytes(&encoded),
+    )?;
+    Ok(cur)
+}
+
+fn batch_counter_inc_meta(
+    tables: &mut impl MutationBatch,
+    key: &'static str,
+) -> Result<u64, StorageError> {
+    let cur = batch_read_u64(tables, CfId::Meta, LogicalValue::Utf8(key))?;
+    let next = cur
+        .checked_add(1)
+        .ok_or(StorageError::CounterOverflow(key))?;
+    let encoded = next.to_be_bytes();
+    tables.blind_put(
+        CfId::Meta,
+        LogicalValue::Utf8(key),
+        LogicalValue::Bytes(&encoded),
+    )?;
+    Ok(next)
+}
+
+fn batch_stat_inc_u32(
+    tables: &mut impl MutationBatch,
+    family: CfId,
+    key: u32,
+) -> Result<(), StorageError> {
+    let cur = batch_read_u64(tables, family, LogicalValue::U32(key))?;
+    let next = cur
+        .checked_add(1)
+        .ok_or(StorageError::CounterOverflow("stat_count"))?;
+    batch_write_u64(tables, family, LogicalValue::U32(key), next)
+}
+
+fn batch_stat_inc_gen(
+    tables: &mut impl MutationBatch,
+    family: CfId,
+    key: [u8; 8],
+) -> Result<(), StorageError> {
+    let cur = batch_read_u64(tables, family, LogicalValue::Bytes(&key))?;
+    let next = cur
+        .checked_add(1)
+        .ok_or(StorageError::CounterOverflow("stat_index_count"))?;
+    batch_write_u64(tables, family, LogicalValue::Bytes(&key), next)
+}
+
+fn batch_self_loop_inc(
+    tables: &mut impl MutationBatch,
+    node: u64,
+    ty: u32,
+) -> Result<(), StorageError> {
+    let key = k_node_ty(node, ty);
+    let cur = batch_read_u64(tables, CfId::SelfLoopDegree, LogicalValue::Bytes(&key))?;
+    let next = cur
+        .checked_add(1)
+        .ok_or(StorageError::CounterOverflow("self_loop_degree"))?;
+    batch_write_u64(
+        tables,
+        CfId::SelfLoopDegree,
+        LogicalValue::Bytes(&key),
+        next,
+    )
+}
+
+/// Saturating per-key decrement over a `u64`-valued family, removing the key entirely once it hits
+/// 0 (never leaves a ghost zero-valued row for `Degree`/`SelfLoopDegree`/`StatReltypeCount`/
+/// `StatLabelCount`, the four families this helper serves).
+fn batch_dec_saturating_or_remove(
+    tables: &mut impl MutationBatch,
+    family: CfId,
+    key: LogicalValue<'_>,
+) -> Result<(), StorageError> {
+    let cur = batch_read_u64(tables, family, key)?;
+    let next = cur.saturating_sub(1);
+    if next == 0 {
+        tables.blind_delete(family, key)
+    } else {
+        batch_write_u64(tables, family, key, next)
+    }
+}
+
+/// Decrement `degree[(node, dir, ty)]`, saturating and removing at 0 (Phase R Slice 5 sub-slice 5b
+/// Story 3 — the neutral inverse of [`batch_apply_create_edge`]'s degree bump).
+fn batch_dec_degree(
+    tables: &mut impl MutationBatch,
+    node: u64,
+    dir: u8,
+    ty: u32,
+) -> Result<(), StorageError> {
+    let key = k_degree(node, dir, ty);
+    batch_dec_saturating_or_remove(tables, CfId::Degree, LogicalValue::Bytes(&key))
+}
+
+/// Decrement `self_loop_degree[(node, ty)]`, saturating and removing at 0.
+fn batch_self_loop_dec(
+    tables: &mut impl MutationBatch,
+    node: u64,
+    ty: u32,
+) -> Result<(), StorageError> {
+    let key = k_node_ty(node, ty);
+    batch_dec_saturating_or_remove(tables, CfId::SelfLoopDegree, LogicalValue::Bytes(&key))
+}
+
+/// Decrement a `u32`-keyed stat counter table, saturating and removing at 0 (generic over `family`
+/// so it serves both `StatReltypeCount` and `StatLabelCount`).
+fn batch_stat_dec_u32(
+    tables: &mut impl MutationBatch,
+    family: CfId,
+    key: u32,
+) -> Result<(), StorageError> {
+    batch_dec_saturating_or_remove(tables, family, LogicalValue::U32(key))
+}
+
+/// Decrement a plain `Meta` scalar counter, saturating at 0 -- never removed (unlike the
+/// per-key stat tables above, a meta counter is expected to always exist; `read::meta_u64`
+/// already treats an absent key as `0`, so writing a literal `0` here is equivalent in every
+/// observable way, and avoids introducing a "sometimes absent" meta key no other code path
+/// expects).
+fn batch_counter_dec_meta(
+    tables: &mut impl MutationBatch,
+    key: &'static str,
+) -> Result<(), StorageError> {
+    let cur = batch_read_u64(tables, CfId::Meta, LogicalValue::Utf8(key))?;
+    let encoded = cur.saturating_sub(1).to_be_bytes();
+    tables.blind_put(
+        CfId::Meta,
+        LogicalValue::Utf8(key),
+        LogicalValue::Bytes(&encoded),
+    )
+}
+
+/// Conservative fixed byte estimate charged to `MemoryOwner::WriteOverlay` per *new distinct key*
+/// added to any `EdgeCounterAccumulator` map (never per update to an existing key, since that only
+/// bumps an already-reserved `u64` in place). `BTreeMap` node overhead is real but not exactly
+/// predictable from the outside; this over-estimates deliberately so the governed reservation fails
+/// closed before actual RSS would exceed it, never the reverse.
+const ACCUM_ENTRY_OVERHEAD_BYTES: usize = 64;
+
+/// Batch-local, in-memory accumulator for the per-edge scalar counters that `EdgeCounterMode::Immediate`
+/// otherwise touches with an independent `get`+`insert` per edge even when many edges within
+/// one [`WriteTxn::ingest`] batch share the same key — a fixed [`RelTypeId`] across the whole
+/// dataset, or a hub node's repeated `DEGREE` touches. Flushed exactly once, at
+/// the end of `ingest()`, into the real tables via one `get`+`insert` per *distinct* key touched:
+/// identical final bytes and identical checked-overflow condition to N sequential per-edge
+/// increments (unsigned addition's overflow depends only on the true summed value, never on
+/// grouping/order), just fewer actual B-tree operations. `BTreeMap` (not `HashMap`) so the flush
+/// itself iterates in ascending on-disk key order (`tables.rs`'s big-endian layout) — a sequential
+/// sweep per batch, not a random one — with no separate sort step needed.
+///
+/// Deliberately narrow in scope: does **not** defer `EDGES`/`OUT_ADJ`/`IN_ADJ`/`OUT_PAIR`/
+/// `M_NEXT_EDGE`/`M_EDGE_COUNT`/`SELF_LOOP_DEGREE` — those stay exactly as immediate as before. Only
+/// `DEGREE` and `STAT_RELTYPE_COUNT` are coalesced — the counter families with real same-key reuse within a
+/// realistic batch; the rest have no such reuse to exploit and coalescing them would only add risk.
+#[derive(Default)]
+struct EdgeCounterAccumulator {
+    /// `k_degree(node, dir, ty) -> delta`.
+    degree: BTreeMap<[u8; 13], u64>,
+    /// `RelTypeId -> delta`.
+    reltype_count: BTreeMap<u32, u64>,
+    /// Governed memory backing the two maps above (`MemoryOwner::WriteOverlay`); grown by
+    /// [`ACCUM_ENTRY_OVERHEAD_BYTES`] on every genuinely new key, released when [`Self::flush`]
+    /// clears the maps (or when the whole accumulator drops without ever flushing).
+    reservation: Option<Reservation>,
+    /// Set only at the very end of [`Self::flush`], after every table write it makes has already
+    /// succeeded — deliberately NOT at entry (see `flush`'s own doc comment for why: setting it
+    /// early would let a panic partway through `flush` escape `Drop` unpoisoned). `Batch`'s `Drop`
+    /// impl treats `flushed == false` as "this flush never *fully* completed" and poisons on that
+    /// basis — covering both "`flush` was never reached at all" (the `ingest` closure unwound
+    /// first) and "`flush` was reached but did not finish" (an error or panic partway through).
+    flushed: bool,
+}
+
+impl EdgeCounterAccumulator {
+    /// Charge one new distinct key's worth of governed memory, growing the existing reservation or
+    /// creating it on the very first key. This accumulator's own local state stays consistent
+    /// either way: a refusal here happens before this key is ever inserted into the map, so nothing
+    /// needs to be undone and the accumulator remains flushable. That said, a refusal here is
+    /// **not** an ordinary, non-poisoning error for the enclosing operation: `Batch::create_edge`
+    /// classifies the resulting `StorageError::Resource` as `PoisonReason::CounterResourceFailed`,
+    /// because by the time this is called this edge's structural writes have already landed in the
+    /// uncommitted write transaction (see [`Batch`]'s own doc comment).
+    fn charge_new_key(&mut self, governor: &MemoryGovernor) -> Result<(), StorageError> {
+        match &mut self.reservation {
+            Some(r) => r.try_grow(ACCUM_ENTRY_OVERHEAD_BYTES)?,
+            None => {
+                self.reservation = Some(
+                    governor.try_reserve(MemoryOwner::WriteOverlay, ACCUM_ENTRY_OVERHEAD_BYTES)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn bump_degree(
+        &mut self,
+        governor: &MemoryGovernor,
+        node: u64,
+        dir: u8,
+        ty: u32,
+    ) -> Result<(), StorageError> {
+        let key = k_degree(node, dir, ty);
+        if !self.degree.contains_key(&key) {
+            self.charge_new_key(governor)?;
+        }
+        let entry = self.degree.entry(key).or_insert(0);
+        *entry = entry
+            .checked_add(1)
+            .ok_or(StorageError::CounterOverflow("degree"))?;
+        Ok(())
+    }
+
+    fn bump_reltype_count(
+        &mut self,
+        governor: &MemoryGovernor,
+        ty: u32,
+    ) -> Result<(), StorageError> {
+        if !self.reltype_count.contains_key(&ty) {
+            self.charge_new_key(governor)?;
+        }
+        let entry = self.reltype_count.entry(ty).or_insert(0);
+        *entry = entry
+            .checked_add(1)
+            .ok_or(StorageError::CounterOverflow("stat_count"))?;
+        Ok(())
+    }
+
+    /// Flush every accumulated delta into the real tables, one `get`+`insert` per distinct key, in
+    /// ascending key order. Called unconditionally at the end of `ingest()` regardless of whether
+    /// the closure returned `Ok` or an ordinary `Err` — today's `ingest()` does not roll back on an
+    /// ordinary closure error (only specific poisoning errors do), so whatever prefix of edges
+    /// already landed in the uncommitted write transaction needs its counters to land too, or a
+    /// caller that commits that prefix anyway would get a database whose counters silently disagree
+    /// with its adjacency data.
+    ///
+    /// `self.flushed` is set only at the very end, after every table write below has succeeded —
+    /// deliberately NOT at entry. `Batch`'s `Drop` impl treats `flushed == false` as "this flush
+    /// never (fully) completed" and poisons on that basis; setting the flag early would let a panic
+    /// from a table operation partway through this function (a real, if rare, possibility — backend
+    /// I/O, not just this function's own `checked_add`s) escape past `Drop` unpoisoned, leaving a
+    /// caller that catches the panic and retains the transaction able to commit a partial flush.
+    fn flush(&mut self, tables: &mut impl MutationBatch) -> Result<(), StorageError> {
+        for (key, delta) in self.degree.iter() {
+            let cur = batch_read_u64(tables, CfId::Degree, LogicalValue::Bytes(key))?;
+            let next = cur
+                .checked_add(*delta)
+                .ok_or(StorageError::CounterOverflow("degree"))?;
+            batch_write_u64(tables, CfId::Degree, LogicalValue::Bytes(key), next)?;
+        }
+        for (ty, delta) in self.reltype_count.iter() {
+            let cur = batch_read_u64(tables, CfId::StatReltypeCount, LogicalValue::U32(*ty))?;
+            let next = cur
+                .checked_add(*delta)
+                .ok_or(StorageError::CounterOverflow("stat_count"))?;
+            batch_write_u64(tables, CfId::StatReltypeCount, LogicalValue::U32(*ty), next)?;
+        }
+        self.degree.clear();
+        self.reltype_count.clear();
+        self.reservation = None;
+        self.flushed = true;
+        Ok(())
+    }
+}
+
+/// A batch-scoped bulk-ingest handle (P3 scope: the P1-origin `WriteTxn::ingest` optimization).
+/// Obtained from [`WriteTxn::ingest`]; exposes `create_node`/`create_edge` that route through the
+/// same shared structural implementations (`batch_apply_create_node`/`batch_apply_create_edge`,
+/// Phase R Slice 5 sub-slice 5b Stories 1-2) as `WriteTxn`'s own single-op methods, over one shared
+/// borrowing mutation batch instead of re-opening tables per call. The one deliberate difference is
+/// `EdgeCounterMode`: `WriteTxn::create_edge` writes `DEGREE`/`STAT_RELTYPE_COUNT` immediately,
+/// per-edge, checking `current_txn_local_value.checked_add(1)` -- the value this transaction's own
+/// mutation batch currently reads back, which may already reflect this same transaction's own
+/// earlier uncommitted writes, not necessarily the durably-committed value. `Batch::create_edge`
+/// instead coalesces them into `counters` (an [`EdgeCounterAccumulator`]) with **three** distinct
+/// failure sites, not one, only the last of which is deferred: (1)
+/// [`EdgeCounterAccumulator::charge_new_key`]'s governor `try_grow`/`try_reserve` can refuse
+/// immediately, per edge, on the first touch of a new key -- classified
+/// `PoisonReason::CounterResourceFailed`, right here in `create_edge`; (2)
+/// `EdgeCounterAccumulator::bump_degree`/`bump_reltype_count` check
+/// `in_memory_delta.checked_add(1)` immediately, per edge, inside this same `create_edge` call --
+/// classified `PoisonReason::CounterFlushFailed`, also right here, not deferred; (3) separately,
+/// [`EdgeCounterAccumulator::flush`] checks
+/// `current_txn_local_value.checked_add(accumulated_delta)` once, at the end of the whole
+/// `WriteTxn::ingest` call, also classified `CounterFlushFailed` -- only *this* third check is
+/// genuinely deferred, discovered after every edge's structural writes in the batch have already
+/// landed in the uncommitted write transaction (see `WriteTxn::ingest`'s own doc comment). `Batch`
+/// remains a purely additive path for callers doing many creates in one transaction
+/// (`grax-testkit::datasets`, ingest-heavy tests); it does not replace or remove `WriteTxn`'s own
+/// single-op methods.
+///
+/// `create_edge` defers `DEGREE`/`STAT_RELTYPE_COUNT` into `counters`
+/// (an [`EdgeCounterAccumulator`]) rather than writing them through immediately — see that type's
+/// doc comment. `WriteTxn::ingest` flushes it unconditionally before returning; this struct's own
+/// `Drop` is the backstop for the one path that can skip that flush — the closure panicking and the
+/// panic being caught above `ingest()` while the same `WriteTxn` is retained and reused.
+pub struct Batch<'b, 'db> {
+    tables: SelectedMutationBatch<'b>,
+    txn: &'b WriteTxn<'db>,
+    counters: EdgeCounterAccumulator,
+}
+
+impl Drop for Batch<'_, '_> {
+    fn drop(&mut self) {
+        if !self.counters.flushed {
+            *self.txn.poisoned.borrow_mut() = Some(PoisonReason::CounterFlushFailed(
+                "ingest closure unwound before its deferred counters were flushed",
+            ));
+        }
+    }
+}
+
+/// RAII guard for [`WriteTxn::ingest`]'s active-bulk-ingest interval (RDB-R-BR05). Acquiring it
+/// marks the interval active from *before* the borrowing batch is even attempted — covering the
+/// acquisition attempt itself, not only a successfully-opened batch — through the guard's own
+/// drop. A failed acquisition, an ordinary closure error, or an unwind through the whole `ingest`
+/// call all clear the flag exactly once, on every terminal path, via this one `Drop` impl, with no
+/// second cleanup mechanism to keep in sync.
+struct IngestGuard<'a> {
+    flag: &'a std::cell::Cell<bool>,
+}
+
+impl<'a> IngestGuard<'a> {
+    fn acquire(flag: &'a std::cell::Cell<bool>) -> Self {
+        flag.set(true);
+        Self { flag }
+    }
+}
+
+impl Drop for IngestGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.set(false);
+    }
+}
+
+impl Batch<'_, '_> {
+    pub fn create_node(
+        &mut self,
+        labels: Vec<LabelId>,
+        props: PropMap,
+    ) -> Result<NodeId, StorageError> {
+        self.txn.check_not_poisoned()?;
+        let id = self.txn.charge_or_poison_val(batch_apply_create_node(
+            &mut self.tables,
+            &labels,
+            props,
+        ))?;
+        self.txn.touch_topology(id);
+        for l in &labels {
+            self.txn.touch_label(*l);
+        }
+        Ok(id)
+    }
+
+    pub fn create_edge(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        ty: RelTypeId,
+        props: PropMap,
+    ) -> Result<EdgeId, StorageError> {
+        self.txn.check_not_poisoned()?;
+        let mut mode = EdgeCounterMode::Deferred(&mut self.counters, self.txn.governor);
+        let (id, cost) =
+            match batch_apply_create_edge(&mut self.tables, &mut mode, src, dst, ty, props) {
+                Ok(ok) => ok,
+                // The ONLY error `batch_apply_create_edge` can return before this edge's structural
+                // writes (EDGES/OUT_ADJ/IN_ADJ/OUT_PAIR/SELF_LOOP_DEGREE) begin — safely
+                // ordinary and retryable, exactly like ordinary `WriteTxn::create_edge`'s own
+                // (`EdgeCounterMode::Immediate`) call to the same shared function.
+                Err(e @ StorageError::MissingEndpoint(_)) => return Err(e),
+                // Every other error happens strictly AFTER this edge's structural writes already
+                // landed in the uncommitted write transaction: a checked-add overflow on one of the
+                // coalesced counters, or the governor refusing to grow the accumulator's reservation.
+                // Neither has a safe "ordinary, retryable" outcome — the edge structurally exists
+                // either way, but its counter contribution may be partial — so poison here rather
+                // than let an ordinary ("this specific call failed, the transaction is still fine")
+                // error mask it.
+                Err(StorageError::CounterOverflow(name)) => {
+                    *self.txn.poisoned.borrow_mut() = Some(PoisonReason::CounterFlushFailed(name));
+                    return Err(StorageError::CounterOverflow(name));
+                }
+                Err(StorageError::Resource(limit)) => {
+                    *self.txn.poisoned.borrow_mut() =
+                        Some(PoisonReason::CounterResourceFailed(limit.clone()));
+                    return Err(StorageError::Resource(limit));
+                }
+                Err(e) => return Err(e), // unreachable today; never silently poison an unknown shape
+            };
+        self.txn.charge(cost)?;
+        self.txn.touch_topology(src);
+        self.txn.touch_topology(dst);
+        Ok(id)
+    }
+}
+
+// ---- explicit write transaction -----------------------------------------------------------
+
+/// An explicit multi-statement write transaction (ADR-065). Holds the `WriteGate` permit and the
+/// selected write session; reads via [`WriteTxn::local_read`] observe uncommitted same-txn writes.
+/// Dropping without `commit` aborts.
+pub struct WriteTxn<'db> {
+    session: Option<SelectedWriteSession<'db>>,
+    _permit: crate::gate::WritePermit,
+    dict: &'db DictCache,
+    governor: &'db MemoryGovernor,
+    limits: WriteLimits,
+    effects_sink: &'db dyn EffectsSink,
+    /// Names/ids interned in this txn, merged into the shared cache only after a successful
+    /// commit (ADR-041) — never mutated on rollback/abort.
+    overlay: std::cell::RefCell<Vec<(DictKind, String, u32)>>,
+    /// Cumulative logical mutation/byte counts, checked against `limits` on every mutating call.
+    mutation_count: std::cell::Cell<u64>,
+    byte_count: std::cell::Cell<u64>,
+    /// Set once a cap is crossed or an `Online` index encoding fails; the txn is rollback-only from
+    /// then on (durability.md §5, ADR-030).
+    poisoned: std::cell::RefCell<Option<PoisonReason>>,
+    /// Set by [`IngestGuard::acquire`] for the exact duration of one [`WriteTxn::ingest`] call
+    /// (the borrowing-batch acquisition attempt itself, through the unconditional deferred-counter
+    /// flush, through batch teardown), cleared by the guard's `Drop` on every terminal path
+    /// including a failed acquisition and unwind. Interval-scoped, unlike `poisoned` above —
+    /// distinct state on purpose (RDB-R-BR05): a nested/blocked bulk-ingest attempt must be typed
+    /// and retryable once the interval ends, never a permanent rollback-only failure.
+    ingest_active: std::cell::Cell<bool>,
+    /// Accumulated post-commit effects (ADR-036/048/061), delivered to `effects_sink` only after
+    /// a successful commit — never mutated on rollback/abort.
+    effects: std::cell::RefCell<CommitEffectsAccum>,
+    registry: &'db TxnRegistry,
+    reg_id: u64,
+    /// The shared core, for publishing a post-commit index-scheduler wake (Slice 02).
+    core: &'db DatabaseInner,
+    /// Set (via `charge`) when a mutation created index-scheduler work; if still set at a successful
+    /// `commit()`, a post-commit wake is published (never on rollback/abort).
+    wake_on_commit: std::cell::Cell<bool>,
+    /// Control context (Slice 03): the cancellation token / deadline this write was begun under, if
+    /// any. Re-checked **once** in `commit()` immediately before durable commit begins (the pre-commit
+    /// boundary, ADR-037/049). `None`/`None` for the uncancelled embedded/maintenance paths — an inert
+    /// context that never rejects a commit. An owned `CancellationToken` clone (cheap `Arc`).
+    cancel: Option<CancellationToken>,
+    deadline: Option<Deadline>,
+}
+
+impl<'db> WriteTxn<'db> {
+    /// The transaction's own selected write session (Phase R Slice 5 sub-slice 5d Story 7): the
+    /// neutral session itself, not a raw transaction accessor -- 5f Story 2 removed the former raw
+    /// `w()`/`legacy_redb()` escape hatch this method's own doc comment used to compare itself
+    /// against; every one of `w()`'s own callers is now converted to this method (or a further
+    /// neutral operation over it) instead.
+    fn session(&self) -> &SelectedWriteSession<'_> {
+        self.session.as_ref().expect("write txn already finished")
+    }
+
+    /// The transaction's neutral mutation-batch handle, freshly borrowed from the selected write
+    /// session for one lexically-scoped call (Phase R Slice 5 sub-slice 5b Story 1). Mirrors the
+    /// exact `self.session.as_ref().expect(...).mutation_batch()?` access `WriteTxn::ingest`
+    /// already uses for `Batch` -- a named accessor now that ordinary single-op mutations need the
+    /// same borrow, not a new capability.
+    fn batch(&self) -> Result<SelectedMutationBatch<'_>, StorageError> {
+        self.session
+            .as_ref()
+            .expect("write txn already finished")
+            .mutation_batch()
+    }
+
+    /// The narrower `mutation_batch_core_only()` counterpart of [`Self::batch`] (Phase R Slice 5
+    /// sub-slice 5b Story 2): for ordinary single-op mutations that structurally never touch
+    /// `LabelIndex`/`StatLabelCount` or any index-catalog/prop-index/index-job family --
+    /// `WriteTxn::create_edge`, `delete_edge`, `set_edge_prop`, and `remove_edge_prop` -- skipping
+    /// those eight `open_table` calls avoids paying bulk ingestion's "open everything up front"
+    /// cost on every single edge operation. `alloc_ops::allocation_per_operation_gates` verifies
+    /// this keeps edge *creation* within its allocation-per-edge gate's tolerance of the
+    /// pre-neutral-seam raw path (that gate exercises `create_edge` only, both ordinary and via
+    /// bulk `ingest`); edge deletion shares the same nine-family core batch width by construction
+    /// but has no separate allocation-gate measurement of its own. Edge-property mutation's own
+    /// pre-neutral-seam raw path opened only `EDGES`, so `batch_core()` is not full parity there,
+    /// only the narrower of the two available batch widths.
+    fn batch_core(&self) -> Result<SelectedMutationBatch<'_>, StorageError> {
+        self.session
+            .as_ref()
+            .expect("write txn already finished")
+            .mutation_batch_core_only()
+    }
+
+    /// Fail fast if a prior mutation already poisoned the txn (rollback-only from then on).
+    fn check_not_poisoned(&self) -> Result<(), StorageError> {
+        if let Some(reason) = self.poisoned.borrow().clone() {
+            return Err(reason.into_error());
+        }
+        Ok(())
+    }
+
+    /// Refuse with the typed [`StorageError::BulkIngestActive`] while this transaction's active
+    /// bulk-ingest interval is open (RDB-R-BR05). Distinct from `check_not_poisoned` above (which
+    /// already covers every poison reason, including the two counter-related ones
+    /// [`crate::read::LocalRead::check_ingest_policy`] specifically matches on) — dictionary
+    /// interning already calls `check_not_poisoned`, so the only piece it was missing is this one.
+    fn check_ingest_active(&self) -> Result<(), StorageError> {
+        if self.ingest_active.get() {
+            return Err(StorageError::BulkIngestActive);
+        }
+        Ok(())
+    }
+
+    /// Poison the txn with an `Online`-generation encoding failure (ADR-030: "fails the entire user
+    /// transaction," not just this one call) and return the error to propagate. Any writes this
+    /// specific call already made stay in the uncommitted write transaction, but `commit()` will
+    /// now refuse — the same "poison, don't roll back the call's own writes, let `commit()` refuse"
+    /// contract [`WriteTxn::charge`] uses for `WriteTooLarge`.
+    fn poison_index_encoding(
+        &self,
+        label: LabelId,
+        prop: PropKeyId,
+        node: NodeId,
+        reason: String,
+    ) -> StorageError {
+        let poison = PoisonReason::IndexEncoding {
+            label,
+            prop,
+            node,
+            reason,
+        };
+        let err = poison.clone().into_error();
+        *self.poisoned.borrow_mut() = Some(poison);
+        err
+    }
+
+    /// Charge a mutation's deterministic logical cost. Crossing either cap poisons the txn
+    /// (rollback-only) and returns `WriteTooLarge`; the counters are left at their pre-charge
+    /// values on failure (the crossing operation's own writes already landed in the uncommitted
+    /// write transaction, but `commit()` will refuse — durability.md §5).
+    fn charge(&self, cost: WriteCost) -> Result<(), StorageError> {
+        let new_mutations = self.mutation_count.get() + cost.mutations;
+        let new_bytes = self.byte_count.get() + cost.bytes;
+        if new_mutations > self.limits.max_write_mutations
+            || new_bytes > self.limits.max_write_bytes
+        {
+            let reason = format!(
+                "cumulative write exceeds cap: mutations {new_mutations}/{} bytes {new_bytes}/{}",
+                self.limits.max_write_mutations, self.limits.max_write_bytes
+            );
+            *self.poisoned.borrow_mut() = Some(PoisonReason::WriteTooLarge(reason.clone()));
+            return Err(StorageError::WriteTooLarge { reason });
+        }
+        self.mutation_count.set(new_mutations);
+        self.byte_count.set(new_bytes);
+        // Remember (until commit) if this write created index-scheduler work (Slice 02). `charge` is
+        // the single funnel every successfully-applied cost flows through (incl. `charge_or_poison*`
+        // and the batch path), so this catches CREATE/DROP INDEX and Building->Failed transitions.
+        if cost.scheduler_work {
+            self.wake_on_commit.set(true);
+        }
+        Ok(())
+    }
+
+    /// Charge a mutation's cost on success; on an `Online`-generation encoding failure, poison the
+    /// txn (ADR-030) instead of just returning the plain error. Any other error propagates
+    /// unpoisoned — e.g. `MissingNode` is always safely retryable in the same txn, unlike this one.
+    fn charge_or_poison(
+        &self,
+        result: Result<WriteCost, StorageError>,
+    ) -> Result<(), StorageError> {
+        self.charge_or_poison_val(result.map(|cost| ((), cost)))
+    }
+
+    /// [`WriteTxn::charge_or_poison`] for an `apply_*` that also returns a value (e.g. a fresh
+    /// `NodeId`).
+    fn charge_or_poison_val<T>(
+        &self,
+        result: Result<(T, WriteCost), StorageError>,
+    ) -> Result<T, StorageError> {
+        match result {
+            Ok((val, cost)) => {
+                self.charge(cost)?;
+                Ok(val)
+            }
+            Err(StorageError::IndexEncodingError {
+                label,
+                prop,
+                node,
+                reason,
+            }) => Err(self.poison_index_encoding(label, prop, node, reason)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn touch_topology(&self, node: NodeId) {
+        self.effects.borrow_mut().topology_keys.push(node);
+    }
+    fn touch_label(&self, label: LabelId) {
+        self.effects.borrow_mut().label_ids.push(label);
+    }
+
+    /// Borrow the explicit transaction-local read product (read-your-own-writes).
+    ///
+    /// Every operation on the returned handle refuses with the typed
+    /// [`StorageError::BulkIngestActive`] for the exact duration of this transaction's active
+    /// [`WriteTxn::ingest`] interval (RDB-R-BR05) — checked at each operation's call time, so a
+    /// handle obtained before `ingest()` starts is covered exactly the same as one obtained during
+    /// it, including from inside an `ingest` closure's own captured `self`
+    /// (e.g. `txn.ingest(|b| { txn.local_read()...; b.create_edge(...) })` — legal Rust, since
+    /// `ingest` only borrows `&self`, so the closure can hold another `&WriteTxn` to the same
+    /// transaction). This is a deliberate, documented product policy — a strengthening over the
+    /// prior behavior of relying on whichever table happened to already be open inside
+    /// `ingest`'s borrowing batch — not an incidental table-open conflict. Called normally, after
+    /// `ingest` has returned, this has no caveat.
+    ///
+    /// Separately: once this transaction is poisoned for either counter-related reason —
+    /// `Batch`'s own incomplete-flush backstop, or a coalesced counter bump that failed
+    /// mid-`create_edge` after that edge's structural writes already landed
+    /// ([`PoisonReason::CounterFlushFailed`] / [`PoisonReason::CounterResourceFailed`]) — every
+    /// operation on the returned handle instead refuses with that exact poison error
+    /// ([`PoisonReason::into_error`]), permanently, for the rest of this transaction's life. The
+    /// cleared active interval must never be read as "safe to read this transaction's
+    /// structurally-written-but-counter-incomplete state." Every *other* poison reason
+    /// (`WriteTooLarge`, `IndexEncoding`) is unrelated to counter integrity and does not block
+    /// reads here. See
+    /// `local_read_every_operation_matrix_rejects_during_active_ingest_regardless_of_construction_time`
+    /// / `ingest_captured_read_view_during_batch_fails_with_typed_policy_not_silently_stale` /
+    /// `local_read_rejects_torn_edge_view_after_caught_unwind_leaves_counters_incomplete` /
+    /// `local_read_rejects_torn_edge_view_after_mid_create_edge_counter_poisoning`
+    /// (`tests/ingest_batch.rs`) for the exact, tested boundary.
+    pub fn local_read(&self) -> LocalRead<'_> {
+        LocalRead::new(
+            self.session().local_read(),
+            &self.ingest_active,
+            &self.poisoned,
+        )
+    }
+
+    /// Run `f` against a [`Batch`] that opens every table it needs **once**, shared across every
+    /// `create_node`/`create_edge` call `f` makes — the batch-scoped bulk-ingest path (P1-origin
+    /// optimization, landed in P3 alongside `prop_index`'s own new table). Node/edge records and
+    /// adjacency (`OUT_ADJ`/`IN_ADJ`/`OUT_PAIR`) are applied immediately.
+    /// `DEGREE`/`STAT_RELTYPE_COUNT` are instead coalesced into an [`EdgeCounterAccumulator`]
+    /// and flushed once, right before this
+    /// call returns — see `local_read`'s own doc comment for the one thing that changes as a result
+    /// (a `local_read()` reached from inside this closure's own captured `WriteTxn` fails loudly
+    /// rather than silently seeing stale counters; [`WriteTxn::local_read`] called normally, after
+    /// `ingest` returns, is unaffected — ADR-065 needs no extension there). `Batch::create_node`/
+    /// `create_edge` route through the same shared structural implementations as `WriteTxn`'s own
+    /// single-op methods (Phase R Slice 5 sub-slice 5b Stories 1-2 -- see [`Batch`]'s own doc
+    /// comment for the one deliberate difference, immediate vs. deferred edge-counter writes and
+    /// the poisoning classification that follows from it); this is an additive path for callers
+    /// doing many creates in one transaction, not a replacement for the single-op methods.
+    pub fn ingest<F, T>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&mut Batch<'_, 'db>) -> Result<T, StorageError>,
+    {
+        // Checked before `check_not_poisoned()` so a stuck-`true` flag is never masked by an
+        // unrelated poison: on every path that exists today (poisoned but not actively ingesting)
+        // this flag is `false`, so the check below passes through immediately and the poison check
+        // fires exactly as before (RDB-R-BR05).
+        if self.ingest_active.get() {
+            return Err(StorageError::BulkIngestActive);
+        }
+        self.check_not_poisoned()?;
+        // Acquired before the borrowing batch is even attempted, so the active interval genuinely
+        // covers the acquisition attempt itself, not only a successfully-opened batch: if
+        // `mutation_batch()` below fails, this guard's `Drop` clears the flag via the early `?`
+        // return, so a failed acquisition can never leak a stuck interval.
+        let _ingest_guard = IngestGuard::acquire(&self.ingest_active);
+        let tables = self
+            .session
+            .as_ref()
+            .expect("write txn already finished")
+            .mutation_batch()?;
+        let mut batch = Batch {
+            tables,
+            txn: self,
+            counters: EdgeCounterAccumulator::default(),
+        };
+        let result = f(&mut batch);
+        // Always flush the deferred counters, regardless of `result`: an ordinary (non-poisoning)
+        // closure error today leaves every edge created before it inside the uncommitted write
+        // transaction, and the caller may still choose to commit that prefix — its counters must
+        // land too, or the committed prefix would silently disagree with what per-edge application
+        // would have produced. `EdgeCounterAccumulator::flush`'s own doc comment covers why this is
+        // safe here.
+        let flush_result = batch.counters.flush(&mut batch.tables);
+        if let Err(flush_err) = &flush_result {
+            // Preserve the pre-existing poison-write order: the explicit flush classification is
+            // recorded first, then `Batch::drop` below applies its authoritative incomplete-flush
+            // backstop just as the former implicit end-of-function drop did.
+            let name = match flush_err {
+                StorageError::CounterOverflow(name) => *name,
+                _ => "counter flush",
+            };
+            *self.poisoned.borrow_mut() = Some(PoisonReason::CounterFlushFailed(name));
+        }
+        // End the complete selected table/cursor borrowing boundary before the caller can re-enter
+        // this transaction for a read, commit, explicit rollback, or drop rollback.
+        drop(batch);
+        match flush_result {
+            Ok(()) => result,
+            Err(flush_err) => Err(flush_err),
+        }
+    }
+
+    /// A [`Catalog`](crate::Catalog) reading through this write transaction's own-view (so a
+    /// same-txn lookup observes an interning done earlier in this txn), with the shared
+    /// dictionary cache as a fast path.
+    pub fn catalog(&self) -> StoreCatalog<'db, '_> {
+        StoreCatalog::from_local(self.dict, self.local_read())
+    }
+
+    /// Intern a label name, allocating a fresh `LabelId` if unseen (cache fast path; falls back to
+    /// / writes the durable dictionary tables; recorded in the overlay for post-commit publish).
+    /// A new interning is charged against the write caps like any other mutation (governs the
+    /// overlay's growth too — a txn interning without bound is capped by `max_write_mutations`).
+    pub fn intern_label(&self, name: &str) -> Result<LabelId, StorageError> {
+        self.check_ingest_active()?;
+        self.check_not_poisoned()?;
+        if let Some(id) = self.dict.get_id(DictKind::Label, name) {
+            return Ok(LabelId(id));
+        }
+        let session = self.session.as_ref().expect("write txn already finished");
+        let (id, cost) =
+            intern_neutral(session, CfId::LabelFwd, CfId::LabelRev, M_NEXT_LABEL, name)?;
+        self.charge(cost)?;
+        self.overlay
+            .borrow_mut()
+            .push((DictKind::Label, name.to_string(), id));
+        Ok(LabelId(id))
+    }
+    /// Intern a relationship-type name (same contract as [`WriteTxn::intern_label`]).
+    pub fn intern_reltype(&self, name: &str) -> Result<RelTypeId, StorageError> {
+        self.check_ingest_active()?;
+        self.check_not_poisoned()?;
+        if let Some(id) = self.dict.get_id(DictKind::RelType, name) {
+            return Ok(RelTypeId(id));
+        }
+        let session = self.session.as_ref().expect("write txn already finished");
+        let (id, cost) = intern_neutral(
+            session,
+            CfId::ReltypeFwd,
+            CfId::ReltypeRev,
+            M_NEXT_RELTYPE,
+            name,
+        )?;
+        self.charge(cost)?;
+        self.overlay
+            .borrow_mut()
+            .push((DictKind::RelType, name.to_string(), id));
+        Ok(RelTypeId(id))
+    }
+    /// Intern a property-key name (same contract as [`WriteTxn::intern_label`]).
+    pub fn intern_propkey(&self, name: &str) -> Result<PropKeyId, StorageError> {
+        self.check_ingest_active()?;
+        self.check_not_poisoned()?;
+        if let Some(id) = self.dict.get_id(DictKind::PropKey, name) {
+            return Ok(PropKeyId(id));
+        }
+        let session = self.session.as_ref().expect("write txn already finished");
+        let (id, cost) = intern_neutral(
+            session,
+            CfId::PropkeyFwd,
+            CfId::PropkeyRev,
+            M_NEXT_PROPKEY,
+            name,
+        )?;
+        self.charge(cost)?;
+        self.overlay
+            .borrow_mut()
+            .push((DictKind::PropKey, name.to_string(), id));
+        Ok(PropKeyId(id))
+    }
+
+    pub fn create_node(
+        &self,
+        labels: Vec<LabelId>,
+        props: PropMap,
+    ) -> Result<NodeId, StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch()?;
+        let id = self.charge_or_poison_val(batch_apply_create_node(&mut tables, &labels, props))?;
+        self.touch_topology(id);
+        for l in &labels {
+            self.touch_label(*l);
+        }
+        Ok(id)
+    }
+    pub fn create_edge(
+        &self,
+        src: NodeId,
+        dst: NodeId,
+        ty: RelTypeId,
+        props: PropMap,
+    ) -> Result<EdgeId, StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch_core()?;
+        let mut mode = EdgeCounterMode::Immediate;
+        let (id, cost) = batch_apply_create_edge(&mut tables, &mut mode, src, dst, ty, props)?;
+        self.charge(cost)?;
+        self.touch_topology(src);
+        self.touch_topology(dst);
+        Ok(id)
+    }
+    pub fn delete_edge(&self, edge: EdgeId) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch_core()?;
+        let endpoints = batch_read_edge_rec(&tables, edge)?.map(|r| (r.src, r.dst));
+        let cost = batch_apply_delete_edge(&mut tables, edge)?;
+        self.charge(cost)?;
+        if let Some((src, dst)) = endpoints {
+            self.touch_topology(src);
+            self.touch_topology(dst);
+        }
+        Ok(())
+    }
+    pub fn delete_node(&self, node: NodeId) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch()?;
+        let labels = read_node_rec_neutral(&tables, node)?.map(|r| r.labels);
+        let cost = batch_apply_delete_node(&mut tables, node)?;
+        self.charge(cost)?;
+        self.touch_topology(node);
+        for l in labels.into_iter().flatten() {
+            self.touch_label(l);
+        }
+        Ok(())
+    }
+    /// Detach-delete: preflighted against `max_detach_relationships` (distinct incident edges,
+    /// self-loop counted once) **before** any mutation, using a governor-reserved staging buffer
+    /// (`MemoryOwner::DetachStaging`) so an oversized scan surfaces as a resource error rather than
+    /// an unbounded `Vec` — durability.md §5.
+    pub fn detach_delete(&self, node: NodeId) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch()?;
+        let cost = batch_apply_detach_delete(
+            &mut tables,
+            node,
+            self.governor,
+            self.limits.max_detach_relationships,
+        )?;
+        self.charge(cost)?;
+        // Coarse (stub) effects: the node itself, not every former neighbor — P7 designs the
+        // precise contract against its real cache structure.
+        self.touch_topology(node);
+        Ok(())
+    }
+    pub fn add_label(&self, node: NodeId, label: LabelId) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch()?;
+        self.charge_or_poison(batch_apply_set_label(&mut tables, node, label, true))?;
+        self.touch_label(label);
+        Ok(())
+    }
+    pub fn remove_label(&self, node: NodeId, label: LabelId) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch()?;
+        self.charge_or_poison(batch_apply_set_label(&mut tables, node, label, false))?;
+        self.touch_label(label);
+        Ok(())
+    }
+
+    /// Allocate a fresh `IndexId` (checked, `u32`-bounded like `LabelId`/`PropKeyId`, ADR-060).
+    pub fn next_index_id(&self) -> Result<IndexId, StorageError> {
+        self.check_not_poisoned()?;
+        let session = self.session.as_ref().expect("write txn already finished");
+        let (id, cost) = ddl_alloc_u32(session, M_NEXT_INDEX)?;
+        self.charge(cost)?;
+        Ok(IndexId(id))
+    }
+
+    /// Allocate the next `Generation` for `index_id` — a per-index counter, so a retry after
+    /// `Failed`/`Dropping` never collides with another index's own generation history (ADR-060).
+    pub fn next_generation(&self, index_id: IndexId) -> Result<Generation, StorageError> {
+        self.check_not_poisoned()?;
+        let session = self.session.as_ref().expect("write txn already finished");
+        let (generation, cost) = ddl_alloc_generation(session, index_id.get())?;
+        self.charge(cost)?;
+        Ok(Generation(generation))
+    }
+
+    /// Register `(label, prop)`'s one current logical index definition (P3 scope item 6): the raw
+    /// `index_by_definition` write. Enforcing DDL's higher-level rules (no duplicate create against
+    /// `Building`/`Online`, generation withdrawal on drop) is a later slice's concern.
+    pub fn set_index_definition(
+        &self,
+        label: LabelId,
+        prop: PropKeyId,
+        index_id: IndexId,
+        generation: Generation,
+    ) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let session = self.session.as_ref().expect("write txn already finished");
+        let cost = ddl_set_index_definition(
+            session,
+            label.get(),
+            prop.get(),
+            index_id.get(),
+            generation.get(),
+        )?;
+        self.charge(cost)?;
+        Ok(())
+    }
+
+    /// Set (create or overwrite) the durable `index_catalog` row for one `(IndexId, Generation)`.
+    pub fn set_index_catalog(
+        &self,
+        index_id: IndexId,
+        generation: Generation,
+        row: &CatalogRow,
+    ) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let session = self.session.as_ref().expect("write txn already finished");
+        let cost = ddl_set_index_catalog(session, index_id.get(), generation.get(), row)?;
+        self.charge(cost)?;
+        Ok(())
+    }
+
+    /// Allocate a fresh `IndexJobId` (checked, `u32`-bounded like `IndexId`, ADR-060).
+    pub fn next_index_job_id(&self) -> Result<IndexJobId, StorageError> {
+        self.check_not_poisoned()?;
+        let session = self.session.as_ref().expect("write txn already finished");
+        let (id, cost) = ddl_alloc_u32(session, M_NEXT_INDEX_JOB)?;
+        self.charge(cost)?;
+        Ok(IndexJobId(id))
+    }
+
+    /// Set (create or overwrite) the durable `index_jobs` row for one `IndexJobId`. The raw table
+    /// write; enforcing DDL's transition rules (`Building -> Online|Failed|Cancelled`,
+    /// `Dropping -> Removed`, terminal-history pruning) is a later slice's concern.
+    pub fn set_index_job(
+        &self,
+        job_id: IndexJobId,
+        record: &JobRecord,
+    ) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let session = self.session.as_ref().expect("write txn already finished");
+        let cost = ddl_set_index_job(session, job_id.get(), record)?;
+        self.charge(cost)?;
+        Ok(())
+    }
+
+    /// `CREATE INDEX`'s atomic registration. Not `pub`: v1 DDL is auto-commit only
+    /// (ADR-060) — [`Database::create_index`] is the real entry point; this exists so that logic
+    /// still goes through the same `charge`/poison machinery every other mutation does.
+    fn create_index_impl(
+        &self,
+        label: LabelId,
+        prop: PropKeyId,
+    ) -> Result<IndexJobId, StorageError> {
+        self.check_not_poisoned()?;
+        let session = self.session.as_ref().expect("write txn already finished");
+        let job_id =
+            self.charge_or_poison_val(apply_create_index(session, label.get(), prop.get()))?;
+        Ok(IndexJobId(job_id))
+    }
+
+    /// `CREATE INDEX`'s name-aware atomic registration (Phase 5 Slice 04a). Interns or resolves the
+    /// label and property-key names against **this** transaction's own view (read-your-own-writes,
+    /// ADR-065) via the shared [`WriteTxn::intern_label`]/[`WriteTxn::intern_propkey`] machinery — so
+    /// write caps, dictionary overlay, checked id allocation, and cache fallback stay centralized —
+    /// then runs the shared [`WriteTxn::create_index_impl`] transition (no ADR-060 state rules
+    /// duplicated) and reads the just-written [`JobRecord`] back through the same selected write
+    /// session (Phase R Slice 5 sub-slice 5c Story 5), via the narrow neutral
+    /// [`ddl_read_registered_job`] rather than the general guarded `LocalRead`. A
+    /// just-registered job row that is somehow absent is [`StorageError::Corrupt`], never a normal
+    /// `None` or a panic: `apply_create_index` wrote it earlier in this very transaction, so its
+    /// absence is durable-state corruption. Not `pub` — see [`WriteTxn::create_index_impl`].
+    fn create_index_named_impl(
+        &self,
+        label: &str,
+        prop: &str,
+    ) -> Result<IndexRegistration, StorageError> {
+        let label_id = self.intern_label(label)?;
+        let prop_id = self.intern_propkey(prop)?;
+        let job_id = self.create_index_impl(label_id, prop_id)?;
+        let session = self.session.as_ref().expect("write txn already finished");
+        let record = ddl_read_registered_job(session, job_id.get())?.ok_or_else(|| {
+            StorageError::Corrupt(format!(
+                "index job {job_id:?} missing from its own registering write transaction"
+            ))
+        })?;
+        Ok(IndexRegistration { job_id, record })
+    }
+
+    /// `DROP INDEX`'s atomic withdrawal. Not `pub` — see [`WriteTxn::create_index_impl`].
+    fn drop_index_impl(&self, label: LabelId, prop: PropKeyId) -> Result<IndexJobId, StorageError> {
+        self.check_not_poisoned()?;
+        let session = self.session.as_ref().expect("write txn already finished");
+        let (job_id, cost) = apply_drop_index(session, label.get(), prop.get())?;
+        self.charge(cost)?;
+        Ok(IndexJobId(job_id))
+    }
+
+    /// `DROP INDEX`'s atomic withdrawal that ALSO captures the spawned cleanup job's typed
+    /// [`JobRecord`] from **this** transaction's own write view, before commit — the DROP analogue of
+    /// [`WriteTxn::create_index_named_impl`] (Phase 5 Slice 14c). Runs the shared
+    /// [`WriteTxn::drop_index_impl`] transition (no ADR-060 state rules duplicated), then reads the
+    /// just-written cleanup job row back through the same selected write session (Phase R Slice 5
+    /// sub-slice 5c Story 7), via the narrow neutral [`ddl_read_registered_job`] rather than the
+    /// general guarded `LocalRead`. A just-registered job row that is somehow absent is
+    /// [`StorageError::Corrupt`], never a normal `None`: `apply_drop_index` wrote it earlier in this
+    /// very transaction, so its absence is durable-state corruption — exactly as
+    /// `create_index_named_impl` treats a missing CREATE job. Not `pub` — see
+    /// [`WriteTxn::create_index_impl`].
+    fn drop_index_registered_impl(
+        &self,
+        label: LabelId,
+        prop: PropKeyId,
+    ) -> Result<IndexRegistration, StorageError> {
+        let job_id = self.drop_index_impl(label, prop)?;
+        let session = self.session.as_ref().expect("write txn already finished");
+        let record = ddl_read_registered_job(session, job_id.get())?.ok_or_else(|| {
+            StorageError::Corrupt(format!(
+                "index job {job_id:?} missing from its own registering write transaction"
+            ))
+        })?;
+        Ok(IndexRegistration { job_id, record })
+    }
+
+    /// Insert one `prop_index` entry: `node` carries `order_key` in this `(IndexId, Generation)`.
+    /// The table write both the Coordinator's per-mutation diffing (a later slice) and this
+    /// slice's direct tests share — maintains the exact entry/distinct-value stats alongside it.
+    pub fn prop_index_insert(
+        &self,
+        index_id: IndexId,
+        generation: Generation,
+        order_key: &[u8],
+        node: NodeId,
+    ) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch()?;
+        let cost = batch_apply_prop_index_insert(
+            &mut tables,
+            index_id.get(),
+            generation.get(),
+            order_key,
+            node.get(),
+        )?;
+        self.charge(cost)?;
+        Ok(())
+    }
+
+    /// Remove one `prop_index` entry (symmetric with [`WriteTxn::prop_index_insert`]).
+    pub fn prop_index_remove(
+        &self,
+        index_id: IndexId,
+        generation: Generation,
+        order_key: &[u8],
+        node: NodeId,
+    ) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch()?;
+        let cost = batch_apply_prop_index_remove(
+            &mut tables,
+            index_id.get(),
+            generation.get(),
+            order_key,
+            node.get(),
+        )?;
+        self.charge(cost)?;
+        Ok(())
+    }
+
+    pub fn set_node_prop(
+        &self,
+        node: NodeId,
+        key: PropKeyId,
+        value: Value,
+    ) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch()?;
+        self.charge_or_poison(batch_apply_node_prop(&mut tables, node, key, Some(value)))
+    }
+    pub fn remove_node_prop(&self, node: NodeId, key: PropKeyId) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch()?;
+        self.charge_or_poison(batch_apply_node_prop(&mut tables, node, key, None))
+    }
+    pub fn set_edge_prop(
+        &self,
+        edge: EdgeId,
+        key: PropKeyId,
+        value: Value,
+    ) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch_core()?;
+        let cost = batch_apply_edge_prop(&mut tables, edge, key, Some(value))?;
+        self.charge(cost)
+    }
+    pub fn remove_edge_prop(&self, edge: EdgeId, key: PropKeyId) -> Result<(), StorageError> {
+        self.check_not_poisoned()?;
+        let mut tables = self.batch_core()?;
+        let cost = batch_apply_edge_prop(&mut tables, edge, key, None)?;
+        self.charge(cost)
+    }
+
+    /// Commit the transaction, invoking `on_commit_entry` exactly once after the existing
+    /// poison/cancel/deadline checks pass and immediately before consuming the selected write
+    /// session (Phase 5 Slice 20.3-Q19). The callback is called only on the path to a real
+    /// durable commit; any rejection before commit entry returns without invoking it. After the
+    /// callback returns, the existing commit/fsync/post-commit body runs unchanged.
+    ///
+    /// `commit()` is a source-compatible no-op-callback wrapper over this method.
+    #[doc(hidden)]
+    pub fn commit_with_entry(self, on_commit_entry: impl FnOnce()) -> Result<u64, StorageError> {
+        self.commit_with_fallible_entry(|| {
+            on_commit_entry();
+            Ok(())
+        })
+    }
+
+    /// [`WriteTxn::commit_with_entry`] whose callback may **refuse** commit entry (S3a-c Story 8).
+    ///
+    /// The callback still runs exactly once, in the same position: after the poison/cancel/deadline
+    /// checks below and immediately before the selected write session is taken. Returning `Err`
+    /// aborts *before* that session is taken, so `self` still owns it and its `Drop` rolls back —
+    /// no mutation lands and the error is returned verbatim.
+    ///
+    /// This exists so a caller with its own terminal-arbitration state can make "no cause has won"
+    /// and "no cause can now win" true in one atomic step at the only truthful commit-entry boundary
+    /// (ADR-037/ADR-049). The once-only cancel/deadline check does NOT move and is never repeated:
+    /// once the selected session's `commit()` begins, the outcome is definitive and is never
+    /// reinterpreted.
+    #[doc(hidden)]
+    pub fn commit_with_fallible_entry(
+        mut self,
+        on_commit_entry: impl FnOnce() -> Result<(), StorageError>,
+    ) -> Result<u64, StorageError> {
+        self.commit_inner(on_commit_entry)
+    }
+
+    fn commit_inner(
+        &mut self,
+        on_commit_entry: impl FnOnce() -> Result<(), StorageError>,
+    ) -> Result<u64, StorageError> {
+        if let Some(reason) = self.poisoned.borrow().clone() {
+            return Err(reason.into_error());
+        }
+        // Slice 03 pre-commit cancellation boundary (ADR-037/049): check the control context ONCE,
+        // immediately before taking the underlying transaction and starting the durable commit. If
+        // cancelled or expired here, return the typed error without starting durable commit —
+        // `self` drops, aborting the uncommitted write transaction, so no mutation lands. Past this
+        // point the durable commit/fsync runs to its own definitive outcome and is never
+        // re-checked, interrupted, or reinterpreted (a durable success is never turned into
+        // `Cancelled`/`DeadlineExceeded`).
+        if self.cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Err(StorageError::Cancelled);
+        }
+        if self.deadline.is_some_and(|d| d.is_expired()) {
+            return Err(StorageError::DeadlineExceeded);
+        }
+        // Q19: notify the caller that commit entry is reached — the only truthful edge-4 boundary.
+        // A refusal here returns before the txn is taken, so the drop below aborts it.
+        on_commit_entry()?;
+        let seq = self
+            .session
+            .take()
+            .expect("write txn already finished")
+            .commit()?;
+        // Best-effort dictionary publication, strictly after the durable commit and strictly before
+        // the single post-commit wake (ADR-041/048). `DictCache::publish` never returns an error and
+        // never lets a panic escape (Slice 04c: a budget skip is a no-op; a poisoned shard or the
+        // crate-only test fault seam is caught, the affected entry invalidated, and its budget rolled
+        // back) — so a skipped or catchably-failed publish leaves the cache safely behind durable
+        // state and can never suppress the wake below or deny the caller its committed result.
+        for (kind, name, id) in self.overlay.borrow().iter() {
+            self.dict.publish(*kind, name, *id);
+        }
+        let accum = self.effects.borrow();
+        self.effects_sink.consume(CommitEffects {
+            commit_seq: seq,
+            topology_keys: accum.topology_keys.clone(),
+            label_ids: accum.label_ids.clone(),
+        });
+        // Strictly after a successful commit (Slice 02): if this txn created index-scheduler work
+        // (a CREATE/DROP INDEX registration or a Building->Failed transition), publish a post-commit
+        // wake. This is the one authoritative DDL/mutation commit boundary, so every write path —
+        // auto-commit, explicit `WriteTxn`, and future query/session DDL — inherits it. A
+        // rollback/abort never reaches here, so it never wakes.
+        if self.wake_on_commit.get() {
+            self.core.publish_scheduler_wake();
+        }
+        Ok(seq)
+    }
+
+    /// Snapshot of this txn's cumulative logical mutation/byte counters (`charge`'s running totals),
+    /// as of right now (write-coalescing Story 2, `plan/write-coalescing-plan.md` §5.2 item 2).
+    ///
+    /// Lets a caller detect "did the call I just made mutate anything," without any static
+    /// statement-shape classifier: comparing two `mutation_progress()` reads taken immediately
+    /// before and after one `execute_write` call is exactly as reliable a signal as
+    /// `Batch::create_edge`'s own precedent for `MissingEndpoint` (refused before any structural
+    /// write, so the delta is provably zero) versus every other mid-statement failure (refused only
+    /// after structural writes already landed, so the delta is provably nonzero) — see that
+    /// function's own doc comment for the original statement of this rule. A caller coalescing
+    /// several independent statements into one shared transaction uses this to tell an ordinary,
+    /// safely-isolated failure (zero delta) from a partial-mutation failure that must poison the
+    /// whole shared unit (nonzero delta), without `grax-storage` needing to know anything about
+    /// multiple callers sharing one commit.
+    #[doc(hidden)]
+    pub fn mutation_progress(&self) -> (u64, u64) {
+        (self.mutation_count.get(), self.byte_count.get())
+    }
+
+    /// Is this txn poisoned (rollback-only) right now? (write-coalescing Story 2 code review round
+    /// 1, finding 3.) `mutation_progress()` alone is NOT a sufficient poisoning signal:
+    /// `charge`'s `WriteTooLarge` path deliberately poisons WITHOUT updating `mutation_count`/
+    /// `byte_count` (`charge`'s own doc: "the counters are left at their pre-charge values on
+    /// failure") — so a member whose first operation crosses a cap shows a **zero**
+    /// `mutation_progress` delta despite the shared transaction now being unconditionally
+    /// rollback-only. A caller classifying a member's failure as safely-isolated (population b)
+    /// purely from a zero mutation-progress delta would silently misclassify this case as ordinary
+    /// when it is actually poisoning-grade (population c) — this accessor closes that gap. Check
+    /// both: an ordinary failure is safe to isolate only when its mutation-progress delta is zero
+    /// **and** the txn is not poisoned.
+    #[doc(hidden)]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.borrow().is_some()
+    }
+
+    /// Advance `commit_seq` by one and fsync (`Immediate`). Returns the new `commit_seq`. Refuses
+    /// (`WriteTooLarge`) before consuming the selected session if the transaction was poisoned by
+    /// an earlier over-cap mutation, so commit never preserves an earlier prefix (durability.md
+    /// §5). After a successful commit, and while the `WriteGate` permit is still held, interned
+    /// names are published and accumulated [`CommitEffects`] are delivered. Both are
+    /// best-effort/infallible and cannot turn the `Ok` into an `Err` (ADR-036/041/048).
+    pub fn commit(mut self) -> Result<u64, StorageError> {
+        self.commit_inner(|| Ok(()))
+    }
+
+    /// Abort the transaction (no changes persist).
+    pub fn rollback(mut self) {
+        if let Some(session) = self.session.take() {
+            session.rollback();
+        }
+    }
+}
+
+impl Drop for WriteTxn<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.rollback();
+        }
+        self.registry.unregister(self.reg_id);
+    }
+}
+
+// ---- coordinator apply functions (operate on an open write txn; no commit) -----------------
+
+/// The one shared implementation for node creation, consumed by both ordinary
+/// `WriteTxn::create_node` and bulk `Batch::create_node` (Phase R Slice 5 sub-slice 5b Story 1) —
+/// same operation order, same cost tally, same maintenance dispatch, over the neutral
+/// `MutationBatch` seam. `ingest_matches_unbatched_creation_exactly` (`tests/ingest_batch.rs`) is
+/// the standing regression guard that ordinary and bulk creation stay identical.
+fn batch_apply_create_node(
+    tables: &mut impl MutationBatch,
+    labels: &[LabelId],
+    props: PropMap,
+) -> Result<(NodeId, WriteCost), StorageError> {
+    let mut labels = labels.to_vec();
+    labels.sort_unstable_by_key(|l| l.get());
+    labels.dedup_by_key(|l| l.get());
+    let props = strip_nulls(props);
+
+    let mut cost = WriteCost::default();
+    let node_id = batch_alloc_meta(tables, M_NEXT_NODE)?;
+    cost.add(0, 8); // tallied with the count-bump below, as one logical unit (unchanged total)
+
+    let pairs: Vec<(u32, u32, &Value)> = labels
+        .iter()
+        .flat_map(|l| props.iter().map(move |(k, v)| (l.get(), k.get(), v)))
+        .collect();
+    batch_validate_online_encodability(tables, node_id, &pairs)?;
+
+    batch_counter_inc_meta(tables, M_NODE_COUNT)?;
+    cost.add(1, 8);
+
+    let rec = NodeRecord {
+        labels: labels.clone(),
+        props: props.clone(),
+    };
+    let encoded = encode(&rec)?;
+    cost.add(1, 8 + encoded.len() as u64);
+    tables.blind_put(
+        CfId::Nodes,
+        LogicalValue::U64(node_id),
+        LogicalValue::Bytes(&encoded),
+    )?;
+
+    for l in &labels {
+        let key = k_label(l.get(), node_id);
+        tables.blind_put(
+            CfId::LabelIndex,
+            LogicalValue::Bytes(&key),
+            LogicalValue::Unit,
+        )?;
+        cost.add(1, 12);
+    }
+    for l in &labels {
+        batch_stat_inc_u32(tables, CfId::StatLabelCount, l.get())?;
+        cost.add(1, 12);
+    }
+    for l in &labels {
+        for (k, v) in &props {
+            cost.merge(batch_maintain_prop_index_entry(
+                tables,
+                l.get(),
+                k.get(),
+                node_id,
+                None,
+                Some(v),
+            )?);
+        }
+    }
+    Ok((NodeId(node_id), cost))
+}
+
+/// The one place ordinary and bulk edge creation deliberately diverge: how
+/// `batch_apply_create_edge` applies its two coalescible per-edge counters (`Degree`,
+/// `StatReltypeCount`). `Immediate` performs one checked `get`+`insert` per counter, per edge --
+/// ordinary `WriteTxn::create_edge`'s existing behavior. `Deferred` accumulates into the existing
+/// `EdgeCounterAccumulator`, coalescing same-key touches across a whole `WriteTxn::ingest` batch
+/// and flushing once at the end -- bulk `Batch::create_edge`'s existing, unchanged behavior
+/// (RD-013/ADR-017: not redesigned by this story, only reattached to the shared structural path).
+/// Every other operation in `batch_apply_create_edge` -- endpoint validation, next-edge/live-edge
+/// counters, the edge record, `OutAdj`/`InAdj`/`OutPair`, and self-loop maintenance -- is
+/// unconditional and identical in both modes.
+enum EdgeCounterMode<'a> {
+    Immediate,
+    Deferred(&'a mut EdgeCounterAccumulator, &'a MemoryGovernor),
+}
+
+impl EdgeCounterMode<'_> {
+    fn bump_degree(
+        &mut self,
+        tables: &mut impl MutationBatch,
+        node: u64,
+        dir: u8,
+        ty: u32,
+    ) -> Result<(), StorageError> {
+        match self {
+            Self::Immediate => {
+                let key = k_degree(node, dir, ty);
+                let cur = batch_read_u64(tables, CfId::Degree, LogicalValue::Bytes(&key))?;
+                let next = cur
+                    .checked_add(1)
+                    .ok_or(StorageError::CounterOverflow("degree"))?;
+                batch_write_u64(tables, CfId::Degree, LogicalValue::Bytes(&key), next)
+            }
+            Self::Deferred(acc, governor) => acc.bump_degree(governor, node, dir, ty),
+        }
+    }
+
+    fn bump_reltype_count(
+        &mut self,
+        tables: &mut impl MutationBatch,
+        ty: u32,
+    ) -> Result<(), StorageError> {
+        match self {
+            Self::Immediate => batch_stat_inc_u32(tables, CfId::StatReltypeCount, ty),
+            Self::Deferred(acc, governor) => acc.bump_reltype_count(governor, ty),
+        }
+    }
+}
+
+/// The one shared structural implementation for edge creation, consumed by both ordinary
+/// `WriteTxn::create_edge` (`counters: EdgeCounterMode::Immediate`) and bulk `Batch::create_edge`
+/// (`counters: EdgeCounterMode::Deferred`) (Phase R Slice 5 sub-slice 5b Story 2). `EDGES`/
+/// `OUT_ADJ`/`IN_ADJ`/`OUT_PAIR`/`SELF_LOOP_DEGREE`/`M_NEXT_EDGE`/`M_EDGE_COUNT` are immediate,
+/// per-edge, in both modes; only `DEGREE`/`STAT_RELTYPE_COUNT` differ per `EdgeCounterMode` — see
+/// its own doc comment. `WriteCost` is charged identically either way: the same fixed per-op byte
+/// widths, at the same call sites, regardless of whether the underlying table write happens now or
+/// is deferred to `ingest()`'s flush — a batch that would have been rejected by `WriteLimits` before
+/// this change must still be rejected identically after it.
+fn batch_apply_create_edge(
+    tables: &mut impl MutationBatch,
+    counters: &mut EdgeCounterMode<'_>,
+    src: NodeId,
+    dst: NodeId,
+    ty: RelTypeId,
+    props: PropMap,
+) -> Result<(EdgeId, WriteCost), StorageError> {
+    if tables
+        .point_get(CfId::Nodes, LogicalValue::U64(src.get()))?
+        .is_none()
+    {
+        return Err(StorageError::MissingEndpoint(src));
+    }
+    if tables
+        .point_get(CfId::Nodes, LogicalValue::U64(dst.get()))?
+        .is_none()
+    {
+        return Err(StorageError::MissingEndpoint(dst));
+    }
+    let mut cost = WriteCost::default();
+    let edge_id = batch_alloc_meta(tables, M_NEXT_EDGE)?;
+    batch_counter_inc_meta(tables, M_EDGE_COUNT)?;
+    cost.add(1, 16);
+
+    let rec = EdgeRecord {
+        src,
+        dst,
+        ty,
+        props: strip_nulls(props),
+    };
+    let encoded = encode(&rec)?;
+    cost.add(1, 8 + encoded.len() as u64);
+    tables.blind_put(
+        CfId::Edges,
+        LogicalValue::U64(edge_id),
+        LogicalValue::Bytes(&encoded),
+    )?;
+
+    let out_key = k_out(src.get(), ty.get(), edge_id);
+    tables.blind_put(
+        CfId::OutAdj,
+        LogicalValue::Bytes(&out_key),
+        LogicalValue::U64(dst.get()),
+    )?;
+    cost.add(1, 20 + 8);
+    let in_key = k_out(dst.get(), ty.get(), edge_id);
+    tables.blind_put(
+        CfId::InAdj,
+        LogicalValue::Bytes(&in_key),
+        LogicalValue::U64(src.get()),
+    )?;
+    cost.add(1, 20 + 8);
+    let pair_key = k_pair(src.get(), dst.get(), ty.get(), edge_id);
+    tables.blind_put(
+        CfId::OutPair,
+        LogicalValue::Bytes(&pair_key),
+        LogicalValue::Unit,
+    )?;
+    cost.add(1, 28);
+
+    counters.bump_degree(tables, src.get(), 0, ty.get())?;
+    cost.add(1, 13 + 8);
+    counters.bump_degree(tables, dst.get(), 1, ty.get())?;
+    cost.add(1, 13 + 8);
+
+    counters.bump_reltype_count(tables, ty.get())?;
+    cost.add(1, 12);
+
+    if src == dst {
+        batch_self_loop_inc(tables, src.get(), ty.get())?;
+        cost.add(1, 12 + 8);
+    }
+    Ok((EdgeId(edge_id), cost))
+}
+
+/// Read one edge record through the neutral batch seam (Phase R Slice 5 sub-slice 5b Story 3),
+/// mirroring `batch_lookup_index_catalog`/`batch_lookup_index_job`'s existing "point_get -> decode"
+/// shape.
+fn batch_read_edge_rec(
+    tables: &impl MutationBatch,
+    edge: EdgeId,
+) -> Result<Option<EdgeRecord>, StorageError> {
+    let found = tables
+        .point_get(CfId::Edges, LogicalValue::U64(edge.get()))?
+        .map(|guard| guard.as_bytes().to_vec());
+    match found {
+        None => Ok(None),
+        Some(b) => Ok(Some(decode(&b)?)),
+    }
+}
+
+/// The neutral inverse of [`batch_apply_create_edge`] — same operation order, same per-op cost
+/// tally, the same `src == dst` self-loop decrement (Phase R Slice 5 sub-slice 5b Story 3).
+fn batch_apply_delete_edge(
+    tables: &mut impl MutationBatch,
+    edge: EdgeId,
+) -> Result<WriteCost, StorageError> {
+    let rec = batch_read_edge_rec(tables, edge)?.ok_or(StorageError::MissingEdge(edge))?;
+    let (src, dst, ty) = (rec.src, rec.dst, rec.ty);
+    let mut cost = WriteCost::default();
+    tables.blind_delete(CfId::Edges, LogicalValue::U64(edge.get()))?;
+    cost.add(1, 8);
+    let out_key = k_out(src.get(), ty.get(), edge.get());
+    tables.blind_delete(CfId::OutAdj, LogicalValue::Bytes(&out_key))?;
+    cost.add(1, 20);
+    let in_key = k_out(dst.get(), ty.get(), edge.get());
+    tables.blind_delete(CfId::InAdj, LogicalValue::Bytes(&in_key))?;
+    cost.add(1, 20);
+    let pair_key = k_pair(src.get(), dst.get(), ty.get(), edge.get());
+    tables.blind_delete(CfId::OutPair, LogicalValue::Bytes(&pair_key))?;
+    cost.add(1, 28);
+    batch_dec_degree(tables, src.get(), 0, ty.get())?;
+    cost.add(1, 13);
+    batch_dec_degree(tables, dst.get(), 1, ty.get())?;
+    cost.add(1, 13);
+    batch_counter_dec_meta(tables, M_EDGE_COUNT)?;
+    cost.add(1, 16);
+    batch_stat_dec_u32(tables, CfId::StatReltypeCount, ty.get())?;
+    cost.add(1, 12);
+    if src == dst {
+        batch_self_loop_dec(tables, src.get(), ty.get())?;
+        cost.add(1, 12 + 8);
+    }
+    Ok(cost)
+}
+
+/// Bounded existence check over `node`'s incident adjacency rows (Phase R Slice 5 sub-slice 5b
+/// Story 4), mirroring `batch_prop_index_any`'s exact existing pattern: a short-circuiting bounded
+/// traversal per family, each cursor dropped before any subsequent mutation.
+fn batch_node_has_edges(tables: &impl MutationBatch, node: u64) -> Result<bool, StorageError> {
+    let lo = k_out(node, 0, 0);
+    let hi = k_out(node, u32::MAX, u64::MAX);
+    let bounds = || TraversalBounds {
+        start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
+        end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
+    };
+    {
+        let mut cursor = tables.traverse(CfId::OutAdj, bounds())?;
+        if cursor.next_entry()?.is_some() {
+            return Ok(true);
+        }
+    }
+    let mut cursor = tables.traverse(CfId::InAdj, bounds())?;
+    Ok(cursor.next_entry()?.is_some())
+}
+
+/// The neutral inverse of [`batch_apply_create_node`] — same idempotent/`NodeHasEdges`-preflight
+/// contract, same best-effort property-index cleanup loop, same cost tally (Phase R Slice 5
+/// sub-slice 5b Story 4).
+fn batch_apply_delete_node(
+    tables: &mut impl MutationBatch,
+    node: NodeId,
+) -> Result<WriteCost, StorageError> {
+    let rec = match read_node_rec_neutral(tables, node)? {
+        None => return Ok(WriteCost::default()), // idempotent
+        Some(r) => r,
+    };
+    if batch_node_has_edges(tables, node.get())? {
+        return Err(StorageError::NodeHasEdges(node));
+    }
+    let mut cost = WriteCost::default();
+    // Best-effort cleanup only (`new = None` never fails encodability, even against an `Online`
+    // generation) — the reverse of `batch_apply_create_node`'s insert loop.
+    for l in &rec.labels {
+        for (k, v) in &rec.props {
+            cost.merge(batch_maintain_prop_index_entry(
+                tables,
+                l.get(),
+                k.get(),
+                node.get(),
+                Some(v),
+                None,
+            )?);
+        }
+    }
+    for l in &rec.labels {
+        let key = k_label(l.get(), node.get());
+        tables.blind_delete(CfId::LabelIndex, LogicalValue::Bytes(&key))?;
+        cost.add(1, 12);
+    }
+    for l in &rec.labels {
+        batch_stat_dec_u32(tables, CfId::StatLabelCount, l.get())?;
+        cost.add(1, 12);
+    }
+    tables.blind_delete(CfId::Nodes, LogicalValue::U64(node.get()))?;
+    cost.add(1, 8);
+    batch_counter_dec_meta(tables, M_NODE_COUNT)?;
+    cost.add(1, 16);
+    Ok(cost)
+}
+
+fn batch_lookup_index_definition(
+    tables: &impl MutationBatch,
+    label: u32,
+    prop: u32,
+) -> Result<Option<(u32, u32)>, StorageError> {
+    let key = k_index_def(label, prop);
+    let found = tables
+        .point_get(CfId::IndexByDefinition, LogicalValue::Bytes(&key))?
+        .map(|guard| {
+            let bytes: [u8; 8] = guard
+                .as_bytes()
+                .try_into()
+                .map_err(|_| StorageError::Corrupt("index definition value not 8 bytes".into()))?;
+            Ok::<_, StorageError>(split_gen(&bytes))
+        })
+        .transpose()?;
+    Ok(found)
+}
+
+fn batch_lookup_index_catalog(
+    tables: &impl MutationBatch,
+    index_id: u32,
+    generation: u32,
+) -> Result<Option<CatalogRow>, StorageError> {
+    let key = k_gen(index_id, generation);
+    let found = tables
+        .point_get(CfId::IndexCatalog, LogicalValue::Bytes(&key))?
+        .map(|guard| guard.as_bytes().to_vec());
+    match found {
+        None => Ok(None),
+        Some(b) => Ok(Some(decode(&b)?)),
+    }
+}
+
+fn batch_validate_online_encodability(
+    tables: &impl MutationBatch,
+    node: u64,
+    pairs: &[(u32, u32, &Value)],
+) -> Result<(), StorageError> {
+    for &(label, prop, value) in pairs {
+        let Some((index_id, generation)) = batch_lookup_index_definition(tables, label, prop)?
+        else {
+            continue;
+        };
+        let Some(row) = batch_lookup_index_catalog(tables, index_id, generation)? else {
+            continue;
+        };
+        if row.state == IndexState::Online {
+            if let Err(e) = order_key::encode(value) {
+                return Err(StorageError::IndexEncodingError {
+                    label: LabelId(label),
+                    prop: PropKeyId(prop),
+                    node: NodeId(node),
+                    reason: e.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn batch_apply_prop_index_insert(
+    tables: &mut impl MutationBatch,
+    index_id: u32,
+    generation: u32,
+    order_key_bytes: &[u8],
+    node: u64,
+) -> Result<WriteCost, StorageError> {
+    let is_new_value = !batch_prop_index_any(tables, index_id, generation, order_key_bytes)?;
+
+    let mut cost = WriteCost::default();
+    let key = k_prop_index(index_id, generation, order_key_bytes, node);
+    let entry_is_new = tables
+        .put_with_prior(
+            CfId::PropIndex,
+            LogicalValue::Bytes(&key),
+            LogicalValue::Unit,
+        )?
+        .is_none();
+    cost.add(1, key.len() as u64);
+    if !entry_is_new {
+        return Ok(cost);
+    }
+    batch_stat_inc_gen(
+        tables,
+        CfId::StatIndexEntryCount,
+        k_gen(index_id, generation),
+    )?;
+    cost.add(1, 8);
+    if is_new_value {
+        batch_stat_inc_gen(
+            tables,
+            CfId::StatIndexDistinctCount,
+            k_gen(index_id, generation),
+        )?;
+        cost.add(1, 8);
+    }
+    Ok(cost)
+}
+
+fn batch_apply_prop_index_remove(
+    tables: &mut impl MutationBatch,
+    index_id: u32,
+    generation: u32,
+    order_key_bytes: &[u8],
+    node: u64,
+) -> Result<WriteCost, StorageError> {
+    let mut cost = WriteCost::default();
+    let key = k_prop_index(index_id, generation, order_key_bytes, node);
+    let removed = tables
+        .delete_with_prior(CfId::PropIndex, LogicalValue::Bytes(&key))?
+        .is_some();
+    cost.add(1, key.len() as u64);
+    if !removed {
+        return Ok(cost);
+    }
+    batch_stat_dec_gen(
+        tables,
+        CfId::StatIndexEntryCount,
+        k_gen(index_id, generation),
+    )?;
+    cost.add(1, 8);
+    let now_empty = !batch_prop_index_any(tables, index_id, generation, order_key_bytes)?;
+    if now_empty {
+        batch_stat_dec_gen(
+            tables,
+            CfId::StatIndexDistinctCount,
+            k_gen(index_id, generation),
+        )?;
+        cost.add(1, 8);
+    }
+    Ok(cost)
+}
+
+fn batch_prop_index_any(
+    tables: &impl MutationBatch,
+    index_id: u32,
+    generation: u32,
+    order_key_bytes: &[u8],
+) -> Result<bool, StorageError> {
+    let lo = k_prop_index(index_id, generation, order_key_bytes, 0);
+    let hi = k_prop_index(index_id, generation, order_key_bytes, u64::MAX);
+    let mut cursor = tables.traverse(
+        CfId::PropIndex,
+        TraversalBounds {
+            start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
+            end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
+        },
+    )?;
+    Ok(cursor.next_entry()?.is_some())
+}
+
+fn batch_stat_dec_gen(
+    tables: &mut impl MutationBatch,
+    family: CfId,
+    key: [u8; 8],
+) -> Result<(), StorageError> {
+    let current = tables
+        .point_get(family, LogicalValue::Bytes(&key))?
+        .map(
+            |guard| match Codec::U64.decode(guard.as_bytes()).map_err(codec_error)? {
+                DecodedValue::U64(value) => Ok::<u64, StorageError>(value),
+                _ => unreachable!("u64 codec returned another logical kind"),
+            },
+        )
+        .transpose()?
+        .unwrap_or(0);
+    let next = current.saturating_sub(1);
+    if next == 0 {
+        tables.blind_delete(family, LogicalValue::Bytes(&key))
+    } else {
+        tables.blind_put(family, LogicalValue::Bytes(&key), LogicalValue::U64(next))
+    }
+}
+
+fn batch_apply_set_index_catalog(
+    tables: &mut impl MutationBatch,
+    index_id: u32,
+    generation: u32,
+    row: &CatalogRow,
+) -> Result<WriteCost, StorageError> {
+    let key = k_gen(index_id, generation);
+    let encoded = encode(row)?;
+    let mut cost = WriteCost::default();
+    cost.add(1, 8 + encoded.len() as u64);
+    tables.blind_put(
+        CfId::IndexCatalog,
+        LogicalValue::Bytes(&key),
+        LogicalValue::Bytes(&encoded),
+    )?;
+    Ok(cost)
+}
+
+fn batch_lookup_index_job(
+    tables: &impl MutationBatch,
+    job_id: u32,
+) -> Result<Option<JobRecord>, StorageError> {
+    let found = tables
+        .point_get(CfId::IndexJobs, LogicalValue::U32(job_id))?
+        .map(|guard| guard.as_bytes().to_vec());
+    match found {
+        None => Ok(None),
+        Some(b) => Ok(Some(decode(&b)?)),
+    }
+}
+
+fn batch_apply_set_index_job(
+    tables: &mut impl MutationBatch,
+    job_id: u32,
+    record: &JobRecord,
+) -> Result<WriteCost, StorageError> {
+    let encoded = encode(record)?;
+    let mut cost = WriteCost::default();
+    cost.add(1, 4 + encoded.len() as u64);
+    tables.blind_put(
+        CfId::IndexJobs,
+        LogicalValue::U32(job_id),
+        LogicalValue::Bytes(&encoded),
+    )?;
+    Ok(cost)
+}
+
+/// `MutationBatch`-backed sibling of the raw `remove_index_catalog` (Phase R Slice 5 sub-slice 5d
+/// Story 6): no equivalent existed before this pass, since ordinary mutation-time index
+/// maintenance only ever sets `index_catalog` rows, never removes them -- only drop-segment cleanup
+/// does.
+fn batch_remove_index_catalog(
+    tables: &mut impl MutationBatch,
+    index_id: u32,
+    generation: u32,
+) -> Result<(), StorageError> {
+    tables.blind_delete(
+        CfId::IndexCatalog,
+        LogicalValue::Bytes(&k_gen(index_id, generation)),
+    )
+}
+
+/// `MutationBatch`-backed sibling of the raw `remove_index_stats` (Phase R Slice 5 sub-slice 5d
+/// Story 6): removes a fully-cleaned-up generation's now-zero [`STAT_INDEX_ENTRY_COUNT`]/
+/// [`STAT_INDEX_DISTINCT_COUNT`] rows, same as the raw version.
+fn batch_remove_index_stats(
+    tables: &mut impl MutationBatch,
+    index_id: u32,
+    generation: u32,
+) -> Result<(), StorageError> {
+    let key = k_gen(index_id, generation);
+    tables.blind_delete(CfId::StatIndexEntryCount, LogicalValue::Bytes(&key))?;
+    tables.blind_delete(CfId::StatIndexDistinctCount, LogicalValue::Bytes(&key))
+}
+
+/// Neutral property-index maintenance for one `(label, prop, node)` cell across an old and/or new
+/// value: `Failed`/`Dropping` generations skip entirely; `Online` removes the old entry, inserts
+/// the new one, and errors on an unencodable new value; `Building` removes the old entry then
+/// either inserts the new one or marks the generation `Failed` (and, on that failure, syncs the
+/// driving job's status and schedules reclaim work) without failing the caller's mutation. Called
+/// by ordinary node creation/deletion, label mutation, and node-property mutation, plus bulk node
+/// creation (`Batch::create_node`, reachable through `WriteTxn::ingest` -- `Batch` exposes no
+/// bulk delete/label/property-mutation counterpart), all routed through the shared neutral batch
+/// instead of a raw `w`. Edge-property mutation does **not** call this: edges have no property
+/// index in this schema.
+fn batch_maintain_prop_index_entry(
+    tables: &mut impl MutationBatch,
+    label: u32,
+    prop: u32,
+    node: u64,
+    old: Option<&Value>,
+    new: Option<&Value>,
+) -> Result<WriteCost, StorageError> {
+    let mut cost = WriteCost::default();
+    let Some((index_id, generation)) = batch_lookup_index_definition(tables, label, prop)? else {
+        return Ok(cost);
+    };
+    let Some(row) = batch_lookup_index_catalog(tables, index_id, generation)? else {
+        return Ok(cost);
+    };
+    if matches!(row.state, IndexState::Failed | IndexState::Dropping) {
+        return Ok(cost);
+    }
+    if let Some(old_v) = old {
+        if let Ok(enc) = order_key::encode(old_v) {
+            cost.merge(batch_apply_prop_index_remove(
+                tables, index_id, generation, &enc, node,
+            )?);
+        }
+    }
+    if let Some(new_v) = new {
+        match order_key::encode(new_v) {
+            Ok(enc) => cost.merge(batch_apply_prop_index_insert(
+                tables, index_id, generation, &enc, node,
+            )?),
+            Err(e) if row.state == IndexState::Online => {
+                return Err(StorageError::IndexEncodingError {
+                    label: LabelId(label),
+                    prop: PropKeyId(prop),
+                    node: NodeId(node),
+                    reason: e.to_string(),
+                });
+            }
+            Err(e) => {
+                let error = Some(format!("node {node}: {e}"));
+                cost.merge(batch_apply_set_index_catalog(
+                    tables,
+                    index_id,
+                    generation,
+                    &CatalogRow {
+                        state: IndexState::Failed,
+                        error: error.clone(),
+                        watermark: row.watermark,
+                        job_id: row.job_id,
+                    },
+                )?);
+                // Sync the driving create job's status too, so a `Building` job cannot outlive its
+                // generation's move to `Failed` unreconciled (this is the only per-mutation path
+                // that can fail a generation, and it already writes `index_catalog` here, so this
+                // is one extra write on an already-writing path, not a new hot-path cost).
+                if let Some(job_id) = row.job_id {
+                    if let Some(mut job) = batch_lookup_index_job(tables, job_id.get())? {
+                        if job.status == JobStatus::Building {
+                            job.status = JobStatus::Failed;
+                            job.error = error;
+                            cost.merge(batch_apply_set_index_job(tables, job_id.get(), &job)?);
+                        }
+                    }
+                }
+                // A `Building` generation moving to `Failed` here always needs a post-commit
+                // scheduler wake (Slice 02) to drive async reclaim work, regardless of whether the
+                // driving mutation was one ordinary op or part of a bulk `WriteTxn::ingest` batch --
+                // both paths route through this same function, so this is not rely-on-the-
+                // periodic-scan territory for either.
+                cost.scheduler_work = true;
+            }
+        }
+    }
+    Ok(cost)
+}
+
+/// Read one node record through the neutral point-read seam (Phase R Slice 5 sub-slice 5b Story 4:
+/// generalized from the concrete `SelectedWriteSession` this previously required, to `impl
+/// PointRead`, so it serves both a write session and a `MutationBatch` -- both already implement
+/// `PointRead`).
+fn read_node_rec_neutral(
+    reader: &impl PointRead,
+    node: NodeId,
+) -> Result<Option<NodeRecord>, StorageError> {
+    let Some(value) = reader.point_get(CfId::Nodes, LogicalValue::U64(node.get()))? else {
+        return Ok(None);
+    };
+    let bytes = match CfId::Nodes
+        .descriptor()
+        .value
+        .decode(value.as_bytes())
+        .map_err(codec_error)?
+    {
+        DecodedValue::Bytes(bytes) => bytes,
+        _ => unreachable!("nodes family value codec returned another logical kind"),
+    };
+    Ok(Some(decode(bytes)?))
+}
+
+/// The neutral inverse-composition of Pass 2's deletion helpers (Phase R Slice 5 sub-slice 5b
+/// Story 5): identical governed preflight (governor-reserved dedup scan, distinct-edge cap, early
+/// stop, self-loop dedup via `HashSet`) over `BorrowingTraversal` instead of raw selected-engine
+/// ranges, then applies every incident edge through [`batch_apply_delete_edge`] and the node
+/// through [`batch_apply_delete_node`] — no engine-specific range delete, no policy change.
+fn batch_apply_detach_delete(
+    tables: &mut impl MutationBatch,
+    node: NodeId,
+    governor: &MemoryGovernor,
+    max_detach_relationships: u64,
+) -> Result<WriteCost, StorageError> {
+    if read_node_rec_neutral(tables, node)?.is_none() {
+        return Ok(WriteCost::default());
+    }
+    // Preflight: an ONLINE-deduped scan of incident edge ids into a governor-reserved set,
+    // stopping as soon as the DISTINCT count exceeds the cap. This bounds preflight memory at
+    // ~`max_detach_relationships` (not the node's full incident-edge count) while staying exact —
+    // a plain HashSet dedups a self-loop's two raw occurrences (out_adj + in_adj) as it goes, so
+    // (unlike an early-stop on the *raw*, pre-dedup count) a self-loop-heavy node whose true
+    // distinct count is under the cap can never be falsely rejected. All of this happens BEFORE
+    // any mutation (durability.md §5); a node with more distinct relationships than the cap
+    // surfaces `WriteTooLarge`, and a scan that outgrows the process memory budget surfaces a
+    // resource error, neither ever an unbounded `Vec`.
+    let mut reservation = governor.try_reserve(MemoryOwner::DetachStaging, 0)?;
+    let mut edge_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let lo = k_out(node.get(), 0, 0);
+    let hi = k_out(node.get(), u32::MAX, u64::MAX);
+    let bounds = || TraversalBounds {
+        start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
+        end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
+    };
+    {
+        let mut cursor = tables.traverse(CfId::OutAdj, bounds())?;
+        while let Some(entry) = cursor.next_entry()? {
+            let key: &[u8; 20] = entry
+                .key()
+                .try_into()
+                .map_err(|_| StorageError::Corrupt("out_adj key not 20 bytes".to_owned()))?;
+            let (_, e) = split_out(key);
+            if edge_ids.insert(e) {
+                reservation.try_grow(8)?;
+            }
+            if edge_ids.len() as u64 > max_detach_relationships {
+                break;
+            }
+        }
+    } // cursor dropped before the next family's scan and before any mutation
+    if edge_ids.len() as u64 <= max_detach_relationships {
+        let mut cursor = tables.traverse(CfId::InAdj, bounds())?;
+        while let Some(entry) = cursor.next_entry()? {
+            let key: &[u8; 20] = entry
+                .key()
+                .try_into()
+                .map_err(|_| StorageError::Corrupt("in_adj key not 20 bytes".to_owned()))?;
+            let (_, e) = split_out(key);
+            if edge_ids.insert(e) {
+                reservation.try_grow(8)?;
+            }
+            if edge_ids.len() as u64 > max_detach_relationships {
+                break;
+            }
+        }
+    } // cursor dropped before any mutation
+    if edge_ids.len() as u64 > max_detach_relationships {
+        return Err(StorageError::WriteTooLarge {
+            reason: format!(
+                "detach_delete on node {node}: at least {} distinct incident relationships exceeds max_detach_relationships {max_detach_relationships}",
+                edge_ids.len()
+            ),
+        });
+    }
+    drop(reservation); // preflight buffer no longer needed once we proceed to mutate
+    let mut cost = WriteCost::default();
+    for e in edge_ids {
+        cost.merge(batch_apply_delete_edge(tables, EdgeId(e))?);
+    }
+    cost.merge(batch_apply_delete_node(tables, node)?);
+    Ok(cost)
+}
+
+/// The neutral label-mutation implementation (Phase R Slice 5 sub-slice 5b Story 6): idempotent
+/// add/remove against the sorted label record, add-time prevalidation before any write, and
+/// label-index/label-statistic maintenance, over `MutationBatch` instead of raw selected-engine
+/// table access, reusing the already-neutral
+/// `batch_validate_online_encodability`/`batch_maintain_prop_index_entry`.
+fn batch_apply_set_label(
+    tables: &mut impl MutationBatch,
+    node: NodeId,
+    label: LabelId,
+    add: bool,
+) -> Result<WriteCost, StorageError> {
+    let mut rec = read_node_rec_neutral(tables, node)?.ok_or(StorageError::MissingNode(node))?;
+    let changed = if add {
+        if rec.labels.contains(&label) {
+            false
+        } else {
+            rec.labels.push(label);
+            rec.labels.sort_unstable();
+            true
+        }
+    } else if let Some(pos) = rec.labels.iter().position(|l| *l == label) {
+        rec.labels.remove(pos);
+        true
+    } else {
+        false
+    };
+    let mut cost = WriteCost::default();
+    if changed {
+        // Adding a label can newly introduce indexed entries for every current property under
+        // (label, propkey) definitions — validate before any writes (ADR-030), same discipline as
+        // `batch_apply_create_node`. Removing one only deletes entries, which never fails
+        // encodability.
+        if add {
+            let pairs: Vec<(u32, u32, &Value)> = rec
+                .props
+                .iter()
+                .map(|(k, v)| (label.get(), k.get(), v))
+                .collect();
+            batch_validate_online_encodability(tables, node.get(), &pairs)?;
+        }
+        let encoded = encode(&rec)?;
+        cost.add(1, 8 + encoded.len() as u64);
+        tables.blind_put(
+            CfId::Nodes,
+            LogicalValue::U64(node.get()),
+            LogicalValue::Bytes(&encoded),
+        )?;
+        let label_key = k_label(label.get(), node.get());
+        if add {
+            tables.blind_put(
+                CfId::LabelIndex,
+                LogicalValue::Bytes(&label_key),
+                LogicalValue::Unit,
+            )?;
+        } else {
+            tables.blind_delete(CfId::LabelIndex, LogicalValue::Bytes(&label_key))?;
+        }
+        cost.add(1, 12);
+        if add {
+            batch_stat_inc_u32(tables, CfId::StatLabelCount, label.get())?;
+        } else {
+            batch_stat_dec_u32(tables, CfId::StatLabelCount, label.get())?;
+        }
+        cost.add(1, 12);
+        for (k, v) in &rec.props {
+            let (old, new) = if add {
+                (None, Some(v))
+            } else {
+                (Some(v), None)
+            };
+            cost.merge(batch_maintain_prop_index_entry(
+                tables,
+                label.get(),
+                k.get(),
+                node.get(),
+                old,
+                new,
+            )?);
+        }
+    }
+    Ok(cost)
+}
+
+fn corrupt_catalog_missing(index_id: IndexId, generation: Generation) -> StorageError {
+    StorageError::Corrupt(format!(
+        "index_catalog missing a row for {index_id:?}/{generation:?} that index_by_definition points at"
+    ))
+}
+
+/// `CREATE INDEX`'s atomic registration (P3 scope item 6, ADR-060). Allocates a fresh generation
+/// and a durable `Building` job, unless the current definition is already `Building`/`Online`
+/// (error) or `Failed` (retired to `Dropping` with its own cleanup job first — "retry from FAILED
+/// ... registers a new ID/generation," not just a new generation of the same id). A current
+/// `Dropping` generation is left untouched: it is already independently being cleaned up (found
+/// later by a catalog scan, not through `index_by_definition`, which this call is about to
+/// overwrite), so a fresh generation is simply registered alongside it, exactly as if there had
+/// been no existing definition at all. Neutral over the selected write session (Phase R Slice 5
+/// sub-slice 5c Story 4): every read goes through `crate::read::index_definition`/`index_catalog`
+/// (both already generic over `impl PointRead`, so no `IndexJobRead` construction is needed here
+/// any more) and every write goes through Pass 1's `ddl_alloc_u32`/`ddl_alloc_generation`/
+/// `ddl_set_index_definition`/`ddl_set_index_job`/`ddl_set_index_catalog`.
+fn apply_create_index(
+    session: &SelectedWriteSession<'_>,
+    label: u32,
+    prop: u32,
+) -> Result<(u32, WriteCost), StorageError> {
+    let mut cost = WriteCost::default();
+    if let Some((index_id, generation)) = crate::read::index_definition(session, label, prop)? {
+        let row = crate::read::index_catalog(session, index_id.get(), generation.get())?
+            .ok_or_else(|| corrupt_catalog_missing(index_id, generation))?;
+        match row.state {
+            IndexState::Building | IndexState::Online => {
+                return Err(StorageError::IndexAlreadyExists {
+                    label: LabelId(label),
+                    prop: PropKeyId(prop),
+                });
+            }
+            IndexState::Failed => {
+                let (cleanup_job_id, c) = ddl_alloc_u32(session, M_NEXT_INDEX_JOB)?;
+                cost.merge(c);
+                cost.merge(ddl_set_index_job(
+                    session,
+                    cleanup_job_id,
+                    &JobRecord {
+                        kind: JobKind::Drop,
+                        index_id,
+                        generation,
+                        label: LabelId(label),
+                        prop: PropKeyId(prop),
+                        status: JobStatus::Dropping,
+                        error: None,
+                        // `row.watermark` was Building's NodeId-scan progress -- meaningless to
+                        // cleanup, which counts removed entries from zero and needs no persisted
+                        // resume point at all (see `CatalogRow::watermark`'s doc comment).
+                        progress: None,
+                    },
+                )?);
+                cost.merge(ddl_set_index_catalog(
+                    session,
+                    index_id.get(),
+                    generation.get(),
+                    &CatalogRow {
+                        state: IndexState::Dropping,
+                        error: row.error,
+                        watermark: None,
+                        job_id: Some(IndexJobId(cleanup_job_id)),
+                    },
+                )?);
+            }
+            IndexState::Dropping => {}
+        }
+    }
+
+    let (new_index_id, c) = ddl_alloc_u32(session, M_NEXT_INDEX)?;
+    cost.merge(c);
+    let (new_generation, c) = ddl_alloc_generation(session, new_index_id)?;
+    cost.merge(c);
+    cost.merge(ddl_set_index_definition(
+        session,
+        label,
+        prop,
+        new_index_id,
+        new_generation,
+    )?);
+    let (create_job_id, c) = ddl_alloc_u32(session, M_NEXT_INDEX_JOB)?;
+    cost.merge(c);
+    cost.merge(ddl_set_index_job(
+        session,
+        create_job_id,
+        &JobRecord {
+            kind: JobKind::Create,
+            index_id: IndexId(new_index_id),
+            generation: Generation(new_generation),
+            label: LabelId(label),
+            prop: PropKeyId(prop),
+            status: JobStatus::Building,
+            error: None,
+            progress: None,
+        },
+    )?);
+    cost.merge(ddl_set_index_catalog(
+        session,
+        new_index_id,
+        new_generation,
+        &CatalogRow {
+            state: IndexState::Building,
+            error: None,
+            watermark: None,
+            job_id: Some(IndexJobId(create_job_id)),
+        },
+    )?);
+    // A committed CREATE INDEX registration is new scheduler work (backfill) — wake on commit.
+    cost.scheduler_work = true;
+    Ok((create_job_id, cost))
+}
+
+/// `DROP INDEX`'s atomic withdrawal (P3 scope item 6, ADR-060): removes the logical mapping,
+/// cancels an in-flight `Building` create job (if any — a `Failed`/`Online` generation has none to
+/// cancel), and spawns a cleanup job while moving the generation to `Dropping`. Neutral over the
+/// selected write session (Phase R Slice 5 sub-slice 5c Story 6): every read goes through
+/// `crate::read::index_definition`/`index_catalog`/Pass 2's `ddl_read_registered_job`, and every
+/// write goes through `ddl_remove_index_definition`/`ddl_alloc_u32`/`ddl_set_index_job`/
+/// `ddl_set_index_catalog`.
+fn apply_drop_index(
+    session: &SelectedWriteSession<'_>,
+    label: u32,
+    prop: u32,
+) -> Result<(u32, WriteCost), StorageError> {
+    let mut cost = WriteCost::default();
+    let Some((index_id, generation)) = crate::read::index_definition(session, label, prop)? else {
+        return Err(StorageError::IndexNotFound {
+            label: LabelId(label),
+            prop: PropKeyId(prop),
+        });
+    };
+    let row = crate::read::index_catalog(session, index_id.get(), generation.get())?
+        .ok_or_else(|| corrupt_catalog_missing(index_id, generation))?;
+
+    cost.merge(ddl_remove_index_definition(session, label, prop)?);
+
+    if row.state == IndexState::Building {
+        if let Some(job_id) = row.job_id {
+            if let Some(mut job) = ddl_read_registered_job(session, job_id.get())? {
+                job.status = JobStatus::Cancelled;
+                cost.merge(ddl_set_index_job(session, job_id.get(), &job)?);
+            }
+        }
+    }
+
+    let (cleanup_job_id, c) = ddl_alloc_u32(session, M_NEXT_INDEX_JOB)?;
+    cost.merge(c);
+    cost.merge(ddl_set_index_job(
+        session,
+        cleanup_job_id,
+        &JobRecord {
+            kind: JobKind::Drop,
+            index_id,
+            generation,
+            label: LabelId(label),
+            prop: PropKeyId(prop),
+            status: JobStatus::Dropping,
+            error: None,
+            // `row.watermark` was Building's NodeId-scan progress (or unset, for an Online/Failed
+            // generation) -- meaningless to cleanup, which counts removed entries from zero and
+            // needs no persisted resume point at all (see `CatalogRow::watermark`'s doc comment).
+            progress: None,
+        },
+    )?);
+    cost.merge(ddl_set_index_catalog(
+        session,
+        index_id.get(),
+        generation.get(),
+        &CatalogRow {
+            state: IndexState::Dropping,
+            error: row.error,
+            watermark: None,
+            job_id: Some(IndexJobId(cleanup_job_id)),
+        },
+    )?);
+    // A committed DROP INDEX registration is new scheduler work (cleanup) — wake on commit.
+    cost.scheduler_work = true;
+    Ok((cleanup_job_id, cost))
+}
+
+/// Whether any `index_catalog` row currently has `state`. A full-table scan (bounded by DDL
+/// activity, not graph size — see [`Database::due_index_jobs`]'s doc comment). Neutral over the
+/// snapshot's owned traversal (Phase R Slice 5 sub-slice 5e Story 1) — the selected
+/// implementation knows only "fixed 8-byte key, bytes value, ascending range," never `IndexState`
+/// or reclamation eligibility.
+fn any_catalog_row_in_state(
+    snapshot: &SnapshotLease,
+    state: IndexState,
+) -> Result<bool, StorageError> {
+    let mut cursor = snapshot.traverse(CfId::IndexCatalog, TraversalBounds::UNBOUNDED)?;
+    while let Some(entry) = cursor.next_entry()? {
+        let row: CatalogRow = decode(entry.value())?;
+        if row.state == state {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Every `(IndexId, Generation)` key whose `index_catalog` row currently has `state`. Neutral over
+/// a borrowing mutation-batch scan (Phase R Slice 5 sub-slice 5e Story 1); the caller fully
+/// materializes this frontier and drops the batch before opening any point read/write, so a
+/// point-read family handle never coexists with this scan's own open table.
+fn scan_catalog_ids_by_state(
+    local: &impl BorrowingTraversal,
+    state: IndexState,
+) -> Result<Vec<(u32, u32)>, StorageError> {
+    let mut cursor = local.traverse(CfId::IndexCatalog, TraversalBounds::UNBOUNDED)?;
+    let mut out = Vec::new();
+    while let Some(entry) = cursor.next_entry()? {
+        let row: CatalogRow = decode(entry.value())?;
+        if row.state == state {
+            let key: [u8; 8] = entry.key().try_into().map_err(|_| {
+                StorageError::Corrupt("index_catalog key is not 8 bytes".to_owned())
+            })?;
+            out.push(split_gen(&key));
+        }
+    }
+    Ok(out)
+}
+
+/// Retire one bare `Failed` generation to `Dropping` with a fresh cleanup job (see
+/// [`Database::reclaim_failed_generations`]) — mirrors `apply_create_index`'s `Failed` branch
+/// exactly, minus registering a replacement generation, since there is no create request driving
+/// this; the scheduler discovered it on its own via a catalog scan. `label`/`prop` come from the
+/// original create job's own record (`index_by_definition` may already point somewhere else, or
+/// nowhere, by the time this runs — the job record is the one place that target reliably survives,
+/// same reasoning as `DROP INDEX`'s withdrawal, see [`JobRecord`]'s doc comment). Returns `None`
+/// (a no-op) if the row is no longer `Failed`, or has no attributable driving job, by the time this
+/// re-reads it — the row is re-checked fresh here too, not just by the caller's pre-check. Neutral
+/// over the selected write session (Phase R Slice 5 sub-slice 5e Story 1): every read goes through
+/// `crate::read::index_catalog`/`index_definition` and `ddl_read_registered_job`, and every write
+/// goes through `ddl_remove_index_definition`/`ddl_alloc_u32`/`ddl_set_index_job`/
+/// `ddl_set_index_catalog` — the same neutral helpers `apply_create_index`/`apply_drop_index`
+/// already established, so this function no longer constructs `IndexJobRead` at all.
+fn apply_reclaim_failed_generation(
+    session: &SelectedWriteSession<'_>,
+    index_id: u32,
+    generation: u32,
+) -> Result<Option<(u32, WriteCost)>, StorageError> {
+    let mut cost = WriteCost::default();
+    let Some(row) = crate::read::index_catalog(session, index_id, generation)? else {
+        return Ok(None);
+    };
+    if row.state != IndexState::Failed {
+        return Ok(None);
+    }
+    let Some(old_job_id) = row.job_id else {
+        return Ok(None);
+    };
+    let Some(old_job) = ddl_read_registered_job(session, old_job_id.get())? else {
+        return Ok(None);
+    };
+
+    // Withdraw `index_by_definition` for this (label, prop) — exactly as `DROP INDEX` does before
+    // moving a generation to `Dropping`. Reclaim is an autonomous drop of a failed index; without
+    // this, the mapping would dangle at this generation after cleanup removes its catalog row, and a
+    // later `CREATE`/`DROP INDEX` on the same (label, prop) would fault with `corrupt_catalog_missing`.
+    // Guarded on the mapping still pointing *here*, so a retry that already remapped (label, prop) to
+    // a newer generation is never clobbered.
+    let still_mapped =
+        crate::read::index_definition(session, old_job.label.get(), old_job.prop.get())?
+            == Some((IndexId(index_id), Generation(generation)));
+    if still_mapped {
+        cost.merge(ddl_remove_index_definition(
+            session,
+            old_job.label.get(),
+            old_job.prop.get(),
+        )?);
+    }
+
+    let (cleanup_job_id, c) = ddl_alloc_u32(session, M_NEXT_INDEX_JOB)?;
+    cost.merge(c);
+    cost.merge(ddl_set_index_job(
+        session,
+        cleanup_job_id,
+        &JobRecord {
+            kind: JobKind::Drop,
+            index_id: IndexId(index_id),
+            generation: Generation(generation),
+            label: old_job.label,
+            prop: old_job.prop,
+            status: JobStatus::Dropping,
+            error: None,
+            progress: None,
+        },
+    )?);
+    cost.merge(ddl_set_index_catalog(
+        session,
+        index_id,
+        generation,
+        &CatalogRow {
+            state: IndexState::Dropping,
+            error: row.error,
+            watermark: None,
+            job_id: Some(IndexJobId(cleanup_job_id)),
+        },
+    )?);
+    Ok(Some((cleanup_job_id, cost)))
+}
+
+/// The number of `index_jobs` rows currently in a terminal [`JobStatus`] (see
+/// [`Database::prune_index_job_history`]'s doc comment). Neutral over the snapshot's owned
+/// traversal (Phase R Slice 5 sub-slice 5e Story 2) — the selected implementation knows only "u32
+/// key, bytes value, ascending range," never `JobStatus` or terminality.
+fn terminal_index_job_count(snapshot: &SnapshotLease) -> Result<u64, StorageError> {
+    let mut cursor = snapshot.traverse(CfId::IndexJobs, TraversalBounds::UNBOUNDED)?;
+    let mut n = 0u64;
+    while let Some(entry) = cursor.next_entry()? {
+        let job: JobRecord = decode(entry.value())?;
+        if job.status.is_terminal() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Every `IndexJobId` currently in a terminal [`JobStatus`] (unordered; the caller sorts). Neutral
+/// over a borrowing mutation-batch scan (Phase R Slice 5 sub-slice 5e Story 2); the caller fully
+/// materializes this list and drops the batch before opening any point read/write, so a point-read
+/// family handle never coexists with this scan's own open table.
+fn scan_terminal_index_job_ids(local: &impl BorrowingTraversal) -> Result<Vec<u32>, StorageError> {
+    let mut cursor = local.traverse(CfId::IndexJobs, TraversalBounds::UNBOUNDED)?;
+    let mut out = Vec::new();
+    while let Some(entry) = cursor.next_entry()? {
+        let job: JobRecord = decode(entry.value())?;
+        if job.status.is_terminal() {
+            let key: [u8; 4] = entry
+                .key()
+                .try_into()
+                .map_err(|_| StorageError::Corrupt("index_jobs key is not 4 bytes".to_owned()))?;
+            out.push(u32::from_be_bytes(key));
+        }
+    }
+    Ok(out)
+}
+
+/// Up to `limit` node ids carrying `label`, `label_index`-ordered, strictly after `start - 1` (i.e.
+/// starting at `start`); `true` iff at least one more matching node exists beyond what's returned
+/// (so the caller knows whether this segment reached the end of the label's range). Bounded exactly
+/// like [`crate::label_seek`]'s underlying range — touches `O(limit)` pages, never `O(|label|)`.
+/// Neutral replacement for the former raw `scan_label_from` (Phase R Slice 5 sub-slice 5d Story 2,
+/// generalized in Story 4): reads through the already-existing `CfId::LabelIndex` borrowing
+/// traversal arm. Generic over `impl BorrowingTraversal` (Story 4) so it works with either a
+/// `MutationBatch` (the neutral capability `run_create_segment` holds once its own raw-transaction
+/// parameter is removed) or, in principle, any other borrowing-traversal-capable product — this
+/// function itself neither knows nor cares which.
+fn scan_label_from_neutral(
+    local: &impl BorrowingTraversal,
+    label: u32,
+    start: u64,
+    limit: u64,
+) -> Result<(Vec<u64>, bool), StorageError> {
+    let lo = k_label(label, start);
+    let hi = k_label(label, u64::MAX);
+    let mut cursor = local.traverse(
+        CfId::LabelIndex,
+        TraversalBounds {
+            start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
+            end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
+        },
+    )?;
+    let mut out = Vec::new();
+    let mut more = false;
+    while let Some(entry) = cursor.next_entry()? {
+        let node = decode_label_frontier_node(entry)?;
+        if (out.len() as u64) < limit {
+            out.push(node);
+        } else {
+            more = true;
+            break;
+        }
+    }
+    Ok((out, more))
+}
+
+/// Decode one `LabelIndex` traversal entry's node id from its fixed 12-byte `[label:4][node:8]` key
+/// (mirrors [`split_label`], adapted to the lending `TraversalEntry` shape).
+fn decode_label_frontier_node(entry: TraversalEntry<'_>) -> Result<u64, StorageError> {
+    let key: &[u8; 12] = entry
+        .key()
+        .try_into()
+        .map_err(|_| StorageError::Corrupt("label_index key not 12 bytes".to_owned()))?;
+    Ok(split_label(key))
+}
+
+/// Up to `limit` full `prop_index` keys under one `(IndexId, Generation)` prefix, plus whether at
+/// least one more matching key exists beyond them. Deliberately always scans from the prefix's
+/// start rather than a persisted cursor: cleanup deletes each returned key before the next segment
+/// runs, so the next segment's from-the-start scan lands exactly where this one left off for free —
+/// no positional resume state is needed (see `CatalogRow::watermark`'s doc comment). Neutral
+/// replacement for the former raw `scan_generation_prefix` (Phase R Slice 5 sub-slice 5d Story 5):
+/// reads through the existing `CfId::PropIndex` borrowing traversal arm, generic over `impl
+/// BorrowingTraversal` (mirroring `scan_label_from_neutral`'s own generalization). The upper bound
+/// stays unbounded (a `prop_index` key's suffix bytes make a fixed upper bound impossible to
+/// construct directly), so the manual `starts_with` prefix check that stops the scan is preserved
+/// exactly, byte for byte, from the raw version.
+fn scan_generation_prefix_neutral(
+    local: &impl BorrowingTraversal,
+    index_id: u32,
+    generation: u32,
+    limit: u64,
+) -> Result<(Vec<Vec<u8>>, bool), StorageError> {
+    let prefix = k_gen(index_id, generation);
+    let mut cursor = local.traverse(
+        CfId::PropIndex,
+        TraversalBounds {
+            start: TraversalBound::Included(LogicalValue::Bytes(&prefix)),
+            end: TraversalBound::Unbounded,
+        },
+    )?;
+    let mut out = Vec::new();
+    let mut more = false;
+    while let Some(entry) = cursor.next_entry()? {
+        let key = entry.key().to_vec();
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        if (out.len() as u64) < limit {
+            out.push(key);
+        } else {
+            more = true;
+            break;
+        }
+    }
+    Ok((out, more))
+}
+
+/// Outcome of one bounded backfill/cleanup segment ([`Database::run_index_job_segment`], P3 scope
+/// item 6, ADR-060).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentOutcome {
+    /// This segment's commit made progress but the job isn't done — call again.
+    Progressed,
+    /// This segment's commit moved the generation/job to a terminal state (`Online`/`Failed` for a
+    /// create job, `Removed` for a drop job).
+    Completed,
+    /// The job (or the generation it names) was already outside the state this segment type acts
+    /// on before this segment started — e.g. a queued create step for a job a concurrent `DROP
+    /// INDEX` already cancelled. Nothing was written; the caller should stop calling for this job
+    /// (`phase3_gate::stale_job_step_noop`).
+    NoOp,
+}
+
+/// One bounded segment of `job_id`'s work, dispatched by [`JobRecord::kind`]. Always re-reads the
+/// job (`.index_job`) and its generation's `index_catalog` row
+/// (`create_segment_active_row`/`drop_segment_active_row`, through `view`) fresh and revalidates
+/// their state before touching anything — the only way a queued continuation can safely run behind
+/// other writes it didn't see coming (a `DROP INDEX`, a retry, or another segment) without
+/// resurrecting stale state. Both arms deliberately run their own catalog reread through `view`
+/// *before* the mutation batch is opened (Phase R Slice 5 sub-slice 5d Stories 4/6/7): `view`'s
+/// point read holds a temporary `index_catalog` table handle that is dropped the instant it
+/// returns, while `session.mutation_batch()` opens `index_catalog` as one of its own persistent
+/// fields, and the selected backend refuses two simultaneous opens of the same table within one
+/// transaction — so the batch must not exist yet when either read runs. This ordering also avoids
+/// opening roughly a dozen tables for a job either cheap check is about to reject as a no-op
+/// anyway. Neutral over
+/// the selected write session (Phase R Slice 5 sub-slice 5d Story 7): no raw `redb::WriteTransaction`
+/// remains anywhere in this function.
+fn run_index_job_segment_txn(
+    session: &SelectedWriteSession<'_>,
+    job_id: u32,
+    batch_size: u64,
+) -> Result<SegmentOutcome, StorageError> {
+    let view = IndexJobRead::new(session.local_read());
+    let Some(job) = view.index_job(job_id)? else {
+        return Err(StorageError::IndexJobNotFound {
+            job_id: IndexJobId(job_id),
+        });
+    };
+    match job.kind {
+        JobKind::Create => {
+            let Some(row) = create_segment_active_row(&view, job_id, &job)? else {
+                return Ok(SegmentOutcome::NoOp);
+            };
+            // Deliberately opened only now, after `create_segment_active_row`'s own
+            // `index_catalog` read has already completed and released its handle -- see this
+            // function's own doc comment.
+            let mut tables = session.mutation_batch()?;
+            run_create_segment(&mut tables, &row, job_id, &job, batch_size)
+        }
+        JobKind::Drop => {
+            let Some(row) = drop_segment_active_row(&view, job_id, &job)? else {
+                return Ok(SegmentOutcome::NoOp);
+            };
+            // Same ordering discipline as the `Create` arm above -- deliberately opened only now,
+            // after `drop_segment_active_row`'s own `index_catalog` read has already completed and
+            // released its handle.
+            let mut tables = session.mutation_batch()?;
+            run_drop_segment(&mut tables, &row, job_id, &job, batch_size)
+        }
+    }
+}
+
+/// `run_create_segment`'s own state-guard sequence, run *before* any mutation batch is opened
+/// (Phase R Slice 5 sub-slice 5d Story 4): `Ok(None)` for every no-op case (a terminal/stale job,
+/// or a catalog/job mapping a concurrent `DROP INDEX` already moved past), `Ok(Some(row))` for a
+/// genuinely active segment carrying the freshly re-read catalog row `run_create_segment` needs.
+/// Factored out of `run_create_segment` itself (rather than folded into it) precisely so it can
+/// run through the type-limited `view` while no mutation batch yet holds `index_catalog` open --
+/// see `run_index_job_segment_txn`'s own doc comment for why that ordering is required, not just
+/// stylistic.
+fn create_segment_active_row(
+    view: &IndexJobRead<'_>,
+    job_id: u32,
+    job: &JobRecord,
+) -> Result<Option<CatalogRow>, StorageError> {
+    if job.status != JobStatus::Building {
+        return Ok(None);
+    }
+    let index_id = job.index_id.get();
+    let generation = job.generation.get();
+    let Some(row) = view.index_catalog(index_id, generation)? else {
+        return Err(corrupt_catalog_missing(job.index_id, job.generation));
+    };
+    if row.state != IndexState::Building || row.job_id != Some(IndexJobId(job_id)) {
+        return Ok(None);
+    }
+    Ok(Some(row))
+}
+
+/// `run_drop_segment`'s own state-guard sequence (Phase R Slice 5 sub-slice 5d Story 6), mirroring
+/// `create_segment_active_row` exactly in shape and placement, with the two differences the raw
+/// `run_drop_segment` already had: the status check is against [`JobStatus::Dropping`], and a
+/// *missing* catalog row is `Ok(None)` (a legitimate no-op -- a retry racing an already-completed
+/// cleanup -- never [`corrupt_catalog_missing`], which is specific to a dangling
+/// `index_by_definition` mapping that cannot arise for a drop job the way it can for a stale create
+/// job).
+fn drop_segment_active_row(
+    view: &IndexJobRead<'_>,
+    job_id: u32,
+    job: &JobRecord,
+) -> Result<Option<CatalogRow>, StorageError> {
+    if job.status != JobStatus::Dropping {
+        return Ok(None);
+    }
+    let index_id = job.index_id.get();
+    let generation = job.generation.get();
+    let Some(row) = view.index_catalog(index_id, generation)? else {
+        return Ok(None);
+    };
+    if row.state != IndexState::Dropping || row.job_id != Some(IndexJobId(job_id)) {
+        return Ok(None);
+    }
+    Ok(Some(row))
+}
+
+/// One backfill segment: scans up to `batch_size` more `label_index`-ordered nodes past the
+/// generation's watermark, inserting each one's current `prop` value (ADR-060's "encodable writes
+/// maintain the building generation whether the node lies before or after the watermark" is why
+/// this only needs to insert, never remove — any concurrent foreground mutation already kept a
+/// node's entry exact via `batch_maintain_prop_index_entry` regardless of where the scan has
+/// reached, so re-inserting a value a foreground write already added is just an idempotent no-op,
+/// and this scan always reads each node's live current value, never a stale cached one). Finding no
+/// unencodable data and no nodes left flips the generation `Online` in the same commit (the
+/// "writer-serialized watermark fence": this commit is necessarily ordered after every commit it
+/// needed to observe, since there is one writer at a time). Finding unencodable existing data
+/// commits `Failed` instead, matching a foreground mutation's own `Building`-state handling.
+///
+/// Neutral over the selected mutation batch and the type-limited job/catalog read capability
+/// (Phase R Slice 5 sub-slice 5d Stories 2-4): the bounded label scan, current-value node reads,
+/// and property-index inserts all go through `tables` (already established: `CfId::LabelIndex`
+/// borrowing traversal, the neutral `PointRead` seam, and `batch_apply_prop_index_insert`); the
+/// fresh catalog revalidation already happened in the caller, through `view`'s narrow
+/// `index_catalog` surface (RDB-R-BR05's closed production audit — this keeps the segment
+/// executor's own re-validation read from being able to reach any other counter/index state,
+/// exactly the guarantee sub-slice 4b built `IndexJobRead` to hold), via
+/// `create_segment_active_row` — see that function's and `run_index_job_segment_txn`'s own doc
+/// comments for why the reread must happen before this function (and its mutation batch) even
+/// exists; and the progress/failure/Online catalog and job writes go through
+/// `batch_apply_set_index_catalog`/`batch_apply_set_index_job` — the same neutral, MutationBatch-
+/// backed row setters ordinary mutation-time index maintenance (sub-slice 5b) already established,
+/// reused here rather than duplicated, since both write the identical `index_catalog`/`index_jobs`
+/// row shapes through the identical seam capability. No raw transaction parameter remains.
+fn run_create_segment(
+    tables: &mut impl MutationBatch,
+    row: &CatalogRow,
+    job_id: u32,
+    job: &JobRecord,
+    batch_size: u64,
+) -> Result<SegmentOutcome, StorageError> {
+    let index_id = job.index_id.get();
+    let generation = job.generation.get();
+
+    let start = row.watermark.map_or(0, |wm| wm.saturating_add(1));
+    let (nodes, more) = scan_label_from_neutral(tables, job.label.get(), start, batch_size)?;
+
+    let mut watermark = row.watermark;
+    for node in nodes {
+        let rec = read_node_rec_neutral(tables, NodeId(node))?
+            .ok_or(StorageError::MissingNode(NodeId(node)))?;
+        watermark = Some(node);
+        let Some(value) = rec.props.get(&job.prop) else {
+            continue;
+        };
+        match order_key::encode(value) {
+            Ok(enc) => {
+                batch_apply_prop_index_insert(tables, index_id, generation, &enc, node)?;
+            }
+            Err(e) => {
+                let error = Some(format!("node {node}: {e}"));
+                batch_apply_set_index_catalog(
+                    tables,
+                    index_id,
+                    generation,
+                    &CatalogRow {
+                        state: IndexState::Failed,
+                        error: error.clone(),
+                        watermark,
+                        job_id: row.job_id,
+                    },
+                )?;
+                let mut job = job.clone();
+                job.status = JobStatus::Failed;
+                job.error = error;
+                job.progress = watermark;
+                batch_apply_set_index_job(tables, job_id, &job)?;
+                return Ok(SegmentOutcome::Completed);
+            }
+        }
+    }
+
+    if more {
+        batch_apply_set_index_catalog(
+            tables,
+            index_id,
+            generation,
+            &CatalogRow {
+                state: IndexState::Building,
+                error: None,
+                watermark,
+                job_id: row.job_id,
+            },
+        )?;
+        let mut job = job.clone();
+        job.progress = watermark;
+        batch_apply_set_index_job(tables, job_id, &job)?;
+        Ok(SegmentOutcome::Progressed)
+    } else {
+        batch_apply_set_index_catalog(
+            tables,
+            index_id,
+            generation,
+            &CatalogRow {
+                state: IndexState::Online,
+                error: None,
+                watermark,
+                job_id: row.job_id,
+            },
+        )?;
+        let mut job = job.clone();
+        job.status = JobStatus::Online;
+        job.progress = watermark;
+        batch_apply_set_index_job(tables, job_id, &job)?;
+        Ok(SegmentOutcome::Completed)
+    }
+}
+
+/// One cleanup segment: deletes up to `batch_size` more physical `prop_index` entries under this
+/// generation's prefix (see [`scan_generation_prefix_neutral`] for why no positional cursor is
+/// needed). Finding nothing left removes the (by-then-empty) `index_catalog`/stat rows outright and
+/// marks the drop job `Removed`.
+///
+/// Neutral over the selected mutation batch and the type-limited job/catalog read capability
+/// (Phase R Slice 5 sub-slice 5d Stories 5-6): the bounded generation-prefix scan and
+/// property-index removals go through `tables` (`CfId::PropIndex` borrowing traversal, the neutral
+/// `PointRead`/`MutationBatch` seam, and `batch_apply_prop_index_remove`); the fresh catalog
+/// revalidation already happened in the caller, through `view`'s narrow `index_catalog` surface,
+/// via `drop_segment_active_row` -- see that function's and `run_index_job_segment_txn`'s own doc
+/// comments for why the reread must happen before this function (and its mutation batch) even
+/// exists; and the progress/terminal catalog, stat, and job writes go through
+/// `batch_apply_set_index_catalog`/`batch_apply_set_index_job`/`batch_remove_index_catalog`/
+/// `batch_remove_index_stats` — all MutationBatch-backed, keeping every physical deletion, catalog/
+/// stat removal, and terminal job status write inside the same one atomic commit. No raw
+/// transaction parameter remains.
+fn run_drop_segment(
+    tables: &mut impl MutationBatch,
+    row: &CatalogRow,
+    job_id: u32,
+    job: &JobRecord,
+    batch_size: u64,
+) -> Result<SegmentOutcome, StorageError> {
+    let index_id = job.index_id.get();
+    let generation = job.generation.get();
+
+    let (keys, more) = scan_generation_prefix_neutral(tables, index_id, generation, batch_size)?;
+    let mut removed = row.watermark.unwrap_or(0);
+    for key in &keys {
+        let node = split_prop_index_node(key);
+        let order_key_bytes = &key[8..key.len() - 8];
+        batch_apply_prop_index_remove(tables, index_id, generation, order_key_bytes, node)?;
+        removed += 1;
+    }
+
+    if more {
+        batch_apply_set_index_catalog(
+            tables,
+            index_id,
+            generation,
+            &CatalogRow {
+                state: IndexState::Dropping,
+                error: row.error.clone(),
+                watermark: Some(removed),
+                job_id: row.job_id,
+            },
+        )?;
+        let mut job = job.clone();
+        job.progress = Some(removed);
+        batch_apply_set_index_job(tables, job_id, &job)?;
+        Ok(SegmentOutcome::Progressed)
+    } else {
+        batch_remove_index_catalog(tables, index_id, generation)?;
+        batch_remove_index_stats(tables, index_id, generation)?;
+        let mut job = job.clone();
+        job.status = JobStatus::Removed;
+        job.progress = Some(removed);
+        batch_apply_set_index_job(tables, job_id, &job)?;
+        Ok(SegmentOutcome::Completed)
+    }
+}
+
+/// The fully neutral node-property mutation (Phase R Slice 5 sub-slice 5b Story 7): replaces the
+/// transitional dual `session`/`w` parameters with one `MutationBatch`, using the already-neutral
+/// `batch_validate_online_encodability`/`batch_maintain_prop_index_entry`.
+fn batch_apply_node_prop(
+    tables: &mut impl MutationBatch,
+    node: NodeId,
+    key: PropKeyId,
+    value: Option<Value>,
+) -> Result<WriteCost, StorageError> {
+    let mut rec = read_node_rec_neutral(tables, node)?.ok_or(StorageError::MissingNode(node))?;
+    let old_value = rec.props.get(&key).cloned();
+    let new_value = match &value {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(v.clone()),
+    };
+
+    // Validate before any writes (ADR-030): every label the node currently carries whose (label,
+    // key) is an `Online` definition must be able to encode the incoming value.
+    if let Some(new_v) = &new_value {
+        let pairs: Vec<(u32, u32, &Value)> = rec
+            .labels
+            .iter()
+            .map(|l| (l.get(), key.get(), new_v))
+            .collect();
+        batch_validate_online_encodability(tables, node.get(), &pairs)?;
+    }
+
+    match value {
+        Some(Value::Null) | None => {
+            rec.props.remove(&key);
+        }
+        Some(v) => {
+            rec.props.insert(key, v);
+        }
+    }
+    let mut cost = WriteCost::default();
+    let encoded = encode(&rec)?;
+    cost.add(1, 8 + encoded.len() as u64);
+    tables.blind_put(
+        CfId::Nodes,
+        LogicalValue::U64(node.get()),
+        LogicalValue::Bytes(&encoded),
+    )?;
+    for l in &rec.labels {
+        cost.merge(batch_maintain_prop_index_entry(
+            tables,
+            l.get(),
+            key.get(),
+            node.get(),
+            old_value.as_ref(),
+            new_value.as_ref(),
+        )?);
+    }
+    Ok(cost)
+}
+
+/// The fully neutral edge-property mutation (Phase R Slice 5 sub-slice 5b Story 8): no property
+/// index for edges in this schema (`batch_maintain_prop_index_entry` is node-property-only), so
+/// this is simply record read, rewrite, and blind put.
+fn batch_apply_edge_prop(
+    tables: &mut impl MutationBatch,
+    edge: EdgeId,
+    key: PropKeyId,
+    value: Option<Value>,
+) -> Result<WriteCost, StorageError> {
+    let mut rec = batch_read_edge_rec(tables, edge)?.ok_or(StorageError::MissingEdge(edge))?;
+    match value {
+        Some(Value::Null) | None => {
+            rec.props.remove(&key);
+        }
+        Some(v) => {
+            rec.props.insert(key, v);
+        }
+    }
+    let encoded = encode(&rec)?;
+    let cost = WriteCost {
+        mutations: 1,
+        bytes: 8 + encoded.len() as u64,
+        ..Default::default()
+    };
+    tables.blind_put(
+        CfId::Edges,
+        LogicalValue::U64(edge.get()),
+        LogicalValue::Bytes(&encoded),
+    )?;
+    Ok(cost)
+}
+
+#[cfg(test)]
+mod phase5_tests {
+    use super::*;
+    use crate::prop_index::{IndexState, JobKind, JobStatus};
+    use crate::IndexReadProduct;
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+    use redb::ReadableDatabase;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Database-core Family B adoption (Phase R Slice 7f Story 6): a checked-cleanup, lease-
+    /// protected owned database for tests that create exactly once and never reopen.
+    fn owned_db(tag: &str) -> OwnedTemporaryDatabase<Database> {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap()
+    }
+
+    #[test]
+    fn every_commit_wrapper_shares_one_truthful_selected_session_terminal() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("selected-session-commit-wrappers").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let db = owned.handle();
+
+        let first = {
+            let w = db.begin_write().unwrap();
+            let node = w.create_node(vec![], PropMap::new()).unwrap();
+            let seq = w.commit().unwrap();
+            assert_eq!(db.node(node).unwrap().unwrap().id, node);
+            seq
+        };
+
+        let entries = AtomicUsize::new(0);
+        let second = {
+            let w = db.begin_write().unwrap();
+            let node = w.create_node(vec![], PropMap::new()).unwrap();
+            let seq = w.commit_with_entry(|| {
+                entries.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(db.node(node).unwrap().unwrap().id, node);
+            seq.unwrap()
+        };
+        assert_eq!(entries.load(Ordering::Relaxed), 1);
+        assert_eq!(second, first + 1);
+
+        let refused_node = {
+            let w = db.begin_write().unwrap();
+            let node = w.create_node(vec![], PropMap::new()).unwrap();
+            let error = w
+                .commit_with_fallible_entry(|| {
+                    entries.fetch_add(1, Ordering::Relaxed);
+                    Err(StorageError::Corrupt("commit entry refused".to_owned()))
+                })
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                StorageError::Corrupt(reason) if reason == "commit entry refused"
+            ));
+            node
+        };
+        assert_eq!(entries.load(Ordering::Relaxed), 2);
+        assert!(db.node(refused_node).unwrap().is_none());
+        assert_eq!(db.commit_seq().unwrap(), second);
+
+        drop(owned);
+        let reopened_owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+        let reopened = reopened_owned.handle();
+        assert_eq!(reopened.commit_seq().unwrap(), second);
+        assert!(reopened.node(refused_node).unwrap().is_none());
+        reopened_owned.close().unwrap();
+    }
+
+    #[test]
+    fn focused_node_property_round_trips_through_selected_session_and_snapshot() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("selected-session-node-property").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let db = owned.handle();
+        let key = PropKeyId(7);
+        let mut props = PropMap::new();
+        props.insert(key, Value::Int(1));
+        let node = db.create_node(vec![], props).unwrap();
+
+        let old_snapshot = db.snapshot_read().unwrap();
+        let write = db.begin_write().unwrap();
+        write.set_node_prop(node, key, Value::Int(2)).unwrap();
+        assert!(matches!(
+            write
+                .local_read()
+                .node(node, db.database_id())
+                .unwrap()
+                .unwrap()
+                .props
+                .get(&key),
+            Some(Value::Int(2))
+        ));
+        assert!(matches!(
+            old_snapshot
+                .node(node, db.database_id())
+                .unwrap()
+                .unwrap()
+                .props
+                .get(&key),
+            Some(Value::Int(1))
+        ));
+        write.rollback();
+        assert!(matches!(
+            db.node(node).unwrap().unwrap().props.get(&key),
+            Some(Value::Int(1))
+        ));
+        drop(old_snapshot);
+
+        let write = db.begin_write().unwrap();
+        write.remove_node_prop(node, key).unwrap();
+        assert!(!write
+            .local_read()
+            .node(node, db.database_id())
+            .unwrap()
+            .unwrap()
+            .props
+            .contains_key(&key));
+        write.commit().unwrap();
+        drop(owned);
+
+        let reopened_owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+        let reopened = reopened_owned.handle();
+        assert!(!reopened
+            .node(node)
+            .unwrap()
+            .unwrap()
+            .props
+            .contains_key(&key));
+        reopened_owned.close().unwrap();
+    }
+
+    // ---- Slice 01 review: provisional read-slot cleanup (blocker-1 admission ordering) ----------
+    // A slot is reserved *before* the snapshot is opened; any failure/panic between the
+    // reservation and the completed `SnapshotLease` must release that slot exactly once via
+    // `ReadSlotGuard`. These exercise the guard directly (deterministic — no fault injection needed).
+
+    #[test]
+    fn read_slot_guard_releases_provisional_reservation_on_uncommitted_drop() {
+        let reg = TxnRegistry::new(4);
+        let id = reg.reserve_read().unwrap();
+        assert_eq!(reg.open_read_count(), 1);
+        {
+            let _guard = ReadSlotGuard {
+                registry: &reg,
+                reg_id: id,
+                committed: false,
+            };
+            // dropped here without `disarm()` — the "open/read failed before the lease" path.
+        }
+        assert_eq!(
+            reg.open_read_count(),
+            0,
+            "uncommitted guard must free the slot"
+        );
+    }
+
+    #[test]
+    fn read_slot_guard_keeps_slot_once_disarmed() {
+        let reg = TxnRegistry::new(4);
+        let id = reg.reserve_read().unwrap();
+        let guard = ReadSlotGuard {
+            registry: &reg,
+            reg_id: id,
+            committed: false,
+        };
+        guard.disarm(); // ownership of the slot passes to the (would-be) lease
+        assert_eq!(
+            reg.open_read_count(),
+            1,
+            "disarmed guard must not free the slot"
+        );
+        reg.unregister(id); // the lease's Drop frees it — exactly once total
+        assert_eq!(reg.open_read_count(), 0);
+    }
+
+    #[test]
+    fn read_slot_guard_releases_provisional_reservation_on_panic_unwind() {
+        let reg = TxnRegistry::new(4);
+        let id = reg.reserve_read().unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ReadSlotGuard {
+                registry: &reg,
+                reg_id: id,
+                committed: false,
+            };
+            panic!("failure between reserve_read() and lease construction");
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            reg.open_read_count(),
+            0,
+            "guard must free the slot exactly once on panic-unwind"
+        );
+    }
+
+    #[test]
+    fn lease_snapshot_with_malformed_commit_seq_releases_the_provisional_slot_exactly_once() {
+        // `WriteSession::commit` re-derives `commit_seq` on every commit, so a malformed value can
+        // never survive a commit made through our own neutral write path -- reaching the durably
+        // malformed state `lease_snapshot` must fail closed against requires writing it directly
+        // through an independent raw selected-engine handle, bypassing `WriteSession` entirely.
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("lease-snapshot-malformed-commit-seq").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        {
+            let owned =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+            drop(owned);
+        }
+        {
+            // `META`'s `TableDefinition` is private to the selected implementation (Phase R Slice
+            // 5 sub-slice 5f Story 5); a standalone one with the same name/types opens the
+            // identical persisted table (the selected engine identifies a table by name and type,
+            // not Rust value identity).
+            let meta_table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
+            let raw = redb::Database::open(&path).unwrap();
+            let w = raw.begin_write().unwrap();
+            {
+                let mut table = w.open_table(meta_table).unwrap();
+                table.insert(M_COMMIT_SEQ, &b"bad"[..]).unwrap();
+            }
+            w.commit().unwrap();
+            drop(raw);
+        }
+
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+        let db = owned.handle();
+        assert_eq!(db.open_read_txn_count(), 0);
+        let error = match db.snapshot_read() {
+            Ok(_) => panic!("expected a corrupt commit_seq to fail snapshot_read"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, StorageError::Corrupt(reason) if reason.contains("commit_seq")),
+            "expected a corrupt commit_seq error, got {error:?}"
+        );
+        assert_eq!(
+            db.open_read_txn_count(),
+            0,
+            "a malformed commit_seq must not leak the provisional read slot"
+        );
+
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn create_write_reopen_intact() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("intact").unwrap());
+        let (uuid, seq_after, nid, eid);
+        {
+            let owned =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+            let db = owned.handle();
+            uuid = db.database_id();
+            nid = db.create_node(vec![LabelId(10)], PropMap::new()).unwrap();
+            let dst = db.create_node(vec![], PropMap::new()).unwrap();
+            eid = db
+                .create_edge(nid, dst, RelTypeId(0), PropMap::new())
+                .unwrap();
+            seq_after = db.commit_seq().unwrap();
+            assert_eq!(seq_after, 3); // node, node, edge => three write commits
+        }
+        // reopen: identity + data intact
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+        let db = owned.handle();
+        assert_eq!(
+            db.database_id(),
+            uuid,
+            "UUID preserved across reopen (same lineage)"
+        );
+        assert_eq!(db.commit_seq().unwrap(), seq_after, "commit_seq restored");
+        let n = db.node(nid).unwrap().expect("node survived");
+        assert_eq!(n.labels, vec![LabelId(10)]);
+        let neighbors = db.out_neighbors(nid).unwrap();
+        assert_eq!(neighbors.len(), 1);
+        assert_eq!(neighbors[0].0, eid);
+        assert_eq!(db.degree(nid, 0, RelTypeId(0)).unwrap(), 1); // O(1) out-degree
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn create_validates_every_family_and_starts_at_commit_seq_zero() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("create-validates-every-family").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        {
+            let owned =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+            assert_eq!(
+                owned.handle().commit_seq().unwrap(),
+                0,
+                "a freshly created database's one raw initialization commit must leave commit_seq \
+                 untouched at 0"
+            );
+        }
+        // The raw selected-engine oracle call below is deliberately not adopted onto the generic
+        // lifecycle forms (it is not a Grax fixture constructor); only the single `Database::create`
+        // call above moves onto `OwnedTemporaryDatabase`.
+        let raw = redb::Database::open(&path).unwrap();
+        let read = raw.begin_read().unwrap();
+        let snapshot = SelectedSnapshot::new(read, ());
+        for family in CfId::ALL {
+            snapshot.validate_family(family).unwrap();
+        }
+        drop(snapshot);
+        drop(raw);
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn edge_to_missing_endpoint_rejected() {
+        let owned = owned_db("missing");
+        let db = owned.handle();
+        let n = db.create_node(vec![], PropMap::new()).unwrap();
+        let err = db
+            .create_edge(n, NodeId(999), RelTypeId(0), PropMap::new())
+            .unwrap_err();
+        assert!(matches!(err, StorageError::MissingEndpoint(NodeId(999))));
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn migration_required_on_version_mismatch() {
+        // sanity: a fresh db opens clean at the current version
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("ver").unwrap());
+        {
+            let _ =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        }
+        let reopened = OwnedTemporaryDatabase::create(&authority, |path| Database::open(path));
+        assert!(reopened.is_ok());
+        reopened.unwrap().close().unwrap();
+    }
+
+    #[test]
+    fn distinct_databases_get_distinct_uuids() {
+        let a = owned_db("uuid1");
+        let b = owned_db("uuid2");
+        assert_ne!(
+            a.handle().database_id(),
+            b.handle().database_id(),
+            "OS RNG must yield distinct lineage UUIDs"
+        );
+        a.close().unwrap();
+        b.close().unwrap();
+    }
+
+    // ---- MemoryConfig (ADR-070) -------------------------------------------------------------
+
+    #[test]
+    fn memory_config_default_matches_with_ceiling_at_default_ceiling() {
+        let default = MemoryConfig::default();
+        let derived = MemoryConfig::with_ceiling(MemoryConfig::DEFAULT_TOTAL_CEILING);
+        assert_eq!(default.total_ceiling, derived.total_ceiling);
+        assert_eq!(default.store_cache, derived.store_cache);
+        assert_eq!(default.store_cache, MemoryConfig::DEFAULT_STORE_CACHE);
+    }
+
+    #[test]
+    fn memory_config_invalid_rejected() {
+        let mut target = TemporaryDatabaseTarget::reserve("memcfg-invalid").unwrap();
+        let path = target.path().to_path_buf();
+        // store_cache alone already exceeds the ceiling (never mind the dict-cache floor on top).
+        let memory = MemoryConfig {
+            total_ceiling: 1 << 20, // 1 MiB
+            store_cache: 2 << 20,   // 2 MiB
+        };
+        // A deliberate, expected-to-fail construction: kept as a raw, unwrapped call (there is no
+        // successful handle for `OwnedTemporaryDatabase` to manage), against a bare
+        // `TemporaryDatabaseTarget` reservation.
+        let result = Database::create_with_config(
+            &path,
+            WriteLimits::default(),
+            memory,
+            Box::new(NoopEffectsSink),
+        );
+        assert!(matches!(
+            result,
+            Err(StorageError::MemoryConfigInvalid { .. })
+        ));
+        // Rejected before ever touching the filesystem (durability.md/ADR-070: reject before
+        // serving) - no db file must have been created.
+        assert!(!path.exists());
+        target.cleanup().unwrap();
+    }
+
+    #[test]
+    fn memory_config_valid_reserves_store_cache_from_the_stated_ceiling() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("memcfg-valid").unwrap(),
+        );
+        let memory = MemoryConfig {
+            total_ceiling: 8 << 20, // 8 MiB - comfortably covers a 2 MiB store_cache + 1 MiB dict floor
+            store_cache: 2 << 20,
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_config(
+                path,
+                WriteLimits::default(),
+                memory,
+                Box::new(NoopEffectsSink),
+            )
+        })
+        .unwrap();
+        let db = owned.handle();
+        // Sanity: the database is otherwise fully usable under a small custom ceiling.
+        let n = db.create_node(vec![], PropMap::new()).unwrap();
+        assert!(db.node(n).unwrap().is_some());
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn capacity_accessors_are_reservation_backed_and_distinct_under_custom_config() {
+        // Phase 5 Slice 09a: the capacity accessors must read the ACTUAL fixed reservations, not
+        // hardcoded defaults — so a non-default custom `MemoryConfig` proves `store_cache` and the
+        // non-store-cache `fixed_floors` are distinct, reservation-backed values.
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("capacity-accessors").unwrap(),
+        );
+        let memory = MemoryConfig::with_ceiling(64 << 20); // 64 MiB ceiling -> 16 MiB store_cache
+        let limits = WriteLimits {
+            max_open_read_txns: 77, // non-default (default is 1024): proves the accessor reads config
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_config(path, limits, memory, Box::new(NoopEffectsSink))
+        })
+        .unwrap();
+        let db = owned.handle();
+
+        assert_eq!(
+            db.block_cache_bytes(),
+            16 << 20,
+            "store_cache is the actual reservation (ceiling/4), not a default constant"
+        );
+        assert_eq!(
+            db.fixed_floor_bytes(),
+            DICT_CACHE_BUDGET_BYTES,
+            "the non-store-cache fixed floor is the dict-cache reservation budget"
+        );
+        assert_ne!(
+            db.block_cache_bytes(),
+            db.fixed_floor_bytes(),
+            "store_cache and the non-store-cache fixed floor are DISTINCT ADR-070 terms"
+        );
+        assert_eq!(
+            db.max_open_read_txns(),
+            77,
+            "max_open_read_txns reads the configured cap, not the live count"
+        );
+        assert_eq!(
+            db.governor().cap(),
+            64 << 20,
+            "total_ceiling is the governor ceiling"
+        );
+        owned.close().unwrap();
+    }
+
+    // ---- self-loop counter (O(1) degree(Both), ADR-017/062) ---------------------------------
+
+    #[test]
+    fn self_loop_counter_maintained_on_create_and_delete() {
+        let owned = owned_db("selfloop");
+        let db = owned.handle();
+        let n = db.create_node(vec![], PropMap::new()).unwrap();
+        let m = db.create_node(vec![], PropMap::new()).unwrap();
+        let e0 = db.create_edge(n, n, RelTypeId(0), PropMap::new()).unwrap();
+        let _e1 = db.create_edge(n, n, RelTypeId(0), PropMap::new()).unwrap();
+        let _e2 = db.create_edge(n, n, RelTypeId(5), PropMap::new()).unwrap();
+        // a non-self edge on the same node must not be counted as a self-loop
+        let _e3 = db.create_edge(n, m, RelTypeId(0), PropMap::new()).unwrap();
+
+        let rv = db.snapshot_read().unwrap();
+        assert_eq!(rv.self_loop_degree(n.get(), Some(0)).unwrap(), 2);
+        assert_eq!(rv.self_loop_degree(n.get(), Some(5)).unwrap(), 1);
+        assert_eq!(rv.self_loop_degree(n.get(), None).unwrap(), 3); // per-node prefix sum
+        assert_eq!(rv.self_loop_degree(m.get(), None).unwrap(), 0);
+        drop(rv);
+
+        db.delete_edge(e0).unwrap();
+        let rv = db.snapshot_read().unwrap();
+        assert_eq!(rv.self_loop_degree(n.get(), Some(0)).unwrap(), 1);
+        assert_eq!(rv.self_loop_degree(n.get(), None).unwrap(), 2);
+        drop(rv);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn null_props_stripped_at_storage_boundary() {
+        let owned = owned_db("null");
+        let db = owned.handle();
+        let mut props = PropMap::new();
+        props.insert(grax_core::PropKeyId(1), Value::Int(5));
+        props.insert(grax_core::PropKeyId(2), Value::Null); // ADR-069: must not persist
+        let n = db.create_node(vec![], props).unwrap();
+        let snap = db.node(n).unwrap().unwrap();
+        assert!(snap.props.contains_key(&grax_core::PropKeyId(1)));
+        assert!(
+            !snap.props.contains_key(&grax_core::PropKeyId(2)),
+            "null property must be stripped at the storage boundary"
+        );
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn read_your_own_writes_in_write_txn() {
+        let owned = owned_db("ryow");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let n0 = w.create_node(vec![], PropMap::new()).unwrap();
+        let n1 = w.create_node(vec![], PropMap::new()).unwrap();
+        let _e = w.create_edge(n0, n1, RelTypeId(0), PropMap::new()).unwrap();
+        {
+            // read-your-own-writes: the write-view sees the uncommitted edge (ADR-065)
+            let view = w.local_read();
+            let edges = view
+                .out_cursor(n0.get(), None, None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(edges.len(), 1);
+        }
+        // a concurrent snapshot does NOT see the uncommitted edge
+        assert_eq!(db.out_neighbors(n0).unwrap().len(), 0);
+        let seq = w.commit().unwrap();
+        assert!(seq >= 1);
+        // after commit the snapshot sees it
+        assert_eq!(db.out_neighbors(n0).unwrap().len(), 1);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn crud_delete_and_mutate() {
+        let owned = owned_db("crud");
+        let db = owned.handle();
+        let n0 = db.create_node(vec![LabelId(1)], PropMap::new()).unwrap();
+        let n1 = db.create_node(vec![], PropMap::new()).unwrap();
+        let e = db
+            .create_edge(n0, n1, RelTypeId(0), PropMap::new())
+            .unwrap();
+
+        // delete_node fails while edges exist
+        assert!(matches!(
+            db.delete_node(n0).unwrap_err(),
+            StorageError::NodeHasEdges(_)
+        ));
+        // delete the edge -> adjacency + degree cleaned
+        db.delete_edge(e).unwrap();
+        assert!(db.edge(e).unwrap().is_none());
+        assert_eq!(db.out_neighbors(n0).unwrap().len(), 0);
+        assert_eq!(db.degree(n0, 0, RelTypeId(0)).unwrap(), 0);
+        // now node delete succeeds
+        db.delete_node(n0).unwrap();
+        assert!(db.node(n0).unwrap().is_none());
+
+        // labels + props on n1
+        db.add_label(n1, LabelId(5)).unwrap();
+        assert!(db.node(n1).unwrap().unwrap().labels.contains(&LabelId(5)));
+        db.remove_label(n1, LabelId(5)).unwrap();
+        assert!(!db.node(n1).unwrap().unwrap().labels.contains(&LabelId(5)));
+        db.set_node_prop(n1, grax_core::PropKeyId(7), Value::Int(42))
+            .unwrap();
+        assert!(db
+            .node(n1)
+            .unwrap()
+            .unwrap()
+            .props
+            .contains_key(&grax_core::PropKeyId(7)));
+        // SET null == REMOVE (ADR-069)
+        db.set_node_prop(n1, grax_core::PropKeyId(7), Value::Null)
+            .unwrap();
+        assert!(!db
+            .node(n1)
+            .unwrap()
+            .unwrap()
+            .props
+            .contains_key(&grax_core::PropKeyId(7)));
+
+        // edge properties: neutral batch-core set/remove, both pending (read-your-own-writes
+        // inside the owning write txn) and durable (after commit, via a fresh snapshot read)
+        let database_id = db.database_id();
+        let n2 = db.create_node(vec![], PropMap::new()).unwrap();
+        let e2 = db
+            .create_edge(n1, n2, RelTypeId(0), PropMap::new())
+            .unwrap();
+        let w = db.begin_write().unwrap();
+        w.set_edge_prop(e2, grax_core::PropKeyId(9), Value::Int(99))
+            .unwrap();
+        {
+            // pending: visible through the write txn's own local view before commit
+            let local = w.local_read();
+            let pending_edge = local.edge(e2, database_id).unwrap().unwrap();
+            assert!(matches!(
+                pending_edge.props.get(&grax_core::PropKeyId(9)),
+                Some(Value::Int(99))
+            ));
+        }
+        // a concurrent snapshot does not see the uncommitted edge-property write
+        assert!(!db
+            .edge(e2)
+            .unwrap()
+            .unwrap()
+            .props
+            .contains_key(&grax_core::PropKeyId(9)));
+        w.commit().unwrap();
+        // durable: a fresh snapshot read now sees it
+        assert!(matches!(
+            db.edge(e2)
+                .unwrap()
+                .unwrap()
+                .props
+                .get(&grax_core::PropKeyId(9)),
+            Some(Value::Int(99))
+        ));
+        // SET null == REMOVE (ADR-069) applies to edge properties too, and is itself durable
+        db.remove_edge_prop(e2, grax_core::PropKeyId(9)).unwrap();
+        assert!(!db
+            .edge(e2)
+            .unwrap()
+            .unwrap()
+            .props
+            .contains_key(&grax_core::PropKeyId(9)));
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn detach_delete_removes_incident_edges() {
+        let owned = owned_db("detach");
+        let db = owned.handle();
+        let a = db.create_node(vec![], PropMap::new()).unwrap();
+        let b = db.create_node(vec![], PropMap::new()).unwrap();
+        let _e1 = db.create_edge(a, b, RelTypeId(0), PropMap::new()).unwrap();
+        let _e2 = db.create_edge(b, a, RelTypeId(0), PropMap::new()).unwrap();
+        let _self = db.create_edge(a, a, RelTypeId(0), PropMap::new()).unwrap();
+        db.detach_delete(a).unwrap();
+        assert!(db.node(a).unwrap().is_none());
+        assert_eq!(db.out_neighbors(b).unwrap().len(), 0);
+        assert_eq!(db.degree(b, 1, RelTypeId(0)).unwrap(), 0); // incoming from a removed
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn dictionary_intern_round_trip() {
+        use crate::Catalog;
+        let owned = owned_db("dict");
+        let db = owned.handle();
+
+        // intern in one txn, commit
+        let w = db.begin_write().unwrap();
+        let person = w.intern_label("Person").unwrap();
+        w.commit().unwrap();
+
+        // a SEPARATE later txn interning the same name gets the SAME id (durable + cache agree)
+        let w2 = db.begin_write().unwrap();
+        let person2 = w2.intern_label("Person").unwrap();
+        assert_eq!(person, person2);
+        let knows = w2.intern_reltype("KNOWS").unwrap();
+        let age = w2.intern_propkey("age").unwrap();
+        w2.commit().unwrap();
+
+        // Catalog resolves both directions, via the cache fast path (populated by commit merges)
+        let cat = db.catalog().unwrap();
+        assert_eq!(cat.label_id("Person").unwrap(), Some(person));
+        assert_eq!(cat.label_name(person).unwrap(), Some("Person".to_string()));
+        assert_eq!(cat.reltype_id("KNOWS").unwrap(), Some(knows));
+        assert_eq!(cat.propkey_id("age").unwrap(), Some(age));
+        assert_eq!(cat.label_id("NoSuchLabel").unwrap(), None);
+        // `cat` holds a live snapshot lease that keeps the underlying `DatabaseInner` (and its
+        // `PathLock`) alive independent of `owned`'s own handle; it must be dropped before checked
+        // cleanup can succeed.
+        drop(cat);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn dictionary_rollback_never_reaches_cache_or_durable() {
+        use crate::Catalog;
+        let owned = owned_db("dict-rb");
+        let db = owned.handle();
+
+        // intern, then ROLL BACK (never commit) — the durable write aborts with the txn, and the
+        // overlay is only merged inside commit(), so the cache must never see it either (ADR-041:
+        // the cache can never get ahead of durable state).
+        let w = db.begin_write().unwrap();
+        let _ = w.intern_label("Ghost").unwrap();
+        w.rollback();
+
+        let cat = db.catalog().unwrap();
+        assert_eq!(
+            cat.label_id("Ghost").unwrap(),
+            None,
+            "rolled-back intern must not be visible anywhere"
+        );
+        // See the identical note in `dictionary_intern_round_trip`: `cat`'s live snapshot lease
+        // must be dropped before checked cleanup can succeed.
+        drop(cat);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn dictionary_fallback_after_reopen_with_empty_cache() {
+        use crate::Catalog;
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("dict-reopen").unwrap(),
+        );
+        let person;
+        {
+            let owned =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+            let db = owned.handle();
+            let w = db.begin_write().unwrap();
+            person = w.intern_label("Person").unwrap();
+            w.commit().unwrap();
+        }
+        // reopen: a FRESH, empty DictCache — resolution must fall back to the durable tables.
+        let reopened_owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+        let db = reopened_owned.handle();
+        let cat = db.catalog().unwrap();
+        assert_eq!(
+            cat.label_id("Person").unwrap(),
+            Some(person),
+            "cache miss on a fresh cache must fall back to the durable dictionary table"
+        );
+        // See the identical note in `dictionary_intern_round_trip`: `cat`'s live snapshot lease
+        // must be dropped before checked cleanup can succeed.
+        drop(cat);
+        reopened_owned.close().unwrap();
+    }
+
+    #[test]
+    fn write_cap_mutations_poisons_and_refuses_commit() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("cap-mut").unwrap());
+        // an empty-label create_node costs 2 mutations (record insert + stat_node_count bump);
+        // cap=4 admits exactly two such nodes, a third must poison the txn.
+        let limits = WriteLimits {
+            max_write_mutations: 4,
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let n1 = w.create_node(vec![], PropMap::new()).unwrap(); // 2 mutations, cumulative 2 <= 4
+        let n2 = w.create_node(vec![], PropMap::new()).unwrap(); // 2 mutations, cumulative 4 <= 4
+        let over = w.create_node(vec![], PropMap::new()); // cumulative 6 > 4 -> WriteTooLarge
+        assert!(matches!(over, Err(StorageError::WriteTooLarge { .. })));
+        // once poisoned, even an unrelated further call is rejected immediately (fail fast)
+        assert!(matches!(
+            w.create_node(vec![], PropMap::new()),
+            Err(StorageError::WriteTooLarge { .. })
+        ));
+        // commit() must refuse — never preserve the earlier (within-cap) prefix
+        let commit_result = w.commit();
+        assert!(matches!(
+            commit_result,
+            Err(StorageError::WriteTooLarge { .. })
+        ));
+        // no partial commit: neither node persisted, despite succeeding within the (uncommitted,
+        // now-aborted) txn
+        assert!(db.node(n1).unwrap().is_none());
+        assert!(db.node(n2).unwrap().is_none());
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn ingest_flush_overflow_preserves_returned_and_terminal_poison_reasons() {
+        let owned = owned_db("ingest-flush-overflow-order");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let src = w.create_node(vec![], PropMap::new()).unwrap();
+        let dst = w.create_node(vec![], PropMap::new()).unwrap();
+        {
+            let mut tables = w.batch().unwrap();
+            tables
+                .blind_put(
+                    CfId::StatReltypeCount,
+                    LogicalValue::U32(7),
+                    LogicalValue::U64(u64::MAX),
+                )
+                .unwrap();
+        }
+
+        assert!(matches!(
+            w.ingest(|batch| {
+                batch.create_edge(src, dst, RelTypeId(7), PropMap::new())?;
+                Ok(())
+            }),
+            Err(StorageError::CounterOverflow("stat_count"))
+        ));
+        assert!(matches!(
+            w.commit(),
+            Err(StorageError::CounterOverflow(
+                "ingest closure unwound before its deferred counters were flushed"
+            ))
+        ));
+
+        assert_eq!(db.edge_count().unwrap(), 0);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn detach_delete_preflight_rejects_oversized_and_changes_nothing() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("detach-cap").unwrap());
+        let limits = WriteLimits {
+            max_detach_relationships: 2,
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let hub = db.create_node(vec![], PropMap::new()).unwrap();
+        let a = db.create_node(vec![], PropMap::new()).unwrap();
+        let b = db.create_node(vec![], PropMap::new()).unwrap();
+        let c = db.create_node(vec![], PropMap::new()).unwrap();
+        let e1 = db
+            .create_edge(hub, a, RelTypeId(0), PropMap::new())
+            .unwrap();
+        let e2 = db
+            .create_edge(hub, b, RelTypeId(0), PropMap::new())
+            .unwrap();
+        let e3 = db
+            .create_edge(hub, c, RelTypeId(0), PropMap::new())
+            .unwrap(); // 3 distinct > cap 2
+
+        let err = db.detach_delete(hub).unwrap_err();
+        assert!(matches!(err, StorageError::WriteTooLarge { .. }));
+        // zero state change: preflight rejected before any mutation
+        assert!(db.node(hub).unwrap().is_some());
+        assert!(db.edge(e1).unwrap().is_some());
+        assert!(db.edge(e2).unwrap().is_some());
+        assert!(db.edge(e3).unwrap().is_some());
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn detach_delete_at_exact_cap_still_commits_atomically() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("detach-exact").unwrap(),
+        );
+        let limits = WriteLimits {
+            max_detach_relationships: 2,
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let hub = db.create_node(vec![], PropMap::new()).unwrap();
+        let a = db.create_node(vec![], PropMap::new()).unwrap();
+        let b = db.create_node(vec![], PropMap::new()).unwrap();
+        db.create_edge(hub, a, RelTypeId(0), PropMap::new())
+            .unwrap();
+        db.create_edge(hub, b, RelTypeId(0), PropMap::new())
+            .unwrap(); // exactly 2 == cap
+
+        db.detach_delete(hub).unwrap(); // at the cap (not over it) — must succeed
+        assert!(db.node(hub).unwrap().is_none());
+        assert_eq!(db.out_neighbors(a).unwrap().len(), 0);
+        assert_eq!(db.out_neighbors(b).unwrap().len(), 0);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn detach_delete_preflight_counts_self_loop_once() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("detach-selfloop").unwrap(),
+        );
+        let limits = WriteLimits {
+            max_detach_relationships: 1,
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let hub = db.create_node(vec![], PropMap::new()).unwrap();
+        // a self-loop appears once in out_adj and once in in_adj; the preflight must dedup it to
+        // ONE distinct relationship, not two (which would wrongly exceed cap=1).
+        db.create_edge(hub, hub, RelTypeId(0), PropMap::new())
+            .unwrap();
+
+        db.detach_delete(hub).unwrap(); // 1 distinct edge == cap 1 — must succeed
+        assert!(db.node(hub).unwrap().is_none());
+        owned.close().unwrap();
+    }
+
+    /// Phase R Slice 5, sub-slice 5b Story 5 proof: an explicit `WriteTxn::detach_delete` that is
+    /// then rolled back (never committed) must leave the node and every incident edge completely
+    /// unchanged — the whole preflight-plus-many-deletes operation still reaches exactly one
+    /// commit or one rollback, never a partial state, despite spanning one node and several edges
+    /// through the shared borrowing mutation batch.
+    #[test]
+    fn detach_delete_explicit_rollback_changes_nothing() {
+        let owned = owned_db("detach-rollback");
+        let db = owned.handle();
+        let hub = db.create_node(vec![], PropMap::new()).unwrap();
+        let a = db.create_node(vec![], PropMap::new()).unwrap();
+        let b = db.create_node(vec![], PropMap::new()).unwrap();
+        let c = db.create_node(vec![], PropMap::new()).unwrap();
+        // e1/e2 are OUTGOING from hub (exercises the OutAdj-side preflight scan/deletion);
+        // e3 is INCOMING to hub (exercises the InAdj-side preflight scan/deletion).
+        let e1 = db
+            .create_edge(hub, a, RelTypeId(0), PropMap::new())
+            .unwrap();
+        let e2 = db
+            .create_edge(hub, b, RelTypeId(0), PropMap::new())
+            .unwrap();
+        let e3 = db
+            .create_edge(c, hub, RelTypeId(0), PropMap::new())
+            .unwrap();
+
+        let w = db.begin_write().unwrap();
+        w.detach_delete(hub).unwrap();
+        w.rollback();
+
+        // Nothing persisted: the node, all three edges, and both directions of adjacency survive
+        // intact -- including the InAdj-side edge, which the OutAdj-only version of this test
+        // never exercised.
+        assert!(db.node(hub).unwrap().is_some());
+        assert!(db.edge(e1).unwrap().is_some());
+        assert!(db.edge(e2).unwrap().is_some());
+        assert!(db.edge(e3).unwrap().is_some());
+        assert_eq!(db.out_neighbors(hub).unwrap().len(), 2);
+        assert_eq!(
+            db.degree(hub, 0, RelTypeId(0)).unwrap(),
+            2,
+            "hub's out-degree survives"
+        );
+        assert_eq!(
+            db.degree(hub, 1, RelTypeId(0)).unwrap(),
+            1,
+            "hub's in-degree survives"
+        );
+        assert_eq!(
+            db.out_neighbors(c).unwrap().len(),
+            1,
+            "c's own outgoing adjacency to hub survives"
+        );
+        db.verify_consistency_for_test()
+            .expect("rolled-back detach-delete leaves a fully consistent database");
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn stats_exact_counters_after_create_and_delete() {
+        let owned = owned_db("stats");
+        let db = owned.handle();
+        let n0 = db
+            .create_node(vec![LabelId(1), LabelId(2)], PropMap::new())
+            .unwrap();
+        let n1 = db.create_node(vec![LabelId(1)], PropMap::new()).unwrap();
+        let n2 = db.create_node(vec![], PropMap::new()).unwrap();
+        let e0 = db
+            .create_edge(n0, n1, RelTypeId(7), PropMap::new())
+            .unwrap();
+        let _e1 = db
+            .create_edge(n1, n2, RelTypeId(7), PropMap::new())
+            .unwrap();
+        let _e2 = db
+            .create_edge(n0, n2, RelTypeId(9), PropMap::new())
+            .unwrap();
+
+        assert_eq!(db.node_count().unwrap(), 3);
+        assert_eq!(db.edge_count().unwrap(), 3);
+        assert_eq!(db.label_cardinality(LabelId(1)).unwrap(), 2); // n0, n1
+        assert_eq!(db.label_cardinality(LabelId(2)).unwrap(), 1); // n0
+        assert_eq!(db.label_cardinality(LabelId(99)).unwrap(), 0);
+        assert_eq!(db.reltype_count(RelTypeId(7)).unwrap(), 2);
+        assert_eq!(db.reltype_count(RelTypeId(9)).unwrap(), 1);
+        // degree_sum(ty) == reltype_count(ty) in either direction (every edge contributes exactly
+        // one out-degree and one in-degree of its type)
+        assert_eq!(
+            db.degree_sum(RelTypeId(7)).unwrap(),
+            db.reltype_count(RelTypeId(7)).unwrap()
+        );
+        // avg_degree = edges / nodes
+        assert!((db.avg_degree(None).unwrap() - 1.0).abs() < 1e-9); // 3 edges / 3 nodes
+
+        // reverse on delete
+        db.delete_edge(e0).unwrap();
+        assert_eq!(db.edge_count().unwrap(), 2);
+        assert_eq!(db.reltype_count(RelTypeId(7)).unwrap(), 1);
+        db.remove_label(n0, LabelId(2)).unwrap();
+        assert_eq!(db.label_cardinality(LabelId(2)).unwrap(), 0);
+
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn stats_max_degree_upper_bound_stale_high_after_delete() {
+        let owned = owned_db("stats-maxdeg");
+        let db = owned.handle();
+        let hub = db.create_node(vec![], PropMap::new()).unwrap();
+        let mut leaves = Vec::new();
+        for _ in 0..5 {
+            leaves.push(db.create_node(vec![], PropMap::new()).unwrap());
+        }
+        let mut edges = Vec::new();
+        for &leaf in &leaves {
+            edges.push(
+                db.create_edge(hub, leaf, RelTypeId(0), PropMap::new())
+                    .unwrap(),
+            );
+        }
+        // hub now has 5 out-adjacency entries -> max_degree_upper_bound >= 5
+        let after_insert = db.max_degree_upper_bound().unwrap();
+        assert!(after_insert >= 5, "expected >=5, got {after_insert}");
+
+        // deleting all of hub's edges must NOT lower the global max (stale-high by design)
+        for e in edges {
+            db.delete_edge(e).unwrap();
+        }
+        let after_delete = db.max_degree_upper_bound().unwrap();
+        assert_eq!(
+            after_delete, after_insert,
+            "max_degree_upper_bound must stay stale-high, never lowered, after deletes"
+        );
+        owned.close().unwrap();
+    }
+
+    /// The bound must hold under a MIXED add/delete workload, where deletions of unrelated edges
+    /// run concurrently with growth on one hot node. This is the scenario that decides whether the
+    /// derived bound may be anchored to the live edge count (`M_EDGE_COUNT`) or must use the
+    /// monotonic created-edge counter (`M_NEXT_EDGE`) — see `QueryReadProduct::max_degree_upper_bound`.
+    ///
+    /// Deletions lower a live count but cannot lower an *unrelated* node's degree, so a live-count
+    /// anchor lets the true max grow while the anchor stays flat. That failure is latent rather
+    /// than currently reachable — with no baseline published yet (the recompute job is a separate,
+    /// unbuilt story) the formula degenerates to `2 * edges`, and `2 * live_edges` happens to be
+    /// sound on its own, since each live edge contributes exactly 2 adjacency entries in total.
+    /// It becomes reachable the moment a nonzero baseline exists. This test pins the property now,
+    /// against the monotonic anchor, so that later work cannot silently reintroduce it.
+    #[test]
+    fn stats_max_degree_upper_bound_holds_under_mixed_add_and_delete() {
+        let owned = owned_db("stats-maxdeg-mixed");
+        let db = owned.handle();
+        let hub = db.create_node(vec![], PropMap::new()).unwrap();
+
+        // One self-loop on `hub` (its total degree is 2: one out + one in contribution) ...
+        db.create_edge(hub, hub, RelTypeId(0), PropMap::new())
+            .unwrap();
+        // ... plus 10 unrelated live edges. M_NEXT_EDGE is now 11, M_EDGE_COUNT is now 11.
+        let mut churn = Vec::new();
+        for _ in 0..10 {
+            let a = db.create_node(vec![], PropMap::new()).unwrap();
+            let b = db.create_node(vec![], PropMap::new()).unwrap();
+            churn.push(db.create_edge(a, b, RelTypeId(0), PropMap::new()).unwrap());
+        }
+
+        // Seed the baseline a recompute WOULD publish here: exact max degree 2, anchored at this
+        // snapshot's M_NEXT_EDGE of 11. A seeded baseline is what makes the two candidate anchors
+        // distinguishable at all -- with the default (0, 0) baseline both the monotonic and the
+        // live-count formula are independently sound, so a fixture without one cannot fail either
+        // way and would prove nothing. (The real publisher is the recompute job, a separate story;
+        // this writes the same two scalars directly.)
+        {
+            let w = db.begin_write().unwrap();
+            assert_eq!(
+                crate::read::meta_u64(w.session(), M_NEXT_EDGE).unwrap(),
+                11,
+                "fixture premise: 11 edges created so far"
+            );
+            w.session()
+                .blind_put(
+                    CfId::Meta,
+                    LogicalValue::Utf8(M_MAX_DEGREE_BASELINE),
+                    LogicalValue::Bytes(&2u64.to_be_bytes()),
+                )
+                .unwrap();
+            w.session()
+                .blind_put(
+                    CfId::Meta,
+                    LogicalValue::Utf8(M_MAX_DEGREE_BASELINE_EDGES),
+                    LogicalValue::Bytes(&11u64.to_be_bytes()),
+                )
+                .unwrap();
+            w.commit().unwrap();
+        }
+
+        // Now grow the hot node and delete the unrelated edges. Self-loops make each new edge add
+        // 2 to one node's total -- the tightest case the `+2 per created edge` induction covers.
+        for _ in 0..10 {
+            db.create_edge(hub, hub, RelTypeId(0), PropMap::new())
+                .unwrap();
+        }
+        for e in churn {
+            db.delete_edge(e).unwrap();
+        }
+
+        // hub: 11 self-loops x 2 = 22. Live edge count is back to 11 (1 self-loop + 10 more,
+        // minus the 10 deleted), while M_NEXT_EDGE has advanced to 21.
+        //   monotonic anchor (implemented): 2 + 2*(21-11) = 22  >= 22  sound
+        //   live-count anchor (rejected):   2 + 2*(11-11) =  2  <  22  UNSOUND
+        // So this fixture genuinely separates the two; an earlier version of this test seeded no
+        // baseline and passed under both.
+        let truth = 22u64;
+        let bound = db.max_degree_upper_bound().unwrap();
+        assert!(
+            bound >= truth,
+            "bound {bound} must cover hub's true total degree {truth}: 10 unrelated edges were \
+             deleted after the baseline, so a live-edge-count anchor would report 2 here"
+        );
+        owned.close().unwrap();
+    }
+
+    /// A test-only effects sink that records everything it receives (for asserting the seam).
+    struct RecordingSink(std::sync::Mutex<Vec<CommitEffects>>);
+    impl RecordingSink {
+        fn new() -> Self {
+            RecordingSink(std::sync::Mutex::new(Vec::new()))
+        }
+    }
+    impl EffectsSink for std::sync::Arc<RecordingSink> {
+        fn consume(&self, effects: CommitEffects) {
+            self.0.lock().unwrap().push(effects);
+        }
+    }
+
+    #[test]
+    fn effects_seam_delivers_post_commit_with_correct_keys() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("effects").unwrap());
+        let sink = std::sync::Arc::new(RecordingSink::new());
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits_and_sink(
+                path,
+                WriteLimits::default(),
+                Box::new(sink.clone()),
+            )
+        })
+        .unwrap();
+        let db = owned.handle();
+
+        let n0 = db.create_node(vec![LabelId(3)], PropMap::new()).unwrap();
+        let n1 = db.create_node(vec![], PropMap::new()).unwrap();
+        let seq_before_edge = db.commit_seq().unwrap();
+        let _e = db
+            .create_edge(n0, n1, RelTypeId(0), PropMap::new())
+            .unwrap();
+
+        let recorded = sink.0.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            3,
+            "one CommitEffects per commit (2 nodes + 1 edge)"
+        );
+        // commit_seq strictly increases and matches what commit_seq() reports
+        assert_eq!(recorded[0].commit_seq, 1);
+        assert_eq!(recorded[1].commit_seq, 2);
+        assert_eq!(recorded[1].commit_seq, seq_before_edge);
+        assert_eq!(recorded[2].commit_seq, 3);
+        // create_node(n0, [Label(3)]) -> topology_keys=[n0], label_ids=[3]
+        assert_eq!(recorded[0].topology_keys, vec![n0]);
+        assert_eq!(recorded[0].label_ids, vec![LabelId(3)]);
+        // create_node(n1, []) -> topology_keys=[n1], no labels
+        assert_eq!(recorded[1].topology_keys, vec![n1]);
+        assert!(recorded[1].label_ids.is_empty());
+        // create_edge(n0,n1) -> topology_keys=[n0,n1]
+        assert_eq!(recorded[2].topology_keys, vec![n0, n1]);
+        drop(recorded);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn effects_seam_not_delivered_on_rollback() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("effects-rollback").unwrap(),
+        );
+        let sink = std::sync::Arc::new(RecordingSink::new());
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits_and_sink(
+                path,
+                WriteLimits::default(),
+                Box::new(sink.clone()),
+            )
+        })
+        .unwrap();
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let _n = w.create_node(vec![], PropMap::new()).unwrap();
+        w.rollback();
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "a rolled-back txn must never deliver effects"
+        );
+        owned.close().unwrap();
+    }
+
+    // ---- advisory path lock (durability.md §4) ---------------------------------------------
+
+    #[test]
+    fn advisory_lock_rejects_second_open_same_process() {
+        let owned = owned_db("lock-second-open");
+        // A deliberate, expected-to-fail second open: kept as a raw, unwrapped call against the
+        // owned value's own reserved path (obtained read-only via `borrow()`).
+        let path = owned.borrow().path().to_path_buf();
+        let second = Database::open(&path);
+        assert!(matches!(second, Err(StorageError::DatabaseBusy { .. })));
+        owned.close().unwrap();
+    }
+
+    fn assert_database_busy_at(result: Result<Database, StorageError>, canonical: &Path) {
+        assert!(matches!(
+            result,
+            Err(StorageError::DatabaseBusy { path }) if path == canonical
+        ));
+    }
+
+    #[test]
+    fn maintenance_terminals_keep_canonical_path_lock_and_live_owner() {
+        for terminal in [
+            MaintenanceTerminalForTest::Success,
+            MaintenanceTerminalForTest::Error,
+            MaintenanceTerminalForTest::Panic,
+        ] {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve(&format!("maintenance-terminal-{terminal:?}"))
+                    .unwrap(),
+            );
+            let path = authority.path().unwrap();
+            let mut owned =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+            let database_id = owned.handle().database_id();
+            let commit_seq = owned.handle().commit_seq().unwrap();
+            let canonical = std::fs::canonicalize(&path).unwrap();
+
+            let previous_hook = if matches!(terminal, MaintenanceTerminalForTest::Panic) {
+                let hook = std::panic::take_hook();
+                std::panic::set_hook(Box::new(|_| {}));
+                Some(hook)
+            } else {
+                None
+            };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                owned
+                    .handle_mut()
+                    .run_exclusive_maintenance_terminal_for_test(terminal, || {
+                        assert_database_busy_at(Database::open(&path), &canonical);
+                    })
+            }));
+            if let Some(hook) = previous_hook {
+                std::panic::set_hook(hook);
+            }
+
+            match terminal {
+                MaintenanceTerminalForTest::Success => {
+                    assert!(matches!(outcome, Ok(Ok(()))));
+                }
+                MaintenanceTerminalForTest::Error => {
+                    assert!(matches!(
+                        outcome,
+                        Ok(Err(StorageError::Io(message)))
+                            if message == "injected maintenance terminal error"
+                    ));
+                }
+                MaintenanceTerminalForTest::Panic => {
+                    let payload = outcome.expect_err("panic terminal must unwind");
+                    assert_eq!(
+                        payload.downcast_ref::<&'static str>().copied(),
+                        Some("injected maintenance terminal panic")
+                    );
+                }
+            }
+
+            assert_eq!(owned.handle().database_id(), database_id);
+            assert_eq!(owned.handle().commit_seq().unwrap(), commit_seq);
+            assert_database_busy_at(Database::open(&path), &canonical);
+
+            drop(owned);
+            let reopened_owned =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+            let reopened = reopened_owned.handle();
+            assert_eq!(reopened.database_id(), database_id);
+            assert_eq!(reopened.commit_seq().unwrap(), commit_seq);
+            reopened_owned.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn advisory_lock_rejects_via_symlink_alias() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("lock-symlink-target").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        // The symlink companion is not a Grax fixture target of its own; it is ordinary filesystem
+        // cleanup (the division's sole Family A `F`), placed alongside the reserved database path
+        // inside the same reservation sandbox so the sandbox is empty again once it is removed.
+        let link = path.with_file_name("lock-symlink-alias.graxdb");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        let via_symlink = Database::open(&link);
+        assert!(
+            matches!(via_symlink, Err(StorageError::DatabaseBusy { .. })),
+            "a symlink alias to an already-open canonical path must still be rejected"
+        );
+
+        let _ = std::fs::remove_file(&link);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn advisory_lock_released_on_drop() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("lock-drop").unwrap());
+        {
+            let _ =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        }
+        let reopened = OwnedTemporaryDatabase::create(&authority, |path| Database::open(path));
+        assert!(
+            reopened.is_ok(),
+            "advisory lock must be released on normal drop"
+        );
+        reopened.unwrap().close().unwrap();
+    }
+
+    #[test]
+    fn advisory_lock_released_on_panic() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("lock-panic").unwrap());
+        let path = authority.path().unwrap();
+        // Pre-create so the reopen inside the panicking closure is a plain `open`.
+        drop(Database::create(&path).unwrap());
+
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {})); // silence the expected panic's default report
+        let path_for_panic = path.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _db = Database::open(&path_for_panic).unwrap();
+            panic!("simulated crash while holding the advisory lock");
+        }));
+        std::panic::set_hook(prev_hook);
+        assert!(result.is_err());
+
+        // PathLock's Drop must have run while unwinding, releasing the canonical path.
+        let reopened = Database::open(&path);
+        assert!(
+            reopened.is_ok(),
+            "advisory lock must be released even when the holder panics"
+        );
+        drop(reopened);
+        authority.checked_cleanup().unwrap();
+    }
+
+    // ---- open-transaction registry (phase-1 item 6) -----------------------------------------
+
+    #[test]
+    fn read_txn_admission_caps_and_unregisters() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("read-admission").unwrap(),
+        );
+        let limits = WriteLimits {
+            max_open_read_txns: 2,
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .unwrap();
+        let db = owned.handle();
+
+        let r1 = db.begin_read().unwrap();
+        let r2 = db.begin_read().unwrap();
+        assert_eq!(db.open_read_txn_count(), 2);
+
+        let r3 = db.begin_read();
+        assert!(matches!(r3, Err(StorageError::Busy { .. })));
+
+        drop(r1);
+        assert_eq!(db.open_read_txn_count(), 1);
+        let r4 = db.begin_read();
+        assert!(r4.is_ok(), "unregistering on drop must free admission");
+
+        drop(r2);
+        drop(r4);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn read_txn_captures_commit_seq_at_open() {
+        let owned = owned_db("read-commit-seq");
+        let db = owned.handle();
+
+        let r0 = db.begin_read().unwrap();
+        assert_eq!(r0.commit_seq(), 0);
+        drop(r0);
+
+        let _n = db.create_node(vec![], PropMap::new()).unwrap();
+        let r1 = db.begin_read().unwrap();
+        assert_eq!(r1.commit_seq(), 1);
+        assert_eq!(r1.commit_seq(), db.commit_seq().unwrap());
+        drop(r1);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn write_txn_registered_and_unregistered() {
+        let owned = owned_db("write-registered");
+        let db = owned.handle();
+        assert!(!db.write_txn_active());
+
+        let w = db.begin_write().unwrap();
+        assert!(db.write_txn_active());
+        w.rollback();
+        assert!(!db.write_txn_active());
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn txn_registry_unregisters_on_panic_mid_write() {
+        let owned = owned_db("panic-write");
+        let db = owned.handle();
+
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _w = db.begin_write().unwrap();
+            panic!("simulated crash mid-write");
+        }));
+        std::panic::set_hook(prev_hook);
+        assert!(result.is_err());
+
+        assert!(
+            !db.write_txn_active(),
+            "the write handle must unregister even when dropped via panic-unwind"
+        );
+        db.begin_write().unwrap().rollback(); // registry must admit a fresh write afterward
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn txn_registry_unregisters_on_panic_mid_read() {
+        let owned = owned_db("panic-read");
+        let db = owned.handle();
+
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _r = db.begin_read().unwrap();
+            panic!("simulated crash mid-read");
+        }));
+        std::panic::set_hook(prev_hook);
+        assert!(result.is_err());
+
+        assert_eq!(
+            db.open_read_txn_count(),
+            0,
+            "the read handle must unregister even when dropped via panic-unwind"
+        );
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn next_index_id_allocates_sequentially_and_detects_exhaustion() {
+        let owned = owned_db("index-id-counter");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        assert_eq!(w.next_index_id().unwrap(), IndexId(0));
+        assert_eq!(w.next_index_id().unwrap(), IndexId(1));
+        w.commit().unwrap();
+
+        // Force the counter to the brink of u32 exhaustion directly, then observe the checked error
+        // (the same discipline as LabelId/PropKeyId's alloc_u32, exercised here for IndexId).
+        let w = db.begin_write().unwrap();
+        w.session()
+            .blind_put(
+                CfId::Meta,
+                LogicalValue::Utf8(M_NEXT_INDEX),
+                LogicalValue::Bytes(&(u32::MAX as u64).to_be_bytes()),
+            )
+            .unwrap();
+        assert_eq!(w.next_index_id().unwrap(), IndexId(u32::MAX));
+        let err = w.next_index_id().unwrap_err();
+        assert!(matches!(err, StorageError::CounterOverflow(M_NEXT_INDEX)));
+        w.rollback();
+
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn next_generation_is_scoped_per_index_id_and_detects_exhaustion() {
+        let owned = owned_db("generation-counter");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let a = w.next_index_id().unwrap();
+        let b = w.next_index_id().unwrap();
+        assert_eq!(w.next_generation(a).unwrap(), Generation(0));
+        assert_eq!(
+            w.next_generation(a).unwrap(),
+            Generation(1),
+            "a retry bumps the same index's own counter"
+        );
+        assert_eq!(
+            w.next_generation(b).unwrap(),
+            Generation(0),
+            "a different index starts its own generation sequence at 0"
+        );
+        w.commit().unwrap();
+
+        let w = db.begin_write().unwrap();
+        w.session()
+            .blind_put(
+                CfId::IndexNextGeneration,
+                LogicalValue::U32(a.get()),
+                LogicalValue::U32(u32::MAX),
+            )
+            .unwrap();
+        let err = w.next_generation(a).unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::CounterOverflow("next_generation")
+        ));
+        assert_eq!(
+            w.next_generation(b).unwrap(),
+            Generation(1),
+            "index a's exhaustion does not affect index b's independent counter"
+        );
+        w.rollback();
+
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn index_definition_and_catalog_round_trip() {
+        let owned = owned_db("catalog-roundtrip");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let index_id = w.next_index_id().unwrap();
+        let generation = w.next_generation(index_id).unwrap();
+        w.set_index_definition(LabelId(7), PropKeyId(3), index_id, generation)
+            .unwrap();
+        w.set_index_catalog(
+            index_id,
+            generation,
+            &CatalogRow {
+                state: IndexState::Building,
+                error: None,
+                watermark: None,
+                job_id: None,
+            },
+        )
+        .unwrap();
+
+        let view = w.local_read();
+        assert_eq!(
+            view.index_definition(7, 3).unwrap(),
+            Some((index_id, generation))
+        );
+        assert_eq!(
+            view.index_definition(7, 4).unwrap(),
+            None,
+            "no definition registered for a different propkey"
+        );
+        assert_eq!(
+            view.index_catalog(index_id.get(), generation.get())
+                .unwrap(),
+            Some(CatalogRow {
+                state: IndexState::Building,
+                error: None,
+                watermark: None,
+                job_id: None,
+            })
+        );
+
+        // Overwriting the same (index_id, generation) row is a plain replace, not an error.
+        w.set_index_catalog(
+            index_id,
+            generation,
+            &CatalogRow {
+                state: IndexState::Failed,
+                error: Some("bad value on node 9".to_string()),
+                watermark: None,
+                job_id: None,
+            },
+        )
+        .unwrap();
+        let row = view
+            .index_catalog(index_id.get(), generation.get())
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, IndexState::Failed);
+        assert_eq!(row.error.as_deref(), Some("bad value on node 9"));
+
+        w.commit().unwrap();
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn prop_index_insert_remove_maintains_exact_stats() {
+        let owned = owned_db("prop-index-stats");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let index_id = w.next_index_id().unwrap();
+        let generation = w.next_generation(index_id).unwrap();
+        let n1 = w.create_node(vec![], PropMap::new()).unwrap();
+        let n2 = w.create_node(vec![], PropMap::new()).unwrap();
+        let n3 = w.create_node(vec![], PropMap::new()).unwrap();
+        let shared_key = crate::order_key::encode(&Value::Int(42)).unwrap();
+        let other_key = crate::order_key::encode(&Value::Int(7)).unwrap();
+
+        w.prop_index_insert(index_id, generation, &shared_key, n1)
+            .unwrap();
+        w.prop_index_insert(index_id, generation, &shared_key, n2)
+            .unwrap();
+        w.prop_index_insert(index_id, generation, &other_key, n3)
+            .unwrap();
+
+        let view = w.local_read();
+        assert_eq!(
+            view.index_entry_count(index_id.get(), generation.get())
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            view.index_distinct_count(index_id.get(), generation.get())
+                .unwrap(),
+            2
+        );
+
+        w.prop_index_remove(index_id, generation, &shared_key, n1)
+            .unwrap();
+        assert_eq!(
+            view.index_entry_count(index_id.get(), generation.get())
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            view.index_distinct_count(index_id.get(), generation.get())
+                .unwrap(),
+            2,
+            "n2 still carries shared_key"
+        );
+
+        w.prop_index_remove(index_id, generation, &shared_key, n2)
+            .unwrap();
+        assert_eq!(
+            view.index_entry_count(index_id.get(), generation.get())
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            view.index_distinct_count(index_id.get(), generation.get())
+                .unwrap(),
+            1,
+            "shared_key has no more carriers"
+        );
+
+        w.commit().unwrap();
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn prop_index_reinsert_is_idempotent_for_stats() {
+        // A concurrent online backfill batch can re-insert a `(value, node)` a foreground write
+        // already added (ADR-060); the physical entry is unchanged, so the entry/distinct stats
+        // must not drift — symmetric with `prop_index_remove`'s no-op on an absent key.
+        let owned = owned_db("prop-index-reinsert");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let index_id = w.next_index_id().unwrap();
+        let generation = w.next_generation(index_id).unwrap();
+        let n = w.create_node(vec![], PropMap::new()).unwrap();
+        let key = crate::order_key::encode(&Value::Int(42)).unwrap();
+
+        w.prop_index_insert(index_id, generation, &key, n).unwrap();
+        w.prop_index_insert(index_id, generation, &key, n).unwrap(); // redundant re-insert
+        w.prop_index_insert(index_id, generation, &key, n).unwrap(); // and again
+
+        let view = w.local_read();
+        assert_eq!(
+            view.index_entry_count(index_id.get(), generation.get())
+                .unwrap(),
+            1,
+            "re-inserting the same (value, node) must not inflate entry_count"
+        );
+        assert_eq!(
+            view.index_distinct_count(index_id.get(), generation.get())
+                .unwrap(),
+            1
+        );
+
+        // Removing once takes the single physical entry back to empty, stats to zero.
+        w.prop_index_remove(index_id, generation, &key, n).unwrap();
+        assert_eq!(
+            view.index_entry_count(index_id.get(), generation.get())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            view.index_distinct_count(index_id.get(), generation.get())
+                .unwrap(),
+            0
+        );
+
+        w.commit().unwrap();
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn prop_index_cursor_reads_through_write_view_ryow() {
+        let owned = owned_db("prop-index-ryow");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let index_id = w.next_index_id().unwrap();
+        let generation = w.next_generation(index_id).unwrap();
+        let n = w.create_node(vec![], PropMap::new()).unwrap();
+        let key = crate::order_key::encode(&Value::Int(1)).unwrap();
+        w.prop_index_insert(index_id, generation, &key, n).unwrap();
+
+        let view = w.local_read();
+        let lo = k_prop_index(index_id.get(), generation.get(), &key, 0);
+        let hi = k_prop_index(index_id.get(), generation.get(), &key, u64::MAX);
+        let seen: Vec<u64> = view
+            .prop_index_cursor(
+                std::ops::Bound::Included(lo.as_slice()),
+                std::ops::Bound::Included(hi.as_slice()),
+                None,
+            )
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            seen,
+            vec![n.get()],
+            "an uncommitted insert in the same WriteTxn must be visible to a cursor over its own view"
+        );
+
+        w.commit().unwrap();
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn next_index_job_id_allocates_sequentially_and_detects_exhaustion() {
+        let owned = owned_db("index-job-id-counter");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        assert_eq!(w.next_index_job_id().unwrap(), IndexJobId(0));
+        assert_eq!(w.next_index_job_id().unwrap(), IndexJobId(1));
+        w.commit().unwrap();
+
+        let w = db.begin_write().unwrap();
+        w.session()
+            .blind_put(
+                CfId::Meta,
+                LogicalValue::Utf8(M_NEXT_INDEX_JOB),
+                LogicalValue::Bytes(&(u32::MAX as u64).to_be_bytes()),
+            )
+            .unwrap();
+        assert_eq!(w.next_index_job_id().unwrap(), IndexJobId(u32::MAX));
+        let err = w.next_index_job_id().unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::CounterOverflow(M_NEXT_INDEX_JOB)
+        ));
+        w.rollback();
+
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn index_job_round_trip() {
+        let owned = owned_db("index-job-roundtrip");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let index_id = w.next_index_id().unwrap();
+        let generation = w.next_generation(index_id).unwrap();
+        let job_id = w.next_index_job_id().unwrap();
+        let record = JobRecord {
+            kind: JobKind::Create,
+            index_id,
+            generation,
+            label: LabelId(1),
+            prop: PropKeyId(2),
+            status: JobStatus::Building,
+            error: None,
+            progress: None,
+        };
+        w.set_index_job(job_id, &record).unwrap();
+
+        let view = w.local_read();
+        assert_eq!(view.index_job(job_id.get()).unwrap(), Some(record.clone()));
+        assert_eq!(
+            view.index_job(9999).unwrap(),
+            None,
+            "no row for an unregistered job id"
+        );
+
+        // Overwriting the same job id is a plain replace, not an error.
+        let updated = JobRecord {
+            status: JobStatus::Online,
+            progress: Some(42),
+            ..record
+        };
+        w.set_index_job(job_id, &updated).unwrap();
+        assert_eq!(view.index_job(job_id.get()).unwrap(), Some(updated));
+
+        w.commit().unwrap();
+        owned.close().unwrap();
+    }
+
+    /// Phase R Slice 5 sub-slice 5e Story 1: the admitted-phase reclamation rescan must find no
+    /// still-`Failed` generation, and must spawn no second cleanup job, once a serialized
+    /// interloper (e.g. a retrying `CREATE INDEX`) already retired it to `Dropping` between the
+    /// cheap read-only precheck and the reserved maintenance write's own rescan -- proving the
+    /// advisory-precheck/fresh-rescan race without a public hook, by invoking
+    /// `Database::run_reclaim_admitted_phase` directly against a state manufactured to simulate a
+    /// stale precheck.
+    #[test]
+    fn reclaim_admitted_phase_finds_no_work_after_a_serialized_interloper_and_rolls_back() {
+        let owned = owned_db("reclaim-stale-precheck");
+        let db = owned.handle();
+
+        // Register one Failed generation with a driving job, exactly as a failed CREATE/backfill
+        // would leave it -- this is the state the (now-stale) cheap precheck would have observed.
+        let w = db.begin_write().unwrap();
+        let index_id = w.next_index_id().unwrap();
+        let generation = w.next_generation(index_id).unwrap();
+        let job_id = w.next_index_job_id().unwrap();
+        w.set_index_definition(LabelId(1), PropKeyId(2), index_id, generation)
+            .unwrap();
+        w.set_index_job(
+            job_id,
+            &JobRecord {
+                kind: JobKind::Create,
+                index_id,
+                generation,
+                label: LabelId(1),
+                prop: PropKeyId(2),
+                status: JobStatus::Failed,
+                error: None,
+                progress: None,
+            },
+        )
+        .unwrap();
+        w.set_index_catalog(
+            index_id,
+            generation,
+            &CatalogRow {
+                state: IndexState::Failed,
+                error: None,
+                watermark: None,
+                job_id: Some(job_id),
+            },
+        )
+        .unwrap();
+        w.commit().unwrap();
+
+        // Confirm the cheap precheck genuinely would have observed work at this point -- the race
+        // this test proves only exists if the precheck's own "any Failed row?" scan is true here,
+        // before the interloper's commit lands.
+        assert!(
+            any_catalog_row_in_state(db.snapshot_read().unwrap().lease(), IndexState::Failed)
+                .unwrap(),
+            "the cheap precheck must observe the Failed row before the interloper races it away"
+        );
+
+        // A serialized interloper already retires the Failed generation to Dropping with its own
+        // cleanup job before the admitted phase gets to rescan.
+        let interloper = db.begin_write().unwrap();
+        let cleanup_job_id = interloper.next_index_job_id().unwrap();
+        interloper
+            .set_index_job(
+                cleanup_job_id,
+                &JobRecord {
+                    kind: JobKind::Drop,
+                    index_id,
+                    generation,
+                    label: LabelId(1),
+                    prop: PropKeyId(2),
+                    status: JobStatus::Dropping,
+                    error: None,
+                    progress: None,
+                },
+            )
+            .unwrap();
+        interloper
+            .set_index_catalog(
+                index_id,
+                generation,
+                &CatalogRow {
+                    state: IndexState::Dropping,
+                    error: None,
+                    watermark: None,
+                    job_id: Some(cleanup_job_id),
+                },
+            )
+            .unwrap();
+        interloper.commit().unwrap();
+
+        let commit_seq_before = db.commit_seq().unwrap();
+
+        // Invoke the admitted phase directly, simulating the case where the cheap precheck already
+        // observed the (now-stale) Failed row before the interloper's own commit landed.
+        let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
+        let spawned = Database::run_reclaim_admitted_phase(w).unwrap();
+
+        assert!(
+            spawned.is_empty(),
+            "the admitted phase must find no still-Failed generation once the interloper already \
+             retired it, and must spawn no second cleanup job"
+        );
+        assert_eq!(
+            db.commit_seq().unwrap(),
+            commit_seq_before,
+            "a no-op admitted phase must roll back without advancing commit_seq"
+        );
+
+        use crate::IndexReadProduct;
+        let read = db.begin_write().unwrap();
+        assert_eq!(
+            read.local_read()
+                .index_catalog(index_id.get(), generation.get())
+                .unwrap(),
+            Some(CatalogRow {
+                state: IndexState::Dropping,
+                error: None,
+                watermark: None,
+                job_id: Some(cleanup_job_id),
+            }),
+            "the interloper's own Dropping mapping must survive untouched"
+        );
+        read.rollback();
+
+        owned.close().unwrap();
+    }
+
+    /// Phase R Slice 5 sub-slice 5e Story 2: the admitted-phase pruning rescan must find no excess
+    /// once a serialized interloper (e.g. an earlier pruning tick) already removed enough terminal
+    /// rows between the cheap read-only precheck and the reserved maintenance write's own rescan --
+    /// proving the advisory-precheck/fresh-rescan race without a public hook, by invoking
+    /// `Database::run_prune_admitted_phase` directly against a state manufactured to simulate a
+    /// stale precheck.
+    #[test]
+    fn prune_admitted_phase_finds_no_excess_after_a_serialized_interloper_and_rolls_back() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("prune-stale-precheck").unwrap(),
+        );
+        let limits = WriteLimits {
+            max_index_job_history: 1,
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .unwrap();
+        let db = owned.handle();
+
+        let w = db.begin_write().unwrap();
+        let index_id = w.next_index_id().unwrap();
+        let generation = w.next_generation(index_id).unwrap();
+        let job_1 = w.next_index_job_id().unwrap();
+        let job_2 = w.next_index_job_id().unwrap();
+        for job_id in [job_1, job_2] {
+            w.set_index_job(
+                job_id,
+                &JobRecord {
+                    kind: JobKind::Create,
+                    index_id,
+                    generation,
+                    label: LabelId(1),
+                    prop: PropKeyId(2),
+                    status: JobStatus::Online,
+                    error: None,
+                    progress: None,
+                },
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+
+        // Confirm the cheap precheck genuinely would have observed excess work at this point -- the
+        // race this test proves only exists if the precheck's own terminal count is above the cap
+        // here, before the interloper's commit lands.
+        assert!(
+            terminal_index_job_count(db.snapshot_read().unwrap().lease()).unwrap()
+                > u64::from(1u32),
+            "the cheap precheck must observe terminal count above the cap before the interloper \
+             races it away"
+        );
+
+        // A serialized interloper (e.g. an earlier pruning tick) already removed the older
+        // terminal row before the admitted phase gets to rescan.
+        let interloper = db.begin_write().unwrap();
+        ddl_remove_index_job(interloper.session(), job_1.get()).unwrap();
+        interloper.commit().unwrap();
+
+        let commit_seq_before = db.commit_seq().unwrap();
+
+        let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
+        let removed = Database::run_prune_admitted_phase(w, 1).unwrap();
+
+        assert_eq!(
+            removed, 0,
+            "the admitted phase must find no excess once the interloper already pruned down to \
+             the cap, and must delete nothing further"
+        );
+        assert_eq!(
+            db.commit_seq().unwrap(),
+            commit_seq_before,
+            "a no-op admitted phase must roll back without advancing commit_seq"
+        );
+
+        let view = db.snapshot_read().unwrap();
+        assert!(
+            view.index_job(job_2.get()).unwrap().is_some(),
+            "the surviving terminal job must remain untouched"
+        );
+
+        drop(view);
+        owned.close().unwrap();
+    }
+
+    // ---- Slice 03: controlled write-gate boundary (unit tests needing crate-private access) --------
+
+    /// A failure opening the store write transaction *after* the permit is acquired releases the
+    /// permit and all accounting: the lane is immediately reusable and no waiter charge leaks. Uses
+    /// the `#[cfg(test)]` fault hook (the failure point is on a crate-private path).
+    #[test]
+    fn store_begin_write_failure_after_permit_releases_permit_and_accounting() {
+        let owned = owned_db("store-begin-fail");
+        let db = owned.handle();
+
+        db.arm_store_begin_write_failure_for_test();
+        let err = db.begin_write().map(|_| ()).unwrap_err();
+        assert!(
+            matches!(err, StorageError::Io(_)),
+            "the injected open failure surfaces, got {err:?}"
+        );
+        // The permit was released (else the next acquire would block/deadlock) and no waiter charge
+        // leaked.
+        assert_eq!(db.write_waiter_count(), 0);
+        assert_eq!(db.write_waiter_reserved_bytes(), 0);
+        // The lane is immediately reusable.
+        let w = db.begin_write().unwrap();
+        w.commit().unwrap();
+
+        owned.close().unwrap();
+    }
+
+    /// The combined path (Slice 03 review): a writer that had to QUEUE (governor `WriteWaiter`
+    /// reservation charged) is later GRANTED the permit (ticket removed, charge released as part of
+    /// that grant), and only then does opening the underlying store write transaction fail. All
+    /// three resources — the queued ticket, the waiter governor charge, and the granted
+    /// `WritePermit` — must still end up fully released; the immediate-acquisition test above never
+    /// exercises the queued leg (reservation charge + ticket) at all, since nothing is queued there.
+    #[test]
+    fn store_begin_write_failure_after_queued_grant_releases_all_resources() {
+        let owned = owned_db("store-begin-fail-queued");
+        let db = owned.handle();
+
+        // Hold the lane so a second writer must queue (charging its WriteWaiter reservation).
+        let held = db.begin_write().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(db.begin_write().map(|_| ()));
+            })
+        };
+        assert!(wait_until_db(|| db.write_waiter_count() == 1));
+        assert_eq!(
+            db.write_waiter_reserved_bytes(),
+            crate::gate::WAITER_BYTES,
+            "exactly one queued waiter's charge while queued"
+        );
+
+        // Arm the fault hook now: when the queued writer is granted (on release below), its
+        // `begin_write_with_permit` call will fail opening the store transaction, AFTER the gate
+        // has already removed its ticket and released its waiter charge as part of that grant.
+        db.arm_store_begin_write_failure_for_test();
+        drop(held); // frees the lane; the queued writer is granted, then its store open fails
+
+        let res = rx.recv_timeout(std::time::Duration::from_secs(10)).expect(
+            "the queued writer must be released (not stranded) even though its post-grant store open fails",
+        );
+        assert!(
+            matches!(res, Err(StorageError::Io(_))),
+            "the injected open failure surfaces after a queued grant, got {res:?}"
+        );
+        queued.join().unwrap();
+
+        // All three resources are gone: no queued ticket, no waiter charge, and the permit released
+        // (else the next acquire below would block/deadlock).
+        assert_eq!(db.write_waiter_count(), 0, "no ticket remains queued");
+        assert_eq!(
+            db.write_waiter_reserved_bytes(),
+            0,
+            "the waiter governor charge was released, not stranded, by the failed grant"
+        );
+        let w = db.begin_write().unwrap();
+        w.commit().unwrap();
+
+        owned.close().unwrap();
+    }
+
+    fn wait_until_db(mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        cond()
+    }
+
+    /// A cancellation observed after the permit is acquired but before `commit()` starts rejects the
+    /// commit at the pre-commit boundary with typed `Cancelled`, leaving no mutation; the same holds
+    /// for an expired deadline. Reopening after the rejected commit shows the write never landed.
+    #[test]
+    fn precommit_cancel_or_deadline_rejects_commit_with_no_mutation() {
+        let owned = owned_db("precommit-reject");
+        let db = owned.handle();
+        let base = db.node_count().unwrap();
+
+        // Cancel after acquiring the permit, before commit.
+        {
+            let token = CancellationToken::new();
+            let w = db.begin_write_controlled(&token, None).unwrap();
+            w.create_node(vec![], BTreeMap::new()).unwrap();
+            token.cancel();
+            let err = w.commit().unwrap_err();
+            assert!(
+                matches!(err, StorageError::Cancelled),
+                "commit after a pre-commit cancellation must return Cancelled, got {err:?}"
+            );
+            assert_eq!(db.node_count().unwrap(), base, "no mutation landed");
+        }
+
+        // Expired deadline observed at the pre-commit boundary.
+        {
+            let token = CancellationToken::new();
+            let deadline = Deadline::after(std::time::Duration::from_millis(30));
+            let w = db.begin_write_controlled(&token, Some(deadline)).unwrap();
+            w.create_node(vec![], BTreeMap::new()).unwrap();
+            // Let the deadline pass while we hold the acquired permit (we are not *waiting* for the
+            // lane here — this exercises the pre-commit deadline check, not the queue wait).
+            while !deadline.is_expired() {
+                std::thread::yield_now();
+            }
+            let err = w.commit().unwrap_err();
+            assert!(
+                matches!(err, StorageError::DeadlineExceeded),
+                "commit after the deadline passed must return DeadlineExceeded, got {err:?}"
+            );
+            assert_eq!(db.node_count().unwrap(), base, "no mutation landed");
+        }
+
+        // The lane is healthy and an uncancelled controlled write still commits.
+        let token = CancellationToken::new();
+        let w = db.begin_write_controlled(&token, None).unwrap();
+        w.create_node(vec![], BTreeMap::new()).unwrap();
+        w.commit().unwrap();
+        assert_eq!(db.node_count().unwrap(), base + 1);
+
+        owned.close().unwrap();
+    }
+
+    // ---- Slice 04c: catchable cache-publication failure is isolated after durable commit ---------
+
+    /// A catchable panic during the FIRST DDL name's cache publication — fired after the write
+    /// transaction has durably committed, using the crate-only one-shot seam — must not escape
+    /// `WriteTxn::commit`: the caller still receives the committed `IndexRegistration`, the single
+    /// scheduler wake still fires exactly once, the affected mapping is safely invalidated (lookup
+    /// falls back to the durable tables), both name directions stay correct, the poisoned shard
+    /// recovers for later use, the reserved budget is rolled back, and reopen agrees. This test
+    /// fails against an unisolated `DictCache::publish` (the panic would unwind out of `commit`,
+    /// suppressing the wake and the returned result). The seam is crate-only, so this proof lives
+    /// here in the library test build.
+    #[test]
+    fn injected_cache_publish_panic_is_isolated_and_leaves_cache_safely_behind() {
+        use crate::Catalog;
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("cache-publish-panic").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let db = owned.handle();
+
+        let before_wakes = db.post_commit_wake_count();
+        // The next publish (the label "Person") panics between its forward and reverse inserts.
+        db.arm_cache_publish_panic_for_test();
+
+        // Despite the injected post-commit publication panic, the durable registration returns Ok.
+        let reg = db.create_index_named("Person", "email").unwrap();
+        assert_eq!(reg.record.kind, JobKind::Create);
+        assert_eq!(reg.record.status, JobStatus::Building);
+        let label_id = reg.record.label;
+        let prop_id = reg.record.prop;
+
+        // The one scheduler wake still fired exactly once (the panic was isolated before it).
+        assert_eq!(
+            db.post_commit_wake_count(),
+            before_wakes + 1,
+            "exactly one wake despite the injected publication panic"
+        );
+
+        // Safe-behind: the panicked label publish left NO cache entry (invalidated), while the
+        // un-panicked propkey publish cached normally.
+        assert_eq!(
+            db.core.dict.get_id(DictKind::Label, "Person"),
+            None,
+            "the panicked publish left no forward label cache entry"
+        );
+        assert_eq!(
+            db.core.dict.get_name(DictKind::Label, label_id.get()),
+            None,
+            "the panicked publish left no reverse label cache entry"
+        );
+        assert_eq!(
+            db.core.dict.get_id(DictKind::PropKey, "email"),
+            Some(prop_id.get()),
+            "the un-panicked publish cached the propkey"
+        );
+
+        // Accounting is consistent: the failed label reservation was rolled back, so only the
+        // successful propkey entry is accounted (name bytes + the 24-byte per-entry estimate).
+        assert_eq!(
+            db.dict_cache_used_bytes_for_test(),
+            "email".len() + 24,
+            "the failed label reservation was released, not leaked"
+        );
+
+        // Both directions resolve correctly via durable fallback (label) / cache (propkey).
+        let cat = db.catalog().unwrap();
+        assert_eq!(
+            cat.label_id("Person").unwrap(),
+            Some(label_id),
+            "label resolves via durable fallback after the cache miss"
+        );
+        assert_eq!(cat.label_name(label_id).unwrap().as_deref(), Some("Person"));
+        assert_eq!(cat.propkey_id("email").unwrap(), Some(prop_id));
+        assert_eq!(cat.propkey_name(prop_id).unwrap().as_deref(), Some("email"));
+        drop(cat);
+
+        // Poison did not escape: the previously-poisoned label shard recovers and accepts a fresh
+        // publish, and lookups keep working.
+        db.core
+            .dict
+            .publish(DictKind::Label, "Person", label_id.get());
+        assert_eq!(
+            db.core.dict.get_id(DictKind::Label, "Person"),
+            Some(label_id.get()),
+            "the poisoned shard recovered and accepts a fresh publish"
+        );
+        assert!(
+            db.dict_cache_used_bytes_for_test() <= db.dict_cache_budget_bytes_for_test(),
+            "cache accounting stays within budget"
+        );
+
+        // Reopen agrees with the returned registration.
+        drop(owned);
+        let reopened_owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+        let db = reopened_owned.handle();
+        let cat = db.catalog().unwrap();
+        assert_eq!(cat.label_id("Person").unwrap(), Some(label_id));
+        assert_eq!(cat.propkey_id("email").unwrap(), Some(prop_id));
+        drop(cat);
+        let view = db.snapshot_read().unwrap();
+        let (index_id, generation) = view
+            .index_definition(label_id.get(), prop_id.get())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (index_id, generation),
+            (reg.record.index_id, reg.record.generation)
+        );
+        let job = view.index_job(reg.job_id.get()).unwrap().unwrap();
+        assert_eq!(job, reg.record);
+        drop(view);
+        reopened_owned.close().unwrap();
+    }
+
+    /// Phase R Slice 5, sub-slice 5a Story 5 negative-path proof: `verify_consistency_for_test`'s
+    /// neutral conversion must still detect a genuine mismatch, not just pass on already-consistent
+    /// fixtures. Directly desyncs the persisted `M_NODE_COUNT` meta counter from `NODES`'s actual
+    /// entry count -- bypassing the normal `create_node` path, which always keeps them in lockstep --
+    /// using the same raw-`META`-write fixture style already established elsewhere in this module
+    /// (e.g. `stats_max_degree_upper_bound_holds_under_mixed_add_and_delete`).
+    #[test]
+    fn verify_consistency_detects_a_stored_node_count_mismatch() {
+        let owned = owned_db("consistency-node-count-mismatch");
+        let db = owned.handle();
+        db.create_node(vec![], PropMap::new()).unwrap();
+        db.verify_consistency_for_test()
+            .expect("consistent before corruption");
+
+        {
+            let w = db.begin_write().unwrap();
+            w.session()
+                .blind_put(
+                    CfId::Meta,
+                    LogicalValue::Utf8(M_NODE_COUNT),
+                    LogicalValue::Bytes(&2u64.to_be_bytes()),
+                )
+                .unwrap();
+            w.commit().unwrap();
+        }
+
+        let err = db.verify_consistency_for_test().unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StorageError::Corrupt(msg) if msg.contains("node_count vs NODES.len")
+            ),
+            "expected the node_count/NODES.len mismatch classification, got {err:?}"
+        );
+        owned.close().unwrap();
+    }
+
+    /// Phase R Slice 5, sub-slice 5a Story 3 negative-path proof (round 2 addition, per the
+    /// sub-slice-wide holistic review): a genuinely MALFORMED (undecodable postcard bytes, as
+    /// opposed to a missing/dangling reference) durable job record must still surface as
+    /// `StorageError::Codec` through `charged_record`'s decode step -- `index_job_projection`'s
+    /// conversion did not change that classification, only the storage-access mechanism beneath it.
+    /// Lives in `db.rs`'s crate-internal `phase5_tests` module (not a `tests/*.rs` integration test)
+    /// because it needs a raw `INDEX_JOBS` table write to inject bytes no `JobRecord` ever encodes
+    /// to -- the same crate-internal raw-table-write allowance already used one test above by
+    /// `verify_consistency_detects_a_stored_node_count_mismatch`.
+    #[test]
+    fn index_job_projection_malformed_record_is_a_codec_error() {
+        let owned = owned_db("job-projection-malformed-bytes");
+        let db = owned.handle();
+        let reg = db.create_index_named("Person", "email").unwrap();
+        let job_id = reg.job_id;
+
+        {
+            let w = db.begin_write().unwrap();
+            // Not a valid postcard encoding of `JobRecord` for any input.
+            w.session()
+                .blind_put(
+                    CfId::IndexJobs,
+                    LogicalValue::U32(job_id.get()),
+                    LogicalValue::Bytes(b"\xff\xff\xff not a job record"),
+                )
+                .unwrap();
+            w.commit().unwrap();
+        }
+
+        let view = db.snapshot_read().unwrap();
+        let mut res: Reservation = db.governor().try_reserve(MemoryOwner::Query, 0).unwrap();
+        let err = view
+            .index_job_projection(job_id.get(), &mut res)
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::Codec(_)),
+            "malformed job bytes must surface as StorageError::Codec, got {err:?}"
+        );
+        drop(view);
+        owned.close().unwrap();
+    }
+}

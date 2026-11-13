@@ -1,0 +1,26 @@
+[package]
+name = "grax-storage-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+grax-core = { path = "../../grax-core" }
+grax-storage = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "orderkey"
+path = "fuzz_targets/orderkey.rs"
+test = false
+doc = false
+bench = false
+
+# Deliberately its own workspace (cargo-fuzz convention): fuzz targets need nightly + libFuzzer
+# sanitizer instrumentation, which must never leak into the main workspace's stable-toolchain
+# `cargo build/test --workspace`.
+[workspace]

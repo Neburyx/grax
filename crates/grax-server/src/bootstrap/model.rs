@@ -1,0 +1,355 @@
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::{BootstrapLogDestination, BootstrapLogFormat, BootstrapLogging};
+
+/// The supported bootstrap configuration schema.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootstrapSchemaVersion {
+    /// The initial `grax.toml` schema.
+    V1,
+}
+
+/// Optional `server` values selected from a schema-v1 file.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BootstrapServerLayer {
+    listen: Option<SocketAddr>,
+}
+
+impl BootstrapServerLayer {
+    /// Construct a selected-file server section.
+    pub fn new(listen: Option<SocketAddr>) -> Self {
+        Self { listen }
+    }
+
+    /// The selected Browser HTTP listener address, if supplied.
+    pub fn listen(&self) -> Option<SocketAddr> {
+        self.listen
+    }
+}
+
+/// Optional `database` values selected from a schema-v1 file.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct BootstrapDatabaseLayer {
+    path: Option<PathBuf>,
+}
+
+impl BootstrapDatabaseLayer {
+    /// Construct a selected-file database section.
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self { path }
+    }
+
+    /// The selected database path, if supplied.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl fmt::Debug for BootstrapDatabaseLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapDatabaseLayer")
+            .field("path", &RedactedPresence(self.path.is_some()))
+            .finish()
+    }
+}
+
+/// Optional `logging` values selected from a schema-v1 file.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct BootstrapLoggingLayer {
+    filter: Option<String>,
+    format: Option<BootstrapLogFormat>,
+    destination: Option<BootstrapLogDestination>,
+}
+
+impl BootstrapLoggingLayer {
+    /// Construct a selected-file logging section.
+    pub fn new(
+        filter: Option<String>,
+        format: Option<BootstrapLogFormat>,
+        destination: Option<BootstrapLogDestination>,
+    ) -> Self {
+        Self {
+            filter,
+            format,
+            destination,
+        }
+    }
+
+    /// The selected explicit filter, if supplied.
+    pub fn filter(&self) -> Option<&str> {
+        self.filter.as_deref()
+    }
+
+    /// The selected output format, if supplied.
+    pub fn format(&self) -> Option<BootstrapLogFormat> {
+        self.format
+    }
+
+    /// The selected output destination, if supplied.
+    pub fn destination(&self) -> Option<BootstrapLogDestination> {
+        self.destination
+    }
+}
+
+impl fmt::Debug for BootstrapLoggingLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapLoggingLayer")
+            .field("filter", &RedactedPresence(self.filter.is_some()))
+            .field("format", &self.format)
+            .field("destination", &self.destination)
+            .finish()
+    }
+}
+
+/// Optional `query` values selected from a schema-v1 file.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BootstrapQueryLayer {
+    default_deadline_ms: Option<u64>,
+    max_deadline_ms: Option<u64>,
+}
+
+impl BootstrapQueryLayer {
+    /// Construct a selected-file query section.
+    pub fn new(default_deadline_ms: Option<u64>, max_deadline_ms: Option<u64>) -> Self {
+        Self {
+            default_deadline_ms,
+            max_deadline_ms,
+        }
+    }
+
+    /// The selected default deadline in milliseconds, if supplied.
+    pub fn default_deadline_ms(&self) -> Option<u64> {
+        self.default_deadline_ms
+    }
+
+    /// The selected maximum deadline in milliseconds, if supplied.
+    pub fn max_deadline_ms(&self) -> Option<u64> {
+        self.max_deadline_ms
+    }
+}
+
+/// One successfully decoded schema-v1 file before defaulting or precedence resolution.
+#[derive(Clone, Eq, PartialEq)]
+pub struct BootstrapFileLayer {
+    config_version: BootstrapSchemaVersion,
+    server: BootstrapServerLayer,
+    database: BootstrapDatabaseLayer,
+    logging: BootstrapLoggingLayer,
+    query: BootstrapQueryLayer,
+}
+
+impl BootstrapFileLayer {
+    /// Construct a selected file layer without filling absent values.
+    pub fn new(
+        config_version: BootstrapSchemaVersion,
+        server: BootstrapServerLayer,
+        database: BootstrapDatabaseLayer,
+        logging: BootstrapLoggingLayer,
+        query: BootstrapQueryLayer,
+    ) -> Self {
+        Self {
+            config_version,
+            server,
+            database,
+            logging,
+            query,
+        }
+    }
+
+    /// The explicitly selected schema version.
+    pub fn config_version(&self) -> BootstrapSchemaVersion {
+        self.config_version
+    }
+
+    /// The selected server section.
+    pub fn server(&self) -> &BootstrapServerLayer {
+        &self.server
+    }
+
+    /// The selected database section.
+    pub fn database(&self) -> &BootstrapDatabaseLayer {
+        &self.database
+    }
+
+    /// The selected logging section.
+    pub fn logging(&self) -> &BootstrapLoggingLayer {
+        &self.logging
+    }
+
+    /// The selected query section.
+    pub fn query(&self) -> &BootstrapQueryLayer {
+        &self.query
+    }
+}
+
+impl fmt::Debug for BootstrapFileLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapFileLayer")
+            .field("config_version", &self.config_version)
+            .field("server", &self.server)
+            .field("database", &self.database)
+            .field("logging", &self.logging)
+            .field("query", &self.query)
+            .finish()
+    }
+}
+
+/// The complete, projectable process-bootstrap configuration.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct BootstrapConfig {
+    pub(super) config_version: BootstrapSchemaVersion,
+    pub(super) database_path: PathBuf,
+    pub(super) listen: SocketAddr,
+    pub(super) logging: BootstrapLogging,
+    pub(super) default_query_deadline: Duration,
+    pub(super) max_query_deadline: Duration,
+}
+
+impl BootstrapConfig {
+    /// Construct one complete candidate. Semantic policy validation is owned by S3a-f.
+    pub(crate) fn new(
+        config_version: BootstrapSchemaVersion,
+        database_path: PathBuf,
+        listen: SocketAddr,
+        logging: BootstrapLogging,
+        default_query_deadline: Duration,
+        max_query_deadline: Duration,
+    ) -> Self {
+        Self {
+            config_version,
+            database_path,
+            listen,
+            logging,
+            default_query_deadline,
+            max_query_deadline,
+        }
+    }
+
+    /// The resolved schema version.
+    pub(crate) fn config_version(&self) -> BootstrapSchemaVersion {
+        self.config_version
+    }
+
+    /// The unresolved database path exactly as configured.
+    pub(crate) fn database_path(&self) -> &Path {
+        &self.database_path
+    }
+
+    /// The resolved Browser HTTP listener address.
+    pub(crate) fn listen(&self) -> SocketAddr {
+        self.listen
+    }
+
+    /// The resolved logging policy.
+    pub(crate) fn logging(&self) -> &BootstrapLogging {
+        &self.logging
+    }
+
+    /// The resolved default query deadline.
+    pub(crate) fn default_query_deadline(&self) -> Duration {
+        self.default_query_deadline
+    }
+
+    /// The resolved maximum query deadline.
+    pub(crate) fn max_query_deadline(&self) -> Duration {
+        self.max_query_deadline
+    }
+}
+
+impl fmt::Debug for BootstrapConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BootstrapConfig(<redacted>)")
+    }
+}
+
+struct RedactedPresence(bool);
+
+impl fmt::Debug for RedactedPresence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 {
+            f.write_str("<redacted>")
+        } else {
+            f.write_str("None")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3a_e_model_preserves_full_and_partial_file_presence() {
+        let full = BootstrapFileLayer::new(
+            BootstrapSchemaVersion::V1,
+            BootstrapServerLayer::new(Some(([127, 0, 0, 1], 8181).into())),
+            BootstrapDatabaseLayer::new(Some(PathBuf::from("./private-db"))),
+            BootstrapLoggingLayer::new(
+                Some("grax=debug".to_owned()),
+                Some(BootstrapLogFormat::Json),
+                Some(BootstrapLogDestination::Stdout),
+            ),
+            BootstrapQueryLayer::new(Some(17), Some(29)),
+        );
+        assert_eq!(full.config_version(), BootstrapSchemaVersion::V1);
+        assert_eq!(full.server().listen(), Some(([127, 0, 0, 1], 8181).into()));
+        assert_eq!(full.database().path(), Some(Path::new("./private-db")));
+        assert_eq!(full.logging().filter(), Some("grax=debug"));
+        assert_eq!(full.logging().format(), Some(BootstrapLogFormat::Json));
+        assert_eq!(
+            full.logging().destination(),
+            Some(BootstrapLogDestination::Stdout)
+        );
+        assert_eq!(full.query().default_deadline_ms(), Some(17));
+        assert_eq!(full.query().max_deadline_ms(), Some(29));
+
+        let partial = BootstrapFileLayer::new(
+            BootstrapSchemaVersion::V1,
+            BootstrapServerLayer::default(),
+            BootstrapDatabaseLayer::default(),
+            BootstrapLoggingLayer::default(),
+            BootstrapQueryLayer::default(),
+        );
+        assert_eq!(partial.server().listen(), None);
+        assert_eq!(partial.database().path(), None);
+        assert_eq!(partial.logging().filter(), None);
+        assert_eq!(partial.logging().format(), None);
+        assert_eq!(partial.logging().destination(), None);
+        assert_eq!(partial.query().default_deadline_ms(), None);
+        assert_eq!(partial.query().max_deadline_ms(), None);
+    }
+
+    #[test]
+    fn s3a_e_model_debug_redacts_paths_and_filters() {
+        let path_sentinel = "./s3a-e-secret-path";
+        let filter_sentinel = "s3a_e_secret_filter=trace";
+        let layer = BootstrapFileLayer::new(
+            BootstrapSchemaVersion::V1,
+            BootstrapServerLayer::default(),
+            BootstrapDatabaseLayer::new(Some(PathBuf::from(path_sentinel))),
+            BootstrapLoggingLayer::new(Some(filter_sentinel.to_owned()), None, None),
+            BootstrapQueryLayer::default(),
+        );
+        let complete = BootstrapConfig::new(
+            BootstrapSchemaVersion::V1,
+            PathBuf::from(path_sentinel),
+            ([127, 0, 0, 1], 7474).into(),
+            BootstrapLogging::new(
+                filter_sentinel,
+                BootstrapLogFormat::Compact,
+                BootstrapLogDestination::Stderr,
+            ),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+        );
+
+        for debug in [format!("{layer:?}"), format!("{complete:?}")] {
+            assert!(debug.contains("<redacted>"));
+            assert!(!debug.contains(path_sentinel));
+            assert!(!debug.contains(filter_sentinel));
+        }
+    }
+}

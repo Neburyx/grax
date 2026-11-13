@@ -1,0 +1,5 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: err.to_string()
+---
+pattern at 30..40 is not connected to the rest of its query part (ADR-066)

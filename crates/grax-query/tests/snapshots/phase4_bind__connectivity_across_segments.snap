@@ -1,0 +1,235 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: bound
+---
+BoundParsedStatement {
+    modifier: None,
+    statement: Query(
+        BoundQuery {
+            segments: [
+                BoundSegment {
+                    unwind: None,
+                    matches: [
+                        BoundMatchClause {
+                            where_clause: None,
+                            span: Span {
+                                start: 0,
+                                end: 16,
+                            },
+                        },
+                    ],
+                    pattern: BoundPatternGraph {
+                        nodes: [
+                            BoundNode {
+                                slot: Slot(
+                                    0,
+                                ),
+                                labels: [
+                                    Known(
+                                        LabelId(1),
+                                    ),
+                                ],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 16,
+                                },
+                            },
+                        ],
+                        edges: [],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [],
+                    projection: Some(
+                        BoundProjection {
+                            distinct: false,
+                            items: [
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: Variable(
+                                            "a",
+                                        ),
+                                        span: Span {
+                                            start: 22,
+                                            end: 23,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 22,
+                                        end: 23,
+                                    },
+                                },
+                            ],
+                            order_by: [],
+                            skip: None,
+                            limit: None,
+                            where_clause: None,
+                            introduces: [
+                                (
+                                    "a",
+                                    Slot(
+                                        0,
+                                    ),
+                                ),
+                            ],
+                            span: Span {
+                                start: 17,
+                                end: 23,
+                            },
+                        },
+                    ),
+                    scope: {
+                        "a": Slot(
+                            0,
+                        ),
+                    },
+                    carried: {},
+                    span: Span {
+                        start: 0,
+                        end: 23,
+                    },
+                },
+                BoundSegment {
+                    unwind: None,
+                    matches: [
+                        BoundMatchClause {
+                            where_clause: None,
+                            span: Span {
+                                start: 24,
+                                end: 54,
+                            },
+                        },
+                    ],
+                    pattern: BoundPatternGraph {
+                        nodes: [
+                            BoundNode {
+                                slot: Slot(
+                                    0,
+                                ),
+                                labels: [],
+                                props: [],
+                                span: Span {
+                                    start: 30,
+                                    end: 33,
+                                },
+                            },
+                            BoundNode {
+                                slot: Slot(
+                                    1,
+                                ),
+                                labels: [
+                                    Known(
+                                        LabelId(1),
+                                    ),
+                                ],
+                                props: [],
+                                span: Span {
+                                    start: 44,
+                                    end: 54,
+                                },
+                            },
+                        ],
+                        edges: [
+                            BoundEdge {
+                                slot: None,
+                                rel_type: Known(
+                                    RelTypeId(1),
+                                ),
+                                direction: Outgoing,
+                                var_length: None,
+                                props: [],
+                                from: Slot(
+                                    0,
+                                ),
+                                to: Slot(
+                                    1,
+                                ),
+                                span: Span {
+                                    start: 33,
+                                    end: 44,
+                                },
+                            },
+                        ],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [],
+                    projection: Some(
+                        BoundProjection {
+                            distinct: false,
+                            items: [
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: Variable(
+                                            "a",
+                                        ),
+                                        span: Span {
+                                            start: 62,
+                                            end: 63,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 62,
+                                        end: 63,
+                                    },
+                                },
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: Variable(
+                                            "b",
+                                        ),
+                                        span: Span {
+                                            start: 65,
+                                            end: 66,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 65,
+                                        end: 66,
+                                    },
+                                },
+                            ],
+                            order_by: [],
+                            skip: None,
+                            limit: None,
+                            where_clause: None,
+                            introduces: [],
+                            span: Span {
+                                start: 55,
+                                end: 66,
+                            },
+                        },
+                    ),
+                    scope: {
+                        "a": Slot(
+                            0,
+                        ),
+                        "b": Slot(
+                            1,
+                        ),
+                    },
+                    carried: {
+                        Slot(
+                            0,
+                        ),
+                    },
+                    span: Span {
+                        start: 0,
+                        end: 66,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 66,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 66,
+    },
+    diagnostics: [],
+}

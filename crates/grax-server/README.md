@@ -1,0 +1,261 @@
+# grax-server
+
+`grax-server` runs the P5 HTTP and gRPC surfaces over the embedded [`grax`](../grax/README.md)
+facade. One `Arc<ExecutionService>` is shared by both transports; every read runs on a
+semaphore-bounded `spawn_blocking` executor, and every write runs on one dedicated writer thread
+(a single writer lane over a bounded FIFO submission queue). `grax-server` owns no runtime of its
+own — `serve_http`/`serve_grpc` drive their listeners on the **caller's** current-thread `tokio`
+runtime, and the read executor uses `spawn_blocking` on that same runtime.
+
+See [the wire format specification](../../spec/wire-format.md) for the normative JSON/protobuf
+contract both transports speak, including the transport-neutral consumer seam and the logical
+JSON/protobuf parity guarantee.
+
+## Constructing a service
+
+```rust
+let db = grax::Database::create(path)?;
+let config = grax_server::ServerConfig::default();
+let service: std::sync::Arc<grax_server::ExecutionService> =
+    grax_server::ExecutionService::start(db, config)?;
+```
+
+`ExecutionService::start(db, config)`'s preflight runs, in this exact order:
+
+1. Derive the config's diagnostic fingerprint (never fails).
+2. **Claim** the database's one serving slot — before any validation — so a second `start` on the
+   same database is refused with `Error::Core(CoreError::AlreadyServing)` before any other check
+   runs.
+3. Verify a prior owning service didn't leave the shared index scheduler permanently stopped
+   (refusal: `SchedulerStopped` — open a fresh `Database` handle instead of reusing this one).
+4. **Validate** `config` against the database's live memory capacity (refusal:
+   `InvalidServerConfig`).
+
+On any refusal in steps 3-4, the just-won claim from step 2 drops (RAII release), leaving the
+database idle for a later valid `start`. Past preflight, construction can still fail: spawning the
+dedicated writer thread is fallible under OS thread/resource exhaustion, surfaced as
+`Error::Storage(StorageError::Io)`; and building the default bounded log controller can fail with
+either `Error::Resource` (the governor's logging reservation couldn't be satisfied) or
+`Error::Storage(StorageError::Io)` (the log writer thread couldn't be spawned). Any of these
+failures likewise releases the claim (RAII) before returning `Arc<ExecutionService>`.
+`start` **consumes `db` by value** — the service owns it. A caller that needs to keep observing
+the database after starting passes `db.clone()` first.
+
+## Server configuration
+
+`ServerConfig` is transport-neutral (HTTP/gRPC-specific binding policy lives in `HttpConfig`/
+`GrpcConfig`, §HTTP/§gRPC, so changing where you bind never changes this config's pinned
+fingerprint):
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `max_read_concurrency` | `usize` | `8` | The semaphore bound on concurrent `spawn_blocking` read executions. Must not exceed the database's `max_open_read_txns`. |
+| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued plus actively executing — enforced by the bounded FIFO admission gate. |
+| `min_per_query_budget` | `usize` | `16 MiB` | The per-query memory budget, in bytes. |
+| `max_write_queue_depth` | `usize` | `256` | The bound on queued writes on the single writer lane. |
+| `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
+| `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. |
+| `slow_client_timeout` | `Duration` | `30s` | The timeout that reclaims a read slot from a slow/stalled client. |
+
+## HTTP
+
+`HttpAdapter` wraps a started `Arc<ExecutionService>`; `HttpAdapter::into_router()` (and the
+convenience `router` wrapper) build the complete route surface:
+
+| Method | Path | Handler |
+|---|---|---|
+| `POST` | `/query` | Execute a query (read, write, or DDL, per the request's mode) |
+| `GET` | `/health` | Service health/introspection |
+| `GET` | `/indexes` | Enumerate indexes |
+| `POST` | `/indexes` | Create an index (committing) |
+| `DELETE` | `/indexes` | Drop an index (committing) |
+| `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
+| `GET` | `/schema` | Enumerate the database schema |
+
+`serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — this crate
+starts no runtime of its own. `HttpConfig` controls binding:
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `bind_addr` | `SocketAddr` | `127.0.0.1:0` (loopback, OS-assigned port) | The address to bind. |
+| `allow_insecure_remote` | `bool` | `false` | Explicit acknowledgement required to bind a non-loopback address (including `0.0.0.0`/`::`). |
+| `max_response_bytes` | `usize` | `10 MiB` | Per-response byte cap. |
+| `max_request_bytes` | `usize` | `4 MiB` | Per-request body byte cap, enforced before version/JSON decode. |
+
+`bind_listener` **validates before it binds**: a non-loopback address without
+`allow_insecure_remote = true` is rejected before any socket syscall runs — no listening socket is
+ever opened for a bind this configuration would refuse. **There is no authentication or TLS yet**,
+so an operator who sets `allow_insecure_remote = true` is explicitly acknowledging that the
+listener is unauthenticated. A successful non-loopback bind emits exactly one `WARN` at bind time;
+a loopback bind never warns.
+
+> **V2 product boundary:** `allow_insecure_remote` is retained for Core-P5 development and
+> controlled security tests only. The V2-P05 release gate rejects this configuration; a permissive
+> binary carries the release-disabled marker and its readiness encoder omits readiness. See
+> `plan/v2/04-core-v2-boundary-and-release-gates.md`.
+
+## gRPC
+
+`GrpcAdapter::new(service, config)` implements the generated `Grax` trait
+(`GraxServer<GrpcAdapter>`) over the same shared `Arc<ExecutionService>`; calling
+`.into_service()` on it consumes the adapter and returns `GrpcService`, the outer Tower wrapper
+actually passed to `serve_grpc`:
+
+| RPC | Shape | Purpose |
+|---|---|---|
+| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch |
+| `Schema` | unary | Enumerate the database schema |
+| `Health` | unary | Service health/introspection |
+
+`serve_grpc`/`bind_grpc_listener` run on the **caller's** current-thread `tokio` runtime, exactly
+like HTTP — this crate starts no runtime of its own for either transport. `GrpcConfig` mirrors
+`HttpConfig`'s safety posture by design (D11):
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `bind_addr` | `SocketAddr` | `127.0.0.1:0` (loopback, OS-assigned port) | The address to bind. |
+| `allow_insecure_remote` | `bool` | `false` | Explicit acknowledgement required to bind a non-loopback address. |
+| `max_request_bytes` | `usize` | `4 MiB` | Whole-request byte cap. |
+| `max_response_message_bytes` | `usize` | `10 MiB` | Per-response-message byte cap. For a **read**'s streamed row batches, the effective cap is the smaller of this and `ExecutionService::max_batch_bytes()`; a completed write/DDL's one terminal message uses `max_response_message_bytes` alone. |
+
+Exactly like HTTP, `bind_grpc_listener` **validates before it binds**: a non-loopback address
+without `allow_insecure_remote = true` is rejected before any socket syscall runs. There is no
+authentication or TLS yet, and a successful non-loopback bind emits exactly one `WARN`.
+
+## Cancellation, deadlines, and commit truth
+
+For a `PlainWrite` job, the per-request cancel token and deadline are re-checked **exactly once**,
+immediately before taking the underlying transaction into durable commit — that recheck is the
+commit point. Past it, cancellation/deadline are no longer consulted at all; once the subsequent
+fsync begins, it is never interrupted:
+
+| Before the commit point (the recheck) | Past the commit point |
+|---|---|
+| Cancellation observed → terminal `Cancelled` | Cancellation/deadline are no longer consulted |
+| Deadline exceeded → terminal `DeadlineExceeded` | Once fsync begins, it is **never interrupted** |
+| Any other terminal error → `Failed(error.code())` | A durable success is never turned into a timeout or cancellation — a successful commit → `Committed` |
+
+The mapping from any terminal candidate to a recorded status is total, with no third option:
+`Ok(_) → Committed`, `Err(error) → Failed(error.code())`. **No `OutcomeUnknown` variant exists on
+the server write surface** — ADR-037 defines `OutcomeUnknown` as a **client-side** (SDK/CLI)
+classification, never a server response; today only test harnesses model it, since Phase 6's own
+CLI client doesn't exist yet.
+
+The definitive terminal status (`Committed` or `Failed`) is recorded independently of, and before,
+any attempt to deliver a response — a client that disconnects before receiving its response still
+gets a correctly recorded terminal outcome server-side; only delivery, not execution truth, is
+affected.
+
+Over gRPC, a `grpc-timeout` deadline is parsed into a monotonic `Deadline` and passed into the
+same per-request cancel/deadline plumbing — the writer lane remains the **sole** pre-commit
+deadline enforcer. The gRPC transport-level response future never races or interrupts a commit
+already past its commit point, so a committed write can never be falsely reported as
+`DeadlineExceeded`.
+
+## Concurrency and bounded resources
+
+The single writer lane is one dedicated `grax-writer` thread draining a bounded FIFO submission
+queue (`max_write_queue_depth`) — never `spawn_blocking`, since a durable commit's fsync must
+never run on an async runtime worker. Every read runs against its own MVCC snapshot.
+
+Read admission has two independent bounds: `max_inflight_reads` caps **total** in-flight reads —
+queued **plus** actively executing, together — while `max_read_concurrency` caps only **actively
+executing** reads (the execution semaphore). `AdmissionGate::admit` runs, in order: acquire an
+inflight-permit (`NoPermits` → `AdmissionFull`) → reserve `min_per_query_budget` under
+`MemoryOwner::Query` → reserve the batch-channel-slot bytes under `MemoryOwner::OutputChannel`.
+Queue-full is checked before any memory is charged; any later failure rolls back every
+already-acquired piece via RAII. Streamed row batches flow over a per-query bounded channel
+(`batch_channel_capacity`).
+
+All memory bounds share one `MemoryGovernor` (defined in `grax-core`, one pointer-identical
+instance per database, with a fixed byte ceiling) — reads, writes, and the log writer all reserve
+against the same governor, so no bound can be satisfied by double-counted or
+independently-tracked budgets.
+
+`ExecutionService` exposes live counters over that same shared state:
+
+| Accessor | Meaning |
+|---|---|
+| `reserved_bytes()` | Currently-reserved bytes across the shared governor. |
+| `active_reads()` | Reads currently holding an execution permit. |
+| `active_writes()` | Writes currently in flight (0 or 1 — the lane is serial by construction). |
+| `read_queue_depth()` | Reads admitted (holding an inflight slot + memory) but not yet holding an execution permit, including the FIFO front waiter. |
+
+A slow or disconnected client is reclaimed, never left holding a resource indefinitely, though
+reclamation timing differs by where in the lifecycle the read is: `slow_client_timeout` reclaims a
+stalled read's execution slot; a read cancelled **while still queued** (not yet holding an
+execution permit) releases its inflight permit and both memory reservations immediately, and the
+next FIFO waiter proceeds right away; a dropped handle on an **active** read cancels its token
+immediately, but the `spawn_blocking` producer is not force-abortable — it keeps its execution
+permit and snapshot until it observes the cancellation at its next checkpoint and unwinds, so that
+release is **eventual**, not instantaneous. Either way, no lock and no manual ticket table are
+involved.
+
+## Lifecycle
+
+`ExecutionService` exposes five observable states (`ServiceState`):
+
+| State | Meaning |
+|---|---|
+| `Running` | Holds an active serving claim; ready to admit work. |
+| `Draining` | Shutdown has begun: admission is closed while already-accepted work drains. |
+| `Stopping` | Draining is complete; the ordered shutdown barriers are running. |
+| `Stopped` | The clean terminal state after all shutdown barriers complete. |
+| `Failed` | The failed terminal state after all shutdown barrier attempts complete. |
+
+## Ordered shutdown
+
+```rust
+let report: grax_server::ShutdownReport = grax_server::shutdown(service).await?;
+```
+
+Call the public `shutdown(Arc<ExecutionService>)` entry point. It takes
+**no listener join and awaits no listener task** — it offloads the complete synchronous shutdown
+coordinator onto `tokio::task::spawn_blocking` (**never** on the calling async task's own thread),
+then returns the coordinator's terminal `ShutdownReport`; it is idempotent and single-flight (a
+second concurrent call observes the same result rather than re-running the coordinator). A caller
+that also owns real HTTP/gRPC listener tasks runs them on its own `tokio::spawn` tasks and awaits
+them independently — this function's signature does not change to accommodate that.
+
+The coordinator runs, in this exact order, the nine fixed steps (`ShutdownStep::ALL`):
+
+1. `StopListeners`
+2. `CloseAdmission`
+3. `CancelWork`
+4. `FinishCommits`
+5. `StopScheduler`
+6. `DrainReaders`
+7. `JoinWriter`
+8. `JoinLog`
+9. `ReleaseBackend`
+
+Cancellation during shutdown is cooperative — an in-progress durable commit is allowed to finish
+(consistent with the commit-truth guarantee above): `FinishCommits` blocks, with no timeout, until
+every registered writer-class entry has drained, and `DrainReaders` similarly drains reader
+registrations, before `ReleaseBackend` ever runs. Only after both drains have already completed
+does `ReleaseBackend` release the two remaining long-lived backend shares — never forcibly
+invalidating retained work, because by that point none remains to invalidate.
+
+`ShutdownReport` exposes the minimal public vocabulary a caller needs: `status()` (`Stopped` or
+`Failed` — `ShutdownStatus` has no other variant), `failed_step()` (the first step whose action
+failed, or `None` for a clean run), and `barrier_steps()` (the exact `ShutdownStep` order the run's
+barriers were recorded in — always the complete nine-step sequence for a terminal report).
+
+## Performance evidence
+
+Any Phase 5 performance claim requires a **dedicated bench host** (ADR-020) — shared CI or a
+developer machine may validate harness *mechanics*, but neither can support a Phase 5 performance
+*claim*. The fixed contract, in full in [the performance contract](../../spec/perf-contract.md):
+
+| ID | Workload |
+|---|---|
+| HF-1 | Point lookup by index, hot |
+| HF-2 | 1-hop expansion, hot, moderate degree |
+| HF-3 | Sustained single-writer ingest, hot, batched commits |
+| HF-4 | Single small commit latency (`Immediate` fsync) |
+| HF-5 | Engine memory ceiling |
+| HF-6 | Larger-than-cache correctness and liveness |
+
+A miss against any HF requires a written ADR amendment, never a silently loosened threshold.
+Sub-slice 21h owns the authoritative dedicated-host measurements; this document states no
+measured result, benchmark table, or threshold of its own.

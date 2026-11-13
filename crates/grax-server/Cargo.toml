@@ -1,0 +1,108 @@
+[package]
+name = "grax-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax server: WriteGate writer lane + semaphore-bounded spawn_blocking read executor (P0B) + HTTP/gRPC (P5)."
+
+[dependencies]
+grax.workspace = true
+grax-core.workspace = true
+grax-query.workspace = true
+grax-storage.workspace = true
+grax-wire.workspace = true
+getrandom.workspace = true
+# `rt` for `spawn_blocking` (bridges the sync drive onto a blocking thread) + its blocking pool;
+# `sync` for `Semaphore`/`mpsc`; `net` (Slice 14f) for the real `tokio::net::TcpListener` the HTTP
+# listener binds. `time` is NOT listed here — it arrives transitively via axum's own optional
+# `[dependencies.tokio] features = ["time"]` entry (§5), which `axum::serve`'s accept-error backoff
+# requires; `cargo tree -p grax-server -e features` confirms `net`+`time`+`rt`+`sync` present.
+# Deliberately STILL NO `rt-multi-thread` — the executor uses the caller's runtime (Slice 10a); the
+# net+time exception is the ONE scoped widening (CLAUDE.md D1), rt-multi-thread stays forbidden.
+tokio = { workspace = true, features = ["rt", "sync", "net"] }
+# The HTTP transport. Slice 13b added the feature-free in-process `POST /query` router; Slice 14f
+# enables `"tokio"`+`"http1"` so `axum::serve` can bind a real socket in `listener.rs` — these pull in
+# `hyper`/`hyper-util`/`mio`/`socket2` (and force `tokio/net`+`tokio/time`, §5). `axum::serve` is
+# `#[cfg(all(feature = "tokio", any(feature = "http1", feature = "http2")))]`, so both are structurally
+# required to serve HTTP/1 at all.
+axum = { workspace = true, features = ["tokio", "http1"] }
+# Slice 15a: direct primitives for the hand-rolled streaming NDJSON response body. Both already
+# arrive transitively through axum/hyper and add no runtime feature.
+bytes.workspace = true
+http-body.workspace = true
+# `listener.rs`'s required prominent non-loopback warning (Slice 14f) is PRODUCTION code, so `tracing`
+# is a real dependency now (promoted from dev-only). The test-only `grax_query::querylog` panic-
+# redaction capture still uses it, but that is subsumed by this production dep.
+tracing.workspace = true
+# S3a-e: strict private schema-v1 ingress. TOML features are pinned exactly at the workspace root;
+# neither parser type nor dependency diagnostic crosses the public bootstrap boundary.
+serde.workspace = true
+toml.workspace = true
+# gRPC transport (Slice 19). `default-features = false` + only `codegen`+`server`: no tonic default
+# `transport`(router+channel), compression, or TLS. tonic's `server` feature pulls `tokio/macros`+
+# `net`+`time`+`tokio-stream/net` (already present via axum) but NOT `rt-multi-thread` (audited).
+tonic = { workspace = true, features = ["codegen", "server"] }
+# prost codec integration for tonic 0.14. Runtime-free.
+tonic-prost.workspace = true
+# `TcpListenerStream` for `serve_with_incoming` (Slice 19.3 listener). `net` only.
+tokio-stream.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# S3a-f: safe, effective-identity filesystem permission preflight (`faccessat` semantics) without
+# opening the database target or consulting argument/environment/current-directory configuration.
+rustix.workspace = true
+
+[build-dependencies]
+# Deterministic build-time codegen of the server-only Tower service module from `proto/grax.proto`.
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+grax-testkit.workspace = true
+# `macros` adds `#[tokio::test]` (current-thread) for the async gate tests.
+tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+# Phase 6 Slice 7, sub-slice 7b, Story 1: the `phase6_gate` acceptance target drives the production
+# in-process CLI application entry (7a's controlled, non-terminal seam) against a real server, so the
+# server's TEST target consumes the CLI. MUST STAY DEV-ONLY, and not by mere preference:
+# `xtask/src/feature_policy.rs`'s `LAYER_ORDER` puts `grax-server` and `grax-cli` in the SAME layer,
+# where "same-layer and upward edges both fail closed" -- a normal edge in either direction is a
+# violation. Its one-way check runs `cargo tree --workspace -e normal`, which excludes dev edges, which
+# is exactly what makes this reverse sibling edge legal. `grax-cli` has no `grax-server` edge, so there
+# is no cycle. `tests/phase6_gate.rs` pins the dev-only placement so a move to `[dependencies]` fails
+# with a direct message instead of a confusing layer violation.
+grax-cli.workspace = true
+# Slice 16d: the panic-hook subprocess uses a thread-free fmt subscriber writing directly to stderr.
+tracing-subscriber.workspace = true
+# Slice 15c: `BodyExt::frame` pulls the in-process NDJSON response at a controlled one-frame rate.
+http-body-util.workspace = true
+# Phase R Slice 6 sub-slice 6d: unifies the `fault-injection` feature on for this crate's own test
+# targets (`service.rs`'s FI-08 and FI-10 consumers and `phase5_gate.rs`'s FI-09 and FI-11 consumers,
+# all converted onto the neutral `FaultPlan` seam) under a `--workspace` build -- mirrors this same
+# pattern's own precedent in `grax`/`grax-query`'s own Cargo.toml (`grax-traverse`'s `control-test`
+# self-reference, `grax`/`grax-query`'s own `fault-injection` self-reference).
+grax-storage = { workspace = true, features = ["fault-injection"] }
+# Test-only (Slice 13b): `tower::ServiceExt::oneshot` drives the `axum::Router` in-process, with no
+# socket bind. Never a production dependency (Slice 13b builds only the `Router`, not a served
+# binary).
+tower.workspace = true
+# Slice 19.1: decode the emitted `FileDescriptorSet` in `grpc_surface_is_run_schema_health_only` to
+# prove the RPC surface is exactly Run/Schema/Health/Cancel without a source substring search.
+prost-types.workspace = true
+# Slice 19.1: prost is needed by dev-tests that construct/encode proto messages directly.
+prost.workspace = true
+# Phase 5 Slice 21c: the `phase5_protocol` Criterion bench target's harness dependency. Same pinned
+# version already used by `grax-core`/`grax-storage` (`criterion = "0.5"` at the workspace root).
+criterion.workspace = true
+# Phase 5 Slice 21c-S5: the evidence-schema round-trip test's serialization medium. Same workspace pin
+# already used dev-only by `grax-testkit`.
+serde_json.workspace = true
+
+[[bench]]
+name = "phase5_protocol"
+harness = false
+
+# 22h-s11 follow-on: writer-lane/read-executor throughput under concurrent load, over the PUBLIC
+# ExecutionService API only (architecture-independent — see the bench's own module doc).
+[[bench]]
+name = "phase5_stress_bench"
+harness = false

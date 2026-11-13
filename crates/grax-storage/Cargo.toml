@@ -1,0 +1,58 @@
+[package]
+name = "grax-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax storage seams: Catalog/Storage traits, ReadView, WriteGate."
+
+[features]
+# Phase R Slice 6: the backend-neutral fault-injection vocabulary (`kv::fault::FaultPlan`) and its
+# selected-implementation decorator are test-only surface. `#[cfg(test)]` alone cannot reach a
+# separate `tests/*.rs` integration target (it only gates a crate's own unit-test build), so this
+# non-default feature is the real gate; grax-storage's own `[dev-dependencies]` self-reference below
+# turns it on for this crate's own integration tests under any `--workspace` build.
+fault-injection = []
+
+[dependencies]
+grax-core.workspace = true
+thiserror.workspace = true
+redb.workspace = true
+postcard.workspace = true
+serde.workspace = true
+getrandom.workspace = true
+ouroboros.workspace = true
+rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+fence-windows.workspace = true
+
+[dev-dependencies]
+grax-testkit.workspace = true
+grax-core.workspace = true
+grax-index.workspace = true
+grax-topology.workspace = true
+proptest.workspace = true
+criterion.workspace = true
+# Self-reference (mirrors grax-query's identical self-dependency-style enabling of
+# grax-traverse/control-test): unifies `fault-injection` on for this crate's own `tests/*.rs`
+# integration targets under `cargo nextest run --workspace`, with no xtask/CI wiring needed.
+grax-storage = { workspace = true, features = ["fault-injection"] }
+# Test-only: `phase_r_slice4b_closed_inventory.rs`'s manifest-boundary check resolves each audited
+# crate's normal dependencies via `cargo metadata` (authoritative over hand-parsing Cargo.toml --
+# already resolves workspace-inherited renames, inline-table formatting, and target-specific
+# dependency tables) and parses its JSON output.
+serde_json.workspace = true
+# Test-only: `phase_r_slice4b_closed_inventory.rs`'s `IndexJobRead` associated-surface inventory
+# parses the crate's own source as real Rust syntax (resolving local type aliases, rejecting any
+# associated item) rather than text-scanning, which proved evadable by a type-alias impl block or
+# an associated const fn-pointer.
+syn.workspace = true
+
+[[bench]]
+name = "phase1_perf"
+harness = false
+
+[[bench]]
+name = "phase3_perf"
+harness = false

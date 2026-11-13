@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["runtime", "static", "workload", "redb-baseline", "cursor", "ownership"]

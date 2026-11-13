@@ -1,0 +1,7 @@
+error[E0308]: mismatched types
+ --> tests/ui/mix_ids.rs:3:33
+  |
+3 |     let _n: grax_core::NodeId = grax_core::EdgeId(1);
+  |             -----------------   ^^^^^^^^^^^^^^^^^^^^ expected `NodeId`, found `EdgeId`
+  |             |
+  |             expected due to this

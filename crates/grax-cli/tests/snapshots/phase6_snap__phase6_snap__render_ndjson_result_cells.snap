@@ -1,0 +1,7 @@
+---
+source: crates/grax-cli/tests/phase6_snap.rs
+expression: redacted
+---
+{"kind":"header","format_version":2,"columns":["value","node","edge","path","list","map"]}
+{"kind":"row","values":[42,{"$grax":"node","v":{"db":"00000000000000000000000000000000","id":"0","labels":["Person"],"props":{"name":"Ada"}}},{"$grax":"edge","v":{"db":"00000000000000000000000000000000","id":"0","type":"KNOWS","src":"0","dst":"1","props":{"since":2020}}},{"$grax":"path","v":{"db":"00000000000000000000000000000000","nodes":["0","1"],"edges":["0"]}},[1,{"$grax":"node","v":{"db":"00000000000000000000000000000000","id":"1","labels":["Person"],"props":{"name":"Bob"}}}],{"n":{"$grax":"node","v":{"db":"00000000000000000000000000000000","id":"1","labels":["Person"],"props":{"name":"Bob"}}}}]}
+{"kind":"terminal","format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":1}}}

@@ -1,0 +1,1228 @@
+//! [`IndexScheduler`] — the background maintenance driver for P3's index DDL (scope item 6,
+//! ADR-060). [`crate::Database::run_index_job_segment`] is the synchronous, one-shot primitive that
+//! does exactly one bounded backfill/cleanup step; this module is what calls it *repeatedly*, on its
+//! own, for as long as there's durable work to do.
+//!
+//! **The durable catalog is the only state that matters.** Every tick re-derives its work list from
+//! `index_catalog`/`index_jobs` on disk (`Database::due_index_jobs`/`reclaim_failed_generations`) —
+//! never from anything the scheduler remembers in memory. This is what makes "lost wakeup" and
+//! "reopen after a crash" the *same* code path as an ordinary idle tick: a notification is purely a
+//! latency optimization (skip the wait, re-scan sooner), never a correctness dependency.
+//!
+//! **Ownership (Slice 02).** The scheduler is owned by the `grax::Database` facade, never
+//! automatically by `grax_storage::Database::create/open` (raw storage handles stay a deterministic
+//! low-level API for the Phase 3 tests). At most one scheduler may be active for one live backend:
+//! [`IndexScheduler::spawn`] takes a **singleton claim** on the shared database core *before* it
+//! reserves governor budget or spawns a thread ([`Database::try_register_scheduler`]); a second start
+//! is refused with [`StorageError::SchedulerAlreadyRunning`]. The core keeps only a `Weak` pointer to
+//! the scheduler's shared state (the post-commit wake target), so there is no `Arc` cycle: the
+//! scheduler strongly owns the storage handle and its worker; the core does not own the scheduler.
+
+use crate::db::SegmentOutcome;
+use crate::{Database, IndexJobId, StorageError};
+use grax_core::{CancellationToken, MemoryOwner, Reservation};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// Tuning knobs for [`IndexScheduler::spawn_with_config`]. `Default` is a reasonable interactive
+/// setting; tests use smaller values to keep runtimes short without changing behavior.
+#[derive(Debug, Clone, Copy)]
+pub struct SchedulerConfig {
+    /// Nodes/entries per bounded segment (passed straight through to `run_index_job_segment`).
+    pub batch_size: u64,
+    /// How long an idle tick (nothing due) waits before re-scanning, absent an earlier wake.
+    pub poll_interval: Duration,
+    /// Backoff after the first consecutive tick-level failure (I/O, gate, corrupt-catalog).
+    pub base_backoff: Duration,
+    /// Backoff ceiling (`max_index_retry_backoff`, ADR-060): consecutive failures double the wait,
+    /// capped here, so sustained disk pressure degrades to a slow steady poll, not a hot loop.
+    pub max_backoff: Duration,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        SchedulerConfig {
+            batch_size: 512,
+            poll_interval: Duration::from_millis(200),
+            base_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Observable lifecycle state (Slice 02). Monotonic: a scheduler only ever advances through these,
+/// never regresses. `Stopped` (clean worker exit) and `Panicked` (abnormal worker exit) are the two
+/// distinguishable terminal states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulerState {
+    Running,
+    ShutdownRequested,
+    Stopped,
+    Panicked,
+}
+
+impl SchedulerState {
+    fn rank(self) -> u8 {
+        match self {
+            SchedulerState::Running => 0,
+            SchedulerState::ShutdownRequested => 1,
+            SchedulerState::Stopped => 2,
+            SchedulerState::Panicked => 3,
+        }
+    }
+    fn from_rank(r: u8) -> Self {
+        match r {
+            0 => SchedulerState::Running,
+            1 => SchedulerState::ShutdownRequested,
+            2 => SchedulerState::Stopped,
+            _ => SchedulerState::Panicked,
+        }
+    }
+}
+
+/// [`IndexScheduler::join`] error: the background worker exited abnormally (panicked) rather than
+/// stopping cleanly. Surfaced rather than silently swallowed (ADR-060 metrics/observability).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("index scheduler worker panicked")]
+pub struct SchedulerJoinError;
+
+impl SchedulerJoinError {
+    /// A single concrete unit type (not an enum), so this returns directly rather than matching.
+    pub const fn code(&self) -> grax_core::ErrorCode {
+        grax_core::ErrorCode::SchedulerPanicked
+    }
+}
+
+/// A coalescing wakeup: any number of [`WakeSignal::notify`] calls between two [`WakeSignal::wait`]s
+/// collapse into one pending wake. This *is* the "bounded notification queue" (ADR-060) — bounded to
+/// exactly one pending signal, since the scheduler never needs to know *how many* or *which* DDL
+/// calls happened, only that it should re-scan the catalog sooner than its next poll tick.
+struct WakeSignal {
+    pending: Mutex<bool>,
+    cv: Condvar,
+    #[cfg(test)]
+    waiters: AtomicU64,
+    #[cfg(test)]
+    condvar_returns: AtomicU64,
+}
+
+impl WakeSignal {
+    fn new() -> Self {
+        WakeSignal {
+            pending: Mutex::new(false),
+            cv: Condvar::new(),
+            #[cfg(test)]
+            waiters: AtomicU64::new(0),
+            #[cfg(test)]
+            condvar_returns: AtomicU64::new(0),
+        }
+    }
+
+    fn notify(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        *pending = true;
+        self.cv.notify_one();
+    }
+
+    /// Block for up to `timeout` unless already (or newly) woken; always consumes any pending wake.
+    fn wait(&self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut pending = self.pending.lock().unwrap();
+        while !*pending {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            #[cfg(test)]
+            self.waiters.fetch_add(1, Ordering::AcqRel);
+            let (guard, wait_result) = self.cv.wait_timeout(pending, remaining).unwrap();
+            pending = guard;
+            #[cfg(test)]
+            {
+                self.waiters.fetch_sub(1, Ordering::AcqRel);
+                self.condvar_returns.fetch_add(1, Ordering::AcqRel);
+            }
+            if wait_result.timed_out() {
+                break;
+            }
+        }
+        *pending = false;
+    }
+}
+
+/// Reference-counted state shared between the [`IndexScheduler`] handle, its worker thread, and (via a
+/// `Weak`) the database core's post-commit wake hook. Bounded and small regardless of database size.
+pub(crate) struct SchedulerShared {
+    stop: AtomicBool,
+    /// Runtime-neutral shutdown token bridged to `stop` (Slice 03): `begin_shutdown` cancels it so a
+    /// maintenance acquisition still *queued* for the write lane is dropped promptly (typed
+    /// `Cancelled`) instead of blocking behind a foreground writer. An already-acquired bounded
+    /// segment is unaffected and runs to its definitive commit. Fresh per spawn (each
+    /// `SchedulerShared::new`), so a later reopen starts with an un-cancelled token.
+    shutdown: CancellationToken,
+    wake: WakeSignal,
+    /// [`SchedulerState`] rank; advanced monotonically by `begin_shutdown`/`join`.
+    state: AtomicU8,
+    consecutive_failures: AtomicU64,
+    /// Incremented each time the worker enters its *idle* wait (nothing due) — lets a test observe
+    /// "the worker is parked" deterministically without a sleep.
+    idle_waits: AtomicU64,
+    /// Highest database post-commit wake id delivered to this worker. Kept separate from the
+    /// coalescing condition-variable signal so a spurious wake cannot impersonate durable work.
+    notified_post_commit_wake: AtomicU64,
+    /// Highest delivered post-commit wake id followed by a complete scan that found no work left.
+    /// This is the correlated completion watermark used by test/benchmark setup barriers.
+    completed_post_commit_wake: AtomicU64,
+    /// Incremented just before each `run_index_job_segment` call — a progress/liveness counter.
+    segments_started: AtomicU64,
+    /// Test-only fault hook (harmless in production; default `false`): when set, the worker panics at
+    /// the start of its next tick. Set only via [`IndexScheduler::trigger_worker_panic_for_test`].
+    panic_next_tick: AtomicBool,
+}
+
+impl SchedulerShared {
+    fn new() -> Self {
+        SchedulerShared {
+            stop: AtomicBool::new(false),
+            shutdown: CancellationToken::new(),
+            wake: WakeSignal::new(),
+            state: AtomicU8::new(SchedulerState::Running.rank()),
+            consecutive_failures: AtomicU64::new(0),
+            idle_waits: AtomicU64::new(0),
+            notified_post_commit_wake: AtomicU64::new(0),
+            completed_post_commit_wake: AtomicU64::new(0),
+            segments_started: AtomicU64::new(0),
+            panic_next_tick: AtomicBool::new(false),
+        }
+    }
+
+    /// The post-commit wake entry point used by the core (upgraded from its `Weak`): nudge the
+    /// worker to re-scan now. Coalescing and harmless after shutdown.
+    pub(crate) fn notify_post_commit_wake(&self, wake_id: u64) {
+        self.notified_post_commit_wake
+            .fetch_max(wake_id, Ordering::AcqRel);
+        self.wake.notify();
+    }
+
+    /// Advance `state` to at least `to` (monotonic — never regress).
+    fn advance_state(&self, to: SchedulerState) {
+        let mut cur = self.state.load(Ordering::Acquire);
+        while SchedulerState::from_rank(cur).rank() < to.rank() {
+            match self.state.compare_exchange_weak(
+                cur,
+                to.rank(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn state(&self) -> SchedulerState {
+        SchedulerState::from_rank(self.state.load(Ordering::Acquire))
+    }
+}
+
+/// Symbolic: the scheduler's own live state is small and bounded regardless of database size, but it
+/// is still governed, not exempt from the ceiling.
+const SCHEDULER_RESERVATION_BYTES: usize = 4096;
+
+/// Process-wide scheduler identity source (test observability: distinguish one worker from another,
+/// e.g. before vs. after a reopen). Never reused within a process run.
+static NEXT_SCHEDULER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The database-scoped background maintenance scheduler (ADR-060). Owned by the `grax::Database`
+/// facade (Slice 02). Drives every `Building`/`Dropping` generation's backfill or cleanup to
+/// completion, reclaims bare `Failed` generations, and prunes terminal `index_jobs` history.
+pub struct IndexScheduler {
+    id: u64,
+    db: Arc<Database>,
+    shared: Arc<SchedulerShared>,
+    /// The worker join handle, behind a `Mutex` so `join()` is a true barrier: concurrent callers
+    /// serialize on this lock, the first joins while holding it, and later callers block until it is
+    /// released — then all observe the same terminal result.
+    handle: Mutex<Option<JoinHandle<()>>>,
+    /// Fixed budget under `MemoryOwner::JobStaging`. Taken (released) by the single joiner in
+    /// `join()`, so a completed join leaves no reservation — not deferred to `Drop`.
+    reservation: Mutex<Option<Reservation>>,
+}
+
+impl IndexScheduler {
+    /// Spawn with [`SchedulerConfig::default`].
+    pub fn spawn(db: Arc<Database>) -> Result<Self, StorageError> {
+        Self::spawn_with_config(db, SchedulerConfig::default())
+    }
+
+    /// Spawn the background thread. Takes the backend's singleton scheduler claim first (race-free,
+    /// before any reservation or thread), then reserves governor budget, then spawns; any failure
+    /// after the claim releases it. The worker's very first tick runs immediately (no initial poll
+    /// wait), so `Building`/`Dropping`/bare-`Failed` rows left from before this process started resume
+    /// right away (ADR-060 reopen-resume).
+    pub fn spawn_with_config(
+        db: Arc<Database>,
+        config: SchedulerConfig,
+    ) -> Result<Self, StorageError> {
+        Self::spawn_inner(db, config, false)
+    }
+
+    fn spawn_inner(
+        db: Arc<Database>,
+        config: SchedulerConfig,
+        inject_spawn_failure: bool,
+    ) -> Result<Self, StorageError> {
+        let shared = Arc::new(SchedulerShared::new());
+
+        // Step 1: claim the singleton BEFORE reserving or spawning (race-free at the storage seam).
+        db.try_register_scheduler(&shared)?;
+
+        // From here on, any early return must release the claim exactly once.
+        let build = || -> Result<Self, StorageError> {
+            // Step 2: governed reservation.
+            let reservation = db
+                .governor()
+                .try_reserve(MemoryOwner::JobStaging, SCHEDULER_RESERVATION_BYTES)?;
+
+            // Step 3 (test seam): simulate a thread-start failure to prove the claim is released.
+            if inject_spawn_failure {
+                return Err(StorageError::Io(
+                    "injected scheduler spawn failure (test)".to_string(),
+                ));
+            }
+
+            // Step 4: spawn the worker. An `ExitGuard` records the terminal state as the worker
+            // returns or unwinds, so `state()` is accurate independently of `join()` (a crashed
+            // worker reports `Panicked`, not `Running`, without anyone joining it first).
+            let id = NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed);
+            let thread_db = db.clone();
+            let thread_shared = shared.clone();
+            let handle = std::thread::Builder::new()
+                .name("grax-index-scheduler".to_string())
+                .spawn(move || {
+                    let mut guard = ExitGuard {
+                        shared: &thread_shared,
+                        clean: false,
+                    };
+                    run_loop(&thread_db, &thread_shared, config);
+                    guard.clean = true; // reached only if run_loop returned normally (stop observed)
+                })
+                .map_err(|e| StorageError::Io(format!("spawning index scheduler thread: {e}")))?;
+
+            Ok(IndexScheduler {
+                id,
+                db: db.clone(),
+                shared: shared.clone(),
+                handle: Mutex::new(Some(handle)),
+                reservation: Mutex::new(Some(reservation)),
+            })
+        };
+
+        match build() {
+            Ok(sched) => Ok(sched),
+            Err(e) => {
+                // Release the singleton claim (and let the local reservation, if any, drop) so no
+                // claim, thread, or reservation remains after a failed start.
+                db.unregister_scheduler();
+                Err(e)
+            }
+        }
+    }
+
+    /// This scheduler's process-unique identity (test observability).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Current lifecycle state (monotonic).
+    pub fn state(&self) -> SchedulerState {
+        self.shared.state()
+    }
+
+    /// Count of times the worker has entered its idle wait (nothing due). Lets a test observe the
+    /// worker is parked without a sleep.
+    pub fn idle_waits(&self) -> u64 {
+        self.shared.idle_waits.load(Ordering::Acquire)
+    }
+
+    /// Highest database post-commit wake followed by a complete scan that found no work left.
+    pub fn completed_post_commit_wake(&self) -> u64 {
+        self.shared
+            .completed_post_commit_wake
+            .load(Ordering::Acquire)
+    }
+
+    /// Count of bounded maintenance segments started (progress/liveness).
+    pub fn segments_started(&self) -> u64 {
+        self.shared.segments_started.load(Ordering::Acquire)
+    }
+
+    /// Nudge the scheduler to re-scan the catalog now. Thread-safe, non-blocking, coalescing, and
+    /// harmless after shutdown.
+    pub fn wake(&self) {
+        self.shared.wake.notify();
+    }
+
+    /// Request shutdown: thread-safe, non-blocking, idempotent. Sets the stop flag, advances state to
+    /// `ShutdownRequested`, and wakes any idle/backoff wait immediately so no further step starts.
+    pub fn begin_shutdown(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        // Cancel the shutdown token so a maintenance acquisition currently *queued* for the write lane
+        // is dropped promptly (Slice 03), rather than waiting out a foreground writer ahead of it.
+        self.shared.shutdown.cancel();
+        self.shared.advance_state(SchedulerState::ShutdownRequested);
+        self.shared.wake.notify();
+    }
+
+    /// Join the worker — a **true barrier**: every caller waits for the same terminal result.
+    /// Concurrent callers serialize on the `handle` mutex; the first takes the handle and joins the
+    /// worker *while holding the lock*, so a later caller blocks on the lock until the worker has
+    /// actually exited, then reads the recorded terminal state. Idempotent; never joins the current
+    /// worker thread (the worker holds no scheduler handle). The single joiner also releases the
+    /// governor reservation and singleton claim **exactly once, here** (not deferred to `Drop`), so a
+    /// completed join leaves no worker, handle, reservation, or claim. Deadlock-free: the worker never
+    /// touches `handle`, and no scheduler mutex / backend lock / `WriteGate` is held across the join.
+    pub fn join(&self) -> Result<(), SchedulerJoinError> {
+        let mut guard = self.handle.lock().unwrap();
+        if let Some(handle) = guard.take() {
+            match handle.join() {
+                Ok(()) => self.shared.advance_state(SchedulerState::Stopped),
+                Err(_) => self.shared.advance_state(SchedulerState::Panicked),
+            }
+            // Release the reservation and singleton claim now — exactly once (only the joiner that
+            // took the handle reaches here). Done while `guard` is held so a concurrent joiner, which
+            // is blocked on `guard`, observes the fully-released state once it proceeds.
+            drop(self.reservation.lock().unwrap().take());
+            self.db.unregister_scheduler();
+        }
+        // The worker has now exited and the terminal state is set; every caller returns it.
+        let panicked = self.shared.state() == SchedulerState::Panicked;
+        drop(guard);
+        if panicked {
+            Err(SchedulerJoinError)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Consecutive tick-level failures since the last successful tick (ADR-060 observability).
+    pub fn consecutive_failures(&self) -> u64 {
+        self.shared.consecutive_failures.load(Ordering::Acquire)
+    }
+
+    /// `CREATE INDEX` through the storage handle (which itself wakes this scheduler post-commit).
+    pub fn create_index(
+        &self,
+        label: grax_core::LabelId,
+        prop: grax_core::PropKeyId,
+    ) -> Result<IndexJobId, StorageError> {
+        self.db.create_index(label, prop)
+    }
+
+    /// `DROP INDEX` (post-commit wake fires from the storage handle). See [`IndexScheduler::create_index`].
+    pub fn drop_index(
+        &self,
+        label: grax_core::LabelId,
+        prop: grax_core::PropKeyId,
+    ) -> Result<IndexJobId, StorageError> {
+        self.db.drop_index(label, prop)
+    }
+
+    /// Request shutdown and join, consuming the handle. Idempotent-safe; also runs on `Drop`, so a
+    /// caller that never calls this still gets clean shutdown (just without observing a join panic).
+    pub fn close(self) {
+        self.begin_shutdown();
+        let _ = self.join();
+    }
+
+    // ---- test-only seams: `#[cfg(test)]`, so they do NOT exist in production/dependency builds and
+    // cannot be invoked by downstream code (used only by this module's unit tests below). --------
+
+    /// Spawn that claims + reserves and then fails at the spawn step, proving a post-claim failure
+    /// releases the singleton claim and reservation.
+    #[cfg(test)]
+    fn spawn_failing_after_claim_for_test(
+        db: Arc<Database>,
+        config: SchedulerConfig,
+    ) -> Result<Self, StorageError> {
+        Self::spawn_inner(db, config, true)
+    }
+
+    /// Make the worker panic at the start of its next tick (then wake it), to exercise panic
+    /// visibility through `state()`/`join()` and resource release on drop.
+    #[cfg(test)]
+    fn trigger_worker_panic_for_test(&self) {
+        self.shared.panic_next_tick.store(true, Ordering::Release);
+        self.shared.wake.notify();
+    }
+}
+
+/// Records the worker's terminal state as its thread returns (`Stopped`) or unwinds (`Panicked`), so
+/// `IndexScheduler::state()` is accurate without anyone calling `join()` first (a crashed worker no
+/// longer reports `Running` indefinitely). `advance_state` is monotonic, so a later `join()` observing
+/// the same terminal is a harmless no-op.
+struct ExitGuard<'a> {
+    shared: &'a SchedulerShared,
+    clean: bool,
+}
+
+impl Drop for ExitGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.advance_state(if self.clean {
+            SchedulerState::Stopped
+        } else {
+            SchedulerState::Panicked
+        });
+    }
+}
+
+impl Drop for IndexScheduler {
+    fn drop(&mut self) {
+        // Idempotent shutdown + join. `join()` itself releases the reservation and singleton claim
+        // exactly once (whether it ran here or was called explicitly earlier), so there is nothing
+        // more to release. The scheduler owns its own `Arc<Database>`, so this cleanup does not depend
+        // on any other owner's destructor order.
+        self.begin_shutdown();
+        let _ = self.join();
+    }
+}
+
+/// One full pass over currently-due work: reclaim bare `Failed` generations, then drive every
+/// `Building`/`Dropping` job to completion (or to `NoOp`). `run_index_job_segment` reacquires
+/// `WriteGate` fresh for every single segment, so a foreground writer gets a fair FIFO turn between
+/// every step. Checks `stop` before every segment (not just once per tick), so shutdown only ever
+/// waits out one already-in-flight segment.
+fn run_tick(
+    db: &Database,
+    shared: &SchedulerShared,
+    batch_size: u64,
+) -> Result<bool, StorageError> {
+    // Every maintenance acquisition passes the shutdown token (Slice 03), so one still queued for the
+    // write lane when shutdown is requested is cancelled promptly rather than blocking behind a
+    // foreground writer. An already-acquired bounded segment is unaffected and runs to its commit.
+    let cancel = &shared.shutdown;
+    let mut any = false;
+    let mut due = db.reclaim_failed_generations_controlled(cancel)?;
+    due.extend(db.due_index_jobs()?);
+    for job_id in due {
+        loop {
+            if shared.stop.load(Ordering::Acquire) {
+                return Ok(any);
+            }
+            any = true;
+            shared.segments_started.fetch_add(1, Ordering::AcqRel);
+            match db.run_index_job_segment_controlled(job_id, batch_size, cancel)? {
+                SegmentOutcome::Progressed => continue,
+                SegmentOutcome::Completed | SegmentOutcome::NoOp => break,
+            }
+        }
+    }
+    // Terminal `index_jobs` history pruning rides along on the same tick (its own cheap read-only
+    // pre-check makes it free when the bound already holds). Not counted toward `any`.
+    if !shared.stop.load(Ordering::Acquire) {
+        db.prune_index_job_history_controlled(cancel)?;
+    }
+    Ok(any)
+}
+
+fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
+    let mut backoff = config.base_backoff;
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        // Test-only injected panic (default off) — exercises panic visibility via join()/state().
+        if shared.panic_next_tick.load(Ordering::Acquire) {
+            panic!("grax test: injected index-scheduler worker panic");
+        }
+        // Capture the durable-work watermark before scanning. A notification racing after this load
+        // remains pending and cannot be reported complete by this tick; a later tick observes it.
+        let observed_post_commit_wake = shared.notified_post_commit_wake.load(Ordering::Acquire);
+        match run_tick(db, shared, config.batch_size) {
+            Ok(made_progress) => {
+                shared.consecutive_failures.store(0, Ordering::Release);
+                backoff = config.base_backoff;
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if !made_progress {
+                    // The scan that began after `observed_post_commit_wake` found no work left. Publish
+                    // that exact correlated watermark before the generic idle counter/condvar wait;
+                    // spurious condition-variable returns therefore cannot advance completion.
+                    shared
+                        .completed_post_commit_wake
+                        .fetch_max(observed_post_commit_wake, Ordering::AcqRel);
+                    // Idle: nothing due. Record the park (test observability) and wait for a wake or
+                    // the poll interval — never a hot loop.
+                    shared.idle_waits.fetch_add(1, Ordering::AcqRel);
+                    shared.wake.wait(config.poll_interval);
+                }
+                // Progress this tick: loop again immediately; more may remain and re-scanning is cheap.
+            }
+            Err(_) => {
+                // A maintenance acquisition cancelled by shutdown surfaces as an error here; since
+                // shutdown is requested (`stop` set), treat it as a clean exit — not a tick failure to
+                // back off on (Slice 03). Any genuine error coinciding with shutdown is likewise moot.
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                shared.consecutive_failures.fetch_add(1, Ordering::AcqRel);
+                shared.wake.wait(jittered(backoff));
+                backoff = (backoff * 2).min(config.max_backoff);
+            }
+        }
+    }
+}
+
+/// `backoff` plus up to 25% jitter, so many databases don't all retry in lockstep.
+fn jittered(backoff: Duration) -> Duration {
+    let jitter_frac = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0)
+        % 1000) as f64
+        / 1000.0
+        * 0.25;
+    backoff.mul_f64(1.0 + jitter_frac)
+}
+
+// The fault-injection seams (`spawn_failing_after_claim_for_test`, `trigger_worker_panic_for_test`)
+// are `#[cfg(test)]`, so they exist ONLY in this crate's own unit-test build and cannot be reached by
+// integration tests or downstream code (Slice 02 review, major 4). These two tests are therefore the
+// only places they can be exercised, and must live here as unit tests rather than in
+// `tests/index_scheduler.rs`.
+#[cfg(test)]
+mod phase5_tests {
+    use super::*;
+    use crate::{IndexReadProduct, IndexState};
+    use grax_core::{LabelId, PropKeyId, Value};
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    /// Yielding busy-wait with a generous deadlock failsafe; a passing test satisfies `cond` in
+    /// milliseconds, so correctness is the condition, never elapsed time.
+    fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        cond()
+    }
+
+    fn fast_config() -> SchedulerConfig {
+        SchedulerConfig {
+            batch_size: 4,
+            poll_interval: Duration::from_millis(20),
+            base_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(200),
+        }
+    }
+
+    fn long_poll_config() -> SchedulerConfig {
+        SchedulerConfig {
+            batch_size: 4,
+            poll_interval: Duration::from_secs(3600),
+            base_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(200),
+        }
+    }
+
+    /// A condition-variable notification without the protected `pending` predicate simulates a
+    /// spurious wake. The waiter must re-enter the wait rather than returning as if durable work had
+    /// been signalled; a real notification then releases it normally.
+    #[test]
+    fn wake_signal_rechecks_pending_after_spurious_condvar_return() {
+        let signal = Arc::new(WakeSignal::new());
+        let returned = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let signal = Arc::clone(&signal);
+            let returned = Arc::clone(&returned);
+            std::thread::spawn(move || {
+                signal.wait(Duration::from_secs(30));
+                returned.store(true, Ordering::Release);
+            })
+        };
+
+        assert!(wait_until(|| signal.waiters.load(Ordering::Acquire) == 1));
+        // `waiters` increments immediately before `wait_timeout`; taking `pending` proves the waiter
+        // has completed the condition variable's atomic unlock-and-register step. Notify while holding
+        // that mutex so the waiter cannot reacquire it until after this simulated spurious wake lands.
+        let pending = signal.pending.lock().unwrap();
+        signal.cv.notify_one();
+        drop(pending);
+        assert!(wait_until(|| {
+            signal.condvar_returns.load(Ordering::Acquire) >= 1
+        }));
+        assert!(
+            !returned.load(Ordering::Acquire),
+            "a condvar return without pending work must not release the waiter"
+        );
+        assert!(wait_until(|| signal.waiters.load(Ordering::Acquire) == 1));
+
+        signal.notify();
+        waiter.join().unwrap();
+        assert!(returned.load(Ordering::Acquire));
+    }
+
+    /// A failure *after* the singleton claim is taken (an injected thread-start failure) releases the
+    /// claim and its reservation, so a subsequent normal spawn succeeds — fail-clean unwind.
+    #[test]
+    fn spawn_failure_after_claim_releases_singleton_claim() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("claim-release").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+
+        let failed = IndexScheduler::spawn_failing_after_claim_for_test(db.clone(), fast_config());
+        assert!(
+            failed.is_err(),
+            "the injected post-claim spawn failure must surface"
+        );
+
+        // If the claim (or its reservation) had leaked, this would be `SchedulerAlreadyRunning`.
+        let s = IndexScheduler::spawn_with_config(db.clone(), fast_config()).unwrap();
+        assert_eq!(s.state(), SchedulerState::Running);
+        s.close();
+
+        owned.close().unwrap();
+    }
+
+    /// Generic idle ticks (including an explicit wake with no durable work) cannot advance the
+    /// post-commit completion watermark. A real index-registration wake advances it only after the
+    /// scheduler drains that work and completes a later no-work scan.
+    #[test]
+    fn post_commit_wake_completion_ignores_uncorrelated_idle_ticks() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("wake-completion").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        let scheduler = IndexScheduler::spawn_with_config(db.clone(), long_poll_config()).unwrap();
+
+        assert!(wait_until(|| scheduler.idle_waits() >= 1));
+        let idle_before_manual_wake = scheduler.idle_waits();
+        scheduler.wake();
+        assert!(wait_until(
+            || scheduler.idle_waits() > idle_before_manual_wake
+        ));
+        assert_eq!(
+            scheduler.completed_post_commit_wake(),
+            0,
+            "an uncorrelated idle tick must not impersonate post-commit completion"
+        );
+
+        let before_wakes = db.post_commit_wake_count();
+        scheduler.create_index(LabelId(1), PropKeyId(1)).unwrap();
+        let index_wake = db.post_commit_wake_count();
+        assert_eq!(index_wake, before_wakes + 1);
+        assert!(
+            wait_until(|| scheduler.completed_post_commit_wake() >= index_wake),
+            "the exact index-registration wake must eventually be reported fully drained"
+        );
+
+        scheduler.close();
+        owned.close().unwrap();
+    }
+
+    /// A worker panic is recorded as the terminal state *by the worker itself* (via `ExitGuard`),
+    /// visible through `state()` before any `join()` (major 3); `join()` then surfaces it (never
+    /// swallowed) and is idempotent; and the completed join releases the claim + reservation so a
+    /// fresh scheduler starts on the same live backend — without dropping the panicked handle first
+    /// (blocker 2).
+    #[test]
+    fn worker_panic_is_visible_via_state_join_and_releases_resources() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("panic").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        let s = IndexScheduler::spawn_with_config(db.clone(), long_poll_config()).unwrap();
+
+        // Park the worker, then arm its next tick to panic.
+        assert!(wait_until(|| s.idle_waits() >= 1));
+        s.trigger_worker_panic_for_test();
+
+        // The ExitGuard records `Panicked` as the worker unwinds — observable WITHOUT a join.
+        assert!(
+            wait_until(|| s.state() == SchedulerState::Panicked),
+            "a worker panic must be recorded in state() by the worker itself, before any join()"
+        );
+
+        // join() surfaces the panic (not swallowed) and is idempotent.
+        assert!(s.join().is_err(), "join must report the worker panic");
+        assert_eq!(s.state(), SchedulerState::Panicked);
+        assert!(
+            s.join().is_err(),
+            "join is idempotent and keeps reporting the panic"
+        );
+
+        // The completed join already released the claim + reservation, so a fresh scheduler starts on
+        // the same live backend even though the panicked `s` is still in scope.
+        let s2 = IndexScheduler::spawn_with_config(db.clone(), fast_config()).unwrap();
+        assert_eq!(s2.state(), SchedulerState::Running);
+        s2.close();
+
+        drop(s); // idempotent: handle already taken; nothing more to release
+        owned.close().unwrap();
+    }
+
+    /// Seed a `(label, prop)` `Building` index over `n` encodable rows and return its ids. No
+    /// scheduler is started, so the generation stays `Building` until a caller drives it.
+    fn seed_building_index(db: &Database, label: LabelId, prop: PropKeyId, n: u64) -> (u32, u32) {
+        for i in 0..n {
+            let mut props = BTreeMap::new();
+            props.insert(prop, Value::Int(i as i64));
+            db.create_node(vec![label], props).unwrap();
+        }
+        db.create_index(label, prop).unwrap();
+        let (index_id, generation) = db
+            .snapshot_read()
+            .unwrap()
+            .index_definition(label.get(), prop.get())
+            .unwrap()
+            .unwrap();
+        (index_id.get(), generation.get())
+    }
+
+    /// `join()` is a true barrier: with the worker provably blocked *inside a real segment* (the
+    /// in-segment test gate), many concurrent joiners are fanned out; NONE may return before the worker
+    /// has actually terminated (`state() == Stopped`). The rejected non-barrier implementation let
+    /// non-first callers return early while the worker was still running — which this catches
+    /// deterministically, independent of timing.
+    #[test]
+    fn concurrent_join_is_a_barrier() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("join-barrier").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        let label = LabelId(1);
+        let prop = PropKeyId(1);
+        seed_building_index(db, label, prop, 8);
+
+        // Block the worker inside a real, resource-holding segment: it is alive and has not exited.
+        db.arm_segment_gate_for_test();
+        let s =
+            Arc::new(IndexScheduler::spawn_with_config(db.clone(), long_poll_config()).unwrap());
+        assert!(
+            wait_until(|| db.segment_gate_arrivals_for_test() >= 1),
+            "the worker must be blocked inside a segment before we join"
+        );
+        s.begin_shutdown(); // requested while blocked, so the worker cannot exit yet
+
+        let entered = Arc::new(AtomicU64::new(0));
+        let returned_while_running = Arc::new(AtomicU64::new(0));
+        let mut joiners = Vec::new();
+        for _ in 0..8 {
+            let s = s.clone();
+            let entered = entered.clone();
+            let bad = returned_while_running.clone();
+            joiners.push(std::thread::spawn(move || {
+                entered.fetch_add(1, Ordering::AcqRel);
+                let r = s.join();
+                // A true barrier only returns once the worker has terminated; the terminal state is
+                // published before any joiner is let go.
+                if s.state() != SchedulerState::Stopped {
+                    bad.fetch_add(1, Ordering::AcqRel);
+                }
+                r
+            }));
+        }
+
+        // Every joiner has entered join() (so any early-return is exercised) while the worker is still
+        // blocked — only now do we release it.
+        assert!(wait_until(|| entered.load(Ordering::Acquire) == 8));
+        db.release_segment_gate_for_test();
+
+        for h in joiners {
+            assert!(
+                h.join().unwrap().is_ok(),
+                "every concurrent joiner must see the same clean terminal result"
+            );
+        }
+        assert_eq!(
+            returned_while_running.load(Ordering::Acquire),
+            0,
+            "no join() caller may return before the worker has actually terminated"
+        );
+        assert_eq!(s.state(), SchedulerState::Stopped);
+
+        let s = Arc::try_unwrap(s)
+            .ok()
+            .expect("all joiner threads returned, so this is the last handle");
+        drop(s);
+        owned.close().unwrap();
+    }
+
+    /// Shutdown requested while a segment is genuinely in flight (held at the in-segment gate) finishes
+    /// exactly that segment and starts no next one: the started-segment count stays 1, the interrupted
+    /// generation holds consistent partial progress (1 committed entry, still `Building`), and a fresh
+    /// scheduler resumes it to `Online`.
+    #[test]
+    fn shutdown_during_segment_finishes_it_but_starts_no_next() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("shutdown-mid-segment").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        let label = LabelId(1);
+        let prop = PropKeyId(1);
+        let (index_id, generation) = seed_building_index(db, label, prop, 16);
+
+        // One entry per segment => the backfill needs many segments; a long poll keeps the periodic
+        // tick out of the picture. Arm the gate BEFORE the worker starts so segment #1 blocks in flight.
+        db.arm_segment_gate_for_test();
+        let cfg = SchedulerConfig {
+            batch_size: 1,
+            poll_interval: Duration::from_secs(3600),
+            base_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(200),
+        };
+        let s = IndexScheduler::spawn_with_config(db.clone(), cfg).unwrap();
+
+        assert!(
+            wait_until(|| db.segment_gate_arrivals_for_test() >= 1),
+            "the worker must be blocked inside segment #1"
+        );
+        assert_eq!(s.segments_started(), 1, "exactly one segment is in flight");
+
+        // Request shutdown while that segment is blocked, then release it.
+        s.begin_shutdown();
+        db.release_segment_gate_for_test();
+
+        // The in-flight segment completes after release; the worker then observes stop and exits
+        // without starting a second segment.
+        s.join().expect("clean join even mid-backfill");
+        assert_eq!(s.state(), SchedulerState::Stopped);
+        assert_eq!(
+            s.segments_started(),
+            1,
+            "shutdown mid-segment finishes that one segment but starts no next one"
+        );
+
+        // "Completes after release": that one segment durably committed exactly batch_size == 1 entry,
+        // and the generation is still Building — consistent partial progress, never torn.
+        {
+            let view = db.snapshot_read().unwrap();
+            assert_eq!(
+                view.index_entry_count(index_id, generation).unwrap(),
+                1,
+                "the interrupted segment committed exactly one entry"
+            );
+            assert_eq!(
+                view.index_catalog(index_id, generation)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                IndexState::Building
+            );
+        }
+
+        // Resumable: a fresh scheduler (gate now disarmed) finishes the remaining backfill to Online.
+        let s2 = IndexScheduler::spawn_with_config(db.clone(), fast_config()).unwrap();
+        assert!(wait_until(|| db
+            .snapshot_read()
+            .unwrap()
+            .index_catalog(index_id, generation)
+            .unwrap()
+            .map(|r| r.state == IndexState::Online)
+            .unwrap_or(false)));
+        assert_eq!(
+            db.snapshot_read()
+                .unwrap()
+                .index_entry_count(index_id, generation)
+                .unwrap(),
+            16
+        );
+        s2.close();
+
+        drop(s);
+        owned.close().unwrap();
+    }
+
+    /// Slice 20.1 (S2): a maintenance continuation re-enters the shared `WriteGate` at the FIFO tail
+    /// behind an already-waiting foreground writer — for BOTH a build and a drop cleanup. With
+    /// segment #1 frozen in flight (holding the maintenance permit), a foreground writer queues behind
+    /// it; on release the foreground is granted IMMEDIATELY after segment #1 (its grant sequence is
+    /// exactly `seg1 + 1` — no barging), and the maintenance continuation (segment #2) re-enters
+    /// afterwards. Exactly one bounded segment commits per acquisition. Observed hook-free-in-crate
+    /// through the passive `write_gate_turns`/`write_gate_waiters` snapshots.
+    #[test]
+    fn maintenance_build_and_drop_continuations_reenter_tail_after_one_committed_segment() {
+        let cfg = || SchedulerConfig {
+            batch_size: 4,
+            poll_interval: Duration::from_secs(3600),
+            base_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(200),
+        };
+
+        // ---- BUILD: 5 rows at batch 4 => two build segments (4 + 1). ----
+        {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve("continuation-build").unwrap(),
+            );
+            let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+                Database::create(path).map(Arc::new)
+            })
+            .unwrap();
+            let db = owned.handle();
+            let label = LabelId(1);
+            let prop = PropKeyId(1);
+            let (index_id, generation) = seed_building_index(db, label, prop, 5);
+
+            // Freeze build segment #1 in flight: it has acquired the maintenance permit and blocks.
+            db.arm_segment_gate_for_test();
+            let s = IndexScheduler::spawn_with_config(db.clone(), cfg()).unwrap();
+            assert!(
+                wait_until(|| db.segment_gate_arrivals_for_test() >= 1),
+                "build segment #1 must be blocked in flight, holding the maintenance permit"
+            );
+            let t1 = db.write_gate_turns();
+            assert_eq!(
+                t1.maintenance, 1,
+                "exactly one maintenance grant so far (segment #1)"
+            );
+            let seg1_seq = t1
+                .last_maintenance_seq
+                .expect("segment #1 recorded a grant");
+
+            // A foreground writer queues behind the held maintenance permit; on grant it PARKS,
+            // holding the gate, so we can observe the durable state at exactly the segment boundary.
+            let acq = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let rel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fg = {
+                let db = db.clone();
+                let acq = acq.clone();
+                let rel = rel.clone();
+                std::thread::spawn(move || {
+                    let w = db.begin_write().unwrap();
+                    acq.store(true, Ordering::Release);
+                    while !rel.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    w.commit().unwrap();
+                })
+            };
+            assert!(
+                wait_until(|| db.write_gate_waiters().foreground >= 1),
+                "the foreground writer is queued behind the in-flight maintenance segment"
+            );
+
+            // Release segment #1: it commits exactly one bounded segment; FIFO grants the foreground
+            // next, which parks holding the gate; the continuation segment #2 waits behind it.
+            db.release_segment_gate_for_test();
+            assert!(
+                wait_until(|| acq.load(Ordering::Acquire)),
+                "the foreground writer acquires and holds the gate"
+            );
+
+            // Durable segment-boundary proof: exactly one bounded segment (batch_size == 4 entries)
+            // committed, still Building; the continuation has NOT been granted while the foreground
+            // holds the gate.
+            {
+                let view = db.snapshot_read().unwrap();
+                assert_eq!(
+                    view.index_entry_count(index_id, generation).unwrap(),
+                    4,
+                    "exactly one bounded build segment committed (batch_size entries)"
+                );
+                assert_eq!(
+                    view.index_catalog(index_id, generation)
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    IndexState::Building
+                );
+            }
+            let t_mid = db.write_gate_turns();
+            assert_eq!(
+                t_mid.last_foreground_seq,
+                Some(seg1_seq + 1),
+                "the foreground writer is granted IMMEDIATELY after segment #1 — no barging"
+            );
+            assert_eq!(
+                t_mid.maintenance, 1,
+                "the continuation is not granted while the foreground writer holds the gate"
+            );
+
+            // Release the foreground writer: the continuation re-enters at the tail and finishes.
+            rel.store(true, Ordering::Release);
+            fg.join().unwrap();
+            assert!(
+                wait_until(|| db
+                    .snapshot_read()
+                    .unwrap()
+                    .index_catalog(index_id, generation)
+                    .unwrap()
+                    .map(|r| r.state == IndexState::Online)
+                    .unwrap_or(false)),
+                "the build resumes to Online"
+            );
+            s.close();
+
+            let t2 = db.write_gate_turns();
+            assert!(
+                t2.last_maintenance_seq > Some(seg1_seq + 1),
+                "the maintenance continuation re-enters at the tail, after the foreground writer"
+            );
+            assert!(
+                t2.maintenance >= 2,
+                "at least one continuation segment committed"
+            );
+            assert_eq!(
+                db.snapshot_read()
+                    .unwrap()
+                    .index_entry_count(index_id, generation)
+                    .unwrap(),
+                5
+            );
+
+            owned.close().unwrap();
+        }
+
+        // ---- DROP: build to Online, then a segmented cleanup with the same continuation shape. ----
+        {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve("continuation-drop").unwrap(),
+            );
+            let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+                Database::create(path).map(Arc::new)
+            })
+            .unwrap();
+            let db = owned.handle();
+            let label = LabelId(2);
+            let prop = PropKeyId(2);
+            let (index_id, generation) = seed_building_index(db, label, prop, 5);
+
+            // Build to Online first.
+            let s0 = IndexScheduler::spawn_with_config(db.clone(), cfg()).unwrap();
+            assert!(
+                wait_until(|| db
+                    .snapshot_read()
+                    .unwrap()
+                    .index_catalog(index_id, generation)
+                    .unwrap()
+                    .map(|r| r.state == IndexState::Online)
+                    .unwrap_or(false)),
+                "the index builds to Online before we drop it"
+            );
+            s0.close();
+
+            // Register the drop; its segmented cleanup will run maintenance segments.
+            db.drop_index(label, prop).unwrap();
+            let base = db.write_gate_turns();
+
+            // Freeze drop segment #1 in flight.
+            db.arm_segment_gate_for_test();
+            let s = IndexScheduler::spawn_with_config(db.clone(), cfg()).unwrap();
+            assert!(
+                wait_until(|| db.segment_gate_arrivals_for_test() >= 1),
+                "drop segment #1 must be blocked in flight, holding the maintenance permit"
+            );
+            let t1 = db.write_gate_turns();
+            assert_eq!(
+                t1.maintenance,
+                base.maintenance + 1,
+                "exactly one drop maintenance grant so far (segment #1)"
+            );
+            let seg1_seq = t1
+                .last_maintenance_seq
+                .expect("drop segment #1 recorded a grant");
+
+            let dbf = db.clone();
+            let acq = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let rel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fg = {
+                let acq = acq.clone();
+                let rel = rel.clone();
+                std::thread::spawn(move || {
+                    let w = dbf.begin_write().unwrap();
+                    acq.store(true, Ordering::Release);
+                    while !rel.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    w.commit().unwrap();
+                })
+            };
+            assert!(
+                wait_until(|| db.write_gate_waiters().foreground >= 1),
+                "the foreground writer is queued behind the in-flight drop segment"
+            );
+
+            db.release_segment_gate_for_test();
+            assert!(
+                wait_until(|| acq.load(Ordering::Acquire)),
+                "the foreground writer acquires and holds the gate"
+            );
+
+            // Durable segment-boundary proof: exactly one bounded drop segment committed (4 of 5
+            // entries removed), still Dropping; the continuation has NOT been granted while the
+            // foreground holds the gate.
+            {
+                let view = db.snapshot_read().unwrap();
+                assert_eq!(
+                    view.index_entry_count(index_id, generation).unwrap(),
+                    1,
+                    "exactly one bounded drop segment committed (batch_size entries removed)"
+                );
+                assert_eq!(
+                    view.index_catalog(index_id, generation)
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    IndexState::Dropping
+                );
+            }
+            let t_mid = db.write_gate_turns();
+            assert_eq!(
+                t_mid.last_foreground_seq,
+                Some(seg1_seq + 1),
+                "the foreground writer is granted IMMEDIATELY after drop segment #1 — no barging"
+            );
+            assert_eq!(
+                t_mid.maintenance,
+                base.maintenance + 1,
+                "the continuation is not granted while the foreground writer holds the gate"
+            );
+
+            rel.store(true, Ordering::Release);
+            fg.join().unwrap();
+            assert!(
+                wait_until(|| db
+                    .snapshot_read()
+                    .unwrap()
+                    .index_entry_count(index_id, generation)
+                    .unwrap()
+                    == 0),
+                "the drop cleanup removes every physical entry"
+            );
+            s.close();
+
+            let t2 = db.write_gate_turns();
+            assert!(
+                t2.last_maintenance_seq > Some(seg1_seq + 1),
+                "the drop continuation re-enters at the tail, after the foreground writer"
+            );
+
+            owned.close().unwrap();
+        }
+    }
+}

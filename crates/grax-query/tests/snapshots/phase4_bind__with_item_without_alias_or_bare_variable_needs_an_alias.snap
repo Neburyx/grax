@@ -1,0 +1,10 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: err
+---
+WithItemNeedsAlias {
+    span: Span {
+        start: 22,
+        end: 31,
+    },
+}

@@ -1,0 +1,7 @@
+error: cannot construct `RetainedTemporaryProduct<i32>` with struct literal syntax due to private fields
+ --> tests/ui/retained_product_private.rs:4:19
+  |
+4 |     let _forged = RetainedTemporaryProduct::<i32> { product: 42 };
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^   ----------- private field
+  |
+  = note: ...and other private field `lease` that was not provided

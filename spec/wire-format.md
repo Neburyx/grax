@@ -1,0 +1,893 @@
+# Grax wire format
+
+> **Version authority:** this document is the Core-P5 baseline. V2-P02 and later may add result or
+> operation shapes only by incrementing `format_version` and updating every supported codec,
+> compatibility fixture, range, migration note, and fail-closed negotiation as required by
+> `plan/v2/04-core-v2-boundary-and-release-gates.md`.
+
+## Value encoding
+
+The grammar in this section is normative. Encoders emit the canonical form; decoders reject
+non-canonical alternatives.
+
+**Envelope.** A non-native value is EXACTLY `{"$grax":"<tag>","v":<payload>}` — precisely two members,
+`$grax` a known tag string, `v` the payload. Decode is STRICT: an object is an envelope iff it has a
+`$grax` member; then it MUST have exactly `{$grax, v}` (reject extra/missing members, a non-string tag,
+an unknown tag, duplicate keys). serde_json's ordinary map decoding accepts duplicate keys with the
+last value winning; this decoder instead rejects them via a checking visitor.
+
+**Native (no envelope), used iff unambiguous:**
+
+- `null`; `true`/`false`.
+- Integer with `|n| ≤ 2^53−1` → JSON number.
+- Finite float that is NOT `-0.0` → JSON number.
+- String → JSON string.
+- **List → ALWAYS a JSON array `[<WireCell>…]`** — every element is encoded recursively as a
+  `WireCell` (so a native element stays plain and a tagged element is an envelope, e.g.
+  `collect(node)` → `[{"$grax":"node",…}, …]`). There is deliberately **no `list` tag**: a JSON array
+  is unambiguously a list, and an array element that is itself an object with a `$grax` member is an
+  envelope by the envelope rule.
+- Map whose keys NONE start with `$grax` → JSON object `{<key>:<WireCell>…}` (values recursive).
+
+**Canonical `<ID>` (NodeId/EdgeId, `u64`).** Decimal string matching `0|[1-9][0-9]*` (no leading `+`/
+`-`, no leading zeros except the single `"0"`), parsed via `u64::from_str` and rejected on overflow.
+`<UUID>` = lowercase 32-hex of the `u128` (no dashes). JS-unsafe `int` tag payload = an `i64` in the
+same canonical decimal shape (allowing a single leading `-`), rejected if it is actually JS-safe.
+
+**Depth counting (exact).** `depth` starts at 0 for the top-level `WireCell`. Entering the elements
+of a list, the values of a map, or the recursive payload of an entity envelope (a node/edge `props`
+map, a path is a leaf) increments `depth` by 1. Scalars (null/bool/number/string/int/f64/bytes) add
+no depth. Decode and encode both reject `depth > 64` with a typed error.
+
+**Tags (exhaustive):**
+
+- `int`: `v` = decimal string of an `i64` whose `|n| > 2^53−1`. Decode: strict `i64::from_str` (reject
+  leading `+`, leading zeros except `"0"`/`"-0"`→ actually `-0` invalid for int, empty, non-digits,
+  overflow). Used ONLY for JS-unsafe ints (a JS-safe int is always native), so an `int` tag whose value
+  is in JS-safe range is a decode error (non-canonical).
+- `f64`: `v` ∈ EXACTLY {`"nan"`,`"inf"`,`"-inf"`,`"-0"`}. `nan`→NaN, `inf`→+∞, `-inf`→−∞, `-0`→`-0.0`
+  (bit-distinct from `+0.0`). No other string accepted. A finite non-`-0.0` float is always native, so an
+  `f64` tag is used ONLY for those four.
+- `bytes`: `v` = STANDARD base64 WITH padding (`base64::engine::general_purpose::STANDARD`). Decode
+  rejects non-canonical (wrong padding, invalid alphabet, trailing bits).
+- `node`: `v` = `{"db":<UUID>, "id":<ID>, "labels":[<name>…], "props":{<name>:<WireCell>…}}`.
+- `edge`: `v` = `{"db":<UUID>, "id":<ID>, "type":<name>, "src":<ID>, "dst":<ID>,
+  "props":{<name>:<WireCell>…}}`.
+- `path`: `v` = `{"db":<UUID>, "nodes":[<ID>…], "edges":[<ID>…]}` (k edges ⇒ k+1 nodes; validate).
+- `map`: the ESCAPE for a user map with ≥1 key starting with `$grax`; `v` = the user map VERBATIM (its
+  keys taken literally on decode, including `$grax`-prefixed ones). A user map with no `$grax` key is
+  native; a user map that is `$grax`-keyed is ALWAYS wrapped in `map`.
+- **`<UUID>`** = lowercase 32-hex string (no dashes) of the `u128` `DatabaseId`. **`<ID>`** (NodeId/
+  EdgeId, `u64`) = decimal string. **`<name>`** (label/type/prop-key) = the RESOLVED string from the
+  `EntityNameResolver`.
+
+**Recursion depth** ≤ **64** enforced on BOTH encode and decode; deeper ⇒ typed error. Base64 decode
+allocates bounded by the input length and the single-value cap.
+
+**Single-value size.** `MAX_VALUE_BYTES` is 1 MiB (`1 << 20`) per encoded `WireCell`. Encode uses a
+byte-counting writer. Decode performs a raw-span preflight before allocating a string, bytes, array,
+or map payload. An over-limit cell is a typed error.
+
+**Request parameters.** Parameters use the same `WireCell` grammar and accept tagged `int`, `f64`,
+`bytes`, list, and map values. Entity tags (`node`, `edge`, and `path`) are rejected because
+`grax_core::Value` has no entity variant.
+
+## Transport-neutral consumer result and failure seam
+
+`grax-wire` is the shared, runtime-free leaf both [`grax-server`](../crates/grax-server/README.md)
+and `grax-cli` consume — no `grax-query`, `grax-server`, or async-runtime dependency
+(`leaf_crate_has_no_query_facade_server_or_runtime_dependency` is the executable guard). See
+[`grax`](../crates/grax/README.md) for the embedded facade this wire contract lets a network
+caller reach the same engine as. Its `consumer` module is the **inward** boundary: it turns an
+already-decoded wire representation into one owned, transport-neutral client result, over entry
+points including `consume_json_response`, `consume_json_ndjson_read`, `consume_proto_terminal`,
+`consume_proto_run`, `consume_json_failure`, `consume_proto_failure`, and — activated by Stage S3a,
+sub-slice S3a-a, Story 6a — `fold_terminal_envelope`, the shared fold both the NDJSON and protobuf
+read-stream consumers reuse for their terminal record.
+
+Every success path produces a `ConsumerOutcome`:
+
+| Variant | Meaning |
+|---|---|
+| `Rows` | A read query's tabular result. |
+| `Write` | A write query's tabular result (distinct from `Rows` — same shape, different lane). |
+| `Ddl` | An asynchronous index-DDL registration. |
+| `Plan` | A completed `EXPLAIN`/`PROFILE` document. |
+| `Committed` | A definitive success acknowledging an already-durably-committed statement whose full detailed result could not be delivered (ADR-037). |
+
+`ConsumerOutcome::Committed` is never presentable as a failure — by construction it is only
+produced for a mutation that has already fully happened.
+
+`consume_json_ndjson_read`/`consume_proto_run`'s read-stream fold returns a `ReadOutcome`, not a bare
+`ConsumerOutcome`, since a read stream's terminal record can end the stream three ways: `Outcome
+{ outcome: ConsumerOutcome::Rows, reason: None, handle, effective_deadline }` (a clean completion),
+`Outcome { outcome, reason: Some(..), handle, effective_deadline }` (an early, non-error completion —
+the accumulated rows are still meaningful, tagged with which of the five reasons ended it), or
+`Failure { failure: ConsumerFailure, handle, effective_deadline }` (a decoded, definitive mid-stream
+error — never `OutcomeUnknown`). `handle`/`effective_deadline` mirror the terminal envelope's own
+optional metadata on EVERY arm, including `Failure` (round-4 review fix: an earlier version dropped
+them on the Error path specifically) — carried through rather than discarded; no live producer emits
+a populated effective deadline or a `Reason`/`Error` terminal as of this stage. Live query producers
+echo the request's populated handle.
+
+Three failure concepts are deliberately kept apart:
+
+| Concept | Meaning | Owner |
+|---|---|---|
+| `ConsumerError` | The decoded input is not a well-formed logical response. | `grax-wire` |
+| `ConsumerFailure` | The server executed and reported a sanitized error. | `grax-wire` |
+| Transport loss | The request's fate is genuinely unknown. | `grax-cli` only |
+
+**Nothing named or behaving like `OutcomeUnknown` exists on the server's production payload path**
+(ADR-049): a truncated or malformed response is "this is not a well-formed response," never "the
+outcome is unknown." A well-formed `ConsumerFailure` is likewise definitive — the server reached a
+decision and reported it. ADR-037 defines `OutcomeUnknown` as a **client-side** (SDK/CLI)
+classification — a client that dispatched a write, then lost the connection before the response
+arrived, cannot know whether the write committed; it is never something this crate or the server
+produces or serializes. `grax-cli`'s `remote_backend` is the real, production classification: it
+constructs `OutcomeUnknown` only when a send/receive genuinely never completes, never from a decoded
+response of any kind.
+
+**Ownership boundary.** `grax-wire` plus `grax-server` own decoding, validation, and the sanitized
+success/failure vocabulary above. `grax-cli` owns everything downstream of a decoded
+`ConsumerOutcome`/`ReadOutcome`/`ConsumerFailure`/`ConsumerError`: transport I/O, the real
+client-side `OutcomeUnknown` classification ADR-037 defines, retries, presentation, and REPL
+behavior.
+
+## Examples
+
+The examples use database UUID `00000000000000000000000000001234`.
+
+### Node
+
+```json
+{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"42","labels":["Person"],"props":{"age":36,"name":"Ada"}}}
+```
+
+### Edge
+
+```json
+{"$grax":"edge","v":{"db":"00000000000000000000000000001234","id":"5","type":"KNOWS","src":"42","dst":"43","props":{"since":2026}}}
+```
+
+### Path
+
+```json
+{"$grax":"path","v":{"db":"00000000000000000000000000001234","nodes":["42","43"],"edges":["5"]}}
+```
+
+### `collect(node)`
+
+A list is still a native JSON array; its node elements are envelopes:
+
+```json
+[{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"42","labels":["Person"],"props":{"name":"Ada"}}},{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"43","labels":["Person"],"props":{"name":"Grace"}}}]
+```
+
+### JS-unsafe integer and lookalike string
+
+These values decode distinctly:
+
+```json
+{"$grax":"int","v":"9007199254740992"}
+```
+
+```json
+"9007199254740992"
+```
+
+### Exceptional floating-point values
+
+Negative zero and NaN are:
+
+```json
+{"$grax":"f64","v":"-0"}
+```
+
+```json
+{"$grax":"f64","v":"nan"}
+```
+
+Positive zero remains the native JSON number `0.0`. Positive and negative infinity use `"inf"` and
+`"-inf"` respectively.
+
+### Bytes
+
+The bytes `[0x00, 0x01, 0x02, 0xff]` use STANDARD padded base64:
+
+```json
+{"$grax":"bytes","v":"AAEC/w=="}
+```
+
+### User map with a reserved-prefix key
+
+The payload keys are literal and round-trip unchanged:
+
+```json
+{"$grax":"map","v":{"$grax-user":"literal","plain":1}}
+```
+
+## Versioning and byte limits
+
+Every request and every response carries a top-level `format_version`; `WireVersion::CURRENT` equals
+2 and defines no compatibility range. A request decoder first reads the raw field without
+materializing the remaining request and returns `UnsupportedVersion` for every unequal value (Stage
+S3a, sub-slice S3a-a, Story 6a). An equal value proceeds to control-field and structural decoding.
+The mandatory query handle is validated immediately after the version check; the optional requested
+deadline is structurally decoded before any parameter is converted. Response decoders perform the
+same client-side check before decoding the response body, so an unsupported response is also
+`UnsupportedVersion`. Response encoders always stamp `WireVersion::CURRENT`.
+
+### Query handle and requested deadline (Stage S3a)
+
+Every query request must supply `query_handle`: the unpadded base64url encoding of exactly 16 bytes
+produced by a cryptographically secure random number generator (128 CSPRNG bits). Receivers validate
+the encoded shape and canonical form but cannot verify the producer's entropy provenance. The
+canonical representation is exactly 22 ASCII characters from
+`A-Z a-z 0-9 - _`; the final sextet's four unused bits must be zero. Missing, null, malformed, or
+noncanonical handles are rejected with `InvalidArgument` before parameter decoding.
+
+`requested_deadline` is optional. Missing or JSON `null` means no caller-supplied duration; an object
+`{"timeout_ms": N}` carries a structural `u64` millisecond request. Zero is structurally valid here
+but the server policy rejects it with `InvalidArgument` before admission. Malformed objects/scalars
+and integers beyond `u64` are request decode failures. Values above the server maximum are clamped
+when the live transport policy is applied; gRPC's `grpc-timeout` metadata remains an equivalent
+transport input.
+
+### HTTP owner cancellation
+
+`POST /query/cancel` accepts the established versioned owner-control body:
+
+```json
+{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}
+```
+
+The handle must be canonical. `control.reserved` remains bounded, permission-ready metadata and
+carries no authority under the V2 loopback/anonymous binding. A first control against an active query
+cancels its registered execution token; a concurrent or later repeat while that entry is still active
+receives the same payload-free acknowledgement:
+
+```json
+{"format_version":2}
+```
+
+Idempotency is effect-only: the token transitions at most once and a repeat cannot rewrite the
+query's terminal outcome. Once the entry is retained, or when the target is forged or not owned by
+the V2 loopback/anonymous owner, the response is the same sanitized `InvalidArgument` error. No
+existence or ownership detail, handle value, or control metadata appears in the response or access
+log.
+
+### Capability advertisement (Stage S3a, sub-slice S3a-d)
+
+The `GET /health` response (and its gRPC `HealthResponse` mirror) carries a `capabilities` field: a
+bounded, open advertisement of `{id, metadata}` entries, where `id` is a bounded stable string (never
+a closed enum) and `metadata` is a small bounded key/value map. Entries are sorted by identifier.
+The live V2 baseline is exactly:
+
+| Identifier | Metadata | Support fact |
+|---|---|---|
+| `cap.v2.buffered_terminal` | `grammar=terminal-envelope` | Buffered results use the canonical terminal envelope. |
+| `cap.v2.deadline_policy` | `policy=server-default-and-maximum` | One server default/maximum deadline policy applies across transports. |
+| `cap.v2.owner_cancel` | `semantics=owner-effect-idempotent` | The owner-cancel operation is effect-idempotent. |
+| `cap.v2.query_handle` | `entropy=128-bit-csprng`, `producer=client`, `server_validation=canonical-form-only` | V2 delegates production to the client under the normative 128-bit CSPRNG rule; the server validates canonical form but does not claim to prove client entropy or the stronger V2-ADR-011 server-side guarantee. |
+| `cap.v2.streaming_terminal` | `grammar=header-rows-terminal` | Streaming results end with the canonical terminal record. |
+| `cap.v2.wire_format` | `version=2` | The wire-version metadata value is exactly 2. |
+
+The encoder emits no Core-P6B/R14 capability entries. R14 may later contribute additive `cap.*` data
+without changing this carrier. Capability output serializes capability metadata and excludes
+statement/parameter/query-handle values, registry contents, configuration values or secrets, and
+operator inventories.
+
+Entry count and per-entry metadata size are bounded by `grax-wire`'s `MAX_CAPABILITY_*` constants.
+`grax-server` additionally caps the canonical JSON and protobuf advertisement encodings at 32 KiB,
+and caps the complete health encoding at that advertisement ceiling plus 1 KiB of fixed-envelope
+allowance. Malformed, duplicate, conflicting, or oversized snapshots fail health with a sanitized
+stable error rather than emitting an ambiguous or oversized success. HTTP `/health` remains exempt
+from the unrelated `HttpConfig::max_response_bytes`; gRPC retains its configured whole-message cap
+as an additional transport backstop.
+
+The HTTP and codec limits are:
+
+| Limit | Owner and default | Enforcement | Typed error | HTTP status |
+|---|---|---|---|---|
+| Whole request body | `grax-server::HttpConfig::max_request_bytes`, 4 MiB | While collecting the body, before any decode | `RequestTooLarge` | 413 |
+| Cell nesting | `grax-wire::MAX_NESTING_DEPTH`, 64 | Encode and structural decode | Request: `NestingTooDeep` → `InvalidArgument` | 400 |
+| Encoded request cell | `grax-wire::MAX_VALUE_BYTES`, 1 MiB | Raw-span preflight before allocating the cell payload | `ValueTooLarge` → `InvalidArgument` | 400 |
+| Encoded response cell | `grax-server::ServerConfig::max_batch_bytes`, 1 MiB by default, also bounded by `MAX_VALUE_BYTES` | Non-allocating `CountingWriter` preflight before the response buffer grows | `ResponseBufferOverflow` | 500 |
+| Buffered response | `grax-server::HttpConfig::max_response_bytes`, 10 MiB | Capped serialization buffer | `ResponseBufferOverflow` | 500 |
+| NDJSON record | `grax-server::ServerConfig::max_batch_bytes`, 1 MiB by default | Capped serialization buffer, including the trailing newline | `ResponseBufferOverflow` | 500 before streaming begins; an already-started stream terminates with a body error |
+
+Limit and validation precedence is fixed:
+
+1. The whole-request byte cap is checked first. An over-cap request is `RequestTooLarge` / 413
+   without attempting JSON or version decoding.
+2. The wire version is checked next. An unsupported version is `UnsupportedVersion` / 400 before
+   structural request decoding.
+3. Request nesting and single-cell raw-span limits are enforced during structural decode.
+   `NestingTooDeep` and `ValueTooLarge` are both `InvalidArgument` / 400 at the server boundary.
+4. Response per-cell and per-record limits are enforced during encode. An oversized response cell
+   or record is `ResponseBufferOverflow` / 500.
+
+Serialized-byte accounting is deliberately separate from queued result memory. Core `RowBatch`
+values waiting in the output channel retain their Slice-15 memory-governor charge. Encoded JSON uses
+the independent capped serialization buffers and the non-allocating cell counter described above.
+There is no additional cumulative counter joining these mechanisms.
+
+## Plan documents
+
+A completed `EXPLAIN` or `PROFILE` success uses the `plan` response body:
+
+```json
+{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Projection","args":[{"name":"distinct","value":"false"}],"children":[{"id":1,"name":"LabelScan","args":[],"children":[]}]}]}}}
+```
+
+The exact plan types are:
+
+```text
+WirePlanDocument {
+  segments: [WirePlanNode, ...]
+}
+
+WirePlanNode {
+  id: u64,
+  name: string,
+  args: [WirePlanArg, ...],
+  children: [WirePlanNode, ...],
+  profile: WirePlanProfile  // optional; member omitted when absent
+}
+
+WirePlanArg {
+  name: string,
+  value: string
+}
+
+WirePlanProfile {
+  rows: u64,
+  work: u64,
+  time_coarse: string
+}
+```
+
+`segments`, `args`, and `children` retain their source order. There is no synthetic root. `id` is a
+JSON unsigned integer. The child tree uses the same maximum recursive depth of 64; a deeper plan is
+`NestingTooDeep`.
+
+An EXPLAIN node has no `profile` member. It is omitted, never encoded as `"profile":null`. Every
+operator in a completed or partial PROFILE carries one complete `profile` block, including operators
+whose counters are all zero. `rows` and `work` are JSON `u64` integers. `time_coarse` is the canonical
+decimal string for the core `Duration`'s **total nanoseconds** (`u128`), with no sign, exponent,
+fraction, unit suffix, or leading zeroes except the single value `"0"`. The string representation
+avoids `i64` overflow and `f64` precision loss.
+
+A profiled plan example is:
+
+```json
+{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Create","args":[],"children":[{"id":1,"name":"Unit","args":[],"children":[],"profile":{"rows":1,"work":0,"time_coarse":"458"}}],"profile":{"rows":1,"work":0,"time_coarse":"294750"}}]}}}
+```
+
+If delivery of a plan fails, commit truth is determined by the execution lane. A writer-lane plan
+from an already-committed PROFILE mutation may fall back to
+`{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}`. A read-lane EXPLAIN or read-PROFILE has no
+mutation to acknowledge, so the same conversion or encoding failure is returned as its typed error,
+never as `committed`.
+
+## Admin index endpoints (Slice 18.1)
+
+`POST /indexes` and `DELETE /indexes` are convenience wrappers over query-language index DDL, and
+`GET /index-jobs/{id}` reports one index job's durable status.
+
+### `POST`/`DELETE /indexes` request
+
+Both take the same top-level, version-stamped request body:
+
+```json
+{"label":"Person","property":"name","format_version":2}
+```
+
+```text
+WireIndexDdlRequest {
+  label: string,
+  property: string,
+  format_version: WireVersion
+}
+```
+
+`format_version` is validated before the fields are used: an unsupported version is
+`UnsupportedVersion` / 400. The server then validates each of `label` and `property` as EXACTLY ONE
+non-reserved identifier under the query lexer's grammar — non-empty, `[A-Za-z_][A-Za-z0-9_]*`, with
+no leading/trailing/embedded whitespace or punctuation, and absent from the complete case-insensitive
+reserved-word table (which INCLUDES the literal-producing `TRUE`/`FALSE`/`NULL`). A malformed or
+reserved field is `InvalidArgument` / 400 (a structured-field validation error — distinct from the
+`/query` statement path's `SyntaxError`). A well-formed request synthesizes a rigid
+`CREATE INDEX ON :Label(property)` / `DROP INDEX ON :Label(property)` and drives it through the same
+shared writer-lane primitive `/query` DDL uses, so a well-formed input's durable registration is
+identical to the statement path's.
+
+### `POST`/`DELETE /indexes` response
+
+On success the wrapper returns **`202 Accepted`** with the `Ddl` response body (the same shape a
+`/query` DDL returns, only with a 202 rather than 200 status):
+
+```json
+{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":0,"index_id":0,"generation":0,"state":"building"}}
+```
+
+If the operation durably commits but its detailed `Ddl` body cannot be encoded within
+`max_response_bytes`, the response degrades to **`200 OK`** with the payload-free `Committed`
+acknowledgement (`{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"committed"}}`) — never a client error
+(ADR-037). Duplicate create → `IndexAlreadyExists` / 409; absent drop → `IndexNotFound` / 404.
+
+### `GET /index-jobs/{id}` response
+
+A top-level, version-stamped `WireIndexJob`:
+
+```json
+{"format_version":2,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}
+```
+
+```text
+WireIndexJob {
+  format_version: WireVersion,
+  job_id: u32,
+  kind: "create" | "drop",
+  index_id: u32,
+  generation: u32,
+  label: string,
+  property: string,
+  state: "building" | "online" | "failed" | "cancelled" | "dropping" | "removed",
+  error: string,       // optional; member omitted when absent (never null)
+  progress: string     // optional; member omitted when absent (never null)
+}
+```
+
+`format_version` is validated on decode (client-side reject of an unsupported version). `kind` and
+`state` are lowercase enums. `error` is present only for a `failed` job. `progress` is a **lossless
+decimal string** of the job's `u64` progress (never a bare JSON number, so no client loses precision
+across the JS-unsafe `2^53` boundary), mirroring `WirePlanProfile.time_coarse`. Its meaning is
+**kind-dependent**:
+
+- **create**: the last-scanned `NodeId` label-scan watermark — set for EVERY label-scanned node
+  BEFORE the property-presence check, so a label whose nodes all lack the indexed property still
+  reports `Some(last_scanned_node)`, not `None` (the watermark can exceed `2^53`);
+- **drop**: the count of `prop_index` entries removed so far;
+- `None` (member omitted) **only** before any progress is recorded — no label node has been scanned
+  (including an empty label set), or the job is a freshly registered `Building`/`Dropping` job.
+
+`GET /index-jobs/{id}`: an unknown or pruned id → `IndexJobNotFound` / 404; a malformed (non-`u32`)
+`{id}` path segment → `InvalidArgument` / 400.
+
+### Admin byte limits and error statuses
+
+The admin request body is bounded by `HttpConfig::max_request_bytes` (`RequestTooLarge` / 413 before
+any decode); each success response is encoded under `HttpConfig::max_response_bytes` (`GET`
+overflow → `ResponseBufferOverflow` / 500, `POST`/`DELETE` overflow → 200 `Committed` per ADR-037).
+Governed-read failures map through storage's authoritative code: snapshot exhaustion → `Busy` / 429,
+`CodecError` / 500, `Corruption` / 500, `IoError` / 500; governor exhaustion → `ResourceLimit` / 503;
+the admission channel-slot multiplication overflow → `ArithmeticOverflow` / 500; a caught admin-read
+panic → `InternalError` / 500. Admin ERROR envelopes are bounded by construction (`message` is only
+the allowlisted `code.public_message()`, `partial_plan` is always unset — `MAX_ADMIN_ERROR_BYTES`),
+so they need no runtime cap.
+
+## Admin enumeration endpoints (Slice 18.2)
+
+`GET /indexes` and `GET /schema` are read-only enumerations served over ONE governed, counted
+snapshot each (never scanning `prop_index`), with the same correlation (`x-request-id` + one access
+event) and byte limits as the other admin routes.
+
+### `GET /indexes` response
+
+A top-level, version-stamped `WireIndexList` of every CURRENT logical index mapping — a `DROP INDEX`
+withdraws its mapping, so a dropped generation is absent here even though its terminal job persists in
+`GET /index-jobs/{id}` — in ascending `(label_id, prop_id)` order (the durable
+`index_by_definition` key is `label` big-endian then `prop` big-endian, so raw key order IS ascending
+id order). No entry/distinct counts.
+
+```json
+{"format_version":2,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}
+```
+
+```text
+WireIndexList {
+  format_version: WireVersion,
+  indexes: [WireIndexDescriptor, ...]   // ascending (label_id, prop_id)
+}
+
+WireIndexDescriptor {              // nested — carries NO format_version
+  label: string,
+  property: string,
+  index_id: u32,
+  generation: u32,
+  state: "building" | "online" | "failed" | "dropping"
+}
+```
+
+`state` is the index GENERATION's lifecycle state (`WireIndexState`), distinct from the job-lifecycle
+`WireIndexJobState`: it has no `removed`/`cancelled` (those are job states, surfaced via
+`GET /index-jobs`). Only the top-level `WireIndexList` carries+validates `format_version`; the nested
+`WireIndexDescriptor` does not.
+
+### `GET /schema` response
+
+A top-level, version-stamped `WireSchemaResponse`: every interned node-label, relationship-type, and
+property-key NAME, each in ascending dictionary-id order (membership = every interned name;
+interning is permanent, so a name persists even after its last use or a dropped index). No embedded
+indexes and no counts.
+
+```json
+{"format_version":2,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}
+```
+
+```text
+WireSchemaResponse {
+  format_version: WireVersion,
+  labels: [string, ...],              // ascending label dictionary-id order
+  relationship_types: [string, ...],  // ascending reltype dictionary-id order
+  property_keys: [string, ...]        // ascending propkey dictionary-id order
+}
+```
+
+### Enumeration byte limits and error statuses
+
+Each response is encoded under `HttpConfig::max_response_bytes`; an oversize list/schema →
+`ResponseBufferOverflow` / 500. Governed-read failures map exactly as for `GET /index-jobs/{id}`
+above: snapshot exhaustion → `Busy` / 429; `CodecError` / `Corruption` / `IoError` → 500; governor
+exhaustion (reserve-before-grow refusal) → `ResourceLimit` / 503; admission overflow →
+`ArithmeticOverflow` / 500; a caught panic → `InternalError` / 500. The enumeration is bounded only by
+the governor (`O(#current mappings)` + `O(#interned names)`), never by a wire constant, and never
+scans `prop_index`.
+
+## Error responses
+
+Every ordinary error response has `format_version`, `code`, and `message`:
+
+```json
+{"format_version":2,"code":"SYNTAX_ERROR","message":"The statement is not valid."}
+```
+
+`message` is exactly the sanitized `grax_core::ErrorCode::public_message()` text. Raw internal error
+text, statement text, parameters, paths, and debug output are not included. `code` is a wire-owned
+enum with an individually pinned spelling:
+
+| Core `ErrorCode` | Wire `code` |
+|---|---|
+| `SyntaxError` | `SYNTAX_ERROR` |
+| `UnsupportedStatement` | `UNSUPPORTED_STATEMENT` |
+| `UnsupportedVersion` | `UNSUPPORTED_VERSION` |
+| `ResourceLimit` | `RESOURCE_LIMIT` |
+| `UndefinedVariable` | `UNDEFINED_VARIABLE` |
+| `UnknownFunction` | `UNKNOWN_FUNCTION` |
+| `InvalidQuery` | `INVALID_QUERY` |
+| `UnknownParameter` | `UNKNOWN_PARAMETER` |
+| `InvalidArgument` | `INVALID_ARGUMENT` |
+| `TypeError` | `TYPE_ERROR` |
+| `DdlRequiresAutoCommit` | `DDL_REQUIRES_AUTO_COMMIT` |
+| `RequestTooLarge` | `REQUEST_TOO_LARGE` |
+| `WriteTooLarge` | `WRITE_TOO_LARGE` |
+| `ArithmeticOverflow` | `ARITHMETIC_OVERFLOW` |
+| `CapacityError` | `CAPACITY_ERROR` |
+| `Cancelled` | `CANCELLED` |
+| `DeadlineExceeded` | `DEADLINE_EXCEEDED` |
+| `Busy` | `BUSY` |
+| `DatabaseBusy` | `DATABASE_BUSY` |
+| `SchedulerAlreadyRunning` | `SCHEDULER_ALREADY_RUNNING` |
+| `SchedulerPanicked` | `SCHEDULER_PANICKED` |
+| `AlreadyServing` | `ALREADY_SERVING` |
+| `InvalidConfiguration` | `INVALID_CONFIGURATION` |
+| `UnsupportedFile` | `UNSUPPORTED_FILE` |
+| `MigrationRequired` | `MIGRATION_REQUIRED` |
+| `IoError` | `IO_ERROR` |
+| `CodecError` | `CODEC_ERROR` |
+| `Corruption` | `CORRUPTION` |
+| `NodeNotFound` | `NODE_NOT_FOUND` |
+| `EdgeNotFound` | `EDGE_NOT_FOUND` |
+| `MissingEndpoint` | `MISSING_ENDPOINT` |
+| `NodeHasEdges` | `NODE_HAS_EDGES` |
+| `IndexEncodingError` | `INDEX_ENCODING_ERROR` |
+| `IndexAlreadyExists` | `INDEX_ALREADY_EXISTS` |
+| `IndexNotFound` | `INDEX_NOT_FOUND` |
+| `IndexJobNotFound` | `INDEX_JOB_NOT_FOUND` |
+| `InternalError` | `INTERNAL_ERROR` |
+| `ResponseBufferOverflow` | `RESPONSE_BUFFER_OVERFLOW` |
+| `SchedulerStopped` | `SCHEDULER_STOPPED` |
+
+The mapping is one-to-one and exhaustive in both directions. Adding a core variant requires adding
+and pinning its wire spelling before the wire crate compiles.
+
+ADR-064 partial PROFILE failures add `partial_plan` with the exact `WirePlanDocument` shape, **when
+that document is representable**. A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather
+than emitted — on both transports — because the failure's `code` and sanitized `message` are its
+definitive content while the partial plan is optional detail that is never a result by itself.
+Emitting an over-deep document would instead make the whole failure undecodable. A client therefore
+treats an absent `partial_plan` as "no annotated plan is available", never as a different failure:
+
+```json
+{"format_version":2,"code":"RESOURCE_LIMIT","message":"The operation exceeded a configured resource limit.","partial_plan":{"segments":[{"id":0,"name":"Projection","args":[],"children":[],"profile":{"rows":2,"work":3,"time_coarse":"17000"}}]}}
+```
+
+For every failure without a partial PROFILE, the `partial_plan` member is omitted entirely; it is
+never `null`. The last-resort body used only if the normal error response itself cannot be encoded is
+exactly:
+
+```json
+{"format_version":2,"code":"INTERNAL_ERROR","message":"An internal error occurred."}
+```
+
+It has no `partial_plan` member.
+
+## gRPC protobuf format (`grax.v1`, Slice 19)
+
+The gRPC surface (`crates/grax-server/proto/grax.proto`, package `grax.v1`, service `Grax`) is an
+ALTERNATE encoding of the same logical model as the JSON format above — HTTP/protobuf parity is
+asserted over decoded `WireCell`/`WirePlanDocument` values, never over serialized bytes. The Rust
+message/enum types are hand-authored in `grax_wire::proto`; `grax-server/build.rs` generates only the
+tonic server service and `extern_path`-maps `.grax.v1` onto those types. This section is normative for
+the protobuf shapes, the `Value` oneof rules, the `Run` stream state machine, and versioning/limits.
+
+### Service surface
+
+```proto
+service Grax {
+  rpc Run(RunRequest) returns (stream RowBatch);   // read streams; non-read is one terminal batch
+  rpc Schema(AdminRequest) returns (SchemaResponse);
+  rpc Health(AdminRequest) returns (HealthResponse);
+  rpc Cancel(CancelRequest) returns (CancelResponse);
+}
+```
+
+Exactly four RPCs exist. `Cancel` is owner control over the same logical operation and registry as
+`POST /query/cancel`; it is not DDL. DDL remains a statement sent only to `Run`, and there are no
+Begin/Commit/Rollback, index-admin, or index-job RPCs.
+`grpc_surface_is_run_schema_health_only` proves this from the compiled `FileDescriptorSet`.
+
+### `Value` oneof representation rules
+
+`Value` is a `oneof kind` with exactly one case set (a missing case is a typed rejection). Field
+numbers are stable:
+
+| # | case | logical `WireCell` |
+|---|---|---|
+| 1 | `NullValue null_value` | `Null` |
+| 2 | `bool bool_value` | `Bool` |
+| 3 | `int64 int_value` | `Int` |
+| 4 | `double double_value` | `Float` |
+| 5 | `string string_value` | `Str` |
+| 6 | `bytes bytes_value` | `Bytes` |
+| 7 | `ListValue list_value` | `List` |
+| 8 | `MapValue map_value` | `Map` |
+| 9 | `Node node` | `Node` |
+| 10 | `Edge edge` | `Edge` |
+| 11 | `Path path` | `Path` |
+
+- `int64` preserves every `i64` natively (no JS-safe-integer restriction and no tagged-string escape
+  — a JS-unsafe integer that the JSON format tags as `{"$grax":"int","v":"..."}` is a plain `int_value`
+  here).
+- `double` preserves the full IEEE-754 bit pattern, including `NaN` payloads, `±inf`, and `-0.0` — the
+  values the JSON format must spell as `{"$grax":"f64","v":"nan|inf|-inf|-0"}`.
+- `bytes` is raw bytes, never base64.
+- Maps and parameters are `repeated` entries (`MapValue.entries` / `RunRequest.parameters`), NOT
+  protobuf `map` fields, so duplicate keys/names are detected and rejected before conversion.
+  Canonical encoders emit ascending `BTreeMap` key order. A `$grax`-prefixed map key needs no escaping
+  (protobuf has no sentinel).
+- A graph entity's database UUID (`Node.db`/`Edge.db`/`Path.db`) is exactly 16 network-order
+  (big-endian) bytes; node/edge ids and endpoints are `uint64`. A `Path` decode verifies
+  `edges.len() + 1 == nodes.len()`.
+- `PlanProfile.time_coarse` is a canonical decimal total-nanoseconds string (identical grammar to the
+  JSON plan document), because the core duration can exceed a `uint64` of nanoseconds.
+- `ErrorCode` occupies explicit stable nonzero values `1..=39` (declaration order mirrors
+  `grax_core::ErrorCode`); `ERROR_CODE_UNSPECIFIED = 0` is never emitted and is rejected on decode.
+  Every other enum (`ExecutionMode`, `IndexJobState`, `ServiceState`) likewise reserves `0` for
+  `_UNSPECIFIED` and rejects it.
+
+### `Run` stream state machine
+
+A `RowBatch` carries `uint32 format_version`, an optional top-level query handle, and a `oneof body`.
+Read messages leave the top-level handle absent and carry the mandatory echoed identity in the final
+`TerminalEnvelope`; non-read terminal batches carry it in the top-level field because their body
+variants have no nested terminal envelope. A read produces (Stage S3a, sub-slice S3a-a, Story 6a —
+V2 activates this; V1 used a fixed `RunComplete{rows_returned}` in the same position):
+
+```
+RunHeader{columns}  →  Rows{rows}*  (zero or more, each bounded)  →  TerminalEnvelope{body}
+```
+
+exactly one `header`, zero or more `rows`, then exactly one `terminal`. The terminal's `body` is
+exactly one of `TerminalStats` (a clean completion), `TerminalError{code, message}` (a sanitized
+mid-stream failure — a decoded error terminal is a definitive failure, never treated as a partial
+success), or `TerminalReasonBody{reason, stats}` (an early, non-error completion tagged with one of
+five reasons: deadline, cancellation, disconnect, administrative termination, or commit-critical
+completion). As of this stage no producer emits `TerminalError`/`TerminalReasonBody` yet — every
+live read still completes with `TerminalStats` — but the consumer accepts all three shapes, rejecting
+only the grammar violations (empty stream, missing terminal, duplicate terminal, a record after the
+terminal). EVERY emitted read message —
+the `header`, each `rows`, and the `terminal` — is measured with `encoded_len` and bounded (Slice
+19.2): one engine batch is split across as many `rows` messages as needed so every emitted message's
+encoded length stays within `min(GrpcConfig.max_response_message_bytes, service max batch bytes)`; a
+message that cannot fit (e.g. a long column alias in the `header`) is a `ResponseBufferOverflow` Status,
+never an oversized frame. The stream retains the current engine batch (and its governor reservation) until all of its
+rows have been converted and yielded, releasing on the next poll or on drop (ADR-058); it holds at most
+one engine batch plus one bounded message and adds **no** extra adapter queue — it rides HTTP/2 flow
+control plus the existing bounded engine channel. If a single row cannot fit its own bounded message,
+the stream ends with a `ResponseBufferOverflow` Status. A slow consumer stalls downstream polling; the
+already-bounded engine channel then applies the existing slow-client timeout/reclamation. Client
+disconnect (body drop) drops the stream, which drops the read handle, cancels the producer, and
+releases its snapshot/permit/reservations. The effective normalized request deadline (from HTTP input,
+gRPC metadata/protobuf input, or server default) bounds BOTH the wait for
+an execution permit (a read still QUEUED behind saturated permits) and the first-columns wait: an
+expiry in either stage yields `DeadlineExceeded` and reclaims admission (the wait is cancelled; a
+still-running background producer retains its admission until it actually finishes). An expiry during
+streaming ends the stream with `DeadlineExceeded`.
+
+A non-read result is exactly one terminal `RowBatch` carrying the echoed query handle plus
+`write_result`, `ddl_result`, `plan`, or `committed`, bounded by
+`GrpcConfig.max_response_message_bytes`. A committed mutation (Write/DDL, or a
+write-lane PROFILE) whose detailed result cannot be converted or encoded returns `committed` (ADR-037
+commit-truthfulness), never an error implying rollback; an **uncommitted** EXPLAIN / read-lane PROFILE
+whose plan cannot be converted or encoded is a Status (it did not commit). Any error is a
+`tonic::Status` (see below) — never a clean EOF or a partially populated success message.
+
+### Errors
+
+A typed Grax failure is a `tonic::Status` whose gRPC `Code` comes only from the independent,
+wildcard-free `grpc_code_for` mapping, whose message is exactly `ErrorCode::public_message()`, and
+whose details carry a prost-encoded `ErrorDetail{format_version, code (stable nonzero ErrorCode),
+message (same sanitized text), partial_plan?}`; the `x-request-id` correlation id is in the metadata.
+No raw `Display`/`Debug`, statement, parameter, path, storage message, or panic payload is ever
+returned. The settled `ErrorCode` → gRPC `Code` table (independent of the HTTP status table):
+
+| ErrorCode | gRPC Code | | ErrorCode | gRPC Code |
+|---|---|---|---|---|
+| SyntaxError | InvalidArgument | | IoError | Unavailable |
+| UnsupportedStatement | Unimplemented | | CodecError | DataLoss |
+| UnsupportedVersion | FailedPrecondition | | Corruption | DataLoss |
+| ResourceLimit | ResourceExhausted | | NodeNotFound | NotFound |
+| UndefinedVariable | InvalidArgument | | EdgeNotFound | NotFound |
+| UnknownFunction | Unimplemented | | MissingEndpoint | NotFound |
+| InvalidQuery | InvalidArgument | | NodeHasEdges | FailedPrecondition |
+| UnknownParameter | InvalidArgument | | IndexEncodingError | InvalidArgument |
+| InvalidArgument | InvalidArgument | | IndexAlreadyExists | AlreadyExists |
+| TypeError | InvalidArgument | | IndexNotFound | NotFound |
+| DdlRequiresAutoCommit | FailedPrecondition | | IndexJobNotFound | NotFound |
+| RequestTooLarge | ResourceExhausted | | InternalError | Internal |
+| WriteTooLarge | ResourceExhausted | | ResponseBufferOverflow | ResourceExhausted |
+| ArithmeticOverflow | OutOfRange | | SchedulerAlreadyRunning | FailedPrecondition |
+| CapacityError | ResourceExhausted | | SchedulerPanicked | Internal |
+| Cancelled | Cancelled | | AlreadyServing | FailedPrecondition |
+| DeadlineExceeded | DeadlineExceeded | | InvalidConfiguration | FailedPrecondition |
+| Busy | ResourceExhausted | | UnsupportedFile | FailedPrecondition |
+| DatabaseBusy | Unavailable | | MigrationRequired | FailedPrecondition |
+| SchedulerStopped | FailedPrecondition | | | |
+
+Semantic separations are deliberate: `Busy` (ResourceExhausted) vs `DatabaseBusy` (Unavailable);
+`Cancelled` (Cancelled) vs `DeadlineExceeded` (DeadlineExceeded); corruption/codec (DataLoss) vs
+transient I/O (Unavailable); arithmetic overflow (OutOfRange) not generic Internal.
+
+### Versioning and limits (protobuf)
+
+`format_version` is required on `RunRequest`, `AdminRequest`, `CancelRequest`, every `RowBatch`, every
+unary response, and every `ErrorDetail`; only `WIRE_VERSION` (`2`) is accepted. For `Run`, the adapter validates
+`grpc-timeout` grammar, format version, the mandatory canonical query handle, an explicit-zero
+deadline check, mode and parameters (missing oneof / duplicate key / nesting / value size / entity
+parameter), then shared deadline normalization, all before execution or admission. Positive
+sub-millisecond `grpc-timeout` values round
+up to one canonical millisecond; when metadata and `RunRequest.requested_deadline` are both present,
+their minimum enters the server's 300-second maximum clamp. With neither present, the effective
+default is 30 seconds. The protobuf limits mirror the JSON ones: a logical cell is bounded
+by `MAX_VALUE_BYTES` (1 MiB) and `MAX_NESTING_DEPTH` (64), and the default whole-request cap is 4 MiB
+(`GrpcConfig.max_request_bytes`, the same default as HTTP). The response-message cap
+(`GrpcConfig.max_response_message_bytes`, default 10 MiB) bounds every unary response
+(`SchemaResponse`/`HealthResponse` measured with `encoded_len`; fixed-shape `CancelResponse` is
+smaller than the enforced minimum response floor) and every terminal `RowBatch`; the effective cap
+for every streamed read message (`header`/`rows`/`terminal`) is the
+smaller of it and the service's per-batch byte cap. In ADDITION to the whole-message cap, EVERY emitted
+response cell — each streamed `Run` row cell AND each terminal tabular `WriteResult` cell — is validated
+per-cell exactly like the HTTP response path (`wire_cell_to_checked_value`): its structure/path/nesting
+via `WireCell::validate` (`MAX_NESTING_DEPTH` = 64) and its PROTOBUF-encoded size against `MAX_VALUE_BYTES`
+(1 MiB). So a single over-`MAX_VALUE_BYTES` or over-`MAX_NESTING_DEPTH` cell is rejected even when the
+whole-message cap is larger than 1 MiB — an UNCOMMITTED read whose cell over-nests/overflows is a Status
+(`ResourceExhausted`/`InvalidArgument`, never a clean or partial stream), while a COMMITTED write whose
+detailed rows overflow falls back to `Committed` (ADR-037), never a false error. `GrpcConfig` is
+validated so the cap can always encode the minimal versioned `committed`
+`RowBatch` (the commit-truthful fallback floor). A `grpc-timeout` deadline uses the standard bounded
+grammar — a POSITIVE integer of 1..=8 digits and one unit `H|M|S|m|u|n`, with checked seconds
+multiplication so a value whose nanoseconds overflow `u64` but whose seconds fit a `Duration` (e.g.
+`99999999H`) is accepted; a zero magnitude, >8 digits, or any other malformed value is
+`InvalidArgument` before execution. An ALREADY-EXPIRED `Run`/`Schema`/`Health`/`Cancel` deadline is
+rejected (`DeadlineExceeded`) BEFORE any admission/snapshot/`Header`/admin task/control effect (an
+explicit pre-check, since a timer would otherwise let an immediately-ready first event win). A write's deadline is passed into the
+writer lane (never wrapped by an adapter or transport timer): the lane decides the pre-commit deadline
+and an in-progress fsync is never interrupted or falsely reported as rolled back. To keep this true on
+the real listener — where tonic's transport wraps the service with a `GrpcTimeout` that races the
+CLIENT `grpc-timeout` against the response future and drops it on expiry — the adapter DEFERS all
+execution to the `Run` response body: `run` returns its response in a single poll without awaiting
+execution, so the response future is never `Pending` for `GrpcTimeout` to race, and the write's commit
+runs during body streaming with the writer lane as the sole pre-commit deadline enforcer. Because HTTP
+and protobuf measure their own serialized bytes, exact byte counts are NOT required to match — only the
+defaults, logical cell/depth constraints, stable error semantics, and bounded behavior are identical.
+
+### Request-size preflight and correlation (Slice 19.3)
+
+The generated `GraxServer<GrpcAdapter>` is wrapped by one outer Tower service, `GrpcService`
+(`GrpcAdapter::into_service()`), which is the exact service both the in-process harness and the
+`serve_grpc` listener drive. Per request, BEFORE any protobuf decode, it:
+
+1. mints one server-owned `x-request-id` (from the shared `ExecutionService`) and injects it into the
+   request metadata, REPLACING any client-supplied value, so the handler and the query/writer-outcome
+   logs all join on the id the server controls;
+2. runs the **5-byte unary-envelope preflight** as a TRUE streaming peek: it polls only enough leading
+   (possibly fragmented) frames to read the standard uncompressed gRPC message envelope (a 1-byte
+   compression flag + a 4-byte big-endian length), and STOPS the instant those 5 bytes are in hand — it
+   never fully collects the body, and it never deep-copies request payload into the peek buffer (each
+   received chunk is retained as the original refcounted `Bytes`; only the 4-byte length prefix is read,
+   via a stack copy of at most 5 bytes). If the declared message length exceeds
+   `GrpcConfig.max_request_bytes`, a rich `RequestTooLarge` `Status` (gRPC `ResourceExhausted`) is
+   returned IMMEDIATELY, before any further frame is polled and without ever materializing the over-cap
+   body (so a later pending/error frame is never awaited, and the error precedence is
+   `RequestTooLarge`-wins). Otherwise the retained leading chunk(s) are REPLAYED BY REFERENCE ahead of
+   the remainder of the original body stream to the codec (a `PrefixedBody` wrapper), which is streamed
+   lazily — the codec's own maximum-decoding-message-size (set from the same cap) bounds the actual
+   message size as defense-in-depth beneath the preflight;
+3. attaches the `x-request-id` to the initial response metadata even on codec-level failures, and emits
+   exactly one sanitized `grax_server::access` event for a malformed request that never reached a
+   handler (no statement or parameter values, ADR-038). A request that DOES reach a handler is logged by
+   the adapter (or, for a streaming `Run`, by its RAII stream guard on drop), so exactly one access
+   event fires per request across every path.
+
+A malformed request (truncated envelope, a declared length over the available bytes, an invalid
+protobuf body, a missing value oneof, an unknown/unspecified execution mode, duplicate parameters, or an
+unsupported `format_version`) is always a sanitized non-OK `Status`, produces no mutation, and does not
+poison the service — the next valid request on the same service succeeds.
+
+### Listener (`serve_grpc`, Slice 19.3)
+
+`serve_grpc(Arc<ExecutionService>, GrpcConfig)` mirrors the HTTP `serve_http` listener: it takes an
+ALREADY-started service (it never calls `ExecutionService::start`; a source-scan gate enforces this),
+validates before binding via `bind_grpc_listener` (an un-acknowledged non-loopback address, or a byte
+cap below its floor, is `GrpcListenerError::InvalidConfiguration` with no socket ever opened), and
+defaults to loopback (`GrpcConfig.bind_addr = 127.0.0.1:0`). A non-loopback bind requires an explicit
+`allow_insecure_remote = true` acknowledgement (there is no auth/TLS yet) and emits exactly one prominent
+`tracing::warn!` after binding. It binds a `tokio::net::TcpListener`, wraps it with
+`TcpListenerStream`, and drives the single generated service through
+`tonic::transport::Server::serve_with_incoming` on the CALLER's runtime — `serve_with_incoming` spawns
+per-connection protocol tasks with `tokio::spawn` and never constructs a runtime or thread pool, so the
+listener runs on a current-thread runtime with `rt-multi-thread` forbidden everywhere.
+
+This acknowledgement is a Core-P5 development/security-test escape hatch only. The V2-P05 release
+gate rejects the configuration; a permissive binary carries the release-disabled marker and its
+readiness encoder omits readiness.
+
+## Logical JSON/protobuf parity
+
+JSON and protobuf decode the same consumer seam (above) to logically equivalent results. Parity
+is defined over:
+
+- decoded `WireCell` values (the same value graph, not the same bytes) — subject to JSON's own
+  documented float round-trip caveat below;
+- resolved entity names and database identity;
+- plan structure (`WirePlanDocument`'s segment/child/argument order);
+- outcome kind (which `ConsumerOutcome` variant a success decodes to);
+- a sanitized failure's exact fields (`ConsumerFailure`'s `code`, `message`, and `partial_plan`);
+  and
+- a stable, transport-independent lower error code.
+
+This is exactly what `wire_parity_embedded_json_protobuf` and `wire_error_code_parity_http_grpc`
+(both in `crates/grax-wire/tests/phase5_prop.rs`) assert — **not** by comparing a JSON-decoded
+result directly against a protobuf-decoded result, but by independently checking each against the
+same third, independently generated expected value. `wire_error_code_parity_http_grpc` holds both
+to plain exact equality (`ConsumerFailure`'s fields carry no float). `wire_parity_embedded_json_protobuf`
+holds protobuf to fully bit-exact equality (protobuf's `double` field is a raw IEEE-754 write with
+no imprecision), but holds JSON to a float-round-trip-*aware* equality — `serde_json`'s own
+documented parsing behavior can decode a finite float to its adjacent representable value. Parity
+therefore holds exactly for entity names, plan structure, outcome kind, and failure fields, and
+holds for `WireCell` float values up to that one documented, bounded JSON round-trip caveat — not
+as an unqualified bit-for-bit guarantee across transports.
+
+**Explicitly excluded from parity** — these differ by design, not by defect:
+
+- raw bytes (JSON and protobuf never produce byte-identical wire output);
+- encoding-specific integer/float/bytes representation (see "Value encoding" above);
+- serialized byte counts (see "Versioning and byte limits");
+- HTTP status code versus gRPC `Status` code **class** (see "Error responses" and the gRPC
+  section above — both map from the same lower error code, but the HTTP/gRPC status taxonomies
+  themselves are not required to be numerically identical); and
+- framing (buffered JSON, NDJSON, and the protobuf `Run` stream each frame differently — see
+  "Examples" and the gRPC section above).

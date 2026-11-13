@@ -1,0 +1,35 @@
+[package]
+name = "grax-query"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax query engine: lexer, parser, AST, planner, executor (P4)."
+
+[dependencies]
+grax-core.workspace = true
+grax-traverse.workspace = true
+grax-index.workspace = true
+grax-topology.workspace = true
+grax-storage.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true
+grax-testkit.workspace = true
+grax-traverse = { workspace = true, features = ["control-test"] }
+# Phase R Slice 6 sub-slice 6b: unifies the `fault-injection` feature on for this crate's own test
+# targets (`phase6d_slice1.rs` and `phase5_statement.rs`, both converted onto the neutral `FaultPlan`
+# seam) under a `--workspace` build -- mirrors this same file's own `grax-traverse`/`control-test`
+# self-reference and `grax/Cargo.toml`'s identical treatment.
+grax-storage = { workspace = true, features = ["fault-injection"] }
+tracing-subscriber.workspace = true
+# Phase R Slice 6 sub-slice 6b: retained dev-only, never a production dependency, exclusively for
+# `phase5_statement.rs`'s unrelated raw `TableDefinition`/`redb::Database::open` DDL-cardinality
+# diagnostic (out of Slice 6 scope). Its prior reason -- `phase5_statement.rs`'s own
+# `redb::StorageBackend` commit-failure seam (`CommitFailBackend05f4`) -- was removed by FI-04's
+# conversion onto the neutral `FaultPlan` seam in this pass; no fault-seam use of `redb` remains
+# anywhere in this crate.
+redb.workspace = true

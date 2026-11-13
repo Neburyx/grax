@@ -1,0 +1,7 @@
+---
+source: crates/grax-cli/tests/phase6_snap.rs
+expression: stdout
+---
+Projection[0](distinct=false, items=[ReturnItem { expr: Expr { kind: Variable("a"), span: Span { start: 54, end: 55 } }, alias: None, span: Span { start: 54, end: 55 } }, ReturnItem { expr: Expr { kind: Variable("r"), span: Span { start: 57, end: 58 } }, alias: None, span: Span { start: 57, end: 58 } }])
+  Expand[1](from=Slot(0), to=Slot(2), edge=Some(Slot(1)), rel_type=Known(RelTypeId(0)), direction=Outgoing, edge_prop_filters=[], edge_pushed_where=[], to_labels=[LabelId(0)], to_prop_filters=[], to_pushed_where=[])
+    LabelScan[2](slot=Slot(0), label=LabelId(0), residual_labels=[], prop_filters=[], pushed_where=[])

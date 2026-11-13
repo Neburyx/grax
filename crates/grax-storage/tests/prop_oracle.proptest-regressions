@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9ceb5b64f0fe277580770d952cbfe436d8460bd9b4e2e042f5303343426f8c70 # shrinks to ops = [AddNode { labels: [0, 0] }]
+cc 0b77211098dba8abc9edf78e0a82f59af26fe6a787705b473a5564db868bf975 # shrinks to ops = [CreateIndex, RunIndexSegment]

@@ -1,0 +1,25 @@
+---
+source: crates/grax-query/tests/phase4_logical.rs
+expression: plan
+---
+LogicalParsedStatement {
+    modifier: None,
+    statement: DropIndex(
+        BoundDropIndexStatement {
+            label: Known(
+                LabelId(1),
+            ),
+            prop: Known(
+                PropKeyId(2),
+            ),
+            span: Span {
+                start: 0,
+                end: 26,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 26,
+    },
+}

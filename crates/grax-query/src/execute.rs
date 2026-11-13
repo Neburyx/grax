@@ -1,0 +1,6191 @@
+//! The read-executor spine (`plan/4/phase-4-slices.md` slice 13; `plan/4/phase-4-query-language.md`
+//! design-detail step 7). Compiles an already-lowered [`PhysicalParsedStatement`] into the P2
+//! `grax_traverse` pull-operator tree and drives it to a [`ResultSet`].
+//!
+//! **What this slice covers:** the read path — `AllNodesScan`/`LabelScan`/`IndexSeekScan` seeds (the
+//! last over [`grax_index::prop_seek`] + the ADR-050 residual re-filter), `Expand`/`ExpandInto`/
+//! `VarLengthExpand` (including ADR-067 bound-set closure), residual property/label filters and
+//! `WHERE` as [`grax_traverse::Filter`] keep-closures over the [`crate::eval`] evaluator, `SKIP`/
+//! `LIMIT`, non-aggregate/non-`DISTINCT` `RETURN`/`WITH` projection, the multi-segment `WITH`-fold
+//! (ADR-066: an apply-per-row expressed as **pipeline chaining** — segment *N*'s output stream is
+//! plugged in as the base of segment *N+1*'s pattern, since a carried anchor produces no scan of its
+//! own), and terminal `MaterializeResults` hydration with `Catalog` id→name de-interning.
+//!
+//! **Deferred, surfaced as [`ExecError::Unsupported`] rather than silently mis-executed:** the
+//! pipeline breakers `Aggregate`/`OrderBy`/`DISTINCT` (slice 14), write clauses (slice 15), DDL
+//! (slice 16), and per-hop edge-property filters on a variable-length relationship (needs operator
+//! support the P2 `VarLengthExpand` does not expose). `PROFILE`'s execute-and-annotate path (slice
+//! 17) is [`crate::execute_profile`], below.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::ops::Bound;
+use std::time::Instant;
+
+use grax_core::cmp::{self, Trilean};
+use grax_core::{
+    CancellationToken, DatabaseId, Deadline, LabelId, MemoryGovernor, MemoryOwner, NodeId,
+    PropKeyId, RelTypeId, ResourceLimit, Value,
+};
+#[cfg(test)]
+use grax_index::prepare_prop_seek;
+use grax_index::{
+    prepare_selected_prop_seek, selected_index_status, IndexKey, Predicate, PrepareOutcome,
+    PreparedPropSeek, RangeBound, SelectedIndex, SelectedIndexStatus,
+};
+use grax_storage::{
+    Catalog, LocalRead, LocalTraversalReadProduct, QueryReadProduct, RefCatalog,
+    TopologyReadProduct, WriteTxn,
+};
+use grax_topology::{StoreProductTopology, Topology};
+use grax_traverse::{
+    map_write_error, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn, ApplySeek,
+    ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec, Delete,
+    Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IntoTarget,
+    LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId, Operator,
+    Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec, ResultRow,
+    ScopeMark, SetItemSpec, SetProp, SingleRow, Skip, Sort, SortColumn, Timed, TraverseError,
+    UnwindSource, VarLengthExpand, VarTarget,
+};
+
+use crate::ast::{Expr, ExprKind};
+use crate::bind::{
+    BoundCreateClause, BoundCreateNode, BoundDeleteClause, BoundLabel, BoundPropKey, BoundRelType,
+    BoundRemoveClause, BoundRemoveItem, BoundSetClause, BoundSetItem, BoundValueAnchorSource,
+    NodeBinding, Slot,
+};
+use crate::eval::{eval, eval_predicate, EvalCtx};
+use crate::explain::render_plan_with_caps;
+use crate::logical::AggregateItem;
+use crate::optimize::{SeekAtom, SeekSource, ValueSource};
+use crate::pattern::Direction as PatternDirection;
+use crate::physical::{
+    PhysicalCloseTarget, PhysicalOp, PhysicalParsedStatement, PhysicalPlan, PhysicalStatement,
+    PhysicalVarTarget,
+};
+use crate::profile::{annotate, ProfileOutcome};
+use crate::querylog::{log_query, QueryLogCtx};
+use crate::statement::{OrderItem, ReturnItem};
+
+/// The tabular result of a read query: one column name per `RETURN` item, plus the produced rows
+/// (owned, snapshot-free [`grax_core::ResultCell`]s — `Send + 'static`, from `MaterializeResults`).
+#[derive(Debug)]
+pub struct ResultSet {
+    pub columns: Vec<String>,
+    pub rows: Vec<ResultRow>,
+}
+
+/// The single-method delivery boundary Slice 06c introduces between the read/write executor and its
+/// caller (ADR-033: only [`MaterializeResults`]'s output crosses this boundary). `drive_into_sink`
+/// drives the compiled operator tree through [`MaterializeResults::into_batch`] (the Slice 06b
+/// reserve-before-hydrate path) and calls [`ExecSink::accept_rows`] **exactly once** on success,
+/// handing over the produced columns and the owned, `Send + 'static` [`grax_core::RowBatch`] (which
+/// retains its own `MemoryOwner::OutputChannel` charge until the sink drops or consumes it). On any
+/// failure the driver returns `Err` and never calls `accept_rows`, so a sink observes a batch iff the
+/// whole statement succeeded. The fluent P2 traversal path delivers through this same boundary via
+/// [`drive_plan_into_sink`] (Phase 5 Slice 07c), so the compiled and fluent drivers converge on one
+/// exactly-once, only-on-success contract.
+///
+/// `pub`, not `pub(crate)`, deliberately: it appears in the bound of the public [`execute_into_sink`]
+/// (`sink: &mut impl ExecSink`), so a `pub(crate)` trait there would be a private-in-public leak
+/// (`private_bounds` under `-D warnings`); and an external integration test / future out-of-crate
+/// caller must be able to `impl ExecSink` for its own capturing type at all. Its one method's
+/// parameter types (`Vec<String>`, [`grax_core::RowBatch`]) are already public, so promoting the
+/// trait leaks nothing new.
+pub trait ExecSink {
+    /// Accept the sole [`grax_core::RowBatch`] a successful read/write execution produces, together
+    /// with its column names — called at most once per [`execute_into_sink`]/`drive_into_sink`
+    /// call, and only on success.
+    fn accept_rows(&mut self, columns: Vec<String>, batch: grax_core::RowBatch);
+}
+
+/// The multi-batch delivery contract for streaming/chunked read-materialization (Phase 5 Slice 08a)
+/// — the analog of the single-batch, exactly-once [`ExecSink`]. [`ChunkSink::columns`] is called
+/// **exactly once**, before any [`ChunkSink::batch`]; `batch` is then called **0 or more** times
+/// (once per non-empty chunk), each handing over an owned, `Send + 'static` [`grax_core::RowBatch`]
+/// that retains its own `MemoryOwner::OutputChannel` charge until the sink drops or consumes it. An
+/// empty result delivers `columns` once and **zero** batches.
+///
+/// **Not a fork of the hydration engine.** A `ChunkSink` implementor and an [`ExecSink`] sit atop the
+/// *same* [`MaterializeResults`] reserve-before-hydrate core (the shared
+/// `reserve_and_collect_current_row` + `hydrate_reserved_rows` primitives) — one engine, two delivery
+/// shapes. `ExecSink` receives one terminal batch from [`MaterializeResults::into_batch`]; a
+/// `ChunkSink` receives N bounded batches from [`MaterializeResults::drive_chunked`]. The only
+/// legitimate differences are the batching strategy and the delivery shape, never a second
+/// execution/hydration path (see `drive_chunked`'s doc for why they cannot be one function without a
+/// forbidden mode flag).
+///
+/// `pub` for the same reason [`ExecSink`] is: it appears in the bound of the public
+/// [`execute_chunked_into_sink`] (`sink: &mut impl ChunkSink`), so a `pub(crate)` trait there would be
+/// a private-in-public leak under `-D warnings`; and both its methods' parameter types (`Vec<String>`,
+/// [`grax_core::RowBatch`]) are already public, so promoting it leaks nothing new.
+pub trait ChunkSink {
+    /// The result columns, delivered **exactly once** before any [`ChunkSink::batch`].
+    fn columns(&mut self, columns: Vec<String>);
+    /// One bounded [`grax_core::RowBatch`] (≤ the caller's `batch_rows`), delivered **0+ times** after
+    /// [`ChunkSink::columns`]. An empty result delivers zero batches (see
+    /// [`MaterializeResults::drive_chunked`]).
+    fn batch(&mut self, batch: grax_core::RowBatch);
+}
+
+/// The stable message behind [`ExecError::Unsupported`] when a DDL statement reaches a non-DDL,
+/// `WriteTxn`-less entrypoint — [`compile_query`]'s own `write.is_none()` arm below, and (Phase 5
+/// Slice 05f3) `crate::dispatch::execute_dispatched_statement`'s `PROFILE`-wrapped-DDL lane, which
+/// has no `WriteTxn`/topology to compile through at all (dispatch already released DDL's temporary
+/// read snapshot before returning) and so cannot call [`compile_query`] to produce this error itself.
+/// Centralized so both call sites report byte-identical text/code — preserving the accepted
+/// `profile_on_ddl_is_failed` contract — rather than two independently maintained string literals.
+pub(crate) const DDL_VIA_NON_DDL_ENTRYPOINT: &str = "DDL must be executed via execute_ddl";
+
+/// A read-execution failure.
+#[derive(Debug, thiserror::Error)]
+pub enum ExecError {
+    /// A `$name` referenced by the statement has no binding in the supplied parameter map (the
+    /// binder deferred this check to execution — `plan/4/phase-4-query-language.md` step 3).
+    #[error("unknown parameter ${0}")]
+    UnknownParameter(String),
+    /// `SKIP`/`LIMIT` did not evaluate to a non-negative integer constant.
+    #[error("SKIP/LIMIT must be a non-negative integer, got {0:?}")]
+    InvalidSkipLimit(Value),
+    /// A plan shape a later slice owns (see this module's top doc).
+    #[error("unsupported in this slice: {0}")]
+    Unsupported(&'static str),
+    /// `CREATE INDEX`/`DROP INDEX` was attempted through a `WriteTxn`-mediated entrypoint
+    /// (`execute_write`/`execute_write_and_commit`) instead of [`crate::execute_ddl`]
+    /// (`plan/4/phase-4-query-language.md`: "CREATE/DROP inside an explicit embedded transaction
+    /// returns `DdlRequiresAutoCommit` without mutation"). V1 index DDL is auto-commit only —
+    /// `grax_storage::Database::create_index`/`drop_index` manage their own commit and have no
+    /// `WriteTxn`-scoped counterpart, so DDL can never legitimately arrive with a live `WriteTxn`
+    /// in play, whether that `WriteTxn` is backing one auto-commit-style statement or several
+    /// explicitly-batched ones — either way the caller should have used `execute_ddl` instead.
+    #[error("index DDL requires auto-commit (no WriteTxn); use execute_ddl")]
+    DdlRequiresAutoCommit,
+    #[error(transparent)]
+    Traverse(#[from] TraverseError),
+    #[error(transparent)]
+    Storage(#[from] grax_storage::StorageError),
+    #[error(transparent)]
+    Index(#[from] grax_index::IndexError),
+}
+
+impl ExecError {
+    /// Phase 5 Slice 05e3f: exhaustive, no wildcard. Typed-source arms delegate to their source's
+    /// own classification rather than duplicating a lower mapping here.
+    pub const fn code(&self) -> grax_core::ErrorCode {
+        match self {
+            ExecError::UnknownParameter(_) => grax_core::ErrorCode::UnknownParameter,
+            ExecError::InvalidSkipLimit(_) => grax_core::ErrorCode::InvalidArgument,
+            ExecError::Unsupported(_) => grax_core::ErrorCode::UnsupportedStatement,
+            ExecError::DdlRequiresAutoCommit => grax_core::ErrorCode::DdlRequiresAutoCommit,
+            ExecError::Traverse(source) => source.code(),
+            ExecError::Storage(source) => source.code(),
+            ExecError::Index(source) => source.code(),
+        }
+    }
+}
+
+/// One post-operator residual check (ADR-050): everything the physical operator recorded as still
+/// needing verification on the row it just produced. All checks on a row must pass (`Trilean::True`)
+/// for the row to survive — `False`/`Unknown` both drop it (Cypher `WHERE` keeps only `true`).
+enum Check {
+    /// The node bound in `slot` must carry `label`.
+    Label { slot: usize, label: LabelId },
+    /// `node(slot).prop = value` (inline pattern property on a node).
+    NodeProp {
+        slot: usize,
+        prop: PropKeyId,
+        value: Expr,
+    },
+    /// `edge(slot).prop = value` (inline pattern property on a relationship, ADR-059 residual).
+    EdgeProp {
+        slot: usize,
+        prop: PropKeyId,
+        value: Expr,
+    },
+    /// A pushed-down `WHERE` conjunct (self-contained — references its variables by name).
+    Where { expr: Expr },
+    /// A statically-unsatisfiable check (an un-interned inline property key). Unreachable in
+    /// practice — `has_unknown_name` short-circuits such a pattern to `EmptyScan` before lowering —
+    /// but kept total: this simply drops every row rather than assuming the short-circuit fired.
+    Never,
+}
+
+/// Core-P6B sub-slice 1c: converts a [`grax_index::IndexError`] into a [`TraverseError`] for
+/// `ApplySeek`'s own per-row seek closure, which (unlike `compile_index_seek`, running at compile
+/// time inside a function returning [`ExecError`], which already has its own dedicated
+/// `ExecError::Index` variant) executes inside a `grax_traverse::Operator::next()` body and can only
+/// return `TraverseError` — a type `grax-traverse` owns and which must never gain a dependency on
+/// `grax-index` (`plan/01-architecture.md` places the two crates in the same layer). `IndexError::
+/// Storage` converts losslessly via the identical `StorageError` both error types already wrap.
+/// `IndexError::Encoding` (a corrupted on-disk index — effectively unreachable in correct operation)
+/// reuses `TraverseError::Dangling`'s own already-documented "impossible invariant, classify as
+/// `InternalError`" bucket rather than inventing a new variant (and a new cross-layer dependency)
+/// just to preserve the narrower `IndexEncodingError` code for a path that should never fire.
+fn index_error_to_traverse(e: grax_index::IndexError) -> TraverseError {
+    match e {
+        grax_index::IndexError::Storage(s) => TraverseError::Storage(s),
+        grax_index::IndexError::Encoding(_) => TraverseError::Dangling("index"),
+    }
+}
+
+fn correlated_value<R: QueryReadProduct>(
+    source: &BoundValueAnchorSource,
+    frame: &Frame,
+    view: &R,
+    db: DatabaseId,
+) -> Result<Option<Value>, TraverseError> {
+    let value = match source {
+        BoundValueAnchorSource::OtherSlot(slot) => match frame.get(slot.0) {
+            grax_traverse::EvalCell::Value(value) => Some(value.clone()),
+            _ => None,
+        },
+        BoundValueAnchorSource::OtherField { slot, field } => match frame.get(slot.0) {
+            grax_traverse::EvalCell::Value(Value::Map(values)) => values.get(field).cloned(),
+            grax_traverse::EvalCell::Map(values) => match values.get(field) {
+                Some(grax_traverse::EvalCell::Value(value)) => Some(value.clone()),
+                _ => None,
+            },
+            _ => None,
+        },
+        BoundValueAnchorSource::NodeProperty { slot, property } => {
+            let BoundPropKey::Known(property) = property else {
+                return Ok(None);
+            };
+            let grax_traverse::EvalCell::NodeRef(node) = frame.get(slot.0) else {
+                return Ok(None);
+            };
+            let snapshot = view
+                .node(*node, db)?
+                .ok_or(TraverseError::Dangling("node"))?;
+            snapshot.props.get(property).cloned()
+        }
+    };
+    Ok(value.filter(|value| !matches!(value, Value::Null)))
+}
+
+fn correlated_equality_value<R: QueryReadProduct>(
+    sources: &[BoundValueAnchorSource],
+    frame: &Frame,
+    view: &R,
+    db: DatabaseId,
+) -> Result<Option<Value>, TraverseError> {
+    let mut equality = None;
+    for source in sources {
+        let Some(value) = correlated_value(source, frame, view, db)? else {
+            return Ok(None);
+        };
+        match &equality {
+            Some(first) if cmp::total_cmp(first, &value).is_ne() => return Ok(None),
+            Some(_) => {}
+            None => equality = Some(value),
+        }
+    }
+    Ok(equality)
+}
+
+/// Execution-local memoization for statement-parameter resolution (ADR-080). One instance is
+/// constructed per statement execution and shared across every compile performed for it — in
+/// particular `execute_profile_inner`'s two independent `compile_query` calls — so a parameter is
+/// resolved from `params` **at most once per execution**, never once per compile and never once per
+/// driving row (which would collapse ADR-080's per-statement tier into the per-row correlated tier
+/// sub-slice 3c owns). `RefCell` rather than a plain field because `Compiler` only ever holds a
+/// shared `&'t ParamCache` (its own many other borrows already prevent a mutable one); resolution
+/// itself is trivial (`params.get`), so the interior mutability cost is negligible.
+type ParamCache = std::cell::RefCell<HashMap<String, Value>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Core-P6B sub-slice 3a Story 3: a same-module test-only counter proving a statement parameter
+    /// is resolved from `params` **at most once per execution** — never once per compile and never
+    /// once per driving row — following the established `grax-traverse::control_test` same-module
+    /// test-hook precedent. Compiles out of release builds; not part of any public API.
+    static PARAMETER_RESOLUTION_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_parameter_resolution_count() {
+    PARAMETER_RESOLUTION_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn parameter_resolution_count() -> u32 {
+    PARAMETER_RESOLUTION_COUNT.with(|c| c.get())
+}
+
+/// The execution-start disposition of one deferred seek group. A prepared seek owns reusable range
+/// bytes but no cursor; empty is a predicate fact; fallback means the selected index cannot safely
+/// supply candidates and the caller must enumerate the key's label instead.
+enum ResolvedSeek {
+    Prepared(PreparedPropSeek),
+    ProvablyEmpty,
+    ScanFallback,
+}
+
+enum ResolvedAtom {
+    Eq(Value),
+    Prefix(Value),
+    Lower {
+        atom_index: usize,
+        value: Value,
+        inclusive: bool,
+    },
+    Upper {
+        atom_index: usize,
+        value: Value,
+        inclusive: bool,
+    },
+}
+
+#[derive(Clone)]
+struct FoldedBound {
+    atom_index: usize,
+    value: Value,
+    inclusive: bool,
+}
+
+/// Resolves and folds a statement-resolved Eq/Prefix/Range [`SeekSource`], then performs cursor-free
+/// index preparation. Called once per physical seek node per compile. Correlated sources bypass
+/// this helper and resolve inside `compile_applied_seek`'s row callback.
+#[cfg(test)]
+fn resolve_seek_source<R: QueryReadProduct>(
+    source: &SeekSource,
+    params: &HashMap<String, Value>,
+    cache: &ParamCache,
+    view: &R,
+    key: IndexKey,
+) -> Result<ResolvedSeek, grax_index::IndexError> {
+    resolve_seek_source_with(source, params, cache, |predicate| {
+        prepare_prop_seek(view, key, predicate)
+    })
+}
+
+fn resolve_seek_source_with<F>(
+    source: &SeekSource,
+    params: &HashMap<String, Value>,
+    cache: &ParamCache,
+    mut prepare: F,
+) -> Result<ResolvedSeek, grax_index::IndexError>
+where
+    F: FnMut(&Predicate) -> Result<Option<PrepareOutcome>, grax_index::IndexError>,
+{
+    let SeekSource::Conjuncts(atoms) = source;
+    let resolved: Vec<ResolvedAtom> = atoms
+        .iter()
+        .enumerate()
+        .map(|(atom_index, atom)| match atom {
+            SeekAtom::Eq(source) => ResolvedAtom::Eq(resolve_value_source(source, params, cache)),
+            SeekAtom::Prefix(source) => {
+                ResolvedAtom::Prefix(resolve_value_source(source, params, cache))
+            }
+            SeekAtom::Lower { value, inclusive } => ResolvedAtom::Lower {
+                atom_index,
+                value: resolve_value_source(value, params, cache),
+                inclusive: *inclusive,
+            },
+            SeekAtom::Upper { value, inclusive } => ResolvedAtom::Upper {
+                atom_index,
+                value: resolve_value_source(value, params, cache),
+                inclusive: *inclusive,
+            },
+        })
+        .collect();
+
+    let mut equality: Option<Value> = None;
+    let mut prefix: Option<String> = None;
+    for atom in &resolved {
+        match atom {
+            ResolvedAtom::Eq(value) => match &equality {
+                Some(first) if cmp::total_cmp(first, value).is_ne() => {
+                    return Ok(ResolvedSeek::ProvablyEmpty);
+                }
+                Some(_) => {}
+                None => equality = Some(value.clone()),
+            },
+            ResolvedAtom::Prefix(value) => {
+                let Value::Str(value) = value else {
+                    return Ok(ResolvedSeek::ProvablyEmpty);
+                };
+                match &prefix {
+                    Some(current) if current.starts_with(value) => {}
+                    Some(current) if value.starts_with(current) => prefix = Some(value.clone()),
+                    Some(_) => return Ok(ResolvedSeek::ProvablyEmpty),
+                    None => prefix = Some(value.clone()),
+                }
+            }
+            ResolvedAtom::Lower { value, .. } | ResolvedAtom::Upper { value, .. } => {
+                if !valid_range_bound(value) {
+                    return Ok(ResolvedSeek::ProvablyEmpty);
+                }
+            }
+        }
+    }
+
+    let mut active = vec![true; resolved.len()];
+    loop {
+        let mut lower: Option<FoldedBound> = None;
+        let mut upper: Option<FoldedBound> = None;
+        for atom in &resolved {
+            match atom {
+                ResolvedAtom::Lower {
+                    atom_index,
+                    value,
+                    inclusive,
+                } if active[*atom_index] => {
+                    fold_range_bound(&mut lower, *atom_index, value.clone(), *inclusive, true);
+                }
+                ResolvedAtom::Upper {
+                    atom_index,
+                    value,
+                    inclusive,
+                } if active[*atom_index] => {
+                    fold_range_bound(&mut upper, *atom_index, value.clone(), *inclusive, false);
+                }
+                _ => {}
+            }
+        }
+        if range_is_contradictory(lower.as_ref(), upper.as_ref()) {
+            return Ok(ResolvedSeek::ProvablyEmpty);
+        }
+        let predicate = if let Some(value) = &equality {
+            Predicate::Eq(value.clone())
+        } else if let Some(prefix) = &prefix {
+            Predicate::Prefix(prefix.clone())
+        } else if lower.is_some() || upper.is_some() {
+            let lo = lower.as_ref().map_or(Bound::Unbounded, |bound| {
+                if bound.inclusive {
+                    Bound::Included(bound.value.clone())
+                } else {
+                    Bound::Excluded(bound.value.clone())
+                }
+            });
+            let hi = upper.as_ref().map_or(Bound::Unbounded, |bound| {
+                if bound.inclusive {
+                    Bound::Included(bound.value.clone())
+                } else {
+                    Bound::Excluded(bound.value.clone())
+                }
+            });
+            Predicate::Range { lo, hi }
+        } else {
+            return Ok(ResolvedSeek::ScanFallback);
+        };
+        match prepare(&predicate)? {
+            Some(PrepareOutcome::Prepared(prepared)) => {
+                return Ok(ResolvedSeek::Prepared(prepared));
+            }
+            Some(PrepareOutcome::ProvablyEmpty) => return Ok(ResolvedSeek::ProvablyEmpty),
+            None => return Ok(ResolvedSeek::ScanFallback),
+            Some(PrepareOutcome::BoundUnusable { bound }) => {
+                let atom_index = match bound {
+                    RangeBound::Lower => {
+                        lower
+                            .as_ref()
+                            .expect("lowering named the folded lower bound")
+                            .atom_index
+                    }
+                    RangeBound::Upper => {
+                        upper
+                            .as_ref()
+                            .expect("lowering named the folded upper bound")
+                            .atom_index
+                    }
+                };
+                active[atom_index] = false;
+            }
+        }
+    }
+}
+
+/// Resolve one ordinary seek against the exact generation retained by planning, then apply the
+/// execution snapshot's once-only lifecycle disposition. Predicate/value folding still occurs for
+/// an unavailable target so statement parameters keep their established once-per-execution
+/// behavior, but unavailability wins over any prepared/empty outcome and selects the residual scan.
+fn resolve_selected_seek_source<R: QueryReadProduct>(
+    source: &SeekSource,
+    params: &HashMap<String, Value>,
+    cache: &ParamCache,
+    view: &R,
+    selected: SelectedIndex,
+) -> Result<ResolvedSeek, grax_index::IndexError> {
+    let status = selected_index_status(view, selected)?;
+    let resolved = resolve_seek_source_against_selected(source, params, cache, selected)?;
+    Ok(match status {
+        SelectedIndexStatus::Usable => resolved,
+        SelectedIndexStatus::Unavailable => ResolvedSeek::ScanFallback,
+    })
+}
+
+fn resolve_seek_source_against_selected(
+    source: &SeekSource,
+    params: &HashMap<String, Value>,
+    cache: &ParamCache,
+    selected: SelectedIndex,
+) -> Result<ResolvedSeek, grax_index::IndexError> {
+    resolve_seek_source_with(source, params, cache, |predicate| {
+        Ok(Some(prepare_selected_prop_seek(selected, predicate)))
+    })
+}
+
+fn resolve_value_source(
+    source: &ValueSource,
+    params: &HashMap<String, Value>,
+    cache: &ParamCache,
+) -> Value {
+    match source {
+        ValueSource::Literal(value) => value.clone(),
+        ValueSource::Parameter(name) => resolve_parameter(name, params, cache),
+        ValueSource::Correlated(_) => unreachable!(
+            "correlated seek sources are resolved only inside ApplySeek's per-row callback"
+        ),
+    }
+}
+
+fn valid_range_bound(value: &Value) -> bool {
+    match value {
+        Value::Int(_) | Value::Str(_) => true,
+        Value::Float(value) => !value.is_nan(),
+        Value::Null | Value::Bool(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => false,
+    }
+}
+
+fn canonical_range_value(value: Value) -> Value {
+    let Value::Float(number) = value else {
+        return value;
+    };
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    // A Rust `start..end` range includes `start`, so this admits exactly [-2^63, 2^63).
+    if number.is_finite() && number.fract() == 0.0 && (-TWO_63..TWO_63).contains(&number) {
+        Value::Int(number as i64)
+    } else {
+        Value::Float(number)
+    }
+}
+
+fn fold_range_bound(
+    current: &mut Option<FoldedBound>,
+    atom_index: usize,
+    value: Value,
+    inclusive: bool,
+    lower: bool,
+) {
+    let candidate = FoldedBound {
+        atom_index,
+        value: canonical_range_value(value),
+        inclusive,
+    };
+    let replace = current.as_ref().is_none_or(|existing| {
+        let order = cmp::total_cmp(&candidate.value, &existing.value);
+        if lower {
+            order.is_gt() || (order.is_eq() && !candidate.inclusive && existing.inclusive)
+        } else {
+            order.is_lt() || (order.is_eq() && !candidate.inclusive && existing.inclusive)
+        }
+    });
+    if replace {
+        *current = Some(candidate);
+    }
+}
+
+fn range_domain(value: &Value) -> u8 {
+    match value {
+        Value::Int(_) | Value::Float(_) => 0,
+        Value::Str(_) => 1,
+        _ => unreachable!("range bounds were validated before domain comparison"),
+    }
+}
+
+fn range_is_contradictory(lower: Option<&FoldedBound>, upper: Option<&FoldedBound>) -> bool {
+    let (Some(lower), Some(upper)) = (lower, upper) else {
+        return false;
+    };
+    if range_domain(&lower.value) != range_domain(&upper.value) {
+        return true;
+    }
+    match cmp::total_cmp(&lower.value, &upper.value) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => !lower.inclusive || !upper.inclusive,
+        std::cmp::Ordering::Less => false,
+    }
+}
+
+/// The [`ValueSource::Parameter`] half of [`resolve_seek_source`], split out because it is the only
+/// part that needs the cache: a cache hit returns the already-resolved value with no further lookup
+/// (and, deliberately, no test-counter increment — a hit is *reuse*, not a new resolution); a miss
+/// resolves from `params` exactly once, records it, and only then increments the counter.
+fn resolve_parameter(name: &str, params: &HashMap<String, Value>, cache: &ParamCache) -> Value {
+    if let Some(cached) = cache.borrow().get(name) {
+        return cached.clone();
+    }
+    #[cfg(test)]
+    PARAMETER_RESOLUTION_COUNT.with(|c| c.set(c.get() + 1));
+    let value = params.get(name).cloned().expect(
+        "compile_query's own used_params pre-check already guarantees every referenced parameter \
+         name is present in `params` before any operator compiles",
+    );
+    cache.borrow_mut().insert(name.to_string(), value.clone());
+    value
+}
+
+/// Execute a read query. `scopes` is the binder's per-segment variable→[`Slot`] map (parallel to
+/// `physical`'s segments); `topology` supplies both the traversal backend **and** (via
+/// `topology.read()`) the single read snapshot every scan/seek/property-read shares.
+///
+/// A statement containing a write clause (`CREATE`/`SET`/`REMOVE`/`DELETE`) must go through
+/// [`execute_write`], which supplies the
+/// [`WriteTxn`] a write clause needs to actually mutate. This function's read-only callers are
+/// completely unaffected by write execution existing: `write` is `None`, so every write-clause
+/// [`PhysicalPlan`] node still surfaces the same clean deferral it always has.
+#[allow(clippy::too_many_arguments)]
+pub fn execute<'t, R>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    execute_product(
+        physical,
+        scopes,
+        topology.read(),
+        topology,
+        catalog,
+        params,
+        db,
+        governor,
+        caps,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_product<'t, R, T>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+{
+    let profile = NoProfile;
+    execute_inner_product::<_, _, _, LocalRead<'t>>(
+        physical, scopes, read, topology, catalog, params, db, governor, caps, None, None, None,
+        None, &profile, false,
+    )
+}
+
+/// Execute a statement that may contain write clauses. `write` is the same [`WriteTxn`] `topology`/
+/// `catalog` must themselves be backed by (`topology.read()` should be `write.local_read()`,
+/// `catalog` should be `write.catalog()`, ADR-065's read-your-own-writes seam) — this function does
+/// not itself begin or commit `write`; the caller owns that lifecycle, which is what lets several
+/// statements share one explicit multi-statement `WriteTxn` before a single commit (ADR-065).
+///
+/// **On `Err`, the caller must not call `write.commit()` — full stop, regardless of *why* it
+/// failed.** This is not merely "commit would refuse anyway": that only holds for a failure that
+/// poisoned the txn (a Coordinator cap/encoding failure, `WriteTxn::commit` self-checks and
+/// refuses). A statement can also fail **after some mutations already landed in the uncommitted
+/// write txn but *without* poisoning it** — e.g. a later `CREATE` node's own property expression
+/// errors (`TraverseError::NotAPropertyValue`) after an earlier node/edge in the *same* statement
+/// was already created — and `commit()` would then durably persist that partial write. A caller
+/// that only special-cases the poisoned path (trusting a `commit` retry to "self-protect") would
+/// silently keep a partial write. There is no way to fix this from inside `WriteTxn` alone (it
+/// would need every executor-level failure to poison it too, which this layer does not own) — so
+/// the safe pattern is: **never call `commit` after any `Err`**, no exceptions. Single-statement
+/// callers should prefer [`execute_write_and_commit`], which owns this discipline for them.
+///
+/// **Optional cooperative control (Phase 5 Slice 11a).** `cancel`/`deadline`, when `Some`, are
+/// observed per-row by the write breakers ([`grax_traverse::Eager`]/[`grax_traverse::Delete`] and the
+/// terminal [`MaterializeResults::into_batch`]) via [`ExecCtx::check_control`] (cancel-first): a fired
+/// token aborts with [`grax_traverse::TraverseError::Cancelled`], an expired deadline with
+/// `DeadlineExceeded`. Because a cancelled drive returns `Err`, the caller's commit-only-on-`Ok`
+/// discipline rolls the transaction back and nothing durable lands (Halloween-safe). Both `None` =
+/// byte-identical to the pre-11a write path (the opt-in invariant embedded writes rely on).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write<'t, R>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    write: &'t WriteTxn<'t>,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct + TopologyReadProduct + LocalTraversalReadProduct,
+{
+    execute_write_product(
+        physical,
+        scopes,
+        topology.read(),
+        topology,
+        catalog,
+        topology.read(),
+        write,
+        params,
+        db,
+        governor,
+        caps,
+        cancel,
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write_product<'t, R, T, LR>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    local_read: &'t LR,
+    write: &'t WriteTxn<'t>,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    let profile = NoProfile;
+    execute_inner_product(
+        physical,
+        scopes,
+        read,
+        topology,
+        catalog,
+        params,
+        db,
+        governor,
+        caps,
+        Some(write),
+        Some(local_read),
+        cancel,
+        deadline,
+        &profile,
+        false,
+    )
+}
+
+/// [`execute_write`] for the common single-statement case: takes ownership of `write` and manages
+/// its whole commit/rollback lifecycle correctly — `commit()` on `Ok`, `rollback()` on any `Err`
+/// (never a conditional "was it poisoned?" check, per [`execute_write`]'s own doc on why that would
+/// be unsound). Callers that need several statements to share one `WriteTxn` before a single commit
+/// (an explicit multi-statement transaction, ADR-065) must use [`execute_write`] directly and own
+/// that discipline themselves — this wrapper's one-statement-per-commit shape does not fit that case.
+///
+/// Derives `topology`/`catalog` from `write` itself (rather than taking them as separate borrowed
+/// parameters, the way [`execute_write`] does) — since this function owns `write` for the whole
+/// call, a caller cannot *also* hold the borrows those params would need: `write` must be movable
+/// into this function with no live borrow of it outstanding at the call site.
+///
+/// **Optional cooperative control (Phase 5 Slice 11a).** `cancel`/`deadline` are threaded into the
+/// single [`execute_write`] drive and observed per-row (cancel-first). A cancelled/deadline-aborted
+/// drive returns `Err`, so this function rolls `write` back — nothing durable lands (Halloween-safe).
+/// Both `None` = byte-identical to the pre-11a auto-commit write.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write_and_commit<'t>(
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> Result<ResultSet, ExecError> {
+    execute_write_and_commit_with(
+        physical,
+        scopes,
+        write,
+        params,
+        db,
+        governor,
+        caps,
+        cancel,
+        deadline,
+        |_, _| (),
+    )
+    .map(|(result, ())| result)
+}
+
+/// Execute one write, materialize an owned caller value while the write catalog is still live, and
+/// only then commit. The mapper is invoked exactly once after a successful drive and before commit;
+/// its return value must be owned and transaction-independent.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write_and_commit_with<'t, R>(
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+    map: impl FnOnce(&ResultSet, &dyn Catalog) -> R,
+) -> Result<(ResultSet, R), ExecError> {
+    execute_write_and_commit_with_entry(
+        physical,
+        scopes,
+        write,
+        params,
+        db,
+        governor,
+        caps,
+        cancel,
+        deadline,
+        map,
+        || Ok(()),
+    )
+}
+
+/// Internal generalized execute/map/commit path that accepts a commit-entry callback
+/// (Phase 5 Slice 20.3-Q19). The callback is invoked exactly once by
+/// `WriteTxn::commit_with_fallible_entry` after storage's final controls pass and immediately before
+/// the underlying storage transaction is taken; it is never called on a pre-commit error or rollback
+/// path. Refusing (S3a-c Story 8) aborts before the durable commit and propagates the callback's own
+/// `StorageError`.
+#[allow(clippy::too_many_arguments)]
+fn execute_write_and_commit_with_entry<'t, R>(
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+    map: impl FnOnce(&ResultSet, &dyn Catalog) -> R,
+    on_commit_entry: impl FnOnce() -> Result<(), grax_storage::StorageError>,
+) -> Result<(ResultSet, R), ExecError> {
+    let driven = {
+        let topo = StoreProductTopology::new(write.local_read());
+        let catalog = RefCatalog::new(topo.read());
+        execute_write_product(
+            physical,
+            scopes,
+            topo.read(),
+            &topo,
+            &catalog,
+            topo.read(),
+            &write,
+            params,
+            db,
+            governor,
+            caps,
+            cancel,
+            deadline,
+        )
+        .map(|rs| {
+            let mapped = map(&rs, &catalog);
+            (rs, mapped)
+        })
+    };
+    match driven {
+        Ok((rs, mapped)) => {
+            write.commit_with_fallible_entry(on_commit_entry)?;
+            Ok((rs, mapped))
+        }
+        Err(e) => {
+            write.rollback();
+            Err(e)
+        }
+    }
+}
+
+/// Execute `physical` with `PROFILE` instrumentation (`plan/4/phase-4-slices.md` slice 17c; ADR-064).
+/// Unlike `EXPLAIN`'s plan-only [`render_plan`], this **runs** a read-only statement and returns a
+/// [`ProfileOutcome`] carrying its [`ResultSet`] plus a
+/// [`crate::profile::ProfiledPlanDocument`] annotated with each node's rows/work/coarse time.
+/// Write profiling routes through [`execute_profile_and_commit`] instead, which owns the
+/// [`WriteTxn`] and derives every read capability from that transaction.
+///
+/// Compiles `physical` **twice** — once throwaway (a plain `NoProfile` pass, discarded) purely to
+/// learn the total operator count a [`CollectProfile`] must be sized for, then for real with that
+/// correctly-sized sink — but **drives** the resulting tree exactly **once** (see `CompiledQuery`'s
+/// doc). Both compiles use the same caller-selected snapshot product. Discarding the first pass's
+/// tree before the second compile begins also releases any [`BoundSet`] governor reservation it
+/// took.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile<'t, R>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+) -> ProfileOutcome
+where
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    execute_profile_inner(
+        physical, scopes, topology, catalog, params, db, governor, caps, None, None,
+    )
+}
+
+/// [`execute_profile`] plus opt-in cooperative cancellation/deadline control (Phase 6 Slice 6a,
+/// sub-slice 6a Story 1) — the profiled-drive counterpart of [`execute_logged_controlled`]/
+/// [`execute_write`]'s own `cancel`/`deadline` parameters. [`execute_profile`] is a `None, None`
+/// call into [`execute_profile_inner`], so controlled and uncontrolled read-only profiled drives cannot
+/// drift apart, and `Some`/`Some` is the only observable difference a cancellation-aware caller
+/// sees. `execute_profile_logged`/`execute_profile_and_commit_logged` — and, through them,
+/// `grax-query::dispatch`'s existing production `EXPLAIN`/`PROFILE` lanes — are untouched by this
+/// addition and keep calling the bare, uncontrolled `execute_profile`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile_controlled<'t, R>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> ProfileOutcome
+where
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    execute_profile_inner(
+        physical, scopes, topology, catalog, params, db, governor, caps, cancel, deadline,
+    )
+}
+
+/// The shared implementation [`execute_profile`]/[`execute_profile_controlled`] both call —
+/// identical to [`execute_profile`]'s pre-6a body except that its one [`drive_into_sink`] call
+/// threads `cancel`/`deadline` through instead of a hardcoded `None, None`. Kept private (like
+/// [`compile_query`]/[`drive_into_sink`] themselves): both public callers live in this module, and a
+/// crate-visible signature would needlessly duplicate two near-identical public entry points'
+/// worth of doc comment for what is, underneath, one execution path.
+#[allow(clippy::too_many_arguments)]
+fn execute_profile_inner<'t, R>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> ProfileOutcome
+where
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    execute_profile_inner_product::<_, _, LocalRead<'t>>(
+        physical,
+        scopes,
+        topology.read(),
+        topology,
+        catalog,
+        None,
+        None,
+        params,
+        db,
+        governor,
+        caps,
+        cancel,
+        deadline,
+    )
+}
+
+/// Product-parameterized PROFILE core. The optional `local_read` is deliberately separate from
+/// the common read product so snapshot callers cannot acquire mutation-time traversal capability.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile_product<'t, R, T, LR>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    write: Option<&'t WriteTxn<'t>>,
+    local_read: Option<&'t LR>,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+) -> ProfileOutcome
+where
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    execute_profile_inner_product(
+        physical, scopes, read, topology, catalog, write, local_read, params, db, governor, caps,
+        None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_profile_inner_product<'t, R, T, LR>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    write: Option<&'t WriteTxn<'t>>,
+    local_read: Option<&'t LR>,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> ProfileOutcome
+where
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    // One shared cache across both compiles below, so a statement parameter is resolved from
+    // `params` at most once for this whole execution -- never once per compile (`ParamCache`'s own
+    // doc).
+    let param_cache = ParamCache::default();
+
+    let n_ops = {
+        let dummy = NoProfile;
+        match compile_query_product(
+            physical,
+            scopes,
+            read,
+            topology,
+            catalog,
+            params,
+            &param_cache,
+            db,
+            governor,
+            caps,
+            write,
+            local_read,
+            cancel,
+            deadline,
+            &dummy,
+            false,
+        ) {
+            Ok(compiled) => compiled.n_ops,
+            Err(e) => return ProfileOutcome::Failed(e),
+        }
+    };
+
+    let collect = CollectProfile::new(n_ops as usize);
+    let compiled = match compile_query_product(
+        physical,
+        scopes,
+        read,
+        topology,
+        catalog,
+        params,
+        &param_cache,
+        db,
+        governor,
+        caps,
+        write,
+        local_read,
+        cancel,
+        deadline,
+        &collect,
+        true,
+    ) {
+        Ok(c) => c,
+        Err(e) => return ProfileOutcome::Failed(e),
+    };
+
+    // Grab `node_groups` (needed for the `annotate` call below) *before* moving `compiled` into the
+    // driver, which consumes it.
+    let node_groups = compiled.node_groups.clone();
+    // Drive the one real, already-`CollectProfile`-sized compiled tree through the same Slice 06b
+    // reserve-before-hydrate seam `execute`/`execute_write` use — `drive_into_sink` →
+    // `MaterializeResults::into_batch` — exactly once, capturing the sole delivered batch. This
+    // replaces the pre-Slice-06c inline `drive_query` collect loop; the compile-twice/drive-once
+    // discipline above is unchanged, so a `PROFILE`-wrapped write's mutations still never double-run.
+    let mut sink = CapturingSink::default();
+    // Phase 6 Slice 6a Story 1: `cancel`/`deadline`, when `Some`, are threaded into the same
+    // `ExecCtx` seam `execute_write`'s own controlled drive uses; `None, None` (from `execute_profile`)
+    // makes the built `ExecCtx` byte-identical to the pre-6a uncontrolled drive.
+    let driven = drive_into_sink_product(
+        compiled, read, db, governor, caps, cancel, deadline, &collect, &mut sink,
+    );
+    let result = match driven {
+        // `drive_into_sink` returned `Ok`, so `accept_rows` fired exactly once (its exactly-once,
+        // only-on-success contract) and `delivered` is `Some`. Convert the owned batch back to the
+        // `Vec<ResultRow>` `ResultSet` shape via `RowBatch::into_rows` — which releases the
+        // engine-owned `OutputChannel` charge as the host takes ownership of the rows (ADR-058) —
+        // exactly the shape the old `drive_query` returned here.
+        Ok(()) => {
+            let (columns, batch) = sink
+                .delivered
+                .expect("drive_into_sink returned Ok, so accept_rows delivered exactly one batch");
+            Ok(ResultSet {
+                columns,
+                rows: batch.into_rows(),
+            })
+        }
+        Err(error) => Err(error),
+    };
+    let plan = annotate(
+        &render_plan_with_caps(physical, caps),
+        &node_groups,
+        &collect,
+    );
+    match result {
+        Ok(result) => ProfileOutcome::Complete { result, plan },
+        Err(error) => ProfileOutcome::Partial { plan, error },
+    }
+}
+
+/// The one-shot seam every profiled write commits through (05f4 review correction). `drive` is
+/// bounded by `FnOnce`, never `Fn`/`FnMut`: calling a generic `F: FnOnce` parameter consumes it, so a
+/// *second* `drive(&write)` written into this function's body is `error[E0382]: use of moved value`
+/// — a straight compile error the borrow checker enforces from the bound alone, regardless of which
+/// concrete closure a caller instantiates `F` with (even one that closes over nothing but `Copy`
+/// data, and would therefore itself be `Copy`: the bound the body type-checks against is `FnOnce`,
+/// not `Copy`, so the body may not rely on being able to call `drive` twice). `write` is likewise
+/// taken **by value**, not by reference, so this is the only place that can call `.commit()`/
+/// `.rollback()` on it: there is no way to hand two independent callers a live reference to the same
+/// retained transaction. Together these make one specific retry class impossible *by construction*
+/// rather than by convention: driving the operator tree a second time with a second, fresh
+/// [`grax_traverse::CollectProfile`] from within [`execute_profile_and_commit`]'s own commit/rollback
+/// decision, whether the second drive's outcome is kept or (as the Slice 05f4 review's counterexample
+/// did) silently discarded in favor of the first. That specific mutation — recreated and reverted for
+/// this correction, see the crate's test module below — no longer compiles here, closing the gap a
+/// black-box rollback test could never observe (a discarded second drive leaves no trace in the
+/// returned outcome for any such test to inspect).
+fn drive_profile_write_once<'t>(
+    write: WriteTxn<'t>,
+    drive: impl FnOnce(&WriteTxn<'t>) -> ProfileOutcome,
+) -> ProfileOutcome {
+    let outcome = drive(&write);
+    match outcome {
+        ProfileOutcome::Complete { result, plan } => match write.commit() {
+            Ok(_) => ProfileOutcome::Complete { result, plan },
+            Err(e) => ProfileOutcome::Partial {
+                plan,
+                error: e.into(),
+            },
+        },
+        ProfileOutcome::Partial { plan, error } => {
+            write.rollback();
+            ProfileOutcome::Partial { plan, error }
+        }
+        ProfileOutcome::Failed(e) => {
+            write.rollback();
+            ProfileOutcome::Failed(e)
+        }
+    }
+}
+
+/// Owned, deliberately non-`Copy` inputs for the one real profiled-write operator drive. Consuming
+/// `self` makes the closure passed to `drive_profile_write_once` genuinely one-shot: attempting to
+/// call `drive.run(write)` twice fails with E0382 even though most individual fields are references.
+struct ProfileWriteDrive<'a> {
+    physical: &'a PhysicalParsedStatement,
+    scopes: &'a [BTreeMap<String, Slot>],
+    params: &'a HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'a MemoryGovernor,
+    caps: Caps,
+    /// Phase 6 Slice 6a Story 1: opt-in cooperative control, threaded into the one real drive via
+    /// [`execute_profile_controlled`] instead of the bare, always-uncontrolled [`execute_profile`].
+    /// `None, None` (every pre-6a caller) makes `run` byte-identical to before this field existed.
+    cancel: Option<&'a grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+}
+
+impl ProfileWriteDrive<'_> {
+    fn run(self, write: &WriteTxn<'_>) -> ProfileOutcome {
+        let topo = StoreProductTopology::new(write.local_read());
+        let catalog = RefCatalog::new(topo.read());
+        execute_profile_inner_product(
+            self.physical,
+            self.scopes,
+            topo.read(),
+            &topo,
+            &catalog,
+            Some(write),
+            Some(topo.read()),
+            self.params,
+            self.db,
+            self.governor,
+            self.caps,
+            self.cancel,
+            self.deadline,
+        )
+    }
+}
+
+/// [`execute_profile`] for the common single-statement case: takes ownership of `write` and
+/// auto-commits on [`ProfileOutcome::Complete`] (ADR-064: "`PROFILE CREATE (…)` performs +
+/// auto-commits the write"), rolling back on [`ProfileOutcome::Partial`]/[`ProfileOutcome::Failed`]
+/// — the same unconditional commit-only-on-full-success discipline as
+/// [`execute_write_and_commit`], for the identical reason (a partial, non-poisoning mutation must
+/// never be durably persisted). A commit failure *after* a `Complete` outcome downgrades it to
+/// `Partial`, carrying the commit error, rather than discarding the already-fully-run profile.
+/// Delegates the actual drive-then-decide step to the private `drive_profile_write_once`, the structural
+/// one-shot seam (see its doc): this function's own body contains exactly one call into it, passing
+/// `write` by value so no owned handle to it survives here for a second call to reuse.
+pub fn execute_profile_and_commit<'t>(
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+) -> ProfileOutcome {
+    let drive = ProfileWriteDrive {
+        physical,
+        scopes,
+        params,
+        db,
+        governor,
+        caps,
+        cancel: None,
+        deadline: None,
+    };
+    drive_profile_write_once(write, move |write| drive.run(write))
+}
+
+/// [`execute_profile_and_commit`] plus opt-in cooperative cancellation/deadline control (Phase 6
+/// Slice 6a Story 1) — the commit-owning counterpart of [`execute_profile_controlled`], mirroring
+/// how [`execute_write_and_commit`] already threads `cancel`/`deadline` alongside
+/// [`execute_write`]'s own. [`execute_profile_and_commit`] is now a `None, None` call into the same
+/// [`ProfileWriteDrive`]/[`drive_profile_write_once`] machinery this function uses, so the
+/// uncontrolled and controlled auto-commit-write paths can never drift apart. A cancelled/
+/// deadline-aborted drive still rolls back through `drive_profile_write_once`'s existing
+/// `Partial`/`Failed` arms — no partial mutation is ever committed.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile_and_commit_controlled<'t>(
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> ProfileOutcome {
+    let drive = ProfileWriteDrive {
+        physical,
+        scopes,
+        params,
+        db,
+        governor,
+        caps,
+        cancel,
+        deadline,
+    };
+    drive_profile_write_once(write, move |write| drive.run(write))
+}
+
+/// [`execute`] plus one query-log event (`plan/4/phase-4-slices.md` slice 18b; ADR-038). `src` is the
+/// statement's original source text — needed only for [`crate::redact::normalize`]; `execute`
+/// itself never sees or needs it (it operates on the already-lowered `physical`, per the design's
+/// plan-cache seam: planning is a pure function of the *normalized* statement, not the raw one).
+/// Logs unconditionally, whether `execute` succeeds or fails — never silently skipping the log on
+/// an error path (ADR-038: "this extends to error and panic logs"). A `None, None` call into
+/// [`execute_logged_controlled`] (Phase 6 Slice 2c), so the uncontrolled and controlled paths share
+/// one execution and one log emission point.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_logged<'t, R>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    execute_logged_controlled(
+        src, physical, scopes, topology, catalog, params, db, governor, caps, ctx, None, None,
+    )
+}
+
+/// Product-backed read execution plus exactly one query-log event.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_logged_product<'t, R, T>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+{
+    execute_logged_controlled_product(
+        src, physical, scopes, read, topology, catalog, params, db, governor, caps, ctx, None, None,
+    )
+}
+
+/// [`execute_logged`] plus opt-in cooperative cancellation/deadline control (Phase 6 Slice 2c) — the
+/// read-side counterpart of [`execute_write`]'s existing `cancel`/`deadline` parameters (Phase 5
+/// Slice 11a). [`execute_logged`] is now a `None, None` call into this function, so a controlled and
+/// an uncontrolled read can never drift apart, and `Some`/`Some` is the only observable difference a
+/// cancellation-aware caller sees. Logs unconditionally on success, cancellation, or any other
+/// failure — never silently skipping the log on an error path (ADR-038).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_logged_controlled<'t, R>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    execute_logged_controlled_product(
+        src,
+        physical,
+        scopes,
+        topology.read(),
+        topology,
+        catalog,
+        params,
+        db,
+        governor,
+        caps,
+        ctx,
+        cancel,
+        deadline,
+    )
+}
+
+/// Product-backed controlled read execution plus exactly one query-log event.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_logged_controlled_product<'t, R, T>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+{
+    let start = Instant::now();
+    let profile = NoProfile;
+    let result = execute_inner_product::<_, _, _, LocalRead<'t>>(
+        physical, scopes, read, topology, catalog, params, db, governor, caps, None, None, cancel,
+        deadline, &profile, false,
+    );
+    let outcome = result.as_ref().map(|rs| rs.rows.len() as u64);
+    log_query(src, params, physical, start.elapsed(), outcome, ctx);
+    result
+}
+
+/// [`execute_write`] plus opt-in cooperative cancellation/deadline control (Phase 6 Slice 4c, Story
+/// 5) -- the write-side counterpart of [`execute_logged_controlled`]. [`execute_write_logged`] is
+/// now a `None, None` call into this function, so a controlled and an uncontrolled write can never
+/// drift apart, and `Some`/`Some` is the only observable difference a cancellation-aware caller sees.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write_logged_controlled<'t, R>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    write: &'t WriteTxn<'t>,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct + TopologyReadProduct + LocalTraversalReadProduct,
+{
+    execute_write_logged_controlled_product(
+        src,
+        physical,
+        scopes,
+        topology.read(),
+        topology,
+        catalog,
+        topology.read(),
+        write,
+        params,
+        db,
+        governor,
+        caps,
+        ctx,
+        cancel,
+        deadline,
+    )
+}
+
+/// Product-backed controlled write execution plus exactly one query-log event.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write_logged_controlled_product<'t, R, T, LR>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    local_read: &'t LR,
+    write: &'t WriteTxn<'t>,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    let start = Instant::now();
+    let result = execute_write_product(
+        physical, scopes, read, topology, catalog, local_read, write, params, db, governor, caps,
+        cancel, deadline,
+    );
+    let outcome = result.as_ref().map(|rs| rs.rows.len() as u64);
+    log_query(src, params, physical, start.elapsed(), outcome, ctx);
+    result
+}
+
+/// [`execute_write`] plus one query-log event — same shape/rationale as [`execute_logged`]. A
+/// `None, None` call into [`execute_write_logged_controlled`] (Phase 6 Slice 4c, Story 5), so the
+/// uncontrolled and controlled write paths share one execution and one log emission point.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write_logged<'t, R>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    write: &'t WriteTxn<'t>,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+) -> Result<ResultSet, ExecError>
+where
+    R: QueryReadProduct + TopologyReadProduct + LocalTraversalReadProduct,
+{
+    execute_write_logged_controlled(
+        src, physical, scopes, topology, catalog, write, params, db, governor, caps, ctx, None,
+        None,
+    )
+}
+
+/// [`execute_write_and_commit`] plus one query-log event — same shape/rationale as
+/// [`execute_logged`]. Timed around the *whole* call, including the commit/rollback it performs, so
+/// the logged duration reflects the statement's full cost, not just the read/write compile+drive.
+///
+/// **Log-final-once (unchanged) + optional cooperative control (Phase 5 Slice 11a).** It still logs
+/// the FINAL execute+commit result exactly once (a commit failure logs as an error via `result`), and
+/// still consumes+commits the caller-owned `write` **without ever opening or reacquiring the write
+/// gate**. `cancel`/`deadline` are threaded into the single [`execute_write_and_commit`] drive; a
+/// cancelled/deadline-aborted drive returns `Err`, so the transaction rolls back (nothing durable) and
+/// the single log event records the failure. Both `None` = byte-identical to the pre-11a path.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write_and_commit_logged<'t>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> Result<ResultSet, ExecError> {
+    execute_write_and_commit_logged_with(
+        src,
+        physical,
+        scopes,
+        write,
+        params,
+        db,
+        governor,
+        caps,
+        ctx,
+        cancel,
+        deadline,
+        |_, _| (),
+    )
+    .map(|(result, ())| result)
+}
+
+/// Logged counterpart of [`execute_write_and_commit_with`].
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write_and_commit_logged_with<'t, R>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+    map: impl FnOnce(&ResultSet, &dyn Catalog) -> R,
+) -> Result<(ResultSet, R), ExecError> {
+    let start = Instant::now();
+    let result = execute_write_and_commit_with(
+        physical, scopes, write, params, db, governor, caps, cancel, deadline, map,
+    );
+    let outcome = result.as_ref().map(|(rs, _)| rs.rows.len() as u64);
+    log_query(src, params, physical, start.elapsed(), outcome, ctx);
+    result
+}
+
+/// Logged entry-aware counterpart of [`execute_write_and_commit_logged_with`] (Phase 5 Slice
+/// 20.3-Q19). The `on_commit_entry` callback is passed through to `commit_with_entry` unchanged;
+/// all other timing and log semantics are identical.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write_and_commit_logged_with_entry<'t, R>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+    map: impl FnOnce(&ResultSet, &dyn Catalog) -> R,
+    on_commit_entry: impl FnOnce(),
+) -> Result<(ResultSet, R), ExecError> {
+    execute_write_and_commit_logged_with_fallible_entry(
+        src,
+        physical,
+        scopes,
+        write,
+        params,
+        db,
+        governor,
+        caps,
+        ctx,
+        cancel,
+        deadline,
+        map,
+        || {
+            on_commit_entry();
+            Ok(())
+        },
+    )
+}
+
+/// [`execute_write_and_commit_logged_with_entry`] whose commit-entry callback may refuse (S3a-c
+/// Story 8). A refusal aborts before the durable commit and surfaces as the callback's own
+/// `StorageError`; timing and log semantics are otherwise identical, because both functions share
+/// one body.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_write_and_commit_logged_with_fallible_entry<'t, R>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+    map: impl FnOnce(&ResultSet, &dyn Catalog) -> R,
+    on_commit_entry: impl FnOnce() -> Result<(), grax_storage::StorageError>,
+) -> Result<(ResultSet, R), ExecError> {
+    let start = Instant::now();
+    let result = execute_write_and_commit_with_entry(
+        physical,
+        scopes,
+        write,
+        params,
+        db,
+        governor,
+        caps,
+        cancel,
+        deadline,
+        map,
+        on_commit_entry,
+    );
+    let outcome = result.as_ref().map(|(rs, _)| rs.rows.len() as u64);
+    log_query(src, params, physical, start.elapsed(), outcome, ctx);
+    result
+}
+
+/// [`execute_profile`] plus one query-log event — same shape/rationale as [`execute_logged`].
+/// `ProfileOutcome` (not a `Result`) is projected to the same `Result<u64, &ExecError>` shape
+/// `crate::querylog::log_query` expects: [`ProfileOutcome::Complete`]'s row count on success,
+/// [`ProfileOutcome::Partial`]/[`ProfileOutcome::Failed`]'s error otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile_logged<'t, R>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+) -> ProfileOutcome
+where
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    execute_profile_logged_read_product(
+        src,
+        physical,
+        scopes,
+        topology.read(),
+        topology,
+        catalog,
+        params,
+        db,
+        governor,
+        caps,
+        ctx,
+    )
+}
+
+/// Product-backed PROFILE execution plus exactly one query-log event.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile_logged_product<'t, R, T, LR>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    write: Option<&'t WriteTxn<'t>>,
+    local_read: Option<&'t LR>,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+) -> ProfileOutcome
+where
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    let start = Instant::now();
+    let outcome = execute_profile_inner_product(
+        physical, scopes, read, topology, catalog, write, local_read, params, db, governor, caps,
+        None, None,
+    );
+    let for_log: Result<u64, &ExecError> = match &outcome {
+        ProfileOutcome::Complete { result, .. } => Ok(result.rows.len() as u64),
+        ProfileOutcome::Partial { error, .. } => Err(error),
+        ProfileOutcome::Failed(error) => Err(error),
+    };
+    log_query(src, params, physical, start.elapsed(), for_log, ctx);
+    outcome
+}
+
+/// Product-backed controlled PROFILE execution plus exactly one query-log event.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile_logged_controlled_product<'t, R, T, LR>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    write: Option<&'t WriteTxn<'t>>,
+    local_read: Option<&'t LR>,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> ProfileOutcome
+where
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    let start = Instant::now();
+    let outcome = execute_profile_inner_product(
+        physical, scopes, read, topology, catalog, write, local_read, params, db, governor, caps,
+        cancel, deadline,
+    );
+    let for_log: Result<u64, &ExecError> = match &outcome {
+        ProfileOutcome::Complete { result, .. } => Ok(result.rows.len() as u64),
+        ProfileOutcome::Partial { error, .. } => Err(error),
+        ProfileOutcome::Failed(error) => Err(error),
+    };
+    log_query(src, params, physical, start.elapsed(), for_log, ctx);
+    outcome
+}
+
+/// Read-only convenience for product-backed PROFILE logging; its signature takes no local-write
+/// capability.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile_logged_read_product<'t, R, T>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+) -> ProfileOutcome
+where
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+{
+    execute_profile_logged_product::<_, _, LocalRead<'t>>(
+        src, physical, scopes, read, topology, catalog, None, None, params, db, governor, caps, ctx,
+    )
+}
+
+/// [`execute_profile_logged`] plus opt-in cooperative cancellation/deadline control (Phase 6 Slice
+/// 6a Story 1) — calls [`execute_profile_controlled`] instead of the bare, always-uncontrolled
+/// [`execute_profile`], but is otherwise byte-identical: same timing, same `ProfileOutcome`-to-
+/// `Result<u64, &ExecError>` projection, same one `log_query` emission on every path (ADR-038).
+/// `execute_profile_logged` — and, through it, `grax-query::dispatch`'s existing production
+/// `PROFILE` lane — is untouched and keeps calling the uncontrolled path.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile_logged_controlled<'t, R>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> ProfileOutcome
+where
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    let start = Instant::now();
+    let outcome = execute_profile_controlled(
+        physical, scopes, topology, catalog, params, db, governor, caps, cancel, deadline,
+    );
+    let for_log: Result<u64, &ExecError> = match &outcome {
+        ProfileOutcome::Complete { result, .. } => Ok(result.rows.len() as u64),
+        ProfileOutcome::Partial { error, .. } => Err(error),
+        ProfileOutcome::Failed(error) => Err(error),
+    };
+    log_query(src, params, physical, start.elapsed(), for_log, ctx);
+    outcome
+}
+
+/// [`execute_profile_and_commit`] plus one query-log event — same shape/rationale as
+/// [`execute_write_and_commit_logged`].
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile_and_commit_logged<'t>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+) -> ProfileOutcome {
+    let start = Instant::now();
+    let outcome = execute_profile_and_commit(physical, scopes, write, params, db, governor, caps);
+    let for_log: Result<u64, &ExecError> = match &outcome {
+        ProfileOutcome::Complete { result, .. } => Ok(result.rows.len() as u64),
+        ProfileOutcome::Partial { error, .. } => Err(error),
+        ProfileOutcome::Failed(error) => Err(error),
+    };
+    log_query(src, params, physical, start.elapsed(), for_log, ctx);
+    outcome
+}
+
+/// [`execute_profile_and_commit_logged`] plus opt-in cooperative cancellation/deadline control
+/// (Phase 6 Slice 6a Story 1) — calls [`execute_profile_and_commit_controlled`] instead of the
+/// bare, always-uncontrolled [`execute_profile_and_commit`], but is otherwise byte-identical.
+/// `execute_profile_and_commit_logged` — and, through it, `grax-query::dispatch`'s existing
+/// production `PROFILE`-wrapped-write lane — is untouched and keeps calling the uncontrolled path.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_profile_and_commit_logged_controlled<'t>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &[BTreeMap<String, Slot>],
+    write: WriteTxn<'t>,
+    params: &HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    ctx: QueryLogCtx<'_>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+) -> ProfileOutcome {
+    let start = Instant::now();
+    let outcome = execute_profile_and_commit_controlled(
+        physical, scopes, write, params, db, governor, caps, cancel, deadline,
+    );
+    let for_log: Result<u64, &ExecError> = match &outcome {
+        ProfileOutcome::Complete { result, .. } => Ok(result.rows.len() as u64),
+        ProfileOutcome::Partial { error, .. } => Err(error),
+        ProfileOutcome::Failed(error) => Err(error),
+    };
+    log_query(src, params, physical, start.elapsed(), for_log, ctx);
+    outcome
+}
+
+/// The fully-compiled, not-yet-driven form of a statement: the operator tree plus everything
+/// [`MaterializeResults`] needs to drive it, and (for [`crate::execute_profile`]'s benefit) the
+/// [`Compiler::node_groups`] correlation table and the total allocated operator count. Splitting
+/// "compile" from "drive" (below) is what lets profile execution compile *twice* — once throwaway,
+/// just to learn `n_ops` before it can size a [`grax_traverse::CollectProfile`], once for real — and
+/// drive the resulting tree exactly **once**.
+struct CompiledQuery<'t, P: ProfileSink + 't> {
+    root: BoxedOp<'t, P>,
+    frame: Frame,
+    mat_id: OpId,
+    outputs: Vec<usize>,
+    columns: Vec<String>,
+    node_groups: Vec<Vec<OpId>>,
+    n_ops: u16,
+}
+
+/// Compile (but do not drive) `physical` into a [`CompiledQuery`]. Pulled out of the old
+/// `execute_inner` so [`crate::execute_profile`] can compile once throwaway (to size
+/// [`grax_traverse::CollectProfile`], see [`CompiledQuery`]'s doc) and once for real, while
+/// the ordinary read/write entrypoints still compile-then-drive in a single call.
+/// `profile` has its own lifetime `'p`, independent of `'t`: it is only ever read *during*
+/// compilation (`Compiler::profile`'s doc) and never stored into the returned [`CompiledQuery`], so
+/// it need not live as long as `topology`/`scopes`/etc — this is what lets
+/// [`crate::execute_profile`]'s throwaway first pass hand in a `NoProfile` local that is dropped at
+/// the end of that pass, well before `'t`'s borrows (of `topology` and friends) end.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn compile_query_read_only<'t, 'p, P, R>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    param_cache: &'t ParamCache,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&CancellationToken>,
+    deadline: Option<Deadline>,
+    profile: &'p P,
+    timed: bool,
+) -> Result<CompiledQuery<'t, P>, ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    compile_query_product::<_, _, _, LocalRead<'t>>(
+        physical,
+        scopes,
+        topology.read(),
+        topology,
+        catalog,
+        params,
+        param_cache,
+        db,
+        governor,
+        caps,
+        None,
+        None,
+        cancel,
+        deadline,
+        profile,
+        timed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_query_product<'t, 'p, P, R, T, LR>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    param_cache: &'t ParamCache,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    write: Option<&'t WriteTxn<'t>>,
+    local_read: Option<&'t LR>,
+    cancel: Option<&CancellationToken>,
+    deadline: Option<Deadline>,
+    profile: &'p P,
+    timed: bool,
+) -> Result<CompiledQuery<'t, P>, ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    let query = match &physical.statement {
+        PhysicalStatement::Query(q) => q.as_ref(),
+        PhysicalStatement::CreateIndex(_) | PhysicalStatement::DropIndex(_) => {
+            // Any arrival here came through `execute`/`execute_write`/`execute_write_and_commit`/
+            // `execute_profile`, all of which are `WriteTxn`/read-product-shaped — never the right
+            // entrypoint for DDL (see `crate::ddl`'s top doc). A live `write` specifically means a
+            // `WriteTxn` is in play, which index DDL must never touch (ADR: auto-commit only) —
+            // surface that as the named boundary error rather than the generic `Unsupported`.
+            return Err(if write.is_some() {
+                ExecError::DdlRequiresAutoCommit
+            } else {
+                ExecError::Unsupported(DDL_VIA_NON_DDL_ENTRYPOINT)
+            });
+        }
+    };
+
+    // Every `$name` the statement uses must be bound now (the binder deferred this to execution).
+    let mut used_params = HashSet::new();
+    for seg in &query.segments {
+        collect_params_plan(seg, &mut used_params);
+    }
+    for name in &used_params {
+        if !params.contains_key(name) {
+            return Err(ExecError::UnknownParameter(name.clone()));
+        }
+    }
+
+    let base_slots = 1 + max_slot(query, scopes);
+    let mut cx = Compiler {
+        view: read,
+        topology,
+        catalog,
+        params,
+        param_cache,
+        db,
+        governor,
+        caps,
+        profile,
+        write,
+        local_read,
+        cancel: cancel.cloned(),
+        deadline,
+        next_id: 0,
+        next_slot: base_slots,
+        rel_count: 0,
+        incoming: None,
+        cur_scope: &EMPTY_SCOPE,
+        next_scope: None,
+        terminal: false,
+        outputs: Vec::new(),
+        columns: Vec::new(),
+        timed,
+        node_groups: Vec::new(),
+    };
+
+    let n = query.segments.len();
+    let mut prev: Option<BoxedOp<'t, P>> = None;
+    for (i, seg) in query.segments.iter().enumerate() {
+        cx.incoming = prev.take();
+        cx.cur_scope = &scopes[i];
+        cx.next_scope = scopes.get(i + 1);
+        cx.terminal = i + 1 == n;
+        prev = Some(cx.compile_plan(seg)?);
+    }
+    let root = prev.expect("a query has at least one segment");
+
+    let total_slots = cx.next_slot;
+    let max_path_edges = cx.caps.max_path_len.saturating_add(cx.rel_count);
+    let frame = Frame::new(total_slots, max_path_edges);
+    // The terminal `MaterializeResults` is never rendered by `explain::render_plan` (the hydration
+    // boundary is implicit, not a plan-document node) — its id is therefore never grouped/`Timed`,
+    // matching that it has no `PlanNode` to annotate either.
+    let mat_id = cx.fresh_id();
+    let outputs = std::mem::take(&mut cx.outputs);
+    let columns = std::mem::take(&mut cx.columns);
+    let node_groups = std::mem::take(&mut cx.node_groups);
+    let n_ops = cx.next_id;
+
+    Ok(CompiledQuery {
+        root,
+        frame,
+        mat_id,
+        outputs,
+        columns,
+        node_groups,
+        n_ops,
+    })
+}
+
+/// The **one** place an [`ExecSink`] is delivered from a driven terminal (Phase 5 Slice 07c). Drives
+/// a *prebuilt* [`MaterializeResults`] through the Slice 06b reserve-before-hydrate path
+/// ([`MaterializeResults::into_batch`], which owns the [`Caps::max_rows`] enforcement the
+/// pre-Slice-06c inline collect loop did) and calls [`ExecSink::accept_rows`] **exactly once** on
+/// success — handing over the produced columns and the owned, `Send + 'static` [`grax_core::RowBatch`].
+/// On any failure it returns `Err` without ever calling `accept_rows` (Slice 06b's own RAII releases
+/// whatever partial `OutputChannel` reservation was taken).
+///
+/// This is the shared core behind **both** execution paths, so there is exactly one delivery
+/// contract (one `into_batch`, one `accept_rows`), never a parallel one: the compiled-statement path
+/// ([`drive_into_sink`], which builds the terminal from a [`CompiledQuery`]) and the fluent path
+/// ([`drive_plan_into_sink`], which builds the terminal from a [`grax_traverse::Plan`]) both funnel
+/// their [`MaterializeResults`] through here.
+fn drive_materialize_into_sink<'t, P, R>(
+    mat: MaterializeResults<'t, P, R>,
+    columns: Vec<String>,
+    ctx: &ExecCtx<'_, P>,
+    sink: &mut impl ExecSink,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+{
+    // `into_batch` enforces `Caps::max_rows` and the reserve-before-hydrate order internally; on
+    // success it yields exactly one owned batch, delivered to the sink once. `?` converts a
+    // `TraverseError` (including the `Cap("max_rows")` breach) into `ExecError::Traverse`.
+    let batch = mat.into_batch(ctx)?;
+    sink.accept_rows(columns, batch);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_into_sink_product<'t, 'p, P, R>(
+    compiled: CompiledQuery<'t, P>,
+    read: &'t R,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+    profile: &'p P,
+    sink: &mut impl ExecSink,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+{
+    let mut ctx = ExecCtx::new(profile, governor, caps);
+    if let Some(token) = cancel {
+        ctx = ctx.with_cancel(token.clone());
+    }
+    if let Some(deadline) = deadline {
+        ctx = ctx.with_deadline(deadline);
+    }
+    let mat = MaterializeResults::from_product(
+        compiled.mat_id,
+        compiled.root,
+        read,
+        db,
+        compiled.outputs,
+        compiled.frame,
+    );
+    drive_materialize_into_sink(mat, compiled.columns, &ctx, sink)
+}
+
+/// The public prebuilt-[`Plan`](grax_traverse::Plan)-to-[`ExecSink`] driver Phase 5 Slice 07c
+/// introduces — the seam the `grax` facade's fluent API drives a raw fluent plan through. It
+/// materializes the caller's already-built `plan` over `frame` and delivers the result through the
+/// **same** `drive_materialize_into_sink` core `drive_into_sink` uses, so a fluent plan and a
+/// compiled statement reach one identical reserve-before-hydrate + `ExecSink` contract (never a
+/// second, parallel drive path). `plan.materialize` binds the terminal's `outputs` and hydration
+/// happens exactly once inside `into_batch`; on any failure `accept_rows` is never called.
+///
+/// `pub`, like [`execute_into_sink`]: the facade (a separate crate) cannot reach the private
+/// `drive_materialize_into_sink`, and every parameter type is already public ([`grax_traverse::Plan`]/
+/// [`grax_traverse::Frame`]/[`Caps`]/[`ExecSink`] are all `pub`), so this leaks no new type. `profile`
+/// carries its own lifetime `'p` (independent of the topology borrow `'t`), mirroring
+/// `drive_into_sink`/`compile_query`.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_plan_into_sink<'t, 'p, P, T>(
+    plan: grax_traverse::Plan<'t, P, T>,
+    db: DatabaseId,
+    outputs: Vec<usize>,
+    columns: Vec<String>,
+    frame: Frame,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    profile: &'p P,
+    sink: &mut impl ExecSink,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    T: grax_traverse::PlanTopology + ?Sized,
+{
+    let ctx = ExecCtx::new(profile, governor, caps);
+    let mat = plan.materialize(db, outputs, frame);
+    drive_materialize_into_sink(mat, columns, &ctx, sink)
+}
+
+/// The public compile-and-drive-into-a-sink seam Slice 06c introduces (ADR-033). Compiles the
+/// already-bound `physical` via `compile_query`, then drives it through `drive_into_sink`,
+/// delivering the sole produced [`grax_core::RowBatch`] to `sink` exactly once on success. This
+/// convenience entry point is read-only; write execution uses the product API with capabilities
+/// derived from one [`WriteTxn`]. It takes the same already-bound inputs [`execute`] does
+/// (`physical`/`scopes` come straight off
+/// a public [`crate::PreparedStatement`], built via the public [`crate::prepare_statement`]) plus the
+/// profiling sink — every parameter type is already public, so an out-of-crate caller (an integration
+/// test, or a future channel-backed adapter that converges on this one primitive rather than
+/// reimplementing compile+drive+materialize) can call it directly. `pub` for exactly that
+/// reachability reason.
+///
+/// `execute`/`execute_write` funnel through here (via `execute_inner`) with `P = NoProfile`,
+/// `timed = false`, and a batch-capturing sink; [`execute_profile`] keeps its own compile-twice/
+/// drive-once discipline and calls `drive_into_sink` directly (it cannot call this function
+/// itself, which compiles only once) — which is why the two layers are split.
+///
+/// **Optional cooperative control (Phase 5 Slice 11a).** `cancel`/`deadline` are forwarded to the
+/// [`drive_into_sink`] drive and observed per-row by [`MaterializeResults::into_batch`] /
+/// [`ExecCtx::check_control`] (cancel-first); both `None` = byte-identical to pre-11a (the read path,
+/// `execute`, always passes `None, None`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_into_sink<'t, 'p, P, R>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+    profile: &'p P,
+    timed: bool,
+    sink: &mut impl ExecSink,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    execute_into_sink_product::<_, _, _, LocalRead<'t>>(
+        physical,
+        scopes,
+        topology.read(),
+        topology,
+        catalog,
+        params,
+        db,
+        governor,
+        caps,
+        None,
+        None,
+        cancel,
+        deadline,
+        profile,
+        timed,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_into_sink_product<'t, 'p, P, R, T, LR>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    write: Option<&'t WriteTxn<'t>>,
+    local_read: Option<&'t LR>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+    profile: &'p P,
+    timed: bool,
+    sink: &mut impl ExecSink,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    // One compile per call, so a call-local cache is sufficient here (see `ParamCache`'s own doc —
+    // cross-compile sharing only matters for `execute_profile_inner`'s two independent compiles).
+    let param_cache = ParamCache::default();
+    let compiled = compile_query_product(
+        physical,
+        scopes,
+        read,
+        topology,
+        catalog,
+        params,
+        &param_cache,
+        db,
+        governor,
+        caps,
+        write,
+        local_read,
+        cancel,
+        deadline,
+        profile,
+        timed,
+    )?;
+    drive_into_sink_product(
+        compiled, read, db, governor, caps, cancel, deadline, profile, sink,
+    )
+}
+
+/// Drive an already-[`compile_query`]d tree as a bounded, cancellable **multi-batch** stream through
+/// the SAME reserve-before-hydrate core the one-shot [`drive_into_sink`] uses — here via
+/// [`MaterializeResults::drive_chunked`] instead of [`MaterializeResults::into_batch`]. Delivers the
+/// columns to `sink` exactly once (up front, even for an empty result), then a
+/// [`grax_core::RowBatch`] per non-empty chunk (each ≤ `batch_rows`). When `cancel` is `Some`, its
+/// token is attached to the [`ExecCtx`] via [`ExecCtx::with_cancel`] and observed per-row/per-chunk
+/// inside `drive_chunked`; on cancellation the drive stops with `TraverseError::Cancelled`, surfaced
+/// here as [`ExecError::Traverse`] (whose `code()` is [`grax_core::ErrorCode::Cancelled`]).
+///
+/// Plain-private like [`drive_into_sink`]: its caller ([`execute_chunked_into_sink`]) lives in this
+/// module, and a crate-visible signature would needlessly leak the module-private [`CompiledQuery`].
+#[allow(clippy::too_many_arguments)]
+fn drive_compiled_chunked_product<'t, 'p, P, R>(
+    compiled: CompiledQuery<'t, P>,
+    read: &'t R,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<grax_core::CancellationToken>,
+    batch_rows: NonZeroUsize,
+    profile: &'p P,
+    sink: &mut impl ChunkSink,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+{
+    let ctx = match cancel {
+        Some(token) => ExecCtx::new(profile, governor, caps).with_cancel(token),
+        None => ExecCtx::new(profile, governor, caps),
+    };
+    let mat = MaterializeResults::from_product(
+        compiled.mat_id,
+        compiled.root,
+        read,
+        db,
+        compiled.outputs,
+        compiled.frame,
+    );
+    // Columns are delivered exactly once, up front — before any batch, and regardless of row count
+    // (an empty result yields zero batches from `drive_chunked` but still reports its columns), so a
+    // streaming consumer always learns the shape of the result even when it is empty.
+    sink.columns(compiled.columns);
+    // `drive_chunked` reserve-before-hydrates each chunk independently and enforces `Caps::max_rows`
+    // cumulatively; `?` converts a `TraverseError` (a `Cancelled`, `Cap`, or `Resource`/hydrate
+    // failure) into `ExecError::Traverse`. `on_batch` is infallible (Slice 08a's single-stop-path
+    // invariant): a chunked consumer that wants to stop early cancels the token, never fails the
+    // callback.
+    mat.drive_chunked(&ctx, batch_rows, |b| sink.batch(b))?;
+    Ok(())
+}
+
+/// The public compile-and-drive-into-a-[`ChunkSink`] seam (Phase 5 Slice 08a) — the bounded,
+/// cancellable, multi-batch analog of the one-shot [`execute_into_sink`]. Compiles the already-bound
+/// `physical` via `compile_query` with **`write: None`**, then drives it as a stream through
+/// `drive_compiled_chunked`: `sink.columns` once, then one [`grax_core::RowBatch`] per non-empty
+/// chunk (each ≤ `batch_rows`).
+///
+/// **Read-only by construction.** Passing `write: None` to `compile_query` sends a write clause
+/// (`CREATE`/`SET`/`REMOVE`/`DELETE`) and index DDL through the same typed deferral as the read pipeline
+/// ([`execute`]) does — a [`WriteTxn`] is never threaded through the chunked seam, so streaming is
+/// strictly a read capability (writes/fluent stay eager/collected). `cancel`, when `Some`, is
+/// observed cooperatively per-row/per-chunk; a fired token stops the drive with an [`ExecError`]
+/// whose `code()` is [`grax_core::ErrorCode::Cancelled`].
+///
+/// `pub` for the same reachability reason [`execute_into_sink`] is: Slice 08c's out-of-crate producer
+/// calls it, and every parameter type (`&PhysicalParsedStatement`, scopes,
+/// [`StoreProductTopology`], the
+/// [`Catalog`] trait object, params, [`Caps`], [`grax_core::CancellationToken`], [`NonZeroUsize`], the
+/// profiling sink, and the [`ChunkSink`] bound) is already public. `profile` carries its own lifetime
+/// `'p` (independent of the topology borrow `'t`), mirroring [`execute_into_sink`]/`compile_query`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_chunked_into_sink<'t, 'p, P, R>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<grax_core::CancellationToken>,
+    batch_rows: NonZeroUsize,
+    profile: &'p P,
+    sink: &mut impl ChunkSink,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    execute_chunked_into_sink_product(
+        physical,
+        scopes,
+        topology.read(),
+        topology,
+        catalog,
+        params,
+        db,
+        governor,
+        caps,
+        cancel,
+        batch_rows,
+        profile,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_chunked_into_sink_product<'t, 'p, P, R, T>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<grax_core::CancellationToken>,
+    batch_rows: NonZeroUsize,
+    profile: &'p P,
+    sink: &mut impl ChunkSink,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+{
+    // `write: None` — streaming is strictly read-only (see this function's doc); a write clause or DDL
+    // takes `compile_query`'s typed deferral without mutation. One
+    // compile per call, so a call-local cache is sufficient (see `ParamCache`'s own doc).
+    let param_cache = ParamCache::default();
+    let compiled = compile_query_product(
+        physical,
+        scopes,
+        read,
+        topology,
+        catalog,
+        params,
+        &param_cache,
+        db,
+        governor,
+        caps,
+        None,
+        None::<&LocalRead<'t>>,
+        cancel.as_ref(),
+        None,
+        profile,
+        false,
+    )?;
+    drive_compiled_chunked_product(
+        compiled, read, db, governor, caps, cancel, batch_rows, profile, sink,
+    )
+}
+
+/// A private [`ChunkSink`] wrapper for [`execute_chunked_into_sink_logged`]: it forwards every
+/// `columns`/`batch` call to the wrapped sink unchanged while tallying the total delivered row count
+/// (summing `batch.rows().len()` across all chunks) — the streaming analog of the eager path's
+/// `rs.rows.len()`. Doing the tally here gives the query-log wrapper below a single, faithful row
+/// count to log, so the streaming event matches `execute_logged`'s in KIND (one redacted event per
+/// statement carrying row count + status + duration).
+struct CountingChunkSink<'s, S: ChunkSink> {
+    inner: &'s mut S,
+    rows: u64,
+}
+
+impl<S: ChunkSink> ChunkSink for CountingChunkSink<'_, S> {
+    fn columns(&mut self, columns: Vec<String>) {
+        self.inner.columns(columns);
+    }
+    fn batch(&mut self, batch: grax_core::RowBatch) {
+        self.rows = self.rows.saturating_add(batch.rows().len() as u64);
+        self.inner.batch(batch);
+    }
+}
+
+/// [`execute_chunked_into_sink`] plus one query-log event (ADR-038) — the bounded, cancellable,
+/// multi-batch analog of [`execute_logged`], closing Slice 08b's deferred streaming query-log gap
+/// (Phase 5 Slice 08c). Times the whole chunked drive, tallies the total delivered row count through
+/// a private `CountingChunkSink`, and emits exactly one redacted event via `crate::querylog::log_query`
+/// whether the drive succeeds or fails — the SAME single emission point inside `grax-query` that
+/// [`execute_logged`] uses (`log_query` is `pub(crate)`, not facade-reachable), so streaming reaches
+/// query-log parity in KIND without a second emitter. Logs unconditionally on both the `Ok` and `Err`
+/// paths, never silently skipping the error path (ADR-038: "this extends to error and panic logs").
+///
+/// **Duration semantics.** The event fires when the drive finishes and its `duration` is the
+/// producer's wall-clock — which, under a full bounded channel, INCLUDES time blocked on backpressure
+/// waiting for the consumer to drain. This is the honest streaming execution time; parity with the
+/// eager path is in KIND (one redacted event per statement carrying row count/status/duration), not a
+/// byte-identical duration.
+///
+/// `pub` for the same reachability reason [`execute_chunked_into_sink`] is: Slice 08c's out-of-crate
+/// producer thread drives through this variant so a streamed statement emits its query-log event, and
+/// every parameter type is already public. `profile` carries its own lifetime `'p` (independent of the
+/// topology borrow `'t`), mirroring [`execute_chunked_into_sink`].
+#[allow(clippy::too_many_arguments)]
+pub fn execute_chunked_into_sink_logged<'t, 'p, P, R>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    topology: &'t StoreProductTopology<R>,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<grax_core::CancellationToken>,
+    batch_rows: NonZeroUsize,
+    profile: &'p P,
+    ctx: QueryLogCtx<'_>,
+    sink: &mut impl ChunkSink,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct + TopologyReadProduct,
+{
+    let start = Instant::now();
+    let mut counting = CountingChunkSink {
+        inner: sink,
+        rows: 0,
+    };
+    let result = execute_chunked_into_sink(
+        physical,
+        scopes,
+        topology,
+        catalog,
+        params,
+        db,
+        governor,
+        caps,
+        cancel,
+        batch_rows,
+        profile,
+        &mut counting,
+    );
+    let outcome: Result<u64, &ExecError> = match &result {
+        Ok(()) => Ok(counting.rows),
+        Err(e) => Err(e),
+    };
+    log_query(src, params, physical, start.elapsed(), outcome, ctx);
+    result
+}
+
+/// Product-backed bounded chunked execution plus exactly one query-log event.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_chunked_into_sink_logged_product<'t, 'p, P, R, T>(
+    src: &str,
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    cancel: Option<grax_core::CancellationToken>,
+    batch_rows: NonZeroUsize,
+    profile: &'p P,
+    ctx: QueryLogCtx<'_>,
+    sink: &mut impl ChunkSink,
+) -> Result<(), ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+{
+    let start = Instant::now();
+    let mut counting = CountingChunkSink {
+        inner: sink,
+        rows: 0,
+    };
+    let result = execute_chunked_into_sink_product(
+        physical,
+        scopes,
+        read,
+        topology,
+        catalog,
+        params,
+        db,
+        governor,
+        caps,
+        cancel,
+        batch_rows,
+        profile,
+        &mut counting,
+    );
+    let outcome: Result<u64, &ExecError> = match &result {
+        Ok(()) => Ok(counting.rows),
+        Err(e) => Err(e),
+    };
+    log_query(src, params, physical, start.elapsed(), outcome, ctx);
+    result
+}
+
+/// The batch-capturing [`ExecSink`] behind `execute`/`execute_write`: the product core hands it to
+/// [`execute_into_sink_product`], which calls [`ExecSink::accept_rows`] at most once (only on success),
+/// stashing the delivered columns + [`grax_core::RowBatch`] here for conversion back to a
+/// [`ResultSet`]. `Option` because on any failure `accept_rows` is never called and the field stays
+/// `None`; on success it is set exactly once.
+#[derive(Default)]
+struct CapturingSink {
+    delivered: Option<(Vec<String>, grax_core::RowBatch)>,
+}
+
+impl ExecSink for CapturingSink {
+    fn accept_rows(&mut self, columns: Vec<String>, batch: grax_core::RowBatch) {
+        self.delivered = Some((columns, batch));
+    }
+}
+
+/// Shared product-parameterized compile-and-drive core behind read and write execution.
+#[allow(clippy::too_many_arguments)]
+fn execute_inner_product<'t, 'p, P, R, T, LR>(
+    physical: &PhysicalParsedStatement,
+    scopes: &'t [BTreeMap<String, Slot>],
+    read: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    write: Option<&'t WriteTxn<'t>>,
+    local_read: Option<&'t LR>,
+    cancel: Option<&grax_core::CancellationToken>,
+    deadline: Option<grax_core::Deadline>,
+    profile: &'p P,
+    timed: bool,
+) -> Result<ResultSet, ExecError>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    let mut sink = CapturingSink::default();
+    execute_into_sink_product(
+        physical, scopes, read, topology, catalog, params, db, governor, caps, write, local_read,
+        cancel, deadline, profile, timed, &mut sink,
+    )?;
+    // `execute_into_sink` returned `Ok`, so `accept_rows` fired exactly once (its exactly-once,
+    // only-on-success contract) and `delivered` is `Some`. Convert the owned batch back to today's
+    // `Vec<ResultRow>` shape via `RowBatch::into_rows` — which releases the engine-owned
+    // `OutputChannel` charge as the host takes ownership of the rows (ADR-058) — returning exactly
+    // what `execute`/`execute_write` returned before Slice 06c.
+    let (columns, batch) = sink
+        .delivered
+        .expect("execute_into_sink returned Ok, so accept_rows delivered exactly one batch");
+    Ok(ResultSet {
+        columns,
+        rows: batch.into_rows(),
+    })
+}
+
+static EMPTY_SCOPE: BTreeMap<String, Slot> = BTreeMap::new();
+
+type BoxedOp<'t, P> = Box<dyn Operator<P> + 't>;
+
+/// A `Compiler` generic over the profiling sink `P`. Every `grax_traverse` operator is itself
+/// generic over `P: ProfileSink` (ADR-064) — this compiler was hardcoded to `P = NoProfile` until
+/// slice 17, which needed a second instantiation (`P = CollectProfile`) for `PROFILE` execution. The
+/// existing `execute`/`execute_write`/`execute_write_and_commit` callers instantiate `Compiler<'t,
+/// NoProfile>` exactly as before — this genericity is a zero-behavior-change type-level change for
+/// them; only [`crate::execute_profile`] (slice 17c) instantiates `Compiler<'t, CollectProfile>`.
+struct Compiler<'t, 'p, P, R, T, LR>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    view: &'t R,
+    topology: &'t T,
+    catalog: &'t dyn Catalog,
+    params: &'t HashMap<String, Value>,
+    /// Shared, execution-scoped statement-parameter resolution memoization (ADR-080) — see
+    /// [`ParamCache`]'s own doc. The same instance is threaded into every `Compiler` built for one
+    /// execution, so `execute_profile_inner`'s two independent compiles share it.
+    param_cache: &'t ParamCache,
+    db: DatabaseId,
+    governor: &'t MemoryGovernor,
+    caps: Caps,
+    /// The same sink `ExecCtx` drives the compiled tree with — needed here too because the
+    /// index-seek/build-set candidate count (`Compiler::compile_index_seek`/`build_set`) is worked
+    /// out entirely at compile time, before any operator exists to record it from inside `next()`.
+    /// Lifetime `'p`, independent of `'t` — see [`compile_query`]'s doc on why.
+    profile: &'p P,
+    /// `Some` only when compiling via [`execute_write`] — the handle a write-clause `PhysicalPlan`
+    /// node (`Create`/`SetProp`/`Remove`/`Delete`) needs to actually mutate. `None` for a plain
+    /// [`execute`] call, so a write plan reaching [`Compiler::write_txn`] cleanly deflects to
+    /// [`ExecError::Unsupported`] rather than panicking.
+    write: Option<&'t WriteTxn<'t>>,
+    /// The transaction-local point reader paired with `write`. Kept separate from the common read
+    /// product so a snapshot compiler can reject write nodes without acquiring the local-only
+    /// capability.
+    local_read: Option<&'t LR>,
+    /// Owned copies of the drive's cooperative-control inputs. Most operators observe these from
+    /// `ExecCtx` while being driven; eager build-set construction happens during compilation, so it
+    /// must poll the same authority while consuming its candidate iterator.
+    cancel: Option<CancellationToken>,
+    deadline: Option<Deadline>,
+    next_id: u16,
+    next_slot: usize,
+    rel_count: usize,
+    /// The previous segment's output stream, plugged into this segment's pattern base (`Unit` leaf).
+    incoming: Option<BoxedOp<'t, P>>,
+    cur_scope: &'t BTreeMap<String, Slot>,
+    next_scope: Option<&'t BTreeMap<String, Slot>>,
+    terminal: bool,
+    /// Set while compiling the terminal `RETURN` projection: the fresh output slots
+    /// `MaterializeResults` hydrates, and their column names.
+    outputs: Vec<usize>,
+    columns: Vec<String>,
+    /// Whether every freshly-allocated operator is additionally wrapped in [`Timed`] (ADR-064's
+    /// per-node coarse time). `false` for every plain `execute`/`execute_write` call (the existing,
+    /// unwrapped tree — no extra `Box` indirection on the hot path); `true` only for
+    /// [`crate::execute_profile`]. A plain field rather than something derived from `P`, because
+    /// `Timed<P>` type-checks for *any* `P: ProfileSink` (its `now()`/`record_time` calls are no-ops
+    /// under `NoProfile`) — whether to pay the wrapping cost is a call-site policy, not a type fact.
+    timed: bool,
+    /// One entry per compiled `PhysicalPlan`/`PhysicalOp` node, in the exact pre-order
+    /// [`crate::explain::render_plan`] visits them in (`begin_node` is called before recursing into
+    /// children, mirroring `render_op`/`render_physical_plan`'s own `id = next(next_id)`-before-
+    /// recursing order) — the `i`-th group here holds every [`OpId`] allocated while compiling the
+    /// `i`-th [`crate::explain::PlanNode`] `render_plan` would produce for the same statement
+    /// (`crate::profile`'s `annotate` zips the two 1:1). A node's *own* primary operator id plus any
+    /// same-level auxiliary ids (a residual-check `Filter` from [`Compiler::wrap_checks`], a
+    /// `DISTINCT` breaker from [`Compiler::maybe_distinct`], the write-clause `Eager` wraps) land in
+    /// the same group — `render_plan` folds all of those into that one `PlanNode`'s args/identity too,
+    /// never a separate node, so this mirrors that grouping rather than exposing implementation-level
+    /// operators `EXPLAIN` never shows.
+    node_groups: Vec<Vec<OpId>>,
+}
+
+impl<'t, 'p, P, R, T, LR> Compiler<'t, 'p, P, R, T, LR>
+where
+    P: ProfileSink + 't,
+    R: QueryReadProduct,
+    T: Topology + ?Sized,
+    LR: LocalTraversalReadProduct,
+{
+    fn fresh_id(&mut self) -> OpId {
+        let id = OpId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+    fn fresh_slot(&mut self) -> usize {
+        let s = self.next_slot;
+        self.next_slot += 1;
+        s
+    }
+
+    /// Reserve a fresh node-group, to be filled by every `fresh_id_for(group, ..)` call made while
+    /// compiling one `PhysicalPlan`/`PhysicalOp` node — call this **before** recursing into that
+    /// node's children (see [`Compiler::node_groups`]'s doc on why the order matters).
+    fn begin_node(&mut self) -> usize {
+        self.node_groups.push(Vec::new());
+        self.node_groups.len() - 1
+    }
+
+    /// Allocate a fresh [`OpId`] and record it under `group` (see [`Compiler::node_groups`]).
+    fn fresh_id_for(&mut self, group: usize) -> OpId {
+        let id = self.fresh_id();
+        self.node_groups[group].push(id);
+        id
+    }
+
+    /// Wrap `op` in [`Timed`] under `id` iff [`Compiler::timed`] is set — the one call site every
+    /// freshly-constructed operator threads through, so `PROFILE`'s coarse per-node time is
+    /// attributed uniformly without `execute`/`execute_write`'s plain tree ever paying for it.
+    fn maybe_timed(&self, id: OpId, op: BoxedOp<'t, P>) -> BoxedOp<'t, P> {
+        if self.timed {
+            Box::new(Timed::new(id, op))
+        } else {
+            op
+        }
+    }
+
+    fn compile_plan(&mut self, plan: &PhysicalPlan) -> Result<BoxedOp<'t, P>, ExecError> {
+        match plan {
+            PhysicalPlan::Scan(op) => self.compile_op(op),
+            PhysicalPlan::Selection {
+                input, predicate, ..
+            } => {
+                let group = self.begin_node();
+                let child = self.compile_plan(input)?;
+                let pred = self.where_keep(predicate.clone());
+                let id = self.fresh_id_for(group);
+                Ok(self.maybe_timed(id, Box::new(Filter::new(id, child, pred))))
+            }
+            PhysicalPlan::Projection {
+                input,
+                items,
+                distinct,
+                ..
+            } => {
+                let group = self.begin_node();
+                let child = self.compile_plan(input)?;
+                let op = self.compile_projection(group, child, items)?;
+                let slots = self.projection_identity_slots(items);
+                Ok(self.maybe_distinct(group, op, *distinct, slots))
+            }
+            PhysicalPlan::Aggregate {
+                input,
+                items,
+                distinct,
+                ..
+            } => {
+                let group = self.begin_node();
+                let child = self.compile_plan(input)?;
+                let (op, slots) = self.compile_aggregate(group, child, items)?;
+                Ok(self.maybe_distinct(group, op, *distinct, slots))
+            }
+            PhysicalPlan::OrderBy { input, items, .. } => {
+                let group = self.begin_node();
+                let child = self.compile_plan(input)?;
+                self.compile_order_by(group, child, input, items)
+            }
+            PhysicalPlan::Skip { input, expr, .. } => {
+                let group = self.begin_node();
+                let child = self.compile_plan(input)?;
+                let n = self.const_u64(expr)?;
+                let id = self.fresh_id_for(group);
+                Ok(self.maybe_timed(id, Box::new(Skip::new(id, child, n))))
+            }
+            PhysicalPlan::Limit { input, expr, .. } => {
+                let group = self.begin_node();
+                let child = self.compile_plan(input)?;
+                let n = self.const_u64(expr)?;
+                let id = self.fresh_id_for(group);
+                Ok(self.maybe_timed(id, Box::new(Limit::new(id, child, n))))
+            }
+            PhysicalPlan::Create { input, clause, .. } => {
+                let group = self.begin_node();
+                // `ApplySeek` already breaks the read/write frontier under its own
+                // `MemoryOwner::EagerFrontier` reservation (ADR-065's Halloween-problem freeze) --
+                // wrapping it in a second, redundant input-side `Eager` would double-buffer the same
+                // composed frontier under two different governor owners for no purpose.
+                let already_frozen =
+                    matches!(&**input, PhysicalPlan::Scan(PhysicalOp::ApplySeek { .. }));
+                let child = self.compile_plan(input)?;
+                self.compile_create(group, child, clause, already_frozen)
+            }
+            PhysicalPlan::SetProp { input, clause, .. } => {
+                let group = self.begin_node();
+                let child = self.compile_plan(input)?;
+                self.compile_set(group, child, clause)
+            }
+            PhysicalPlan::Remove { input, clause, .. } => {
+                let group = self.begin_node();
+                let child = self.compile_plan(input)?;
+                self.compile_remove(group, child, clause)
+            }
+            PhysicalPlan::Delete { input, clause, .. } => {
+                let group = self.begin_node();
+                let child = self.compile_plan(input)?;
+                self.compile_delete(group, child, clause)
+            }
+        }
+    }
+
+    fn compile_op(&mut self, op: &PhysicalOp) -> Result<BoxedOp<'t, P>, ExecError> {
+        match op {
+            // A carried/write-only base: consume the previous segment's stream if chaining, else a
+            // single empty row (`RETURN 1`, or the anchor of a leading match-free segment). When
+            // chaining, wrap the incoming stream in a `ScopeMark` so this segment's expansions
+            // enforce relationship-uniqueness only against their own edges — standard Cypher resets
+            // uniqueness across a `WITH` (the incoming stream is the prior segment).
+            PhysicalOp::Unit { .. } => {
+                let group = self.begin_node();
+                match self.incoming.take() {
+                    Some(op) => {
+                        let id = self.fresh_id_for(group);
+                        Ok(self.maybe_timed(id, Box::new(ScopeMark::new(id, op))))
+                    }
+                    None => {
+                        let id = self.fresh_id_for(group);
+                        Ok(self.maybe_timed(id, Box::new(SingleRow::new(id))))
+                    }
+                }
+            }
+            // Provably empty (an un-interned name in the pattern): a source that yields nothing.
+            // That holds whether or not this same segment also opens with `UNWIND` (`child`,
+            // Core-P6B sub-slice 4a) -- the generator drives the segment, but the pattern is
+            // conjunctive with it and can never match, so no generated row survives either way.
+            PhysicalOp::EmptyScan { child, .. } => {
+                let group = self.begin_node();
+                match child {
+                    // The generator drives this segment, but the coexisting pattern still provably
+                    // matches nothing, so the segment's own result is empty -- exactly as it is
+                    // with no generator at all. `Limit` with a bound of 0 is that: it returns
+                    // exhaustion without ever pulling, so the whole segment short-circuits rather
+                    // than generating rows a provably-unmatchable pattern would immediately
+                    // discard. Compiling `child` anyway (rather than dropping it) is what keeps
+                    // this arm's node group aligned with `explain::render_op`, which renders
+                    // `EmptyScan` and the generator beneath it as two pre-order nodes -- PROFILE
+                    // attribution indexes straight from that pre-order into `node_groups`
+                    // (`crate::profile::annotate_node`), so a missing group here would silently
+                    // shift every later node onto a neighbour's.
+                    //
+                    // Before sub-slice 4b Pass 6 this arm returned the generator's own
+                    // `Unsupported` instead, which masked both concerns: delegating to `child`
+                    // alone would drop the emptiness and wrongly emit one row per generated item.
+                    Some(c) => {
+                        let child = self.compile_op(c)?;
+                        let id = self.fresh_id_for(group);
+                        Ok(self.maybe_timed(id, Box::new(Limit::new(id, child, 0))))
+                    }
+                    None => {
+                        let id = self.fresh_id_for(group);
+                        Ok(self.maybe_timed(id, Box::new(NodesByIds::new(id, Vec::new(), 0))))
+                    }
+                }
+            }
+            // Admitted at bind time (Core-P6B ADR-082, axis A or axis B), but this slice owns
+            // admission only — refuse before compiling any child or reaching mutation, exactly like
+            // the existing DDL-via-non-DDL-entrypoint precedent (`ddl.rs`).
+            PhysicalOp::Unsupported { reason, .. } => Err(ExecError::Unsupported(reason)),
+            // Core-P6B sub-slice 4b Pass 6 (R12): the admitted generator becomes executable.
+            // `child` is `None` for a leading generator and `Some(Unit)` post-`WITH`, and `Unit`'s
+            // own arm supplies the real carried stream out of `incoming` -- so the driving child is
+            // re-pulled once per outer row, matching ADR-083's "once per row supplied by its
+            // driving child". No slot is allocated here: `max_slot_op` already accounts for `slot`,
+            // so the frame is already wide enough and a `fresh_slot` would silently widen every
+            // frame. All governance -- list cap, byte reservation before the single clone,
+            // cumulative `max_rows`, cancel-first control polling -- lives in the operator itself
+            // (ADR-083/084, landed by Passes 1-5).
+            PhysicalOp::ApplyUnwind {
+                source,
+                slot,
+                child,
+                ..
+            } => {
+                let group = self.begin_node();
+                let child = match child {
+                    Some(c) => Some(self.compile_op(c)?),
+                    None => None,
+                };
+                let source = self.lower_unwind_source(source)?;
+                let id = self.fresh_id_for(group);
+                Ok(self.maybe_timed(
+                    id,
+                    Box::new(ApplyUnwind::new(id, child, source, self.params, slot.0)),
+                ))
+            }
+            PhysicalOp::ResidualFilter {
+                child,
+                slot,
+                prop_filters,
+                pushed_where,
+                ..
+            } => {
+                let group = self.begin_node();
+                let child = self.compile_op(child)?;
+                let checks = self.node_checks(slot.0, &[], prop_filters, pushed_where);
+                Ok(self.wrap_checks(group, child, checks))
+            }
+            PhysicalOp::AllNodesScan {
+                slot,
+                prop_filters,
+                pushed_where,
+                ..
+            } => {
+                let group = self.begin_node();
+                let id = self.fresh_id_for(group);
+                let src: BoxedOp<'t, P> =
+                    self.maybe_timed(id, Box::new(AllNodesScan::new(id, self.view, slot.0)));
+                let checks = self.node_checks(slot.0, &[], prop_filters, pushed_where);
+                Ok(self.wrap_checks(group, src, checks))
+            }
+            PhysicalOp::LabelScan {
+                label,
+                residual_labels,
+                slot,
+                prop_filters,
+                pushed_where,
+                ..
+            } => {
+                let group = self.begin_node();
+                let id = self.fresh_id_for(group);
+                let src: BoxedOp<'t, P> =
+                    self.maybe_timed(id, Box::new(LabelScan::new(id, self.view, *label, slot.0)));
+                let checks = self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
+                Ok(self.wrap_checks(group, src, checks))
+            }
+            PhysicalOp::IndexSeekScan {
+                key,
+                selected,
+                seek,
+                residual_labels,
+                slot,
+                prop_filters,
+                pushed_where,
+                ..
+            } => {
+                let group = self.begin_node();
+                let src = self.compile_index_seek(group, *key, *selected, seek, slot.0)?;
+                let checks = self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
+                Ok(self.wrap_checks(group, src, checks))
+            }
+            // Core-P6B ADR-078/sub-slice 1c: `applied` is destructured directly, never compiled via
+            // `compile_op` -- it describes *how* to re-seek the applied anchor once per driving row,
+            // not a second live plan child (ADR-078: "never a right-hand plan child").
+            PhysicalOp::ApplySeek { child, applied, .. } => {
+                let group = self.begin_node();
+                let child = self.compile_op(child)?;
+                let (to_slot, seek, checks) = self.compile_applied_seek(applied)?;
+                let residual = if checks.is_empty() {
+                    None
+                } else {
+                    Some(self.residual_keep(checks))
+                };
+                let id = self.fresh_id_for(group);
+                Ok(self.maybe_timed(
+                    id,
+                    Box::new(ApplySeek::new(id, child, to_slot, seek, residual)),
+                ))
+            }
+            PhysicalOp::Expand {
+                child,
+                from,
+                to,
+                edge,
+                rel_type,
+                direction,
+                edge_prop_filters,
+                edge_pushed_where,
+                to_prop_filters,
+                to_pushed_where,
+                to_labels,
+                ..
+            } => {
+                let group = self.begin_node();
+                let child = self.compile_op(child)?;
+                let edge_slot = self.edge_slot(*edge);
+                self.rel_count += 1;
+                let id = self.fresh_id_for(group);
+                let op: BoxedOp<'t, P> = self.maybe_timed(
+                    id,
+                    Box::new(Expand::new(
+                        id,
+                        child,
+                        self.topology,
+                        from.0,
+                        to.0,
+                        edge_slot,
+                        *direction,
+                        rel_ty(rel_type),
+                    )),
+                );
+                let mut checks =
+                    self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
+                checks.extend(self.edge_checks(edge_slot, edge_prop_filters, edge_pushed_where));
+                Ok(self.wrap_checks(group, op, checks))
+            }
+            PhysicalOp::ExpandInto {
+                child,
+                from,
+                target,
+                edge,
+                rel_type,
+                direction,
+                edge_prop_filters,
+                edge_pushed_where,
+                to_prop_filters,
+                to_pushed_where,
+                to_labels,
+                ..
+            } => {
+                let group = self.begin_node();
+                let child = self.compile_op(child)?;
+                let edge_slot = self.edge_slot(*edge);
+                self.rel_count += 1;
+                let (into_target, node_slot) = match target {
+                    PhysicalCloseTarget::Slot(s) => (IntoTarget::Node(s.0), s.0),
+                    PhysicalCloseTarget::BuildSet {
+                        key,
+                        selected,
+                        seek,
+                        to_slot,
+                    } => {
+                        let set = self.build_set(group, *key, *selected, seek)?;
+                        (
+                            IntoTarget::Set {
+                                set,
+                                to_slot: to_slot.0,
+                            },
+                            to_slot.0,
+                        )
+                    }
+                };
+                let id = self.fresh_id_for(group);
+                let op: BoxedOp<'t, P> = self.maybe_timed(
+                    id,
+                    Box::new(ExpandInto::new(
+                        id,
+                        child,
+                        self.topology,
+                        from.0,
+                        edge_slot,
+                        *direction,
+                        rel_ty(rel_type),
+                        into_target,
+                    )),
+                );
+                let mut checks =
+                    self.node_checks(node_slot, to_labels, to_prop_filters, to_pushed_where);
+                checks.extend(self.edge_checks(edge_slot, edge_prop_filters, edge_pushed_where));
+                Ok(self.wrap_checks(group, op, checks))
+            }
+            PhysicalOp::VarLengthExpand {
+                child,
+                from,
+                to,
+                target,
+                edge,
+                edge_order,
+                min,
+                max,
+                rel_type,
+                direction,
+                edge_prop_filters,
+                edge_pushed_where,
+                to_prop_filters,
+                to_pushed_where,
+                to_labels,
+                ..
+            } => {
+                if !edge_prop_filters.is_empty() || !edge_pushed_where.is_empty() {
+                    return Err(ExecError::Unsupported(
+                        "per-hop edge-property filter on a variable-length relationship",
+                    ));
+                }
+                let group = self.begin_node();
+                let child = self.compile_op(child)?;
+                let path_slot = self.fresh_slot();
+                self.rel_count += 1;
+                let vmin = min.unwrap_or(1).max(0) as usize;
+                let vmax = match max {
+                    Some(m) => (*m).max(0) as usize,
+                    None => self.caps.max_path_len,
+                };
+                let var_target = match target {
+                    PhysicalVarTarget::Any => VarTarget::Any,
+                    PhysicalVarTarget::Node(s) => VarTarget::Node(s.0),
+                    PhysicalVarTarget::Set {
+                        key,
+                        selected,
+                        seek,
+                    } => VarTarget::Set(self.build_set(group, *key, *selected, seek)?),
+                };
+                let id = self.fresh_id_for(group);
+                let op: BoxedOp<'t, P> = self.maybe_timed(
+                    id,
+                    Box::new(VarLengthExpand::new(
+                        id,
+                        child,
+                        self.topology,
+                        from.0,
+                        to.0,
+                        path_slot,
+                        *direction,
+                        rel_ty(rel_type),
+                        vmin,
+                        vmax,
+                        var_target,
+                    )),
+                );
+                let checks = self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
+                let op = self.wrap_checks(group, op, checks);
+                let Some(edge_slot) = edge else {
+                    return Ok(op);
+                };
+                let edge_order = *edge_order;
+                let item: ProjectFn<'t> = Box::new(move |frame: &Frame| {
+                    let mut edges = match frame.get(path_slot) {
+                        grax_traverse::EvalCell::PathRef { edges, .. } => edges.clone(),
+                        _ => {
+                            return Err(TraverseError::Dangling("variable-length path slot"));
+                        }
+                    };
+                    if edge_order == crate::physical::EdgeOrder::Reversed {
+                        edges.reverse();
+                    }
+                    Ok(grax_traverse::EvalCell::List(
+                        edges
+                            .into_iter()
+                            .map(grax_traverse::EvalCell::EdgeRef)
+                            .collect(),
+                    ))
+                });
+                let id = self.fresh_id_for(group);
+                Ok(self.maybe_timed(
+                    id,
+                    Box::new(Project::new(id, op, vec![(edge_slot.0, item)])),
+                ))
+            }
+        }
+    }
+
+    /// Core-P6B ADR-078/sub-slice 1c: builds the applied anchor's own per-driving-row seek closure
+    /// plus its residual `Check`s, from whichever of the three seed-scan shapes physical lowering
+    /// chose for it (`PhysicalOp::IndexSeekScan`/`LabelScan`/`AllNodesScan` -- the identical three
+    /// variants an ordinary single-anchor seed can become, since [`crate::physical::lower_seed_scan`]
+    /// is the one function that builds both this and the driving anchor's own scan). Deliberately
+    /// keeps every `grax_index` reference inside `grax-query`: `grax-traverse` must not gain a
+    /// dependency on `grax-index` (`plan/01-architecture.md` places them in the same layer), so
+    /// `ApplySeek`'s own `seek` field is a plain closure that never leaks `IndexKey`/`Predicate`
+    /// across the crate boundary -- only its already-`TraverseError`-safe, still-lazy
+    /// `Box<dyn Iterator<Item = Result<NodeId, TraverseError>>>` result does (R02: each candidate is
+    /// filtered/cap-checked/charged as it is pulled, never after being fully collected in memory).
+    fn compile_applied_seek(
+        &self,
+        applied: &PhysicalOp,
+    ) -> Result<(usize, AppliedSeekFn<'t, P>, Vec<Check>), ExecError> {
+        Ok(match applied {
+            PhysicalOp::IndexSeekScan {
+                key,
+                selected,
+                seek,
+                residual_labels,
+                slot,
+                prop_filters,
+                pushed_where,
+                ..
+            } => {
+                let view = self.view;
+                let key = *key;
+                let selected = *selected;
+                debug_assert_eq!(key, selected.key);
+                let SeekSource::Conjuncts(atoms) = seek;
+                let correlated_sources: Option<Vec<_>> = (!atoms.is_empty())
+                    .then(|| {
+                        atoms
+                            .iter()
+                            .map(|atom| match atom {
+                                SeekAtom::Eq(ValueSource::Correlated(source)) => {
+                                    Some(source.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .flatten();
+                if let Some(sources) = correlated_sources {
+                    let status = selected_index_status(view, selected)?;
+                    let db = self.db;
+                    let seek: AppliedSeekFn<'t, P> =
+                        Box::new(move |frame, ctx: &ExecCtx<'_, P>| {
+                            let Some(value) = correlated_equality_value(&sources, frame, view, db)?
+                            else {
+                                return Ok(
+                                    Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>
+                                );
+                            };
+                            let predicate = Predicate::Eq(value);
+                            match status {
+                                SelectedIndexStatus::Usable => {
+                                    match prepare_selected_prop_seek(selected, &predicate) {
+                                        PrepareOutcome::Prepared(prepared) => {
+                                            let cursor = prepared
+                                                .open(view, Some(ctx.governor))
+                                                .map_err(index_error_to_traverse)?;
+                                            let iter =
+                                                cursor.map(|r| r.map_err(index_error_to_traverse));
+                                            Ok(Box::new(iter) as Box<dyn Iterator<Item = _>>)
+                                        }
+                                        PrepareOutcome::ProvablyEmpty
+                                        | PrepareOutcome::BoundUnusable { .. } => {
+                                            Ok(Box::new(std::iter::empty())
+                                                as Box<dyn Iterator<Item = _>>)
+                                        }
+                                    }
+                                }
+                                SelectedIndexStatus::Unavailable => {
+                                    let cursor =
+                                        view.label_cursor(key.label.get(), Some(ctx.governor))?;
+                                    let iter =
+                                        cursor.map(|r| r.map(NodeId).map_err(TraverseError::from));
+                                    Ok(Box::new(iter) as Box<dyn Iterator<Item = _>>)
+                                }
+                            }
+                        });
+                    let checks =
+                        self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
+                    return Ok((slot.0, seek, checks));
+                }
+                // Resolved exactly once, here, before this closure is ever invoked -- never once
+                // per driving row, which would collapse ADR-080's statement-parameter tier into the
+                // per-row correlated tier owned by sub-slice 3c.
+                let resolved = resolve_selected_seek_source(
+                    seek,
+                    self.params,
+                    self.param_cache,
+                    self.view,
+                    selected,
+                )?;
+                let seek: AppliedSeekFn<'t, P> =
+                    Box::new(move |_frame, ctx: &ExecCtx<'_, P>| match &resolved {
+                        ResolvedSeek::Prepared(prepared) => {
+                            match prepared.open(view, Some(ctx.governor)) {
+                                Ok(seek) => {
+                                    let iter = seek.map(|r| r.map_err(index_error_to_traverse));
+                                    Ok(Box::new(iter) as Box<dyn Iterator<Item = _>>)
+                                }
+                                Err(e) => Err(index_error_to_traverse(e)),
+                            }
+                        }
+                        ResolvedSeek::ProvablyEmpty => {
+                            Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>)
+                        }
+                        ResolvedSeek::ScanFallback => {
+                            let cursor = view.label_cursor(key.label.get(), Some(ctx.governor))?;
+                            let iter = cursor.map(|r| r.map(NodeId).map_err(TraverseError::from));
+                            Ok(Box::new(iter) as Box<dyn Iterator<Item = _>>)
+                        }
+                    });
+                let checks = self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
+                (slot.0, seek, checks)
+            }
+            PhysicalOp::LabelScan {
+                label,
+                residual_labels,
+                slot,
+                prop_filters,
+                pushed_where,
+                ..
+            } => {
+                let view = self.view;
+                let label = *label;
+                let seek: AppliedSeekFn<'t, P> = Box::new(move |_frame, ctx: &ExecCtx<'_, P>| {
+                    let cursor = view.label_cursor(label.get(), Some(ctx.governor))?;
+                    let iter = cursor.map(|r| r.map(NodeId).map_err(TraverseError::from));
+                    Ok(Box::new(iter) as Box<dyn Iterator<Item = _>>)
+                });
+                let checks = self.node_checks(slot.0, residual_labels, prop_filters, pushed_where);
+                (slot.0, seek, checks)
+            }
+            PhysicalOp::AllNodesScan {
+                slot,
+                prop_filters,
+                pushed_where,
+                ..
+            } => {
+                let view = self.view;
+                let seek: AppliedSeekFn<'t, P> = Box::new(move |_frame, ctx: &ExecCtx<'_, P>| {
+                    let cursor = view.all_nodes_cursor(Some(ctx.governor))?;
+                    let iter = cursor.map(|r| r.map(NodeId).map_err(TraverseError::from));
+                    Ok(Box::new(iter) as Box<dyn Iterator<Item = _>>)
+                });
+                let checks = self.node_checks(slot.0, &[], prop_filters, pushed_where);
+                (slot.0, seek, checks)
+            }
+            // `lower_seed_scan` (the only function that ever constructs an `ApplySeek::applied`
+            // field) only ever returns one of the three variants above.
+            _ => unreachable!("ApplySeek's applied anchor is always a seed scan"),
+        })
+    }
+
+    /// An `IndexSeekScan` compiles to a `NodesByIds` over the eagerly-collected seek candidates
+    /// (ADR-050: the seek is a *candidate generator*; the caller re-applies the original predicate
+    /// as a residual — done by `node_checks`, since the seek's `prop_filters` entry is retained).
+    /// If the index is no longer `Online` at execution time, fall back to a `LabelScan` on the key's
+    /// label (the residual predicate still prunes) — conservatively slower, never wrong (ADR-068).
+    ///
+    /// The seek's candidate collection happens **here**, eagerly, before any operator in the tree
+    /// exists — so "index candidates examined" (ADR-064's db-hit) is recorded directly against the
+    /// `NodesByIds` id this call is about to allocate, not via a hook inside some operator's
+    /// `next()` the way `Expand`'s adjacency-entry work is (there is no such hook to call: by the
+    /// time `NodesByIds::next` runs, the candidates are already a plain, already-filtered `Vec`).
+    fn compile_index_seek(
+        &mut self,
+        group: usize,
+        key: IndexKey,
+        selected: SelectedIndex,
+        seek: &SeekSource,
+        slot: usize,
+    ) -> Result<BoxedOp<'t, P>, ExecError> {
+        debug_assert_eq!(key, selected.key);
+        match resolve_selected_seek_source(
+            seek,
+            self.params,
+            self.param_cache,
+            self.view,
+            selected,
+        )? {
+            ResolvedSeek::Prepared(prepared) => {
+                let seek = prepared.open(self.view, Some(self.governor))?;
+                let ids = seek.collect::<Result<Vec<_>, _>>()?;
+                let id = self.fresh_id_for(group);
+                self.profile.record_work(id, ids.len() as u64);
+                Ok(self.maybe_timed(id, Box::new(NodesByIds::new(id, ids, slot))))
+            }
+            ResolvedSeek::ProvablyEmpty => {
+                let id = self.fresh_id_for(group);
+                self.profile.record_work(id, 0);
+                Ok(self.maybe_timed(id, Box::new(NodesByIds::new(id, Vec::new(), slot))))
+            }
+            ResolvedSeek::ScanFallback => {
+                let id = self.fresh_id_for(group);
+                Ok(self.maybe_timed(id, Box::new(LabelScan::new(id, self.view, key.label, slot))))
+            }
+        }
+    }
+
+    /// Build the ADR-067 bound set (memory-governed) from an index seek's candidates. If the index
+    /// is no longer `Online` at execution time, fall back to enumerating *every* node carrying the
+    /// key's label — a superset the caller's residual `to_prop_filters` then prunes (ADR-050/068) —
+    /// exactly mirroring `compile_index_seek`. An *empty* set here would be silently wrong: the
+    /// `BoundSet` is a membership filter, so `ExpandInto`/`VarLengthExpand` reject every neighbor
+    /// missing from it, and a residual filter can only *remove* rows, never add them back — an
+    /// offline index would drop the query to zero rows instead of returning the matching neighbors.
+    ///
+    /// Charges the candidate count as work against `group`'s own eventual `ExpandInto`/
+    /// `VarLengthExpand` id — this build happens *before* that id is allocated, so it is recorded via
+    /// a synthetic id reserved in `group` right here rather than threading the not-yet-existent id
+    /// backward (mirroring `compile_index_seek`'s direct-record approach, just one call earlier).
+    fn build_set(
+        &mut self,
+        group: usize,
+        key: IndexKey,
+        selected: SelectedIndex,
+        seek: &SeekSource,
+    ) -> Result<BoundSet, ExecError> {
+        debug_assert_eq!(key, selected.key);
+
+        // A build set is consumed during compilation, before the normal drive `ExecCtx` exists.
+        // Construct and poll the drive's exact cancel-first control authority before even resolving
+        // or opening a cursor: a pre-fired control signal must beat a simultaneous cursor-resource
+        // refusal just as it does at every driven frontier.
+        let mut control = ExecCtx::new(self.profile, self.governor, self.caps);
+        if let Some(cancel) = &self.cancel {
+            control = control.with_cancel(cancel.clone());
+        }
+        if let Some(deadline) = self.deadline {
+            control = control.with_deadline(deadline);
+        }
+        control.check_control()?;
+
+        let candidates: Box<dyn Iterator<Item = Result<NodeId, TraverseError>> + '_> =
+            match resolve_selected_seek_source(
+                seek,
+                self.params,
+                self.param_cache,
+                self.view,
+                selected,
+            )? {
+                ResolvedSeek::Prepared(prepared) => Box::new(
+                    prepared
+                        .open(self.view, Some(self.governor))?
+                        .map(|result| result.map_err(index_error_to_traverse)),
+                ),
+                ResolvedSeek::ProvablyEmpty => Box::new(std::iter::empty()),
+                ResolvedSeek::ScanFallback => Box::new(
+                    self.view
+                        .label_cursor(key.label.get(), Some(self.governor))?
+                        .map(|result| result.map(NodeId).map_err(TraverseError::from)),
+                ),
+            };
+
+        // Reserve the temporary raw-id vector before every explicit capacity growth. As in
+        // `ApplySeek`, charge twice the requested capacity delta before fallible allocation to cover
+        // allocator rounding; `Vec::push` can therefore never trigger an implicit uncharged grow.
+        // `BoundSet::build` separately reserves the hashed set, and keeping this reservation alive
+        // through that call accounts for their construction-time overlap.
+        let mut raw_reservation = self
+            .governor
+            .try_reserve(MemoryOwner::Query, 0)
+            .map_err(TraverseError::from)?;
+        let mut ids = Vec::new();
+        for candidate in candidates {
+            control.check_control()?;
+            let id = candidate?;
+            if ids.len() == ids.capacity() {
+                let additional = if ids.capacity() == 0 {
+                    4
+                } else {
+                    ids.capacity()
+                };
+                let charged_units = additional
+                    .checked_mul(2)
+                    .ok_or(TraverseError::Cap("bound-set candidate capacity overflow"))?;
+                let bytes = charged_units
+                    .checked_mul(std::mem::size_of::<NodeId>())
+                    .ok_or(TraverseError::Cap("bound-set candidate capacity overflow"))?;
+                raw_reservation
+                    .try_grow(bytes)
+                    .map_err(TraverseError::from)?;
+                ids.try_reserve_exact(additional).map_err(|_| {
+                    TraverseError::Resource(ResourceLimit {
+                        owner: MemoryOwner::Query,
+                        requested: bytes,
+                        in_use: self.governor.in_use(),
+                        cap: self.governor.cap(),
+                    })
+                })?;
+            }
+            ids.push(id);
+        }
+        control.check_control()?;
+        let examined = ids.len();
+        let set = BoundSet::build(ids, self.governor)?;
+        let build_id = self.fresh_id_for(group);
+        self.profile.record_work(build_id, examined as u64);
+        Ok(set)
+    }
+
+    fn edge_slot(&mut self, edge: Option<Slot>) -> usize {
+        match edge {
+            Some(s) => s.0,
+            None => self.fresh_slot(),
+        }
+    }
+
+    fn node_checks(
+        &self,
+        slot: usize,
+        labels: &[LabelId],
+        prop_filters: &[(BoundPropKey, Expr)],
+        pushed_where: &[Expr],
+    ) -> Vec<Check> {
+        let mut checks = Vec::new();
+        for l in labels {
+            checks.push(Check::Label { slot, label: *l });
+        }
+        for (k, v) in prop_filters {
+            match k {
+                BoundPropKey::Known(prop) => checks.push(Check::NodeProp {
+                    slot,
+                    prop: *prop,
+                    value: v.clone(),
+                }),
+                BoundPropKey::Unknown(_) => checks.push(Check::Never),
+            }
+        }
+        for w in pushed_where {
+            checks.push(Check::Where { expr: w.clone() });
+        }
+        checks
+    }
+
+    fn edge_checks(
+        &self,
+        slot: usize,
+        prop_filters: &[(BoundPropKey, Expr)],
+        pushed_where: &[Expr],
+    ) -> Vec<Check> {
+        let mut checks = Vec::new();
+        for (k, v) in prop_filters {
+            match k {
+                BoundPropKey::Known(prop) => checks.push(Check::EdgeProp {
+                    slot,
+                    prop: *prop,
+                    value: v.clone(),
+                }),
+                BoundPropKey::Unknown(_) => checks.push(Check::Never),
+            }
+        }
+        for w in pushed_where {
+            checks.push(Check::Where { expr: w.clone() });
+        }
+        checks
+    }
+
+    /// Wrap `op` in a residual [`Filter`] enforcing `checks` (all must be `True`). No-op if empty.
+    /// The allocated id (if any) joins `group` — `render_plan` folds this residual check into the
+    /// same [`crate::explain::PlanNode`] as the scan/expand it guards, not a separate node.
+    fn wrap_checks(
+        &mut self,
+        group: usize,
+        op: BoxedOp<'t, P>,
+        checks: Vec<Check>,
+    ) -> BoxedOp<'t, P> {
+        if checks.is_empty() {
+            return op;
+        }
+        let keep = self.residual_keep(checks);
+        let id = self.fresh_id_for(group);
+        self.maybe_timed(id, Box::new(Filter::new(id, op, keep)))
+    }
+
+    /// Lower an ADR-083-admitted bound `UNWIND` source into `grax-traverse`'s own traversal-level
+    /// representation. Total over exactly the two shapes `crate::bind`'s own `bind_unwind_source`
+    /// admits: a bare `$name`, or `<var>.<key>` over a bare UNWIND-origin variable. The lowering
+    /// lives here, not in `grax-traverse`, because that crate sits below this one and cannot depend
+    /// on the AST -- it reimplements the shape destructuring, never calls into it.
+    ///
+    /// The nested case resolves its base slot from [`Self::cur_scope`], the segment's own
+    /// post-`UNWIND`-augmented name scope, because [`UnwindSource::Property`] needs the slot at
+    /// *compile* time whereas `crate::eval` resolves variables per row at run time. Provenance is
+    /// already guaranteed upstream: the binder only admits a nested source whose base is one of its
+    /// own recorded UNWIND-origin slots.
+    ///
+    /// Both fallback arms are structurally unreachable -- every other shape was rejected at bind
+    /// time -- so they refuse rather than panic, matching [`Self::write_txn`]'s own
+    /// deflect-don't-panic discipline for a state the binder is supposed to make impossible.
+    fn lower_unwind_source(&self, source: &Expr) -> Result<UnwindSource, ExecError> {
+        let unresolved = || ExecError::Unsupported(crate::logical::APPLY_UNWIND_SOURCE_UNRESOLVED);
+        match &source.kind {
+            ExprKind::Parameter(name) => Ok(UnwindSource::Parameter(name.clone())),
+            ExprKind::PropertyAccess(base, key) => match &base.kind {
+                ExprKind::Variable(name) => match self.cur_scope.get(name) {
+                    Some(slot) => Ok(UnwindSource::Property {
+                        slot: slot.0,
+                        key: key.clone(),
+                    }),
+                    None => Err(unresolved()),
+                },
+                _ => Err(unresolved()),
+            },
+            _ => Err(unresolved()),
+        }
+    }
+
+    /// A [`KeepFn`] closure evaluating all `checks` over the shared frame + the read snapshot.
+    fn residual_keep(&self, checks: Vec<Check>) -> KeepFn<'t> {
+        let view = self.view;
+        let catalog = self.catalog;
+        let params = self.params;
+        let scope = self.cur_scope;
+        let db = self.db;
+        Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
+            let ectx = EvalCtx {
+                view,
+                catalog,
+                params,
+                scope,
+                db,
+            };
+            for c in &checks {
+                let ok = match c {
+                    Check::Never => false,
+                    Check::Label { slot, label } => {
+                        let id = frame.node_at(*slot)?;
+                        let snap = view.node(id, db)?.ok_or(TraverseError::Dangling("node"))?;
+                        snap.labels.contains(label)
+                    }
+                    Check::NodeProp { slot, prop, value } => {
+                        let id = frame.node_at(*slot)?;
+                        let snap = view.node(id, db)?.ok_or(TraverseError::Dangling("node"))?;
+                        let actual = snap.props.get(prop).cloned().unwrap_or(Value::Null);
+                        prop_matches(&actual, value, frame, &ectx)?
+                    }
+                    Check::EdgeProp { slot, prop, value } => {
+                        let eid = frame
+                            .get(*slot)
+                            .as_edge()
+                            .ok_or(TraverseError::SlotNotNode(*slot))?;
+                        let snap = view.edge(eid, db)?.ok_or(TraverseError::Dangling("edge"))?;
+                        let actual = snap.props.get(prop).cloned().unwrap_or(Value::Null);
+                        prop_matches(&actual, value, frame, &ectx)?
+                    }
+                    Check::Where { expr } => eval_predicate(expr, frame, &ectx)? == Trilean::True,
+                };
+                if !ok {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    /// A `WHERE`/`WITH`-`WHERE` keep-closure: keep iff the predicate is definitely `True`.
+    fn where_keep(&self, predicate: Expr) -> KeepFn<'t> {
+        let view = self.view;
+        let catalog = self.catalog;
+        let params = self.params;
+        let scope = self.cur_scope;
+        let db = self.db;
+        Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
+            let ectx = EvalCtx {
+                view,
+                catalog,
+                params,
+                scope,
+                db,
+            };
+            Ok(eval_predicate(&predicate, frame, &ectx)? == Trilean::True)
+        })
+    }
+
+    fn compile_projection(
+        &mut self,
+        group: usize,
+        child: BoxedOp<'t, P>,
+        items: &[ReturnItem],
+    ) -> Result<BoxedOp<'t, P>, ExecError> {
+        if self.terminal {
+            // Terminal `RETURN`: each item projects into a fresh output slot the terminal
+            // `MaterializeResults` hydrates; record the slots and column names.
+            let mut proj_items: Vec<(usize, ProjectFn<'t>)> = Vec::with_capacity(items.len());
+            let mut outputs = Vec::with_capacity(items.len());
+            let mut columns = Vec::with_capacity(items.len());
+            for item in items {
+                let slot = self.fresh_slot();
+                outputs.push(slot);
+                columns.push(column_name(item));
+                proj_items.push((slot, self.project_fn(item.expr.clone())));
+            }
+            self.outputs = outputs;
+            self.columns = columns;
+            let id = self.fresh_id_for(group);
+            Ok(self.maybe_timed(id, Box::new(Project::new(id, child, proj_items))))
+        } else {
+            // Intermediate `WITH`: only *computed* items need a projection node — a bare-variable
+            // or pure-rename item carries its slot forward unchanged (the binder assigns the alias
+            // the same slot), so it is a no-op here.
+            let next_scope = self
+                .next_scope
+                .expect("a non-terminal segment is always followed by another");
+            let mut proj_items: Vec<(usize, ProjectFn<'t>)> = Vec::new();
+            for item in items {
+                let Some(target) = target_slot(item, next_scope) else {
+                    continue;
+                };
+                if let ExprKind::Variable(name) = &item.expr.kind {
+                    if self.cur_scope.get(name).map(|s| s.0) == Some(target) {
+                        continue; // pass-through: same slot on both sides
+                    }
+                }
+                proj_items.push((target, self.project_fn(item.expr.clone())));
+            }
+            if proj_items.is_empty() {
+                return Ok(child);
+            }
+            let id = self.fresh_id_for(group);
+            Ok(self.maybe_timed(id, Box::new(Project::new(id, child, proj_items))))
+        }
+    }
+
+    fn project_fn(&self, expr: Expr) -> ProjectFn<'t> {
+        let view = self.view;
+        let catalog = self.catalog;
+        let params = self.params;
+        let scope = self.cur_scope;
+        let db = self.db;
+        Box::new(move |frame: &Frame| {
+            let ectx = EvalCtx {
+                view,
+                catalog,
+                params,
+                scope,
+                db,
+            };
+            eval(&expr, frame, &ectx)
+        })
+    }
+
+    /// A projection/eval closure over an explicit **owned** scope (used by `ORDER BY`, whose keys
+    /// resolve against the projection's *output* columns / next-segment scope, not the pattern
+    /// scope). Owning the scope sidesteps the lifetime of a synthesized augmented map.
+    fn project_fn_scoped(&self, expr: Expr, scope: BTreeMap<String, Slot>) -> ProjectFn<'t> {
+        let view = self.view;
+        let catalog = self.catalog;
+        let params = self.params;
+        let db = self.db;
+        Box::new(move |frame: &Frame| {
+            let ectx = EvalCtx {
+                view,
+                catalog,
+                params,
+                scope: &scope,
+                db,
+            };
+            eval(&expr, frame, &ectx)
+        })
+    }
+
+    /// The slots that identify a projection's output rows, for a `DISTINCT` dedup: the terminal
+    /// `RETURN`'s output slots, or an intermediate `WITH`'s next-segment target slots.
+    fn projection_identity_slots(&self, items: &[ReturnItem]) -> Vec<usize> {
+        if self.terminal {
+            self.outputs.clone()
+        } else {
+            let next = self
+                .next_scope
+                .expect("a non-terminal segment has a successor");
+            items
+                .iter()
+                .filter_map(|it| target_slot(it, next))
+                .collect()
+        }
+    }
+
+    /// Wrap `op` in a `DISTINCT` breaker over `slots` if `distinct`; otherwise pass it through. The
+    /// allocated id (if any) joins `group` — `DISTINCT` is an arg on the same `Projection`/
+    /// `Aggregate` [`crate::explain::PlanNode`], never its own node.
+    fn maybe_distinct(
+        &mut self,
+        group: usize,
+        op: BoxedOp<'t, P>,
+        distinct: bool,
+        slots: Vec<usize>,
+    ) -> BoxedOp<'t, P> {
+        if !distinct {
+            return op;
+        }
+        let id = self.fresh_id_for(group);
+        self.maybe_timed(id, Box::new(Distinct::new(id, op, slots)))
+    }
+
+    /// Compile a `RETURN`/`WITH` aggregation into a [`grax_traverse::Aggregate`] breaker: the
+    /// non-aggregate items are grouping keys (`aggregate-semantics` §7), the aggregate items each a
+    /// top-level function call. Returns the operator and its output slots (for a `DISTINCT` wrap).
+    fn compile_aggregate(
+        &mut self,
+        group: usize,
+        child: BoxedOp<'t, P>,
+        items: &[AggregateItem],
+    ) -> Result<(BoxedOp<'t, P>, Vec<usize>), ExecError> {
+        let next = if self.terminal {
+            None
+        } else {
+            Some(
+                self.next_scope
+                    .expect("a non-terminal segment has a successor"),
+            )
+        };
+        let mut groups: Vec<GroupColumn<'t>> = Vec::new();
+        let mut aggs: Vec<AggColumn<'t>> = Vec::new();
+        let mut out_slots: Vec<usize> = Vec::with_capacity(items.len());
+        let mut columns: Vec<String> = Vec::with_capacity(items.len());
+        for item in items {
+            let slot = match next {
+                None => self.fresh_slot(),
+                Some(scope) => agg_target_slot(item, scope).ok_or(ExecError::Unsupported(
+                    "WITH aggregate item without a carried alias",
+                ))?,
+            };
+            out_slots.push(slot);
+            columns.push(agg_column_name(item));
+            if item.is_aggregate {
+                let (kind, arg) = self.parse_aggregate(&item.expr)?;
+                aggs.push(AggColumn {
+                    kind,
+                    arg,
+                    out_slot: slot,
+                });
+            } else {
+                groups.push(GroupColumn {
+                    key: self.project_fn(item.expr.clone()),
+                    out_slot: slot,
+                });
+            }
+        }
+        if self.terminal {
+            self.outputs = out_slots.clone();
+            self.columns = columns;
+        }
+        let id = self.fresh_id_for(group);
+        let op: BoxedOp<'t, P> = self.maybe_timed(
+            id,
+            Box::new(Aggregate::new(id, child, groups, aggs, self.db)),
+        );
+        Ok((op, out_slots))
+    }
+
+    /// Classify a single aggregate item's expression, which must be a **top-level** aggregate call
+    /// (`count(*)`/`count(e)`/`sum(e)`/`avg(e)`/`min(e)`/`max(e)`/`collect(e)`). A compound
+    /// expression around an aggregate (`sum(x)+1`) or a nested aggregate (`sum(count(x))`) is a
+    /// documented v1 deferral, surfaced as [`ExecError::Unsupported`] rather than mis-evaluated.
+    fn parse_aggregate(&self, expr: &Expr) -> Result<(AggKind, Option<ProjectFn<'t>>), ExecError> {
+        let ExprKind::FunctionCall { name, args } = &expr.kind else {
+            return Err(ExecError::Unsupported(
+                "aggregate must be a top-level function call in v1",
+            ));
+        };
+        // `count(*)` is the only zero-value-arg form.
+        if name == "count" {
+            if let [only] = args.as_slice() {
+                if matches!(only.kind, ExprKind::Wildcard) {
+                    return Ok((AggKind::CountStar, None));
+                }
+            }
+        }
+        let kind = match name.as_str() {
+            "count" => AggKind::Count,
+            "sum" => AggKind::Sum,
+            "avg" => AggKind::Avg,
+            "min" => AggKind::Min,
+            "max" => AggKind::Max,
+            "collect" => AggKind::Collect,
+            _ => {
+                return Err(ExecError::Unsupported(
+                    "aggregate must be a top-level function call in v1",
+                ))
+            }
+        };
+        let [arg] = args.as_slice() else {
+            return Err(ExecError::Unsupported("aggregate function arity"));
+        };
+        if crate::logical::expr_contains_aggregate(arg) {
+            return Err(ExecError::Unsupported("nested aggregate"));
+        }
+        Ok((kind, Some(self.project_fn(arg.clone()))))
+    }
+
+    /// The write handle a write-clause compile step needs. `None` (a plain [`execute`] call given a
+    /// write-clause plan) returns the typed deferral rather than panicking —
+    /// this can only happen if a caller mis-selects `execute` over `execute_write` for a statement
+    /// that binding/planning already determined has a write clause.
+    fn write_txn(&self) -> Result<&'t WriteTxn<'t>, ExecError> {
+        self.write.ok_or(ExecError::Unsupported(
+            "a write statement must be executed via execute_write",
+        ))
+    }
+
+    fn local_read(&self) -> Result<&'t LR, ExecError> {
+        self.local_read.ok_or(ExecError::Unsupported(
+            "a write statement must be executed via execute_write",
+        ))
+    }
+
+    /// A `CREATE`/`SET`/`REMOVE` label to a concrete [`LabelId`], interning it now (inside the same
+    /// [`WriteTxn`] this statement is writing through) if the catalog never had this name before —
+    /// unlike a `MATCH` pattern's `BoundLabel::Unknown`, which just means "matches nothing," a write
+    /// clause genuinely needs the id to exist to write it (ADR: write-time names are interned only
+    /// by actual Coordinator execution, never at bind/plan/`EXPLAIN` time). Interning is itself a
+    /// mutation the Coordinator can refuse over-cap (`StorageError::WriteTooLarge`) — routed through
+    /// [`map_write_error`] like every other Coordinator call in this module (review-caught: the
+    /// bare `?` this used to be would convert via `ExecError`'s generic `#[from] StorageError`
+    /// instead, so a cap breach that happened to land on an intern call surfaced as
+    /// `ExecError::Storage` while every other cap breach surfaces the structured
+    /// `ExecError::Traverse(TraverseError::WriteTooLarge(_))` — a caller matching on the latter
+    /// would inconsistently miss this path).
+    fn resolve_label(&self, l: &BoundLabel) -> Result<LabelId, ExecError> {
+        match l {
+            BoundLabel::Known(id) => Ok(*id),
+            BoundLabel::Unknown(name) => {
+                let id = self
+                    .write_txn()?
+                    .intern_label(name)
+                    .map_err(map_write_error)?;
+                Ok(id)
+            }
+        }
+    }
+
+    /// A `CREATE` relationship's type to a concrete [`RelTypeId`], interning an unseen name exactly
+    /// like [`Compiler::resolve_label`] (including routing the cap-breach case through
+    /// [`map_write_error`]). `BoundRelType::Any` (`CREATE (a)-[]->(b)`, no `:TYPE`
+    /// written at all) is rejected — real Cypher requires an explicit type on a created
+    /// relationship; the parser/binder share `Any` with `MATCH`'s legitimate "any type" reading, so
+    /// this is the layer that actually owns the CREATE-specific requirement.
+    fn resolve_rel_type(&self, r: &BoundRelType) -> Result<RelTypeId, ExecError> {
+        match r {
+            BoundRelType::Known(id) => Ok(*id),
+            BoundRelType::Unknown(name) => {
+                let id = self
+                    .write_txn()?
+                    .intern_reltype(name)
+                    .map_err(map_write_error)?;
+                Ok(id)
+            }
+            BoundRelType::Any => Err(ExecError::Unsupported(
+                "CREATE requires an explicit relationship type",
+            )),
+        }
+    }
+
+    /// A property key written inline in a write clause to a concrete [`PropKeyId`], interning an
+    /// unseen name exactly like [`Compiler::resolve_label`] (including the [`map_write_error`]
+    /// routing for a cap breach).
+    fn resolve_prop_key(&self, k: &BoundPropKey) -> Result<PropKeyId, ExecError> {
+        match k {
+            BoundPropKey::Known(id) => Ok(*id),
+            BoundPropKey::Unknown(name) => {
+                let id = self
+                    .write_txn()?
+                    .intern_propkey(name)
+                    .map_err(map_write_error)?;
+                Ok(id)
+            }
+        }
+    }
+
+    /// Compile each `(BoundPropKey, Expr)` pair of an inline write-clause property map into a
+    /// resolved `(PropKeyId, ProjectFn)` list, evaluated fresh per buffered row.
+    fn compile_write_props(
+        &mut self,
+        props: &[(BoundPropKey, Expr)],
+    ) -> Result<Vec<(PropKeyId, ProjectFn<'t>)>, ExecError> {
+        props
+            .iter()
+            .map(|(k, v)| Ok((self.resolve_prop_key(k)?, self.project_fn(v.clone()))))
+            .collect()
+    }
+
+    /// Compile a `CREATE` clause into a [`grax_traverse::Create`] operator over an [`Eager`]-wrapped
+    /// `child` (ADR-065: the whole match-phase frontier is buffered before the first mutation runs).
+    /// Walks each `BoundCreatePath` in its own written order — start node, then each
+    /// (edge, node) step — so a later step's edge can reference an earlier step's freshly-created
+    /// node by slot; a *reused* node (already `MATCH`-bound) contributes no [`CreateNodeSpec`], only
+    /// its slot as an edge endpoint.
+    ///
+    /// **Wrapped in `Eager` on *both* sides — a review-caught blocker.** The input-side `Eager`
+    /// (ADR-065) buffers the match phase before the first mutation runs; that alone is not enough,
+    /// because `Create` itself is an ordinary *lazy* streaming operator, and `RETURN ... LIMIT`/
+    /// `SKIP` are compiled ABOVE the write clause (`logical.rs`'s `lower_segment`: `wrap_write` runs
+    /// before `wrap_projection_tail`). A `Limit` above a lazy `Create` stops pulling once it has
+    /// enough *output* rows — so `Create::next` (and the mutation it performs) would simply never
+    /// run for the remaining matched rows, silently dropping writes for `MATCH (a) CREATE (b:X)
+    /// RETURN b LIMIT 1` (confirmed empirically: only 1 of N nodes got created). A write clause must
+    /// run for **every** matched row regardless of what a downstream clause does with the *output*
+    /// rows, so `Create` is wrapped in a second, output-side `Eager` too: it drains `Create` to
+    /// exhaustion (running every mutation) on the very first pull, before any row — and therefore
+    /// before any `Limit`/`Skip` above it — is ever yielded.
+    fn compile_create(
+        &mut self,
+        group: usize,
+        child: BoxedOp<'t, P>,
+        clause: &BoundCreateClause,
+        already_frozen: bool,
+    ) -> Result<BoxedOp<'t, P>, ExecError> {
+        let write = self.write_txn()?;
+        let _local_read = self.local_read()?;
+        let eager: BoxedOp<'t, P> = if already_frozen {
+            child
+        } else {
+            let eager_id = self.fresh_id_for(group);
+            self.maybe_timed(eager_id, Box::new(Eager::new(eager_id, child)))
+        };
+
+        let mut nodes: Vec<CreateNodeSpec<'t>> = Vec::new();
+        let mut edges: Vec<CreateEdgeSpec<'t>> = Vec::new();
+
+        for path in &clause.patterns {
+            let mut prev_slot = self.compile_create_node(&path.start, &mut nodes)?;
+            for (edge, node) in &path.steps {
+                let node_slot = self.compile_create_node(node, &mut nodes)?;
+                let rel_type = self.resolve_rel_type(&edge.rel_type)?;
+                let props = self.compile_write_props(&edge.props)?;
+                let edge_slot = edge.slot.map(|s| s.0);
+                // The pattern's own written arrow direction decides src/dst; CREATE has no
+                // "either direction" reading the way MATCH's undirected `-[]-` does.
+                let (from_slot, to_slot) = match edge.direction {
+                    PatternDirection::Outgoing => (prev_slot, node_slot),
+                    PatternDirection::Incoming => (node_slot, prev_slot),
+                    PatternDirection::Either => {
+                        return Err(ExecError::Unsupported(
+                            "CREATE requires a directed relationship",
+                        ))
+                    }
+                };
+                edges.push(CreateEdgeSpec {
+                    from_slot,
+                    to_slot,
+                    edge_slot,
+                    rel_type,
+                    props,
+                });
+                prev_slot = node_slot;
+            }
+        }
+
+        let id = self.fresh_id_for(group);
+        let create: BoxedOp<'t, P> =
+            self.maybe_timed(id, Box::new(Create::new(id, eager, nodes, edges, write)));
+        let out_id = self.fresh_id_for(group);
+        Ok(self.maybe_timed(out_id, Box::new(Eager::new(out_id, create))))
+    }
+
+    /// Resolve one `CREATE` pattern node to its frame slot, pushing a [`CreateNodeSpec`] into `out`
+    /// only if it is *fresh* (a reused node needs no spec — see [`Compiler::compile_create`]'s doc).
+    fn compile_create_node(
+        &mut self,
+        node: &BoundCreateNode,
+        out: &mut Vec<CreateNodeSpec<'t>>,
+    ) -> Result<usize, ExecError> {
+        let slot = match node.binding {
+            NodeBinding::Fresh(s) => s.0,
+            NodeBinding::Reused(s) => return Ok(s.0),
+        };
+        let mut labels = Vec::with_capacity(node.labels.len());
+        for l in &node.labels {
+            labels.push(self.resolve_label(l)?);
+        }
+        let props = self.compile_write_props(&node.props)?;
+        out.push(CreateNodeSpec {
+            slot,
+            labels,
+            props,
+        });
+        Ok(slot)
+    }
+
+    /// Compile a `SET` clause into a [`grax_traverse::SetProp`] operator over an [`Eager`]-wrapped
+    /// `child`, itself wrapped in a second, output-side `Eager` — the same double-`Eager` shape
+    /// [`Compiler::compile_create`] uses and for the identical reason (a review-caught blocker
+    /// there): `SetProp` is an ordinary lazy streaming operator, and a downstream `RETURN ... LIMIT`/
+    /// `SKIP` compiles *above* the write clause, so without the output-side breaker a `Limit` could
+    /// stop pulling `SetProp` before every matched row's mutation ran — silently dropping writes.
+    fn compile_set(
+        &mut self,
+        group: usize,
+        child: BoxedOp<'t, P>,
+        clause: &BoundSetClause,
+    ) -> Result<BoxedOp<'t, P>, ExecError> {
+        let write = self.write_txn()?;
+        let local_read = self.local_read()?;
+        let db = self.db;
+        let eager_id = self.fresh_id_for(group);
+        let eager: BoxedOp<'t, P> =
+            self.maybe_timed(eager_id, Box::new(Eager::new(eager_id, child)));
+
+        let items = clause
+            .items
+            .iter()
+            .map(|item| self.compile_set_item(item))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let id = self.fresh_id_for(group);
+        let set: BoxedOp<'t, P> = self.maybe_timed(
+            id,
+            Box::new(SetProp::new(id, eager, items, write, local_read, db)),
+        );
+        let out_id = self.fresh_id_for(group);
+        Ok(self.maybe_timed(out_id, Box::new(Eager::new(out_id, set))))
+    }
+
+    fn compile_set_item(&mut self, item: &BoundSetItem) -> Result<SetItemSpec<'t>, ExecError> {
+        Ok(match item {
+            BoundSetItem::Property {
+                slot, key, value, ..
+            } => SetItemSpec::Property {
+                slot: slot.0,
+                key: self.resolve_prop_key(key)?,
+                value: self.project_fn(value.clone()),
+            },
+            BoundSetItem::Label { slot, labels, .. } => {
+                let mut ids = Vec::with_capacity(labels.len());
+                for l in labels {
+                    ids.push(self.resolve_label(l)?);
+                }
+                SetItemSpec::Label {
+                    slot: slot.0,
+                    labels: ids,
+                }
+            }
+            BoundSetItem::ReplaceProperties { slot, props, .. } => SetItemSpec::Replace {
+                slot: slot.0,
+                props: self.compile_write_props(props)?,
+            },
+            BoundSetItem::MergeProperties { slot, props, .. } => SetItemSpec::Merge {
+                slot: slot.0,
+                props: self.compile_write_props(props)?,
+            },
+        })
+    }
+
+    /// Compile a `REMOVE` clause into a [`grax_traverse::Remove`] operator — same double-`Eager`
+    /// wrap as [`Compiler::compile_set`]/[`Compiler::compile_create`], same reason.
+    fn compile_remove(
+        &mut self,
+        group: usize,
+        child: BoxedOp<'t, P>,
+        clause: &BoundRemoveClause,
+    ) -> Result<BoxedOp<'t, P>, ExecError> {
+        let write = self.write_txn()?;
+        let _local_read = self.local_read()?;
+        let eager_id = self.fresh_id_for(group);
+        let eager: BoxedOp<'t, P> =
+            self.maybe_timed(eager_id, Box::new(Eager::new(eager_id, child)));
+
+        let mut items = Vec::with_capacity(clause.items.len());
+        for item in &clause.items {
+            items.push(match item {
+                BoundRemoveItem::Property { slot, key, .. } => RemoveItemSpec::Property {
+                    slot: slot.0,
+                    key: self.resolve_prop_key(key)?,
+                },
+                BoundRemoveItem::Label { slot, labels, .. } => {
+                    let mut ids = Vec::with_capacity(labels.len());
+                    for l in labels {
+                        ids.push(self.resolve_label(l)?);
+                    }
+                    RemoveItemSpec::Label {
+                        slot: slot.0,
+                        labels: ids,
+                    }
+                }
+            });
+        }
+
+        let id = self.fresh_id_for(group);
+        let remove: BoxedOp<'t, P> =
+            self.maybe_timed(id, Box::new(Remove::new(id, eager, items, write)));
+        let out_id = self.fresh_id_for(group);
+        Ok(self.maybe_timed(out_id, Box::new(Eager::new(out_id, remove))))
+    }
+
+    /// Compile a `DELETE`/`DETACH DELETE` clause into a [`grax_traverse::Delete`] operator.
+    ///
+    /// **No `Eager` wrap needed, unlike every other write-clause compile step.** `Delete` itself is
+    /// now a breaker (a review-caught fix to a real cross-row bug, see its own module doc): it drains
+    /// its child to exhaustion — releasing every match-phase cursor and buffering each row's full
+    /// slot snapshot — *before* bucketing every row's targets into one statement-wide edge/node set
+    /// and deleting them, only then replaying the buffered rows. That single drain-then-mutate step
+    /// already provides both things the input/output `Eager` pair existed for elsewhere (ADR-065
+    /// Halloween safety, and immunity to a downstream `RETURN ... LIMIT`/`SKIP` truncating the
+    /// mutation phase) — wrapping it in `Eager` on either side would only double-buffer the same rows.
+    ///
+    /// Each item is compiled to a plain [`ProjectFn`] (not a slot lookup) since a `DELETE` target,
+    /// unlike `SET`/`REMOVE`'s, can be any expression the binder let through (`bind.rs`'s own doc:
+    /// "whether it actually evaluates to a node/edge/path is a runtime type check") — in practice
+    /// almost always a bare variable, but nothing here assumes that.
+    fn compile_delete(
+        &mut self,
+        group: usize,
+        child: BoxedOp<'t, P>,
+        clause: &BoundDeleteClause,
+    ) -> Result<BoxedOp<'t, P>, ExecError> {
+        let write = self.write_txn()?;
+        let _local_read = self.local_read()?;
+        let items: Vec<ProjectFn<'t>> = clause
+            .items
+            .iter()
+            .map(|expr| self.project_fn(expr.clone()))
+            .collect();
+
+        let id = self.fresh_id_for(group);
+        Ok(self.maybe_timed(
+            id,
+            Box::new(Delete::new(id, child, clause.detach, items, write)),
+        ))
+    }
+
+    /// Compile an `ORDER BY` into a [`grax_traverse::Sort`] breaker.
+    ///
+    /// Key resolution depends on the child. A plain `Projection` leaves its pattern variables bound
+    /// (so `ORDER BY a.age` re-evaluates against the live row) alongside its output aliases, so its
+    /// keys evaluate against `cur_scope` + aliases. An `Aggregate` **collapses** its inputs — only
+    /// the grouped output columns survive — so each `ORDER BY` key must resolve to one of those
+    /// columns (by output alias, or by matching a grouping-key/aggregate item's expression, e.g.
+    /// `ORDER BY count(*)` or `ORDER BY a.city`); it then reads the already-computed output slot. A
+    /// key that references neither (a dropped pre-aggregation variable) is surfaced as
+    /// [`ExecError::Unsupported`], never silently ordered by `NULL`.
+    fn compile_order_by(
+        &mut self,
+        group: usize,
+        child: BoxedOp<'t, P>,
+        input: &PhysicalPlan,
+        items: &[OrderItem],
+    ) -> Result<BoxedOp<'t, P>, ExecError> {
+        let cols: Vec<SortColumn<'t>> = if let PhysicalPlan::Aggregate {
+            items: agg_items, ..
+        } = input
+        {
+            let columns = self.aggregate_output_columns(agg_items);
+            items
+                .iter()
+                .map(|it| {
+                    let slot = match_projected(&it.expr, &columns).ok_or(ExecError::Unsupported(
+                        "ORDER BY after aggregation must reference a grouping key or aggregate result",
+                    ))?;
+                    Ok(SortColumn {
+                        key: slot_read_fn(slot),
+                        descending: it.descending,
+                    })
+                })
+                .collect::<Result<_, ExecError>>()?
+        } else {
+            let order_scope = self.projection_order_scope();
+            items
+                .iter()
+                .map(|it| {
+                    // An aggregate appearing *only* in `ORDER BY` (not in the `RETURN`/`WITH` body)
+                    // does not make this projection an `Aggregate`, so there is no grouped column to
+                    // resolve against. Evaluating it as an ordinary function would fall through to
+                    // `NULL` (eval.rs's function allow-list has no aggregates), silently disabling
+                    // grouping and emitting ungrouped rows. Surface it as a deferral instead — never
+                    // a silently-wrong result. (`RETURN a.x, count(*) ORDER BY count(*)`, where the
+                    // aggregate *is* in the body, takes the `Aggregate` branch above and resolves.)
+                    if crate::logical::expr_contains_aggregate(&it.expr) {
+                        return Err(ExecError::Unsupported(
+                            "aggregate in ORDER BY without a matching RETURN/WITH aggregate",
+                        ));
+                    }
+                    Ok(SortColumn {
+                        key: self.project_fn_scoped(it.expr.clone(), order_scope.clone()),
+                        descending: it.descending,
+                    })
+                })
+                .collect::<Result<_, ExecError>>()?
+        };
+        let id = self.fresh_id_for(group);
+        Ok(self.maybe_timed(id, Box::new(Sort::new(id, child, cols, self.db))))
+    }
+
+    /// The scope a *projection's* `ORDER BY` keys resolve against: the live pattern variables
+    /// (terminal `RETURN`) or the next-segment scope (intermediate `WITH`), plus the output aliases.
+    fn projection_order_scope(&self) -> BTreeMap<String, Slot> {
+        if !self.terminal {
+            return self.next_scope.cloned().unwrap_or_default();
+        }
+        let mut scope = self.cur_scope.clone();
+        for (name, slot) in self.columns.iter().zip(&self.outputs) {
+            scope.insert(name.clone(), Slot(*slot));
+        }
+        scope
+    }
+
+    /// The aggregate's output columns as `(item expression, alias, output slot)`, for resolving an
+    /// `ORDER BY` key against them. Uses the recorded terminal output slots, or the next-segment
+    /// target slots for an intermediate `WITH` aggregate.
+    fn aggregate_output_columns(
+        &self,
+        agg_items: &[AggregateItem],
+    ) -> Vec<(Expr, Option<String>, usize)> {
+        if self.terminal {
+            agg_items
+                .iter()
+                .zip(&self.outputs)
+                .map(|(it, &slot)| (it.expr.clone(), it.alias.clone(), slot))
+                .collect()
+        } else {
+            let next = match self.next_scope {
+                Some(s) => s,
+                None => return Vec::new(),
+            };
+            agg_items
+                .iter()
+                .filter_map(|it| {
+                    agg_target_slot(it, next).map(|slot| (it.expr.clone(), it.alias.clone(), slot))
+                })
+                .collect()
+        }
+    }
+
+    /// Evaluate a `SKIP`/`LIMIT` expression to a non-negative `u64` constant (a literal or a
+    /// parameter — it cannot reference row variables, so an empty frame/scope suffices).
+    fn const_u64(&self, expr: &Expr) -> Result<u64, ExecError> {
+        let frame = Frame::new(0, 0);
+        let ectx = EvalCtx {
+            view: self.view,
+            catalog: self.catalog,
+            params: self.params,
+            scope: &EMPTY_SCOPE,
+            db: self.db,
+        };
+        match eval(expr, &frame, &ectx)? {
+            grax_traverse::EvalCell::Value(Value::Int(n)) if n >= 0 => Ok(n as u64),
+            grax_traverse::EvalCell::Value(v) => Err(ExecError::InvalidSkipLimit(v)),
+            _ => Err(ExecError::InvalidSkipLimit(Value::Null)),
+        }
+    }
+}
+
+/// `actual = eval(value)` under predicate equality — the residual test for an inline pattern
+/// property. A non-scalar value (an entity/container) is a definite mismatch.
+fn prop_matches<R: QueryReadProduct>(
+    actual: &Value,
+    value: &Expr,
+    frame: &Frame,
+    ectx: &EvalCtx<'_, R>,
+) -> Result<bool, TraverseError> {
+    match eval(value, frame, ectx)? {
+        grax_traverse::EvalCell::Value(v) => Ok(cmp::pred_eq(actual, &v) == Trilean::True),
+        _ => Ok(false),
+    }
+}
+
+fn rel_ty(rt: &BoundRelType) -> Option<RelTypeId> {
+    match rt {
+        BoundRelType::Known(id) => Some(*id),
+        // `Any` matches every type; `Unknown` is short-circuited to `EmptyScan` before lowering, so
+        // it is unreachable here — treated as untyped defensively rather than panicking.
+        BoundRelType::Any | BoundRelType::Unknown(_) => None,
+    }
+}
+
+/// The output column name for a `RETURN` item: its explicit alias, else a best-effort rendering of
+/// the expression (a bare variable or property access reads naturally; anything else is labelled
+/// generically — Cypher's exact auto-naming of computed columns is not part of v1's locked scope).
+fn column_name(item: &ReturnItem) -> String {
+    if let Some(a) = &item.alias {
+        return a.clone();
+    }
+    render_name(&item.expr)
+}
+
+fn render_name(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Variable(n) => n.clone(),
+        ExprKind::PropertyAccess(base, key) => format!("{}.{}", render_name(base), key),
+        ExprKind::Parameter(n) => format!("${n}"),
+        ExprKind::FunctionCall { name, .. } => format!("{name}(...)"),
+        _ => "expr".to_string(),
+    }
+}
+
+/// The slot a `WITH` item projects into in the next segment's scope, or `None` if the alias/name is
+/// not carried forward (nothing downstream can reference it — treated as a no-op).
+fn target_slot(item: &ReturnItem, next_scope: &BTreeMap<String, Slot>) -> Option<usize> {
+    let name = match (&item.alias, &item.expr.kind) {
+        (Some(a), _) => a.as_str(),
+        (None, ExprKind::Variable(v)) => v.as_str(),
+        _ => return None,
+    };
+    next_scope.get(name).map(|s| s.0)
+}
+
+/// [`column_name`] for an [`AggregateItem`] (an alias, else a best-effort rendering of its expr).
+fn agg_column_name(item: &AggregateItem) -> String {
+    item.alias
+        .clone()
+        .unwrap_or_else(|| render_name(&item.expr))
+}
+
+/// [`target_slot`] for an [`AggregateItem`] — the next-segment slot a `WITH` aggregate column
+/// projects into.
+fn agg_target_slot(item: &AggregateItem, next_scope: &BTreeMap<String, Slot>) -> Option<usize> {
+    let name = match (&item.alias, &item.expr.kind) {
+        (Some(a), _) => a.as_str(),
+        (None, ExprKind::Variable(v)) => v.as_str(),
+        _ => return None,
+    };
+    next_scope.get(name).map(|s| s.0)
+}
+
+/// A key/projection closure that simply reads slot `slot` — used for an `ORDER BY` key that resolves
+/// to an already-computed aggregate output column (no re-evaluation, no scope).
+fn slot_read_fn<'a>(slot: usize) -> ProjectFn<'a> {
+    Box::new(move |frame: &Frame| Ok(frame.get(slot).clone()))
+}
+
+/// Resolve an `ORDER BY` key against an aggregate's output columns `(expr, alias, slot)`: a bare
+/// variable naming an output alias, or an expression structurally equal to a grouping-key/aggregate
+/// item, maps to that column's output slot. `None` if it references neither.
+fn match_projected(expr: &Expr, columns: &[(Expr, Option<String>, usize)]) -> Option<usize> {
+    if let ExprKind::Variable(name) = &expr.kind {
+        for (_, alias, slot) in columns {
+            if alias.as_deref() == Some(name.as_str()) {
+                return Some(*slot);
+            }
+        }
+    }
+    for (col_expr, _, slot) in columns {
+        if expr_struct_eq(col_expr, expr) {
+            return Some(*slot);
+        }
+    }
+    None
+}
+
+/// Structural equality of two expressions (the AST deliberately omits `PartialEq`, ast.rs; this is a
+/// purpose-built comparison for matching an `ORDER BY` key to a projection item). Literals compare by
+/// **exact structure** (`1` and `1.0` are distinct — different variants), not the total order.
+fn expr_struct_eq(a: &Expr, b: &Expr) -> bool {
+    use ExprKind::*;
+    match (&a.kind, &b.kind) {
+        (Literal(x), Literal(y)) => value_struct_eq(x, y),
+        (Parameter(x), Parameter(y)) => x == y,
+        (Variable(x), Variable(y)) => x == y,
+        (PropertyAccess(bx, kx), PropertyAccess(by, ky)) => kx == ky && expr_struct_eq(bx, by),
+        (LabelTest(bx, lx), LabelTest(by, ly)) => lx == ly && expr_struct_eq(bx, by),
+        (ListLiteral(xs), ListLiteral(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| expr_struct_eq(x, y))
+        }
+        (FunctionCall { name: nx, args: ax }, FunctionCall { name: ny, args: ay }) => {
+            nx == ny && ax.len() == ay.len() && ax.iter().zip(ay).all(|(x, y)| expr_struct_eq(x, y))
+        }
+        (Wildcard, Wildcard) => true,
+        (Unary { op: ox, expr: ex }, Unary { op: oy, expr: ey }) => {
+            ox == oy && expr_struct_eq(ex, ey)
+        }
+        (
+            Binary {
+                op: ox,
+                lhs: lx,
+                rhs: rx,
+            },
+            Binary {
+                op: oy,
+                lhs: ly,
+                rhs: ry,
+            },
+        ) => ox == oy && expr_struct_eq(lx, ly) && expr_struct_eq(rx, ry),
+        (
+            IsNull {
+                expr: ex,
+                negated: nx,
+            },
+            IsNull {
+                expr: ey,
+                negated: ny,
+            },
+        ) => nx == ny && expr_struct_eq(ex, ey),
+        (InList { expr: ex, list: lx }, InList { expr: ey, list: ly }) => {
+            expr_struct_eq(ex, ey) && expr_struct_eq(lx, ly)
+        }
+        _ => false,
+    }
+}
+
+/// Exact structural equality of two literal [`Value`]s for [`expr_struct_eq`] — same variant and
+/// same value (`Float` by bit pattern, so `1` ≠ `1.0` and no numeric unification). Lexer literals
+/// are always scalars, but this stays total over every `Value` variant.
+fn value_struct_eq(a: &Value, b: &Value) -> bool {
+    use Value::*;
+    match (a, b) {
+        (Null, Null) => true,
+        (Bool(x), Bool(y)) => x == y,
+        (Int(x), Int(y)) => x == y,
+        (Float(x), Float(y)) => x.to_bits() == y.to_bits(),
+        (Str(x), Str(y)) => x == y,
+        (Bytes(x), Bytes(y)) => x == y,
+        (List(x), List(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| value_struct_eq(a, b))
+        }
+        (Map(x), Map(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|((ka, va), (kb, vb))| ka == kb && value_struct_eq(va, vb))
+        }
+        _ => false,
+    }
+}
+
+// --------------------------------------------------------------------------------------------
+// Slot sizing + parameter collection (static plan walks).
+// --------------------------------------------------------------------------------------------
+
+/// The highest [`Slot`] index any operator or scope references — scratch slots (unnamed edges,
+/// var-length paths, `RETURN` outputs) are allocated strictly above it so they never collide with a
+/// bound variable.
+fn max_slot(query: &crate::physical::PhysicalQuery, scopes: &[BTreeMap<String, Slot>]) -> usize {
+    let mut m = 0usize;
+    for scope in scopes {
+        for s in scope.values() {
+            m = m.max(s.0);
+        }
+    }
+    for seg in &query.segments {
+        max_slot_plan(seg, &mut m);
+    }
+    m
+}
+
+fn max_slot_plan(plan: &PhysicalPlan, m: &mut usize) {
+    match plan {
+        PhysicalPlan::Scan(op) => max_slot_op(op, m),
+        PhysicalPlan::Selection { input, .. }
+        | PhysicalPlan::Projection { input, .. }
+        | PhysicalPlan::Aggregate { input, .. }
+        | PhysicalPlan::OrderBy { input, .. }
+        | PhysicalPlan::Skip { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::SetProp { input, .. }
+        | PhysicalPlan::Remove { input, .. }
+        | PhysicalPlan::Delete { input, .. } => max_slot_plan(input, m),
+        // `CREATE`'s own pattern allocates FRESH slots the match-phase `input` never sees (e.g. an
+        // anonymous `CREATE (:Person)` node, or any node/edge variable only introduced by this
+        // clause) — unlike `SET`/`REMOVE`/`DELETE`, which only ever reference already-`MATCH`-bound
+        // slots `input`'s own walk already counts. Missing this undercounts `total_slots`,
+        // producing an out-of-bounds `frame.set` the first time such a fresh slot is written.
+        PhysicalPlan::Create { input, clause } => {
+            for path in &clause.patterns {
+                bump_create_node_slot(&path.start, m);
+                for (edge, node) in &path.steps {
+                    if let Some(s) = edge.slot {
+                        *m = (*m).max(s.0);
+                    }
+                    bump_create_node_slot(node, m);
+                }
+            }
+            max_slot_plan(input, m);
+        }
+    }
+}
+
+fn bump_create_node_slot(node: &BoundCreateNode, m: &mut usize) {
+    let s = match node.binding {
+        NodeBinding::Fresh(s) | NodeBinding::Reused(s) => s,
+    };
+    *m = (*m).max(s.0);
+}
+
+fn max_slot_op(op: &PhysicalOp, m: &mut usize) {
+    let bump = |s: Slot, m: &mut usize| *m = (*m).max(s.0);
+    match op {
+        PhysicalOp::Unit { .. } => {}
+        // Core-P6B sub-slice 4a: `child`, when present, is always a self-contained generator this
+        // segment also opens with -- must still recurse so its own slot is counted.
+        PhysicalOp::EmptyScan { child, .. } | PhysicalOp::Unsupported { child, .. } => {
+            if let Some(c) = child {
+                max_slot_op(c, m);
+            }
+        }
+        PhysicalOp::ApplyUnwind { slot, child, .. } => {
+            bump(*slot, m);
+            if let Some(c) = child {
+                max_slot_op(c, m);
+            }
+        }
+        PhysicalOp::ResidualFilter { child, slot, .. } => {
+            bump(*slot, m);
+            max_slot_op(child, m);
+        }
+        PhysicalOp::AllNodesScan { slot, .. }
+        | PhysicalOp::LabelScan { slot, .. }
+        | PhysicalOp::IndexSeekScan { slot, .. } => bump(*slot, m),
+        // `applied` is one of the three seed-scan shapes above -- recursing into it bumps its own
+        // slot exactly like it would as an ordinary seed.
+        PhysicalOp::ApplySeek { child, applied, .. } => {
+            max_slot_op(child, m);
+            max_slot_op(applied, m);
+        }
+        PhysicalOp::Expand {
+            child,
+            from,
+            to,
+            edge,
+            ..
+        } => {
+            bump(*from, m);
+            bump(*to, m);
+            if let Some(e) = edge {
+                bump(*e, m);
+            }
+            max_slot_op(child, m);
+        }
+        PhysicalOp::ExpandInto {
+            child,
+            from,
+            target,
+            edge,
+            ..
+        } => {
+            bump(*from, m);
+            if let Some(e) = edge {
+                bump(*e, m);
+            }
+            match target {
+                PhysicalCloseTarget::Slot(s) => bump(*s, m),
+                PhysicalCloseTarget::BuildSet { to_slot, .. } => bump(*to_slot, m),
+            }
+            max_slot_op(child, m);
+        }
+        PhysicalOp::VarLengthExpand {
+            child,
+            from,
+            to,
+            target,
+            edge,
+            ..
+        } => {
+            bump(*from, m);
+            bump(*to, m);
+            if let PhysicalVarTarget::Node(s) = target {
+                bump(*s, m);
+            }
+            if let Some(e) = edge {
+                bump(*e, m);
+            }
+            max_slot_op(child, m);
+        }
+    }
+}
+
+fn collect_params_plan(plan: &PhysicalPlan, out: &mut HashSet<String>) {
+    match plan {
+        PhysicalPlan::Scan(op) => collect_params_op(op, out),
+        PhysicalPlan::Selection {
+            input, predicate, ..
+        } => {
+            collect_params_expr(predicate, out);
+            collect_params_plan(input, out);
+        }
+        PhysicalPlan::Projection { input, items, .. } => {
+            for it in items {
+                collect_params_expr(&it.expr, out);
+            }
+            collect_params_plan(input, out);
+        }
+        PhysicalPlan::Aggregate { input, items, .. } => {
+            for it in items {
+                collect_params_expr(&it.expr, out);
+            }
+            collect_params_plan(input, out);
+        }
+        PhysicalPlan::OrderBy { input, items, .. } => {
+            for it in items {
+                collect_params_expr(&it.expr, out);
+            }
+            collect_params_plan(input, out);
+        }
+        PhysicalPlan::Skip { input, expr, .. } | PhysicalPlan::Limit { input, expr, .. } => {
+            collect_params_expr(expr, out);
+            collect_params_plan(input, out);
+        }
+        PhysicalPlan::Create { input, clause } => {
+            collect_params_create_clause(clause, out);
+            collect_params_plan(input, out);
+        }
+        PhysicalPlan::SetProp { input, clause } => {
+            collect_params_set_clause(clause, out);
+            collect_params_plan(input, out);
+        }
+        PhysicalPlan::Remove { input, .. } => {
+            // `REMOVE` items are bare keys/labels, never a value expression — nothing to collect.
+            collect_params_plan(input, out);
+        }
+        PhysicalPlan::Delete { input, clause } => {
+            for e in &clause.items {
+                collect_params_expr(e, out);
+            }
+            collect_params_plan(input, out);
+        }
+    }
+}
+
+/// Every parameter a `CREATE` clause's own inline property-value expressions reference — the
+/// write-clause counterpart of [`collect_params_op`]'s scan/expand `prop_filters`/`pushed_where`
+/// walk. Without this, a parameter referenced *only* inside a write clause (never in the `MATCH`
+/// it sits below) would never reach `out`, so [`execute_inner`]'s upfront "every `$name` must be
+/// bound" pre-check would silently miss it — `eval`'s own `Parameter` arm defaults a missing
+/// parameter to `NULL` rather than erroring (the total-evaluator design), so an uncaught-here
+/// parameter doesn't crash, it silently writes a wrong value. This walk is what makes the pre-check
+/// exhaustive over write clauses too.
+fn collect_params_create_clause(clause: &BoundCreateClause, out: &mut HashSet<String>) {
+    let props = |ps: &[(BoundPropKey, Expr)], out: &mut HashSet<String>| {
+        for (_, e) in ps {
+            collect_params_expr(e, out);
+        }
+    };
+    for path in &clause.patterns {
+        props(&path.start.props, out);
+        for (edge, node) in &path.steps {
+            props(&edge.props, out);
+            props(&node.props, out);
+        }
+    }
+}
+
+/// [`collect_params_create_clause`]'s counterpart for `SET` (`Property`/`ReplaceProperties`/
+/// `MergeProperties` all carry value expressions; `Label` does not).
+fn collect_params_set_clause(clause: &BoundSetClause, out: &mut HashSet<String>) {
+    for item in &clause.items {
+        match item {
+            BoundSetItem::Property { value, .. } => collect_params_expr(value, out),
+            BoundSetItem::Label { .. } => {}
+            BoundSetItem::ReplaceProperties { props, .. }
+            | BoundSetItem::MergeProperties { props, .. } => {
+                for (_, e) in props {
+                    collect_params_expr(e, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_params_op(op: &PhysicalOp, out: &mut HashSet<String>) {
+    let props = |ps: &[(BoundPropKey, Expr)], out: &mut HashSet<String>| {
+        for (_, e) in ps {
+            collect_params_expr(e, out);
+        }
+    };
+    let wheres = |ws: &[Expr], out: &mut HashSet<String>| {
+        for w in ws {
+            collect_params_expr(w, out);
+        }
+    };
+    match op {
+        PhysicalOp::Unit { .. } => {}
+        // Core-P6B sub-slice 4a: `child`, when present, is always a self-contained generator this
+        // segment also opens with -- must still recurse so a missing admitted source parameter
+        // still pre-validates as `ExecError::UnknownParameter`.
+        PhysicalOp::EmptyScan { child, .. } | PhysicalOp::Unsupported { child, .. } => {
+            if let Some(c) = child {
+                collect_params_op(c, out);
+            }
+        }
+        // Core-P6B sub-slice 4a: collecting `source`'s own parameter reference here, ahead of
+        // `compile_op`, is exactly what makes a missing admitted source parameter surface as
+        // `ExecError::UnknownParameter`. Since Pass 6 made the generator live this is load-bearing
+        // rather than belt-and-braces: without it an absent parameter would resolve by reference to
+        // `Value::Null` and *silently succeed with zero rows* (ADR-083's own null rule), not refuse.
+        // The upfront pre-validation loop (this function's own caller chain) always runs before
+        // `compile_query`'s per-segment `compile_plan` loop.
+        PhysicalOp::ApplyUnwind { source, child, .. } => {
+            collect_params_expr(source, out);
+            if let Some(c) = child {
+                collect_params_op(c, out);
+            }
+        }
+        PhysicalOp::ResidualFilter {
+            child,
+            prop_filters,
+            pushed_where,
+            ..
+        } => {
+            props(prop_filters, out);
+            wheres(pushed_where, out);
+            collect_params_op(child, out);
+        }
+        PhysicalOp::AllNodesScan {
+            prop_filters,
+            pushed_where,
+            ..
+        }
+        | PhysicalOp::LabelScan {
+            prop_filters,
+            pushed_where,
+            ..
+        }
+        | PhysicalOp::IndexSeekScan {
+            prop_filters,
+            pushed_where,
+            ..
+        } => {
+            props(prop_filters, out);
+            wheres(pushed_where, out);
+        }
+        // `applied` is one of the three seed-scan shapes above -- recursing into it collects its
+        // own parameter references exactly like it would as an ordinary seed.
+        PhysicalOp::ApplySeek { child, applied, .. } => {
+            collect_params_op(child, out);
+            collect_params_op(applied, out);
+        }
+        PhysicalOp::Expand {
+            child,
+            edge_prop_filters,
+            edge_pushed_where,
+            to_prop_filters,
+            to_pushed_where,
+            ..
+        }
+        | PhysicalOp::ExpandInto {
+            child,
+            edge_prop_filters,
+            edge_pushed_where,
+            to_prop_filters,
+            to_pushed_where,
+            ..
+        }
+        | PhysicalOp::VarLengthExpand {
+            child,
+            edge_prop_filters,
+            edge_pushed_where,
+            to_prop_filters,
+            to_pushed_where,
+            ..
+        } => {
+            props(edge_prop_filters, out);
+            wheres(edge_pushed_where, out);
+            props(to_prop_filters, out);
+            wheres(to_pushed_where, out);
+            collect_params_op(child, out);
+        }
+    }
+}
+
+fn collect_params_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Parameter(name) => {
+            out.insert(name.clone());
+        }
+        ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::Wildcard => {}
+        ExprKind::PropertyAccess(b, _) | ExprKind::LabelTest(b, _) => collect_params_expr(b, out),
+        ExprKind::ListLiteral(items) => {
+            for e in items {
+                collect_params_expr(e, out);
+            }
+        }
+        ExprKind::FunctionCall { args, .. } => {
+            for e in args {
+                collect_params_expr(e, out);
+            }
+        }
+        ExprKind::Unary { expr, .. } => collect_params_expr(expr, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_params_expr(lhs, out);
+            collect_params_expr(rhs, out);
+        }
+        ExprKind::IsNull { expr, .. } => collect_params_expr(expr, out),
+        ExprKind::InList { expr, list } => {
+            collect_params_expr(expr, out);
+            collect_params_expr(list, out);
+        }
+    }
+}
+
+// ---- Review correction (05f4, finding 1): the structural one-shot PROFILE-write drive seam -----
+//
+// `drive_profile_write_once`'s doc explains the *compile-time* half of this proof: a generic
+// `F: FnOnce` parameter cannot be called twice from within the body that receives it, so the review's
+// counterexample (call `execute_profile` a second time from inside the commit/rollback decision,
+// keep the first outcome, discard the second) no longer compiles at that seam. That half was checked
+// by hand for this correction, not left as an assertion here: a temporary local edit re-adding
+// `let _second = drive(&write);` right after the existing `let outcome = drive(&write);` line in
+// `drive_profile_write_once` was confirmed to fail with `error[E0382]: use of moved value: `drive``,
+// then reverted before this commit -- exactly reproducing the reviewer's "call the drive twice,
+// discard one outcome" mutation at the one seam `execute_profile_and_commit` now funnels through.
+// The alternate mutation inside the production closure (`drive.run(write)` twice, discarding the
+// second result) independently fails with E0382 because `run` consumes the non-`Copy` request.
+//
+// These tests check the runtime half a compile-time proof can't: the one call this seam does allow
+// really does drive (never zero), never drives twice (a fresh call counter), and its outcome really
+// does decide commit-vs-rollback correctly.
+#[cfg(test)]
+mod profile_write_once_tests {
+    use super::*;
+    use grax_storage::Database;
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+    use std::cell::Cell;
+
+    fn empty_plan() -> crate::profile::ProfiledPlanDocument {
+        crate::profile::ProfiledPlanDocument {
+            modifier: None,
+            segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn drives_exactly_once_and_commits_only_on_complete() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("complete").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let base_seq = db.commit_seq().unwrap();
+
+        let calls = Cell::new(0u32);
+        let write = db.begin_write().unwrap();
+        let outcome = drive_profile_write_once(write, |_write| {
+            calls.set(calls.get() + 1);
+            ProfileOutcome::Complete {
+                result: ResultSet {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                },
+                plan: empty_plan(),
+            }
+        });
+        assert_eq!(calls.get(), 1, "the drive closure must run exactly once");
+        assert!(matches!(outcome, ProfileOutcome::Complete { .. }));
+        assert!(
+            db.commit_seq().unwrap() > base_seq,
+            "a Complete outcome must commit"
+        );
+        assert!(!db.write_txn_active());
+
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn drives_exactly_once_and_rolls_back_on_partial() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("partial").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let base_seq = db.commit_seq().unwrap();
+
+        let calls = Cell::new(0u32);
+        let write = db.begin_write().unwrap();
+        let outcome = drive_profile_write_once(write, |_write| {
+            calls.set(calls.get() + 1);
+            ProfileOutcome::Partial {
+                plan: empty_plan(),
+                error: ExecError::UnknownParameter("x".to_string()),
+            }
+        });
+        assert_eq!(calls.get(), 1, "the drive closure must run exactly once");
+        assert!(matches!(outcome, ProfileOutcome::Partial { .. }));
+        assert_eq!(
+            db.commit_seq().unwrap(),
+            base_seq,
+            "a Partial outcome must roll back, never commit"
+        );
+        assert!(!db.write_txn_active());
+
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn drives_exactly_once_and_rolls_back_on_failed() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("failed").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let base_seq = db.commit_seq().unwrap();
+
+        let calls = Cell::new(0u32);
+        let write = db.begin_write().unwrap();
+        let outcome = drive_profile_write_once(write, |_write| {
+            calls.set(calls.get() + 1);
+            ProfileOutcome::Failed(ExecError::UnknownParameter("x".to_string()))
+        });
+        assert_eq!(calls.get(), 1, "the drive closure must run exactly once");
+        assert!(matches!(outcome, ProfileOutcome::Failed(_)));
+        assert_eq!(
+            db.commit_seq().unwrap(),
+            base_seq,
+            "a Failed outcome must roll back, never commit"
+        );
+        assert!(!db.write_txn_active());
+
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+}
+
+/// Proves the named variable-length relationship conversion (`crate::physical::EdgeOrder`-driven
+/// `Project`) extends only its own already-open plan-node group by exactly one id, leaving every
+/// other node's group/id count identical to the anonymous baseline — the class of bug a plain
+/// behavioral test cannot see, since a wrong id allocation silently shifts PROFILE attribution
+/// rather than producing a wrong query result.
+#[cfg(test)]
+mod var_length_conversion_tests {
+    use super::*;
+    use grax_index::PropIndex;
+    use grax_storage::{Database, StoreGraphStats};
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+    use std::collections::BTreeSet;
+
+    /// The same bind -> logical -> pushdown -> seed/order -> physical pipeline
+    /// `crate::prepare::prepare_statement` runs, spelled out here so the test can also inspect
+    /// intermediate stages if it ever needs to; today it only needs the final physical/scopes pair.
+    fn physical_and_scopes(
+        db: &Database,
+        src: &str,
+    ) -> (PhysicalParsedStatement, Vec<BTreeMap<String, Slot>>) {
+        let parsed = crate::parser::parse_statement(src).expect("must parse");
+        let catalog = db.catalog().unwrap();
+        let bound = crate::bind::bind_statement(&parsed, &catalog).expect("must bind");
+        let logical = crate::logical::lower_statement(&bound);
+        let (scopes, carried): (Vec<BTreeMap<String, Slot>>, Vec<BTreeSet<Slot>>) =
+            match &bound.statement {
+                crate::bind::BoundStatement::Query(q) => q
+                    .segments
+                    .iter()
+                    .map(|s| (s.scope.clone(), s.carried.clone()))
+                    .unzip(),
+                crate::bind::BoundStatement::CreateIndex(_)
+                | crate::bind::BoundStatement::DropIndex(_) => (Vec::new(), Vec::new()),
+            };
+        let pushed = crate::optimize::push_down_filters(logical, &scopes);
+        let view = db.snapshot_read().unwrap();
+        let stats = StoreGraphStats::new(&view);
+        let index = PropIndex::new(&view);
+        let seeded =
+            crate::optimize::select_seed_and_order(pushed, &carried, &stats, &catalog, &index)
+                .expect("plan ok");
+        let physical = crate::physical::lower_physical(seeded, &index);
+        (physical, scopes)
+    }
+
+    #[test]
+    fn named_var_length_conversion_extends_only_its_node_group() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("group").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let w = db.begin_write().unwrap();
+        w.intern_reltype("KNOWS").unwrap();
+        w.commit().unwrap();
+
+        let (anon_physical, anon_scopes) =
+            physical_and_scopes(db, "MATCH (a)-[:KNOWS*1..2]->(b) RETURN b");
+        let (named_physical, named_scopes) =
+            physical_and_scopes(db, "MATCH (a)-[p:KNOWS*1..2]->(b) RETURN p");
+
+        {
+            let topo = StoreProductTopology::new(db.snapshot_read().unwrap());
+            let catalog = db.catalog().unwrap();
+            let gov = MemoryGovernor::new(1 << 20);
+            let params = HashMap::new();
+            let param_cache = ParamCache::default();
+
+            let anon = compile_query_read_only(
+                &anon_physical,
+                &anon_scopes,
+                &topo,
+                &catalog,
+                &params,
+                &param_cache,
+                db.database_id(),
+                &gov,
+                Caps::default(),
+                None,
+                None,
+                &NoProfile,
+                false,
+            )
+            .expect("anonymous compile ok");
+
+            let named = compile_query_read_only(
+                &named_physical,
+                &named_scopes,
+                &topo,
+                &catalog,
+                &params,
+                &param_cache,
+                db.database_id(),
+                &gov,
+                Caps::default(),
+                None,
+                None,
+                &NoProfile,
+                false,
+            )
+            .expect("named compile ok");
+
+            // Both plans are `Projection -> VarLengthExpand -> AllNodesScan`, so both have exactly
+            // three node groups; the anonymous var-length node keeps its exact current single-id
+            // group, and the named node appends exactly one final conversion id to that same group.
+            assert_eq!(
+                anon.node_groups,
+                vec![vec![OpId(2)], vec![OpId(1)], vec![OpId(0)]],
+                "anonymous baseline group shape must match today's compilation exactly"
+            );
+            assert_eq!(
+                named.node_groups,
+                vec![vec![OpId(3)], vec![OpId(1), OpId(2)], vec![OpId(0)]],
+                "named compilation must add exactly one id, to the var-length node's own group"
+            );
+            assert_eq!(anon.node_groups.len(), named.node_groups.len());
+            assert_eq!(anon.n_ops, 4);
+            assert_eq!(named.n_ops, 5);
+            assert_eq!(named.n_ops, anon.n_ops + 1);
+        }
+
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+
+    /// Sub-slice 4b Pass 6, Story 15: `node_groups` must stay index-aligned with
+    /// [`crate::explain::render_op`]'s own pre-order numbering, because
+    /// [`crate::profile::annotate_node`] attributes by plain index (`groups.get(node.id)`) and
+    /// neither validates nor errors on a mismatch — a short group vector silently shifts every
+    /// later node onto a neighbour's counters.
+    ///
+    /// `EmptyScan`-with-a-child is the one arm that could break that: conceptually it contributes no
+    /// operator of its own (it short-circuits the segment), yet `EXPLAIN` renders it as a real node
+    /// with the generator beneath it. This asserts the compiler reserves its group regardless.
+    ///
+    /// Deliberately a *compiler-level* assertion rather than a PROFILE-document comparison (Codex
+    /// round-1 finding on this pass): `annotate_node` copies each node's `name`/`id` straight from
+    /// the plan document whatever `node_groups` holds, so comparing a profiled tree's names/ids
+    /// against `render_plan`'s cannot detect group drift at all. The group vector is the only place
+    /// the invariant is observable.
+    #[test]
+    fn every_rendered_plan_node_reserves_its_own_group_including_an_unwind_bearing_empty_scan() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("groups-preorder").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let w = db.begin_write().unwrap();
+        w.intern_label("Person").unwrap();
+        w.commit().unwrap();
+
+        fn count(n: &crate::explain::PlanNode) -> usize {
+            1 + n.children.iter().map(count).sum::<usize>()
+        }
+
+        // Exact ordered group vectors, not merely a count. Codex round-2 finding: asserting only
+        // `node_groups.len() == rendered_nodes` catches a *missing* group but not a *reordered*
+        // one -- moving `begin_node()` after child compilation keeps the count identical while
+        // swapping a parent's group with its child's, which is precisely the silent
+        // mis-attribution R27 forbids. The neighbouring var-length test pins exact vectors for the
+        // same reason.
+        //
+        // Reading these: ids are allocated depth-first as each arm finishes, so a parent's group
+        // holds a *higher* id than its own child's. The leading empty group in every multi-segment
+        // case is pre-existing and unrelated to this pass -- `MATCH (a) WITH a RETURN a`, with no
+        // `UNWIND` at all, is included below precisely to pin that as the baseline rather than
+        // something this flip introduced. `annotate_node` reports zeros for an empty group.
+        //
+        // The last source is the shape Pass 6 made compilable for the first time: `NeverInterned`
+        // is never interned, so the pattern is provably unmatchable and the generator attaches to
+        // `PhysicalOp::EmptyScan`, whose arm must reserve its own group *before* compiling `child`.
+        for (src, expected) in [
+            (
+                "UNWIND $rows AS r RETURN r",
+                vec![vec![OpId(1)], vec![OpId(0)]],
+            ),
+            (
+                "MATCH (a) WITH a RETURN a",
+                vec![vec![], vec![OpId(0)], vec![OpId(2)], vec![OpId(1)]],
+            ),
+            (
+                "MATCH (a) WITH a UNWIND $rows AS r RETURN r",
+                vec![
+                    vec![],
+                    vec![OpId(0)],
+                    vec![OpId(3)],
+                    vec![OpId(2)],
+                    vec![OpId(1)],
+                ],
+            ),
+            (
+                "MATCH (a) WITH a UNWIND $rows AS r MATCH (a:NeverInterned) RETURN a, r",
+                vec![
+                    vec![],
+                    vec![OpId(0)],
+                    vec![OpId(4)],
+                    vec![OpId(3)],
+                    vec![OpId(2)],
+                    vec![OpId(1)],
+                ],
+            ),
+        ] {
+            let (physical, scopes) = physical_and_scopes(db, src);
+            let topo = StoreProductTopology::new(db.snapshot_read().unwrap());
+            let catalog = db.catalog().unwrap();
+            let gov = MemoryGovernor::new(1 << 20);
+            let param_cache = ParamCache::default();
+            let mut params = HashMap::new();
+            params.insert(
+                "rows".to_string(),
+                grax_core::Value::List(vec![grax_core::Value::Int(1)]),
+            );
+
+            let compiled = compile_query_read_only(
+                &physical,
+                &scopes,
+                &topo,
+                &catalog,
+                &params,
+                &param_cache,
+                db.database_id(),
+                &gov,
+                Caps::default(),
+                None,
+                None,
+                &NoProfile,
+                false,
+            )
+            .unwrap_or_else(|e| panic!("{src}: compile must succeed, got {e:?}"));
+
+            let rendered_nodes: usize = crate::explain::render_plan(&physical)
+                .segments
+                .iter()
+                .map(count)
+                .sum();
+
+            assert_eq!(
+                compiled.node_groups, expected,
+                "{src}: node_groups must match EXPLAIN's pre-order exactly, in order"
+            );
+            assert_eq!(
+                compiled.node_groups.len(),
+                rendered_nodes,
+                "{src}: one group per rendered plan node"
+            );
+        }
+
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+}
+
+/// Core-P6B sub-slice 3a, Story 3: proves a statement parameter feeding an inline equality is
+/// resolved from `params` at most once per execution — never once per driving/output row (which
+/// would collapse ADR-080's per-statement tier into the per-row correlated tier sub-slice 3c owns),
+/// and, thanks to the shared [`ParamCache`], not even once per independent `PROFILE` compile — using
+/// the same-module [`PARAMETER_RESOLUTION_COUNT`] test hook (`grax-traverse::control_test` precedent).
+#[cfg(test)]
+mod inline_parameter_resolution_tests {
+    use super::*;
+    use grax_core::PropMap;
+    use grax_index::PropIndex;
+    use grax_storage::{CatalogRow, Database, IndexState, StoreGraphStats};
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+    use std::collections::BTreeSet;
+
+    fn seed_online_index(
+        db: &Database,
+        label: LabelId,
+        prop: PropKeyId,
+        value: Value,
+        node: NodeId,
+    ) {
+        seed_online_index_entries(db, label, prop, &[(value, node)]);
+    }
+
+    fn seed_online_index_entries(
+        db: &Database,
+        label: LabelId,
+        prop: PropKeyId,
+        entries: &[(Value, NodeId)],
+    ) {
+        let w = db.begin_write().unwrap();
+        let index_id = w.next_index_id().unwrap();
+        let generation = w.next_generation(index_id).unwrap();
+        w.set_index_definition(label, prop, index_id, generation)
+            .unwrap();
+        w.set_index_catalog(
+            index_id,
+            generation,
+            &CatalogRow {
+                state: IndexState::Online,
+                error: None,
+                watermark: None,
+                job_id: None,
+            },
+        )
+        .unwrap();
+        for (value, node) in entries {
+            let enc = grax_storage::order_key::encode(value).unwrap();
+            w.prop_index_insert(index_id, generation, &enc, *node)
+                .unwrap();
+        }
+        w.commit().unwrap();
+    }
+
+    fn physical_and_scopes(
+        db: &Database,
+        src: &str,
+    ) -> (PhysicalParsedStatement, Vec<BTreeMap<String, Slot>>) {
+        let parsed = crate::parser::parse_statement(src).expect("must parse");
+        let catalog = db.catalog().unwrap();
+        let bound = crate::bind::bind_statement(&parsed, &catalog).expect("must bind");
+        let logical = crate::logical::lower_statement(&bound);
+        let (scopes, carried): (Vec<BTreeMap<String, Slot>>, Vec<BTreeSet<Slot>>) =
+            match &bound.statement {
+                crate::bind::BoundStatement::Query(q) => q
+                    .segments
+                    .iter()
+                    .map(|s| (s.scope.clone(), s.carried.clone()))
+                    .unzip(),
+                crate::bind::BoundStatement::CreateIndex(_)
+                | crate::bind::BoundStatement::DropIndex(_) => (Vec::new(), Vec::new()),
+            };
+        let pushed = crate::optimize::push_down_filters(logical, &scopes);
+        let view = db.snapshot_read().unwrap();
+        let stats = StoreGraphStats::new(&view);
+        let index = PropIndex::new(&view);
+        let seeded =
+            crate::optimize::select_seed_and_order(pushed, &carried, &stats, &catalog, &index)
+                .expect("plan ok");
+        let physical = crate::physical::lower_physical(seeded, &index);
+        (physical, scopes)
+    }
+
+    /// One `Person` node, uniquely indexed by `key`, driving several outgoing `KNOWS` edges — so a
+    /// downstream operator produces multiple output rows from the single index-seek candidate.
+    fn multi_row_fixture(db: &Database, fan_out: usize) -> Value {
+        let w = db.begin_write().unwrap();
+        let person = w.intern_label("Person").unwrap();
+        let knows = w.intern_reltype("KNOWS").unwrap();
+        let key = w.intern_propkey("key").unwrap();
+        w.commit().unwrap();
+
+        // The `key` property is set on the node itself too, not only registered in the index --
+        // ADR-050's residual re-check re-evaluates the original `n.key = $k` conjunct against the
+        // node's actual stored property, so a seeded-but-unset property would be filtered back out.
+        let n = db
+            .create_node(vec![person], PropMap::from([(key, Value::Int(7))]))
+            .unwrap();
+        for _ in 0..fan_out {
+            let m = db.create_node(vec![], PropMap::new()).unwrap();
+            db.create_edge(n, m, knows, PropMap::new()).unwrap();
+        }
+        seed_online_index(db, person, key, Value::Int(7), n);
+        Value::Int(7)
+    }
+
+    #[test]
+    fn equality_seek_resolution_folds_before_any_cursor_opens() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("equality-fold").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let w = db.begin_write().unwrap();
+        let person = w.intern_label("Person").unwrap();
+        let prop = w.intern_propkey("key").unwrap();
+        w.commit().unwrap();
+        let node = db
+            .create_node(vec![person], PropMap::from([(prop, Value::Int(7))]))
+            .unwrap();
+        seed_online_index(db, person, prop, Value::Int(7), node);
+        let view = db.snapshot_read().unwrap();
+        let key = IndexKey {
+            label: person,
+            prop,
+        };
+        let cache = ParamCache::default();
+        let params = HashMap::from([
+            ("k".to_string(), Value::Float(7.0)),
+            ("later_a".to_string(), Value::Int(9)),
+            ("later_b".to_string(), Value::Int(10)),
+        ]);
+
+        reset_parameter_resolution_count();
+        let equal = SeekSource::Conjuncts(vec![
+            SeekAtom::Eq(ValueSource::Literal(Value::Int(7))),
+            SeekAtom::Eq(ValueSource::Parameter("k".to_string())),
+            SeekAtom::Eq(ValueSource::Parameter("k".to_string())),
+        ]);
+        let ResolvedSeek::Prepared(prepared) =
+            resolve_seek_source(&equal, &params, &cache, &view, key).unwrap()
+        else {
+            panic!("equal order-key classes must produce a prepared seek");
+        };
+        assert_eq!(parameter_resolution_count(), 1);
+        assert_eq!(
+            prepared
+                .open(&view, None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            vec![node]
+        );
+
+        let contradictory = SeekSource::Conjuncts(vec![
+            SeekAtom::Eq(ValueSource::Literal(Value::Int(7))),
+            SeekAtom::Eq(ValueSource::Literal(Value::Int(8))),
+            SeekAtom::Eq(ValueSource::Parameter("later_a".to_string())),
+            SeekAtom::Eq(ValueSource::Parameter("later_b".to_string())),
+            SeekAtom::Eq(ValueSource::Parameter("later_a".to_string())),
+        ]);
+        reset_parameter_resolution_count();
+        assert!(matches!(
+            resolve_seek_source(&contradictory, &params, &cache, &view, key).unwrap(),
+            ResolvedSeek::ProvablyEmpty
+        ));
+        assert_eq!(
+            parameter_resolution_count(),
+            2,
+            "folding must eagerly substitute every atom, while caching each distinct parameter"
+        );
+
+        let unavailable = IndexKey {
+            label: LabelId(person.get() + 1),
+            prop,
+        };
+        assert!(matches!(
+            resolve_seek_source(&equal, &params, &cache, &view, unavailable).unwrap(),
+            ResolvedSeek::ScanFallback
+        ));
+
+        drop(view);
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn prefix_seek_resolution_folds_families_before_precedence() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("prefix-fold").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let w = db.begin_write().unwrap();
+        let person = w.intern_label("Person").unwrap();
+        let prop = w.intern_propkey("name").unwrap();
+        w.commit().unwrap();
+        let node = db
+            .create_node(
+                vec![person],
+                PropMap::from([(prop, Value::Str("alphabet".to_string()))]),
+            )
+            .unwrap();
+        let other = db
+            .create_node(
+                vec![person],
+                PropMap::from([(prop, Value::Str("alpine".to_string()))]),
+            )
+            .unwrap();
+        seed_online_index_entries(
+            db,
+            person,
+            prop,
+            &[
+                (Value::Str("alphabet".to_string()), node),
+                (Value::Str("alpine".to_string()), other),
+            ],
+        );
+        let view = db.snapshot_read().unwrap();
+        let key = IndexKey {
+            label: person,
+            prop,
+        };
+        let cache = ParamCache::default();
+        let params = HashMap::from([
+            ("nested".to_string(), Value::Str("alph".to_string())),
+            ("wrong".to_string(), Value::Int(7)),
+            ("later_a".to_string(), Value::Str("alphabet".to_string())),
+            ("later_b".to_string(), Value::Str("beta".to_string())),
+        ]);
+
+        let nested = SeekSource::Conjuncts(vec![
+            SeekAtom::Prefix(ValueSource::Literal(Value::Str("al".to_string()))),
+            SeekAtom::Prefix(ValueSource::Parameter("nested".to_string())),
+        ]);
+        let ResolvedSeek::Prepared(prepared) =
+            resolve_seek_source(&nested, &params, &cache, &view, key).unwrap()
+        else {
+            panic!("nested prefixes must prepare the longer prefix");
+        };
+        assert_eq!(
+            prepared
+                .open(&view, None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            vec![node]
+        );
+
+        let wrong_type = SeekSource::Conjuncts(vec![SeekAtom::Prefix(ValueSource::Parameter(
+            "wrong".to_string(),
+        ))]);
+        assert!(matches!(
+            resolve_seek_source(&wrong_type, &params, &cache, &view, key).unwrap(),
+            ResolvedSeek::ProvablyEmpty
+        ));
+
+        let disjoint = SeekSource::Conjuncts(vec![
+            SeekAtom::Prefix(ValueSource::Literal(Value::Str("a".to_string()))),
+            SeekAtom::Prefix(ValueSource::Literal(Value::Str("b".to_string()))),
+        ]);
+        assert!(matches!(
+            resolve_seek_source(&disjoint, &params, &cache, &view, key).unwrap(),
+            ResolvedSeek::ProvablyEmpty
+        ));
+
+        let eager = SeekSource::Conjuncts(vec![
+            SeekAtom::Prefix(ValueSource::Literal(Value::Str("a".to_string()))),
+            SeekAtom::Prefix(ValueSource::Literal(Value::Str("b".to_string()))),
+            SeekAtom::Prefix(ValueSource::Parameter("later_a".to_string())),
+            SeekAtom::Prefix(ValueSource::Parameter("later_b".to_string())),
+            SeekAtom::Prefix(ValueSource::Parameter("later_a".to_string())),
+        ]);
+        reset_parameter_resolution_count();
+        assert!(matches!(
+            resolve_seek_source(&eager, &params, &cache, &view, key).unwrap(),
+            ResolvedSeek::ProvablyEmpty
+        ));
+        assert_eq!(
+            parameter_resolution_count(),
+            2,
+            "all later prefix parameters are eagerly resolved and each distinct name is cached"
+        );
+
+        let absorbing = SeekSource::Conjuncts(vec![
+            SeekAtom::Eq(ValueSource::Literal(Value::Str("alphabet".to_string()))),
+            SeekAtom::Prefix(ValueSource::Literal(Value::Str("a".to_string()))),
+            SeekAtom::Prefix(ValueSource::Literal(Value::Str("b".to_string()))),
+        ]);
+        assert!(matches!(
+            resolve_seek_source(&absorbing, &params, &cache, &view, key).unwrap(),
+            ResolvedSeek::ProvablyEmpty
+        ));
+
+        let eq_wins = SeekSource::Conjuncts(vec![
+            SeekAtom::Eq(ValueSource::Literal(Value::Str("alphabet".to_string()))),
+            SeekAtom::Prefix(ValueSource::Literal(Value::Str("a".to_string()))),
+        ]);
+        let ResolvedSeek::Prepared(prepared) =
+            resolve_seek_source(&eq_wins, &params, &cache, &view, key).unwrap()
+        else {
+            panic!("a non-contradictory equality family has precedence");
+        };
+        assert_eq!(
+            prepared
+                .open(&view, None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            vec![node]
+        );
+
+        let incompatible_prefix_loses = SeekSource::Conjuncts(vec![
+            SeekAtom::Eq(ValueSource::Literal(Value::Str("alphabet".to_string()))),
+            SeekAtom::Prefix(ValueSource::Literal(Value::Str("z".to_string()))),
+        ]);
+        let ResolvedSeek::Prepared(prepared) =
+            resolve_seek_source(&incompatible_prefix_loses, &params, &cache, &view, key).unwrap()
+        else {
+            panic!("cross-family incompatibility stays residual; equality still prepares");
+        };
+        assert_eq!(
+            prepared
+                .open(&view, None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            vec![node],
+            "the resolver must not cross-check the losing Prefix against the winning Eq"
+        );
+
+        let incompatible_range_loses = SeekSource::Conjuncts(vec![
+            SeekAtom::Prefix(ValueSource::Literal(Value::Str("al".to_string()))),
+            SeekAtom::Lower {
+                value: ValueSource::Literal(Value::Str("z".to_string())),
+                inclusive: true,
+            },
+            SeekAtom::Upper {
+                value: ValueSource::Literal(Value::Str("zz".to_string())),
+                inclusive: false,
+            },
+        ]);
+        let ResolvedSeek::Prepared(prepared) =
+            resolve_seek_source(&incompatible_range_loses, &params, &cache, &view, key).unwrap()
+        else {
+            panic!("a valid losing Range stays residual; Prefix still prepares");
+        };
+        assert_eq!(
+            prepared
+                .open(&view, None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            vec![node, other],
+            "the resolver must not intersect Prefix with the losing Range"
+        );
+
+        drop(view);
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn range_seek_resolution_handles_bounds_and_invalid_runtime_values() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("range-resolution").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let w = db.begin_write().unwrap();
+        let person = w.intern_label("Person").unwrap();
+        let prop = w.intern_propkey("key").unwrap();
+        w.commit().unwrap();
+        let mut entries = Vec::new();
+        for value in 1..=3 {
+            let node = db
+                .create_node(vec![person], PropMap::from([(prop, Value::Int(value))]))
+                .unwrap();
+            entries.push((Value::Int(value), node));
+        }
+        seed_online_index_entries(db, person, prop, &entries);
+        let view = db.snapshot_read().unwrap();
+        let key = IndexKey {
+            label: person,
+            prop,
+        };
+        let cache = ParamCache::default();
+        let params = HashMap::from([
+            ("lo".to_string(), Value::Int(2)),
+            ("hi".to_string(), Value::Int(3)),
+            ("later".to_string(), Value::Int(9)),
+        ]);
+
+        let cases = [
+            (
+                SeekSource::Conjuncts(vec![SeekAtom::Lower {
+                    value: ValueSource::Parameter("lo".to_string()),
+                    inclusive: true,
+                }]),
+                vec![entries[1].1, entries[2].1],
+            ),
+            (
+                SeekSource::Conjuncts(vec![SeekAtom::Upper {
+                    value: ValueSource::Parameter("hi".to_string()),
+                    inclusive: false,
+                }]),
+                vec![entries[0].1, entries[1].1],
+            ),
+            (
+                SeekSource::Conjuncts(vec![
+                    SeekAtom::Lower {
+                        value: ValueSource::Literal(Value::Int(2)),
+                        inclusive: true,
+                    },
+                    SeekAtom::Upper {
+                        value: ValueSource::Literal(Value::Int(3)),
+                        inclusive: false,
+                    },
+                ]),
+                vec![entries[1].1],
+            ),
+        ];
+        for (source, expected) in cases {
+            let ResolvedSeek::Prepared(prepared) =
+                resolve_seek_source(&source, &params, &cache, &view, key).unwrap()
+            else {
+                panic!("valid range must prepare");
+            };
+            assert_eq!(
+                prepared
+                    .open(&view, None)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                expected
+            );
+        }
+
+        for contradictory in [
+            SeekSource::Conjuncts(vec![
+                SeekAtom::Lower {
+                    value: ValueSource::Literal(Value::Int(1)),
+                    inclusive: true,
+                },
+                SeekAtom::Upper {
+                    value: ValueSource::Literal(Value::Str("z".to_string())),
+                    inclusive: true,
+                },
+            ]),
+            SeekSource::Conjuncts(vec![
+                SeekAtom::Lower {
+                    value: ValueSource::Literal(Value::Int(3)),
+                    inclusive: true,
+                },
+                SeekAtom::Upper {
+                    value: ValueSource::Literal(Value::Int(2)),
+                    inclusive: true,
+                },
+            ]),
+            SeekSource::Conjuncts(vec![
+                SeekAtom::Lower {
+                    value: ValueSource::Literal(Value::Int(2)),
+                    inclusive: false,
+                },
+                SeekAtom::Upper {
+                    value: ValueSource::Literal(Value::Float(2.0)),
+                    inclusive: true,
+                },
+            ]),
+        ] {
+            assert!(matches!(
+                resolve_seek_source(&contradictory, &params, &cache, &view, key).unwrap(),
+                ResolvedSeek::ProvablyEmpty
+            ));
+        }
+
+        let inclusive_singleton = SeekSource::Conjuncts(vec![
+            SeekAtom::Lower {
+                value: ValueSource::Literal(Value::Int(2)),
+                inclusive: true,
+            },
+            SeekAtom::Upper {
+                value: ValueSource::Literal(Value::Float(2.0)),
+                inclusive: true,
+            },
+        ]);
+        let ResolvedSeek::Prepared(prepared) =
+            resolve_seek_source(&inclusive_singleton, &params, &cache, &view, key).unwrap()
+        else {
+            panic!("inclusive equal endpoints prepare a singleton equivalence class");
+        };
+        assert_eq!(
+            prepared
+                .open(&view, None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            vec![entries[1].1]
+        );
+
+        for invalid in [
+            Value::Null,
+            Value::Bool(false),
+            Value::Float(f64::NAN),
+            Value::Bytes(vec![1]),
+        ] {
+            let source = SeekSource::Conjuncts(vec![SeekAtom::Lower {
+                value: ValueSource::Literal(invalid),
+                inclusive: true,
+            }]);
+            assert!(matches!(
+                resolve_seek_source(&source, &params, &cache, &view, key).unwrap(),
+                ResolvedSeek::ProvablyEmpty
+            ));
+        }
+
+        let eager_invalid = SeekSource::Conjuncts(vec![
+            SeekAtom::Lower {
+                value: ValueSource::Literal(Value::Null),
+                inclusive: true,
+            },
+            SeekAtom::Upper {
+                value: ValueSource::Parameter("later".to_string()),
+                inclusive: true,
+            },
+        ]);
+        reset_parameter_resolution_count();
+        assert!(matches!(
+            resolve_seek_source(&eager_invalid, &params, &cache, &view, key).unwrap(),
+            ResolvedSeek::ProvablyEmpty
+        ));
+        assert_eq!(parameter_resolution_count(), 1);
+
+        drop(view);
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn oversized_range_bounds_remove_only_the_winner_and_refold_once_resolved_atoms() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("range-oversized-refold").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let w = db.begin_write().unwrap();
+        let person = w.intern_label("Person").unwrap();
+        let prop = w.intern_propkey("name").unwrap();
+        w.commit().unwrap();
+        let mut entries = Vec::new();
+        for value in ["0", "alphabet", "alpine", "z"] {
+            let node = db
+                .create_node(
+                    vec![person],
+                    PropMap::from([(prop, Value::Str(value.to_string()))]),
+                )
+                .unwrap();
+            entries.push((Value::Str(value.to_string()), node));
+        }
+        seed_online_index_entries(db, person, prop, &entries);
+        let view = db.snapshot_read().unwrap();
+        let key = IndexKey {
+            label: person,
+            prop,
+        };
+        let params = HashMap::from([
+            (
+                "huge_hi".to_string(),
+                Value::Str("\u{10ffff}".repeat(3_000)),
+            ),
+            ("huge_lo".to_string(), Value::Str("\0".repeat(3_000))),
+            (
+                "huge_mid".to_string(),
+                Value::Str(format!("a{}", "k".repeat(3_000))),
+            ),
+        ]);
+
+        let prepared_nodes = |source: SeekSource, cache: &ParamCache| {
+            let ResolvedSeek::Prepared(prepared) =
+                resolve_seek_source(&source, &params, cache, &view, key).unwrap()
+            else {
+                panic!("a surviving range bound must still prepare a seek");
+            };
+            prepared
+                .open(&view, None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        let upper_removed = SeekSource::Conjuncts(vec![
+            SeekAtom::Lower {
+                value: ValueSource::Literal(Value::Str("a".to_string())),
+                inclusive: true,
+            },
+            SeekAtom::Upper {
+                value: ValueSource::Parameter("huge_hi".to_string()),
+                inclusive: false,
+            },
+        ]);
+        assert_eq!(
+            prepared_nodes(upper_removed, &ParamCache::default()),
+            vec![entries[1].1, entries[2].1, entries[3].1],
+            "the surviving lower bound must exclude the same-type value below `a`"
+        );
+
+        let lower_removed = SeekSource::Conjuncts(vec![
+            SeekAtom::Lower {
+                value: ValueSource::Parameter("huge_lo".to_string()),
+                inclusive: false,
+            },
+            SeekAtom::Upper {
+                value: ValueSource::Literal(Value::Str("z".to_string())),
+                inclusive: false,
+            },
+        ]);
+        assert_eq!(
+            prepared_nodes(lower_removed, &ParamCache::default()),
+            vec![entries[0].1, entries[1].1, entries[2].1],
+            "the surviving upper bound must exclude the same-type value at `z`"
+        );
+
+        let weaker_sibling = SeekSource::Conjuncts(vec![
+            SeekAtom::Lower {
+                value: ValueSource::Parameter("huge_mid".to_string()),
+                inclusive: false,
+            },
+            SeekAtom::Lower {
+                value: ValueSource::Literal(Value::Str("a".to_string())),
+                inclusive: false,
+            },
+        ]);
+        let cache = ParamCache::default();
+        reset_parameter_resolution_count();
+        assert_eq!(
+            prepared_nodes(weaker_sibling, &cache),
+            vec![entries[1].1, entries[2].1, entries[3].1],
+            "the weaker lower sibling must exclude the same-type value below `a`"
+        );
+        assert_eq!(
+            parameter_resolution_count(),
+            1,
+            "re-folding must not resolve the removed parameter a second time"
+        );
+
+        let both_removed = SeekSource::Conjuncts(vec![
+            SeekAtom::Lower {
+                value: ValueSource::Parameter("huge_lo".to_string()),
+                inclusive: false,
+            },
+            SeekAtom::Upper {
+                value: ValueSource::Parameter("huge_hi".to_string()),
+                inclusive: false,
+            },
+        ]);
+        let cache = ParamCache::default();
+        reset_parameter_resolution_count();
+        assert!(matches!(
+            resolve_seek_source(&both_removed, &params, &cache, &view, key).unwrap(),
+            ResolvedSeek::ScanFallback
+        ));
+        assert_eq!(parameter_resolution_count(), 2);
+
+        drop(view);
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn range_fold_is_canonical_and_detects_every_contradiction_shape() {
+        fn fold(values: &[(Value, bool)], lower: bool) -> FoldedBound {
+            let mut folded = None;
+            for (atom_index, (value, inclusive)) in values.iter().enumerate() {
+                fold_range_bound(&mut folded, atom_index, value.clone(), *inclusive, lower);
+            }
+            folded.unwrap()
+        }
+
+        let forward = [
+            (Value::Float(1.0), true),
+            (Value::Int(3), true),
+            (Value::Int(2), false),
+            (Value::Float(3.0), false),
+        ];
+        let reverse: Vec<_> = forward.iter().cloned().rev().collect();
+        for values in [&forward[..], &reverse[..]] {
+            let strongest = fold(values, true);
+            assert!(matches!(strongest.value, Value::Int(3)));
+            assert!(!strongest.inclusive, "exclusive wins an equal-bound tie");
+        }
+        assert!(matches!(
+            fold(
+                &[(Value::Float(-0.0), true), (Value::Float(0.0), true)],
+                false
+            )
+            .value,
+            Value::Int(0)
+        ));
+        assert!(matches!(
+            canonical_range_value(Value::Float(i64::MIN as f64)),
+            Value::Int(i64::MIN)
+        ));
+
+        let upper_forward = [
+            (Value::Float(4.0), false),
+            (Value::Int(2), true),
+            (Value::Int(3), false),
+            (Value::Float(2.0), false),
+        ];
+        let upper_reverse: Vec<_> = upper_forward.iter().cloned().rev().collect();
+        for values in [&upper_forward[..], &upper_reverse[..]] {
+            let strongest = fold(values, false);
+            assert!(matches!(strongest.value, Value::Int(2)));
+            assert!(!strongest.inclusive, "exclusive wins an equal upper tie");
+        }
+
+        let number = FoldedBound {
+            atom_index: 0,
+            value: Value::Int(2),
+            inclusive: true,
+        };
+        let string = FoldedBound {
+            atom_index: 1,
+            value: Value::Str("z".to_string()),
+            inclusive: true,
+        };
+        assert!(range_is_contradictory(Some(&number), Some(&string)));
+        let crossed = FoldedBound {
+            atom_index: 1,
+            value: Value::Int(1),
+            inclusive: true,
+        };
+        assert!(range_is_contradictory(Some(&number), Some(&crossed)));
+        let equal_exclusive = FoldedBound {
+            atom_index: 1,
+            value: Value::Float(2.0),
+            inclusive: false,
+        };
+        assert!(range_is_contradictory(
+            Some(&number),
+            Some(&equal_exclusive)
+        ));
+        let equal_inclusive = FoldedBound {
+            atom_index: 1,
+            value: Value::Float(2.0),
+            inclusive: true,
+        };
+        assert!(!range_is_contradictory(
+            Some(&number),
+            Some(&equal_inclusive)
+        ));
+    }
+
+    #[test]
+    fn resolved_once_per_compile_not_once_per_row() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("execute").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let key_value = multi_row_fixture(db, 3);
+        let (physical, scopes) =
+            physical_and_scopes(db, "MATCH (n:Person {key: $k})-[:KNOWS]->(m) RETURN m");
+
+        let topo = StoreProductTopology::new(db.snapshot_read().unwrap());
+        let catalog = db.catalog().unwrap();
+        let gov = MemoryGovernor::new(1 << 20);
+        let mut params = HashMap::new();
+        params.insert("k".to_string(), key_value);
+
+        reset_parameter_resolution_count();
+        let rs = execute(
+            &physical,
+            &scopes,
+            &topo,
+            &catalog,
+            &params,
+            db.database_id(),
+            &gov,
+            Caps::default(),
+        )
+        .expect("execution ok");
+        assert_eq!(
+            rs.rows.len(),
+            3,
+            "the fixture's fan-out must produce three output rows"
+        );
+        assert_eq!(
+            parameter_resolution_count(),
+            1,
+            "one plain execute() must resolve the parameter exactly once, never once per output row"
+        );
+
+        drop(catalog);
+        drop(topo);
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn applyseek_range_parameter_resolves_once_before_multiple_driving_rows() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("applyseek-range-once").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let w = db.begin_write().unwrap();
+        let person = w.intern_label("Person").unwrap();
+        let key = w.intern_propkey("key").unwrap();
+        let tag = w.intern_propkey("tag").unwrap();
+        w.commit().unwrap();
+        let applied = db
+            .create_node(vec![person], PropMap::from([(key, Value::Int(2))]))
+            .unwrap();
+        let driving_a = db
+            .create_node(vec![person], PropMap::from([(tag, Value::Int(9))]))
+            .unwrap();
+        let driving_b = db
+            .create_node(vec![person], PropMap::from([(tag, Value::Int(9))]))
+            .unwrap();
+        seed_online_index(db, person, key, Value::Int(2), applied);
+        seed_online_index_entries(
+            db,
+            person,
+            tag,
+            &[(Value::Int(9), driving_a), (Value::Int(9), driving_b)],
+        );
+
+        let (physical, scopes) = physical_and_scopes(
+            db,
+            "MATCH (b:Person {tag: 9}), (a:Person) WHERE a.key >= $lo \
+             CREATE (a)-[:R]->(b)",
+        );
+        let params = HashMap::from([("lo".to_string(), Value::Int(2))]);
+        let governor = MemoryGovernor::new(1 << 20);
+
+        reset_parameter_resolution_count();
+        execute_write_and_commit(
+            &physical,
+            &scopes,
+            db.begin_write().unwrap(),
+            &params,
+            db.database_id(),
+            &governor,
+            Caps::default(),
+            None,
+            None,
+        )
+        .expect("an uncorrelated parameter Range ApplySeek must execute");
+        assert_eq!(db.edge_count().unwrap(), 2);
+        assert_eq!(
+            parameter_resolution_count(),
+            1,
+            "the applied Range source resolves before its closure is invoked for two driving rows"
+        );
+
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn resolved_once_across_the_whole_execution_despite_profile_double_compile() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("profile").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let key_value = multi_row_fixture(db, 3);
+        let (physical, scopes) =
+            physical_and_scopes(db, "MATCH (n:Person {key: $k})-[:KNOWS]->(m) RETURN m");
+
+        let topo = StoreProductTopology::new(db.snapshot_read().unwrap());
+        let catalog = db.catalog().unwrap();
+        let gov = MemoryGovernor::new(1 << 20);
+        let mut params = HashMap::new();
+        params.insert("k".to_string(), key_value);
+
+        reset_parameter_resolution_count();
+        let outcome = execute_profile(
+            &physical,
+            &scopes,
+            &topo,
+            &catalog,
+            &params,
+            db.database_id(),
+            &gov,
+            Caps::default(),
+        );
+        assert!(
+            matches!(outcome, ProfileOutcome::Complete { .. }),
+            "expected a completed profile outcome, got {outcome:?}"
+        );
+        assert_eq!(
+            parameter_resolution_count(),
+            1,
+            "execute_profile's two independent compiles (NoProfile sizing pass, then \
+             CollectProfile) share one ParamCache, so the parameter is resolved from `params` \
+             exactly once for the whole execution -- never once per compile and never once per \
+             output row"
+        );
+
+        drop(catalog);
+        drop(topo);
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+}

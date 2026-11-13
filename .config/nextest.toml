@@ -1,0 +1,73 @@
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Scheduling groups. These reduce contention; they are NOT what makes the PTY suite reliable, and
+# the comment that used to stand here said otherwise. Recording the correction, because it cost a
+# later investigation real time:
+#
+# The original text named
+# `terminal_history_recalls_single_line_then_multi_line_statements_in_one_session` as needing ~0.6s
+# alone and having "repeatedly exhausted the full 90s under an unconstrained full-workspace run,"
+# and concluded: "It is a scheduling problem, not a defect in the test's logic." That conclusion was
+# wrong. That test had a real logic defect -- its `expect("grax> ")` continuation-prompt gate matched
+# a stale prompt left buffered by the preceding `:help` fence (`FENCE_PAT` is the SECOND of
+# `HELP_TEXT`'s seventeen lines, not the last), so the gate was vacuous and the next physical line
+# was sent with no synchronization at all. When the child was still consuming the previous line, that
+# line was swallowed by rustyline's per-`readline` `BufReader<TtyIn>` and the test then waited out its
+# whole budget for a statement that no longer existed. Three sibling defects of the same shape (a
+# prompt `expect` matching the wrong prompt, then a dropped send) were found alongside it.
+#
+# Why the misdiagnosis was plausible and still misleading: every one of those failures was
+# load-DEPENDENT, because load is what decides whether the child has finished reading before the next
+# write lands. But none was load-CAUSED -- each failure consumed exactly the full `EXPECT_TIMEOUT`
+# rather than a variable amount over it, which is the signature of output that can never arrive, not
+# of a test running slow. Capping parallelism only made the races rarer. The fixes are in
+# `crates/grax-cli/tests/terminal_shell.rs`; see `PTY_COLUMNS` and `settle_after_help_fence` there.
+#
+# The groups are kept because they are independently worth having:
+#
+# 1. `pty-serial` -- every PTY test spawns a `grax` child in addition to its own test thread, so N
+#    concurrent PTY tests cost 2N processes. Serialising them halves the process count they
+#    contribute; they are I/O-bound on a child, so serialised they still total only a few seconds.
+#
+# 2. `cpu-heavy` -- the workspace's genuinely expensive property/traversal tests (measured 12-28s of
+#    wall-clock CPU each under load, and disk-heavy too: `space_amp` drives durable commits at
+#    `Durability::Immediate`). Capped rather than serialised so total wall time stays close to
+#    unconstrained.
+#
+#    `grax-server::phase6_gate` joined this group in Phase 6 Slice 7 sub-slice 7b (AC7b-11, Story 12):
+#    its three format-pair tests each spawn a real HTTP server on a dedicated thread with a real
+#    OS-assigned socket, so unbounded concurrency across them contends for threads/ports the same way
+#    the property tests above contend for CPU. Measured well under this profile's 60s slow-timeout
+#    period before landing (both existing pairs under 1s; see the Story 12 pass plan for the full
+#    measurement). No new group, no per-test timeout: the existing 180s (`period x terminate-after`)
+#    external termination budget already covers it.
+#
+#    `grax-cli::phase6_snap` joined this group in Phase 6 Slice 8 sub-slice 8b (Story 2): its three
+#    canonical `ResultCell` snapshot witnesses each open a real temporary Grax database, matching
+#    every other member's real-storage/real-socket concurrency shape rather than the property tests'
+#    CPU shape specifically.
+#
+# `EXPECT_TIMEOUT` remains the suite's one wall-clock assumption and is still not to be raised: its
+# own doc comment explains why, and none of the four defects above would have been fixed by a larger
+# budget.
+
+[test-groups]
+pty-serial = { max-threads = 1 }
+cpu-heavy = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary_id(grax-cli::terminal_shell)'
+test-group = 'pty-serial'
+
+[[profile.default.overrides]]
+filter = '''
+    binary_id(grax-storage::space_amp)
+  + binary_id(grax-storage::prop_oracle)
+  + binary_id(grax-traverse::s5_closer)
+  + binary_id(grax-traverse::varlen)
+  + binary_id(grax-server::phase6_gate)
+  + binary_id(grax-cli::phase6_snap)
+  + binary_id(grax-cli::phase6_gate)
+'''
+test-group = 'cpu-heavy'

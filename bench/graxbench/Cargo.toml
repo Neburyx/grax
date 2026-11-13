@@ -1,0 +1,24 @@
+[package]
+name = "graxbench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+grax = { workspace = true }
+grax-core = { workspace = true }
+grax-storage = { workspace = true }
+grax-index = { workspace = true }
+grax-query = { workspace = true }
+grax-traverse = { workspace = true }
+grax-server = { workspace = true }
+# Direct redb access for `adjacency-key-ceiling`, which measures the copy-on-write page cost of
+# adjacency KEY SHAPE (random-position vs sequential-append) below the Grax schema -- it needs to
+# write raw rows into tables Grax does not define, so it cannot go through `grax-storage`.
+redb = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "net", "time", "macros"] }
+
+[dev-dependencies]
+grax-testkit = { workspace = true }

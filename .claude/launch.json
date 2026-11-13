@@ -1,0 +1,16 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "grax-browser",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "/Users/vah2u6/Desktop/Code/power/hellp-v2p01-ui/frontend/node_modules/vite/bin/vite.js",
+        "--root",
+        "/Users/vah2u6/Desktop/Code/power/hellp-v2p01-ui/frontend/apps/grax-browser"
+      ],
+      "port": 5173,
+      "autoPort": true
+    }
+  ]
+}

@@ -1,0 +1,375 @@
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use super::overrides::{decode_overrides, DecodedOverrides};
+use super::{
+    BootstrapConfig, BootstrapConfigKey, BootstrapFileLayer, BootstrapLogDestination,
+    BootstrapLogFormat, BootstrapLogging, BootstrapOverride, BootstrapOverrideError,
+    BootstrapOverrideSource,
+};
+
+/// The bounded winning layer for one schema-v1 value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootstrapValueSource {
+    /// Safe compiled defaults.
+    CompiledDefault,
+    /// The sole already-parsed selected file.
+    SelectedFile,
+    /// Already-captured allowlisted environment input.
+    Environment,
+    /// Already-captured explicit CLI input.
+    Cli,
+}
+
+/// A complete layered candidate that has not yet passed path and semantic validation.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ResolvedBootstrapCandidate {
+    config: BootstrapConfig,
+    sources: [BootstrapValueSource; 8],
+}
+
+impl ResolvedBootstrapCandidate {
+    /// Return bounded provenance for a value key; sections and the root have none.
+    pub fn source_for(&self, key: BootstrapConfigKey) -> Option<BootstrapValueSource> {
+        source_index(key).map(|index| self.sources[index])
+    }
+
+    pub(super) fn config(&self) -> &BootstrapConfig {
+        &self.config
+    }
+}
+
+impl fmt::Debug for ResolvedBootstrapCandidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedBootstrapCandidate")
+            .field("config", &self.config)
+            .field("sources", &self.sources)
+            .finish()
+    }
+}
+
+/// Resolve defaults, an optional file, environment, and CLI in fixed low-to-high order.
+pub fn resolve_bootstrap_layers(
+    file: Option<&BootstrapFileLayer>,
+    environment: &[BootstrapOverride<'_>],
+    cli: &[BootstrapOverride<'_>],
+) -> Result<ResolvedBootstrapCandidate, BootstrapOverrideError> {
+    let environment = decode_overrides(BootstrapOverrideSource::Environment, environment)?;
+    let cli = decode_overrides(BootstrapOverrideSource::Cli, cli)?;
+    let mut working = Working::defaults();
+    if let Some(file) = file {
+        working.apply_file(file);
+    }
+    working.apply_decoded(environment, BootstrapValueSource::Environment);
+    working.apply_decoded(cli, BootstrapValueSource::Cli);
+    Ok(working.finish())
+}
+
+struct Working {
+    version: super::BootstrapSchemaVersion,
+    listen: SocketAddr,
+    database_path: PathBuf,
+    log_filter: String,
+    log_format: BootstrapLogFormat,
+    log_destination: BootstrapLogDestination,
+    default_deadline: Duration,
+    max_deadline: Duration,
+    sources: [BootstrapValueSource; 8],
+}
+
+impl Working {
+    fn defaults() -> Self {
+        let defaults = BootstrapConfig::default();
+        Self {
+            version: defaults.config_version(),
+            listen: defaults.listen(),
+            database_path: defaults.database_path().to_path_buf(),
+            log_filter: defaults.logging().filter().to_owned(),
+            log_format: defaults.logging().format(),
+            log_destination: defaults.logging().destination(),
+            default_deadline: defaults.default_query_deadline(),
+            max_deadline: defaults.max_query_deadline(),
+            sources: [BootstrapValueSource::CompiledDefault; 8],
+        }
+    }
+
+    fn apply_file(&mut self, file: &BootstrapFileLayer) {
+        self.version = file.config_version();
+        self.sources[0] = BootstrapValueSource::SelectedFile;
+        if let Some(value) = file.server().listen() {
+            self.listen = value;
+            self.sources[1] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.database().path() {
+            self.database_path = value.to_path_buf();
+            self.sources[2] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.logging().filter() {
+            self.log_filter = value.to_owned();
+            self.sources[3] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.logging().format() {
+            self.log_format = value;
+            self.sources[4] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.logging().destination() {
+            self.log_destination = value;
+            self.sources[5] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.query().default_deadline_ms() {
+            self.default_deadline = Duration::from_millis(value);
+            self.sources[6] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.query().max_deadline_ms() {
+            self.max_deadline = Duration::from_millis(value);
+            self.sources[7] = BootstrapValueSource::SelectedFile;
+        }
+    }
+
+    fn apply_decoded(&mut self, layer: DecodedOverrides, source: BootstrapValueSource) {
+        macro_rules! apply {
+            ($field:expr, $target:ident, $index:expr) => {
+                if let Some(value) = $field {
+                    self.$target = value;
+                    self.sources[$index] = source;
+                }
+            };
+        }
+        apply!(layer.listen, listen, 1);
+        apply!(layer.database_path, database_path, 2);
+        apply!(layer.log_filter, log_filter, 3);
+        apply!(layer.log_format, log_format, 4);
+        apply!(layer.log_destination, log_destination, 5);
+        if let Some(value) = layer.default_deadline_ms {
+            self.default_deadline = Duration::from_millis(value);
+            self.sources[6] = source;
+        }
+        if let Some(value) = layer.max_deadline_ms {
+            self.max_deadline = Duration::from_millis(value);
+            self.sources[7] = source;
+        }
+    }
+
+    fn finish(self) -> ResolvedBootstrapCandidate {
+        ResolvedBootstrapCandidate {
+            config: BootstrapConfig::new(
+                self.version,
+                self.database_path,
+                self.listen,
+                BootstrapLogging::new(self.log_filter, self.log_format, self.log_destination),
+                self.default_deadline,
+                self.max_deadline,
+            ),
+            sources: self.sources,
+        }
+    }
+}
+
+fn source_index(key: BootstrapConfigKey) -> Option<usize> {
+    Some(match key {
+        BootstrapConfigKey::ConfigVersion => 0,
+        BootstrapConfigKey::ServerListen => 1,
+        BootstrapConfigKey::DatabasePath => 2,
+        BootstrapConfigKey::LoggingFilter => 3,
+        BootstrapConfigKey::LoggingFormat => 4,
+        BootstrapConfigKey::LoggingDestination => 5,
+        BootstrapConfigKey::QueryDefaultDeadlineMs => 6,
+        BootstrapConfigKey::QueryMaxDeadlineMs => 7,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::bootstrap::{
+        BootstrapDatabaseLayer, BootstrapLoggingLayer, BootstrapQueryLayer, BootstrapSchemaVersion,
+        BootstrapServerLayer,
+    };
+
+    const ENV: &[BootstrapOverride<'static>] = &[
+        BootstrapOverride::new("server.listen", "127.0.0.1:2222"),
+        BootstrapOverride::new("database.path", "env.db"),
+        BootstrapOverride::new("logging.filter", "env"),
+        BootstrapOverride::new("logging.format", "compact"),
+        BootstrapOverride::new("logging.destination", "stderr"),
+        BootstrapOverride::new("query.default_deadline_ms", "33"),
+        BootstrapOverride::new("query.max_deadline_ms", "44"),
+    ];
+    const CLI: &[BootstrapOverride<'static>] = &[
+        BootstrapOverride::new("server.listen", "127.0.0.1:3333"),
+        BootstrapOverride::new("database.path", "cli.db"),
+        BootstrapOverride::new("logging.filter", "cli"),
+        BootstrapOverride::new("logging.format", "json"),
+        BootstrapOverride::new("logging.destination", "stdout"),
+        BootstrapOverride::new("query.default_deadline_ms", "55"),
+        BootstrapOverride::new("query.max_deadline_ms", "66"),
+    ];
+
+    #[derive(Default)]
+    struct Probes {
+        database: AtomicUsize,
+        listener: AtomicUsize,
+    }
+
+    fn guarded_resolve<'a>(
+        file: Option<&BootstrapFileLayer>,
+        environment: &[BootstrapOverride<'a>],
+        cli: &[BootstrapOverride<'a>],
+        probes: &Probes,
+    ) -> Result<ResolvedBootstrapCandidate, BootstrapOverrideError> {
+        let candidate = resolve_bootstrap_layers(file, environment, cli)?;
+        probes.database.fetch_add(1, Ordering::Relaxed);
+        probes.listener.fetch_add(1, Ordering::Relaxed);
+        Ok(candidate)
+    }
+
+    fn file() -> BootstrapFileLayer {
+        BootstrapFileLayer::new(
+            BootstrapSchemaVersion::V1,
+            BootstrapServerLayer::new(Some("127.0.0.1:1111".parse().unwrap())),
+            BootstrapDatabaseLayer::new(Some("file.db".into())),
+            BootstrapLoggingLayer::new(
+                Some("file".into()),
+                Some(BootstrapLogFormat::Json),
+                Some(BootstrapLogDestination::Stdout),
+            ),
+            BootstrapQueryLayer::new(Some(11), Some(22)),
+        )
+    }
+
+    #[test]
+    fn s3a_f_every_key_obeys_every_layer_presence_combination() {
+        for mask in 0_u8..8 {
+            let file = file();
+            let selected = (mask & 1 != 0).then_some(&file);
+            let environment = if mask & 2 != 0 { ENV } else { &[] };
+            let cli = if mask & 4 != 0 { CLI } else { &[] };
+            let resolved = resolve_bootstrap_layers(selected, environment, cli).unwrap();
+            let (winner, tag, port, default_ms, max_ms, format, destination) = if mask & 4 != 0 {
+                (
+                    BootstrapValueSource::Cli,
+                    "cli",
+                    3333,
+                    55,
+                    66,
+                    BootstrapLogFormat::Json,
+                    BootstrapLogDestination::Stdout,
+                )
+            } else if mask & 2 != 0 {
+                (
+                    BootstrapValueSource::Environment,
+                    "env",
+                    2222,
+                    33,
+                    44,
+                    BootstrapLogFormat::Compact,
+                    BootstrapLogDestination::Stderr,
+                )
+            } else if mask & 1 != 0 {
+                (
+                    BootstrapValueSource::SelectedFile,
+                    "file",
+                    1111,
+                    11,
+                    22,
+                    BootstrapLogFormat::Json,
+                    BootstrapLogDestination::Stdout,
+                )
+            } else {
+                (
+                    BootstrapValueSource::CompiledDefault,
+                    "default",
+                    7474,
+                    30_000,
+                    300_000,
+                    BootstrapLogFormat::Compact,
+                    BootstrapLogDestination::Stderr,
+                )
+            };
+            for key in [
+                BootstrapConfigKey::ServerListen,
+                BootstrapConfigKey::DatabasePath,
+                BootstrapConfigKey::LoggingFilter,
+                BootstrapConfigKey::LoggingFormat,
+                BootstrapConfigKey::LoggingDestination,
+                BootstrapConfigKey::QueryDefaultDeadlineMs,
+                BootstrapConfigKey::QueryMaxDeadlineMs,
+            ] {
+                assert_eq!(resolved.source_for(key), Some(winner));
+            }
+            let config = &resolved.config;
+            assert_eq!(config.listen().port(), port);
+            assert_eq!(
+                config.database_path(),
+                if tag == "default" {
+                    Path::new("./grax.db")
+                } else {
+                    Path::new(match tag {
+                        "file" => "file.db",
+                        "env" => "env.db",
+                        "cli" => "cli.db",
+                        _ => unreachable!(),
+                    })
+                }
+            );
+            assert_eq!(
+                config.logging().filter(),
+                if tag == "default" { "info" } else { tag }
+            );
+            assert_eq!(config.logging().format(), format);
+            assert_eq!(config.logging().destination(), destination);
+            assert_eq!(
+                config.default_query_deadline(),
+                Duration::from_millis(default_ms)
+            );
+            assert_eq!(config.max_query_deadline(), Duration::from_millis(max_ms));
+            assert_eq!(
+                resolved,
+                resolve_bootstrap_layers(selected, environment, cli).unwrap()
+            );
+            assert_eq!(
+                resolved.source_for(BootstrapConfigKey::ConfigVersion),
+                Some(if selected.is_some() {
+                    BootstrapValueSource::SelectedFile
+                } else {
+                    BootstrapValueSource::CompiledDefault
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn s3a_f_invalid_high_layers_never_fall_back_or_read_ambient_state() {
+        let success = Probes::default();
+        guarded_resolve(Some(&file()), ENV, CLI, &success).unwrap();
+        assert_eq!(success.database.load(Ordering::Relaxed), 1);
+        assert_eq!(success.listener.load(Ordering::Relaxed), 1);
+
+        for bad in [
+            vec![BootstrapOverride::new("RUST_LOG", "secret")],
+            vec![BootstrapOverride::new("--config", "secret")],
+            vec![BootstrapOverride::new("config_version", "1")],
+            vec![BootstrapOverride::new("server.listen", "secret")],
+            vec![
+                BootstrapOverride::new("database.path", "a"),
+                BootstrapOverride::new("database.path", "b"),
+            ],
+        ] {
+            let probes = Probes::default();
+            assert!(guarded_resolve(Some(&file()), ENV, &bad, &probes).is_err());
+            assert_eq!(probes.database.load(Ordering::Relaxed), 0);
+            assert_eq!(probes.listener.load(Ordering::Relaxed), 0);
+        }
+        let forbidden = ["std", "::env", "::"].concat();
+        for source in [include_str!("resolver.rs"), include_str!("overrides.rs")] {
+            let production = source.split_once("#[cfg(test)]").unwrap().0;
+            assert!(!production.contains(&forbidden));
+        }
+    }
+}

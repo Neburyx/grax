@@ -1,0 +1,98 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: bound
+---
+BoundParsedStatement {
+    modifier: None,
+    statement: Query(
+        BoundQuery {
+            segments: [
+                BoundSegment {
+                    unwind: None,
+                    matches: [
+                        BoundMatchClause {
+                            where_clause: None,
+                            span: Span {
+                                start: 0,
+                                end: 17,
+                            },
+                        },
+                    ],
+                    pattern: BoundPatternGraph {
+                        nodes: [
+                            BoundNode {
+                                slot: Slot(
+                                    0,
+                                ),
+                                labels: [
+                                    Unknown(
+                                        "Company",
+                                    ),
+                                ],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 17,
+                                },
+                            },
+                        ],
+                        edges: [],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [],
+                    projection: Some(
+                        BoundProjection {
+                            distinct: false,
+                            items: [
+                                ReturnItem {
+                                    expr: Expr {
+                                        kind: Variable(
+                                            "a",
+                                        ),
+                                        span: Span {
+                                            start: 25,
+                                            end: 26,
+                                        },
+                                    },
+                                    alias: None,
+                                    span: Span {
+                                        start: 25,
+                                        end: 26,
+                                    },
+                                },
+                            ],
+                            order_by: [],
+                            skip: None,
+                            limit: None,
+                            where_clause: None,
+                            introduces: [],
+                            span: Span {
+                                start: 18,
+                                end: 26,
+                            },
+                        },
+                    ),
+                    scope: {
+                        "a": Slot(
+                            0,
+                        ),
+                    },
+                    carried: {},
+                    span: Span {
+                        start: 0,
+                        end: 26,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 26,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 26,
+    },
+    diagnostics: [],
+}

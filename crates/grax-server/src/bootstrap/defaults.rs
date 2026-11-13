@@ -1,0 +1,90 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use super::{
+    BootstrapConfig, BootstrapLogDestination, BootstrapLogFormat, BootstrapLogging,
+    BootstrapSchemaVersion,
+};
+
+impl Default for BootstrapConfig {
+    fn default() -> Self {
+        Self::new(
+            BootstrapSchemaVersion::V1,
+            PathBuf::from("./grax.db"),
+            ([127, 0, 0, 1], 7474).into(),
+            BootstrapLogging::new(
+                "info",
+                BootstrapLogFormat::Compact,
+                BootstrapLogDestination::Stderr,
+            ),
+            Duration::from_millis(30_000),
+            Duration::from_millis(300_000),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn s3a_e_defaults_are_deterministic_safe_and_projectable() {
+        let first = BootstrapConfig::default();
+        let second = BootstrapConfig::default();
+        assert_eq!(first, second);
+        assert_eq!(first.config_version(), BootstrapSchemaVersion::V1);
+        assert_eq!(first.database_path(), Path::new("./grax.db"));
+        assert_eq!(first.listen(), ([127, 0, 0, 1], 7474).into());
+        assert_eq!(first.logging().filter(), "info");
+        assert_eq!(first.logging().format(), BootstrapLogFormat::Compact);
+        assert_eq!(
+            first.logging().destination(),
+            BootstrapLogDestination::Stderr
+        );
+        assert_eq!(
+            first.default_query_deadline(),
+            Duration::from_millis(30_000)
+        );
+        assert_eq!(first.max_query_deadline(), Duration::from_millis(300_000));
+
+        let server = first.server_config();
+        let server_defaults = crate::ServerConfig::default();
+        assert_eq!(server.fingerprint(), server_defaults.fingerprint());
+
+        let http = first.http_config();
+        let http_defaults = crate::HttpConfig::default();
+        assert_eq!(http.bind_addr, ([127, 0, 0, 1], 7474).into());
+        assert!(!http.allow_insecure_remote);
+        assert_eq!(http.max_response_bytes, http_defaults.max_response_bytes);
+        assert_eq!(http.max_request_bytes, http_defaults.max_request_bytes);
+
+        let debug = format!("{first:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("./grax.db"));
+        assert!(!debug.contains("info"));
+    }
+
+    #[test]
+    fn s3a_e_defaults_do_not_rewrite_the_reference_example_path() {
+        let candidate = BootstrapConfig::new(
+            BootstrapSchemaVersion::V1,
+            PathBuf::from("./data/example.db"),
+            ([127, 0, 0, 1], 7474).into(),
+            BootstrapLogging::new(
+                "info",
+                BootstrapLogFormat::Compact,
+                BootstrapLogDestination::Stderr,
+            ),
+            Duration::from_millis(30_000),
+            Duration::from_millis(300_000),
+        );
+
+        assert_eq!(candidate.database_path(), Path::new("./data/example.db"));
+        assert_ne!(
+            candidate.database_path(),
+            BootstrapConfig::default().database_path()
+        );
+    }
+}

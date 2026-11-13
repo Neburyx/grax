@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 262
+expression: err.to_string()
+---
+expected RParen but found Eof at 6..6

@@ -1,0 +1,18 @@
+[package]
+name = "grax-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax core: ids, Value, recursive ResultCell, comparison regimes, memory governor."
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "smoke"
+harness = false

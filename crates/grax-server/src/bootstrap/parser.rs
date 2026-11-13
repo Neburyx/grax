@@ -1,0 +1,1235 @@
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+use super::{
+    BootstrapDatabaseLayer, BootstrapFileLayer, BootstrapLogDestination, BootstrapLogFormat,
+    BootstrapLogging, BootstrapLoggingLayer, BootstrapQueryLayer, BootstrapSchemaVersion,
+    BootstrapServerLayer,
+};
+
+/// The bounded origin classification for bootstrap configuration diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootstrapConfigSource {
+    /// Text explicitly selected by the caller.
+    SelectedFile,
+}
+
+/// A bounded schema location. Unknown user-provided names never enter diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootstrapConfigKey {
+    /// The root document.
+    Root,
+    /// `config_version`.
+    ConfigVersion,
+    /// The `server` table.
+    Server,
+    /// `server.listen`.
+    ServerListen,
+    /// The `database` table.
+    Database,
+    /// `database.path`.
+    DatabasePath,
+    /// The `logging` table.
+    Logging,
+    /// `logging.filter`.
+    LoggingFilter,
+    /// `logging.format`.
+    LoggingFormat,
+    /// `logging.destination`.
+    LoggingDestination,
+    /// The `query` table.
+    Query,
+    /// `query.default_deadline_ms`.
+    QueryDefaultDeadlineMs,
+    /// `query.max_deadline_ms`.
+    QueryMaxDeadlineMs,
+}
+
+impl BootstrapConfigKey {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::ConfigVersion => "config_version",
+            Self::Server => "server",
+            Self::ServerListen => "server.listen",
+            Self::Database => "database",
+            Self::DatabasePath => "database.path",
+            Self::Logging => "logging",
+            Self::LoggingFilter => "logging.filter",
+            Self::LoggingFormat => "logging.format",
+            Self::LoggingDestination => "logging.destination",
+            Self::Query => "query",
+            Self::QueryDefaultDeadlineMs => "query.default_deadline_ms",
+            Self::QueryMaxDeadlineMs => "query.max_deadline_ms",
+        }
+    }
+}
+
+/// The closed bootstrap failure taxonomy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootstrapConfigErrorKind {
+    /// The selected text is not valid TOML syntax.
+    MalformedSyntax,
+    /// A key or table is defined more than once.
+    DuplicateKey,
+    /// A known key has the wrong TOML scalar/table type.
+    InvalidType,
+    /// A correctly typed scalar is outside its closed value domain.
+    InvalidValue,
+    /// A key outside schema v1 is present.
+    UnknownKey,
+    /// A required schema value is absent.
+    MissingRequiredValue,
+    /// `config_version` is syntactically valid but unsupported.
+    UnsupportedVersion,
+    /// Later S3a-f semantic/path validation rejected a decoded candidate.
+    SemanticValidation,
+}
+
+impl BootstrapConfigErrorKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::MalformedSyntax => "malformed syntax",
+            Self::DuplicateKey => "duplicate key or table",
+            Self::InvalidType => "invalid type",
+            Self::InvalidValue => "invalid value",
+            Self::UnknownKey => "unknown key",
+            Self::MissingRequiredValue => "missing required value",
+            Self::UnsupportedVersion => "unsupported configuration version",
+            Self::SemanticValidation => "semantic validation failure",
+        }
+    }
+}
+
+/// A bounded, redacted bootstrap parsing diagnostic.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct BootstrapConfigError {
+    source: BootstrapConfigSource,
+    key: BootstrapConfigKey,
+    kind: BootstrapConfigErrorKind,
+}
+
+impl BootstrapConfigError {
+    fn selected(key: BootstrapConfigKey, kind: BootstrapConfigErrorKind) -> Self {
+        Self {
+            source: BootstrapConfigSource::SelectedFile,
+            key,
+            kind,
+        }
+    }
+
+    /// The bounded source class.
+    pub fn source_class(&self) -> BootstrapConfigSource {
+        self.source
+    }
+
+    /// The bounded known schema location.
+    pub fn key(&self) -> BootstrapConfigKey {
+        self.key
+    }
+
+    /// The closed failure kind.
+    pub fn kind(&self) -> BootstrapConfigErrorKind {
+        self.kind
+    }
+}
+
+impl fmt::Debug for BootstrapConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapConfigError")
+            .field("source", &self.source)
+            .field("key", &self.key)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl fmt::Display for BootstrapConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "selected bootstrap configuration has {} at {}",
+            self.kind.label(),
+            self.key.label()
+        )
+    }
+}
+
+impl std::error::Error for BootstrapConfigError {}
+
+/// Strictly decode one caller-supplied schema-v1 TOML document into an optional file layer.
+pub fn parse_bootstrap_file_layer(
+    source: &str,
+) -> Result<BootstrapFileLayer, BootstrapConfigError> {
+    let table: toml::Table =
+        toml::from_str(source).map_err(|error| classify_syntax_error(source, error))?;
+    validate_version(&table)?;
+    validate_schema(&table)?;
+
+    let ingress: BootstrapIngress = toml::from_str(source).map_err(classify_schema_error)?;
+    ingress.into_file_layer()
+}
+
+fn classify_syntax_error(source: &str, error: toml::de::Error) -> BootstrapConfigError {
+    let message = error.message().to_ascii_lowercase();
+    let duplicate = is_definition_collision(&message);
+    let key = if duplicate {
+        error.span().map_or(BootstrapConfigKey::Root, |span| {
+            let duplicate_key = duplicate_location(source, span.start, span.end);
+            if message.contains("cannot extend") {
+                let collision_key = definition_collision_location(source, span.start, span.end);
+                if collision_key == BootstrapConfigKey::Root {
+                    duplicate_key
+                } else {
+                    collision_key
+                }
+            } else {
+                duplicate_key
+            }
+        })
+    } else {
+        BootstrapConfigKey::Root
+    };
+    let kind = if duplicate {
+        BootstrapConfigErrorKind::DuplicateKey
+    } else {
+        BootstrapConfigErrorKind::MalformedSyntax
+    };
+    drop(error);
+    BootstrapConfigError::selected(key, kind)
+}
+
+fn is_definition_collision(message: &str) -> bool {
+    message.contains("duplicate")
+        || message.contains("cannot extend value of type inline table with a dotted key")
+}
+
+fn duplicate_location(source: &str, span_start: usize, span_end: usize) -> BootstrapConfigKey {
+    let bounded_start = span_start.min(source.len());
+    let bounded_end = span_end.min(source.len()).max(bounded_start);
+    let Some(original_key) = logical_key_name(&source[bounded_start..bounded_end]) else {
+        return BootstrapConfigKey::Root;
+    };
+
+    let Some(mut path) = repaired_duplicate_path(source, bounded_start, bounded_end) else {
+        return BootstrapConfigKey::Root;
+    };
+    let Some(last) = path.last_mut() else {
+        return BootstrapConfigKey::Root;
+    };
+    *last = original_key;
+    bounded_location(&path)
+}
+
+fn logical_key_name(source: &str) -> Option<String> {
+    let table: toml::Table = toml::from_str(&format!("{source} = 0")).ok()?;
+    if table.len() != 1 {
+        return None;
+    }
+    table.into_iter().next().map(|(key, _)| key)
+}
+
+fn definition_collision_location(
+    source: &str,
+    span_start: usize,
+    span_end: usize,
+) -> BootstrapConfigKey {
+    let line_start = source[..span_start.min(source.len())]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let line_end = source[span_end.min(source.len())..]
+        .find('\n')
+        .map_or(source.len(), |index| span_end.min(source.len()) + index);
+    let line = &source[line_start..line_end];
+    let expression = unquoted_equals(line)
+        .map_or(&source[line_start..span_end.min(source.len())], |equals| {
+            &line[..equals]
+        });
+    let Some(mut path) = logical_path_from_key_expression(expression) else {
+        return BootstrapConfigKey::Root;
+    };
+    if let Some(mut active) = active_table_path(&source[..line_start]) {
+        active.append(&mut path);
+        path = active;
+    }
+    bounded_location(&path)
+}
+
+fn unquoted_equals(line: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in line.char_indices() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if character == '\\' => escaped = true,
+            Some(active) if character == active => quote = None,
+            Some(_) => {}
+            None if matches!(character, '"' | '\'') => quote = Some(character),
+            None if character == '=' => return Some(index),
+            None => {}
+        }
+    }
+    None
+}
+
+fn logical_path_from_key_expression(expression: &str) -> Option<Vec<String>> {
+    let table: toml::Table = toml::from_str(&format!("{expression} = 0")).ok()?;
+    single_table_path(&table)
+}
+
+fn single_table_path(table: &toml::Table) -> Option<Vec<String>> {
+    let mut path = Vec::new();
+    let mut current = table;
+    loop {
+        let mut entries = current.iter();
+        let (key, value) = entries.next()?;
+        if entries.next().is_some() {
+            return None;
+        }
+        path.push(key.clone());
+        let Some(next) = value.as_table() else {
+            return Some(path);
+        };
+        if next.is_empty() {
+            return Some(path);
+        }
+        current = next;
+    }
+}
+
+fn active_table_path(prefix: &str) -> Option<Vec<String>> {
+    let mut ordinal = 0_u64;
+    loop {
+        let probe = format!("__grax_s3ae_active_probe_{ordinal:x}");
+        let document = format!("{prefix}\n{probe} = 0\n");
+        match toml::from_str::<toml::Table>(&document) {
+            Ok(table) => {
+                let mut paths = Vec::new();
+                collect_value_paths(
+                    &toml::Value::Table(table),
+                    &probe,
+                    &mut Vec::new(),
+                    &mut paths,
+                );
+                if paths.len() == 1 {
+                    let mut path = paths.pop()?;
+                    path.pop();
+                    return Some(path);
+                }
+            }
+            Err(error) if duplicate_error_is_probe_collision(&document, &error, &probe) => {}
+            Err(_) => return None,
+        }
+        ordinal = ordinal
+            .checked_add(1)
+            .expect("finite TOML source cannot contain every u64 probe");
+    }
+}
+
+fn repaired_duplicate_path(
+    source: &str,
+    span_start: usize,
+    _span_end: usize,
+) -> Option<Vec<String>> {
+    let mut ordinal = 0_u64;
+    loop {
+        let probe = format!("__grax_s3ae_duplicate_probe_{ordinal:x}");
+        let repaired = duplicate_prefix_document(source, span_start, &probe);
+        match toml::from_str::<toml::Table>(&repaired) {
+            Ok(table) => {
+                let mut paths = Vec::new();
+                collect_value_paths(
+                    &toml::Value::Table(table),
+                    &probe,
+                    &mut Vec::new(),
+                    &mut paths,
+                );
+                if paths.len() == 1 {
+                    return paths.pop();
+                }
+            }
+            Err(error) if duplicate_error_is_probe_collision(&repaired, &error, &probe) => {}
+            Err(_) => return None,
+        }
+        ordinal = ordinal
+            .checked_add(1)
+            .expect("finite TOML source cannot contain every u64 probe");
+    }
+}
+
+fn duplicate_prefix_document(source: &str, span_start: usize, probe: &str) -> String {
+    let prefix = &source[..span_start];
+    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+    let current_line = prefix[line_start..].trim_start();
+    let mut repaired = String::with_capacity(prefix.len() + probe.len() + 16);
+    repaired.push_str(prefix);
+    repaired.push_str(probe);
+    if current_line.starts_with("[[") {
+        repaired.push_str("]]\n");
+    } else if current_line.starts_with('[') {
+        repaired.push_str("]\n");
+    } else {
+        repaired.push_str(" = 0");
+        for delimiter in unclosed_value_delimiters(prefix).into_iter().rev() {
+            match delimiter {
+                b'{' => repaired.push_str(" }"),
+                b'[' => repaired.push_str(" ]"),
+                _ => unreachable!("only value delimiters are retained"),
+            }
+        }
+        repaired.push('\n');
+    }
+    repaired
+}
+
+fn unclosed_value_delimiters(source: &str) -> Vec<u8> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Normal,
+        Comment,
+        Basic,
+        Literal,
+        MultiBasic,
+        MultiLiteral,
+    }
+
+    let bytes = source.as_bytes();
+    let mut state = State::Normal;
+    let mut open = Vec::new();
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        match state {
+            State::Normal => match bytes[index] {
+                b'#' => state = State::Comment,
+                b'"' if bytes.get(index..index + 3) == Some(b"\"\"\"") => {
+                    state = State::MultiBasic;
+                    index += 2;
+                }
+                b'\'' if bytes.get(index..index + 3) == Some(b"'''") => {
+                    state = State::MultiLiteral;
+                    index += 2;
+                }
+                b'"' => state = State::Basic,
+                b'\'' => state = State::Literal,
+                b'{' | b'[' => open.push(bytes[index]),
+                b'}' if open.last() == Some(&b'{') => {
+                    open.pop();
+                }
+                b']' if open.last() == Some(&b'[') => {
+                    open.pop();
+                }
+                _ => {}
+            },
+            State::Comment => {
+                if bytes[index] == b'\n' {
+                    state = State::Normal;
+                }
+            }
+            State::Basic => match bytes[index] {
+                b'\\' => index += usize::from(index + 1 < bytes.len()),
+                b'"' => state = State::Normal,
+                _ => {}
+            },
+            State::Literal => {
+                if bytes[index] == b'\'' {
+                    state = State::Normal;
+                }
+            }
+            State::MultiBasic => {
+                if bytes.get(index..index + 3) == Some(b"\"\"\"") {
+                    state = State::Normal;
+                    index += 2;
+                } else if bytes[index] == b'\\' {
+                    index += usize::from(index + 1 < bytes.len());
+                }
+            }
+            State::MultiLiteral => {
+                if bytes.get(index..index + 3) == Some(b"'''") {
+                    state = State::Normal;
+                    index += 2;
+                }
+            }
+        }
+        index += 1;
+    }
+    open
+}
+
+fn duplicate_error_is_probe_collision(source: &str, error: &toml::de::Error, probe: &str) -> bool {
+    if !is_definition_collision(&error.message().to_ascii_lowercase()) {
+        return false;
+    }
+    error
+        .span()
+        .and_then(|span| source.get(span))
+        .and_then(logical_key_name)
+        .is_some_and(|key| key == probe)
+}
+
+fn collect_value_paths(
+    value: &toml::Value,
+    needle: &str,
+    prefix: &mut Vec<String>,
+    found: &mut Vec<Vec<String>>,
+) {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, value) in table {
+                prefix.push(key.clone());
+                if key == needle {
+                    found.push(prefix.clone());
+                }
+                collect_value_paths(value, needle, prefix, found);
+                prefix.pop();
+            }
+        }
+        toml::Value::Array(values) => {
+            for value in values {
+                collect_value_paths(value, needle, prefix, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bounded_location(path: &[String]) -> BootstrapConfigKey {
+    match path {
+        [root] if root == "config_version" => BootstrapConfigKey::ConfigVersion,
+        [root, leaf, ..] if root == "server" && leaf == "listen" => {
+            BootstrapConfigKey::ServerListen
+        }
+        [root, leaf, ..] if root == "database" && leaf == "path" => {
+            BootstrapConfigKey::DatabasePath
+        }
+        [root, leaf, ..] if root == "logging" && leaf == "filter" => {
+            BootstrapConfigKey::LoggingFilter
+        }
+        [root, leaf, ..] if root == "logging" && leaf == "format" => {
+            BootstrapConfigKey::LoggingFormat
+        }
+        [root, leaf, ..] if root == "logging" && leaf == "destination" => {
+            BootstrapConfigKey::LoggingDestination
+        }
+        [root, leaf, ..] if root == "query" && leaf == "default_deadline_ms" => {
+            BootstrapConfigKey::QueryDefaultDeadlineMs
+        }
+        [root, leaf, ..] if root == "query" && leaf == "max_deadline_ms" => {
+            BootstrapConfigKey::QueryMaxDeadlineMs
+        }
+        [root, ..] if root == "server" => BootstrapConfigKey::Server,
+        [root, ..] if root == "database" => BootstrapConfigKey::Database,
+        [root, ..] if root == "logging" => BootstrapConfigKey::Logging,
+        [root, ..] if root == "query" => BootstrapConfigKey::Query,
+        _ => BootstrapConfigKey::Root,
+    }
+}
+
+fn validate_version(table: &toml::Table) -> Result<(), BootstrapConfigError> {
+    let Some(value) = table.get("config_version") else {
+        return Err(BootstrapConfigError::selected(
+            BootstrapConfigKey::ConfigVersion,
+            BootstrapConfigErrorKind::MissingRequiredValue,
+        ));
+    };
+    let Some(version) = value.as_integer() else {
+        return Err(BootstrapConfigError::selected(
+            BootstrapConfigKey::ConfigVersion,
+            BootstrapConfigErrorKind::InvalidType,
+        ));
+    };
+    if version != 1 {
+        return Err(BootstrapConfigError::selected(
+            BootstrapConfigKey::ConfigVersion,
+            BootstrapConfigErrorKind::UnsupportedVersion,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
+    validate_known_keys(
+        table,
+        &["config_version", "server", "database", "logging", "query"],
+        BootstrapConfigKey::Root,
+    )?;
+
+    let server = optional_table(table, "server", BootstrapConfigKey::Server)?;
+    let database = optional_table(table, "database", BootstrapConfigKey::Database)?;
+    let logging = optional_table(table, "logging", BootstrapConfigKey::Logging)?;
+    let query = optional_table(table, "query", BootstrapConfigKey::Query)?;
+
+    if let Some(server) = server {
+        validate_known_keys(server, &["listen"], BootstrapConfigKey::Server)?;
+        if let Some(listen) = optional_string(server, "listen", BootstrapConfigKey::ServerListen)? {
+            listen.parse::<SocketAddr>().map_err(|_| {
+                BootstrapConfigError::selected(
+                    BootstrapConfigKey::ServerListen,
+                    BootstrapConfigErrorKind::InvalidValue,
+                )
+            })?;
+        }
+    }
+
+    if let Some(database) = database {
+        validate_known_keys(database, &["path"], BootstrapConfigKey::Database)?;
+        optional_string(database, "path", BootstrapConfigKey::DatabasePath)?;
+    }
+
+    if let Some(logging) = logging {
+        validate_known_keys(
+            logging,
+            &["filter", "format", "destination"],
+            BootstrapConfigKey::Logging,
+        )?;
+        if let Some(filter) = optional_string(logging, "filter", BootstrapConfigKey::LoggingFilter)?
+        {
+            BootstrapLogging::new(
+                filter,
+                BootstrapLogFormat::Compact,
+                BootstrapLogDestination::Stderr,
+            )
+            .to_tracing_config()
+            .map_err(|_| {
+                BootstrapConfigError::selected(
+                    BootstrapConfigKey::LoggingFilter,
+                    BootstrapConfigErrorKind::InvalidValue,
+                )
+            })?;
+        }
+        validate_closed_string(
+            logging,
+            "format",
+            BootstrapConfigKey::LoggingFormat,
+            &["compact", "json"],
+        )?;
+        validate_closed_string(
+            logging,
+            "destination",
+            BootstrapConfigKey::LoggingDestination,
+            &["stderr", "stdout"],
+        )?;
+    }
+
+    if let Some(query) = query {
+        validate_known_keys(
+            query,
+            &["default_deadline_ms", "max_deadline_ms"],
+            BootstrapConfigKey::Query,
+        )?;
+        validate_optional_u64(
+            query,
+            "default_deadline_ms",
+            BootstrapConfigKey::QueryDefaultDeadlineMs,
+        )?;
+        validate_optional_u64(
+            query,
+            "max_deadline_ms",
+            BootstrapConfigKey::QueryMaxDeadlineMs,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn validate_known_keys(
+    table: &toml::Table,
+    allowed: &[&str],
+    location: BootstrapConfigKey,
+) -> Result<(), BootstrapConfigError> {
+    if table.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(BootstrapConfigError::selected(
+            location,
+            BootstrapConfigErrorKind::UnknownKey,
+        ));
+    }
+    Ok(())
+}
+
+fn optional_table<'a>(
+    table: &'a toml::Table,
+    name: &str,
+    key: BootstrapConfigKey,
+) -> Result<Option<&'a toml::Table>, BootstrapConfigError> {
+    table
+        .get(name)
+        .map(|value| {
+            value.as_table().ok_or_else(|| {
+                BootstrapConfigError::selected(key, BootstrapConfigErrorKind::InvalidType)
+            })
+        })
+        .transpose()
+}
+
+fn optional_string<'a>(
+    table: &'a toml::Table,
+    name: &str,
+    key: BootstrapConfigKey,
+) -> Result<Option<&'a str>, BootstrapConfigError> {
+    table
+        .get(name)
+        .map(|value| {
+            value.as_str().ok_or_else(|| {
+                BootstrapConfigError::selected(key, BootstrapConfigErrorKind::InvalidType)
+            })
+        })
+        .transpose()
+}
+
+fn validate_closed_string(
+    table: &toml::Table,
+    name: &str,
+    key: BootstrapConfigKey,
+    allowed: &[&str],
+) -> Result<(), BootstrapConfigError> {
+    let Some(value) = optional_string(table, name, key)? else {
+        return Ok(());
+    };
+    if !allowed.contains(&value) {
+        return Err(BootstrapConfigError::selected(
+            key,
+            BootstrapConfigErrorKind::InvalidValue,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_optional_u64(
+    table: &toml::Table,
+    name: &str,
+    key: BootstrapConfigKey,
+) -> Result<(), BootstrapConfigError> {
+    let Some(value) = table.get(name) else {
+        return Ok(());
+    };
+    let Some(value) = value.as_integer() else {
+        return Err(BootstrapConfigError::selected(
+            key,
+            BootstrapConfigErrorKind::InvalidType,
+        ));
+    };
+    u64::try_from(value)
+        .map_err(|_| BootstrapConfigError::selected(key, BootstrapConfigErrorKind::InvalidValue))?;
+    Ok(())
+}
+
+fn classify_schema_error(error: toml::de::Error) -> BootstrapConfigError {
+    let kind = if error
+        .message()
+        .to_ascii_lowercase()
+        .contains("unknown field")
+    {
+        BootstrapConfigErrorKind::UnknownKey
+    } else {
+        BootstrapConfigErrorKind::InvalidType
+    };
+    drop(error);
+    BootstrapConfigError::selected(BootstrapConfigKey::Root, kind)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootstrapIngress {
+    config_version: i64,
+    server: Option<ServerIngress>,
+    database: Option<DatabaseIngress>,
+    logging: Option<LoggingIngress>,
+    query: Option<QueryIngress>,
+}
+
+impl BootstrapIngress {
+    fn into_file_layer(self) -> Result<BootstrapFileLayer, BootstrapConfigError> {
+        debug_assert_eq!(self.config_version, 1);
+
+        let listen = self
+            .server
+            .and_then(|server| server.listen)
+            .map(|listen| {
+                listen.parse::<SocketAddr>().map_err(|_| {
+                    BootstrapConfigError::selected(
+                        BootstrapConfigKey::ServerListen,
+                        BootstrapConfigErrorKind::InvalidValue,
+                    )
+                })
+            })
+            .transpose()?;
+        let database_path = self
+            .database
+            .and_then(|database| database.path)
+            .map(PathBuf::from);
+        let logging = self.logging.unwrap_or_default();
+        let query = self.query.unwrap_or_default();
+
+        Ok(BootstrapFileLayer::new(
+            BootstrapSchemaVersion::V1,
+            BootstrapServerLayer::new(listen),
+            BootstrapDatabaseLayer::new(database_path),
+            BootstrapLoggingLayer::new(
+                logging.filter,
+                logging.format.map(Into::into),
+                logging.destination.map(Into::into),
+            ),
+            BootstrapQueryLayer::new(query.default_deadline_ms, query.max_deadline_ms),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerIngress {
+    listen: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatabaseIngress {
+    path: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoggingIngress {
+    filter: Option<String>,
+    format: Option<LogFormatIngress>,
+    destination: Option<LogDestinationIngress>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LogFormatIngress {
+    Compact,
+    Json,
+}
+
+impl From<LogFormatIngress> for BootstrapLogFormat {
+    fn from(value: LogFormatIngress) -> Self {
+        match value {
+            LogFormatIngress::Compact => Self::Compact,
+            LogFormatIngress::Json => Self::Json,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LogDestinationIngress {
+    Stderr,
+    Stdout,
+}
+
+impl From<LogDestinationIngress> for BootstrapLogDestination {
+    fn from(value: LogDestinationIngress) -> Self {
+        match value {
+            LogDestinationIngress::Stderr => Self::Stderr,
+            LogDestinationIngress::Stdout => Self::Stdout,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryIngress {
+    default_deadline_ms: Option<u64>,
+    max_deadline_ms: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn s3a_e_parser_malformed_diagnostic_is_bounded_and_redacted() {
+        let secret_path = "/private/s3a-e/config.toml";
+        let secret_value = "s3a_e_secret_filter";
+        let error = parse_bootstrap_file_layer(&format!(
+            "config_version = 1\n[logging]\nfilter = \"{secret_value}\n# {secret_path}\n"
+        ))
+        .unwrap_err();
+
+        assert_eq!(error.source_class(), BootstrapConfigSource::SelectedFile);
+        assert_eq!(error.key(), BootstrapConfigKey::Root);
+        assert_eq!(error.kind(), BootstrapConfigErrorKind::MalformedSyntax);
+        assert!(error.source().is_none());
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(rendered.len() < 256);
+            assert!(!rendered.contains(secret_path));
+            assert!(!rendered.contains(secret_value));
+        }
+    }
+
+    #[test]
+    fn s3a_e_parser_unsupported_version_is_distinct_and_redacted() {
+        let error = parse_bootstrap_file_layer(
+            "config_version = 987654321\nunknown_secret = \"s3a_e_private_value\"\n",
+        )
+        .unwrap_err();
+        assert_eq!(error.key(), BootstrapConfigKey::ConfigVersion);
+        assert_eq!(error.kind(), BootstrapConfigErrorKind::UnsupportedVersion);
+        assert!(!error.to_string().contains("987654321"));
+        assert!(!format!("{error:?}").contains("s3a_e_private_value"));
+    }
+
+    #[test]
+    fn s3a_e_parser_decodes_the_complete_non_default_schema() {
+        let layer = parse_bootstrap_file_layer(
+            r#"
+config_version = 1
+
+[server]
+listen = "127.0.0.1:8181"
+
+[database]
+path = "./data/full-sentinel.db"
+
+[logging]
+filter = "grax_server=trace"
+format = "json"
+destination = "stdout"
+
+[query]
+default_deadline_ms = 1234
+max_deadline_ms = 5678
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(layer.config_version(), BootstrapSchemaVersion::V1);
+        assert_eq!(layer.server().listen(), Some(([127, 0, 0, 1], 8181).into()));
+        assert_eq!(
+            layer.database().path(),
+            Some(Path::new("./data/full-sentinel.db"))
+        );
+        assert_eq!(layer.logging().filter(), Some("grax_server=trace"));
+        assert_eq!(layer.logging().format(), Some(BootstrapLogFormat::Json));
+        assert_eq!(
+            layer.logging().destination(),
+            Some(BootstrapLogDestination::Stdout)
+        );
+        assert_eq!(layer.query().default_deadline_ms(), Some(1234));
+        assert_eq!(layer.query().max_deadline_ms(), Some(5678));
+    }
+
+    #[test]
+    fn s3a_e_parser_decodes_the_canonical_example_without_query_values() {
+        let layer = parse_bootstrap_file_layer(
+            r#"
+config_version = 1
+
+[server]
+listen = "127.0.0.1:7474"
+
+[database]
+path = "./data/example.db"
+
+[logging]
+filter = "info"
+format = "compact"
+destination = "stderr"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            layer.database().path(),
+            Some(Path::new("./data/example.db"))
+        );
+        assert_eq!(layer.query().default_deadline_ms(), None);
+        assert_eq!(layer.query().max_deadline_ms(), None);
+    }
+
+    #[test]
+    fn s3a_e_parser_preserves_absence_in_a_version_only_layer() {
+        let layer = parse_bootstrap_file_layer("config_version = 1\n").unwrap();
+        assert_eq!(layer.server().listen(), None);
+        assert_eq!(layer.database().path(), None);
+        assert_eq!(layer.logging().filter(), None);
+        assert_eq!(layer.logging().format(), None);
+        assert_eq!(layer.logging().destination(), None);
+        assert_eq!(layer.query().default_deadline_ms(), None);
+        assert_eq!(layer.query().max_deadline_ms(), None);
+    }
+
+    fn assert_error(
+        source: &str,
+        expected_key: BootstrapConfigKey,
+        expected_kind: BootstrapConfigErrorKind,
+    ) {
+        let error = parse_bootstrap_file_layer(source).unwrap_err();
+        assert_eq!(error.source_class(), BootstrapConfigSource::SelectedFile);
+        assert_eq!(error.key(), expected_key, "source: {source:?}");
+        assert_eq!(error.kind(), expected_kind, "source: {source:?}");
+        assert!(error.source().is_none());
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(rendered.len() < 256);
+            assert!(!rendered.contains("s3a_e_secret"));
+        }
+    }
+
+    #[test]
+    fn s3a_e_parser_classifies_duplicate_keys_and_tables() {
+        for (source, key) in [
+            (
+                "config_version = 1\nconfig_version = 1\n# s3a_e_secret\n",
+                BootstrapConfigKey::ConfigVersion,
+            ),
+            (
+                "config_version = 1\n[server]\n[server]\n# s3a_e_secret\n",
+                BootstrapConfigKey::Server,
+            ),
+            (
+                "config_version = 1\n[server]\nlisten = \"127.0.0.1:1\"\nlisten = \
+                 \"127.0.0.1:2\"\n# s3a_e_secret\n",
+                BootstrapConfigKey::ServerListen,
+            ),
+            (
+                "config_version = 1\n[database]\npath = \"a\"\npath = \"b\"\n# s3a_e_secret\n",
+                BootstrapConfigKey::DatabasePath,
+            ),
+            (
+                "config_version = 1\n[logging]\nfilter = \"info\"\nfilter = \"debug\"\n# \
+                 s3a_e_secret\n",
+                BootstrapConfigKey::LoggingFilter,
+            ),
+            (
+                "config_version = 1\n[query]\ndefault_deadline_ms = 1\ndefault_deadline_ms = \
+                 2\n# s3a_e_secret\n",
+                BootstrapConfigKey::QueryDefaultDeadlineMs,
+            ),
+            (
+                "\"config_version\" = 1\n\"config_version\" = 1\n# s3a_e_secret\n",
+                BootstrapConfigKey::ConfigVersion,
+            ),
+            (
+                "config_version = 1\nserver.listen = \"127.0.0.1:1\"\nserver.listen = \
+                 \"127.0.0.1:2\"\n# s3a_e_secret\n",
+                BootstrapConfigKey::ServerListen,
+            ),
+            (
+                "config_version = 1\nconfig_version_extra = 1\nconfig_version_extra = 2\n# \
+                 s3a_e_secret\n",
+                BootstrapConfigKey::Root,
+            ),
+            (
+                "config_version = 1\n[server]\nnoise = [\n  [1],\n  [2],\n]\nlisten = \
+                 \"127.0.0.1:1\"\nlisten = \"127.0.0.1:2\"\n# s3a_e_secret\n",
+                BootstrapConfigKey::ServerListen,
+            ),
+            (
+                "config_version = 1\n[logging]\nnoise = \"\"\"\n[query]\ns3a_e_secret\n\"\"\"\n\
+                 filter = \"info\"\nfilter = \"debug\"\n",
+                BootstrapConfigKey::LoggingFilter,
+            ),
+            (
+                "config_version = 1\nlogging = { filter = \"info\", filter = \"debug\" }\n# \
+                 s3a_e_secret\n",
+                BootstrapConfigKey::LoggingFilter,
+            ),
+            (
+                "config_version = 1\nlogging = { filter = \"info\", filter = \"debug\", \
+                 destination = \"stderr\", destination = \"stdout\" }\n# s3a_e_secret\n",
+                BootstrapConfigKey::LoggingFilter,
+            ),
+            (
+                "config_version = 1\nlogging = {\n  filter = \"info\",\n  filter = \"debug\",\n}\n# \
+                 s3a_e_secret\n",
+                BootstrapConfigKey::LoggingFilter,
+            ),
+            (
+                "config_version = 1\nlogging = {\n  filter = \"info\",\n  filter = \"debug\",\n  \
+                 destination = \"stderr\",\n  destination = \"stdout\",\n}\n# s3a_e_secret\n",
+                BootstrapConfigKey::LoggingFilter,
+            ),
+            (
+                "config_version = 1\nlogging = {\n  nested = {\n    filter = \"info\",\n    filter \
+                 = \"debug\",\n  },\n}\n# s3a_e_secret\n",
+                BootstrapConfigKey::Logging,
+            ),
+            (
+                "config_version = 1\nlogging = {\n  nested = {\n    filter = \"info\",\n    filter \
+                 = \"debug\",\n    destination = \"stderr\",\n    destination = \"stdout\",\n  },\n\
+                 }\n# s3a_e_secret\n",
+                BootstrapConfigKey::Logging,
+            ),
+            (
+                "config_version = 1\nlogging = [{ filter = \"info\", filter = \"debug\" }]\n# \
+                 s3a_e_secret\n",
+                BootstrapConfigKey::LoggingFilter,
+            ),
+            (
+                "config_version = 1\nlogging = [{ nested = [{ filter = \"info\", filter = \
+                 \"debug\" }] }]\n# s3a_e_secret\n",
+                BootstrapConfigKey::Logging,
+            ),
+            (
+                "config_version = 1\n\"__grax_s3ae_duplicate_probe_\\u0030\" = 0\n[server]\n\
+                 \"__grax_s3ae_duplicate_probe_\\u0031\" = 1\nlisten = \
+                 \"127.0.0.1:1\"\nlisten = \"127.0.0.1:2\"\n# s3a_e_secret\n",
+                BootstrapConfigKey::ServerListen,
+            ),
+            (
+                "config_version = 1\n[server]\nlisten = \"127.0.0.1:1\"\nlisten = \
+                 \"127.0.0.1:2\"\n[logging]\nfilter = \"info\"\nfilter = \"debug\"\n",
+                BootstrapConfigKey::ServerListen,
+            ),
+            (
+                "config_version = 1\n[server]\nlisten = \"127.0.0.1:1\"\nlisten = \
+                 \"127.0.0.1:2\"\n[logging]\nfilter = \"s3a_e_secret\n",
+                BootstrapConfigKey::ServerListen,
+            ),
+        ] {
+            assert_error(source, key, BootstrapConfigErrorKind::DuplicateKey);
+        }
+
+        assert_error(
+            "config_version = 1\nlogging = { filter = \"info\" }\nlogging.destination = \
+             \"stderr\"\n# s3a_e_secret\n",
+            BootstrapConfigKey::LoggingDestination,
+            BootstrapConfigErrorKind::DuplicateKey,
+        );
+    }
+
+    #[test]
+    fn s3a_e_parser_classifies_version_failures_before_schema_failures() {
+        for (source, kind) in [
+            (
+                "unknown_secret = \"s3a_e_secret\"\n",
+                BootstrapConfigErrorKind::MissingRequiredValue,
+            ),
+            (
+                "config_version = \"s3a_e_secret\"\nunknown_secret = true\n",
+                BootstrapConfigErrorKind::InvalidType,
+            ),
+            (
+                "config_version = 2\nunknown_secret = \"s3a_e_secret\"\n",
+                BootstrapConfigErrorKind::UnsupportedVersion,
+            ),
+        ] {
+            assert_error(source, BootstrapConfigKey::ConfigVersion, kind);
+        }
+
+        assert_error(
+            "config_version = 2\n[logging]\nfilter = \"s3a_e_secret\n",
+            BootstrapConfigKey::Root,
+            BootstrapConfigErrorKind::MalformedSyntax,
+        );
+        assert_error(
+            "config_version = 1\ndatabase = 7\n[server]\ns3a_e_secret = true\n",
+            BootstrapConfigKey::Database,
+            BootstrapConfigErrorKind::InvalidType,
+        );
+    }
+
+    #[test]
+    fn s3a_e_parser_rejects_unknown_keys_at_every_nesting_level() {
+        for (source, key) in [
+            (
+                "config_version = 1\ns3a_e_secret = true\n",
+                BootstrapConfigKey::Root,
+            ),
+            (
+                "config_version = 1\n[server]\ns3a_e_secret = true\n",
+                BootstrapConfigKey::Server,
+            ),
+            (
+                "config_version = 1\n[database]\ns3a_e_secret = true\n",
+                BootstrapConfigKey::Database,
+            ),
+            (
+                "config_version = 1\n[logging]\ns3a_e_secret = true\n",
+                BootstrapConfigKey::Logging,
+            ),
+            (
+                "config_version = 1\n[query]\ns3a_e_secret = true\n",
+                BootstrapConfigKey::Query,
+            ),
+        ] {
+            assert_error(source, key, BootstrapConfigErrorKind::UnknownKey);
+        }
+    }
+
+    #[test]
+    fn s3a_e_parser_rejects_every_known_table_and_scalar_type_mismatch() {
+        for (source, key) in [
+            (
+                "config_version = 1\nserver = 7\n",
+                BootstrapConfigKey::Server,
+            ),
+            (
+                "config_version = 1\n[server]\nlisten = 7\n",
+                BootstrapConfigKey::ServerListen,
+            ),
+            (
+                "config_version = 1\ndatabase = 7\n",
+                BootstrapConfigKey::Database,
+            ),
+            (
+                "config_version = 1\n[database]\npath = 7\n",
+                BootstrapConfigKey::DatabasePath,
+            ),
+            (
+                "config_version = 1\nlogging = 7\n",
+                BootstrapConfigKey::Logging,
+            ),
+            (
+                "config_version = 1\n[logging]\nfilter = 7\n",
+                BootstrapConfigKey::LoggingFilter,
+            ),
+            (
+                "config_version = 1\n[logging]\nformat = 7\n",
+                BootstrapConfigKey::LoggingFormat,
+            ),
+            (
+                "config_version = 1\n[logging]\ndestination = 7\n",
+                BootstrapConfigKey::LoggingDestination,
+            ),
+            ("config_version = 1\nquery = 7\n", BootstrapConfigKey::Query),
+            (
+                "config_version = 1\n[query]\ndefault_deadline_ms = \"s3a_e_secret\"\n",
+                BootstrapConfigKey::QueryDefaultDeadlineMs,
+            ),
+            (
+                "config_version = 1\n[query]\nmax_deadline_ms = \"s3a_e_secret\"\n",
+                BootstrapConfigKey::QueryMaxDeadlineMs,
+            ),
+        ] {
+            assert_error(source, key, BootstrapConfigErrorKind::InvalidType);
+        }
+    }
+
+    #[test]
+    fn s3a_e_parser_rejects_every_closed_domain_value() {
+        for (source, key) in [
+            (
+                "config_version = 1\n[server]\nlisten = \"s3a_e_secret\"\n",
+                BootstrapConfigKey::ServerListen,
+            ),
+            (
+                "config_version = 1\n[logging]\nfilter = \"s3a_e_secret[\"\n",
+                BootstrapConfigKey::LoggingFilter,
+            ),
+            (
+                "config_version = 1\n[logging]\nformat = \"s3a_e_secret\"\n",
+                BootstrapConfigKey::LoggingFormat,
+            ),
+            (
+                "config_version = 1\n[logging]\ndestination = \"s3a_e_secret\"\n",
+                BootstrapConfigKey::LoggingDestination,
+            ),
+            (
+                "config_version = 1\n[query]\ndefault_deadline_ms = -1\n# s3a_e_secret\n",
+                BootstrapConfigKey::QueryDefaultDeadlineMs,
+            ),
+            (
+                "config_version = 1\n[query]\nmax_deadline_ms = -1\n# s3a_e_secret\n",
+                BootstrapConfigKey::QueryMaxDeadlineMs,
+            ),
+        ] {
+            assert_error(source, key, BootstrapConfigErrorKind::InvalidValue);
+        }
+    }
+}

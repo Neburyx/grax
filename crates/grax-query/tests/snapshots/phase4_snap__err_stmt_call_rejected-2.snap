@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 534
+expression: err.to_string()
+---
+'CALL' is not supported in v1 at 0..4

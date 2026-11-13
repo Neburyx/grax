@@ -1,0 +1,654 @@
+//! Explicit snapshot-backed and transaction-local read products.
+
+use std::{marker::PhantomData, rc::Rc};
+
+use grax_core::{
+    DatabaseId, EdgeId, EdgeSnapshot, LabelId, NodeId, NodeSnapshot, RelTypeId, Reservation,
+};
+
+use crate::{
+    db::PoisonReason,
+    kv::{
+        codec::{Codec, CodecError, DecodedValue, LogicalValue},
+        family::CfId,
+        point::PointRead,
+        SelectedLocalRead,
+    },
+    record::{self, EdgeRecord, NodeRecord},
+    tables, CatalogRow, DictKind, Generation, IndexId, JobRecord, SnapshotLease, StorageError,
+};
+
+/// One owned point-in-time read product.
+///
+/// Every Phase R `Send + 'static` worker boundary takes this read product and no other. The
+/// contract is exclusive movement to one owner; it makes no `Sync` or shared-use claim.
+pub struct SnapshotRead {
+    lease: SnapshotLease,
+}
+
+impl SnapshotRead {
+    pub(crate) fn new(lease: SnapshotLease) -> Self {
+        Self { lease }
+    }
+
+    pub fn commit_seq(&self) -> Result<u64, StorageError> {
+        meta_u64(&self.lease, tables::M_COMMIT_SEQ)
+    }
+
+    pub fn node(&self, id: NodeId, db: DatabaseId) -> Result<Option<NodeSnapshot>, StorageError> {
+        read_node(&self.lease, id, db)
+    }
+
+    pub fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError> {
+        read_edge(&self.lease, id, db)
+    }
+
+    pub fn node_count(&self) -> Result<u64, StorageError> {
+        meta_u64(&self.lease, tables::M_NODE_COUNT)
+    }
+
+    pub fn edge_count(&self) -> Result<u64, StorageError> {
+        meta_u64(&self.lease, tables::M_EDGE_COUNT)
+    }
+
+    pub fn label_cardinality(&self, label: LabelId) -> Result<u64, StorageError> {
+        read_u64(
+            &self.lease,
+            CfId::StatLabelCount,
+            LogicalValue::U32(label.get()),
+        )
+    }
+
+    pub fn reltype_count(&self, ty: RelTypeId) -> Result<u64, StorageError> {
+        read_u64(
+            &self.lease,
+            CfId::StatReltypeCount,
+            LogicalValue::U32(ty.get()),
+        )
+    }
+
+    pub fn max_degree_upper_bound(&self) -> Result<u64, StorageError> {
+        max_degree_upper_bound(&self.lease)
+    }
+
+    pub fn dict_id_raw(&self, kind: DictKind, name: &str) -> Result<Option<u32>, StorageError> {
+        read_u32_optional(&self.lease, dict_forward(kind), LogicalValue::Utf8(name))
+    }
+
+    pub fn dict_name_raw(&self, kind: DictKind, id: u32) -> Result<Option<String>, StorageError> {
+        read_utf8_optional(&self.lease, dict_reverse(kind), LogicalValue::U32(id))
+    }
+
+    pub fn index_job(&self, job_id: u32) -> Result<Option<JobRecord>, StorageError> {
+        read_record(&self.lease, CfId::IndexJobs, LogicalValue::U32(job_id))
+    }
+
+    pub fn avg_degree(&self, ty: Option<RelTypeId>) -> Result<f64, StorageError> {
+        avg_degree(
+            self.node_count()?,
+            match ty {
+                Some(ty) => self.reltype_count(ty)?,
+                None => self.edge_count()?,
+            },
+        )
+    }
+
+    pub(crate) fn lease(&self) -> &SnapshotLease {
+        &self.lease
+    }
+}
+
+/// A transaction-local read product borrowing one live write transaction.
+///
+/// It is deliberately `!Send` and `!Sync`, even when the selected write transaction happens to
+/// provide stronger auto traits. A future selected transaction is known to be `!Sync`; local reads
+/// therefore never acquire a false worker-mobility contract.
+///
+/// Every `LocalRead` is guarded (RDB-R-BR05) -- there is no unguarded constructor. Sub-slice 4b's
+/// original closed production audit found six internal storage-coordinator call sites (across
+/// five functions) that had built one from a raw `&redb::WriteTransaction` with no `WriteTxn` to
+/// draw a guard signal from; 4b converted all six to build an [`IndexJobRead`] instead, a narrower
+/// type limited to exactly the index/job-catalog surface the audit found safe -- see its own doc
+/// comment. That inventory has since been further reduced by later sub-slices converting some of
+/// those original call sites off `IndexJobRead` entirely (Phase R Slice 5 sub-slice 5c, Stories 4
+/// and 6, converting `apply_create_index`/`apply_drop_index`; sub-slice 5e Story 1, eliminating
+/// `apply_reclaim_failed_generation`'s own two sites); the current live count is one call site in
+/// one function (`run_index_job_segment_txn`) -- see `phase_r_slice4b_closed_inventory.rs`'s own
+/// executable count, which is authoritative and updated as each further reduction lands, rather
+/// than this prose.
+pub struct LocalRead<'txn> {
+    inner: SelectedLocalRead<'txn>,
+    /// Consulted by every operation below at call time (RDB-R-BR05).
+    ingest_active: &'txn std::cell::Cell<bool>,
+    /// A reference to the *same* `poisoned` cell `WriteTxn::check_not_poisoned`/`commit()` already
+    /// consult -- not a separate, mirrored flag, so there is exactly one source of truth for
+    /// "which poison reason, if any." Only the two counter-related reasons
+    /// (`CounterFlushFailed`/`CounterResourceFailed`) block reads here; `WriteTooLarge`/
+    /// `IndexEncoding` poisoning is unrelated to counter integrity and does not.
+    poisoned: &'txn std::cell::RefCell<Option<PoisonReason>>,
+    _not_send_or_sync: PhantomData<Rc<()>>,
+}
+
+impl<'txn> LocalRead<'txn> {
+    /// Every operation on the returned handle refuses with a typed error for the exact duration of
+    /// the originating transaction's active bulk-ingest interval, and permanently once that
+    /// transaction is poisoned for a counter-related reason (RDB-R-BR05) -- used only by
+    /// [`WriteTxn::local_read`]. A handle built before either condition starts is covered exactly
+    /// the same as one built during it, because the check runs at each operation's call time, not
+    /// at construction.
+    pub(crate) fn new(
+        inner: SelectedLocalRead<'txn>,
+        ingest_active: &'txn std::cell::Cell<bool>,
+        poisoned: &'txn std::cell::RefCell<Option<PoisonReason>>,
+    ) -> Self {
+        Self {
+            inner,
+            ingest_active,
+            poisoned,
+            _not_send_or_sync: PhantomData,
+        }
+    }
+
+    /// Refuse with a typed, documented error while the originating transaction is actively
+    /// bulk-ingesting, or once it is permanently poisoned for a counter-related reason (RDB-R-BR05)
+    /// -- called by every operation below, at call time. This is an intentional strengthening over
+    /// relying on whichever second table-open the active ingest batch happens to conflict with:
+    /// every operation below returns the same typed error, not only the ones that would
+    /// incidentally collide, and clearing the active interval never implies it is now safe to read a
+    /// structurally-written-but-counter-incomplete transaction.
+    pub(crate) fn check_ingest_policy(&self) -> Result<(), StorageError> {
+        if self.ingest_active.get() {
+            return Err(StorageError::BulkIngestActive);
+        }
+        if let Some(
+            reason @ (PoisonReason::CounterFlushFailed(_) | PoisonReason::CounterResourceFailed(_)),
+        ) = self.poisoned.borrow().clone()
+        {
+            return Err(reason.into_error());
+        }
+        Ok(())
+    }
+
+    pub fn node(&self, id: NodeId, db: DatabaseId) -> Result<Option<NodeSnapshot>, StorageError> {
+        self.check_ingest_policy()?;
+        read_node(&self.inner, id, db)
+    }
+
+    pub fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError> {
+        self.check_ingest_policy()?;
+        read_edge(&self.inner, id, db)
+    }
+
+    pub fn node_count(&self) -> Result<u64, StorageError> {
+        self.check_ingest_policy()?;
+        meta_u64(&self.inner, tables::M_NODE_COUNT)
+    }
+
+    pub fn edge_count(&self) -> Result<u64, StorageError> {
+        self.check_ingest_policy()?;
+        meta_u64(&self.inner, tables::M_EDGE_COUNT)
+    }
+
+    pub fn label_cardinality(&self, label: LabelId) -> Result<u64, StorageError> {
+        self.check_ingest_policy()?;
+        read_u64(
+            &self.inner,
+            CfId::StatLabelCount,
+            LogicalValue::U32(label.get()),
+        )
+    }
+
+    pub fn reltype_count(&self, ty: RelTypeId) -> Result<u64, StorageError> {
+        self.check_ingest_policy()?;
+        read_u64(
+            &self.inner,
+            CfId::StatReltypeCount,
+            LogicalValue::U32(ty.get()),
+        )
+    }
+
+    pub fn dict_id_raw(&self, kind: DictKind, name: &str) -> Result<Option<u32>, StorageError> {
+        self.check_ingest_policy()?;
+        read_u32_optional(&self.inner, dict_forward(kind), LogicalValue::Utf8(name))
+    }
+
+    pub fn dict_name_raw(&self, kind: DictKind, id: u32) -> Result<Option<String>, StorageError> {
+        self.check_ingest_policy()?;
+        read_utf8_optional(&self.inner, dict_reverse(kind), LogicalValue::U32(id))
+    }
+
+    pub fn index_job(&self, job_id: u32) -> Result<Option<JobRecord>, StorageError> {
+        self.check_ingest_policy()?;
+        read_record(&self.inner, CfId::IndexJobs, LogicalValue::U32(job_id))
+    }
+
+    pub(crate) fn selected(&self) -> &SelectedLocalRead<'txn> {
+        &self.inner
+    }
+}
+
+/// A narrow, unguarded read capability limited to exactly the index/job-catalog surface the
+/// closed production audit (sub-slice 4b, RDB-R-BR05/AC3) found safe to leave outside 4a's
+/// `check_ingest_policy` guard: `index_catalog`/`index_job` never read
+/// `DEGREE`/`STAT_RELTYPE_COUNT`-backed counter data, so they cannot observe a torn or
+/// bulk-ingest-active view. Deliberately exposes **no other method** and no way to reach the
+/// wrapped `SelectedLocalRead` (no `LocalRead::selected()` equivalent). Sub-slice 5e Story 1
+/// removed the earlier `index_definition` method once its sole caller
+/// (`apply_reclaim_failed_generation`) was converted to read through the already-neutral free
+/// function `crate::read::index_definition` directly instead of constructing this type at all.
+///
+/// **What this closes, precisely:** every route through this type's own API -- UFCS, a method
+/// reference taken as a value and called indirectly, a helper function that borrows `&Self`, an
+/// alias/rename of `Self::new` -- is a compile error, because the forbidden methods simply do not
+/// exist on this type. That is a real, permanent guarantee, not a heuristic, and it is what
+/// replaced the source-scanning test sub-slice 4b's holistic review found could not be made
+/// fail-closed against that class of ordinary Rust maintenance.
+///
+/// **What this does not close:** this type cannot restrict a caller that abandons it entirely and
+/// reads through some *other* route to the same underlying transaction. `redb::WriteTransaction`
+/// itself implements the crate-visible `PointRead` trait directly, and `read.rs`'s low-level read
+/// primitives (`meta_u64`, `read_u64`, `read_record`, ...) are `pub(crate) fn`s generic over
+/// `&impl PointRead` -- so any code in this crate holding the same underlying read capability the
+/// sole remaining `IndexJobRead` construction site holds for its own reads (`run_index_job_segment_txn`'s
+/// own, neutral-session-backed via the selected write session's `local_read()` product accessor
+/// since Phase R Slice 5 sub-slice 5d Story 7 -- sub-slice 5e Story 1 then removed the only other
+/// construction sites, `apply_reclaim_failed_generation`'s own two raw-transaction-backed ones,
+/// entirely, by converting that function to read through the already-neutral free functions/
+/// `ddl_read_registered_job` instead of constructing this type at all) could, in principle, call
+/// those primitives (or `PointRead`'s own methods) directly, bypassing
+/// `IndexJobRead`/`LocalRead` alike. That gap is architecturally pre-existing (it predates 4a and
+/// 4b) and is tracked as a known limitation in `plan/rocksdb/MIGRATION.md`'s "Known blockers and
+/// risks" rather than closed here: doing so would require relocating `LocalRead`'s guarded trait
+/// impls out of `lib.rs` into this module (Rust's visibility system cannot grant `lib.rs`
+/// primitive access while denying sibling module `db.rs` the same access any other way) -- a
+/// crate-wide refactor out of proportion to this sub-slice.
+///
+/// **A second, narrower limitation, also tracked rather than closed:** the executable evidence
+/// that this type's own associated-item surface has not grown
+/// (`phase_r_slice4b_closed_inventory.rs`'s `syn`-based scan) resolves local type aliases and
+/// `use`-renames of `IndexJobRead` -- including ones nested inside a function, method, or block
+/// body at any depth, not just at module level, and normalized against raw-identifier syntax
+/// (`r#IndexJobRead`) -- but cannot expand a `macro_rules!` invoked at either item level
+/// (`syn::Item::Macro`) or statement level inside a block (`syn::Stmt::Macro`, e.g. a bare
+/// `widen!();`): `syn` parses either as an opaque token tree, never its expansion, and no
+/// non-compiler tool can see what an arbitrary macro produces without actually running it. The
+/// scan fails closed on any such invocation not on its own small, manually-audited allowlist
+/// (today: `proptest!` plus the standard library's `assert!`/`assert_eq!`/`assert_ne!`/
+/// `debug_assert!`/`panic!` and three local test-helper macros -- see
+/// `KNOWN_ITEM_MACRO_INVOCATIONS`'s own doc comment for the full, audited list and why each is
+/// safe). Three further facets of this same "requires real compiler-driven name/macro
+/// resolution, not achievable with `syn` alone" boundary, found across several holistic-review
+/// rounds and not closed for the same reason: (a) an impl/alias reached only through a
+/// *crate-qualified path* spanning multiple files (e.g. `impl crate::read::Narrow<'_>` written in
+/// a different file than the one declaring `Narrow`) is not resolved -- the scan's alias map is
+/// scoped per-file, not through a full crate module graph; (b) `use path::*;` glob imports are not
+/// resolved at all, so an alias exported by a glob-imported module is invisible; (c) the macro
+/// allowlist matches by name only, so a *local* `macro_rules!` definition that shadows an
+/// allowlisted name (e.g. redefining `proptest!` locally) would itself be silently trusted; (d) a
+/// qualified `use`-rename whose path crosses into a *named sibling/nested module* (even within
+/// the same file, e.g. `use aliases::Narrow as JobRead;` where `Narrow` is declared inside `mod
+/// aliases { ... }`) loses that qualifying path entirely -- the same per-file-only, no-real-
+/// module-graph limitation as (a), just also reachable without crossing a file boundary; (e) a
+/// generic type alias's actual target depends on substitution at the use site (`type
+/// Identity<T> = T; impl Widen for Identity<IndexJobRead<'_>>`) -- resolving this requires real
+/// generic-parameter substitution, not just name lookup; (f) a qualified associated-type
+/// projection (`<Selector as Resolve<'_>>::Target`) requires knowing which concrete type a trait
+/// implementation binds an associated type to -- genuine trait-resolution semantics, not
+/// available to a syntax-only parser; (g) Unicode identifier normalization (Rust normalizes
+/// identifiers to NFC; `syn` preserves the exact source spelling) means two visually/
+/// semantically identical identifiers with different Unicode representations could evade the
+/// scan's plain string-equality checks -- a deliberate-obfuscation-only concern, not something
+/// ordinary maintenance produces. See `plan/rocksdb/MIGRATION.md`'s "Known blockers and risks"
+/// for the full, currently-tracked enumeration of this boundary's facets.
+pub(crate) struct IndexJobRead<'txn> {
+    inner: SelectedLocalRead<'txn>,
+}
+
+/// `IndexJobRead`'s own three-item method surface (`new`/`index_catalog`/`index_job`) is a fixed,
+/// independently-audited invariant established by sub-slice 4b's closed production audit, whose
+/// `phase_r_slice4b_closed_inventory.rs` test compares this impl block's *items* structurally
+/// against a hardcoded expected shape. Sub-slice 5e Story 1 removed the earlier `index_definition`
+/// method (narrowing the surface from four items to three, not widening it) once
+/// `apply_reclaim_failed_generation` -- its sole caller -- was converted to read through the
+/// already-neutral free function `crate::read::index_definition` directly instead. `index_catalog`
+/// has a production caller as of Phase R Slice 5 sub-slice 5d Story 4, which reactivated it for
+/// `db.rs`'s `create_segment_active_row` (`run_create_segment`'s own pre-mutation-batch
+/// revalidation guard) -- it had been temporarily unused between sub-slice 5c Stories 4/6, which
+/// converted `apply_create_index`/`apply_drop_index` to read `crate::read::index_catalog` directly,
+/// and this story -- so the earlier impl-block-level `#[allow(dead_code)]` is no longer needed and
+/// has been removed. (An earlier attempt to call `index_catalog` directly from inside
+/// `run_create_segment`, alongside its own already-open `MutationBatch`, failed at runtime with
+/// the selected backend's "table already opened" error, since a `MutationBatch` also opens
+/// `index_catalog` as one of its own persistent fields; `create_segment_active_row` avoids this by
+/// running the type-limited read to completion -- its own temporary `index_catalog` handle drops
+/// when it returns -- *before* `run_index_job_segment_txn` opens the mutation batch at all, so the
+/// two never coexist.)
+impl<'txn> IndexJobRead<'txn> {
+    pub(crate) fn new(inner: SelectedLocalRead<'txn>) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn index_catalog(
+        &self,
+        index_id: u32,
+        generation: u32,
+    ) -> Result<Option<CatalogRow>, StorageError> {
+        index_catalog(&self.inner, index_id, generation)
+    }
+
+    pub(crate) fn index_job(&self, job_id: u32) -> Result<Option<JobRecord>, StorageError> {
+        read_record(&self.inner, CfId::IndexJobs, LogicalValue::U32(job_id))
+    }
+}
+
+const _: fn() = || {
+    fn assert_send_static<T: Send + 'static>() {}
+    assert_send_static::<SnapshotRead>();
+
+    trait AmbiguousIfImpl<A> {
+        fn witness() {}
+    }
+    impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+    impl<T: ?Sized + Send + 'static> AmbiguousIfImpl<u8> for T {}
+    let _ = <LocalRead<'static> as AmbiguousIfImpl<_>>::witness;
+};
+
+pub(crate) fn read_node(
+    reader: &impl PointRead,
+    id: NodeId,
+    db: DatabaseId,
+) -> Result<Option<NodeSnapshot>, StorageError> {
+    reader.inspect_point(CfId::Nodes, LogicalValue::U64(id.get()), |bytes| {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let record: NodeRecord = record::decode(bytes)?;
+        Ok(Some(NodeSnapshot {
+            db,
+            id,
+            labels: record.labels,
+            props: record.props,
+        }))
+    })
+}
+
+pub(crate) fn read_edge(
+    reader: &impl PointRead,
+    id: EdgeId,
+    db: DatabaseId,
+) -> Result<Option<EdgeSnapshot>, StorageError> {
+    reader.inspect_point(CfId::Edges, LogicalValue::U64(id.get()), |bytes| {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let record: EdgeRecord = record::decode(bytes)?;
+        Ok(Some(EdgeSnapshot {
+            db,
+            id,
+            ty: record.ty,
+            src: record.src,
+            dst: record.dst,
+            props: record.props,
+        }))
+    })
+}
+
+/// Nonallocating sibling of [`read_node`] (Phase 5 Slice 06b, converted Phase R Slice 5 sub-slice
+/// 5a): the same point fetch, but hands the producer-bounded guard bytes straight to
+/// [`crate::record::node_record_extra_bytes`] so no labels/props are ever allocated. `None` when
+/// absent, mirroring [`read_node`].
+pub(crate) fn peek_node_extra_bytes(
+    reader: &impl PointRead,
+    id: NodeId,
+) -> Result<Option<usize>, StorageError> {
+    reader.inspect_point(CfId::Nodes, LogicalValue::U64(id.get()), |bytes| {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        Ok(Some(record::node_record_extra_bytes(bytes)?))
+    })
+}
+
+/// Nonallocating sibling of [`read_edge`], as [`peek_node_extra_bytes`] but over the edge family and
+/// [`crate::record::edge_record_extra_bytes`] (props-only cost).
+pub(crate) fn peek_edge_extra_bytes(
+    reader: &impl PointRead,
+    id: EdgeId,
+) -> Result<Option<usize>, StorageError> {
+    reader.inspect_point(CfId::Edges, LogicalValue::U64(id.get()), |bytes| {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        Ok(Some(record::edge_record_extra_bytes(bytes)?))
+    })
+}
+
+pub(crate) fn meta_u64(reader: &impl PointRead, key: &'static str) -> Result<u64, StorageError> {
+    reader.inspect_point(CfId::Meta, LogicalValue::Utf8(key), |bytes| {
+        let Some(bytes) = bytes else {
+            return Ok(0);
+        };
+        match Codec::U64.decode(bytes) {
+            Ok(DecodedValue::U64(value)) => Ok(value),
+            Ok(_) => Err(StorageError::Codec(
+                "u64 family decoded another logical kind".to_owned(),
+            )),
+            Err(CodecError::InvalidWidth { .. }) => {
+                Err(StorageError::Corrupt(format!("meta[{key}] not 8 bytes")))
+            }
+            Err(error) => Err(StorageError::Codec(format!("{error:?}"))),
+        }
+    })
+}
+
+/// Unlike [`meta_u64`], a missing key is `Ok(None)` rather than defaulting to `0` -- callers (the
+/// open-time lineage UUID check) treat a missing UUID as corruption, not an absent counter.
+pub(crate) fn meta_u128(
+    reader: &impl PointRead,
+    key: &'static str,
+) -> Result<Option<u128>, StorageError> {
+    reader.inspect_point(CfId::Meta, LogicalValue::Utf8(key), |bytes| {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let array: [u8; 16] = bytes
+            .try_into()
+            .map_err(|_| StorageError::Corrupt(format!("meta[{key}] not 16 bytes")))?;
+        Ok(Some(u128::from_be_bytes(array)))
+    })
+}
+
+pub(crate) fn read_u64(
+    reader: &impl PointRead,
+    family: CfId,
+    key: LogicalValue<'_>,
+) -> Result<u64, StorageError> {
+    reader.inspect_point(family, key, |bytes| {
+        let Some(bytes) = bytes else {
+            return Ok(0);
+        };
+        match Codec::U64
+            .decode(bytes)
+            .map_err(|error| StorageError::Codec(format!("{error:?}")))?
+        {
+            DecodedValue::U64(value) => Ok(value),
+            _ => Err(StorageError::Codec(
+                "u64 family decoded another logical kind".to_owned(),
+            )),
+        }
+    })
+}
+
+pub(crate) fn read_u32_optional(
+    reader: &impl PointRead,
+    family: CfId,
+    key: LogicalValue<'_>,
+) -> Result<Option<u32>, StorageError> {
+    reader.inspect_point(family, key, |bytes| {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        match Codec::U32
+            .decode(bytes)
+            .map_err(|error| StorageError::Codec(format!("{error:?}")))?
+        {
+            DecodedValue::U32(value) => Ok(Some(value)),
+            _ => Err(StorageError::Codec(
+                "u32 family decoded another logical kind".to_owned(),
+            )),
+        }
+    })
+}
+
+pub(crate) fn read_utf8_optional(
+    reader: &impl PointRead,
+    family: CfId,
+    key: LogicalValue<'_>,
+) -> Result<Option<String>, StorageError> {
+    reader.inspect_point(family, key, |bytes| {
+        bytes
+            .map(|bytes| {
+                std::str::from_utf8(bytes)
+                    .map(str::to_owned)
+                    .map_err(|error| StorageError::Codec(error.to_string()))
+            })
+            .transpose()
+    })
+}
+
+pub(crate) fn read_record<T: serde::de::DeserializeOwned>(
+    reader: &impl PointRead,
+    family: CfId,
+    key: LogicalValue<'_>,
+) -> Result<Option<T>, StorageError> {
+    reader.inspect_point(family, key, |bytes| bytes.map(record::decode).transpose())
+}
+
+/// A CHARGED reverse-dictionary name read (Phase R Slice 5 sub-slice 5a Story 3, converting
+/// `charged_name_at`): measure the raw stored UTF-8 byte length **before** copying, `try_grow` by
+/// that length plus a fixed per-`String` overhead (A9 reserve-before-grow), then copy. `None` for
+/// an unknown id (no charge).
+pub(crate) fn charged_string(
+    reader: &impl PointRead,
+    family: CfId,
+    key: LogicalValue<'_>,
+    res: &mut Reservation,
+) -> Result<Option<String>, StorageError> {
+    reader.inspect_point(family, key, |bytes| {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let s =
+            std::str::from_utf8(bytes).map_err(|error| StorageError::Codec(error.to_string()))?;
+        res.try_grow(s.len().saturating_add(std::mem::size_of::<String>()))?;
+        Ok(Some(s.to_owned()))
+    })
+}
+
+/// A CHARGED record decode (Phase R Slice 5 sub-slice 5a Story 3, converting `charged_decode_job`
+/// and the raw decode inside `charged_index_state`): measure the raw encoded byte length **before**
+/// decoding, `try_grow` by that length (a sound upper bound -- a postcard-decoded owned value never
+/// exceeds its encoding), decode straight from the producer-bounded guard bytes, then let `project`
+/// **consume** the decoded value into the `(U, retained_heap)` pair it actually returns -- so any
+/// part of the decoded value `project` does not keep (e.g. `charged_index_state`'s whole
+/// `CatalogRow`, once only its `Copy` `state` is projected out) is dropped *before* `shrink` runs,
+/// never held alive past the charge that accounts for it. `None` for an absent key (no charge).
+pub(crate) fn charged_record<T: serde::de::DeserializeOwned, U>(
+    reader: &impl PointRead,
+    family: CfId,
+    key: LogicalValue<'_>,
+    res: &mut Reservation,
+    project: impl FnOnce(T) -> (U, usize),
+) -> Result<Option<U>, StorageError> {
+    reader.inspect_point(family, key, |bytes| {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let raw_len = bytes.len();
+        res.try_grow(raw_len)?;
+        let value: T = record::decode(bytes)?;
+        let (projected, retained) = project(value);
+        res.shrink(raw_len.saturating_sub(retained));
+        Ok(Some(projected))
+    })
+}
+
+pub(crate) fn index_definition(
+    reader: &impl PointRead,
+    label: u32,
+    prop: u32,
+) -> Result<Option<(IndexId, Generation)>, StorageError> {
+    let key = tables::k_index_def(label, prop);
+    reader.inspect_point(
+        CfId::IndexByDefinition,
+        LogicalValue::Bytes(&key),
+        |bytes| {
+            let Some(bytes) = bytes else {
+                return Ok(None);
+            };
+            let bytes: &[u8; 8] = bytes.try_into().map_err(|_| {
+                StorageError::Corrupt("index_by_definition value is not 8 bytes".to_owned())
+            })?;
+            let (index_id, generation) = tables::split_gen(bytes);
+            Ok(Some((IndexId(index_id), Generation(generation))))
+        },
+    )
+}
+
+pub(crate) fn index_catalog(
+    reader: &impl PointRead,
+    index_id: u32,
+    generation: u32,
+) -> Result<Option<CatalogRow>, StorageError> {
+    let key = tables::k_gen(index_id, generation);
+    read_record(reader, CfId::IndexCatalog, LogicalValue::Bytes(&key))
+}
+
+pub(crate) fn index_count(
+    reader: &impl PointRead,
+    family: CfId,
+    index_id: u32,
+    generation: u32,
+) -> Result<u64, StorageError> {
+    let key = tables::k_gen(index_id, generation);
+    read_u64(reader, family, LogicalValue::Bytes(&key))
+}
+
+const fn dict_forward(kind: DictKind) -> CfId {
+    match kind {
+        DictKind::Label => CfId::LabelFwd,
+        DictKind::RelType => CfId::ReltypeFwd,
+        DictKind::PropKey => CfId::PropkeyFwd,
+    }
+}
+
+pub(crate) const fn dict_reverse(kind: DictKind) -> CfId {
+    match kind {
+        DictKind::Label => CfId::LabelRev,
+        DictKind::RelType => CfId::ReltypeRev,
+        DictKind::PropKey => CfId::PropkeyRev,
+    }
+}
+
+pub(crate) fn max_degree_upper_bound(reader: &impl PointRead) -> Result<u64, StorageError> {
+    let baseline = meta_u64(reader, tables::M_MAX_DEGREE_BASELINE)?;
+    let baseline_next_edge = meta_u64(reader, tables::M_MAX_DEGREE_BASELINE_EDGES)?;
+    let next_edge_now = meta_u64(reader, tables::M_NEXT_EDGE)?;
+    let Some(created_since) = next_edge_now.checked_sub(baseline_next_edge) else {
+        debug_assert!(
+            false,
+            "M_NEXT_EDGE is below the published baseline anchor; the edge-id allocator is \
+             monotonic, so this is corrupt metadata"
+        );
+        return Ok(u64::MAX);
+    };
+    Ok(baseline.saturating_add(created_since.saturating_mul(2)))
+}
+
+fn avg_degree(nodes: u64, edges: u64) -> Result<f64, StorageError> {
+    if nodes == 0 {
+        Ok(0.0)
+    } else {
+        Ok(edges as f64 / nodes as f64)
+    }
+}

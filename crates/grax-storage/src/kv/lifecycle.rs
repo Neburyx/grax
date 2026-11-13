@@ -1,0 +1,3198 @@
+//! Backend-neutral database-target resolution and lifecycle selection.
+
+use crate::{lock::PathLock, StorageError};
+use std::path::{Path, PathBuf};
+
+/// Storage-neutral backing kind for an existing database target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DatabaseTargetKind {
+    File,
+    Directory,
+    Other,
+}
+
+/// Whether a backend can account for one lifecycle measurement.
+///
+/// An attempted observation still returns [`StorageError`]; `Unavailable` means the selected
+/// backend has no such metric, never that observation failed or produced zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MeasurementAvailability<T> {
+    Available(T),
+    Unavailable,
+}
+
+/// Successful result of a bounded physical-maintenance operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaintenanceOutcome {
+    WorkPerformed,
+    AlreadyAtFixedPoint,
+}
+
+/// One resolved database target and the canonical identity used by the process-local path lock.
+///
+/// The variants retain target kind without making create/open policy part of resolution. The
+/// selected lifecycle decides which kinds are valid for an operation in a later admission step.
+pub(crate) enum DatabaseTarget {
+    Missing {
+        path: PathBuf,
+        lock_identity: PathBuf,
+    },
+    ExistingFile {
+        path: PathBuf,
+        lock_identity: PathBuf,
+        identity: TargetIdentity,
+    },
+    ExistingDirectory {
+        path: PathBuf,
+        lock_identity: PathBuf,
+        identity: TargetIdentity,
+    },
+    ExistingOther {
+        path: PathBuf,
+        lock_identity: PathBuf,
+        identity: TargetIdentity,
+    },
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum TargetIdentity {
+    #[cfg(unix)]
+    Unix(DirectoryIdentity),
+    #[cfg(windows)]
+    Windows(fence_windows::FileIdentity),
+    #[cfg(not(any(unix, windows)))]
+    Unsupported,
+}
+
+pub(crate) enum DatabaseCopyAttempt {
+    File {
+        staging_path: PathBuf,
+        file: Option<std::fs::File>,
+    },
+    Directory {
+        ownership: Option<OwnedDirectoryTarget>,
+    },
+}
+
+impl DatabaseCopyAttempt {
+    pub(super) fn create_file(destination: &Path) -> Result<Self, StorageError> {
+        let (staging_path, file) = create_staging_file(destination)?;
+        Ok(Self::File {
+            staging_path,
+            file: Some(file),
+        })
+    }
+
+    fn create_directory(destination: &Path) -> Result<Self, StorageError> {
+        Ok(Self::Directory {
+            ownership: Some(create_owned_directory_attempt(destination)?),
+        })
+    }
+
+    pub(super) fn file_mut(&mut self) -> Result<&mut std::fs::File, StorageError> {
+        match self {
+            Self::File {
+                file: Some(file), ..
+            } => Ok(file),
+            Self::File { file: None, .. } => Err(StorageError::Io(
+                "copy attempt payload is already finalized".to_owned(),
+            )),
+            Self::Directory { .. } => Err(StorageError::Io(
+                "selected copy attempt is not file-backed".to_owned(),
+            )),
+        }
+    }
+
+    fn finish_payload(&mut self) -> Result<(), StorageError> {
+        match self {
+            Self::File { file, .. } => {
+                let open = file.as_mut().ok_or_else(|| {
+                    StorageError::Io("copy attempt payload is already finalized".to_owned())
+                })?;
+                open.sync_all().map_err(io_error)?;
+                file.take();
+                Ok(())
+            }
+            Self::Directory { .. } => Ok(()),
+        }
+    }
+
+    fn publish(
+        &mut self,
+        destination: &Path,
+        destination_lock_identity: &Path,
+    ) -> Result<(), StorageError> {
+        match self {
+            Self::File { staging_path, file } => {
+                if file.is_some() {
+                    return Err(StorageError::Io(
+                        "copy attempt payload must be finalized before publication".to_owned(),
+                    ));
+                }
+                publish_file_no_replace(staging_path, destination)
+            }
+            Self::Directory { ownership } => {
+                let owned = ownership.as_mut().ok_or_else(|| {
+                    StorageError::Io("directory copy attempt was already consumed".to_owned())
+                })?;
+                validate_owned_directory(&owned.path, owned)?;
+                rename_no_replace(&owned.path, destination)?;
+                owned.path = destination.to_path_buf();
+                owned.lock_identity = destination_lock_identity.to_path_buf();
+                Ok(())
+            }
+        }
+    }
+
+    fn cleanup(&mut self) -> Result<(), StorageError> {
+        match self {
+            Self::File { staging_path, file } => {
+                file.take();
+                std::fs::remove_file(staging_path).map_err(io_error)
+            }
+            Self::Directory { ownership } => {
+                let owned = ownership.as_ref().ok_or_else(|| {
+                    StorageError::Io("directory copy attempt was already consumed".to_owned())
+                })?;
+                destroy_owned_directory(owned)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn staging_path(&self) -> &Path {
+        match self {
+            Self::File { staging_path, .. } => staging_path,
+            Self::Directory { ownership } => {
+                &ownership
+                    .as_ref()
+                    .expect("test directory attempt remains owned")
+                    .path
+            }
+        }
+    }
+
+    fn directory_ownership(&self) -> Result<&OwnedDirectoryTarget, StorageError> {
+        match self {
+            Self::Directory {
+                ownership: Some(owned),
+            } => Ok(owned),
+            Self::Directory { ownership: None } => Err(StorageError::Io(
+                "directory copy attempt was already consumed".to_owned(),
+            )),
+            Self::File { .. } => Err(StorageError::Io(
+                "selected copy attempt is not directory-backed".to_owned(),
+            )),
+        }
+    }
+
+    fn into_directory_ownership(mut self) -> Result<OwnedDirectoryTarget, StorageError> {
+        match &mut self {
+            Self::Directory { ownership } => ownership.take().ok_or_else(|| {
+                StorageError::Io("directory copy attempt was already consumed".to_owned())
+            }),
+            Self::File { .. } => Err(StorageError::Io(
+                "selected copy attempt is not directory-backed".to_owned(),
+            )),
+        }
+    }
+}
+
+impl DatabaseTarget {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Missing { path, .. }
+            | Self::ExistingFile { path, .. }
+            | Self::ExistingDirectory { path, .. }
+            | Self::ExistingOther { path, .. } => path,
+        }
+    }
+
+    pub(crate) fn lock_identity(&self) -> &Path {
+        match self {
+            Self::Missing { lock_identity, .. }
+            | Self::ExistingFile { lock_identity, .. }
+            | Self::ExistingDirectory { lock_identity, .. }
+            | Self::ExistingOther { lock_identity, .. } => lock_identity,
+        }
+    }
+
+    pub(crate) fn kind(&self) -> Option<DatabaseTargetKind> {
+        match self {
+            Self::Missing { .. } => None,
+            Self::ExistingFile { .. } => Some(DatabaseTargetKind::File),
+            Self::ExistingDirectory { .. } => Some(DatabaseTargetKind::Directory),
+            Self::ExistingOther { .. } => Some(DatabaseTargetKind::Other),
+        }
+    }
+
+    fn identity(&self) -> Option<TargetIdentity> {
+        match self {
+            Self::Missing { .. } => None,
+            Self::ExistingFile { identity, .. }
+            | Self::ExistingDirectory { identity, .. }
+            | Self::ExistingOther { identity, .. } => Some(*identity),
+        }
+    }
+}
+
+/// The selected database lifecycle's path-resolution surface.
+pub(crate) trait DatabaseLifecycle {
+    fn resolve_target(path: &Path) -> Result<DatabaseTarget, StorageError>;
+    fn validate_create(target: &DatabaseTarget) -> Result<(), StorageError>;
+    fn validate_open(target: &DatabaseTarget) -> Result<(), StorageError>;
+    fn accepts_existing_target_kind(kind: DatabaseTargetKind) -> bool;
+    fn validate_copy_source(source: &DatabaseTarget) -> Result<(), StorageError>;
+    fn create_copy_attempt(
+        destination: &DatabaseTarget,
+    ) -> Result<DatabaseCopyAttempt, StorageError>;
+    fn copy_closed(
+        source: &DatabaseTarget,
+        attempt: &mut DatabaseCopyAttempt,
+    ) -> Result<(), StorageError>;
+    fn destroy(target: &DatabaseTarget) -> Result<(), StorageError>;
+    fn physical_bytes(target: &DatabaseTarget) -> Result<u64, StorageError>;
+}
+
+pub(crate) type SelectedDatabaseLifecycle = super::redb::RedbDatabaseLifecycle;
+
+pub struct OwnedDirectoryTarget {
+    path: PathBuf,
+    lock_identity: PathBuf,
+    seal: [u8; 32],
+    identity: DirectoryIdentity,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct DirectoryIdentity {
+    volume: u64,
+    object: u64,
+}
+
+const OWNED_DIRECTORY_SEAL: &str = ".grax-owned-directory-seal";
+
+/// Whether the selected database implementation accepts an existing target of `kind`.
+pub fn selected_database_accepts_existing_target_kind(kind: DatabaseTargetKind) -> bool {
+    SelectedDatabaseLifecycle::accepts_existing_target_kind(kind)
+}
+
+/// Observe the aggregate physical bytes of one selected database target.
+///
+/// Files report their exact length. Directories sum contained regular files through a bounded,
+/// no-follow traversal; aliases do not contribute their targets' bytes.
+pub fn database_physical_bytes(path: impl AsRef<Path>) -> Result<u64, StorageError> {
+    let target = SelectedDatabaseLifecycle::resolve_target(path.as_ref())?;
+    if path_traverses_symlink(target.path())? {
+        return Err(StorageError::Io(format!(
+            "refusing to measure database through symlink {}",
+            target.path().display()
+        )));
+    }
+    SelectedDatabaseLifecycle::physical_bytes(&target)
+}
+
+/// Destroy one closed database target through the selected storage lifecycle.
+pub fn destroy_database(path: impl AsRef<Path>) -> Result<(), StorageError> {
+    let target = SelectedDatabaseLifecycle::resolve_target(path.as_ref())?;
+    let _path_lock = PathLock::acquire(&target)?;
+    SelectedDatabaseLifecycle::destroy(&target)
+}
+
+/// Copy one closed database through the selected storage lifecycle.
+pub fn copy_database(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+) -> Result<(), StorageError> {
+    copy_database_with(
+        source.as_ref(),
+        destination.as_ref(),
+        &mut SelectedDatabaseLifecycle::copy_closed,
+        &mut SelectedDatabaseLifecycle::create_copy_attempt,
+        &mut DatabaseCopyAttempt::cleanup,
+    )
+}
+
+fn copy_database_with(
+    source_path: &Path,
+    destination_path: &Path,
+    copy_payload: &mut impl FnMut(&DatabaseTarget, &mut DatabaseCopyAttempt) -> Result<(), StorageError>,
+    create_attempt: &mut impl FnMut(&DatabaseTarget) -> Result<DatabaseCopyAttempt, StorageError>,
+    cleanup: &mut impl FnMut(&mut DatabaseCopyAttempt) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let source = SelectedDatabaseLifecycle::resolve_target(source_path)?;
+    let destination = SelectedDatabaseLifecycle::resolve_target(destination_path)?;
+    if source.lock_identity() == destination.lock_identity() {
+        return Err(StorageError::Io(format!(
+            "copy source and destination resolve to the same database: {}",
+            source.lock_identity().display()
+        )));
+    }
+    let (_first_lock, _second_lock) = acquire_copy_locks(&source, &destination)?;
+    let locked_source = SelectedDatabaseLifecycle::resolve_target(source.path())?;
+    let locked_destination = SelectedDatabaseLifecycle::resolve_target(destination.path())?;
+    validate_locked_copy_target(&source, &locked_source, "source")?;
+    validate_locked_copy_target(&destination, &locked_destination, "destination")?;
+    if path_traverses_symlink(locked_source.path())?
+        || path_traverses_symlink(locked_destination.path())?
+    {
+        return Err(StorageError::Io(
+            "copy endpoints must not traverse symlinks".to_owned(),
+        ));
+    }
+    if locked_source.kind().is_none() {
+        return Err(StorageError::Io(format!(
+            "copy source does not exist: {}",
+            locked_source.path().display()
+        )));
+    }
+    if locked_destination.kind().is_some() {
+        return Err(StorageError::Io(format!(
+            "copy destination already exists: {}",
+            locked_destination.path().display()
+        )));
+    }
+    SelectedDatabaseLifecycle::validate_copy_source(&locked_source)?;
+
+    let mut attempt = create_attempt(&locked_destination)?;
+    let payload_result =
+        copy_payload(&locked_source, &mut attempt).and_then(|()| attempt.finish_payload());
+    if let Err(error) = payload_result {
+        return cleanup_after_copy_failure(error, &mut attempt, cleanup);
+    }
+    if let Err(error) = attempt.publish(
+        locked_destination.path(),
+        locked_destination.lock_identity(),
+    ) {
+        return cleanup_after_copy_failure(error, &mut attempt, cleanup);
+    }
+    Ok(())
+}
+
+const MAX_MEASUREMENT_DEPTH: usize = 256;
+const MAX_MEASUREMENT_ENTRIES: usize = 1_000_000;
+
+#[derive(Clone, Copy)]
+struct MeasurementLimits {
+    max_depth: usize,
+    max_entries: usize,
+}
+
+struct MeasurementBudget {
+    limits: MeasurementLimits,
+    entries: usize,
+}
+
+impl MeasurementBudget {
+    fn observe_entry(&mut self, path: &Path) -> Result<(), StorageError> {
+        self.entries = self.entries.checked_add(1).ok_or_else(|| {
+            StorageError::Io("database measurement entry counter overflowed".to_owned())
+        })?;
+        if self.entries > self.limits.max_entries {
+            return Err(StorageError::Io(format!(
+                "database measurement entry bound exceeded at {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn descend(&self, depth: usize, path: &Path) -> Result<usize, StorageError> {
+        let child_depth = depth.checked_add(1).ok_or_else(|| {
+            StorageError::Io("database measurement depth counter overflowed".to_owned())
+        })?;
+        if child_depth > self.limits.max_depth {
+            return Err(StorageError::Io(format!(
+                "database measurement depth bound exceeded at {}",
+                path.display()
+            )));
+        }
+        Ok(child_depth)
+    }
+}
+
+pub(super) fn measure_target_physical_bytes(target: &DatabaseTarget) -> Result<u64, StorageError> {
+    measure_target_physical_bytes_with(
+        target,
+        MeasurementLimits {
+            max_depth: MAX_MEASUREMENT_DEPTH,
+            max_entries: MAX_MEASUREMENT_ENTRIES,
+        },
+        &mut |_| Ok(()),
+        &mut |_, bytes| Ok(bytes),
+    )
+}
+
+fn measure_target_physical_bytes_with(
+    target: &DatabaseTarget,
+    limits: MeasurementLimits,
+    before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
+) -> Result<u64, StorageError> {
+    match target {
+        DatabaseTarget::ExistingFile { path, .. } => measure_file_physical_bytes(
+            path,
+            target.identity().expect("existing target identity"),
+            before_open,
+            map_file_size,
+        ),
+        DatabaseTarget::ExistingDirectory { path, .. } => measure_directory_physical_bytes(
+            path,
+            target.identity().expect("existing target identity"),
+            limits,
+            before_open,
+            map_file_size,
+        ),
+        DatabaseTarget::Missing { path, .. } => Err(StorageError::Io(format!(
+            "database measurement target does not exist: {}",
+            path.display()
+        ))),
+        DatabaseTarget::ExistingOther { path, .. } => Err(StorageError::Io(format!(
+            "unsupported database measurement target: {}",
+            path.display()
+        ))),
+    }
+}
+
+fn add_measured_file(
+    total: &mut u64,
+    path: &Path,
+    bytes: u64,
+    map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
+) -> Result<(), StorageError> {
+    let bytes = map_file_size(path, bytes)?;
+    *total = total.checked_add(bytes).ok_or_else(|| {
+        StorageError::Io(format!(
+            "database physical-byte total overflowed at {}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn measure_file_physical_bytes(
+    path: &Path,
+    expected_identity: TargetIdentity,
+    before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
+) -> Result<u64, StorageError> {
+    use rustix::fs::{fstat, FileType, OFlags};
+    before_open(path)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = open_unix_measurement_path(path, flags)?;
+    let observed = fstat(&file).map_err(|error| StorageError::Io(error.to_string()))?;
+    ensure_unix_target_identity(expected_identity, &observed, path)?;
+    if !FileType::from_raw_mode(observed.st_mode).is_file() {
+        return Err(StorageError::Io(format!(
+            "database measurement target is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let bytes = u64::try_from(observed.st_size).map_err(|_| {
+        StorageError::Io(format!(
+            "database measurement reported a negative file size: {}",
+            path.display()
+        ))
+    })?;
+    let after = fstat(&file).map_err(|error| StorageError::Io(error.to_string()))?;
+    ensure_unix_stat_unchanged(&observed, &after, path)?;
+    let reopened = open_unix_measurement_path(path, flags)?;
+    let current = fstat(&reopened).map_err(|error| StorageError::Io(error.to_string()))?;
+    ensure_unix_stat_unchanged(&observed, &current, path)?;
+    map_file_size(path, bytes)
+}
+
+#[cfg(unix)]
+fn measure_directory_physical_bytes(
+    root: &Path,
+    expected_identity: TargetIdentity,
+    limits: MeasurementLimits,
+    before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
+) -> Result<u64, StorageError> {
+    use rustix::fs::{fstat, OFlags};
+    before_open(root)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = open_unix_measurement_path(root, flags)?;
+    let observed = fstat(&directory).map_err(|error| StorageError::Io(error.to_string()))?;
+    ensure_unix_target_identity(expected_identity, &observed, root)?;
+    let mut budget = MeasurementBudget { limits, entries: 0 };
+    let total =
+        measure_open_directory_bytes(&directory, root, 0, &mut budget, before_open, map_file_size)?;
+    let after = fstat(&directory).map_err(|error| StorageError::Io(error.to_string()))?;
+    ensure_unix_directory_unchanged(&observed, &after, root)?;
+    let reopened = open_unix_measurement_path(root, flags)?;
+    let current = fstat(&reopened).map_err(|error| StorageError::Io(error.to_string()))?;
+    ensure_unix_directory_unchanged(&observed, &current, root)?;
+    Ok(total)
+}
+
+#[cfg(unix)]
+fn open_unix_measurement_path(
+    path: &Path,
+    final_flags: rustix::fs::OFlags,
+) -> Result<std::os::fd::OwnedFd, StorageError> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::path::Component;
+
+    let anchor = if path.is_absolute() {
+        Path::new("/")
+    } else {
+        Path::new(".")
+    };
+    let mut current = open(
+        anchor,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| StorageError::Io(error.to_string()))?;
+    let components = path
+        .components()
+        .filter_map(|component| match component {
+            Component::RootDir | Component::CurDir => None,
+            Component::Normal(name) => Some(name),
+            Component::ParentDir => Some(std::ffi::OsStr::new("..")),
+            Component::Prefix(_) => None,
+        })
+        .collect::<Vec<_>>();
+    for (index, component) in components.iter().enumerate() {
+        let flags = if index + 1 == components.len() {
+            final_flags
+        } else {
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+        };
+        current = openat(&current, *component, flags, Mode::empty())
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+    }
+    Ok(current)
+}
+
+#[cfg(unix)]
+fn ensure_unix_target_identity(
+    expected: TargetIdentity,
+    observed: &rustix::fs::Stat,
+    path: &Path,
+) -> Result<(), StorageError> {
+    let TargetIdentity::Unix(expected) = expected;
+    if observed.st_dev as u64 != expected.volume || observed.st_ino != expected.object {
+        return Err(StorageError::Io(format!(
+            "database measurement target identity changed: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn measure_open_directory_bytes(
+    directory: &impl std::os::fd::AsFd,
+    display_path: &Path,
+    depth: usize,
+    budget: &mut MeasurementBudget,
+    before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
+) -> Result<u64, StorageError> {
+    use rustix::fs::{fstat, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt;
+    let directory_before = fstat(directory).map_err(|error| StorageError::Io(error.to_string()))?;
+    let entries = Dir::read_from(directory).map_err(|error| StorageError::Io(error.to_string()))?;
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry.map_err(|error| StorageError::Io(error.to_string()))?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let entry_path = display_path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        budget.observe_entry(&entry_path)?;
+        let snapshot = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        let snapshot_kind = FileType::from_raw_mode(snapshot.st_mode);
+        before_open(&entry_path)?;
+        if snapshot_kind.is_symlink() {
+            let after = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+            ensure_unix_stat_unchanged(&snapshot, &after, &entry_path)?;
+            continue;
+        }
+        if !snapshot_kind.is_file() && !snapshot_kind.is_dir() {
+            return Err(StorageError::Io(format!(
+                "unsupported database measurement entry: {}",
+                entry_path.display()
+            )));
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let child = openat(directory, name, flags, Mode::empty())
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        let opened = fstat(&child).map_err(|error| StorageError::Io(error.to_string()))?;
+        ensure_unix_stat_unchanged(&snapshot, &opened, &entry_path)?;
+        if snapshot_kind.is_dir() {
+            let child_depth = budget.descend(depth, &entry_path)?;
+            let bytes = measure_open_directory_bytes(
+                &child,
+                &entry_path,
+                child_depth,
+                budget,
+                before_open,
+                map_file_size,
+            )?;
+            total = total.checked_add(bytes).ok_or_else(|| {
+                StorageError::Io(format!(
+                    "database physical-byte total overflowed at {}",
+                    entry_path.display()
+                ))
+            })?;
+        } else {
+            let bytes = u64::try_from(opened.st_size).map_err(|_| {
+                StorageError::Io(format!(
+                    "database measurement reported a negative file size: {}",
+                    entry_path.display()
+                ))
+            })?;
+            add_measured_file(&mut total, &entry_path, bytes, map_file_size)?;
+            let after = fstat(&child).map_err(|error| StorageError::Io(error.to_string()))?;
+            ensure_unix_stat_unchanged(&opened, &after, &entry_path)?;
+        }
+    }
+    let directory_after = fstat(directory).map_err(|error| StorageError::Io(error.to_string()))?;
+    ensure_unix_directory_unchanged(&directory_before, &directory_after, display_path)?;
+    Ok(total)
+}
+
+#[cfg(unix)]
+fn ensure_unix_stat_unchanged(
+    before: &rustix::fs::Stat,
+    after: &rustix::fs::Stat,
+    path: &Path,
+) -> Result<(), StorageError> {
+    if before.st_dev != after.st_dev
+        || before.st_ino != after.st_ino
+        || before.st_mode != after.st_mode
+        || before.st_size != after.st_size
+        || before.st_mtime != after.st_mtime
+        || before.st_mtime_nsec != after.st_mtime_nsec
+        || before.st_ctime != after.st_ctime
+        || before.st_ctime_nsec != after.st_ctime_nsec
+    {
+        return Err(StorageError::Io(format!(
+            "database measurement entry changed during traversal: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_unix_directory_unchanged(
+    before: &rustix::fs::Stat,
+    after: &rustix::fs::Stat,
+    path: &Path,
+) -> Result<(), StorageError> {
+    if before.st_dev != after.st_dev
+        || before.st_ino != after.st_ino
+        || before.st_mode != after.st_mode
+        || before.st_mtime != after.st_mtime
+        || before.st_mtime_nsec != after.st_mtime_nsec
+        || before.st_ctime != after.st_ctime
+        || before.st_ctime_nsec != after.st_ctime_nsec
+    {
+        return Err(StorageError::Io(format!(
+            "database measurement directory changed during traversal: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn measure_file_physical_bytes(
+    path: &Path,
+    expected_identity: TargetIdentity,
+    before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
+) -> Result<u64, StorageError> {
+    use fence_windows::NodeKind;
+    let (parent, name) = measurement_parent_and_name(path)?;
+    let root = fence_windows::RootHandle::open(parent).map_err(io_error)?;
+    let entry = windows_named_entry(root.directory(), name)?;
+    before_open(path)?;
+    let child = root.directory().open_child(&entry).map_err(io_error)?;
+    let observed = child.metadata();
+    let TargetIdentity::Windows(expected_identity) = expected_identity;
+    if observed.identity != expected_identity {
+        return Err(StorageError::Io(format!(
+            "database measurement target identity changed: {}",
+            path.display()
+        )));
+    }
+    ensure_windows_entry_matches(&entry, observed, path)?;
+    if observed.kind != NodeKind::RegularFile {
+        return Err(StorageError::Io(format!(
+            "database measurement target is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if child.refresh_metadata().map_err(io_error)? != observed {
+        return Err(StorageError::Io(format!(
+            "database measurement entry changed during traversal: {}",
+            path.display()
+        )));
+    }
+    child.verify_path_identity().map_err(io_error)?;
+    let current = root.directory().open_child(&entry).map_err(io_error)?;
+    ensure_windows_entry_matches(&entry, current.metadata(), path)?;
+    if current.metadata() != observed {
+        return Err(StorageError::Io(format!(
+            "database measurement entry changed during traversal: {}",
+            path.display()
+        )));
+    }
+    map_file_size(path, observed.size)
+}
+
+#[cfg(windows)]
+fn measure_directory_physical_bytes(
+    path: &Path,
+    expected_identity: TargetIdentity,
+    limits: MeasurementLimits,
+    before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
+) -> Result<u64, StorageError> {
+    let (parent, name) = measurement_parent_and_name(path)?;
+    let root = fence_windows::RootHandle::open(parent).map_err(io_error)?;
+    let entry = windows_named_entry(root.directory(), name)?;
+    before_open(path)?;
+    let child = root.directory().open_child(&entry).map_err(io_error)?;
+    let observed = child.metadata();
+    let TargetIdentity::Windows(expected_identity) = expected_identity;
+    if observed.identity != expected_identity {
+        return Err(StorageError::Io(format!(
+            "database measurement target identity changed: {}",
+            path.display()
+        )));
+    }
+    ensure_windows_entry_matches(&entry, observed, path)?;
+    let directory = child.into_directory().map_err(io_error)?;
+    let mut budget = MeasurementBudget { limits, entries: 0 };
+    let total = measure_windows_directory_bytes(
+        &directory,
+        path,
+        0,
+        &mut budget,
+        before_open,
+        map_file_size,
+    )?;
+    let current = root.directory().open_child(&entry).map_err(io_error)?;
+    ensure_windows_entry_matches(&entry, current.metadata(), path)?;
+    if current.metadata() != observed {
+        return Err(StorageError::Io(format!(
+            "database measurement directory changed during traversal: {}",
+            path.display()
+        )));
+    }
+    Ok(total)
+}
+
+#[cfg(windows)]
+fn measure_windows_directory_bytes(
+    directory: &fence_windows::DirectoryHandle,
+    display_path: &Path,
+    depth: usize,
+    budget: &mut MeasurementBudget,
+    before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
+) -> Result<u64, StorageError> {
+    use fence_windows::NodeKind;
+    let mut total = 0u64;
+    for entry in directory.entries().map_err(io_error)? {
+        let entry_path = display_path.join(&entry.name);
+        budget.observe_entry(&entry_path)?;
+        before_open(&entry_path)?;
+        let child = directory.open_child(&entry).map_err(io_error)?;
+        let observed = child.metadata();
+        ensure_windows_entry_matches(&entry, observed, &entry_path)?;
+        match observed.kind {
+            NodeKind::ReparsePoint => {
+                if child.refresh_metadata().map_err(io_error)? != observed {
+                    return Err(StorageError::Io(format!(
+                        "database measurement entry changed during traversal: {}",
+                        entry_path.display()
+                    )));
+                }
+            }
+            NodeKind::RegularFile => {
+                add_measured_file(&mut total, &entry_path, observed.size, map_file_size)?;
+                if child.refresh_metadata().map_err(io_error)? != observed {
+                    return Err(StorageError::Io(format!(
+                        "database measurement entry changed during traversal: {}",
+                        entry_path.display()
+                    )));
+                }
+            }
+            NodeKind::Directory => {
+                let child_depth = budget.descend(depth, &entry_path)?;
+                let child_directory = child.into_directory().map_err(io_error)?;
+                let bytes = measure_windows_directory_bytes(
+                    &child_directory,
+                    &entry_path,
+                    child_depth,
+                    budget,
+                    before_open,
+                    map_file_size,
+                )?;
+                total = total.checked_add(bytes).ok_or_else(|| {
+                    StorageError::Io(format!(
+                        "database physical-byte total overflowed at {}",
+                        entry_path.display()
+                    ))
+                })?;
+                let current = directory.open_child(&entry).map_err(io_error)?;
+                ensure_windows_entry_matches(&entry, current.metadata(), &entry_path)?;
+                if current.metadata() != observed {
+                    return Err(StorageError::Io(format!(
+                        "database measurement directory changed during traversal: {}",
+                        entry_path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(windows)]
+fn windows_named_entry(
+    directory: &fence_windows::DirectoryHandle,
+    name: &std::ffi::OsStr,
+) -> Result<fence_windows::DirectoryEntry, StorageError> {
+    directory
+        .entries()
+        .map_err(io_error)?
+        .into_iter()
+        .find(|entry| entry.name == name)
+        .ok_or_else(|| StorageError::Io("database measurement target changed".to_owned()))
+}
+
+#[cfg(windows)]
+fn ensure_windows_entry_matches(
+    entry: &fence_windows::DirectoryEntry,
+    opened: fence_windows::NodeMetadata,
+    path: &Path,
+) -> Result<(), StorageError> {
+    if entry.file_id != opened.identity.file_id
+        || entry.attributes != opened.attributes
+        || entry.reparse_tag != opened.reparse_tag
+        || entry.size != opened.size
+        || entry.allocation_size != opened.allocation_size
+        || entry.creation_time != opened.creation_time
+        || entry.last_write_time != opened.last_write_time
+        || entry.change_time != opened.change_time
+    {
+        return Err(StorageError::Io(format!(
+            "database measurement entry changed between enumeration and open: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn measurement_parent_and_name(path: &Path) -> Result<(&Path, &std::ffi::OsStr), StorageError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().ok_or_else(|| {
+        StorageError::Io(format!(
+            "database measurement target has no final name: {}",
+            path.display()
+        ))
+    })?;
+    Ok((parent, name))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn measure_file_physical_bytes(
+    path: &Path,
+    _expected_identity: TargetIdentity,
+    _before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    _map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
+) -> Result<u64, StorageError> {
+    Err(StorageError::Io(format!(
+        "safe file measurement is unavailable on this platform: {}",
+        path.display()
+    )))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn measure_directory_physical_bytes(
+    path: &Path,
+    _expected_identity: TargetIdentity,
+    _limits: MeasurementLimits,
+    _before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    _map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
+) -> Result<u64, StorageError> {
+    Err(StorageError::Io(format!(
+        "safe directory measurement is unavailable on this platform: {}",
+        path.display()
+    )))
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "compiled neutral directory-copy contract; redb selects the file attempt while contract fixtures consume this form"
+    )
+)]
+fn copy_owned_directory(
+    source: &OwnedDirectoryTarget,
+    destination: &Path,
+) -> Result<OwnedDirectoryTarget, StorageError> {
+    copy_owned_directory_with(
+        source,
+        destination,
+        &mut |source, destination| {
+            copy_owned_directory_payload(source, destination, &mut |_| Ok(()))
+        },
+        &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
+        &mut DatabaseCopyAttempt::cleanup,
+    )
+}
+
+fn copy_owned_directory_with(
+    source_ownership: &OwnedDirectoryTarget,
+    destination_path: &Path,
+    copy_payload: &mut impl FnMut(
+        &OwnedDirectoryTarget,
+        &OwnedDirectoryTarget,
+    ) -> Result<(), StorageError>,
+    create_attempt: &mut impl FnMut(&DatabaseTarget) -> Result<DatabaseCopyAttempt, StorageError>,
+    cleanup: &mut impl FnMut(&mut DatabaseCopyAttempt) -> Result<(), StorageError>,
+) -> Result<OwnedDirectoryTarget, StorageError> {
+    if !directory_copy_supported() {
+        return Err(StorageError::Io(
+            "safe anchored directory copy is unavailable on this platform".to_owned(),
+        ));
+    }
+    let source = resolve_portable_target(&source_ownership.path)?;
+    let destination = resolve_portable_target(destination_path)?;
+    if source.path() != source_ownership.path
+        || source.lock_identity() != source_ownership.lock_identity
+        || source.lock_identity() == destination.lock_identity()
+        || destination.path() != destination.lock_identity()
+        || destination.path().parent().is_none()
+        || path_traverses_symlink(source.path())?
+        || path_traverses_symlink(destination.path())?
+    {
+        return Err(StorageError::Io(
+            "owned directory copy requires distinct exact canonical endpoints".to_owned(),
+        ));
+    }
+    let (_first_lock, _second_lock) = acquire_copy_locks(&source, &destination)?;
+    let locked_source = resolve_portable_target(source.path())?;
+    let locked_destination = resolve_portable_target(destination.path())?;
+    validate_locked_copy_target(&source, &locked_source, "source")?;
+    validate_locked_copy_target(&destination, &locked_destination, "destination")?;
+    validate_owned_directory(locked_source.path(), source_ownership)?;
+    if !matches!(locked_destination, DatabaseTarget::Missing { .. }) {
+        return Err(StorageError::Io(format!(
+            "directory copy destination already exists: {}",
+            locked_destination.path().display()
+        )));
+    }
+
+    let mut attempt = create_attempt(&locked_destination)?;
+    let payload_result = copy_payload(source_ownership, attempt.directory_ownership()?)
+        .and_then(|()| attempt.finish_payload());
+    if let Err(error) = payload_result {
+        return Err(copy_failure_with_cleanup(error, &mut attempt, cleanup));
+    }
+    if let Err(error) = attempt.publish(
+        locked_destination.path(),
+        locked_destination.lock_identity(),
+    ) {
+        return Err(copy_failure_with_cleanup(error, &mut attempt, cleanup));
+    }
+    attempt.into_directory_ownership()
+}
+
+const fn directory_copy_supported() -> bool {
+    cfg!(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android"
+    ))
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn copy_owned_directory_payload(
+    source: &OwnedDirectoryTarget,
+    destination: &OwnedDirectoryTarget,
+    before_entry: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    use rustix::fs::{open, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let source_fd = open(&source.path, flags, Mode::empty())
+        .map_err(|error| StorageError::Io(error.to_string()))?;
+    let destination_fd = open(&destination.path, flags, Mode::empty())
+        .map_err(|error| StorageError::Io(error.to_string()))?;
+    validate_open_owned_directory(&source_fd, source)?;
+    validate_open_owned_directory(&destination_fd, destination)?;
+    copy_open_directory_contents(
+        &source_fd,
+        &destination_fd,
+        &source.path,
+        true,
+        before_entry,
+    )
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn validate_open_owned_directory(
+    directory: &impl std::os::fd::AsFd,
+    ownership: &OwnedDirectoryTarget,
+) -> Result<(), StorageError> {
+    use rustix::fs::{fstat, openat, FileType, Mode, OFlags};
+    use std::io::Read;
+    let stat = fstat(directory).map_err(|error| StorageError::Io(error.to_string()))?;
+    if stat.st_dev as u64 != ownership.identity.volume
+        || stat.st_ino as u64 != ownership.identity.object
+    {
+        return Err(StorageError::Io(format!(
+            "opened directory identity changed: {}",
+            ownership.path.display()
+        )));
+    }
+    let seal_fd = openat(
+        directory,
+        OWNED_DIRECTORY_SEAL,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| StorageError::Io(error.to_string()))?;
+    let seal_stat = fstat(&seal_fd).map_err(|error| StorageError::Io(error.to_string()))?;
+    if !FileType::from_raw_mode(seal_stat.st_mode).is_file() {
+        return Err(StorageError::Io(format!(
+            "opened directory seal changed kind: {}",
+            ownership.path.display()
+        )));
+    }
+    let mut seal_file = std::fs::File::from(seal_fd);
+    let mut seal = Vec::new();
+    seal_file.read_to_end(&mut seal).map_err(io_error)?;
+    if seal != ownership.seal {
+        return Err(StorageError::Io(format!(
+            "opened directory seal does not match: {}",
+            ownership.path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn copy_open_directory_contents(
+    source: &impl std::os::fd::AsFd,
+    destination: &impl std::os::fd::AsFd,
+    display_path: &Path,
+    owned_root: bool,
+    before_entry: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    use rustix::fs::{
+        fstat, mkdirat, openat, readlinkat, statat, symlinkat, AtFlags, Dir, FileType, Mode, OFlags,
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let entries = Dir::read_from(source).map_err(|error| StorageError::Io(error.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| StorageError::Io(error.to_string()))?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        if owned_root && name.to_bytes() == OWNED_DIRECTORY_SEAL.as_bytes() {
+            continue;
+        }
+        let entry_path = display_path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        let snapshot = statat(source, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        let snapshot_kind = FileType::from_raw_mode(snapshot.st_mode);
+        if !snapshot_kind.is_file() && !snapshot_kind.is_dir() && !snapshot_kind.is_symlink() {
+            return Err(StorageError::Io(format!(
+                "unsupported directory-copy entry: {}",
+                entry_path.display()
+            )));
+        }
+        before_entry(&entry_path)?;
+        if snapshot_kind.is_symlink() {
+            let link = readlinkat(source, name, Vec::new())
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+            let after = statat(source, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+            if snapshot.st_dev != after.st_dev
+                || snapshot.st_ino != after.st_ino
+                || FileType::from_raw_mode(after.st_mode) != snapshot_kind
+            {
+                return Err(StorageError::Io(format!(
+                    "directory-copy entry changed during traversal: {}",
+                    entry_path.display()
+                )));
+            }
+            symlinkat(&link, destination, name)
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+            continue;
+        }
+
+        let source_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let source_child = openat(source, name, source_flags, Mode::empty())
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        let opened = fstat(&source_child).map_err(|error| StorageError::Io(error.to_string()))?;
+        let kind = FileType::from_raw_mode(opened.st_mode);
+        if snapshot.st_dev != opened.st_dev
+            || snapshot.st_ino != opened.st_ino
+            || snapshot_kind != kind
+        {
+            return Err(StorageError::Io(format!(
+                "directory-copy entry changed during traversal: {}",
+                entry_path.display()
+            )));
+        }
+        if kind.is_dir() {
+            mkdirat(destination, name, Mode::from_raw_mode(0o700))
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let destination_child = openat(destination, name, flags, Mode::empty())
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+            copy_open_directory_contents(
+                &source_child,
+                &destination_child,
+                &entry_path,
+                false,
+                before_entry,
+            )?;
+        } else if kind.is_file() {
+            let destination_flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let destination_file = openat(
+                destination,
+                name,
+                destination_flags,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+            let mut source_file = std::fs::File::from(source_child);
+            let mut destination_file = std::fs::File::from(destination_file);
+            std::io::copy(&mut source_file, &mut destination_file).map_err(io_error)?;
+            destination_file.sync_all().map_err(io_error)?;
+        } else {
+            unreachable!("supported snapshot kind was checked before opening")
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn copy_owned_directory_payload(
+    _source: &OwnedDirectoryTarget,
+    _destination: &OwnedDirectoryTarget,
+    _before_entry: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    Err(StorageError::Io(
+        "safe anchored directory copy is unavailable on this platform".to_owned(),
+    ))
+}
+
+fn acquire_copy_locks(
+    source: &DatabaseTarget,
+    destination: &DatabaseTarget,
+) -> Result<(PathLock, PathLock), StorageError> {
+    let (first, second) = if source.lock_identity() < destination.lock_identity() {
+        (source, destination)
+    } else {
+        (destination, source)
+    };
+    let first_lock = PathLock::acquire(first)?;
+    let second_lock = PathLock::acquire(second)?;
+    Ok((first_lock, second_lock))
+}
+
+fn validate_locked_copy_target(
+    before_lock: &DatabaseTarget,
+    after_lock: &DatabaseTarget,
+    endpoint: &str,
+) -> Result<(), StorageError> {
+    if before_lock.lock_identity() != after_lock.lock_identity()
+        || before_lock.kind() != after_lock.kind()
+    {
+        return Err(StorageError::Io(format!(
+            "copy {endpoint} changed during admission: {}",
+            before_lock.path().display()
+        )));
+    }
+    Ok(())
+}
+
+fn create_staging_file(destination: &Path) -> Result<(PathBuf, std::fs::File), StorageError> {
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for _ in 0..16 {
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random)
+            .map_err(|error| StorageError::Io(format!("OS RNG: {error}")))?;
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let staging = parent.join(format!(".grax-copy-{suffix}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&staging) {
+            Ok(file) => return Ok((staging, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Err(StorageError::Io(
+        "could not allocate private copy staging file".to_owned(),
+    ))
+}
+
+fn create_owned_directory_attempt(
+    destination: &Path,
+) -> Result<OwnedDirectoryTarget, StorageError> {
+    create_owned_directory_attempt_with(destination, &mut |_| Ok(()))
+}
+
+fn create_owned_directory_attempt_with(
+    destination: &Path,
+    after_create: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<OwnedDirectoryTarget, StorageError> {
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for _ in 0..16 {
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random)
+            .map_err(|error| StorageError::Io(format!("OS RNG: {error}")))?;
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let staging = parent.join(format!(".grax-copy-dir-{suffix}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&staging) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(error)),
+        }
+        let identity = match opened_directory_identity(&staging) {
+            Ok(identity) => identity,
+            Err(error) => {
+                return Err(StorageError::Io(format!(
+                    "{error}; retaining unverified private directory attempt {}",
+                    staging.display()
+                )));
+            }
+        };
+        if let Err(error) = after_create(&staging) {
+            let cleanup = remove_owned_directory_in_place(&staging, identity, &mut |_| Ok(()));
+            return Err(combine_allocation_failure(error, cleanup));
+        }
+        let mut seal = [0u8; 32];
+        if let Err(error) = getrandom::getrandom(&mut seal)
+            .map_err(|error| StorageError::Io(format!("OS RNG: {error}")))
+        {
+            let cleanup = remove_owned_directory_in_place(&staging, identity, &mut |_| Ok(()));
+            return Err(combine_allocation_failure(error, cleanup));
+        }
+        let ownership = OwnedDirectoryTarget {
+            path: staging.clone(),
+            lock_identity: staging.clone(),
+            seal,
+            identity,
+        };
+        let install_result = (|| {
+            let mut seal_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(staging.join(OWNED_DIRECTORY_SEAL))
+                .map_err(io_error)?;
+            std::io::Write::write_all(&mut seal_file, &seal).map_err(io_error)?;
+            seal_file.sync_all().map_err(io_error)?;
+            validate_owned_directory(&staging, &ownership)
+        })();
+        if let Err(error) = install_result {
+            let cleanup = remove_owned_directory_in_place(&staging, identity, &mut |_| Ok(()));
+            return Err(combine_allocation_failure(error, cleanup));
+        }
+        return Ok(ownership);
+    }
+    Err(StorageError::Io(
+        "could not allocate private directory copy attempt".to_owned(),
+    ))
+}
+
+fn combine_allocation_failure(
+    primary: StorageError,
+    cleanup: Result<(), StorageError>,
+) -> StorageError {
+    match cleanup {
+        Ok(()) => primary,
+        Err(cleanup_error) => StorageError::Io(format!(
+            "{primary}; directory attempt allocation cleanup also failed: {cleanup_error}"
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+fn publish_file_no_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    rename_no_replace(source, destination)
+}
+
+#[cfg(windows)]
+fn publish_file_no_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    publish_link_no_replace_with(
+        source,
+        destination,
+        &mut |source, destination| std::fs::hard_link(source, destination).map_err(io_error),
+        &mut |source| std::fs::remove_file(source).map_err(io_error),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn publish_link_no_replace_with(
+    source: &Path,
+    destination: &Path,
+    link: &mut impl FnMut(&Path, &Path) -> Result<(), StorageError>,
+    remove_staging_name: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    link(source, destination)?;
+    // Once the no-replace link succeeds, the complete destination is committed. A staging-name
+    // cleanup failure is residue, not a failed/ambiguous copy outcome, so callers receive success.
+    let _ = remove_staging_name(source);
+    Ok(())
+}
+
+fn cleanup_after_copy_failure(
+    primary: StorageError,
+    attempt: &mut DatabaseCopyAttempt,
+    cleanup: &mut impl FnMut(&mut DatabaseCopyAttempt) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    Err(copy_failure_with_cleanup(primary, attempt, cleanup))
+}
+
+fn copy_failure_with_cleanup(
+    primary: StorageError,
+    attempt: &mut DatabaseCopyAttempt,
+    cleanup: &mut impl FnMut(&mut DatabaseCopyAttempt) -> Result<(), StorageError>,
+) -> StorageError {
+    match cleanup(attempt) {
+        Ok(()) => primary,
+        Err(cleanup_error) => StorageError::Io(format!(
+            "{primary}; copy staging cleanup also failed: {cleanup_error}"
+        )),
+    }
+}
+
+fn io_error(error: impl std::fmt::Display) -> StorageError {
+    StorageError::Io(error.to_string())
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "private owned-directory fixture authority; production directory attempts use direct transactional allocation"
+    )
+)]
+pub fn claim_owned_directory(path: &Path) -> Result<OwnedDirectoryTarget, StorageError> {
+    let missing = resolve_portable_target(path)?;
+    if !matches!(missing, DatabaseTarget::Missing { .. })
+        || missing.path() != missing.lock_identity()
+        || missing.path().parent().is_none()
+        || path_traverses_symlink(path)?
+    {
+        return Err(StorageError::Io(format!(
+            "owned directory root must be an absent exact canonical target: {}",
+            path.display()
+        )));
+    }
+
+    let mut seal = [0u8; 32];
+    getrandom::getrandom(&mut seal)
+        .map_err(|error| StorageError::Io(format!("OS RNG: {error}")))?;
+    let staging = create_private_staging(
+        path.parent().expect("claim validation requires a parent"),
+        ".grax-claim",
+    )?;
+    let identity = opened_directory_identity(&staging)?;
+    let seal_path = staging.join(OWNED_DIRECTORY_SEAL);
+    let mut seal_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&seal_path)
+        .map_err(|error| StorageError::Io(error.to_string()))?;
+    std::io::Write::write_all(&mut seal_file, &seal)
+        .map_err(|error| StorageError::Io(error.to_string()))?;
+    seal_file
+        .sync_all()
+        .map_err(|error| StorageError::Io(error.to_string()))?;
+    if opened_directory_identity(&staging)? != identity {
+        return Err(StorageError::Io(format!(
+            "private directory identity changed before publication: {}",
+            staging.display()
+        )));
+    }
+    rename_no_replace(&staging, path)?;
+
+    let created = resolve_portable_target(path)?;
+    let DatabaseTarget::ExistingDirectory { lock_identity, .. } = created else {
+        return Err(StorageError::Io(format!(
+            "owned directory root did not become a directory: {}",
+            path.display()
+        )));
+    };
+    let ownership = OwnedDirectoryTarget {
+        path: path.to_path_buf(),
+        lock_identity,
+        seal,
+        identity,
+    };
+    validate_owned_directory(path, &ownership)?;
+    Ok(ownership)
+}
+
+pub fn destroy_owned_directory(ownership: &OwnedDirectoryTarget) -> Result<(), StorageError> {
+    destroy_owned_directory_with_hook(ownership, &mut |_| Ok(()))
+}
+
+fn destroy_owned_directory_with_hook(
+    ownership: &OwnedDirectoryTarget,
+    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let target = resolve_portable_target(&ownership.path)?;
+    let _path_lock = PathLock::acquire(&target)?;
+    destroy_directory_payload_with(&target, ownership, before_remove)
+}
+
+pub(super) fn path_traverses_symlink(path: &Path) -> Result<bool, StorageError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| StorageError::Io(error.to_string()))?
+            .join(path)
+    };
+    let mut traversed = PathBuf::new();
+    for component in absolute.components() {
+        traversed.push(component.as_os_str());
+        match std::fs::symlink_metadata(&traversed) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(StorageError::Io(error.to_string())),
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn destroy_directory_target(
+    target: &DatabaseTarget,
+    ownership: Option<&OwnedDirectoryTarget>,
+) -> Result<(), StorageError> {
+    let Some(ownership) = ownership else {
+        return Err(StorageError::Io(format!(
+            "directory database target is not owned: {}",
+            target.path().display()
+        )));
+    };
+    destroy_directory_payload_with(target, ownership, &mut |_| Ok(()))
+}
+
+fn destroy_directory_payload_with(
+    target: &DatabaseTarget,
+    ownership: &OwnedDirectoryTarget,
+    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    if path_traverses_symlink(target.path())?
+        || target.path() != ownership.path
+        || target.lock_identity() != ownership.lock_identity
+        || target.path().parent().is_none()
+    {
+        return Err(StorageError::Io(format!(
+            "directory ownership does not match exact target {}",
+            target.path().display()
+        )));
+    }
+    match target {
+        DatabaseTarget::Missing { .. } => Ok(()),
+        DatabaseTarget::ExistingDirectory { .. } => {
+            validate_owned_directory(target.path(), ownership)?;
+            quarantine_and_remove_owned_directory(target.path(), ownership, before_remove)
+        }
+        DatabaseTarget::ExistingFile { .. } | DatabaseTarget::ExistingOther { .. } => {
+            Err(StorageError::Io(format!(
+                "owned directory target changed kind: {}",
+                target.path().display()
+            )))
+        }
+    }
+}
+
+fn validate_owned_directory(
+    root: &Path,
+    ownership: &OwnedDirectoryTarget,
+) -> Result<(), StorageError> {
+    if opened_directory_identity(root)? != ownership.identity {
+        return Err(StorageError::Io(format!(
+            "owned directory identity changed: {}",
+            root.display()
+        )));
+    }
+    let seal_path = root.join(OWNED_DIRECTORY_SEAL);
+    let metadata = std::fs::symlink_metadata(&seal_path)
+        .map_err(|error| StorageError::Io(error.to_string()))?;
+    if !metadata.file_type().is_file()
+        || std::fs::read(&seal_path).map_err(|error| StorageError::Io(error.to_string()))?
+            != ownership.seal
+    {
+        return Err(StorageError::Io(format!(
+            "directory ownership seal does not match target {}",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn quarantine_and_remove_owned_directory(
+    root: &Path,
+    ownership: &OwnedDirectoryTarget,
+    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let parent = root.parent().ok_or_else(|| {
+        StorageError::Io(format!(
+            "refusing to destroy filesystem root {}",
+            root.display()
+        ))
+    })?;
+    let quarantine = create_private_staging(parent, ".grax-destroy")?;
+    let staged = quarantine.join("database-root");
+    if let Err(error) = rename_no_replace(root, &staged) {
+        let _ = std::fs::remove_dir(&quarantine);
+        return Err(error);
+    }
+    if let Err(error) = validate_owned_directory(&staged, ownership) {
+        let _ = rename_no_replace(&staged, root);
+        let _ = std::fs::remove_dir(&quarantine);
+        return Err(error);
+    }
+
+    let result = remove_owned_directory_in_place(&staged, ownership.identity, before_remove);
+    if result.is_err() && staged.exists() {
+        let _ = rename_no_replace(&staged, root);
+    }
+    let quarantine_result =
+        std::fs::remove_dir(&quarantine).map_err(|error| StorageError::Io(error.to_string()));
+    result.and(quarantine_result)
+}
+
+#[cfg(windows)]
+fn quarantine_and_remove_owned_directory(
+    root: &Path,
+    ownership: &OwnedDirectoryTarget,
+    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let parent = root.parent().ok_or_else(|| {
+        StorageError::Io(format!(
+            "refusing to destroy filesystem root {}",
+            root.display()
+        ))
+    })?;
+    let staged = random_private_sibling(parent, ".grax-destroy")?;
+    rename_no_replace(root, &staged)?;
+    if let Err(error) = validate_owned_directory(&staged, ownership) {
+        let _ = rename_no_replace(&staged, root);
+        return Err(error);
+    }
+
+    let result = remove_owned_directory_in_place(&staged, ownership.identity, before_remove);
+    if result.is_err() && staged.exists() {
+        let _ = rename_no_replace(&staged, root);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn random_private_sibling(parent: &Path, prefix: &str) -> Result<PathBuf, StorageError> {
+    let mut random = [0u8; 16];
+    getrandom::getrandom(&mut random)
+        .map_err(|error| StorageError::Io(format!("OS RNG: {error}")))?;
+    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(parent.join(format!("{prefix}-{suffix}")))
+}
+
+fn create_private_staging(parent: &Path, prefix: &str) -> Result<PathBuf, StorageError> {
+    for _ in 0..16 {
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random)
+            .map_err(|error| StorageError::Io(format!("OS RNG: {error}")))?;
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let path = parent.join(format!("{prefix}-{suffix}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(StorageError::Io(error.to_string())),
+        }
+    }
+    Err(StorageError::Io(
+        "could not allocate private destruction quarantine".to_owned(),
+    ))
+}
+
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "redox"
+))]
+fn rename_no_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)
+        .map_err(|error| StorageError::Io(error.to_string()))
+}
+
+#[cfg(windows)]
+fn rename_no_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    use fence_windows::MutationRoot;
+
+    let source_parent = source.parent().ok_or_else(|| {
+        StorageError::Io(format!("rename source has no parent: {}", source.display()))
+    })?;
+    if destination.parent() != Some(source_parent) {
+        return Err(StorageError::Io(format!(
+            "Windows no-replace rename requires one parent: {} -> {}",
+            source.display(),
+            destination.display()
+        )));
+    }
+    let source_name = source.file_name().ok_or_else(|| {
+        StorageError::Io(format!(
+            "rename source has no final name: {}",
+            source.display()
+        ))
+    })?;
+    let destination_name = destination.file_name().ok_or_else(|| {
+        StorageError::Io(format!(
+            "rename destination has no final name: {}",
+            destination.display()
+        ))
+    })?;
+    let parent = MutationRoot::open(source_parent).map_err(io_error)?;
+    parent
+        .directory()
+        .rename_child_noreplace(source_name, destination_name)
+        .map_err(io_error)
+}
+
+#[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "redox",
+    windows
+)))]
+fn rename_no_replace(_source: &Path, _destination: &Path) -> Result<(), StorageError> {
+    Err(StorageError::Io(
+        "atomic no-replace directory publication is unavailable on this platform".to_owned(),
+    ))
+}
+
+#[cfg(unix)]
+fn opened_directory_identity(path: &Path) -> Result<DirectoryIdentity, StorageError> {
+    use rustix::fs::{fstat, open, Mode, OFlags};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| StorageError::Io(error.to_string()))?;
+    let stat = fstat(fd).map_err(|error| StorageError::Io(error.to_string()))?;
+    Ok(DirectoryIdentity {
+        volume: stat.st_dev as u64,
+        object: stat.st_ino as u64,
+    })
+}
+
+#[cfg(windows)]
+fn opened_directory_identity(path: &Path) -> Result<DirectoryIdentity, StorageError> {
+    use std::os::windows::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).map_err(|error| StorageError::Io(error.to_string()))?;
+    Ok(DirectoryIdentity {
+        volume: metadata.volume_serial_number().ok_or_else(|| {
+            StorageError::Io(format!(
+                "directory volume identity unavailable: {}",
+                path.display()
+            ))
+        })? as u64,
+        object: metadata.file_index().ok_or_else(|| {
+            StorageError::Io(format!(
+                "directory file identity unavailable: {}",
+                path.display()
+            ))
+        })?,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn opened_directory_identity(path: &Path) -> Result<DirectoryIdentity, StorageError> {
+    Err(StorageError::Io(format!(
+        "stable directory identity is unavailable on this platform: {}",
+        path.display()
+    )))
+}
+
+#[cfg(unix)]
+fn remove_owned_directory_in_place(
+    root: &Path,
+    identity: DirectoryIdentity,
+    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    use rustix::fs::{fstat, open, openat, statat, unlinkat, AtFlags, Mode, OFlags};
+    let parent = root.parent().ok_or_else(|| {
+        StorageError::Io(format!(
+            "refusing to destroy filesystem root {}",
+            root.display()
+        ))
+    })?;
+    let name = root.file_name().ok_or_else(|| {
+        StorageError::Io(format!(
+            "directory target has no final component: {}",
+            root.display()
+        ))
+    })?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let parent_fd =
+        open(parent, flags, Mode::empty()).map_err(|error| StorageError::Io(error.to_string()))?;
+    let root_fd = openat(&parent_fd, name, flags, Mode::empty())
+        .map_err(|error| StorageError::Io(error.to_string()))?;
+    let stat = fstat(&root_fd).map_err(|error| StorageError::Io(error.to_string()))?;
+    if stat.st_dev as u64 != identity.volume || stat.st_ino as u64 != identity.object {
+        return Err(StorageError::Io(format!(
+            "owned directory identity changed: {}",
+            root.display()
+        )));
+    }
+    remove_open_directory_contents(&root_fd, root, true, before_remove)?;
+    let final_stat = statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|error| StorageError::Io(error.to_string()))?;
+    if final_stat.st_dev as u64 != identity.volume || final_stat.st_ino as u64 != identity.object {
+        return Err(StorageError::Io(format!(
+            "owned directory identity changed before removal: {}",
+            root.display()
+        )));
+    }
+    unlinkat(&parent_fd, name, AtFlags::REMOVEDIR)
+        .map_err(|error| StorageError::Io(error.to_string()))
+}
+
+#[cfg(unix)]
+fn remove_open_directory_contents(
+    directory: &impl std::os::fd::AsFd,
+    display_path: &Path,
+    owned_root: bool,
+    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    use rustix::fs::{openat, unlinkat, AtFlags, Dir, Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let entries = Dir::read_from(directory).map_err(|error| StorageError::Io(error.to_string()))?;
+    let mut retained_seal = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| StorageError::Io(error.to_string()))?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        if owned_root && name.to_bytes() == OWNED_DIRECTORY_SEAL.as_bytes() {
+            retained_seal = Some(name.to_owned());
+            continue;
+        }
+        let entry_path = display_path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        before_remove(&entry_path)?;
+        match openat(directory, name, flags, Mode::empty()) {
+            Ok(child) => {
+                remove_open_directory_contents(&child, &entry_path, false, before_remove)?;
+                unlinkat(directory, name, AtFlags::REMOVEDIR)
+                    .map_err(|error| StorageError::Io(error.to_string()))?;
+            }
+            Err(_) => unlinkat(directory, name, AtFlags::empty())
+                .map_err(|error| StorageError::Io(error.to_string()))?,
+        }
+    }
+    if let Some(seal) = retained_seal {
+        unlinkat(directory, &seal, AtFlags::empty())
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn remove_owned_directory_in_place(
+    root: &Path,
+    identity: DirectoryIdentity,
+    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    if opened_directory_identity(root)? != identity {
+        return Err(StorageError::Io(format!(
+            "owned directory identity changed: {}",
+            root.display()
+        )));
+    }
+    before_remove(root)?;
+    std::fs::remove_dir_all(root).map_err(|error| StorageError::Io(error.to_string()))
+}
+
+pub(super) fn resolve_portable_target(path: &Path) -> Result<DatabaseTarget, StorageError> {
+    let path = path.to_path_buf();
+    let lock_identity = canonical_lock_identity(&path)?;
+    match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {
+            let identity = resolved_target_identity(&metadata, &path)?;
+            Ok(DatabaseTarget::ExistingFile {
+                path,
+                lock_identity,
+                identity,
+            })
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            let identity = resolved_target_identity(&metadata, &path)?;
+            Ok(DatabaseTarget::ExistingDirectory {
+                path,
+                lock_identity,
+                identity,
+            })
+        }
+        Ok(metadata) => {
+            let identity = resolved_target_identity(&metadata, &path)?;
+            Ok(DatabaseTarget::ExistingOther {
+                path,
+                lock_identity,
+                identity,
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DatabaseTarget::Missing {
+            path,
+            lock_identity,
+        }),
+        Err(error) => Err(StorageError::Io(error.to_string())),
+    }
+}
+
+#[cfg(unix)]
+fn resolved_target_identity(
+    metadata: &std::fs::Metadata,
+    _path: &Path,
+) -> Result<TargetIdentity, StorageError> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(TargetIdentity::Unix(DirectoryIdentity {
+        volume: metadata.dev(),
+        object: metadata.ino(),
+    }))
+}
+
+#[cfg(windows)]
+fn resolved_target_identity(
+    _metadata: &std::fs::Metadata,
+    path: &Path,
+) -> Result<TargetIdentity, StorageError> {
+    let identity = if let Ok((parent, name)) = measurement_parent_and_name(path) {
+        let root = fence_windows::RootHandle::open(parent).map_err(io_error)?;
+        let entry = windows_named_entry(root.directory(), name)?;
+        root.directory()
+            .open_child(&entry)
+            .map_err(io_error)?
+            .metadata()
+            .identity
+    } else {
+        fence_windows::RootHandle::open(path)
+            .map_err(io_error)?
+            .directory()
+            .metadata()
+            .identity
+    };
+    Ok(TargetIdentity::Windows(identity))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn resolved_target_identity(
+    _metadata: &std::fs::Metadata,
+    _path: &Path,
+) -> Result<TargetIdentity, StorageError> {
+    Ok(TargetIdentity::Unsupported)
+}
+
+fn canonical_lock_identity(path: &Path) -> Result<PathBuf, StorageError> {
+    if let Ok(canonical) = path.canonicalize() {
+        return Ok(canonical);
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| StorageError::Io(format!("path {} has no file name", path.display())))?;
+    let canonical_parent = parent
+        .canonicalize()
+        .map_err(|error| StorageError::Io(format!("canonicalize {}: {error}", parent.display())))?;
+    Ok(canonical_parent.join(file_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "grax-r7a-lifecycle-{}-{tag}-{}",
+            std::process::id(),
+            NEXT_PATH.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    fn create_fifo(path: &Path) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use rustix::fs::{mkfifoat, Mode, CWD};
+            mkfifoat(CWD, path, Mode::from_raw_mode(0o600)).unwrap();
+        }
+        #[cfg(target_vendor = "apple")]
+        assert!(std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    impl OwnedDirectoryTarget {
+        fn target(&self) -> Result<DatabaseTarget, StorageError> {
+            resolve_portable_target(&self.path)
+        }
+    }
+
+    #[test]
+    fn directory_measurement_bounds_depth_and_entry_count() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("measurement-bounds").unwrap(),
+        );
+        let root = authority.path().unwrap();
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/file"), b"bytes").unwrap();
+        let target = resolve_portable_target(&root).unwrap();
+
+        let entry_error = measure_target_physical_bytes_with(
+            &target,
+            MeasurementLimits {
+                max_depth: 8,
+                max_entries: 0,
+            },
+            &mut |_| Ok(()),
+            &mut |_, bytes| Ok(bytes),
+        )
+        .unwrap_err();
+        assert!(matches!(entry_error, StorageError::Io(_)));
+
+        let depth_error = measure_target_physical_bytes_with(
+            &target,
+            MeasurementLimits {
+                max_depth: 0,
+                max_entries: 8,
+            },
+            &mut |_| Ok(()),
+            &mut |_, bytes| Ok(bytes),
+        )
+        .unwrap_err();
+        assert!(matches!(depth_error, StorageError::Io(_)));
+
+        std::fs::remove_dir_all(&root).unwrap();
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn directory_measurement_reports_injected_error_and_checked_sum_overflow() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("measurement-errors").unwrap(),
+        );
+        let root = authority.path().unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("one"), b"1").unwrap();
+        std::fs::write(root.join("two"), b"2").unwrap();
+        let target = resolve_portable_target(&root).unwrap();
+        let limits = MeasurementLimits {
+            max_depth: 8,
+            max_entries: 8,
+        };
+
+        let injected = measure_target_physical_bytes_with(
+            &target,
+            limits,
+            &mut |_| Err(StorageError::Io("injected unreadable entry".to_owned())),
+            &mut |_, bytes| Ok(bytes),
+        )
+        .unwrap_err();
+        assert!(injected.to_string().contains("injected unreadable entry"));
+
+        let mut seen = 0usize;
+        let overflow =
+            measure_target_physical_bytes_with(&target, limits, &mut |_| Ok(()), &mut |_, _| {
+                seen += 1;
+                Ok(if seen == 1 { u64::MAX } else { 1 })
+            })
+            .unwrap_err();
+        assert!(overflow.to_string().contains("overflowed"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn directory_measurement_rejects_replacement_between_observation_and_open() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("measurement-race").unwrap(),
+        );
+        let root = authority.path().unwrap();
+        let file = root.join("entry");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&file, b"old").unwrap();
+        let target = resolve_portable_target(&root).unwrap();
+        let mut replaced = false;
+
+        let error = measure_target_physical_bytes_with(
+            &target,
+            MeasurementLimits {
+                max_depth: 8,
+                max_entries: 8,
+            },
+            &mut |path| {
+                if path == file && !replaced {
+                    std::fs::remove_file(path).unwrap();
+                    std::fs::write(path, b"replacement").unwrap();
+                    replaced = true;
+                }
+                Ok(())
+            },
+            &mut |_, bytes| Ok(bytes),
+        )
+        .unwrap_err();
+        assert!(matches!(error, StorageError::Io(_)));
+
+        std::fs::remove_dir_all(&root).unwrap();
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_measurement_rejects_root_replacement_before_open() {
+        let root = temp_path("measurement-root-race");
+        let original = temp_path("measurement-root-race-original");
+        let replacement = temp_path("measurement-root-race-replacement");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("value"), b"original").unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(replacement.join("value"), b"replacement").unwrap();
+        let target = resolve_portable_target(&root).unwrap();
+        let mut replaced = false;
+
+        let error = measure_target_physical_bytes_with(
+            &target,
+            MeasurementLimits {
+                max_depth: 8,
+                max_entries: 8,
+            },
+            &mut |path| {
+                if path == root && !replaced {
+                    std::fs::rename(&root, &original).unwrap();
+                    std::fs::rename(&replacement, &root).unwrap();
+                    replaced = true;
+                }
+                Ok(())
+            },
+            &mut |_, bytes| Ok(bytes),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("identity changed"));
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(original).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_measurement_rejects_ancestor_replacement_with_alias_before_open() {
+        use std::os::unix::fs::symlink;
+
+        let parent = temp_path("measurement-ancestor-race");
+        let original_parent = temp_path("measurement-ancestor-race-original");
+        let outside_parent = temp_path("measurement-ancestor-race-outside");
+        let root = parent.join("database");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("value"), b"original").unwrap();
+        std::fs::create_dir_all(outside_parent.join("database")).unwrap();
+        std::fs::write(outside_parent.join("database/value"), b"outside").unwrap();
+        let target = resolve_portable_target(&root).unwrap();
+        let mut replaced = false;
+
+        let error = measure_target_physical_bytes_with(
+            &target,
+            MeasurementLimits {
+                max_depth: 8,
+                max_entries: 8,
+            },
+            &mut |path| {
+                if path == root && !replaced {
+                    std::fs::rename(&parent, &original_parent).unwrap();
+                    symlink(&outside_parent, &parent).unwrap();
+                    replaced = true;
+                }
+                Ok(())
+            },
+            &mut |_, bytes| Ok(bytes),
+        )
+        .unwrap_err();
+        assert!(matches!(error, StorageError::Io(_)));
+
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::rename(&original_parent, &parent).unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
+        std::fs::remove_dir_all(outside_parent).unwrap();
+    }
+
+    #[test]
+    fn owned_directory_destruction_removes_a_nested_tree_and_is_idempotent() {
+        let root = temp_path("owned-directory-tree");
+        let ownership = claim_owned_directory(&root).unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("top"), b"top").unwrap();
+        std::fs::write(root.join("a/b/deep"), b"deep").unwrap();
+
+        destroy_owned_directory(&ownership).unwrap();
+        assert!(!root.exists());
+        destroy_owned_directory(&ownership).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_directory_destruction_unlinks_an_internal_symlink_without_following_it() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_path("owned-directory-symlink");
+        let outside = temp_path("owned-directory-outside");
+        let ownership = claim_owned_directory(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("survivor"), b"outside").unwrap();
+        symlink(&outside, root.join("external-link")).unwrap();
+
+        destroy_owned_directory(&ownership).unwrap();
+        assert!(!root.exists());
+        assert_eq!(std::fs::read(outside.join("survivor")).unwrap(), b"outside");
+
+        std::fs::remove_file(outside.join("survivor")).unwrap();
+        std::fs::remove_dir(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_directory_capability_refuses_roots_and_symlinked_parent_spellings() {
+        use std::os::unix::fs::symlink;
+
+        assert!(claim_owned_directory(Path::new("/")).is_err());
+
+        let real_parent = temp_path("owned-directory-real-parent");
+        let alias_parent = temp_path("owned-directory-alias-parent");
+        std::fs::create_dir(&real_parent).unwrap();
+        symlink(&real_parent, &alias_parent).unwrap();
+        assert!(claim_owned_directory(&alias_parent.join("database")).is_err());
+        assert!(!real_parent.join("database").exists());
+
+        std::fs::remove_file(alias_parent).unwrap();
+        std::fs::remove_dir(real_parent).unwrap();
+    }
+
+    #[test]
+    fn owned_directory_destruction_refuses_token_mismatch_and_replaced_kind() {
+        let first_root = temp_path("owned-directory-first");
+        let second_root = temp_path("owned-directory-second");
+        let first = claim_owned_directory(&first_root).unwrap();
+        let second = claim_owned_directory(&second_root).unwrap();
+
+        assert!(destroy_directory_target(&second.target().unwrap(), Some(&first)).is_err());
+        assert!(first_root.is_dir());
+        assert!(second_root.is_dir());
+
+        std::fs::remove_dir_all(&first_root).unwrap();
+        std::fs::write(&first_root, b"replacement").unwrap();
+        assert!(destroy_owned_directory(&first).is_err());
+        assert_eq!(std::fs::read(&first_root).unwrap(), b"replacement");
+
+        std::fs::remove_file(first_root).unwrap();
+        std::fs::create_dir(&first.path).unwrap();
+        std::fs::write(first.path.join(OWNED_DIRECTORY_SEAL), first.seal).unwrap();
+        assert!(destroy_owned_directory(&first).is_err());
+        assert!(first.path.is_dir());
+        assert_eq!(
+            std::fs::read(first.path.join(OWNED_DIRECTORY_SEAL)).unwrap(),
+            first.seal
+        );
+
+        std::fs::remove_dir_all(&first.path).unwrap();
+        destroy_owned_directory(&second).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_directory_failure_releases_the_canonical_lock_for_retry() {
+        let parent = temp_path("owned-directory-failure-parent");
+        let root = parent.join("database");
+        let outside = parent.join("outside");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        let ownership = claim_owned_directory(&root).unwrap();
+        std::fs::write(root.join("first"), b"first payload").unwrap();
+        std::fs::write(root.join("second"), b"second payload").unwrap();
+        let mut visited = 0;
+        let mut fail = |_path: &Path| {
+            visited += 1;
+            if visited == 2 {
+                Err(StorageError::Io("injected in-traversal failure".to_owned()))
+            } else {
+                Ok(())
+            }
+        };
+
+        assert!(destroy_owned_directory_with_hook(&ownership, &mut fail).is_err());
+        assert!(root.is_dir());
+        assert!(root.join(OWNED_DIRECTORY_SEAL).is_file());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        assert!(std::fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".grax-destroy-")));
+
+        destroy_owned_directory(&ownership).unwrap();
+        assert!(!root.exists());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        std::fs::remove_file(outside).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owned_directory_windows_failure_restores_quarantine_and_releases_lock() {
+        let parent = temp_path("owned-directory-windows-failure-parent");
+        let root = parent.join("database");
+        let outside = parent.join("outside");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        let ownership = claim_owned_directory(&root).unwrap();
+        std::fs::write(root.join("payload"), b"payload").unwrap();
+        let mut fail = |_path: &Path| {
+            Err(StorageError::Io(
+                "injected post-quarantine failure".to_owned(),
+            ))
+        };
+
+        assert!(destroy_owned_directory_with_hook(&ownership, &mut fail).is_err());
+        assert!(root.join(OWNED_DIRECTORY_SEAL).is_file());
+        assert!(root.join("payload").is_file());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        assert!(std::fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".grax-destroy-")));
+
+        destroy_owned_directory(&ownership).unwrap();
+        assert!(!root.exists());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        std::fs::remove_file(outside).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn owned_directory_claim_refuses_relative_and_parent_component_spellings() {
+        let absolute = temp_path("owned-directory-exact-spelling");
+        let parent = absolute.parent().unwrap();
+        let name = absolute.file_name().unwrap();
+        let relative = PathBuf::from(name);
+        assert!(claim_owned_directory(&relative).is_err());
+        assert!(!relative.exists());
+
+        let intermediate = parent.join(format!(
+            "grax-r7b-parent-component-{}-{}",
+            std::process::id(),
+            NEXT_PATH.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&intermediate).unwrap();
+        let parent_spelling = intermediate.join("..").join(name);
+        assert!(claim_owned_directory(&parent_spelling).is_err());
+        assert!(!absolute.exists());
+        std::fs::remove_dir(intermediate).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owned_directory_copy_preserves_complete_nested_tree_and_distinct_authority() {
+        let parent = temp_path("owned-directory-copy-parent");
+        let source_root = parent.join("source");
+        let destination_root = parent.join("destination");
+        std::fs::create_dir(&parent).unwrap();
+        let source = claim_owned_directory(&source_root).unwrap();
+        std::fs::create_dir_all(source_root.join("a/b")).unwrap();
+        std::fs::write(source_root.join("top"), b"top bytes").unwrap();
+        std::fs::write(source_root.join("a/b/deep"), b"deep bytes").unwrap();
+
+        let destination = copy_owned_directory(&source, &destination_root).unwrap();
+        assert_eq!(
+            std::fs::read(destination_root.join("top")).unwrap(),
+            b"top bytes"
+        );
+        assert_eq!(
+            std::fs::read(destination_root.join("a/b/deep")).unwrap(),
+            b"deep bytes"
+        );
+        assert_ne!(source.seal, destination.seal);
+        assert_eq!(
+            std::fs::read(source_root.join("top")).unwrap(),
+            b"top bytes"
+        );
+
+        destroy_owned_directory(&destination).unwrap();
+        assert!(!destination_root.exists());
+        assert_eq!(
+            std::fs::read(source_root.join("top")).unwrap(),
+            b"top bytes"
+        );
+        destroy_owned_directory(&source).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owned_directory_copy_recreates_symlinks_without_following_external_targets() {
+        use std::os::unix::fs::symlink;
+
+        let parent = temp_path("owned-directory-copy-links-parent");
+        let source_root = parent.join("source");
+        let destination_root = parent.join("destination");
+        let outside = parent.join("outside");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("survivor"), b"outside bytes").unwrap();
+        let outside_file = parent.join("outside-file");
+        std::fs::write(&outside_file, b"outside file bytes").unwrap();
+        let source = claim_owned_directory(&source_root).unwrap();
+        symlink(&outside, source_root.join("outside-link")).unwrap();
+        symlink(&outside_file, source_root.join("outside-file-link")).unwrap();
+        symlink("missing-relative", source_root.join("dangling-link")).unwrap();
+
+        let destination = copy_owned_directory(&source, &destination_root).unwrap();
+        assert_eq!(
+            std::fs::read_link(destination_root.join("outside-link")).unwrap(),
+            outside
+        );
+        assert_eq!(
+            std::fs::read_link(destination_root.join("dangling-link")).unwrap(),
+            PathBuf::from("missing-relative")
+        );
+        assert_eq!(
+            std::fs::read_link(destination_root.join("outside-file-link")).unwrap(),
+            outside_file
+        );
+        destroy_owned_directory(&destination).unwrap();
+        assert_eq!(
+            std::fs::read(outside.join("survivor")).unwrap(),
+            b"outside bytes"
+        );
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"outside file bytes");
+        assert!(source_root.join("outside-link").symlink_metadata().is_ok());
+
+        destroy_owned_directory(&source).unwrap();
+        std::fs::remove_file(outside.join("survivor")).unwrap();
+        std::fs::remove_dir(outside).unwrap();
+        std::fs::remove_file(outside_file).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owned_directory_copy_partial_traversal_failure_rolls_back_and_retries() {
+        let parent = temp_path("owned-directory-copy-failure-parent");
+        let source_root = parent.join("source");
+        let destination_root = parent.join("destination");
+        std::fs::create_dir(&parent).unwrap();
+        let source = claim_owned_directory(&source_root).unwrap();
+        std::fs::write(source_root.join("first"), b"first").unwrap();
+        std::fs::write(source_root.join("second"), b"second").unwrap();
+        let mut visited = 0;
+        let mut payload = |source: &OwnedDirectoryTarget, destination: &OwnedDirectoryTarget| {
+            copy_owned_directory_payload(source, destination, &mut |_entry| {
+                visited += 1;
+                if visited == 2 {
+                    Err(StorageError::Io(
+                        "injected directory traversal failure".to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        };
+
+        let result = copy_owned_directory_with(
+            &source,
+            &destination_root,
+            &mut payload,
+            &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
+            &mut DatabaseCopyAttempt::cleanup,
+        );
+        assert!(matches!(
+            result,
+            Err(StorageError::Io(message)) if message.contains("traversal failure")
+        ));
+        assert!(!destination_root.exists());
+        assert_eq!(std::fs::read(source_root.join("first")).unwrap(), b"first");
+        assert!(std::fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".grax-copy-dir-")));
+
+        let destination = copy_owned_directory(&source, &destination_root).unwrap();
+        destroy_owned_directory(&destination).unwrap();
+        destroy_owned_directory(&source).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owned_directory_copy_cleanup_failure_retains_only_attempt_authority() {
+        let parent = temp_path("owned-directory-copy-cleanup-parent");
+        let source_root = parent.join("source");
+        let destination_root = parent.join("destination");
+        std::fs::create_dir(&parent).unwrap();
+        let source = claim_owned_directory(&source_root).unwrap();
+        std::fs::write(source_root.join("payload"), b"source payload").unwrap();
+        let mut retained = None;
+        let mut payload = |_source: &OwnedDirectoryTarget, destination: &OwnedDirectoryTarget| {
+            std::fs::write(destination.path.join("partial"), b"partial").map_err(io_error)?;
+            Err(StorageError::Io(
+                "injected directory payload failure".to_owned(),
+            ))
+        };
+        let mut cleanup = |attempt: &mut DatabaseCopyAttempt| {
+            let DatabaseCopyAttempt::Directory { ownership } = attempt else {
+                panic!("directory fixture must own a directory attempt")
+            };
+            retained = ownership.take();
+            Err(StorageError::Io(
+                "injected directory cleanup failure".to_owned(),
+            ))
+        };
+
+        let result = copy_owned_directory_with(
+            &source,
+            &destination_root,
+            &mut payload,
+            &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
+            &mut cleanup,
+        );
+        assert!(matches!(
+            result,
+            Err(StorageError::Io(message))
+                if message.contains("payload failure") && message.contains("cleanup failure")
+        ));
+        assert!(!destination_root.exists());
+        assert_eq!(
+            std::fs::read(source_root.join("payload")).unwrap(),
+            b"source payload"
+        );
+        let retained = retained.expect("failed cleanup retains exact attempt authority");
+        assert!(retained.path.is_dir());
+        assert!(retained
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".grax-copy-dir-"));
+        destroy_owned_directory(&retained).unwrap();
+
+        destroy_owned_directory(&source).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owned_directory_copy_refuses_unsafe_endpoints_and_unsupported_entries() {
+        use std::os::unix::fs::symlink;
+
+        let parent = temp_path("owned-directory-copy-admission-parent");
+        let source_root = parent.join("source");
+        let other_root = parent.join("other");
+        let destination_root = parent.join("destination");
+        std::fs::create_dir(&parent).unwrap();
+        let source = claim_owned_directory(&source_root).unwrap();
+        let other = claim_owned_directory(&other_root).unwrap();
+        std::fs::write(source_root.join("payload"), b"source payload").unwrap();
+
+        assert!(copy_owned_directory(&source, &source_root).is_err());
+        let mismatched = OwnedDirectoryTarget {
+            path: source.path.clone(),
+            lock_identity: source.lock_identity.clone(),
+            seal: other.seal,
+            identity: other.identity,
+        };
+        assert!(copy_owned_directory(&mismatched, &destination_root).is_err());
+        assert!(!destination_root.exists());
+
+        std::fs::write(&destination_root, b"existing sentinel").unwrap();
+        assert!(copy_owned_directory(&source, &destination_root).is_err());
+        assert_eq!(
+            std::fs::read(&destination_root).unwrap(),
+            b"existing sentinel"
+        );
+        std::fs::remove_file(&destination_root).unwrap();
+        std::fs::create_dir(&destination_root).unwrap();
+        assert!(copy_owned_directory(&source, &destination_root).is_err());
+        assert!(destination_root.is_dir());
+        std::fs::remove_dir(&destination_root).unwrap();
+
+        let relative_destination = PathBuf::from(format!(
+            "grax-relative-copy-{}-{}",
+            std::process::id(),
+            NEXT_PATH.fetch_add(1, Ordering::Relaxed)
+        ));
+        assert!(copy_owned_directory(&source, &relative_destination).is_err());
+        assert!(!relative_destination.exists());
+
+        let component = parent.join("component");
+        std::fs::create_dir(&component).unwrap();
+        assert!(copy_owned_directory(&source, &component.join("..").join("destination")).is_err());
+        assert!(!destination_root.exists());
+
+        let alias_parent = temp_path("owned-directory-copy-parent-alias");
+        symlink(&parent, &alias_parent).unwrap();
+        assert!(copy_owned_directory(&source, &alias_parent.join("destination")).is_err());
+        assert!(!destination_root.exists());
+        std::fs::remove_file(alias_parent).unwrap();
+
+        let fifo = source_root.join("unsupported-fifo");
+        create_fifo(&fifo);
+        assert!(copy_owned_directory(&source, &destination_root).is_err());
+        assert!(!destination_root.exists());
+        assert!(fifo.symlink_metadata().is_ok());
+        assert_eq!(
+            std::fs::read(source_root.join("payload")).unwrap(),
+            b"source payload"
+        );
+
+        std::fs::remove_file(fifo).unwrap();
+        let socket = source_root.join("unsupported-socket");
+        // macOS limits the bind spelling to a short sockaddr_un path. Bind under /tmp, then move
+        // the socket node into the owned tree; traversal must reject its kind before opening it.
+        let socket_bind = Path::new("/tmp").join(format!(
+            "grax-r7b-socket-{}-{}",
+            std::process::id(),
+            NEXT_PATH.fetch_add(1, Ordering::Relaxed)
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&socket_bind).unwrap();
+        std::fs::rename(&socket_bind, &socket).unwrap();
+        assert!(copy_owned_directory(&source, &destination_root).is_err());
+        assert!(!destination_root.exists());
+        assert!(socket.symlink_metadata().is_ok());
+        drop(listener);
+        std::fs::remove_file(socket).unwrap();
+        std::fs::remove_dir(component).unwrap();
+        destroy_owned_directory(&source).unwrap();
+        destroy_owned_directory(&other).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owned_directory_copy_entry_and_publication_failures_preserve_requested_destination() {
+        let parent = temp_path("owned-directory-copy-publication-parent");
+        let source_root = parent.join("source");
+        let destination_root = parent.join("destination");
+        std::fs::create_dir(&parent).unwrap();
+        let source = claim_owned_directory(&source_root).unwrap();
+        std::fs::write(source_root.join("payload"), b"source payload").unwrap();
+
+        let mut conflicting_entry =
+            |source: &OwnedDirectoryTarget, destination: &OwnedDirectoryTarget| {
+                std::fs::write(destination.path.join("payload"), b"attempt conflict")
+                    .map_err(io_error)?;
+                copy_owned_directory_payload(source, destination, &mut |_| Ok(()))
+            };
+        assert!(copy_owned_directory_with(
+            &source,
+            &destination_root,
+            &mut conflicting_entry,
+            &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
+            &mut DatabaseCopyAttempt::cleanup,
+        )
+        .is_err());
+        assert!(!destination_root.exists());
+        assert_eq!(
+            std::fs::read(source_root.join("payload")).unwrap(),
+            b"source payload"
+        );
+
+        let mut publication_race =
+            |source: &OwnedDirectoryTarget, destination: &OwnedDirectoryTarget| {
+                copy_owned_directory_payload(source, destination, &mut |_| Ok(()))?;
+                std::fs::create_dir(&destination_root).map_err(io_error)?;
+                std::fs::write(destination_root.join("sentinel"), b"pre-existing").map_err(io_error)
+            };
+        assert!(copy_owned_directory_with(
+            &source,
+            &destination_root,
+            &mut publication_race,
+            &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
+            &mut DatabaseCopyAttempt::cleanup,
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read(destination_root.join("sentinel")).unwrap(),
+            b"pre-existing"
+        );
+        assert_eq!(
+            std::fs::read(source_root.join("payload")).unwrap(),
+            b"source payload"
+        );
+
+        std::fs::remove_file(destination_root.join("sentinel")).unwrap();
+        std::fs::remove_dir(&destination_root).unwrap();
+        let destination = copy_owned_directory(&source, &destination_root).unwrap();
+        destroy_owned_directory(&destination).unwrap();
+        destroy_owned_directory(&source).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owned_directory_copy_detects_root_and_child_identity_exchange() {
+        let parent = temp_path("owned-directory-copy-race-parent");
+        let source_root = parent.join("source");
+        let moved_source = parent.join("moved-source");
+        let destination_root = parent.join("destination");
+        std::fs::create_dir(&parent).unwrap();
+        let source = claim_owned_directory(&source_root).unwrap();
+        std::fs::write(source_root.join("victim"), b"original").unwrap();
+
+        let mut swap_root = |source: &OwnedDirectoryTarget, destination: &OwnedDirectoryTarget| {
+            std::fs::rename(&source.path, &moved_source).map_err(io_error)?;
+            std::fs::create_dir(&source.path).map_err(io_error)?;
+            std::fs::write(source.path.join(OWNED_DIRECTORY_SEAL), source.seal)
+                .map_err(io_error)?;
+            copy_owned_directory_payload(source, destination, &mut |_| Ok(()))
+        };
+        let result = copy_owned_directory_with(
+            &source,
+            &destination_root,
+            &mut swap_root,
+            &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
+            &mut DatabaseCopyAttempt::cleanup,
+        );
+        assert!(matches!(result, Err(StorageError::Io(_))));
+        assert!(!destination_root.exists());
+        std::fs::remove_dir_all(&source_root).unwrap();
+        std::fs::rename(&moved_source, &source_root).unwrap();
+
+        let mut swapped = false;
+        let result = copy_owned_directory_with(
+            &source,
+            &destination_root,
+            &mut |source, destination| {
+                copy_owned_directory_payload(source, destination, &mut |entry| {
+                    if entry.file_name() == Some(std::ffi::OsStr::new("victim")) {
+                        std::fs::remove_file(entry).map_err(io_error)?;
+                        create_fifo(entry);
+                        swapped = true;
+                    }
+                    Ok(())
+                })
+            },
+            &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
+            &mut DatabaseCopyAttempt::cleanup,
+        );
+        assert!(swapped);
+        assert!(matches!(result, Err(StorageError::Io(_))));
+        assert!(!destination_root.exists());
+        std::fs::remove_file(source_root.join("victim")).unwrap();
+        std::fs::write(source_root.join("victim"), b"original").unwrap();
+
+        let destination = copy_owned_directory(&source, &destination_root).unwrap();
+        destroy_owned_directory(&destination).unwrap();
+        destroy_owned_directory(&source).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owned_directory_copy_lock_and_allocation_failures_release_for_retry() {
+        let parent = temp_path("owned-directory-copy-lock-parent");
+        let source_root = parent.join("source");
+        let destination_root = parent.join("destination");
+        std::fs::create_dir(&parent).unwrap();
+        let source = claim_owned_directory(&source_root).unwrap();
+        std::fs::write(source_root.join("payload"), b"source payload").unwrap();
+
+        let held = PathLock::acquire(&source.target().unwrap()).unwrap();
+        assert!(matches!(
+            copy_owned_directory(&source, &destination_root),
+            Err(StorageError::DatabaseBusy { .. })
+        ));
+        drop(held);
+
+        let mut payload_called = false;
+        let result = copy_owned_directory_with(
+            &source,
+            &destination_root,
+            &mut |_source, _destination| {
+                payload_called = true;
+                Ok(())
+            },
+            &mut |_destination| {
+                Err(StorageError::Io(
+                    "injected directory allocation permission failure".to_owned(),
+                ))
+            },
+            &mut |_attempt| Ok(()),
+        );
+        assert!(matches!(
+            result,
+            Err(StorageError::Io(message)) if message.contains("allocation permission")
+        ));
+        assert!(!payload_called);
+        assert!(!destination_root.exists());
+        let allocation_result =
+            create_owned_directory_attempt_with(&destination_root, &mut |_created| {
+                Err(StorageError::Io(
+                    "injected post-create allocation failure".to_owned(),
+                ))
+            });
+        assert!(matches!(
+            allocation_result,
+            Err(StorageError::Io(message)) if message.contains("post-create allocation")
+        ));
+        assert!(std::fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".grax-copy-dir-")));
+
+        let destination = copy_owned_directory(&source, &destination_root).unwrap();
+        destroy_owned_directory(&destination).unwrap();
+        destroy_owned_directory(&source).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(all(
+        unix,
+        any(target_vendor = "apple", target_os = "linux", target_os = "android")
+    ))]
+    #[test]
+    fn owned_directory_copy_permission_failure_is_safe_when_enforced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = temp_path("owned-directory-copy-permission-parent");
+        let source_root = parent.join("source");
+        let destination_root = parent.join("destination");
+        std::fs::create_dir(&parent).unwrap();
+        let source = claim_owned_directory(&source_root).unwrap();
+        std::fs::write(source_root.join("payload"), b"source payload").unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = copy_owned_directory(&source, &destination_root);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        match result {
+            Err(StorageError::Io(_)) => assert!(!destination_root.exists()),
+            Ok(destination) => {
+                assert_eq!(
+                    std::fs::read(destination_root.join("payload")).unwrap(),
+                    b"source payload"
+                );
+                destroy_owned_directory(&destination).unwrap();
+            }
+            Err(error) => panic!("permission attempt returned unexpected error: {error}"),
+        }
+        assert_eq!(
+            std::fs::read(source_root.join("payload")).unwrap(),
+            b"source payload"
+        );
+        let destination = copy_owned_directory(&source, &destination_root).unwrap();
+        destroy_owned_directory(&destination).unwrap();
+        destroy_owned_directory(&source).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    #[test]
+    fn owned_directory_copy_fails_closed_before_attempt_on_unsupported_platforms() {
+        let source_path = temp_path("unsupported-directory-copy-source");
+        let destination = temp_path("unsupported-directory-copy-destination");
+        let source = OwnedDirectoryTarget {
+            path: source_path.clone(),
+            lock_identity: source_path,
+            seal: [0; 32],
+            identity: DirectoryIdentity {
+                volume: 0,
+                object: 0,
+            },
+        };
+
+        assert!(matches!(
+            copy_owned_directory(&source, &destination),
+            Err(StorageError::Io(message)) if message.contains("unavailable")
+        ));
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn selected_lifecycle_classifies_file_directory_and_missing_targets() {
+        let file_authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("file").unwrap());
+        let file = file_authority.path().unwrap();
+        let directory = temp_path("directory");
+        let missing = temp_path("missing");
+        std::fs::write(&file, b"fixture").unwrap();
+        std::fs::create_dir(&directory).unwrap();
+
+        assert!(matches!(
+            SelectedDatabaseLifecycle::resolve_target(&file).unwrap(),
+            DatabaseTarget::ExistingFile { .. }
+        ));
+        assert!(matches!(
+            SelectedDatabaseLifecycle::resolve_target(&directory).unwrap(),
+            DatabaseTarget::ExistingDirectory { .. }
+        ));
+        assert!(matches!(
+            SelectedDatabaseLifecycle::resolve_target(&missing).unwrap(),
+            DatabaseTarget::Missing { .. }
+        ));
+
+        file_authority.checked_cleanup().unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn missing_target_identity_is_stable_under_its_canonical_parent() {
+        let target = temp_path("stable-missing");
+        let first = SelectedDatabaseLifecycle::resolve_target(&target).unwrap();
+        let second = SelectedDatabaseLifecycle::resolve_target(&target).unwrap();
+        assert_eq!(first.lock_identity(), second.lock_identity());
+        assert_eq!(first.path(), target);
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_symlink_and_canonical_target_share_lock_identity() {
+        use std::os::unix::fs::symlink;
+
+        let target_authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("alias-target").unwrap(),
+        );
+        let target = target_authority.path().unwrap();
+        let alias = temp_path("alias-link");
+        std::fs::write(&target, b"fixture").unwrap();
+        symlink(&target, &alias).unwrap();
+
+        let direct = SelectedDatabaseLifecycle::resolve_target(&target).unwrap();
+        let linked = SelectedDatabaseLifecycle::resolve_target(&alias).unwrap();
+        assert_eq!(direct.lock_identity(), linked.lock_identity());
+
+        std::fs::remove_file(alias).unwrap();
+        target_authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn invalid_parent_remains_a_typed_io_error() {
+        let missing_parent = temp_path("missing-parent").join("database.graxdb");
+        assert!(matches!(
+            SelectedDatabaseLifecycle::resolve_target(&missing_parent),
+            Err(StorageError::Io(message)) if message.contains("canonicalize")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_filesystem_root_preserves_direct_canonical_identity() {
+        let target = SelectedDatabaseLifecycle::resolve_target(Path::new("/")).unwrap();
+        assert!(matches!(target, DatabaseTarget::ExistingDirectory { .. }));
+        assert_eq!(target.lock_identity(), Path::new("/"));
+    }
+
+    #[test]
+    fn selected_existing_target_kind_is_redb_file_only() {
+        assert!(selected_database_accepts_existing_target_kind(
+            DatabaseTargetKind::File
+        ));
+        assert!(!selected_database_accepts_existing_target_kind(
+            DatabaseTargetKind::Directory
+        ));
+        assert!(!selected_database_accepts_existing_target_kind(
+            DatabaseTargetKind::Other
+        ));
+    }
+
+    #[test]
+    fn failed_partial_file_copy_removes_only_its_staging_file_and_releases_locks() {
+        let source_authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("copy-partial-source").unwrap(),
+        );
+        let source = source_authority.path().unwrap();
+        let destination_authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("copy-partial-destination").unwrap(),
+        );
+        let destination = destination_authority.path().unwrap();
+        std::fs::write(&source, b"complete source bytes").unwrap();
+        let source_before = std::fs::read(&source).unwrap();
+        let mut partial = |_source: &DatabaseTarget, attempt: &mut DatabaseCopyAttempt| {
+            std::io::Write::write_all(attempt.file_mut()?, b"partial").map_err(io_error)?;
+            Err(StorageError::Io("injected mid-copy failure".to_owned()))
+        };
+
+        let result = copy_database_with(
+            &source,
+            &destination,
+            &mut partial,
+            &mut |destination| DatabaseCopyAttempt::create_file(destination.path()),
+            &mut DatabaseCopyAttempt::cleanup,
+        );
+        assert!(matches!(result, Err(StorageError::Io(message)) if message.contains("mid-copy")));
+        assert_eq!(std::fs::read(&source).unwrap(), source_before);
+        assert!(!destination.exists());
+
+        copy_database(&source, &destination).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), source_before);
+        source_authority.checked_cleanup().unwrap();
+        destination_authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn cleanup_failure_never_publishes_or_removes_the_requested_destination() {
+        let source_authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("copy-cleanup-source").unwrap(),
+        );
+        let source = source_authority.path().unwrap();
+        let destination_authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("copy-cleanup-destination").unwrap(),
+        );
+        let destination = destination_authority.path().unwrap();
+        std::fs::write(&source, b"source survives").unwrap();
+        let mut staging_residue = None;
+        let mut partial = |_source: &DatabaseTarget, attempt: &mut DatabaseCopyAttempt| {
+            std::io::Write::write_all(attempt.file_mut()?, b"partial").map_err(io_error)?;
+            Err(StorageError::Io("injected payload failure".to_owned()))
+        };
+        let mut cleanup = |attempt: &mut DatabaseCopyAttempt| {
+            staging_residue = Some(attempt.staging_path().to_path_buf());
+            Err(StorageError::Io("injected cleanup failure".to_owned()))
+        };
+
+        let result = copy_database_with(
+            &source,
+            &destination,
+            &mut partial,
+            &mut |destination| DatabaseCopyAttempt::create_file(destination.path()),
+            &mut cleanup,
+        );
+        assert!(matches!(
+            result,
+            Err(StorageError::Io(message))
+                if message.contains("payload failure") && message.contains("cleanup failure")
+        ));
+        assert_eq!(std::fs::read(&source).unwrap(), b"source survives");
+        assert!(!destination.exists());
+        let residue = staging_residue.expect("cleanup receives the attempt-owned staging path");
+        assert!(residue.is_file());
+        assert!(residue
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".grax-copy-"));
+
+        std::fs::remove_file(residue).unwrap();
+        copy_database(&source, &destination).unwrap();
+        source_authority.checked_cleanup().unwrap();
+        destination_authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn deterministic_staging_failure_preserves_source_destination_and_lock_reuse() {
+        let source_authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("copy-staging-failure-source").unwrap(),
+        );
+        let source = source_authority.path().unwrap();
+        let destination_authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("copy-staging-failure-destination").unwrap(),
+        );
+        let destination = destination_authority.path().unwrap();
+        std::fs::write(&source, b"source bytes").unwrap();
+        let mut payload_called = false;
+        let mut payload = |_source: &DatabaseTarget, _attempt: &mut DatabaseCopyAttempt| {
+            payload_called = true;
+            Ok(())
+        };
+        let mut fail_staging = |_destination: &DatabaseTarget| {
+            Err(StorageError::Io(
+                "injected staging permission failure".to_owned(),
+            ))
+        };
+
+        let result = copy_database_with(
+            &source,
+            &destination,
+            &mut payload,
+            &mut fail_staging,
+            &mut |_staging| Ok(()),
+        );
+        assert!(matches!(
+            result,
+            Err(StorageError::Io(message)) if message.contains("staging permission")
+        ));
+        assert!(!payload_called);
+        assert_eq!(std::fs::read(&source).unwrap(), b"source bytes");
+        assert!(!destination.exists());
+
+        copy_database(&source, &destination).unwrap();
+        source_authority.checked_cleanup().unwrap();
+        destination_authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn destination_created_during_payload_is_preserved_and_staging_is_cleaned() {
+        let parent = temp_path("copy-publication-race-parent");
+        let source_authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("copy-publication-race-source").unwrap(),
+        );
+        let source = source_authority.path().unwrap();
+        let destination = parent.join("destination");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&source, b"source bytes").unwrap();
+        let mut payload = |_source: &DatabaseTarget, attempt: &mut DatabaseCopyAttempt| {
+            std::io::Write::write_all(attempt.file_mut()?, b"complete staged bytes")
+                .map_err(io_error)?;
+            std::fs::write(&destination, b"sentinel destination").map_err(io_error)
+        };
+
+        let result = copy_database_with(
+            &source,
+            &destination,
+            &mut payload,
+            &mut |destination| DatabaseCopyAttempt::create_file(destination.path()),
+            &mut DatabaseCopyAttempt::cleanup,
+        );
+        assert!(matches!(result, Err(StorageError::Io(_))));
+        assert_eq!(std::fs::read(&source).unwrap(), b"source bytes");
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"sentinel destination"
+        );
+        assert!(std::fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".grax-copy-")));
+
+        std::fs::remove_file(&destination).unwrap();
+        copy_database(&source, &destination).unwrap();
+        source_authority.checked_cleanup().unwrap();
+        std::fs::remove_file(destination).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn post_commit_link_cleanup_failure_is_success_with_a_complete_destination() {
+        let parent = temp_path("copy-link-cleanup-parent");
+        let staging = parent.join("staging");
+        let destination = parent.join("destination");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&staging, b"complete staged bytes").unwrap();
+        let result = publish_link_no_replace_with(
+            &staging,
+            &destination,
+            &mut |source, destination| std::fs::hard_link(source, destination).map_err(io_error),
+            &mut |_source| Err(StorageError::Io("injected unlink failure".to_owned())),
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"complete staged bytes"
+        );
+        assert_eq!(std::fs::read(&staging).unwrap(), b"complete staged bytes");
+
+        std::fs::remove_file(staging).unwrap();
+        std::fs::remove_file(destination).unwrap();
+        std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_hardlink_source_is_preflighted_before_staging_allocation() {
+        let source = temp_path("copy-preflight-hardlink-source");
+        let hardlink = temp_path("copy-preflight-hardlink-alias");
+        let destination = temp_path("copy-preflight-hardlink-destination");
+        std::fs::write(&source, b"source bytes").unwrap();
+        std::fs::hard_link(&source, &hardlink).unwrap();
+        let mut staging_called = false;
+        let mut staging = |destination: &DatabaseTarget| {
+            staging_called = true;
+            DatabaseCopyAttempt::create_file(destination.path())
+        };
+
+        let result = copy_database_with(
+            &source,
+            &destination,
+            &mut |_source, _file| Ok(()),
+            &mut staging,
+            &mut |_staging| Ok(()),
+        );
+        assert!(matches!(result, Err(StorageError::UnsupportedFile)));
+        assert!(!staging_called);
+        assert!(!destination.exists());
+
+        std::fs::remove_file(hardlink).unwrap();
+        std::fs::remove_file(source).unwrap();
+    }
+}

@@ -1,0 +1,7 @@
+[package]
+name = "fence-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Windows file-fence shim for grax-storage (placeholder stub)."

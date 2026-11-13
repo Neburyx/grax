@@ -1,0 +1,11 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: err
+---
+UndefinedVariable {
+    name: "b",
+    span: Span {
+        start: 23,
+        end: 24,
+    },
+}

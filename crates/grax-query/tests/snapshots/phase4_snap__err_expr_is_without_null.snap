@@ -1,0 +1,15 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 289
+expression: err
+---
+UnexpectedToken {
+    expected: "Null",
+    found: Ident(
+        "b",
+    ),
+    span: Span {
+        start: 5,
+        end: 6,
+    },
+}

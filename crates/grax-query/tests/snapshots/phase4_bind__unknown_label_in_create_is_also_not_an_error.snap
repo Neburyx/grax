@@ -1,0 +1,103 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: bound
+---
+BoundParsedStatement {
+    modifier: None,
+    statement: Query(
+        BoundQuery {
+            segments: [
+                BoundSegment {
+                    unwind: None,
+                    matches: [],
+                    pattern: BoundPatternGraph {
+                        nodes: [],
+                        edges: [],
+                        unsupported_independent_anchor: None,
+                    },
+                    writes: [
+                        Create(
+                            BoundCreateClause {
+                                patterns: [
+                                    BoundCreatePath {
+                                        start: BoundCreateNode {
+                                            binding: Fresh(
+                                                Slot(
+                                                    0,
+                                                ),
+                                            ),
+                                            labels: [
+                                                Unknown(
+                                                    "Company",
+                                                ),
+                                            ],
+                                            props: [
+                                                (
+                                                    Known(
+                                                        PropKeyId(1),
+                                                    ),
+                                                    Expr {
+                                                        kind: Literal(
+                                                            Str(
+                                                                "Acme",
+                                                            ),
+                                                        ),
+                                                        span: Span {
+                                                            start: 25,
+                                                            end: 31,
+                                                        },
+                                                    },
+                                                ),
+                                            ],
+                                            span: Span {
+                                                start: 7,
+                                                end: 33,
+                                            },
+                                        },
+                                        steps: [],
+                                        span: Span {
+                                            start: 7,
+                                            end: 33,
+                                        },
+                                    },
+                                ],
+                                span: Span {
+                                    start: 0,
+                                    end: 33,
+                                },
+                            },
+                        ),
+                    ],
+                    projection: None,
+                    scope: {
+                        "n": Slot(
+                            0,
+                        ),
+                    },
+                    carried: {},
+                    span: Span {
+                        start: 0,
+                        end: 33,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 33,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 33,
+    },
+    diagnostics: [
+        Diagnostic {
+            identity: UnboundCreateNode,
+            span: DiagnosticSpan {
+                start: 7,
+                end: 33,
+            },
+        },
+    ],
+}

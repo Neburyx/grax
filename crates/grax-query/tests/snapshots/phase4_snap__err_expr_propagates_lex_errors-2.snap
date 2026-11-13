@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 311
+expression: err.to_string()
+---
+unterminated string literal starting at 0..13

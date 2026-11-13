@@ -1,0 +1,28 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: bound
+---
+BoundParsedStatement {
+    modifier: None,
+    statement: CreateIndex(
+        BoundCreateIndexStatement {
+            label: Known(
+                LabelId(1),
+            ),
+            prop: Known(
+                PropKeyId(2),
+            ),
+            source_label: "Person",
+            source_prop: "age",
+            span: Span {
+                start: 0,
+                end: 28,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 28,
+    },
+    diagnostics: [],
+}

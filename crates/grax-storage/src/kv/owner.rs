@@ -1,0 +1,71 @@
+//! Selected owned-snapshot, initialization-session, and database-owner contracts (Phase R Slice 5
+//! sub-slice 5f).
+//!
+//! An owned snapshot is a [`PointRead`](super::point::PointRead) +
+//! [`SnapshotTraversal`](super::traversal::SnapshotTraversal) +
+//! [`SnapshotDiagnostics`](super::traversal::SnapshotDiagnostics) producer generic over an opaque,
+//! `Clone`-able **retention token** `R`, which every cursor it yields also carries a clone of -- so
+//! the cursor keeps whatever ownership/registration the token represents alive for as long as it
+//! lives, independent of the snapshot's own lifetime. Ordinary storage supplies `Arc<SnapshotPin>` as
+//! `R`; open-time family validation supplies `()`.
+
+use super::codec::LogicalValue;
+use super::family::CfId;
+use super::lifecycle::{DatabaseTarget, MaintenanceOutcome, MeasurementAvailability};
+use super::traversal::SnapshotDiagnostics;
+use super::write::SelectedWriteSession;
+use crate::StorageError;
+
+pub(crate) type SelectedSnapshot<R> = super::redb::RedbSnapshot<R>;
+
+/// One Immediate raw write transaction used only to bring a freshly created database into its
+/// initial, all-families-open, fresh-metadata state, deliberately distinct from [`WriteSession`]
+/// (super::write::WriteSession): ordinary `WriteSession::commit` reads-then-increments the
+/// persisted `commit_seq`, which would turn a freshly written `0` into `1`, whereas fresh
+/// initialization's one raw commit must leave `commit_seq == 0` untouched.
+pub(crate) trait InitializationSession {
+    /// Open `family`'s table once, auto-creating it.
+    fn initialize_family(&self, family: CfId) -> Result<(), StorageError>;
+
+    /// A single logical key/value write during initialization (in practice, only ever `CfId::Meta`).
+    fn logical_put(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+        value: LogicalValue<'_>,
+    ) -> Result<(), StorageError>;
+
+    /// The one raw commit for the whole initialization transaction.
+    fn commit(self) -> Result<(), StorageError>;
+}
+
+pub(crate) type SelectedInitializationSession = super::redb::RedbInitializationSession;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BackendMeasurements {
+    pub(crate) stored_bytes: MeasurementAvailability<u64>,
+    pub(crate) live_bytes: MeasurementAvailability<u64>,
+    pub(crate) wal_bytes: MeasurementAvailability<u64>,
+    pub(crate) store_file_count: MeasurementAvailability<u64>,
+}
+
+/// The selected database owner's create/open/acquisition surface (Phase R Slice 5 sub-slice 5f
+/// Stories 6a-6b). `create_with_fault_plan_for_test`'s own neutral `FaultPlan` parameter is a
+/// `RedbDatabaseOwner`-only inherent method, not a trait method, since the wider fault-injection
+/// surface it belongs to (Phase R Slice 6) is test-only, gated behind `cfg(test)`/`fault-injection`.
+/// `begin_read`/`begin_write` name only already-neutral types
+/// (`SelectedSnapshot<()>`/`SelectedWriteSession<'_>`), matching every other contract in this file's
+/// convention of never naming a raw `redb::` symbol directly in a trait signature.
+pub(crate) trait DatabaseOwner: Sized {
+    fn create(target: &DatabaseTarget, cache_size: usize) -> Result<Self, StorageError>;
+    fn open(target: &DatabaseTarget, cache_size: usize) -> Result<Self, StorageError>;
+    fn begin_read(&self) -> Result<SelectedSnapshot<()>, StorageError>;
+    fn begin_write(&self) -> Result<SelectedWriteSession<'_>, StorageError>;
+    fn maintain(&mut self) -> Result<MaintenanceOutcome, StorageError>;
+    fn backend_measurements(
+        &self,
+        snapshot: &impl SnapshotDiagnostics,
+    ) -> Result<BackendMeasurements, StorageError>;
+}
+
+pub(crate) type SelectedDatabaseOwner = super::redb::RedbDatabaseOwner;

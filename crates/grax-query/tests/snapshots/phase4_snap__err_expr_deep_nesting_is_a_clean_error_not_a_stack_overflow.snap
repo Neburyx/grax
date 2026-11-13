@@ -1,0 +1,12 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 328
+expression: err
+---
+NestingTooDeep {
+    span: Span {
+        start: 64,
+        end: 65,
+    },
+    limit: 64,
+}

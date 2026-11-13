@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 290
+expression: err.to_string()
+---
+expected Null but found Ident("b") at 5..6

@@ -1,0 +1,24 @@
+# Grax P0B architecture spike — THROWAWAY code.
+# Isolated workspace (empty [workspace] table) so it is excluded from the future
+# grax workspace (ADR-056 / phase-0b risk: "spike code must not leak into production").
+[package]
+name = "grax-spikes"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# Pinned exactly (phase-0b "pin the exact redb version"). 4.x = COW B-trees +
+# user-space cache, mmap removed in 0.14.0 (ADR-055).
+[dependencies]
+redb = "=4.1.0"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+bincode = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+static_assertions = "1"
+
+[profile.release]
+debug = true
+opt-level = 3

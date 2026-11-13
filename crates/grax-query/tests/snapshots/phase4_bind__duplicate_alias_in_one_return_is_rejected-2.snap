@@ -1,0 +1,5 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: err.to_string()
+---
+variable 'x' is already bound and cannot be redeclared at 36..47

@@ -1,0 +1,15 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 296
+expression: err
+---
+UnexpectedToken {
+    expected: "Eof",
+    found: Int(
+        3,
+    ),
+    span: Span {
+        start: 6,
+        end: 7,
+    },
+}

@@ -1,0 +1,298 @@
+//! Backend-neutral fault-injection vocabulary (RD-009, Phase R Slice 6). A `FaultPlan` is a live,
+//! `Clone`-able handle: a test arms it after construction, and the selected implementation consumes
+//! it at its own commit boundary. Inactive by default. Six capabilities exist: a one-shot commit
+//! failure (optionally with a caller-supplied payload), a persistent semantic no-space byte budget, a
+//! persistent intermittent commit failure, a persistent blocked-commit barrier with both counter-poll
+//! and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot durability-
+//! stage panic. Each capability landed alongside its own first real caller -- no unused capability
+//! was ever added ahead of its consumer.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+
+/// The default injected error text when no caller-supplied payload is given.
+const DEFAULT_COMMIT_FAILURE_PAYLOAD: &str =
+    "injected commit-time write failure (neutral fault plan)";
+
+/// Test-only; re-exported at the crate root, doc-hidden there. Portable -- contains no redb type.
+#[derive(Debug, Default, Clone)]
+pub struct FaultPlan {
+    state: Arc<FaultState>,
+}
+
+#[derive(Debug, Default)]
+struct FaultState {
+    commit_failure_payload: Mutex<Option<String>>,
+    no_space_remaining_bytes: Mutex<Option<u64>>,
+    intermittent_commit_failure_armed: std::sync::atomic::AtomicBool,
+    blocked_commit: Mutex<BlockedCommitState>,
+    blocked_commit_cv: std::sync::Condvar,
+    commit_panic: Mutex<Option<CommitPanicConfig>>,
+    commit_panic_armed: std::sync::atomic::AtomicBool,
+    commit_panic_fired: std::sync::atomic::AtomicBool,
+    durability_stage_panic_payload: Mutex<Option<String>>,
+    durability_stage_panic_armed: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct BlockedCommitState {
+    armed: bool,
+    arrivals: u64,
+}
+
+/// Configuration for the named-thread commit panic, set via
+/// [`FaultPlan::configure_panic_on_commit_for_named_thread`] -- a repeated call replaces the prior
+/// configuration, like every other capability's own configure/arm method. `Sender<T>` implements
+/// `Debug` unconditionally, so this derive needs no manual impl.
+#[derive(Debug)]
+struct CommitPanicConfig {
+    thread_name: String,
+    payload: String,
+    notify: std::sync::mpsc::Sender<()>,
+}
+
+impl FaultPlan {
+    /// A fresh, inactive plan.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Arm exactly one future commit to fail with the default neutral I/O classification. One-shot:
+    /// firing clears the arm, so an unrelated later commit on the same handle is unaffected.
+    pub fn arm_next_commit_failure(&self) {
+        self.arm_next_commit_failure_with_payload(DEFAULT_COMMIT_FAILURE_PAYLOAD);
+    }
+
+    /// Arm exactly one future commit to fail with a caller-supplied payload -- the same one-shot
+    /// commit-failure mode as [`Self::arm_next_commit_failure`], with the message a test needs to
+    /// scan for in its own redaction proof instead of the generic default.
+    pub fn arm_next_commit_failure_with_payload(&self, payload: impl Into<String>) {
+        *self.state.commit_failure_payload.lock().unwrap() = Some(payload.into());
+    }
+
+    /// Consumed by the selected implementation at its commit boundary: `Some(payload)` at most once
+    /// per arm, `None` when inactive. `pub(crate)` -- never called from outside `grax-storage`.
+    pub(crate) fn take_commit_failure(&self) -> Option<String> {
+        self.state.commit_failure_payload.lock().unwrap().take()
+    }
+
+    /// Arm a persistent semantic no-space budget: every subsequent write whose length exceeds the
+    /// current remaining budget is rejected with a neutral no-space classification; a write within
+    /// budget passes this check and spends that many bytes from it. Unlike the one-shot
+    /// commit-failure mode, this stays active (it does not self-clear on first use) until the
+    /// plan/backend is dropped -- a real disk-full condition does not un-happen after one failed
+    /// write. Accounting is by *attempted* write, at this check's own point in the decorator's
+    /// composition -- a write that passes this check but is rejected by a later-checked mode (or
+    /// never reaches the real file for any other reason) still spends its bytes from the budget; no
+    /// current caller arms more than one mode at once, so this composition detail has no observable
+    /// effect today, but it is deliberate, not accidental.
+    pub fn arm_no_space_after_bytes(&self, remaining_bytes: u64) {
+        *self.state.no_space_remaining_bytes.lock().unwrap() = Some(remaining_bytes);
+    }
+
+    /// Consumed by the selected implementation on every write attempt, after the one-shot
+    /// commit-failure check has already passed: `true` rejects this write (the byte budget is
+    /// insufficient) without spending any of it; `false` either means the budget is inactive, or the
+    /// write passed this check and the budget was decremented by `len` (regardless of what a later
+    /// check or the real file write itself then does with it). `pub(crate)` -- never called from
+    /// outside `grax-storage`.
+    pub(crate) fn check_no_space_budget(&self, len: u64) -> bool {
+        let mut guard = self.state.no_space_remaining_bytes.lock().unwrap();
+        match *guard {
+            None => false,
+            Some(remaining) if len <= remaining => {
+                *guard = Some(remaining - len);
+                false
+            }
+            Some(_) => true,
+        }
+    }
+
+    /// Arm a persistent intermittent commit failure: every subsequent write fails with the existing
+    /// neutral transient I/O classification until the plan/backend is dropped. Unlike the one-shot
+    /// commit-failure mode, this never self-clears; recovery is exclusively via reopening with a
+    /// fresh, unarmed plan (mirroring the semantic no-space budget's own recovery contract) -- no
+    /// explicit clear operation exists because no consumer needs one (RD-009: no unused capability
+    /// ahead of its consumer).
+    pub fn arm_intermittent_commit_failure(&self) {
+        self.state
+            .intermittent_commit_failure_armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Consumed by the selected implementation on every write attempt, after the one-shot
+    /// commit-failure and no-space checks have already passed: `true` once armed, forever, until this
+    /// plan is dropped. `pub(crate)` -- never called from outside `grax-storage`.
+    pub(crate) fn check_intermittent_failure(&self) -> bool {
+        self.state
+            .intermittent_commit_failure_armed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Arm a persistent commit barrier: the next write to reach it blocks until
+    /// [`Self::release_blocked_commit`] is called, recording its arrival first. Unlike the one-shot
+    /// commit-failure mode, arming is not consumed by one blocked write -- every write that arrives
+    /// while still armed blocks, and release wakes all of them at once.
+    pub fn arm_blocked_commit(&self) {
+        self.state.blocked_commit.lock().unwrap().armed = true;
+    }
+
+    /// Release every write currently or later blocked at the barrier. Idempotent: releasing an
+    /// already-inactive barrier is a no-op.
+    pub fn release_blocked_commit(&self) {
+        let mut s = self.state.blocked_commit.lock().unwrap();
+        s.armed = false;
+        self.state.blocked_commit_cv.notify_all();
+    }
+
+    /// The number of writes that have reached the barrier while armed, since this plan was
+    /// constructed. Monotonic; never decreases. A caller polls this (e.g. via a `wait_until`-style
+    /// busy-wait already used elsewhere in the test suite) to observe "the commit is in flight"
+    /// without depending on physical write timing.
+    pub fn blocked_commit_arrivals(&self) -> u64 {
+        self.state.blocked_commit.lock().unwrap().arrivals
+    }
+
+    /// Block the caller until the barrier has recorded at least one arrival -- a genuine
+    /// synchronized wait, never a polling loop. Unlike [`Self::blocked_commit_arrivals`] (an
+    /// immediate, non-blocking read), this parks on the same underlying condition variable
+    /// [`Self::wait_if_blocked`] itself waits on, so it wakes as soon as (and no later than) the
+    /// first arrival is recorded -- the arrival that also wakes any blocked write once released.
+    pub fn wait_until_blocked_commit_arrived(&self) {
+        let mut s = self.state.blocked_commit.lock().unwrap();
+        while s.arrivals == 0 {
+            s = self.state.blocked_commit_cv.wait(s).unwrap();
+        }
+    }
+
+    /// Consumed by the selected implementation immediately before it would otherwise perform the
+    /// real write: blocks the caller iff the barrier is currently armed, recording arrival first so
+    /// a concurrent observer (polling or blocking) sees it immediately. A no-op when inactive, so
+    /// unrelated writes never block. `pub(crate)` -- never called from outside `grax-storage`.
+    pub(crate) fn wait_if_blocked(&self) {
+        let mut s = self.state.blocked_commit.lock().unwrap();
+        if s.armed {
+            s.arrivals += 1;
+            self.state.blocked_commit_cv.notify_all();
+            while s.armed {
+                s = self.state.blocked_commit_cv.wait(s).unwrap();
+            }
+        }
+    }
+
+    /// Configure a named-thread commit panic; does not itself arm it -- [`Self::arm_commit_panic`]
+    /// is the separate, explicit activation point. Once armed, the FIRST commit whose calling thread
+    /// is named exactly `thread_name` sends on `notify` (a disconnected receiver does not suppress
+    /// the panic) then panics with `payload`, verbatim. One-shot: firing consumes the arm
+    /// permanently for this plan; a commit on any other thread name never consumes it. A repeated
+    /// call replaces the prior configuration; calling this after arming (rather than before, the
+    /// intended order) is the caller's own responsibility to avoid.
+    pub fn configure_panic_on_commit_for_named_thread(
+        &self,
+        thread_name: impl Into<String>,
+        payload: impl Into<String>,
+        notify: std::sync::mpsc::Sender<()>,
+    ) {
+        *self.state.commit_panic.lock().unwrap() = Some(CommitPanicConfig {
+            thread_name: thread_name.into(),
+            payload: payload.into(),
+            notify,
+        });
+    }
+
+    /// Activate a named-thread commit panic previously configured via
+    /// [`Self::configure_panic_on_commit_for_named_thread`]. Arming before configuring is harmless
+    /// (the check simply stays inactive until a configuration exists) but achieves nothing; calling
+    /// this in the intended configure-then-arm order is the caller's own responsibility.
+    pub fn arm_commit_panic(&self) {
+        self.state
+            .commit_panic_armed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Consumed by the selected implementation immediately before it would otherwise perform the
+    /// real commit write: panics in place (never returns) on the first matching-thread commit once
+    /// armed; a no-op otherwise (inactive, already fired, or a nonmatching thread). `pub(crate)` --
+    /// never called from outside `grax-storage`.
+    pub(crate) fn check_commit_panic(&self) {
+        if !self
+            .state
+            .commit_panic_armed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        if self
+            .state
+            .commit_panic_fired
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let guard = self.state.commit_panic.lock().unwrap();
+        let Some(cfg) = guard.as_ref() else {
+            return;
+        };
+        let is_matching_thread = std::thread::current()
+            .name()
+            .map(|name| name == cfg.thread_name)
+            .unwrap_or(false);
+        if !is_matching_thread {
+            return;
+        }
+        if self
+            .state
+            .commit_panic_fired
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let _ = cfg.notify.send(());
+        let payload = cfg.payload.clone();
+        drop(guard);
+        panic!("{payload}");
+    }
+
+    /// Configure a durability-stage panic; does not itself arm it -- [`Self::arm_panic_at_
+    /// durability_stage`] is the separate, explicit activation point. Once armed, the FIRST
+    /// subsequent durability operation panics with `payload`, verbatim, then clears the arm
+    /// (one-shot). "Durability stage" names the semantic proof this capability makes -- it does not
+    /// promise every future selected backend exposes a literal `sync_data` method. A repeated call
+    /// replaces the prior configuration.
+    pub fn configure_panic_at_durability_stage(&self, payload: impl Into<String>) {
+        *self.state.durability_stage_panic_payload.lock().unwrap() = Some(payload.into());
+    }
+
+    /// Activate a durability-stage panic previously configured via
+    /// [`Self::configure_panic_at_durability_stage`]. Arming before configuring is harmless (the
+    /// next durability operation consumes the arm but does not panic, since no payload exists) but
+    /// achieves nothing; calling this in the intended configure-then-arm order is the caller's own
+    /// responsibility.
+    pub fn arm_panic_at_durability_stage(&self) {
+        self.state
+            .durability_stage_panic_armed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Consumed by the selected implementation immediately before it would otherwise perform the
+    /// real durability operation: panics in place (never returns) if armed and a payload is
+    /// configured; otherwise a no-op (inactive, or armed without a configured payload, in which case
+    /// the arm is still consumed harmlessly). `pub(crate)` -- never called from outside
+    /// `grax-storage`.
+    pub(crate) fn check_panic_at_durability_stage(&self) {
+        if !self
+            .state
+            .durability_stage_panic_armed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let guard = self.state.durability_stage_panic_payload.lock().unwrap();
+        let Some(payload) = guard.as_ref() else {
+            return;
+        };
+        let payload = payload.clone();
+        drop(guard);
+        panic!("{payload}");
+    }
+}

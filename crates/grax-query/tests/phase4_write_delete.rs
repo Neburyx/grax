@@ -1,0 +1,496 @@
+//! Phase 4 slice 15c gate: `DELETE`/`DETACH DELETE` execution + write caps + atomicity closeout
+//! (`plan/4/phase-4-slices.md` slice 15c). Runs end-to-end against a real on-disk `Database` through
+//! [`execute_write_and_commit`], like `phase4_write.rs`/`phase4_write_set.rs` (slices 15a/15b).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use grax_core::{LabelId, MemoryGovernor, PropKeyId, PropMap, ResultCell, Value};
+use grax_index::PropIndex;
+use grax_query::{
+    bind_statement, execute, execute_write_and_commit, lower_physical, lower_statement,
+    parse_statement, push_down_filters, select_seed_and_order, BoundStatement, ExecError,
+    ResultSet, Slot,
+};
+use grax_storage::{Database, StoreGraphStats, WriteLimits};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use grax_topology::StoreProductTopology;
+use grax_traverse::{Caps, TraverseError};
+
+struct Schema {
+    person: LabelId,
+    name: PropKeyId,
+}
+
+fn schema(db: &Database) -> Schema {
+    let w = db.begin_write().unwrap();
+    let s = Schema {
+        person: w.intern_label("Person").unwrap(),
+        name: w.intern_propkey("name").unwrap(),
+    };
+    w.commit().unwrap();
+    s
+}
+
+fn props(pairs: &[(PropKeyId, Value)]) -> PropMap {
+    pairs.iter().cloned().collect()
+}
+
+fn run_write_res(db: &Database, src: &str) -> Result<ResultSet, ExecError> {
+    let parsed = parse_statement(src).expect("parse");
+    let catalog = db.catalog().unwrap();
+    let bound = bind_statement(&parsed, &catalog).expect("bind");
+    let logical = lower_statement(&bound);
+    let (scopes, carried): (Vec<BTreeMap<String, Slot>>, Vec<BTreeSet<Slot>>) =
+        match &bound.statement {
+            BoundStatement::Query(q) => q
+                .segments
+                .iter()
+                .map(|s| (s.scope.clone(), s.carried.clone()))
+                .unzip(),
+            _ => (Vec::new(), Vec::new()),
+        };
+    let pushed = push_down_filters(logical, &scopes);
+    let w = db.begin_write().unwrap();
+    let view = w.local_read();
+    let stats = StoreGraphStats::new(&view);
+    let index = PropIndex::new(&view);
+    let seeded = select_seed_and_order(pushed, &carried, &stats, &catalog, &index).expect("plan");
+    let physical = lower_physical(seeded, &index);
+
+    let gov = MemoryGovernor::new(1 << 20);
+    let params = HashMap::new();
+    execute_write_and_commit(
+        &physical,
+        &scopes,
+        w,
+        &params,
+        db.database_id(),
+        &gov,
+        Caps::default(),
+        None,
+        None,
+    )
+}
+
+fn run_write(db: &Database, src: &str) -> ResultSet {
+    run_write_res(db, src).expect("write execution ok")
+}
+
+fn run(db: &Database, src: &str) -> ResultSet {
+    let parsed = parse_statement(src).expect("must parse");
+    let catalog = db.catalog().unwrap();
+    let bound = bind_statement(&parsed, &catalog).expect("must bind");
+    let logical = lower_statement(&bound);
+    let (scopes, carried): (Vec<BTreeMap<String, Slot>>, Vec<BTreeSet<Slot>>) =
+        match &bound.statement {
+            BoundStatement::Query(q) => q
+                .segments
+                .iter()
+                .map(|s| (s.scope.clone(), s.carried.clone()))
+                .unzip(),
+            _ => (Vec::new(), Vec::new()),
+        };
+    let pushed = push_down_filters(logical, &scopes);
+    let view = db.snapshot_read().unwrap();
+    let stats = StoreGraphStats::new(&view);
+    let index = PropIndex::new(&view);
+    let seeded =
+        select_seed_and_order(pushed, &carried, &stats, &catalog, &index).expect("plan ok");
+    let physical = lower_physical(seeded, &index);
+
+    let topo = StoreProductTopology::new(db.snapshot_read().unwrap());
+    let catalog2 = db.catalog().unwrap();
+    let gov = MemoryGovernor::new(1 << 20);
+    execute(
+        &physical,
+        &scopes,
+        &topo,
+        &catalog2,
+        &HashMap::new(),
+        db.database_id(),
+        &gov,
+        Caps::default(),
+    )
+    .expect("execution ok")
+}
+
+fn strings(rs: &ResultSet, c: usize) -> Vec<String> {
+    let mut out: Vec<String> = rs
+        .rows
+        .iter()
+        .map(|row| match &row[c] {
+            ResultCell::Value(Value::Str(s)) => s.clone(),
+            other => panic!("expected Str, got {other:?}"),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn with_db(tag: &str, f: impl FnOnce(&Database, &Schema)) {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let s = schema(db);
+    f(db, &s);
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
+// ============================================================================================
+// 1. Plain DELETE.
+// ============================================================================================
+
+#[test]
+fn delete_a_node_with_no_edges() {
+    with_db("delete-plain", |db, s| {
+        let w = db.begin_write().unwrap();
+        w.create_node(vec![s.person], props(&[(s.name, Value::Str("A".into()))]))
+            .unwrap();
+        w.commit().unwrap();
+
+        run_write(db, "MATCH (a:Person) DELETE a");
+        let rs = run(db, "MATCH (a:Person) RETURN a");
+        assert_eq!(rs.rows.len(), 0);
+    });
+}
+
+#[test]
+fn delete_a_node_with_edges_without_detach_errors() {
+    with_db("delete-dangling", |db, _s| {
+        run_write(
+            db,
+            "CREATE (a:Person {name: 'A'})-[:KNOWS]->(b:Person {name: 'B'})",
+        );
+        let err = run_write_res(db, "MATCH (a:Person {name: 'A'}) DELETE a").unwrap_err();
+        assert!(
+            matches!(err, ExecError::Traverse(TraverseError::NodeHasEdges(_))),
+            "expected NodeHasEdges, got {err:?}"
+        );
+        // Nothing must have been deleted -- the statement failed and rolled back.
+        let rs = run(db, "MATCH (a:Person) RETURN a.name");
+        assert_eq!(strings(&rs, 0), vec!["A".to_string(), "B".to_string()]);
+    });
+}
+
+// ============================================================================================
+// 2. DETACH DELETE.
+// ============================================================================================
+
+#[test]
+fn detach_delete_removes_the_node_and_its_edges() {
+    with_db("detach-delete", |db, _s| {
+        run_write(
+            db,
+            "CREATE (a:Person {name: 'A'})-[:KNOWS]->(b:Person {name: 'B'})",
+        );
+        run_write(db, "MATCH (a:Person {name: 'A'}) DETACH DELETE a");
+
+        let rs = run(db, "MATCH (a:Person) RETURN a.name");
+        assert_eq!(strings(&rs, 0), vec!["B".to_string()], "only A is gone");
+        let edges = run(db, "MATCH ()-[r:KNOWS]->() RETURN r");
+        assert_eq!(edges.rows.len(), 0, "the edge must be gone too");
+    });
+}
+
+// ============================================================================================
+// 3. Deleting a relationship directly, and the edges-before-nodes ordering within one clause.
+// ============================================================================================
+
+#[test]
+fn delete_a_relationship_directly() {
+    with_db("delete-edge", |db, _s| {
+        run_write(
+            db,
+            "CREATE (a:Person {name: 'A'})-[:KNOWS]->(b:Person {name: 'B'})",
+        );
+        run_write(db, "MATCH (a)-[r:KNOWS]->(b) DELETE r");
+        let edges = run(db, "MATCH ()-[r:KNOWS]->() RETURN r");
+        assert_eq!(edges.rows.len(), 0);
+        // Both nodes survive -- only the relationship was targeted.
+        let rs = run(db, "MATCH (a:Person) RETURN a.name");
+        assert_eq!(strings(&rs, 0), vec!["A".to_string(), "B".to_string()]);
+    });
+}
+
+#[test]
+fn delete_nodes_and_their_own_relationship_in_one_clause() {
+    // `DELETE a, r, b` (no DETACH): if items were deleted in WRITTEN order, deleting `a` before `r`
+    // would hit NodeHasEdges (a still has edge r at that point). The operator must delete edges
+    // before nodes regardless of the clause's own item order.
+    with_db("delete-nodes-and-edge", |db, _s| {
+        run_write(
+            db,
+            "CREATE (a:Person {name: 'A'})-[:KNOWS]->(b:Person {name: 'B'})",
+        );
+        run_write(db, "MATCH (a)-[r:KNOWS]->(b) DELETE a, r, b");
+        let rs = run(db, "MATCH (a:Person) RETURN a");
+        assert_eq!(rs.rows.len(), 0);
+    });
+}
+
+#[test]
+fn delete_across_two_rows_of_the_same_node_deletes_edges_before_any_rows_node() {
+    // `a` has TWO outgoing edges, so `MATCH (a)-[r]->(_) DELETE r, a` matches TWO rows, each
+    // binding the SAME node `a` alongside a DIFFERENT edge. Bucketing "edges before nodes" only
+    // *within* one row (rather than across the whole statement) would delete `a` in row 1's own
+    // bucket while row 2's edge is still attached -- NodeHasEdges, rolling back the whole
+    // statement -- even though real Cypher accepts this (both edges are gone by the time either
+    // row's node-delete actually needs to run).
+    with_db("delete-cross-row-node", |db, _s| {
+        run_write(
+            db,
+            "CREATE (a:Person {name: 'A'})-[:KNOWS]->(x:Person {name: 'X'}), \
+             (a)-[:KNOWS]->(y:Person {name: 'Y'})",
+        );
+        run_write(db, "MATCH (a:Person {name: 'A'})-[r]->(_) DELETE r, a");
+
+        let remaining = run(db, "MATCH (n:Person) RETURN n.name");
+        assert_eq!(
+            strings(&remaining, 0),
+            vec!["X".to_string(), "Y".to_string()],
+            "a must be gone; x/y (never DELETE targets themselves) must survive"
+        );
+        let edges = run(db, "MATCH ()-[r:KNOWS]->() RETURN r");
+        assert_eq!(edges.rows.len(), 0, "both of a's edges must be gone");
+    });
+}
+
+#[test]
+fn deleting_the_same_edge_twice_via_an_undirected_match_is_not_an_error() {
+    // An undirected `-[r]-` naturally produces one row per direction, both binding the SAME edge
+    // id -- so this DELETE calls delete_edge(r) twice across the two buffered rows. The storage
+    // primitive itself errors on a second delete (MissingEdge); the operator must swallow exactly
+    // that case to match real Cypher's idempotent-delete semantics.
+    with_db("delete-undirected-dup", |db, _s| {
+        run_write(
+            db,
+            "CREATE (a:Person {name: 'A'})-[:KNOWS]->(b:Person {name: 'B'})",
+        );
+        run_write(db, "MATCH (a)-[r:KNOWS]-(b) DELETE r");
+        let edges = run(db, "MATCH ()-[r:KNOWS]-() RETURN r");
+        assert_eq!(edges.rows.len(), 0);
+    });
+}
+
+// ============================================================================================
+// 4. LIMIT/SKIP regression guard (same double-Eager class as 15a/15b).
+// ============================================================================================
+
+#[test]
+fn delete_with_limit_still_deletes_every_matched_row() {
+    with_db("delete-limit", |db, s| {
+        let w = db.begin_write().unwrap();
+        for name in ["A", "B", "C"] {
+            w.create_node(vec![s.person], props(&[(s.name, Value::Str(name.into()))]))
+                .unwrap();
+        }
+        w.commit().unwrap();
+
+        let rs = run_write(db, "MATCH (a:Person) DELETE a RETURN 1 LIMIT 1");
+        assert_eq!(rs.rows.len(), 1, "LIMIT still shapes the RETURN to 1 row");
+
+        let remaining = run(db, "MATCH (a:Person) RETURN a");
+        assert_eq!(
+            remaining.rows.len(),
+            0,
+            "all 3 matched rows must have been deleted, regardless of RETURN's LIMIT 1"
+        );
+    });
+}
+
+// ============================================================================================
+// 5. Robustness: a DELETE target that is not an entity.
+// ============================================================================================
+
+#[test]
+fn delete_a_non_entity_target_errors_cleanly() {
+    with_db("delete-non-entity", |db, s| {
+        let w = db.begin_write().unwrap();
+        w.create_node(vec![s.person], props(&[(s.name, Value::Str("A".into()))]))
+            .unwrap();
+        w.commit().unwrap();
+
+        let err = run_write_res(db, "MATCH (a:Person) WITH a.name AS n DELETE n").unwrap_err();
+        assert!(
+            matches!(err, ExecError::Traverse(TraverseError::NotAnEntity(_))),
+            "expected NotAnEntity, got {err:?}"
+        );
+    });
+}
+
+// ============================================================================================
+// 6. Atomicity closeout: a mid-statement failure rolls back everything, DELETE-specific case.
+// ============================================================================================
+
+#[test]
+fn write_stmts_atomic_delete_specific_case() {
+    // Two independent :Person nodes matched in one statement; the first item deletes cleanly, the
+    // second has a dangling edge (no DETACH) and errors. The whole statement -- including the
+    // FIRST item's already-applied deletion -- must roll back; nothing may be durably deleted.
+    with_db("delete-atomic", |db, s| {
+        let w = db.begin_write().unwrap();
+        w.create_node(
+            vec![s.person],
+            props(&[(s.name, Value::Str("Solo".into()))]),
+        )
+        .unwrap();
+        w.commit().unwrap();
+        run_write(
+            db,
+            "CREATE (a:Person {name: 'Linked'})-[:KNOWS]->(b:Person {name: 'B'})",
+        );
+
+        // MATCH order: Solo is matched (and deletable) in the same statement as Linked (which is
+        // NOT detachable -- it still has an edge to b). `Linked` sorts before `Solo` alphabetically
+        // is irrelevant; the point is one row succeeds internally before the failing row is hit.
+        let err = run_write_res(db, "MATCH (a:Person) DELETE a").unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::Traverse(TraverseError::NodeHasEdges(_))
+        ));
+
+        // Nothing must have been deleted -- not even Solo, whose own deletion had no dangling-edge
+        // problem and would have succeeded as an isolated statement.
+        let rs = run(db, "MATCH (a:Person) RETURN a.name");
+        assert_eq!(
+            strings(&rs, 0),
+            vec!["B".to_string(), "Linked".to_string(), "Solo".to_string()],
+            "the whole statement must roll back, including Solo's otherwise-valid deletion"
+        );
+    });
+}
+
+// ============================================================================================
+// 7. Write caps: WriteLimits are enforced end-to-end through the query layer, not just storage.
+// ============================================================================================
+
+#[test]
+fn write_statement_limits_max_write_mutations() {
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("write-limits-mutations").unwrap(),
+    );
+    // Generous enough that schema()'s own setup (a couple of intern calls, a handful of mutations)
+    // fits comfortably, but far below what a 10-node CREATE batch costs -- so the cap trips inside
+    // the statement under test, never during fixture setup.
+    let limits = WriteLimits {
+        max_write_mutations: 20,
+        ..Default::default()
+    };
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        Database::create_with_limits(path, limits)
+    })
+    .unwrap();
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let s = schema(db);
+
+    let batch: String = (0..10)
+        .map(|i| format!("CREATE (:Person {{name: 'P{i}'}}) "))
+        .collect();
+    let err = run_write_res(db, &batch).unwrap_err();
+    // Strict on purpose (not `|| ExecError::Storage(_)`): every Coordinator cap breach must surface
+    // through the structured `TraverseError::WriteTooLarge`, via `map_write_error` -- a looser
+    // assertion here is exactly what let the interning-path gap (fixed below) go undetected.
+    assert!(
+        matches!(err, ExecError::Traverse(TraverseError::WriteTooLarge(_))),
+        "expected a structured WriteTooLarge error, got {err:?}"
+    );
+
+    let rs = run(db, "MATCH (a:Person) RETURN a");
+    assert_eq!(
+        rs.rows.len(),
+        0,
+        "a capped-out statement must commit nothing"
+    );
+    let _ = s;
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
+#[test]
+fn write_statement_limits_max_detach_relationships() {
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("write-limits-detach").unwrap(),
+    );
+    let limits = WriteLimits {
+        max_detach_relationships: 2,
+        ..Default::default()
+    };
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        Database::create_with_limits(path, limits)
+    })
+    .unwrap();
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let _s = schema(db);
+
+    run_write(
+        db,
+        "CREATE (a:Person {name: 'Hub'}), (b1:Person {name: 'B1'}), (b2:Person {name: 'B2'}), \
+         (b3:Person {name: 'B3'}), (a)-[:KNOWS]->(b1), (a)-[:KNOWS]->(b2), (a)-[:KNOWS]->(b3)",
+    );
+
+    // Hub has 3 distinct relationships, over the cap of 2 -- DETACH DELETE must refuse cleanly
+    // (preflighted, before any mutation) rather than partially detaching.
+    let err = run_write_res(db, "MATCH (a:Person {name: 'Hub'}) DETACH DELETE a").unwrap_err();
+    // Strict on purpose (not `|| ExecError::Storage(_)`): every Coordinator cap breach must surface
+    // through the structured `TraverseError::WriteTooLarge`, via `map_write_error` -- a looser
+    // assertion here is exactly what let the interning-path gap (fixed below) go undetected.
+    assert!(
+        matches!(err, ExecError::Traverse(TraverseError::WriteTooLarge(_))),
+        "expected a structured WriteTooLarge error, got {err:?}"
+    );
+
+    let rs = run(db, "MATCH (a:Person {name: 'Hub'}) RETURN a");
+    assert_eq!(
+        rs.rows.len(),
+        1,
+        "Hub must still exist -- the detach never ran"
+    );
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
+#[test]
+fn write_statement_limits_trip_cleanly_during_name_interning() {
+    // Review-caught: `resolve_label`/`resolve_rel_type`/`resolve_prop_key` intern via the SAME
+    // WriteTxn (execution-time interning), and interning is itself a chargeable mutation the
+    // Coordinator can refuse over-cap -- but a bare `?` on `StorageError` converts through
+    // `ExecError`'s generic `#[from]` impl, not through `map_write_error`, so a cap breach that
+    // happens to land on an intern call (rather than a later create_node/create_edge) used to
+    // surface as the untyped `ExecError::Storage` while every OTHER cap breach surfaces the
+    // structured `ExecError::Traverse(TraverseError::WriteTooLarge(_))`. A single never-before-seen
+    // label costs 2 mutations to intern (LABEL_FWD + LABEL_REV) -- comfortably over a cap of 1, and
+    // interning happens at COMPILE time (before `create_node` is ever called), so this cap breach
+    // is guaranteed to originate from the interning path, not a later Coordinator call.
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("write-limits-interning").unwrap(),
+    );
+    let limits = WriteLimits {
+        max_write_mutations: 1,
+        ..Default::default()
+    };
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        Database::create_with_limits(path, limits)
+    })
+    .unwrap();
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+
+    let err = run_write_res(db, "CREATE (:NeverSeenGhostLabel)").unwrap_err();
+    assert!(
+        matches!(err, ExecError::Traverse(TraverseError::WriteTooLarge(_))),
+        "expected a structured WriteTooLarge error from the interning path, got {err:?}"
+    );
+
+    let rs = run(db, "MATCH (n:NeverSeenGhostLabel) RETURN n");
+    assert_eq!(
+        rs.rows.len(),
+        0,
+        "a capped-out statement must commit nothing"
+    );
+    drop(borrowed);
+    owned.close().unwrap();
+}

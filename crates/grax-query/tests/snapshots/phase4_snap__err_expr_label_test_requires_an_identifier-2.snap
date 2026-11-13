@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 376
+expression: err.to_string()
+---
+expected an identifier but found Int(1) at 2..3

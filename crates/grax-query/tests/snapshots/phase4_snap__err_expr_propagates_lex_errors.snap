@@ -1,0 +1,13 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 310
+expression: err
+---
+Lex(
+    UnterminatedString {
+        span: Span {
+            start: 0,
+            end: 13,
+        },
+    },
+)

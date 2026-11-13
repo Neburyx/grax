@@ -1,0 +1,5 @@
+---
+source: crates/grax-query/tests/phase4_bind.rs
+expression: err.to_string()
+---
+undefined variable 'b' at 24..29

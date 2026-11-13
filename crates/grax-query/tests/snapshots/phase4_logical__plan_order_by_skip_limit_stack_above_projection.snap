@@ -1,0 +1,139 @@
+---
+source: crates/grax-query/tests/phase4_logical.rs
+expression: plan
+---
+LogicalParsedStatement {
+    modifier: None,
+    statement: Query(
+        LogicalQuery {
+            segments: [
+                Limit {
+                    input: Skip {
+                        input: OrderBy {
+                            input: Projection {
+                                input: PatternScan(
+                                    PatternGraphPlan {
+                                        scans: [
+                                            LogicalScan {
+                                                slot: Slot(
+                                                    0,
+                                                ),
+                                                labels: [
+                                                    Known(
+                                                        LabelId(1),
+                                                    ),
+                                                ],
+                                                prop_filters: [],
+                                                pushed_where: [],
+                                                span: Span {
+                                                    start: 6,
+                                                    end: 16,
+                                                },
+                                            },
+                                        ],
+                                        relationships: [],
+                                        order: [],
+                                        driving: None,
+                                        selection: NotRun,
+                                    },
+                                ),
+                                items: [
+                                    ReturnItem {
+                                        expr: Expr {
+                                            kind: Variable(
+                                                "a",
+                                            ),
+                                            span: Span {
+                                                start: 24,
+                                                end: 25,
+                                            },
+                                        },
+                                        alias: None,
+                                        span: Span {
+                                            start: 24,
+                                            end: 25,
+                                        },
+                                    },
+                                ],
+                                distinct: false,
+                                span: Span {
+                                    start: 17,
+                                    end: 55,
+                                },
+                            },
+                            items: [
+                                OrderItem {
+                                    expr: Expr {
+                                        kind: PropertyAccess(
+                                            Expr {
+                                                kind: Variable(
+                                                    "a",
+                                                ),
+                                                span: Span {
+                                                    start: 35,
+                                                    end: 36,
+                                                },
+                                            },
+                                            "age",
+                                        ),
+                                        span: Span {
+                                            start: 35,
+                                            end: 40,
+                                        },
+                                    },
+                                    descending: false,
+                                    span: Span {
+                                        start: 35,
+                                        end: 40,
+                                    },
+                                },
+                            ],
+                            span: Span {
+                                start: 17,
+                                end: 55,
+                            },
+                        },
+                        expr: Expr {
+                            kind: Literal(
+                                Int(
+                                    1,
+                                ),
+                            ),
+                            span: Span {
+                                start: 46,
+                                end: 47,
+                            },
+                        },
+                        span: Span {
+                            start: 46,
+                            end: 47,
+                        },
+                    },
+                    expr: Expr {
+                        kind: Literal(
+                            Int(
+                                5,
+                            ),
+                        ),
+                        span: Span {
+                            start: 54,
+                            end: 55,
+                        },
+                    },
+                    span: Span {
+                        start: 54,
+                        end: 55,
+                    },
+                },
+            ],
+            span: Span {
+                start: 0,
+                end: 55,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 55,
+    },
+}

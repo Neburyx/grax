@@ -1,0 +1,24 @@
+[package]
+name = "grax-query-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+grax-query = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "parser"
+path = "fuzz_targets/parser.rs"
+test = false
+doc = false
+bench = false
+
+# Deliberately its own workspace (cargo-fuzz convention): fuzz targets need nightly + libFuzzer
+# sanitizer instrumentation, which must never leak into the main workspace's stable-toolchain
+# `cargo build/test --workspace`.
+[workspace]

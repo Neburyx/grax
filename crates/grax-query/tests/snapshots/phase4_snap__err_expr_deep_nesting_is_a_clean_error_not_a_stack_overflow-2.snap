@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 329
+expression: err.to_string()
+---
+expression nesting exceeds the 64 depth limit at 64..65

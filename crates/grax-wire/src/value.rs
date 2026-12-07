@@ -107,7 +107,9 @@ impl Serialize for Native<'_> {
 }
 
 /// Decodes a cell under the full cell grammar and limits, then refuses any non-native part.
-/// Like `WireCell`, it captures its own span once and requires serde_json's own `Deserializer`.
+/// Like `WireCell`, it captures its own span once, so it cannot sit under a buffering serde
+/// construct (`#[serde(tag = ...)]`, `untagged` or `flatten`), which routes through serde's
+/// `Content` and cannot supply a raw span.
 impl<'de> Deserialize<'de> for WireValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let span = Box::<RawValue>::deserialize(deserializer)?;

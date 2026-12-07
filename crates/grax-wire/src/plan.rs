@@ -78,7 +78,8 @@ fn validate_node(node: &WirePlanNode, depth: usize) -> Result<(), WireError> {
 
 /// Captures the document's span once; every node level borrows its children from it, so no parse
 /// recurses into a child and serde_json's recursion limit never sees the plan depth.
-/// Requires serde_json's own `Deserializer`, as `WireCell` does.
+/// As with `WireCell`, it cannot sit under a buffering serde construct (`#[serde(tag = ...)]`,
+/// `untagged` or `flatten`), which routes through serde's `Content` and cannot supply a raw span.
 impl<'de> Deserialize<'de> for WirePlanDocument {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let span = Box::<RawValue>::deserialize(deserializer)?;

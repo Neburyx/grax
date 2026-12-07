@@ -5,8 +5,11 @@ use serde::Serialize;
 
 use crate::WireError;
 
+/// The marker for a value outside the native value model.
+const NATIVE_VIOLATION_MSG: &str = "grax-wire: native value violation";
+
 /// serde errors carry only a message, so each typed error crosses serde as a fixed marker.
-const MARKERS: [(&str, WireError); 9] = [
+const MARKERS: [(&str, WireError); 10] = [
     ("grax-wire: duplicate key", WireError::DuplicateKey),
     ("grax-wire: invalid envelope", WireError::InvalidEnvelope),
     ("grax-wire: unknown tag", WireError::UnknownTag),
@@ -22,6 +25,7 @@ const MARKERS: [(&str, WireError); 9] = [
     ("grax-wire: invalid entity", WireError::InvalidEntity),
     ("grax-wire: nesting too deep", WireError::NestingTooDeep),
     ("grax-wire: value too large", WireError::ValueTooLarge),
+    (NATIVE_VIOLATION_MSG, WireError::UnsupportedValue),
 ];
 
 /// Encodes `value` as canonical JSON.

@@ -18,7 +18,7 @@ use crate::WireError;
 const TAG_KEY: &str = "$grax";
 const PAYLOAD_KEY: &str = "v";
 /// A user map with a key starting with this prefix must travel inside the `map` escape.
-const RESERVED_PREFIX: &str = "$grax";
+pub(crate) const RESERVED_PREFIX: &str = "$grax";
 /// 2^53 − 1: the largest integer magnitude a JSON number carries exactly in JavaScript.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
@@ -140,7 +140,7 @@ impl WireCell {
 }
 
 /// The depth of a child of a cell at `depth`; callers take it before visiting the child.
-fn deeper(depth: usize) -> Result<usize, WireError> {
+pub(crate) fn deeper(depth: usize) -> Result<usize, WireError> {
     if depth < MAX_NESTING_DEPTH {
         Ok(depth + 1)
     } else {
@@ -161,7 +161,7 @@ fn check_path(path: &WirePath) -> Result<(), WireError> {
 impl Serialize for WireCell {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.validate()
-            .and_then(|()| check_encoded_size(self))
+            .and_then(|()| check_encoded_size(&Canonical(self)))
             .map_err(|e| ser::Error::custom(serde_message(e)))?;
         Canonical(self).serialize(serializer)
     }
@@ -185,10 +185,10 @@ impl io::Write for ByteBudget {
     }
 }
 
-/// Requires a validated cell, so the measuring encode's recursion is depth-bounded.
-fn check_encoded_size(cell: &WireCell) -> Result<(), WireError> {
-    // The canonical encoding has only string keys, so the budget is its one way to fail.
-    serde_json::to_writer(ByteBudget(0), &Canonical(cell)).map_err(|_| WireError::ValueTooLarge)
+/// Requires an encoding whose depth is already validated, so the measuring recursion is bounded.
+pub(crate) fn check_encoded_size(encoding: &impl Serialize) -> Result<(), WireError> {
+    // Cell and value encodings have only string keys, so the budget is their one way to fail.
+    serde_json::to_writer(ByteBudget(0), encoding).map_err(|_| WireError::ValueTooLarge)
 }
 
 /// A cell already checked by its top-level [`WireCell`] serialization.
@@ -285,7 +285,7 @@ fn envelope<S: Serializer, T: Serialize + ?Sized>(
     map.end()
 }
 
-fn exceptional_float(f: f64) -> Option<&'static str> {
+pub(crate) fn exceptional_float(f: f64) -> Option<&'static str> {
     if f.is_nan() {
         Some(NAN)
     } else if f == f64::INFINITY {
@@ -299,13 +299,13 @@ fn exceptional_float(f: f64) -> Option<&'static str> {
     }
 }
 
-fn is_js_safe(n: i64) -> bool {
+pub(crate) fn is_js_safe(n: i64) -> bool {
     n.unsigned_abs() <= MAX_SAFE_INTEGER
 }
 
 /// One JSON level. Containers hold their children as raw spans borrowed from the parsed text, so
 /// a parse never recurses into a child and serde_json's recursion limit never sees the cell depth.
-enum RawJson<'a> {
+pub(crate) enum RawJson<'a> {
     Null,
     Bool(bool),
     Integer(i128),
@@ -384,7 +384,7 @@ impl<'de> Deserialize<'de> for WireCell {
     }
 }
 
-fn decode_root(text: &str) -> Result<WireCell, WireError> {
+pub(crate) fn decode_root(text: &str) -> Result<WireCell, WireError> {
     // Raw-span preflight: every nested span lies inside this one, and nothing is parsed or
     // allocated from it yet.
     if text.len() > MAX_VALUE_BYTES {
@@ -393,7 +393,7 @@ fn decode_root(text: &str) -> Result<WireCell, WireError> {
     decode_cell(text, 0)
 }
 
-fn parse_level(text: &str) -> Result<RawJson<'_>, WireError> {
+pub(crate) fn parse_level(text: &str) -> Result<RawJson<'_>, WireError> {
     serde_json::from_str(text).map_err(wire_error)
 }
 

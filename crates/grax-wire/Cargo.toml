@@ -4,4 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Grax wire format codec (placeholder stub)."
+description = "Grax wire format: JSON and protobuf DTOs, codec and fixtures for the Grax query protocol."
+
+[dev-dependencies]
+syn.workspace = true

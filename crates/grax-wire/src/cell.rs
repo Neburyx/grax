@@ -376,7 +376,10 @@ impl<'de> Visitor<'de> for RawJsonVisitor {
 
 /// Every caller, `from_json::<WireCell>` included, enters here: the cell's own span is captured
 /// once as an owned `RawValue`, and every deeper level borrows from it.
-/// Requires serde_json's own `Deserializer` (not `from_value`, nor a buffering construct).
+/// Any serde_json deserializer that can hand over a raw span works (`from_str`, `from_slice`,
+/// `from_reader` and `from_value` all do). Buffering serde constructs cannot: an internally tagged
+/// enum (`#[serde(tag = ...)]`), `untagged` or `flatten` routes through serde's `Content`, which
+/// cannot supply a raw span, so `WireCell` must never sit under one.
 impl<'de> Deserialize<'de> for WireCell {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let span = Box::<RawValue>::deserialize(deserializer)?;

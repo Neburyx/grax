@@ -10,8 +10,11 @@ use grax_core::{DatabaseId, EdgeId, NodeId};
 
 use crate::cell::deeper;
 use crate::{
-    WireCell, WireEdge, WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode,
-    WireIndexJobState, WireNode, WirePath, WireQueryHandle, MAX_VALUE_BYTES,
+    WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
+    WireCapabilityId, WireCapabilityMetadata, WireCell, WireControlMetadata, WireEdge,
+    WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireHealthResponse,
+    WireIndexJobState, WireNode, WirePath, WireQueryHandle, WireSchemaResponse, WireServiceState,
+    WireVersion, MAX_CAPABILITY_ENTRIES, MAX_VALUE_BYTES,
 };
 
 /// A statement-execution request (server-streaming `Run`).
@@ -892,4 +895,230 @@ fn database_id(bytes: &[u8]) -> Result<DatabaseId, WireError> {
     <[u8; 16]>::try_from(bytes)
         .map(|bytes| DatabaseId(u128::from_be_bytes(bytes)))
         .map_err(|_| WireError::InvalidEntity)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Admin and control conversions (stamped on encode, version checked first on decode; U-49)
+// ---------------------------------------------------------------------------------------------
+
+/// The protobuf schema response, stamped `CURRENT`.
+pub fn wire_schema_to_proto(schema: &WireSchemaResponse) -> SchemaResponse {
+    SchemaResponse {
+        format_version: WireVersion::CURRENT.0,
+        labels: schema.labels.clone(),
+        relationship_types: schema.relationship_types.clone(),
+        property_keys: schema.property_keys.clone(),
+    }
+}
+
+/// The protobuf health response; it and its advertisement are stamped `CURRENT`.
+pub fn wire_health_to_proto(health: &WireHealthResponse) -> HealthResponse {
+    HealthResponse {
+        format_version: WireVersion::CURRENT.0,
+        state: wire_service_state_to_proto(health.state) as i32,
+        active_reads: health.active_reads,
+        active_writes: health.active_writes,
+        read_queue_depth: health.read_queue_depth,
+        reserved_bytes: health.reserved_bytes,
+        scheduler_id: health.scheduler_id,
+        config_fingerprint: health.config_fingerprint,
+        capabilities: Some(wire_capability_advertisement_to_proto(&health.capabilities)),
+    }
+}
+
+/// A health response. Unlike JSON's absent member, protobuf `capabilities` is required
+/// (`grax.proto:156`, U-47); it is decoded before `state`, as `decode_health_response` does.
+pub fn proto_health_to_wire(health: &HealthResponse) -> Result<WireHealthResponse, WireError> {
+    check_version(health.format_version)?;
+    let capabilities = proto_to_capability_advertisement(
+        health
+            .capabilities
+            .as_ref()
+            .ok_or(WireError::InvalidEnvelope)?,
+    )?;
+    Ok(WireHealthResponse {
+        format_version: WireVersion::CURRENT,
+        state: proto_service_state_to_wire(health.state)?,
+        active_reads: health.active_reads,
+        active_writes: health.active_writes,
+        read_queue_depth: health.read_queue_depth,
+        reserved_bytes: health.reserved_bytes,
+        scheduler_id: health.scheduler_id,
+        config_fingerprint: health.config_fingerprint,
+        capabilities,
+    })
+}
+
+/// The protobuf advertisement, stamped `CURRENT`, entries and metadata in ascending order.
+pub fn wire_capability_advertisement_to_proto(
+    advertisement: &WireCapabilityAdvertisement,
+) -> CapabilityAdvertisement {
+    CapabilityAdvertisement {
+        format_version: WireVersion::CURRENT.0,
+        entries: advertisement
+            .entries()
+            .iter()
+            .map(|entry| CapabilityEntry {
+                id: Some(CapabilityId {
+                    value: entry.id.as_str().to_owned(),
+                }),
+                metadata: Some(CapabilityMetadata {
+                    reserved: entry
+                        .metadata
+                        .reserved()
+                        .iter()
+                        .map(|(key, value)| CapabilityMetadataEntry {
+                            key: key.clone(),
+                            value: value.clone(),
+                        })
+                        .collect(),
+                }),
+            })
+            .collect(),
+    }
+}
+
+/// An advertisement under the strict JSON rules (U-39): version first, the count bound before any
+/// entry, and ids strictly ascending (unsorted or repeated ids are refused, never sorted).
+pub fn proto_to_capability_advertisement(
+    advertisement: &CapabilityAdvertisement,
+) -> Result<WireCapabilityAdvertisement, WireError> {
+    check_version(advertisement.format_version)?;
+    if advertisement.entries.len() > MAX_CAPABILITY_ENTRIES {
+        return Err(WireError::InvalidMetadata);
+    }
+    let entries = advertisement
+        .entries
+        .iter()
+        .map(capability_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    if entries.windows(2).any(|pair| pair[0].id >= pair[1].id) {
+        return Err(WireError::InvalidMetadata);
+    }
+    WireCapabilityAdvertisement::new(entries)
+}
+
+/// An owner cancellation: version, then a canonical handle (absent is `InvalidQueryHandle`), then
+/// the control metadata (absent is empty, U-51).
+pub fn proto_to_cancel_request(request: &CancelRequest) -> Result<WireCancelRequest, WireError> {
+    check_version(request.format_version)?;
+    let handle = proto_query_handle_to_wire(
+        request
+            .handle
+            .as_ref()
+            .ok_or(WireError::InvalidQueryHandle)?,
+    )?;
+    let control = match &request.control {
+        Some(control) => WireControlMetadata::new(reserved_map(
+            control
+                .reserved
+                .iter()
+                .map(|entry| (&entry.key, &entry.value)),
+        )?)?,
+        None => WireControlMetadata::default(),
+    };
+    Ok(WireCancelRequest {
+        format_version: WireVersion::CURRENT,
+        handle,
+        control,
+    })
+}
+
+/// A cancel acknowledgement; only its version is checked.
+pub fn proto_to_cancel_response(
+    response: &CancelResponse,
+) -> Result<WireCancelResponse, WireError> {
+    check_version(response.format_version)?;
+    Ok(WireCancelResponse {
+        format_version: WireVersion::CURRENT,
+    })
+}
+
+/// The protobuf cancel request with its held version (consumers send unsupported ones on purpose);
+/// `control` is always emitted (U-51).
+pub fn wire_cancel_request_to_proto(request: &WireCancelRequest) -> CancelRequest {
+    CancelRequest {
+        format_version: request.format_version.0,
+        handle: Some(wire_query_handle_to_proto(&request.handle)),
+        control: Some(ControlMetadata {
+            reserved: request
+                .control
+                .reserved()
+                .iter()
+                .map(|(key, value)| ControlMetadataEntry {
+                    key: key.clone(),
+                    value: value.clone(),
+                })
+                .collect(),
+        }),
+    }
+}
+
+/// The protobuf cancel acknowledgement, stamped `CURRENT`.
+pub fn wire_cancel_response_to_proto(_response: &WireCancelResponse) -> CancelResponse {
+    CancelResponse {
+        format_version: WireVersion::CURRENT.0,
+    }
+}
+
+fn check_version(version: u32) -> Result<(), WireError> {
+    if WireVersion(version) == WireVersion::CURRENT {
+        Ok(())
+    } else {
+        Err(WireError::UnsupportedVersion)
+    }
+}
+
+/// Wildcard-free, so a new wire state fails to compile here (W3 holistic N1).
+fn wire_service_state_to_proto(state: WireServiceState) -> ServiceState {
+    match state {
+        WireServiceState::Running => ServiceState::Running,
+        WireServiceState::Draining => ServiceState::Draining,
+        WireServiceState::Stopping => ServiceState::Stopping,
+        WireServiceState::Stopped => ServiceState::Stopped,
+        WireServiceState::Failed => ServiceState::Failed,
+    }
+}
+
+/// Wildcard-free, so a new protobuf state fails to compile here (W3 holistic N1); `Unspecified`
+/// and unknown discriminants are rejected, never defaulted.
+fn proto_service_state_to_wire(state: i32) -> Result<WireServiceState, WireError> {
+    match ServiceState::try_from(state).map_err(|_| WireError::UnknownEnum)? {
+        ServiceState::Unspecified => Err(WireError::UnknownEnum),
+        ServiceState::Running => Ok(WireServiceState::Running),
+        ServiceState::Draining => Ok(WireServiceState::Draining),
+        ServiceState::Stopping => Ok(WireServiceState::Stopping),
+        ServiceState::Stopped => Ok(WireServiceState::Stopped),
+        ServiceState::Failed => Ok(WireServiceState::Failed),
+    }
+}
+
+/// `id` and `metadata` are required sub-messages (U-45); the id grammar is checked before the
+/// metadata, as in the JSON entry decode.
+fn capability_entry(entry: &CapabilityEntry) -> Result<WireCapabilityEntry, WireError> {
+    let id = WireCapabilityId::parse(&entry.id.as_ref().ok_or(WireError::InvalidEnvelope)?.value)?;
+    let metadata = entry.metadata.as_ref().ok_or(WireError::InvalidEnvelope)?;
+    Ok(WireCapabilityEntry {
+        id,
+        metadata: WireCapabilityMetadata::new(reserved_map(
+            metadata
+                .reserved
+                .iter()
+                .map(|entry| (&entry.key, &entry.value)),
+        )?)?,
+    })
+}
+
+/// Metadata entries in any order (U-50); a repeated key is `DuplicateKey`. The caller's
+/// constructor applies the bounds.
+fn reserved_map<'a>(
+    pairs: impl Iterator<Item = (&'a String, &'a String)>,
+) -> Result<BTreeMap<String, String>, WireError> {
+    let mut map = BTreeMap::new();
+    for (key, value) in pairs {
+        if map.insert(key.clone(), value.clone()).is_some() {
+            return Err(WireError::DuplicateKey);
+        }
+    }
+    Ok(map)
 }

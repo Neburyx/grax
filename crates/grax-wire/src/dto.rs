@@ -171,6 +171,11 @@ impl WireControlMetadata {
         check_reserved(&reserved)?;
         Ok(Self { reserved })
     }
+
+    /// The bounded entries, read by the protobuf cancel encoder (U-27).
+    pub(crate) fn reserved(&self) -> &BTreeMap<String, String> {
+        &self.reserved
+    }
 }
 
 /// Decoded level by level so a repeated key is `DuplicateKey` and serde's array form is refused;

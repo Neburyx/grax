@@ -17,7 +17,9 @@ pub use codec::{
     decode_cancel_request, decode_error_response, decode_request, decode_response,
     decode_terminal_envelope, from_json, to_json, MIN_RESPONSE_BYTES,
 };
-pub use convert::{convert_value, convert_wire_params, EntityNameResolver};
+pub use convert::{
+    convert_failure, convert_outcome, convert_value, convert_wire_params, EntityNameResolver,
+};
 pub use dto::{
     WireCancelRequest, WireCancelResponse, WireControlMetadata, WireEffectiveDeadline,
     WireErrorResponse, WireExecutionMode, WireFramingPreference, WireIndexJobState,

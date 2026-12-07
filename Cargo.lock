@@ -751,6 +751,11 @@ dependencies = [
 [[package]]
 name = "grax-topology"
 version = "0.1.0"
+dependencies = [
+ "grax-core",
+ "grax-storage",
+ "thiserror",
+]
 
 [[package]]
 name = "grax-traverse"

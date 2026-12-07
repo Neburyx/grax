@@ -6,5 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Grax wire format: JSON and protobuf DTOs, codec and fixtures for the Grax query protocol."
 
+[dependencies]
+grax-core.workspace = true
+serde.workspace = true
+
 [dev-dependencies]
+serde_json.workspace = true
 syn.workspace = true

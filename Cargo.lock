@@ -765,6 +765,9 @@ version = "0.1.0"
 name = "grax-wire"
 version = "0.1.0"
 dependencies = [
+ "grax-core",
+ "serde",
+ "serde_json",
  "syn 2.0.119",
 ]
 

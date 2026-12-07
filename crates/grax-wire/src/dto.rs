@@ -1,5 +1,5 @@
-//! Query-path DTOs: the request, its handle and control fields, cancellation and the error
-//! response.
+//! Query-path DTOs: the request, its handle and control fields, cancellation, the error response,
+//! the terminal envelope and the NDJSON records.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -7,11 +7,12 @@ use std::fmt;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 use crate::cell::{parse_level, RawJson};
-use crate::codec::{serde_message, wire_error};
+use crate::codec::{decode_ndjson_record, serde_message, wire_error};
 use crate::{
     WireCell, WireError, WireErrorCode, WirePlanDocument, WireVersion,
     MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
@@ -238,4 +239,117 @@ pub struct WireErrorResponse {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial_plan: Option<WirePlanDocument>,
+}
+
+/// The admitted terminal of a query: the buffered failure body and the last NDJSON record. Always
+/// encodes `CURRENT`; [`crate::decode_terminal_envelope`] is the strict decoder.
+// No `deny_unknown_fields`: the NDJSON terminal record carries a leading `kind` that the strict
+// decoder admits and this derived decode must skip.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTerminalEnvelope {
+    #[serde(serialize_with = "stamp_current")]
+    pub format_version: WireVersion,
+    pub handle: Option<WireQueryHandle>,
+    pub effective_deadline: Option<WireEffectiveDeadline>,
+    pub body: WireTerminalBody,
+}
+
+/// The `tag` derive is safe here only because no variant holds a cell or plan; the strict decoder
+/// checks every object level and the `kind` before this derive sees the text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WireTerminalBody {
+    Clean {
+        stats: WireTerminalStats,
+    },
+    Error {
+        code: WireErrorCode,
+        message: String,
+    },
+    Reason {
+        reason: WireTerminalReason,
+        stats: WireTerminalStats,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireTerminalReason {
+    Deadline,
+    Cancelled,
+    Disconnect,
+    AdministrativeTermination,
+    CommitCritical,
+}
+
+/// Rows delivered before the terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireTerminalStats {
+    pub rows_returned: u64,
+}
+
+/// The deadline policy snapshotted at admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireEffectiveDeadline {
+    pub timeout_ms: u64,
+    pub clamped: bool,
+}
+
+/// One NDJSON line: a header, zero or more rows, then a terminal. Encodes with `kind` first.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WireNdjsonRecord {
+    Header(WireNdjsonHeader),
+    Row(WireNdjsonRow),
+    Terminal(WireTerminalEnvelope),
+}
+
+/// Always encodes `CURRENT`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireNdjsonHeader {
+    #[serde(serialize_with = "stamp_current")]
+    pub format_version: WireVersion,
+    pub columns: Vec<String>,
+}
+
+/// Unversioned: only the header and terminal carry `format_version`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireNdjsonRow {
+    pub values: Vec<WireCell>,
+}
+
+/// Written by hand because a row holds cells, which must never sit under a buffering `tag`.
+impl Serialize for WireNdjsonRecord {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        match self {
+            Self::Header(header) => {
+                map.serialize_entry("kind", "header")?;
+                map.serialize_entry("format_version", &WireVersion::CURRENT)?;
+                map.serialize_entry("columns", &header.columns)?;
+            }
+            Self::Row(row) => {
+                map.serialize_entry("kind", "row")?;
+                map.serialize_entry("values", &row.values)?;
+            }
+            Self::Terminal(terminal) => {
+                map.serialize_entry("kind", "terminal")?;
+                map.serialize_entry("format_version", &WireVersion::CURRENT)?;
+                map.serialize_entry("handle", &terminal.handle)?;
+                map.serialize_entry("effective_deadline", &terminal.effective_deadline)?;
+                map.serialize_entry("body", &terminal.body)?;
+            }
+        }
+        map.end()
+    }
+}
+
+/// The record span is the one copy ahead of the cell size preflight; row cells decode from
+/// borrowed sub-spans of it.
+impl<'de> Deserialize<'de> for WireNdjsonRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let span = Box::<RawValue>::deserialize(deserializer)?;
+        decode_ndjson_record(span.get()).map_err(|e| de::Error::custom(serde_message(e)))
+    }
 }

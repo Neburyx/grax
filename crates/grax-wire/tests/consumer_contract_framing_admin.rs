@@ -1,30 +1,35 @@
-//! Criterion 1-i (story W3-4a, the E3 split of W3-4): every consumer call shape and member use of
-//! the W3 framing surface (inventory §1e) and of the admin and schema documents (inventory §1f
-//! "Index admin types", `WireSchemaResponse` and their four decoders). Story W3-4b appends the
-//! health and capability half of §1f to this file.
+//! Criterion 1 (story W3-4, split by E3): every consumer call shape and member use of the W3
+//! framing surface (inventory §1e) and of the admin, schema, health and capability documents
+//! (inventory §1f). W3-4a wrote the framing, admin and schema sections; W3-4b the capability and
+//! health sections.
 //!
 //! Each block cites the consumer line it mirrors (grax-server unless marked grax-cli; grax-server's
 //! `src/phase5_gate.rs` and `tests/phase5_gate.rs` are distinct files). A missing member, field,
 //! variant, derive or signature is a compile error here, before the consumers themselves can build.
-//! Behaviour is proven by `bounded_framing` and `admin_documents`; the assertions here only keep
-//! each shape exercised.
+//! Behaviour is proven by `bounded_framing`, `admin_documents` and `health_capabilities`; the
+//! assertions here only keep each shape exercised.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use grax_core::{
-    DatabaseId, ErrorCode, IndexJobState, LabelId, NodeId, NodeSnapshot, PropKeyId, PropMap,
-    RelTypeId, ResultCell, Value,
+    CapabilityEntry, CapabilityId, CapabilityMetadata,
+    CapabilitySnapshot as CoreCapabilitySnapshot, DatabaseId, ErrorCode, IndexJobState, LabelId,
+    NodeId, NodeSnapshot, PropKeyId, PropMap, RelTypeId, ResultCell, Value,
 };
 use grax_wire::{
-    convert_value, decode_index_ddl_request, decode_index_job, decode_index_list, decode_response,
-    decode_schema_response, encode_buffered_json, encode_buffered_json_value, encode_ndjson_record,
-    encode_ndjson_record_capped, to_json, BufferedRowsWriter, EntityNameResolver, WireCell,
-    WireEffectiveDeadline, WireError, WireFramingPreference, WireIndexDdlRequest,
-    WireIndexDescriptor, WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState,
-    WireJobKind, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireResponse,
-    WireResponseBody, WireSchemaResponse, WireStats, WireTerminalBody, WireTerminalEnvelope,
-    WireTerminalReason, WireTerminalStats, WireVersion, MAX_NESTING_DEPTH, MIN_RESPONSE_BYTES,
-    WIRE_VERSION,
+    convert_value, decode_health_response, decode_index_ddl_request, decode_index_job,
+    decode_index_list, decode_response, decode_schema_response, encode_buffered_json,
+    encode_buffered_json_value, encode_ndjson_record, encode_ndjson_record_capped, from_json,
+    to_json, BufferedRowsWriter, EntityNameResolver, WireCapabilityAdvertisement,
+    WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata, WireCell, WireEffectiveDeadline,
+    WireError, WireFramingPreference, WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor,
+    WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind, WireNdjsonHeader,
+    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireResponse, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStats, WireTerminalBody, WireTerminalEnvelope,
+    WireTerminalReason, WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES,
+    MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
+    MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH, MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 
 const OVERFLOW: WireError = WireError::ResponseBufferOverflow;
@@ -54,11 +59,13 @@ const AMPLE: AppState = AppState {
 // ---- adapter plumbing (inventory §1e) ------------------------------------------------------
 
 /// `http.rs:757-794`: the adapter's failure surface; wire errors ride tuple-variant constructors
-/// (`.map_err(HttpAdapterError::Encode)`, `admin.rs:107` `.map_err(HttpAdapterError::Decode)`).
+/// (`.map_err(HttpAdapterError::Encode)`, `admin.rs:107` `.map_err(HttpAdapterError::Decode)`), and
+/// a failed capability snapshot keeps only its code (`http.rs:731-733`).
 #[derive(Debug)]
 enum HttpAdapterError {
     Decode(WireError),
     Encode(WireError),
+    Capability(FailureCode),
 }
 
 /// What `json_response` and `ndjson_response_with_status` hand to axum.
@@ -1368,6 +1375,631 @@ fn admin_gate_read_shapes() {
     assert_eq!(schema.property_keys, vec!["name", "age"]);
 }
 
+// ---- capabilities (inventory §1f) ----------------------------------------------------------
+
+/// `capabilities.rs:19-24`.
+const MAX_HEALTH_CAPABILITY_ENTRIES: usize = MAX_CAPABILITY_ENTRIES;
+const MAX_HEALTH_CAPABILITY_ENCODED_BYTES: usize = 32 * 1024;
+const MAX_HEALTH_RESPONSE_ENCODED_BYTES: usize = MAX_HEALTH_CAPABILITY_ENCODED_BYTES + 1024;
+
+/// The S3a baseline, in the `(id, metadata)` table shape of `tests/phase5_gate.rs:143-168`
+/// (`capabilities.rs:26-60` holds the same facts as `CapabilityFact` constants).
+const S3A_FACTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "cap.v2.buffered_terminal",
+        &[("grammar", "terminal-envelope")],
+    ),
+    (
+        "cap.v2.deadline_policy",
+        &[("policy", "server-default-and-maximum")],
+    ),
+    (
+        "cap.v2.owner_cancel",
+        &[("semantics", "owner-effect-idempotent")],
+    ),
+    (
+        "cap.v2.query_handle",
+        &[
+            ("entropy", "128-bit-csprng"),
+            ("producer", "client"),
+            ("server_validation", "canonical-form-only"),
+        ],
+    ),
+    (
+        "cap.v2.streaming_terminal",
+        &[("grammar", "header-rows-terminal")],
+    ),
+    ("cap.v2.wire_format", &[("version", "2")]),
+];
+
+/// `capabilities.rs:62-67`: one borrowed contribution.
+#[derive(Clone, Copy)]
+struct CapabilityFact<'a> {
+    id: &'a str,
+    metadata: &'a [(&'a str, &'a str)],
+}
+
+fn s3a_facts() -> Vec<CapabilityFact<'static>> {
+    S3A_FACTS
+        .iter()
+        .map(|&(id, metadata)| CapabilityFact { id, metadata })
+        .collect()
+}
+
+/// `capabilities.rs:69-78`, `:96-107`: content-free failure codes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FailureCode {
+    InvalidIdentifier,
+    InvalidMetadata,
+    DuplicateIdentifier,
+    ConflictingIdentifier,
+    EntryCountExceeded,
+    EncodedBytesExceeded,
+}
+
+impl FailureCode {
+    fn error_code(self) -> ErrorCode {
+        match self {
+            Self::EncodedBytesExceeded => ErrorCode::ResponseBufferOverflow,
+            Self::InvalidIdentifier
+            | Self::InvalidMetadata
+            | Self::DuplicateIdentifier
+            | Self::ConflictingIdentifier
+            | Self::EntryCountExceeded => ErrorCode::InternalError,
+        }
+    }
+}
+
+/// `capabilities.rs:110-114`: the consumer derives over the advertisement.
+#[derive(Clone, Debug, PartialEq)]
+struct CapabilitySnapshot {
+    advertisement: WireCapabilityAdvertisement,
+}
+
+impl CapabilitySnapshot {
+    /// `capabilities.rs:117-123`.
+    fn from_facts(facts: &[CapabilityFact<'_>]) -> CapabilitySnapshotState {
+        match Self::try_from_facts(facts) {
+            Ok(snapshot) => CapabilitySnapshotState::Ready(snapshot),
+            Err(code) => CapabilitySnapshotState::Failed(code),
+        }
+    }
+
+    /// `capabilities.rs:125-145`.
+    fn try_from_facts(facts: &[CapabilityFact<'_>]) -> Result<Self, FailureCode> {
+        let mut entries = Vec::with_capacity(facts.len());
+        for fact in facts {
+            let id =
+                WireCapabilityId::parse(fact.id).map_err(|_| FailureCode::InvalidIdentifier)?;
+            let mut reserved = BTreeMap::new();
+            for (key, value) in fact.metadata {
+                if reserved
+                    .insert((*key).to_owned(), (*value).to_owned())
+                    .is_some()
+                {
+                    return Err(FailureCode::InvalidMetadata);
+                }
+            }
+            let metadata =
+                WireCapabilityMetadata::new(reserved).map_err(|_| FailureCode::InvalidMetadata)?;
+            entries.push(WireCapabilityEntry { id, metadata });
+        }
+        Self::try_from_entries(entries)
+    }
+
+    /// `capabilities.rs:149-187`: the S3a baseline plus the query-owned grax-core matrix.
+    fn from_production_facts(matrix: &CoreCapabilitySnapshot) -> CapabilitySnapshotState {
+        let baseline = match Self::from_facts(&s3a_facts()) {
+            CapabilitySnapshotState::Ready(snapshot) => snapshot,
+            CapabilitySnapshotState::Failed(code) => return CapabilitySnapshotState::Failed(code),
+        };
+        let mut entries = baseline.advertisement().entries().to_vec();
+        entries.reserve(matrix.entries().len());
+        for entry in matrix.entries() {
+            let id = match WireCapabilityId::parse(entry.id().as_str()) {
+                Ok(id) => id,
+                Err(_) => return CapabilitySnapshotState::Failed(FailureCode::InvalidIdentifier),
+            };
+            let metadata = match WireCapabilityMetadata::new(entry.metadata().entries().clone()) {
+                Ok(metadata) => metadata,
+                Err(_) => return CapabilitySnapshotState::Failed(FailureCode::InvalidMetadata),
+            };
+            entries.push(WireCapabilityEntry { id, metadata });
+        }
+        match Self::try_from_entries(entries) {
+            Ok(snapshot) => CapabilitySnapshotState::Ready(snapshot),
+            Err(code) => CapabilitySnapshotState::Failed(code),
+        }
+    }
+
+    /// `capabilities.rs:189-228`, verbatim except the protobuf length (W4).
+    fn try_from_entries(mut entries: Vec<WireCapabilityEntry>) -> Result<Self, FailureCode> {
+        if entries.len() > MAX_HEALTH_CAPABILITY_ENTRIES {
+            return Err(FailureCode::EntryCountExceeded);
+        }
+
+        entries.sort_by(|left, right| left.id.cmp(&right.id));
+        let mut group_start = 0;
+        while group_start < entries.len() {
+            let mut group_end = group_start + 1;
+            while group_end < entries.len() && entries[group_end].id == entries[group_start].id {
+                group_end += 1;
+            }
+            if group_end - group_start > 1 {
+                let first_metadata = &entries[group_start].metadata;
+                let has_conflict = entries[group_start + 1..group_end]
+                    .iter()
+                    .any(|entry| &entry.metadata != first_metadata);
+                return Err(if has_conflict {
+                    FailureCode::ConflictingIdentifier
+                } else {
+                    FailureCode::DuplicateIdentifier
+                });
+            }
+            group_start = group_end;
+        }
+
+        let advertisement = WireCapabilityAdvertisement::new(entries)
+            .map_err(|_| FailureCode::EntryCountExceeded)?;
+        if encoded_length(&advertisement)? > MAX_HEALTH_CAPABILITY_ENCODED_BYTES {
+            return Err(FailureCode::EncodedBytesExceeded);
+        }
+
+        Ok(Self { advertisement })
+    }
+
+    /// `capabilities.rs:231-233`.
+    fn advertisement(&self) -> &WireCapabilityAdvertisement {
+        &self.advertisement
+    }
+}
+
+/// `capabilities.rs:235-243`, the JSON half.
+fn encoded_length(advertisement: &WireCapabilityAdvertisement) -> Result<usize, FailureCode> {
+    Ok(to_json(advertisement)
+        .map_err(|_| FailureCode::InvalidMetadata)?
+        .len())
+}
+
+/// `capabilities.rs:245-261`.
+#[derive(Clone, Debug, PartialEq)]
+enum CapabilitySnapshotState {
+    Ready(CapabilitySnapshot),
+    Failed(FailureCode),
+}
+
+impl CapabilitySnapshotState {
+    fn advertisement(&self) -> Result<&WireCapabilityAdvertisement, ErrorCode> {
+        match self {
+            Self::Ready(snapshot) => Ok(snapshot.advertisement()),
+            Self::Failed(code) => Err(code.error_code()),
+        }
+    }
+}
+
+/// `capabilities.rs:263-266`: built once and shared behind an `Arc`.
+fn production_capability_snapshot_state(
+    matrix: &CoreCapabilitySnapshot,
+) -> Arc<CapabilitySnapshotState> {
+    Arc::new(CapabilitySnapshot::from_production_facts(matrix))
+}
+
+/// A stand-in for grax-query's `production_capability_matrix()` (a grax-core snapshot).
+fn query_matrix() -> CoreCapabilitySnapshot {
+    let entry = |id: &str, metadata: &[(&str, &str)]| {
+        CapabilityEntry::new(
+            CapabilityId::parse(id).unwrap(),
+            CapabilityMetadata::new(
+                metadata
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+            )
+            .unwrap(),
+        )
+    };
+    CoreCapabilitySnapshot::new(vec![
+        entry(
+            "cap.query.subset",
+            &[("source_shapes", "parameter"), ("status", "supported")],
+        ),
+        entry(
+            "cap.query.limits",
+            &[("max_rows", "100"), ("status", "supported")],
+        ),
+    ])
+    .unwrap()
+}
+
+/// `tests/phase5_gate.rs:142-199`: the baseline and the matrix, sorted, then `new`.
+fn expected_live_capabilities(matrix: &CoreCapabilitySnapshot) -> WireCapabilityAdvertisement {
+    let mut entries = S3A_FACTS
+        .iter()
+        .map(|(id, metadata)| WireCapabilityEntry {
+            id: WireCapabilityId::parse(id).expect("valid baseline capability id"),
+            metadata: WireCapabilityMetadata::new(
+                metadata
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+            )
+            .expect("valid baseline capability metadata"),
+        })
+        .collect::<Vec<_>>();
+    entries.extend(matrix.entries().iter().map(|entry| {
+        WireCapabilityEntry {
+            id: WireCapabilityId::parse(entry.id().as_str())
+                .expect("query capability id fits wire carrier"),
+            metadata: WireCapabilityMetadata::new(entry.metadata().entries().clone())
+                .expect("query capability metadata fits wire carrier"),
+        }
+    }));
+    entries.sort_by(|left, right| left.id.cmp(&right.id));
+
+    WireCapabilityAdvertisement::new(entries).expect("valid baseline capability advertisement")
+}
+
+fn ready(state: CapabilitySnapshotState) -> CapabilitySnapshot {
+    match state {
+        CapabilitySnapshotState::Ready(snapshot) => snapshot,
+        CapabilitySnapshotState::Failed(code) => panic!("unexpected failure: {code:?}"),
+    }
+}
+
+#[test]
+fn capability_snapshot_shapes() {
+    // capabilities.rs:303-320: contribution order does not matter.
+    let alpha = CapabilityFact {
+        id: "cap.alpha",
+        metadata: &[],
+    };
+    let beta = CapabilityFact {
+        id: "cap.beta",
+        metadata: &[("k", "v")],
+    };
+    let forward = ready(CapabilitySnapshot::from_facts(&[alpha, beta]));
+    let reverse = ready(CapabilitySnapshot::from_facts(&[beta, alpha]));
+    assert_eq!(forward, reverse);
+    assert_eq!(
+        forward.advertisement().entries()[0].id.as_str(),
+        "cap.alpha"
+    );
+
+    // capabilities.rs:283-301: the JSON round trip; an empty snapshot has no entries.
+    let json = to_json(forward.advertisement()).expect("encode JSON");
+    let decoded: WireCapabilityAdvertisement = from_json(&json).expect("decode JSON");
+    assert_eq!(&decoded, forward.advertisement());
+    assert!(ready(CapabilitySnapshot::from_facts(&[]))
+        .advertisement()
+        .entries()
+        .is_empty());
+
+    // capabilities.rs:190-217: duplicate, conflicting and invalid contributions.
+    let conflicting = CapabilityFact {
+        id: "cap.beta",
+        metadata: &[("k", "other")],
+    };
+    let bad_id = CapabilityFact {
+        id: "bad/id",
+        metadata: &[],
+    };
+    for (facts, code) in [
+        (vec![beta, alpha, beta], FailureCode::DuplicateIdentifier),
+        (vec![beta, conflicting], FailureCode::ConflictingIdentifier),
+        (vec![bad_id], FailureCode::InvalidIdentifier),
+    ] {
+        assert_eq!(
+            CapabilitySnapshot::from_facts(&facts),
+            CapabilitySnapshotState::Failed(code)
+        );
+    }
+
+    // capabilities.rs:458-490: the boundaries, built from the re-exported constants.
+    let ids = (0..=MAX_HEALTH_CAPABILITY_ENTRIES)
+        .map(|index| format!("cap.boundary.{index:03}"))
+        .collect::<Vec<_>>();
+    let too_many = ids
+        .iter()
+        .map(|id| CapabilityFact { id, metadata: &[] })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        CapabilitySnapshot::from_facts(&too_many),
+        CapabilitySnapshotState::Failed(FailureCode::EntryCountExceeded)
+    );
+    assert!(matches!(
+        CapabilitySnapshot::from_facts(&too_many[1..]),
+        CapabilitySnapshotState::Ready(_)
+    ));
+    let max_id = "i".repeat(MAX_CAPABILITY_ID_BYTES);
+    let max_key = "k".repeat(MAX_CAPABILITY_METADATA_KEY_BYTES);
+    let max_value = "v".repeat(MAX_CAPABILITY_METADATA_VALUE_BYTES);
+    let exact_metadata = [(max_key.as_str(), max_value.as_str())];
+    assert!(matches!(
+        CapabilitySnapshot::from_facts(&[CapabilityFact {
+            id: &max_id,
+            metadata: &exact_metadata,
+        }]),
+        CapabilitySnapshotState::Ready(_)
+    ));
+    let too_many_metadata_owned = (0..=MAX_CAPABILITY_METADATA_ENTRIES)
+        .map(|index| (format!("key{index}"), String::new()))
+        .collect::<Vec<_>>();
+    let too_many_metadata = too_many_metadata_owned
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        CapabilitySnapshot::from_facts(&[CapabilityFact {
+            id: "cap.metadata_over",
+            metadata: &too_many_metadata,
+        }]),
+        CapabilitySnapshotState::Failed(FailureCode::InvalidMetadata)
+    );
+    let measured = encoded_length(forward.advertisement()).unwrap();
+    assert!(measured < MAX_HEALTH_CAPABILITY_ENCODED_BYTES);
+}
+
+#[test]
+fn capability_read_shapes() {
+    let matrix = query_matrix();
+    let state = production_capability_snapshot_state(&matrix);
+    // capabilities.rs:529-560.
+    let CapabilitySnapshotState::Ready(snapshot) = state.as_ref() else {
+        panic!("the production snapshot is valid");
+    };
+    let entries = snapshot.advertisement().entries();
+    let ids = entries
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect::<Vec<_>>();
+    let mut expected_ids = matrix
+        .entries()
+        .iter()
+        .map(|entry| entry.id().as_str())
+        .chain(S3A_FACTS.iter().map(|(id, _)| *id))
+        .collect::<Vec<_>>();
+    expected_ids.sort_unstable();
+    assert_eq!(ids, expected_ids);
+    for expected in matrix.entries() {
+        let advertised = entries
+            .iter()
+            .find(|entry| entry.id.as_str() == expected.id().as_str())
+            .expect("every query-owned row is advertised");
+        assert_eq!(
+            advertised.metadata.reserved(),
+            expected.metadata().entries()
+        );
+    }
+
+    // capabilities.rs:562-591: single metadata values.
+    let by_id = |id: &str| {
+        entries
+            .iter()
+            .find(|entry| entry.id.as_str() == id)
+            .expect("baseline entry remains present")
+    };
+    assert_eq!(
+        by_id("cap.v2.wire_format")
+            .metadata
+            .reserved()
+            .get("version")
+            .map(String::as_str),
+        Some("2")
+    );
+
+    // capabilities.rs:620-640: every metadata pair, by reference.
+    let mut pairs = 0;
+    for entry in entries {
+        for (key, value) in entry.metadata.reserved() {
+            assert!(!key.is_empty() && !value.is_empty());
+            pairs += 1;
+        }
+    }
+    assert_eq!(pairs, 12);
+
+    // tests/phase5_gate.rs:4683-4687, :11585: the gate's own reconstruction is equal.
+    assert_eq!(
+        &expected_live_capabilities(&matrix),
+        snapshot.advertisement()
+    );
+    // tests/phase5_gate.rs:11651-11656.
+    let advertised_ids = entries
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect::<BTreeSet<_>>();
+    assert!(advertised_ids.contains("cap.query.limits"));
+}
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+/// N5: the advertisement lives in the service's `Arc<CapabilitySnapshotState>`
+/// (`capabilities.rs:264`; `service.rs:494`), shared by the HTTP and gRPC handlers.
+#[test]
+fn advertisement_is_send_sync() {
+    assert_send_sync::<WireCapabilityAdvertisement>();
+    let state = production_capability_snapshot_state(&query_matrix());
+    let shared = Arc::clone(&state);
+    let count = std::thread::spawn(move || shared.advertisement().map(|a| a.entries().len()))
+        .join()
+        .expect("read from another thread");
+    assert_eq!(count, Ok(8));
+}
+
+// ---- health (inventory §1f) ----------------------------------------------------------------
+
+/// `service.rs:62-75`.
+#[derive(Clone, Copy, Debug)]
+enum ServiceState {
+    Running,
+    Draining,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
+/// `admin.rs:63-70`: the one shared, wildcard-free projection both transports call.
+fn health_service_state_to_wire(state: ServiceState) -> WireServiceState {
+    match state {
+        ServiceState::Running => WireServiceState::Running,
+        ServiceState::Draining => WireServiceState::Draining,
+        ServiceState::Stopping => WireServiceState::Stopping,
+        ServiceState::Stopped => WireServiceState::Stopped,
+        ServiceState::Failed => WireServiceState::Failed,
+    }
+}
+
+/// The `ExecutionService` readings the health literals take (`usize` gauges cast `as u64`).
+struct Service {
+    state: ServiceState,
+    active_reads: usize,
+    active_writes: usize,
+    read_queue_depth: usize,
+    reserved_bytes: usize,
+    scheduler_id: u64,
+    config_fingerprint: u64,
+    capability_snapshot_state: Arc<CapabilitySnapshotState>,
+}
+
+impl Service {
+    /// `service.rs:2078`.
+    fn capability_snapshot_state(&self) -> &Arc<CapabilitySnapshotState> {
+        &self.capability_snapshot_state
+    }
+}
+
+fn service(matrix: &CoreCapabilitySnapshot) -> Service {
+    Service {
+        state: ServiceState::Running,
+        active_reads: 1,
+        active_writes: 2,
+        read_queue_depth: 3,
+        reserved_bytes: 4096,
+        scheduler_id: u64::MAX,
+        config_fingerprint: 12_833_570_212_886_165_854,
+        capability_snapshot_state: production_capability_snapshot_state(matrix),
+    }
+}
+
+/// `http.rs:722-748`: a failed snapshot is a typed error; the body is encoded beneath the health
+/// ceiling, not `max_response_bytes`.
+fn health_response(svc: &Service) -> Result<Response, HttpAdapterError> {
+    let capabilities = match svc.capability_snapshot_state().as_ref() {
+        CapabilitySnapshotState::Ready(snapshot) => snapshot.advertisement().clone(),
+        CapabilitySnapshotState::Failed(code) => {
+            return Err(HttpAdapterError::Capability(*code));
+        }
+    };
+    let health = WireHealthResponse {
+        format_version: WIRE_VERSION,
+        state: health_service_state_to_wire(svc.state),
+        active_reads: svc.active_reads as u64,
+        active_writes: svc.active_writes as u64,
+        read_queue_depth: svc.read_queue_depth as u64,
+        reserved_bytes: svc.reserved_bytes as u64,
+        scheduler_id: svc.scheduler_id,
+        config_fingerprint: svc.config_fingerprint,
+        capabilities,
+    };
+    let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
+        .map_err(HttpAdapterError::Encode)?;
+    Ok(json_response(200, body))
+}
+
+/// `grpc.rs:1549-1565`: the same literal, before the protobuf conversion (W4).
+fn grpc_health_response(svc: &Service) -> Result<WireHealthResponse, ErrorCode> {
+    let capabilities = svc.capability_snapshot_state().advertisement()?.clone();
+    Ok(WireHealthResponse {
+        format_version: WIRE_VERSION,
+        state: health_service_state_to_wire(svc.state),
+        active_reads: svc.active_reads as u64,
+        active_writes: svc.active_writes as u64,
+        read_queue_depth: svc.read_queue_depth as u64,
+        reserved_bytes: svc.reserved_bytes as u64,
+        scheduler_id: svc.scheduler_id,
+        config_fingerprint: svc.config_fingerprint,
+        capabilities,
+    })
+}
+
+/// `grpc.rs:4003-4028`: decode through the lax path, check the version, move the state out.
+fn http_health_state(svc: &Service) -> WireServiceState {
+    let bytes = health_response(svc).expect("health is 200").body;
+    let health: WireHealthResponse =
+        from_json(std::str::from_utf8(&bytes).expect("utf8 /health body"))
+            .expect("decode /health response");
+    assert_eq!(
+        health.format_version, WIRE_VERSION,
+        "HTTP health format version"
+    );
+    health.state
+}
+
+#[test]
+fn health_shapes() {
+    let matrix = query_matrix();
+    let mut svc = service(&matrix);
+
+    // src/phase5_gate.rs:181-206.
+    let http_bytes = health_response(&svc).unwrap().body;
+    assert!(http_bytes.len() > MIN_RESPONSE_BYTES);
+    assert!(http_bytes.len() <= MAX_HEALTH_RESPONSE_ENCODED_BYTES);
+    let http_health = decode_health_response(&http_bytes).expect("decode HTTP health");
+    let grpc_health = grpc_health_response(&svc).expect("gRPC health succeeds");
+    assert_eq!(http_health, grpc_health);
+    assert_eq!(http_health.capabilities.format_version, WIRE_VERSION);
+    assert_eq!(
+        &http_health.capabilities,
+        svc.capability_snapshot_state()
+            .advertisement()
+            .expect("valid production capability snapshot")
+    );
+
+    // tests/phase5_gate.rs:4651-4690, :6618-6629: the counters and the advertisement.
+    let health: WireHealthResponse =
+        from_json(std::str::from_utf8(&http_bytes).expect("valid utf8"))
+            .expect("decode WireHealthResponse");
+    assert_eq!(health.format_version, WireVersion::CURRENT);
+    assert_eq!(health.state, WireServiceState::Running);
+    assert_eq!(health.reserved_bytes, svc.reserved_bytes as u64);
+    assert_eq!(health.scheduler_id, svc.scheduler_id);
+    assert_eq!(health.config_fingerprint, svc.config_fingerprint);
+    assert_eq!(grpc_health.active_reads, http_health.active_reads);
+    assert_eq!(grpc_health.active_writes, http_health.active_writes);
+    assert_eq!(grpc_health.read_queue_depth, http_health.read_queue_depth);
+    assert_eq!(health.capabilities, expected_live_capabilities(&matrix));
+
+    // tests/phase5_fixture_corpus.rs:291-295.
+    assert!(!http_health.capabilities.entries().is_empty());
+
+    // admin.rs:331-343; tests/phase5_gate.rs:335-357: every state, observed by value.
+    for (native, expected_wire) in [
+        (ServiceState::Running, WireServiceState::Running),
+        (ServiceState::Draining, WireServiceState::Draining),
+        (ServiceState::Stopping, WireServiceState::Stopping),
+        (ServiceState::Stopped, WireServiceState::Stopped),
+        (ServiceState::Failed, WireServiceState::Failed),
+    ] {
+        assert_eq!(health_service_state_to_wire(native), expected_wire);
+        svc.state = native;
+        let observed_wire = http_health_state(&svc);
+        assert_eq!(observed_wire, expected_wire);
+    }
+
+    // src/phase5_gate.rs:225-260: a failed snapshot crosses neither transport.
+    svc.capability_snapshot_state = Arc::new(CapabilitySnapshotState::Failed(
+        FailureCode::EncodedBytesExceeded,
+    ));
+    assert!(matches!(
+        health_response(&svc),
+        Err(HttpAdapterError::Capability(
+            FailureCode::EncodedBytesExceeded
+        ))
+    ));
+    assert_eq!(
+        grpc_health_response(&svc),
+        Err(ErrorCode::ResponseBufferOverflow)
+    );
+}
+
 // ---- signatures (inventory §1e, §1f) -------------------------------------------------------
 
 /// `http.rs:1109-1116`: the six arguments, in order.
@@ -1412,4 +2044,19 @@ fn framing_admin_signatures() {
     let _: fn(BufferedRowsWriter) -> Result<Vec<u8>, WireError> = BufferedRowsWriter::finish;
     let _: fn(&WireError) -> ErrorCode = WireError::code;
     let _: usize = MIN_RESPONSE_BYTES;
+
+    // Capabilities and health (`capabilities.rs:128-217`; `src/phase5_gate.rs:189`; `http.rs:746`).
+    let _: fn(&str) -> Result<WireCapabilityId, WireError> = WireCapabilityId::parse;
+    let _: fn(&WireCapabilityId) -> &str = WireCapabilityId::as_str;
+    let _: fn(BTreeMap<String, String>) -> Result<WireCapabilityMetadata, WireError> =
+        WireCapabilityMetadata::new;
+    let _: fn(&WireCapabilityMetadata) -> &BTreeMap<String, String> =
+        WireCapabilityMetadata::reserved;
+    let _: fn(Vec<WireCapabilityEntry>) -> Result<WireCapabilityAdvertisement, WireError> =
+        WireCapabilityAdvertisement::new;
+    let _: fn(&WireCapabilityAdvertisement) -> &[WireCapabilityEntry] =
+        WireCapabilityAdvertisement::entries;
+    let _: fn(&[u8]) -> Result<WireHealthResponse, WireError> = decode_health_response;
+    let _: fn(&WireHealthResponse, usize) -> Result<Vec<u8>, WireError> =
+        encode_buffered_json_value::<WireHealthResponse>;
 }

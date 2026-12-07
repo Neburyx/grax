@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use syn::visit::Visit;
 
-/// The I-3 rows this crate is expected to carry after W3 pass p3 (the 15 pinned rows).
+/// The I-3 rows this crate carries: from W3 onward, exactly its pinned rows.
 const EXPECTED_SERDE_ROWS: [&str; 15] = [
     "crates/grax-wire/src/cell.rs: hand-written Deserialize for RawJson",
     "crates/grax-wire/src/cell.rs: hand-written Deserialize for WireCell",
@@ -540,6 +540,12 @@ fn serde_mechanisms_are_the_expected_subset_of_the_pinned_rows() {
     assert!(
         is_sub_multiset(&expected, &pinned),
         "expected serde rows {expected:?} are not a sub-multiset of the pinned rows {pinned:?}"
+    );
+    let mut pinned_sorted = pinned.clone();
+    pinned_sorted.sort();
+    assert_eq!(
+        expected, pinned_sorted,
+        "W3-4b: the pinned rows are fully claimed"
     );
     assert_eq!(
         serde_mechanisms(&crate_root(), "crates/grax-wire/"),

@@ -4,7 +4,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Grax traversal engine (placeholder stub)."
+description = "Grax traversal executor: the operator pipeline, row frames, execution context and error vocabulary of the Grax query engine."
+
+[dependencies]
+grax-core.workspace = true
+grax-storage.workspace = true
+grax-topology.workspace = true
+thiserror.workspace = true
+
+# The manifest is final from V1 (OV-3), so `grax-testkit` and `proptest` are declared before their
+# first user; `tests/source_inventory.rs` pins this exact set.
+[dev-dependencies]
+grax-testkit.workspace = true
+proptest.workspace = true
+syn.workspace = true
 
 [features]
 control-test = []

@@ -760,6 +760,15 @@ dependencies = [
 [[package]]
 name = "grax-traverse"
 version = "0.1.0"
+dependencies = [
+ "grax-core",
+ "grax-storage",
+ "grax-testkit",
+ "grax-topology",
+ "proptest",
+ "syn 2.0.119",
+ "thiserror",
+]
 
 [[package]]
 name = "grax-wire"

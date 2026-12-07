@@ -1,15 +1,17 @@
-//! Conversions between grax-core values and the wire model: result cells out, request parameters
-//! in, and plan documents out.
+//! Conversions between grax-core values and the wire model: result cells, statement outcomes and
+//! failures out, request parameters in, and plan documents out.
 
 use std::collections::{BTreeMap, HashMap};
 
 use grax_core::{
-    LabelId, PropKeyId, PropMap, PublicPlanDocument, PublicPlanNode, RelTypeId, ResultCell, Value,
+    LabelId, PropKeyId, PropMap, PublicPlanDocument, PublicPlanNode, RelTypeId, ResultCell,
+    StatementFailure, StatementOutcome, Value,
 };
 
 use crate::{
-    WireCell, WireEdge, WireError, WireNode, WirePath, WirePlanArg, WirePlanDocument, WirePlanNode,
-    WirePlanProfile,
+    WireCell, WireEdge, WireError, WireErrorCode, WireErrorResponse, WireIndexJobState, WireNode,
+    WirePath, WirePlanArg, WirePlanDocument, WirePlanNode, WirePlanProfile, WireResponse,
+    WireResponseBody, WireStats, WireVersion,
 };
 
 /// Resolves catalog ids to the names JSON entities carry. A miss is
@@ -62,6 +64,78 @@ pub fn convert_value<R: EntityNameResolver + ?Sized>(
             .map(|(key, value)| Ok((key.clone(), convert_value(value, names)?)))
             .collect::<Result<_, _>>()
             .map(WireCell::Map),
+    }
+}
+
+/// Converts a successful statement outcome into a current-version response with no handle or
+/// deadline; the caller sets both. A plan's depth is checked by encoding, not here.
+pub fn convert_outcome<R: EntityNameResolver + ?Sized>(
+    outcome: StatementOutcome,
+    names: &R,
+) -> Result<WireResponse, WireError> {
+    let body = match outcome {
+        StatementOutcome::Rows { columns, rows } => {
+            let (rows, stats) = convert_rows(&rows, names)?;
+            WireResponseBody::Rows {
+                columns,
+                rows,
+                stats,
+            }
+        }
+        StatementOutcome::Write { columns, rows } => {
+            let (rows, stats) = convert_rows(&rows, names)?;
+            WireResponseBody::Write {
+                columns,
+                rows,
+                stats,
+            }
+        }
+        StatementOutcome::Plan { plan } => WireResponseBody::Plan {
+            plan: WirePlanDocument::from(plan),
+        },
+        StatementOutcome::Ddl {
+            job_id,
+            index_id,
+            generation,
+            state,
+        } => WireResponseBody::Ddl {
+            job_id,
+            index_id,
+            generation,
+            state: WireIndexJobState::from(state),
+        },
+    };
+    Ok(WireResponse {
+        format_version: WireVersion::CURRENT,
+        handle: None,
+        effective_deadline: None,
+        body,
+    })
+}
+
+fn convert_rows<R: EntityNameResolver + ?Sized>(
+    rows: &[Vec<ResultCell>],
+    names: &R,
+) -> Result<(Vec<Vec<WireCell>>, WireStats), WireError> {
+    let rows = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| convert_value(cell, names)).collect())
+        .collect::<Result<Vec<Vec<WireCell>>, WireError>>()?;
+    let stats = WireStats {
+        rows_returned: rows.len() as u64,
+    };
+    Ok((rows, stats))
+}
+
+/// Converts a statement failure into a current-version error response. Infallible: an over-deep
+/// partial plan is carried and fails only when encoded, so the caller can drop it and keep the code
+/// (`grax-server/src/http.rs:1546-1555`).
+pub fn convert_failure(failure: &StatementFailure) -> WireErrorResponse {
+    WireErrorResponse {
+        format_version: WireVersion::CURRENT,
+        code: WireErrorCode::from(failure.code),
+        message: failure.public_message().to_owned(),
+        partial_plan: failure.partial_plan.clone().map(WirePlanDocument::from),
     }
 }
 

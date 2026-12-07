@@ -408,6 +408,19 @@ pub enum WireIndexJobState {
     Removed,
 }
 
+impl From<grax_core::IndexJobState> for WireIndexJobState {
+    fn from(state: grax_core::IndexJobState) -> Self {
+        match state {
+            grax_core::IndexJobState::Building => Self::Building,
+            grax_core::IndexJobState::Online => Self::Online,
+            grax_core::IndexJobState::Failed => Self::Failed,
+            grax_core::IndexJobState::Cancelled => Self::Cancelled,
+            grax_core::IndexJobState::Dropping => Self::Dropping,
+            grax_core::IndexJobState::Removed => Self::Removed,
+        }
+    }
+}
+
 /// Written by hand because `rows` hold cells and `plan` a plan document, which must never sit
 /// under a buffering `tag`. A plan goes through its checked encode.
 impl Serialize for WireResponseBody {

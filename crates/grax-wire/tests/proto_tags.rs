@@ -1,12 +1,20 @@
-//! Criteria 1-i and 1-ii (division `plan/restore/stories/W4-division.md` §3.3 A–B): the parser leg
-//! of the tag proof. `grax.proto` is parsed with a closed grammar after comment stripping, and
-//! `src/proto.rs` is read with syn into the same descriptor model. The two item sets must be equal
-//! and every message and enum must match its declaration. The `Value` arms are also checked against
-//! the spec's arm table (N4), and the RPC types against tonic's bounds.
+//! Criteria 1-i, 1-ii and 1-iii (division `plan/restore/stories/W4-division.md` §3.3): the tag
+//! proof, two independent ways sharing only the parsed `.proto`.
+//! - **Parser leg:** `grax.proto` is parsed with a closed grammar after comment stripping, and
+//!   `src/proto.rs` is read with syn into the same descriptor model. The two item sets must be
+//!   equal and every message and enum must match its declaration. The `Value` arms are also
+//!   checked against the spec's arm table (N4), and the RPC types against tonic's bounds.
+//! - **Encode leg:** every message is encoded by prost with sentinel fields, exhaustively and one
+//!   field at a time, and the raw `(field number, wire type)` keys must be the descriptor's.
+//! - **`ErrorCode` order:** values 1..=39 follow `grax_core::ErrorCode`'s declaration order.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+
+use grax_wire::proto::{self, row_batch, terminal_envelope, value};
+use grax_wire::WireErrorCode;
+use prost::Message as _;
 
 const PROTO: &str = include_str!("../../grax-server/proto/grax.proto");
 const SPEC: &str = include_str!("../../../spec/wire-format.md");
@@ -910,7 +918,6 @@ fn assert_rpc<T: prost::Message + Default + Send + Sync + 'static>() {}
 
 #[test]
 fn rpc_types_have_the_tonic_bounds() {
-    use grax_wire::proto;
     assert_rpc::<proto::RunRequest>();
     assert_rpc::<proto::RowBatch>();
     assert_rpc::<proto::AdminRequest>();
@@ -935,4 +942,797 @@ fn value_arms_match_the_spec_table() {
         "grax.proto Value"
     );
     assert_eq!(rust_table().messages["Value"], arms, "proto::Value");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Encode leg (§3.3 C): prost's own output, walked as raw bytes
+// ---------------------------------------------------------------------------------------------
+
+const VARINT: u8 = 0;
+const I64: u8 = 1;
+const LEN: u8 = 2;
+const I32: u8 = 5;
+
+fn varint(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut out = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes.get(*pos).ok_or("truncated varint")?;
+        *pos += 1;
+        out |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(out);
+        }
+    }
+    Err("over-long varint".to_owned())
+}
+
+/// The top-level `(field number, wire type)` keys of one encoded message, in order.
+fn keys(bytes: &[u8]) -> Result<Vec<(u32, u8)>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let key = varint(bytes, &mut pos)?;
+        let number = u32::try_from(key >> 3).map_err(|_| "field number overflows")?;
+        let wire_type = (key & 7) as u8;
+        if number == 0 {
+            return Err("field number 0".to_owned());
+        }
+        let skip = match wire_type {
+            VARINT => {
+                varint(bytes, &mut pos)?;
+                0
+            }
+            I64 => 8,
+            LEN => usize::try_from(varint(bytes, &mut pos)?).map_err(|_| "length overflows")?,
+            I32 => 4,
+            other => return Err(format!("unexpected wire type {other}")),
+        };
+        pos = pos
+            .checked_add(skip)
+            .filter(|end| *end <= bytes.len())
+            .ok_or("truncated payload")?;
+        out.push((number, wire_type));
+    }
+    Ok(out)
+}
+
+/// The wire type prost must use for a descriptor field (proto3 packs repeated numerics, F6).
+fn expected_wire_type(field: &Field) -> u8 {
+    match &field.ty {
+        _ if field.label == Label::Repeated => LEN,
+        FieldType::Message(_) => LEN,
+        FieldType::Enum(_) => VARINT,
+        FieldType::Scalar(scalar) => match scalar.as_str() {
+            "double" | "fixed64" | "sfixed64" => I64,
+            "float" | "fixed32" | "sfixed32" => I32,
+            "string" | "bytes" => LEN,
+            _ => VARINT,
+        },
+    }
+}
+
+fn expected_keys(fields: &[Field]) -> BTreeSet<(u32, u8)> {
+    fields
+        .iter()
+        .map(|field| (field.number, expected_wire_type(field)))
+        .collect()
+}
+
+fn d<T: Default>() -> T {
+    T::default()
+}
+
+fn s() -> String {
+    "x".to_owned()
+}
+
+fn enc(message: &'static str, encoded: Vec<u8>) -> (&'static str, Vec<u8>) {
+    (message, encoded)
+}
+
+fn value_arms() -> Vec<value::Kind> {
+    vec![
+        value::Kind::NullValue(proto::NullValue {}),
+        value::Kind::BoolValue(true),
+        value::Kind::IntValue(7),
+        value::Kind::DoubleValue(1.5),
+        value::Kind::StringValue(s()),
+        value::Kind::BytesValue(vec![1]),
+        value::Kind::ListValue(d()),
+        value::Kind::MapValue(d()),
+        value::Kind::Node(d()),
+        value::Kind::Edge(d()),
+        value::Kind::Path(d()),
+    ]
+}
+
+fn terminal_envelope_arms() -> Vec<terminal_envelope::Body> {
+    vec![
+        terminal_envelope::Body::Clean(d()),
+        terminal_envelope::Body::Error(d()),
+        terminal_envelope::Body::Reason(d()),
+    ]
+}
+
+fn row_batch_arms() -> Vec<row_batch::Body> {
+    vec![
+        row_batch::Body::Header(d()),
+        row_batch::Body::Rows(d()),
+        row_batch::Body::Terminal(d()),
+        row_batch::Body::WriteResult(d()),
+        row_batch::Body::DdlResult(d()),
+        row_batch::Body::Plan(d()),
+        row_batch::Body::Committed(d()),
+    ]
+}
+
+/// One exhaustive literal per message (one per arm for the three oneof owners). No
+/// `..Default::default()`: a new field fails to compile here.
+fn exhaustive_instances() -> Vec<(&'static str, Vec<u8>)> {
+    use proto::*;
+    let mut out = vec![
+        enc(
+            "RunRequest",
+            RunRequest {
+                format_version: 7,
+                statement: s(),
+                parameters: vec![d()],
+                mode: 1,
+                query_handle: Some(d()),
+                requested_deadline: Some(d()),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "Parameter",
+            Parameter {
+                name: s(),
+                value: Some(d()),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "AdminRequest",
+            AdminRequest { format_version: 7 }.encode_to_vec(),
+        ),
+        enc("NullValue", NullValue {}.encode_to_vec()),
+        enc("ListValue", ListValue { values: vec![d()] }.encode_to_vec()),
+        enc("MapValue", MapValue { entries: vec![d()] }.encode_to_vec()),
+        enc(
+            "MapEntry",
+            MapEntry {
+                key: s(),
+                value: Some(d()),
+            }
+            .encode_to_vec(),
+        ),
+        enc("QueryHandle", QueryHandle { value: s() }.encode_to_vec()),
+        enc(
+            "ControlMetadata",
+            ControlMetadata {
+                reserved: vec![d()],
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "ControlMetadataEntry",
+            ControlMetadataEntry {
+                key: s(),
+                value: s(),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "RequestedDeadline",
+            RequestedDeadline { timeout_ms: 7 }.encode_to_vec(),
+        ),
+        enc(
+            "EffectiveDeadline",
+            EffectiveDeadline {
+                timeout_ms: 7,
+                clamped: true,
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "CancelRequest",
+            CancelRequest {
+                format_version: 7,
+                handle: Some(d()),
+                control: Some(d()),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "CancelResponse",
+            CancelResponse { format_version: 7 }.encode_to_vec(),
+        ),
+        enc(
+            "Node",
+            Node {
+                db: vec![1],
+                id: 7,
+                labels: vec![s()],
+                properties: vec![d()],
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "Edge",
+            Edge {
+                db: vec![1],
+                id: 7,
+                r#type: s(),
+                src: 7,
+                dst: 7,
+                properties: vec![d()],
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "Path",
+            Path {
+                db: vec![1],
+                nodes: vec![7],
+                edges: vec![7],
+            }
+            .encode_to_vec(),
+        ),
+        enc("CapabilityId", CapabilityId { value: s() }.encode_to_vec()),
+        enc(
+            "CapabilityMetadataEntry",
+            CapabilityMetadataEntry {
+                key: s(),
+                value: s(),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "CapabilityMetadata",
+            CapabilityMetadata {
+                reserved: vec![d()],
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "CapabilityEntry",
+            CapabilityEntry {
+                id: Some(d()),
+                metadata: Some(d()),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "CapabilityAdvertisement",
+            CapabilityAdvertisement {
+                format_version: 7,
+                entries: vec![d()],
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "TerminalStats",
+            TerminalStats { rows_returned: 7 }.encode_to_vec(),
+        ),
+        enc(
+            "TerminalError",
+            TerminalError {
+                code: 1,
+                message: s(),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "TerminalReasonBody",
+            TerminalReasonBody {
+                reason: 1,
+                stats: Some(d()),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "RunHeader",
+            RunHeader { columns: vec![s()] }.encode_to_vec(),
+        ),
+        enc("Row", Row { values: vec![d()] }.encode_to_vec()),
+        enc("Rows", Rows { rows: vec![d()] }.encode_to_vec()),
+        enc(
+            "WriteResult",
+            WriteResult {
+                columns: vec![s()],
+                rows: vec![d()],
+                rows_returned: 7,
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "DdlResult",
+            DdlResult {
+                job_id: 7,
+                index_id: 7,
+                generation: 7,
+                state: 1,
+            }
+            .encode_to_vec(),
+        ),
+        enc("Committed", Committed {}.encode_to_vec()),
+        enc(
+            "PlanDocument",
+            PlanDocument {
+                segments: vec![d()],
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "PlanNode",
+            PlanNode {
+                id: 7,
+                name: s(),
+                args: vec![d()],
+                children: vec![d()],
+                profile: Some(d()),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "PlanArg",
+            PlanArg {
+                name: s(),
+                value: s(),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "PlanProfile",
+            PlanProfile {
+                rows: 7,
+                work: 7,
+                time_coarse: s(),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "SchemaResponse",
+            SchemaResponse {
+                format_version: 7,
+                labels: vec![s()],
+                relationship_types: vec![s()],
+                property_keys: vec![s()],
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "HealthResponse",
+            HealthResponse {
+                format_version: 7,
+                state: 1,
+                active_reads: 7,
+                active_writes: 7,
+                read_queue_depth: 7,
+                reserved_bytes: 7,
+                scheduler_id: 7,
+                config_fingerprint: 7,
+                capabilities: Some(d()),
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "ErrorDetail",
+            ErrorDetail {
+                format_version: 7,
+                code: 1,
+                message: s(),
+                partial_plan: Some(d()),
+            }
+            .encode_to_vec(),
+        ),
+    ];
+    for kind in value_arms() {
+        out.push(enc("Value", Value { kind: Some(kind) }.encode_to_vec()));
+    }
+    for body in terminal_envelope_arms() {
+        out.push(enc(
+            "TerminalEnvelope",
+            TerminalEnvelope {
+                format_version: 7,
+                handle: Some(d()),
+                effective_deadline: Some(d()),
+                body: Some(body),
+            }
+            .encode_to_vec(),
+        ));
+    }
+    for body in row_batch_arms() {
+        out.push(enc(
+            "RowBatch",
+            RowBatch {
+                format_version: 7,
+                handle: Some(d()),
+                body: Some(body),
+            }
+            .encode_to_vec(),
+        ));
+    }
+    out
+}
+
+/// One plain field set on an otherwise default message.
+macro_rules! field {
+    ($message:ident, $field:ident, $sentinel:expr) => {
+        (
+            stringify!($message),
+            stringify!($field).trim_start_matches("r#"),
+            proto::$message {
+                $field: $sentinel,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+    };
+}
+
+/// One oneof arm set on an otherwise default message; named by its variant, as in the descriptor.
+macro_rules! arm {
+    ($message:ident, $oneof:ident, $module:ident :: $enum:ident :: $arm:ident, $sentinel:expr) => {
+        (
+            stringify!($message),
+            stringify!($arm),
+            proto::$message {
+                $oneof: Some($module::$enum::$arm($sentinel)),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+    };
+}
+
+/// Every `(message, field)` with exactly that field set (N3).
+// One-field messages make `..Default::default()` redundant; every row keeps the same
+// "default, then one field" shape (division §3.3 C 2).
+#[allow(clippy::needless_update)]
+fn per_field_instances() -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    vec![
+        field!(RunRequest, format_version, 7),
+        field!(RunRequest, statement, s()),
+        field!(RunRequest, parameters, vec![d()]),
+        field!(RunRequest, mode, 1),
+        field!(RunRequest, query_handle, Some(d())),
+        field!(RunRequest, requested_deadline, Some(d())),
+        field!(Parameter, name, s()),
+        field!(Parameter, value, Some(d())),
+        field!(AdminRequest, format_version, 7),
+        arm!(Value, kind, value::Kind::NullValue, d()),
+        arm!(Value, kind, value::Kind::BoolValue, true),
+        arm!(Value, kind, value::Kind::IntValue, 7),
+        arm!(Value, kind, value::Kind::DoubleValue, 1.5),
+        arm!(Value, kind, value::Kind::StringValue, s()),
+        arm!(Value, kind, value::Kind::BytesValue, vec![1]),
+        arm!(Value, kind, value::Kind::ListValue, d()),
+        arm!(Value, kind, value::Kind::MapValue, d()),
+        arm!(Value, kind, value::Kind::Node, d()),
+        arm!(Value, kind, value::Kind::Edge, d()),
+        arm!(Value, kind, value::Kind::Path, d()),
+        field!(ListValue, values, vec![d()]),
+        field!(MapValue, entries, vec![d()]),
+        field!(MapEntry, key, s()),
+        field!(MapEntry, value, Some(d())),
+        field!(QueryHandle, value, s()),
+        field!(ControlMetadata, reserved, vec![d()]),
+        field!(ControlMetadataEntry, key, s()),
+        field!(ControlMetadataEntry, value, s()),
+        field!(RequestedDeadline, timeout_ms, 7),
+        field!(EffectiveDeadline, timeout_ms, 7),
+        field!(EffectiveDeadline, clamped, true),
+        field!(CancelRequest, format_version, 7),
+        field!(CancelRequest, handle, Some(d())),
+        field!(CancelRequest, control, Some(d())),
+        field!(CancelResponse, format_version, 7),
+        field!(Node, db, vec![1]),
+        field!(Node, id, 7),
+        field!(Node, labels, vec![s()]),
+        field!(Node, properties, vec![d()]),
+        field!(Edge, db, vec![1]),
+        field!(Edge, id, 7),
+        field!(Edge, r#type, s()),
+        field!(Edge, src, 7),
+        field!(Edge, dst, 7),
+        field!(Edge, properties, vec![d()]),
+        field!(Path, db, vec![1]),
+        field!(Path, nodes, vec![7]),
+        field!(Path, edges, vec![7]),
+        field!(CapabilityId, value, s()),
+        field!(CapabilityMetadataEntry, key, s()),
+        field!(CapabilityMetadataEntry, value, s()),
+        field!(CapabilityMetadata, reserved, vec![d()]),
+        field!(CapabilityEntry, id, Some(d())),
+        field!(CapabilityEntry, metadata, Some(d())),
+        field!(CapabilityAdvertisement, format_version, 7),
+        field!(CapabilityAdvertisement, entries, vec![d()]),
+        field!(TerminalStats, rows_returned, 7),
+        field!(TerminalError, code, 1),
+        field!(TerminalError, message, s()),
+        field!(TerminalReasonBody, reason, 1),
+        field!(TerminalReasonBody, stats, Some(d())),
+        field!(TerminalEnvelope, format_version, 7),
+        field!(TerminalEnvelope, handle, Some(d())),
+        field!(TerminalEnvelope, effective_deadline, Some(d())),
+        arm!(TerminalEnvelope, body, terminal_envelope::Body::Clean, d()),
+        arm!(TerminalEnvelope, body, terminal_envelope::Body::Error, d()),
+        arm!(TerminalEnvelope, body, terminal_envelope::Body::Reason, d()),
+        field!(RowBatch, format_version, 7),
+        field!(RowBatch, handle, Some(d())),
+        arm!(RowBatch, body, row_batch::Body::Header, d()),
+        arm!(RowBatch, body, row_batch::Body::Rows, d()),
+        arm!(RowBatch, body, row_batch::Body::Terminal, d()),
+        arm!(RowBatch, body, row_batch::Body::WriteResult, d()),
+        arm!(RowBatch, body, row_batch::Body::DdlResult, d()),
+        arm!(RowBatch, body, row_batch::Body::Plan, d()),
+        arm!(RowBatch, body, row_batch::Body::Committed, d()),
+        field!(RunHeader, columns, vec![s()]),
+        field!(Row, values, vec![d()]),
+        field!(Rows, rows, vec![d()]),
+        field!(WriteResult, columns, vec![s()]),
+        field!(WriteResult, rows, vec![d()]),
+        field!(WriteResult, rows_returned, 7),
+        field!(DdlResult, job_id, 7),
+        field!(DdlResult, index_id, 7),
+        field!(DdlResult, generation, 7),
+        field!(DdlResult, state, 1),
+        field!(PlanDocument, segments, vec![d()]),
+        field!(PlanNode, id, 7),
+        field!(PlanNode, name, s()),
+        field!(PlanNode, args, vec![d()]),
+        field!(PlanNode, children, vec![d()]),
+        field!(PlanNode, profile, Some(d())),
+        field!(PlanArg, name, s()),
+        field!(PlanArg, value, s()),
+        field!(PlanProfile, rows, 7),
+        field!(PlanProfile, work, 7),
+        field!(PlanProfile, time_coarse, s()),
+        field!(SchemaResponse, format_version, 7),
+        field!(SchemaResponse, labels, vec![s()]),
+        field!(SchemaResponse, relationship_types, vec![s()]),
+        field!(SchemaResponse, property_keys, vec![s()]),
+        field!(HealthResponse, format_version, 7),
+        field!(HealthResponse, state, 1),
+        field!(HealthResponse, active_reads, 7),
+        field!(HealthResponse, active_writes, 7),
+        field!(HealthResponse, read_queue_depth, 7),
+        field!(HealthResponse, reserved_bytes, 7),
+        field!(HealthResponse, scheduler_id, 7),
+        field!(HealthResponse, config_fingerprint, 7),
+        field!(HealthResponse, capabilities, Some(d())),
+        field!(ErrorDetail, format_version, 7),
+        field!(ErrorDetail, code, 1),
+        field!(ErrorDetail, message, s()),
+        field!(ErrorDetail, partial_plan, Some(d())),
+    ]
+}
+
+/// Every key of `bytes` that `expected` does not contain, or the walker's error.
+fn unexpected_keys(bytes: &[u8], expected: &BTreeSet<(u32, u8)>) -> Result<Vec<(u32, u8)>, String> {
+    Ok(keys(bytes)?
+        .into_iter()
+        .filter(|key| !expected.contains(key))
+        .collect())
+}
+
+#[test]
+fn encode_leg_exhaustive_mode_matches_the_descriptor() {
+    let proto = parse_proto(PROTO);
+    let instances = exhaustive_instances();
+    assert_eq!(
+        instances.len(),
+        59,
+        "38 messages plus 21 oneof-arm instances"
+    );
+    let covered: BTreeSet<&str> = instances.iter().map(|(name, _)| *name).collect();
+    let parsed: BTreeSet<&str> = proto.messages.keys().map(String::as_str).collect();
+    assert_eq!(
+        covered, parsed,
+        "the exhaustive literals cover exactly the parsed messages"
+    );
+
+    let mut observed: BTreeMap<&str, BTreeSet<(u32, u8)>> = BTreeMap::new();
+    for (message, bytes) in &instances {
+        let expected = expected_keys(&proto.messages[*message]);
+        assert_eq!(unexpected_keys(bytes, &expected), Ok(vec![]), "{message}");
+        observed
+            .entry(message)
+            .or_default()
+            .extend(keys(bytes).expect("prost output walks"));
+    }
+    for (message, fields) in &proto.messages {
+        assert_eq!(
+            observed[message.as_str()],
+            expected_keys(fields),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn encode_leg_per_field_mode_sets_exactly_one_key() {
+    let proto = parse_proto(PROTO);
+    let instances = per_field_instances();
+    let covered: BTreeSet<(&str, &str)> = instances.iter().map(|(m, f, _)| (*m, *f)).collect();
+    let parsed: BTreeSet<(&str, &str)> = proto
+        .messages
+        .iter()
+        .flat_map(|(m, fields)| fields.iter().map(move |f| (m.as_str(), f.name.as_str())))
+        .collect();
+    assert_eq!(parsed.len(), 114);
+    assert_eq!(instances.len(), 114, "one row per field");
+    assert_eq!(
+        covered, parsed,
+        "the setters cover exactly the parsed fields"
+    );
+
+    for (message, name, bytes) in &instances {
+        let field = proto.messages[*message]
+            .iter()
+            .find(|field| field.name == *name)
+            .expect("covered above");
+        let observed: BTreeSet<(u32, u8)> = keys(bytes)
+            .expect("prost output walks")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            observed,
+            BTreeSet::from([(field.number, expected_wire_type(field))]),
+            "{message}.{name}"
+        );
+    }
+}
+
+#[test]
+fn encode_leg_comparator_rejects_wrong_keys() {
+    let proto = parse_proto(PROTO);
+    let run_request = expected_keys(&proto.messages["RunRequest"]);
+    let mut bytes = proto::RunRequest {
+        statement: s(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert_eq!(unexpected_keys(&bytes, &run_request), Ok(vec![]));
+    bytes.extend([15 << 3 | VARINT, 1]);
+    assert_eq!(
+        unexpected_keys(&bytes, &run_request),
+        Ok(vec![(15, VARINT)])
+    );
+
+    // `Parameter.name` with the wrong wire type.
+    let parameter = expected_keys(&proto.messages["Parameter"]);
+    assert_eq!(
+        unexpected_keys(&[1 << 3 | VARINT, 1], &parameter),
+        Ok(vec![(1, VARINT)])
+    );
+
+    // Two `Node` tags swapped in the descriptor: the exhaustive union still matches, the
+    // per-field mode does not.
+    let mut swapped = proto.clone();
+    let node = swapped.messages.get_mut("Node").expect("Node");
+    let labels = node
+        .iter()
+        .position(|f| f.name == "labels")
+        .expect("labels");
+    let properties = node
+        .iter()
+        .position(|f| f.name == "properties")
+        .expect("properties");
+    node[labels].number = 4;
+    node[properties].number = 3;
+    assert_eq!(expected_keys(node), expected_keys(&proto.messages["Node"]));
+    let labels_only = proto::Node {
+        labels: vec![s()],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let field = &node[labels];
+    assert_ne!(
+        keys(&labels_only).expect("walks"),
+        vec![(field.number, expected_wire_type(field))]
+    );
+
+    for malformed in [&[2 << 3 | LEN, 5, 1][..], &[1 << 3 | 3], &[0x80], &[0, 1]] {
+        assert!(keys(malformed).is_err(), "{malformed:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `ErrorCode` order (§3.3 D, N2; R2-2's single owner)
+// ---------------------------------------------------------------------------------------------
+
+const CORE_CODES: [grax_core::ErrorCode; 39] = {
+    use grax_core::ErrorCode::*;
+    [
+        SyntaxError,
+        UnsupportedStatement,
+        UnsupportedVersion,
+        ResourceLimit,
+        UndefinedVariable,
+        UnknownFunction,
+        InvalidQuery,
+        UnknownParameter,
+        InvalidArgument,
+        TypeError,
+        DdlRequiresAutoCommit,
+        RequestTooLarge,
+        WriteTooLarge,
+        ArithmeticOverflow,
+        CapacityError,
+        Cancelled,
+        DeadlineExceeded,
+        Busy,
+        DatabaseBusy,
+        SchedulerAlreadyRunning,
+        SchedulerPanicked,
+        AlreadyServing,
+        InvalidConfiguration,
+        UnsupportedFile,
+        MigrationRequired,
+        IoError,
+        CodecError,
+        Corruption,
+        NodeNotFound,
+        EdgeNotFound,
+        MissingEndpoint,
+        NodeHasEdges,
+        IndexEncodingError,
+        IndexAlreadyExists,
+        IndexNotFound,
+        IndexJobNotFound,
+        InternalError,
+        ResponseBufferOverflow,
+        SchedulerStopped,
+    ]
+};
+
+/// `grax_core::ErrorCode`'s variant names in declaration order, read from its source.
+fn core_error_code_order() -> Vec<String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../grax-core/src/error.rs");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()));
+    let file = syn::parse_file(&text).expect("grax-core/src/error.rs parses");
+    file.items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Enum(e) if e.ident == "ErrorCode" => Some(e),
+            _ => None,
+        })
+        .expect("grax-core declares `enum ErrorCode`")
+        .variants
+        .iter()
+        .map(|variant| variant.ident.to_string())
+        .collect()
+}
+
+#[test]
+fn error_code_order_is_grax_core_declaration_order() {
+    let order = core_error_code_order();
+    assert_eq!(order.len(), 39);
+    let runtime: Vec<String> = CORE_CODES.iter().map(|code| format!("{code:?}")).collect();
+    assert_eq!(runtime, order, "the runtime list is the declaration order");
+
+    let proto = parse_proto(PROTO);
+    let parsed: BTreeMap<&str, i32> = proto.enums["ErrorCode"]
+        .iter()
+        .map(|(name, number)| (name.as_str(), *number))
+        .collect();
+    assert_eq!(parsed.len(), 40);
+    assert_eq!(parsed.get("Unspecified"), Some(&0));
+    for (position, (name, core)) in order.iter().zip(CORE_CODES).enumerate() {
+        let number = i32::try_from(position + 1).expect("small");
+        assert_eq!(
+            parsed.get(name.as_str()),
+            Some(&number),
+            "ERROR_CODE_{} must be {number}",
+            snake(name).to_ascii_uppercase()
+        );
+        assert_eq!(
+            proto::wire_error_code_to_proto(WireErrorCode::from(core)) as i32,
+            number,
+            "{name}"
+        );
+    }
 }

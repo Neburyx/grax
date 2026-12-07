@@ -7,7 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::cell::{decode_root, parse_level, RawJson};
-use crate::{WireError, WireQueryHandle, WireRequest, WireRequestedDeadline, WireVersion};
+use crate::plan::decode_document;
+use crate::{
+    WireCancelRequest, WireControlMetadata, WireError, WireErrorResponse, WireQueryHandle,
+    WireRequest, WireRequestedDeadline, WireVersion,
+};
 
 /// The smallest accepted response byte cap: the largest `Committed` acknowledgement always fits
 /// within it.
@@ -19,7 +23,7 @@ const NATIVE_VIOLATION_MSG: &str = "grax-wire: native value violation";
 /// serde errors carry only a message, so each typed error crosses serde as a fixed marker.
 /// Markers may share a prefix (`"grax-wire: invalid "`): [`wire_error`] matches a whole marker
 /// followed by nothing or serde_json's position suffix, so none can be mistaken for another.
-const MARKERS: [(&str, WireError); 12] = [
+const MARKERS: [(&str, WireError); 13] = [
     ("grax-wire: duplicate key", WireError::DuplicateKey),
     ("grax-wire: invalid envelope", WireError::InvalidEnvelope),
     ("grax-wire: unknown tag", WireError::UnknownTag),
@@ -44,6 +48,7 @@ const MARKERS: [(&str, WireError); 12] = [
         "grax-wire: invalid query handle",
         WireError::InvalidQueryHandle,
     ),
+    ("grax-wire: invalid metadata", WireError::InvalidMetadata),
 ];
 
 const REQUEST_MEMBERS: [&str; 7] = [
@@ -55,6 +60,10 @@ const REQUEST_MEMBERS: [&str; 7] = [
     "framing",
     "format_version",
 ];
+
+const CANCEL_MEMBERS: [&str; 3] = ["format_version", "handle", "control"];
+
+const ERROR_MEMBERS: [&str; 4] = ["format_version", "code", "message", "partial_plan"];
 
 /// Encodes `value` as canonical JSON.
 pub fn to_json<T: Serialize>(value: &T) -> Result<String, WireError> {
@@ -130,10 +139,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<WireRequest, WireError> {
     let RawJson::Object(members) = parse_level(text)? else {
         return Err(WireError::Codec("expected a JSON object".to_owned()));
     };
-    let query_handle = match members.get("query_handle") {
-        Some(span) => serde_json::from_str::<WireQueryHandle>(span.get()).map_err(wire_error)?,
-        None => return Err(WireError::InvalidQueryHandle),
-    };
+    let query_handle = handle_member(&members, "query_handle")?;
     let requested_deadline = match members.get("requested_deadline") {
         None => None,
         Some(span) => match parse_level(span.get())? {
@@ -151,12 +157,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<WireRequest, WireError> {
     let statement = string_member(&members, "statement")?;
     let mode = enum_member(&members, "mode")?;
     let framing = enum_member(&members, "framing")?;
-    if members
-        .keys()
-        .any(|key| !REQUEST_MEMBERS.contains(&key.as_str()))
-    {
-        return Err(WireError::Codec("unknown request member".to_owned()));
-    }
+    only_members(&members, &REQUEST_MEMBERS, "unknown request member")?;
     let RawJson::Object(params) = parse_level(member(&members, "params")?.get())? else {
         return Err(WireError::Codec("params must be an object".to_owned()));
     };
@@ -173,6 +174,77 @@ pub fn decode_request(bytes: &[u8]) -> Result<WireRequest, WireError> {
         framing,
         format_version: WireVersion::CURRENT,
     })
+}
+
+/// Decodes an owner cancellation strictly: version, handle, control, then unknown members.
+pub fn decode_cancel_request(bytes: &[u8]) -> Result<WireCancelRequest, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    let RawJson::Object(members) = parse_level(text)? else {
+        return Err(WireError::Codec("expected a JSON object".to_owned()));
+    };
+    let handle = handle_member(&members, "handle")?;
+    let control = match members.get("control") {
+        Some(span) => {
+            serde_json::from_str::<WireControlMetadata>(span.get()).map_err(wire_error)?
+        }
+        None => WireControlMetadata::default(),
+    };
+    only_members(&members, &CANCEL_MEMBERS, "unknown cancel member")?;
+    Ok(WireCancelRequest {
+        format_version: WireVersion::CURRENT,
+        handle,
+        control,
+    })
+}
+
+/// Decodes a pre-admission error response strictly. The member set is disjoint from the success
+/// and terminal envelopes', so neither of those decodes here (`remote_backend.rs` probes all
+/// three in turn).
+pub fn decode_error_response(bytes: &[u8]) -> Result<WireErrorResponse, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    let RawJson::Object(members) = parse_level(text)? else {
+        return Err(WireError::Codec("expected a JSON object".to_owned()));
+    };
+    only_members(&members, &ERROR_MEMBERS, "unknown error response member")?;
+    let code = enum_member(&members, "code")?;
+    let message = string_member(&members, "message")?;
+    // `null` is refused by the plan's own object level: the encoder omits an absent plan.
+    let partial_plan = members
+        .get("partial_plan")
+        .map(|span| decode_document(span.get()))
+        .transpose()?;
+    Ok(WireErrorResponse {
+        format_version: WireVersion::CURRENT,
+        code,
+        message,
+        partial_plan,
+    })
+}
+
+/// A mandatory handle member: absent is `InvalidQueryHandle`, like `null` or a non-string.
+fn handle_member(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<WireQueryHandle, WireError> {
+    match members.get(name) {
+        Some(span) => serde_json::from_str(span.get()).map_err(wire_error),
+        None => Err(WireError::InvalidQueryHandle),
+    }
+}
+
+/// Unknown members are refused with fixed text that never names the member.
+fn only_members(
+    members: &BTreeMap<String, &RawValue>,
+    known: &[&str],
+    message: &str,
+) -> Result<(), WireError> {
+    if members.keys().all(|key| known.contains(&key.as_str())) {
+        Ok(())
+    } else {
+        Err(WireError::Codec(message.to_owned()))
+    }
 }
 
 fn member<'a>(

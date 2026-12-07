@@ -29,6 +29,8 @@ pub enum WireError {
     UnsupportedValue,
     /// A missing, `null`, non-string or non-canonical `query_handle`.
     InvalidQueryHandle,
+    /// Metadata over a `MAX_CAPABILITY_METADATA_*` bound or with a non-string value.
+    InvalidMetadata,
 }
 
 impl WireError {
@@ -38,6 +40,7 @@ impl WireError {
             WireError::NestingTooDeep => ErrorCode::InvalidArgument,
             WireError::ValueTooLarge => ErrorCode::InvalidArgument,
             WireError::InvalidQueryHandle => ErrorCode::InvalidArgument,
+            WireError::InvalidMetadata => ErrorCode::InvalidArgument,
             WireError::ResponseBufferOverflow => ErrorCode::ResponseBufferOverflow,
             WireError::UnsupportedVersion => ErrorCode::UnsupportedVersion,
             WireError::Codec(_) => ErrorCode::CodecError,
@@ -82,6 +85,7 @@ impl fmt::Display for WireError {
             WireError::DuplicateKey => f.write_str("duplicate object key"),
             WireError::UnsupportedValue => f.write_str("value is not natively encodable"),
             WireError::InvalidQueryHandle => f.write_str("invalid query handle"),
+            WireError::InvalidMetadata => f.write_str("invalid metadata"),
         }
     }
 }

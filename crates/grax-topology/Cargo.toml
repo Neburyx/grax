@@ -4,4 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Grax topology: adjacency views over storage (placeholder stub)."
+description = "Grax topology: adjacency views over storage read products."
+
+[dependencies]
+grax-core.workspace = true
+grax-storage.workspace = true
+thiserror.workspace = true

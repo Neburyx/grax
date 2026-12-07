@@ -440,3 +440,45 @@ fn governor_refusal_at_cursor_open_is_an_error() {
     refusal_matrix(|| write.local_read(), f.a);
     write.rollback();
 }
+
+/// A non-governor open failure: `LocalRead` reads refuse while their write owner is ingesting.
+fn assert_ingest_refused<T: Topology>(topo: &T, a: NodeId, b: NodeId) {
+    let refused = |r: Result<(), TopologyError>| {
+        matches!(
+            r,
+            Err(TopologyError::Storage(StorageError::BulkIngestActive))
+        )
+    };
+    for d in DIRS {
+        match topo.neighbors(a, d, None) {
+            Err(TopologyError::Storage(StorageError::BulkIngestActive)) => {}
+            Err(other) => panic!("expected BulkIngestActive for {d:?}, got {other}"),
+            Ok(_) => panic!("ingest refusal for {d:?} surfaced as a stream"),
+        }
+        assert!(refused(topo.degree(a, d, None).map(drop)), "degree {d:?}");
+        assert!(
+            refused(topo.edges_between(a, b, d, None).map(drop)),
+            "edges_between {d:?}"
+        );
+    }
+}
+
+#[test]
+fn ingest_policy_refusal_at_open_is_an_error() {
+    let tmp = TempDb::new("adjacency-ingest");
+    let f = build(tmp.db());
+    let write = tmp.db().begin_write().unwrap();
+    write
+        .ingest(|_batch| {
+            // Every refusal happens before a table opens, so no cursor outlives either `LocalRead`.
+            assert_ingest_refused(&StoreProductTopology::new(write.local_read()), f.a, f.b);
+            assert_ingest_refused(&TopologyImpl::store(write.local_read()), f.a, f.b);
+            Ok(())
+        })
+        .unwrap();
+    // After `ingest` returns the same write owner reads normally again.
+    let topo = StoreProductTopology::new(write.local_read());
+    assert_adjacency_matrix(&topo, &f);
+    drop(topo);
+    write.rollback();
+}

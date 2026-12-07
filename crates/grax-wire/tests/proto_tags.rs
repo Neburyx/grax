@@ -1,7 +1,8 @@
-//! Criterion 1-i (division `plan/restore/stories/W4-division.md` §3.3 A–B): the parser leg of the
-//! tag proof. `grax.proto` is parsed with a closed grammar after comment stripping, `src/proto.rs`
-//! is read with syn into the same descriptor model, and every Rust message and enum must equal its
-//! `.proto` declaration. The `Value` arms are also checked against the spec's arm table (N4).
+//! Criteria 1-i and 1-ii (division `plan/restore/stories/W4-division.md` §3.3 A–B): the parser leg
+//! of the tag proof. `grax.proto` is parsed with a closed grammar after comment stripping, and
+//! `src/proto.rs` is read with syn into the same descriptor model. The two item sets must be equal
+//! and every message and enum must match its declaration. The `Value` arms are also checked against
+//! the spec's arm table (N4), and the RPC types against tonic's bounds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -10,26 +11,18 @@ use std::path::PathBuf;
 const PROTO: &str = include_str!("../../grax-server/proto/grax.proto");
 const SPEC: &str = include_str!("../../../spec/wire-format.md");
 
-/// Division §3.1 family A: the messages this pass hand-authors.
-const FAMILY_A_MESSAGES: [&str; 18] = [
-    "RunRequest",
-    "Parameter",
-    "AdminRequest",
-    "Value",
-    "NullValue",
-    "ListValue",
-    "MapValue",
-    "MapEntry",
-    "QueryHandle",
-    "ControlMetadata",
-    "ControlMetadataEntry",
-    "RequestedDeadline",
-    "EffectiveDeadline",
-    "CancelRequest",
-    "CancelResponse",
-    "Node",
-    "Edge",
-    "Path",
+/// Criterion 1-ii's completeness counts: enum values per enum and arms per oneof.
+const ENUM_VALUES: [(&str, usize); 5] = [
+    ("ErrorCode", 40),
+    ("ExecutionMode", 4),
+    ("IndexJobState", 7),
+    ("ServiceState", 6),
+    ("TerminalReason", 6),
+];
+const ONEOF_ARMS: [(&str, usize); 3] = [
+    ("row_batch::Body", 7),
+    ("terminal_envelope::Body", 3),
+    ("value::Kind", 11),
 ];
 
 const SCALARS: [&str; 15] = [
@@ -104,8 +97,8 @@ fn scalar_or_message(type_name: &str) -> FieldType {
     }
 }
 
-/// Every difference between a Rust item and its `.proto` declaration, one line per item. Only
-/// items present in `rust` are checked (completeness is W4-2's).
+/// Every difference between the Rust items and the `.proto`, one line per item, in both
+/// directions.
 fn mismatches(proto: &Descriptor, rust: &Descriptor) -> Vec<String> {
     let mut out = Vec::new();
     for (name, fields) in &rust.messages {
@@ -128,6 +121,16 @@ fn mismatches(proto: &Descriptor, rust: &Descriptor) -> Vec<String> {
                 ));
             }
             Some(_) => {}
+        }
+    }
+    for name in proto.messages.keys() {
+        if !rust.messages.contains_key(name) {
+            out.push(format!("message {name} is not authored in src/proto.rs"));
+        }
+    }
+    for name in proto.enums.keys() {
+        if !rust.enums.contains_key(name) {
+            out.push(format!("enum {name} is not authored in src/proto.rs"));
         }
     }
     out
@@ -641,8 +644,10 @@ fn rust_table() -> Descriptor {
         enums: items.enums,
         ..Descriptor::default()
     };
+    let mut referenced = BTreeSet::new();
     for (message, mut fields, oneofs) in items.messages {
         for (path, tags) in oneofs {
+            referenced.insert(path.clone());
             let arms = items
                 .oneofs
                 .get(&path)
@@ -657,6 +662,16 @@ fn rust_table() -> Descriptor {
         fields.sort_by_key(|field| field.number);
         descriptor.messages.insert(message, fields);
     }
+    // An unreferenced Oneof enum would otherwise drop out of the comparison silently.
+    let unreferenced: Vec<&String> = items
+        .oneofs
+        .keys()
+        .filter(|path| !referenced.contains(*path))
+        .collect();
+    assert!(
+        unreferenced.is_empty(),
+        "Oneof enums no message references: {unreferenced:?}"
+    );
     descriptor
 }
 
@@ -716,18 +731,25 @@ fn proto_tag_numbers_match_descriptor_contract() {
     let proto = parse_proto(PROTO);
     let rust = rust_table();
 
-    for name in FAMILY_A_MESSAGES {
-        assert!(
-            rust.messages.contains_key(name),
-            "Rust lacks message {name}"
-        );
+    for (side, descriptor) in [("grax.proto", &proto), ("Rust", &rust)] {
+        assert_eq!(descriptor.messages.len(), 41, "{side}: messages");
+        let fields: usize = descriptor.messages.values().map(Vec::len).sum();
+        assert_eq!(fields, 114, "{side}: fields");
+        let enums: Vec<(&str, usize)> = descriptor
+            .enums
+            .iter()
+            .map(|(name, values)| (name.as_str(), values.len()))
+            .collect();
+        assert_eq!(enums, ENUM_VALUES, "{side}: enums and their values");
+        let mut oneofs: BTreeMap<&str, usize> = BTreeMap::new();
+        for field in descriptor.messages.values().flatten() {
+            if let Some(oneof) = &field.oneof {
+                *oneofs.entry(oneof).or_default() += 1;
+            }
+        }
+        let oneofs: Vec<(&str, usize)> = oneofs.into_iter().collect();
+        assert_eq!(oneofs, ONEOF_ARMS, "{side}: oneofs and their arms");
     }
-    assert!(rust.enums.contains_key("ExecutionMode"));
-    let value_arms = rust.messages["Value"]
-        .iter()
-        .filter(|field| field.oneof.as_deref() == Some("value::Kind"))
-        .count();
-    assert_eq!(value_arms, 11, "value::Kind contributes Value's 11 arms");
 
     let found = mismatches(&proto, &rust);
     assert!(
@@ -864,12 +886,38 @@ fn comparator_reports_a_changed_tag() {
     assert_eq!(found.len(), 1);
     assert!(found[0].starts_with("enum ExecutionMode:"));
 
-    let mut changed = proto;
+    let mut changed = proto.clone();
     changed.messages.remove("CancelRequest");
     assert_eq!(
         mismatches(&changed, &rust),
         ["message CancelRequest is not declared in grax.proto"]
     );
+
+    let mut short = rust_table();
+    short.messages.remove("Committed");
+    short.enums.remove("ServiceState");
+    assert_eq!(
+        mismatches(&proto, &short),
+        [
+            "message Committed is not authored in src/proto.rs",
+            "enum ServiceState is not authored in src/proto.rs",
+        ]
+    );
+}
+
+/// Division §3.2 D: what tonic's generated service requires of its request and response types.
+fn assert_rpc<T: prost::Message + Default + Send + Sync + 'static>() {}
+
+#[test]
+fn rpc_types_have_the_tonic_bounds() {
+    use grax_wire::proto;
+    assert_rpc::<proto::RunRequest>();
+    assert_rpc::<proto::RowBatch>();
+    assert_rpc::<proto::AdminRequest>();
+    assert_rpc::<proto::SchemaResponse>();
+    assert_rpc::<proto::HealthResponse>();
+    assert_rpc::<proto::CancelRequest>();
+    assert_rpc::<proto::CancelResponse>();
 }
 
 #[test]

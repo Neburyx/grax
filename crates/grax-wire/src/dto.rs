@@ -40,7 +40,7 @@ impl WireQueryHandle {
 
     /// Accepts only the canonical form: re-encoding must reproduce `text`, which rejects padding,
     /// non-base64url characters and non-zero trailing bits whatever the engine tolerates.
-    fn parse(text: &str) -> Result<Self, WireError> {
+    pub(crate) fn parse(text: &str) -> Result<Self, WireError> {
         if text.len() != HANDLE_CHARS {
             return Err(WireError::InvalidQueryHandle);
         }

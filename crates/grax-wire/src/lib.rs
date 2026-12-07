@@ -5,6 +5,7 @@
 pub mod cell;
 mod codec;
 mod convert;
+mod dto;
 mod error;
 pub mod fixtures;
 mod plan;
@@ -12,8 +13,11 @@ mod value;
 pub mod version;
 
 pub use cell::{WireCell, WireEdge, WireNode, WirePath, MAX_NESTING_DEPTH, MAX_VALUE_BYTES};
-pub use codec::{from_json, to_json, MIN_RESPONSE_BYTES};
+pub use codec::{decode_request, from_json, to_json, MIN_RESPONSE_BYTES};
 pub use convert::{convert_value, convert_wire_params, EntityNameResolver};
+pub use dto::{
+    WireExecutionMode, WireFramingPreference, WireQueryHandle, WireRequest, WireRequestedDeadline,
+};
 pub use error::{WireError, WireErrorCode};
 pub use grax_core::{
     MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,

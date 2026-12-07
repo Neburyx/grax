@@ -20,6 +20,8 @@ fn expected_code(error: &WireError) -> ErrorCode {
         WireError::NestingTooDeep => ErrorCode::InvalidArgument,
         // phase5_gate.rs:697; spec :294-307
         WireError::ValueTooLarge => ErrorCode::InvalidArgument,
+        // phase5_gate.rs:7213-7219, http.rs:3028-3033; name tier 3, claim dto.rs:685
+        WireError::InvalidQueryHandle => ErrorCode::InvalidArgument,
         // phase5_gate.rs:711; spec :294-307
         WireError::ResponseBufferOverflow => ErrorCode::ResponseBufferOverflow,
         // phase5_gate.rs:620; spec :304
@@ -62,6 +64,7 @@ fn wire_error_samples() -> Vec<WireError> {
         WireError::MapEscapeRequired,
         WireError::DuplicateKey,
         WireError::UnsupportedValue,
+        WireError::InvalidQueryHandle,
     ]
 }
 

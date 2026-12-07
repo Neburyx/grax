@@ -27,6 +27,8 @@ pub enum WireError {
     MapEscapeRequired,
     DuplicateKey,
     UnsupportedValue,
+    /// A missing, `null`, non-string or non-canonical `query_handle`.
+    InvalidQueryHandle,
 }
 
 impl WireError {
@@ -35,6 +37,7 @@ impl WireError {
         match self {
             WireError::NestingTooDeep => ErrorCode::InvalidArgument,
             WireError::ValueTooLarge => ErrorCode::InvalidArgument,
+            WireError::InvalidQueryHandle => ErrorCode::InvalidArgument,
             WireError::ResponseBufferOverflow => ErrorCode::ResponseBufferOverflow,
             WireError::UnsupportedVersion => ErrorCode::UnsupportedVersion,
             WireError::Codec(_) => ErrorCode::CodecError,
@@ -78,6 +81,7 @@ impl fmt::Display for WireError {
             }
             WireError::DuplicateKey => f.write_str("duplicate object key"),
             WireError::UnsupportedValue => f.write_str("value is not natively encodable"),
+            WireError::InvalidQueryHandle => f.write_str("invalid query handle"),
         }
     }
 }

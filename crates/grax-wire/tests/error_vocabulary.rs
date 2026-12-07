@@ -22,6 +22,8 @@ fn expected_code(error: &WireError) -> ErrorCode {
         WireError::ValueTooLarge => ErrorCode::InvalidArgument,
         // phase5_gate.rs:7213-7219, http.rs:3028-3033; name tier 3, claim dto.rs:685
         WireError::InvalidQueryHandle => ErrorCode::InvalidArgument,
+        // Unpinned (owner item U-19): the request-shape code, reused by W3's capability metadata
+        WireError::InvalidMetadata => ErrorCode::InvalidArgument,
         // phase5_gate.rs:711; spec :294-307
         WireError::ResponseBufferOverflow => ErrorCode::ResponseBufferOverflow,
         // phase5_gate.rs:620; spec :304
@@ -65,6 +67,7 @@ fn wire_error_samples() -> Vec<WireError> {
         WireError::DuplicateKey,
         WireError::UnsupportedValue,
         WireError::InvalidQueryHandle,
+        WireError::InvalidMetadata,
     ]
 }
 

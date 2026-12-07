@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::de::{self, Deserializer};
+use serde::ser::{self, SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -13,7 +14,7 @@ use crate::WireError;
 const PROFILE: &str = "profile";
 
 /// An ordered, multi-segment plan; there is no synthetic root.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WirePlanDocument {
     pub segments: Vec<WirePlanNode>,
 }
@@ -76,6 +77,19 @@ fn validate_node(node: &WirePlanNode, depth: usize) -> Result<(), WireError> {
         .try_for_each(|child| validate_node(child, deeper(depth)?))
 }
 
+/// Checked: an over-deep document fails the whole encode with `NestingTooDeep` (spec :597-602),
+/// which consumers rely on to drop an unrepresentable `partial_plan`. Validating before any node
+/// is written also bounds the derived node encoder's recursion.
+impl Serialize for WirePlanDocument {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate()
+            .map_err(|e| ser::Error::custom(serde_message(e)))?;
+        let mut document = serializer.serialize_struct("WirePlanDocument", 1)?;
+        document.serialize_field("segments", &self.segments)?;
+        document.end()
+    }
+}
+
 /// Captures the document's span once; every node level borrows its children from it, so no parse
 /// recurses into a child and serde_json's recursion limit never sees the plan depth.
 /// As with `WireCell`, it cannot sit under a buffering serde construct (`#[serde(tag = ...)]`,
@@ -114,7 +128,7 @@ struct ArgLevel {
     value: String,
 }
 
-fn decode_document(text: &str) -> Result<WirePlanDocument, WireError> {
+pub(crate) fn decode_document(text: &str) -> Result<WirePlanDocument, WireError> {
     let level: DocumentLevel<'_> = object_level(text)?;
     let segments = level
         .segments

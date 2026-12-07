@@ -172,10 +172,27 @@ fn absent_profile_is_omitted_never_null() {
     ));
 }
 
+/// The JSON of `chain(depth)`'s single segment, written by hand so an over-deep document needs no
+/// encoder (the checked encode refuses one).
+fn chain_segment_json(depth: usize) -> String {
+    let opening: String = (0..depth)
+        .map(|id| format!(r#"{{"id":{id},"name":"Nested","args":[],"children":["#))
+        .collect();
+    format!(
+        r#"{opening}{{"id":{depth},"name":"Leaf","args":[],"children":[]}}{}"#,
+        "]}".repeat(depth)
+    )
+}
+
+fn chain_json(depth: usize) -> String {
+    format!(r#"{{"segments":[{}]}}"#, chain_segment_json(depth))
+}
+
 #[test]
 fn plan_depth_64_is_accepted_and_65_rejected() {
     let at_limit = chain(MAX_NESTING_DEPTH);
-    let json = to_json(&at_limit).expect("an unchecked encode");
+    let json = to_json(&at_limit).expect("a 64-deep plan encodes");
+    assert_eq!(json, chain_json(MAX_NESTING_DEPTH));
     assert!(
         serde_json::from_str::<serde_json::Value>(&json).is_err(),
         "nests past serde_json's recursion limit"
@@ -184,22 +201,35 @@ fn plan_depth_64_is_accepted_and_65_rejected() {
     assert_eq!(at_limit.validate(), Ok(()));
 
     let over = chain(MAX_NESTING_DEPTH + 1);
-    let json = to_json(&over).expect("an unchecked encode");
+    assert_eq!(to_json(&over), Err(WireError::NestingTooDeep));
     assert_eq!(
-        from_json::<WirePlanDocument>(&json),
+        from_json::<WirePlanDocument>(&chain_json(MAX_NESTING_DEPTH + 1)),
         Err(WireError::NestingTooDeep)
     );
     assert_eq!(over.validate(), Err(WireError::NestingTooDeep));
 
     // Each segment root is depth 0: a deep segment after a shallow one is still accepted.
+    let shallow = r#"{"id":99,"name":"Shallow","args":[],"children":[]}"#;
     let mut two = chain(MAX_NESTING_DEPTH);
     two.segments.insert(0, node(99, "Shallow", vec![]));
-    let json = to_json(&two).expect("an unchecked encode");
+    let json = to_json(&two).expect("each segment is within the bound");
+    assert_eq!(
+        json,
+        format!(
+            r#"{{"segments":[{shallow},{}]}}"#,
+            chain_segment_json(MAX_NESTING_DEPTH)
+        )
+    );
     assert_eq!(from_json::<WirePlanDocument>(&json), Ok(two.clone()));
     assert_eq!(two.validate(), Ok(()));
     two.segments
         .push(chain(MAX_NESTING_DEPTH + 1).segments.remove(0));
-    let json = to_json(&two).expect("an unchecked encode");
+    assert_eq!(to_json(&two), Err(WireError::NestingTooDeep));
+    let json = format!(
+        r#"{{"segments":[{shallow},{},{}]}}"#,
+        chain_segment_json(MAX_NESTING_DEPTH),
+        chain_segment_json(MAX_NESTING_DEPTH + 1)
+    );
     assert_eq!(
         from_json::<WirePlanDocument>(&json),
         Err(WireError::NestingTooDeep)

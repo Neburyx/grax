@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use grax_core::{DatabaseId, EdgeId, NodeId};
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::ser::{SerializeMap, Serializer};
+use serde::ser::{self, SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -25,6 +27,11 @@ const INFINITY: &str = "inf";
 const NEG_INFINITY: &str = "-inf";
 const NEG_ZERO: &str = "-0";
 
+/// The deepest accepted cell level; the top-level cell is depth 0 (spec :37-40).
+pub const MAX_NESTING_DEPTH: usize = 64;
+/// The largest accepted JSON encoding of one top-level cell, in bytes.
+pub const MAX_VALUE_BYTES: usize = 1 << 20;
+
 /// One result value as it travels in a JSON response or request.
 #[derive(Clone, Debug)]
 pub enum WireCell {
@@ -39,6 +46,38 @@ pub enum WireCell {
     List(Vec<WireCell>),
     /// Native unless a key starts with `$grax`, in which case the whole map is `map`-escaped.
     Map(BTreeMap<String, WireCell>),
+    Node(WireNode),
+    Edge(WireEdge),
+    /// Valid only with `edges.len() + 1` nodes; checked on encode, decode and `validate`.
+    Path(WirePath),
+}
+
+/// A node as it travels in a `node` envelope.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WireNode {
+    pub db: DatabaseId,
+    pub id: NodeId,
+    pub labels: Vec<String>,
+    pub props: BTreeMap<String, WireCell>,
+}
+
+/// An edge as it travels in an `edge` envelope; `ty` is the JSON member `type`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WireEdge {
+    pub db: DatabaseId,
+    pub id: EdgeId,
+    pub ty: String,
+    pub src: NodeId,
+    pub dst: NodeId,
+    pub props: BTreeMap<String, WireCell>,
+}
+
+/// A path as it travels in a `path` envelope: ids only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WirePath {
+    pub db: DatabaseId,
+    pub nodes: Vec<NodeId>,
+    pub edges: Vec<EdgeId>,
 }
 
 impl PartialEq for WireCell {
@@ -52,6 +91,9 @@ impl PartialEq for WireCell {
             (WireCell::Bytes(a), WireCell::Bytes(b)) => a == b,
             (WireCell::List(a), WireCell::List(b)) => a == b,
             (WireCell::Map(a), WireCell::Map(b)) => a == b,
+            (WireCell::Node(a), WireCell::Node(b)) => a == b,
+            (WireCell::Edge(a), WireCell::Edge(b)) => a == b,
+            (WireCell::Path(a), WireCell::Path(b)) => a == b,
             (
                 WireCell::Null
                 | WireCell::Bool(_)
@@ -60,16 +102,101 @@ impl PartialEq for WireCell {
                 | WireCell::Str(_)
                 | WireCell::Bytes(_)
                 | WireCell::List(_)
-                | WireCell::Map(_),
+                | WireCell::Map(_)
+                | WireCell::Node(_)
+                | WireCell::Edge(_)
+                | WireCell::Path(_),
                 _,
             ) => false,
         }
     }
 }
 
+impl WireCell {
+    /// Checks the nesting depth and that every path has one more node than edges.
+    pub fn validate(&self) -> Result<(), WireError> {
+        self.validate_at(0)
+    }
+
+    fn validate_at(&self, depth: usize) -> Result<(), WireError> {
+        match self {
+            WireCell::Null
+            | WireCell::Bool(_)
+            | WireCell::Int(_)
+            | WireCell::Float(_)
+            | WireCell::Str(_)
+            | WireCell::Bytes(_) => Ok(()),
+            WireCell::List(items) => items
+                .iter()
+                .try_for_each(|item| item.validate_at(deeper(depth)?)),
+            WireCell::Map(map)
+            | WireCell::Node(WireNode { props: map, .. })
+            | WireCell::Edge(WireEdge { props: map, .. }) => map
+                .values()
+                .try_for_each(|value| value.validate_at(deeper(depth)?)),
+            WireCell::Path(path) => check_path(path),
+        }
+    }
+}
+
+/// The depth of a child of a cell at `depth`; callers take it before visiting the child.
+fn deeper(depth: usize) -> Result<usize, WireError> {
+    if depth < MAX_NESTING_DEPTH {
+        Ok(depth + 1)
+    } else {
+        Err(WireError::NestingTooDeep)
+    }
+}
+
+fn check_path(path: &WirePath) -> Result<(), WireError> {
+    if path.nodes.len() == path.edges.len() + 1 {
+        Ok(())
+    } else {
+        Err(WireError::InvalidEntity)
+    }
+}
+
+/// The checked entry point: limits and path counts are enforced once per top-level cell, so
+/// nested cells encode through `Canonical` without re-checking.
 impl Serialize for WireCell {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
+        self.validate()
+            .and_then(|()| check_encoded_size(self))
+            .map_err(|e| ser::Error::custom(serde_message(e)))?;
+        Canonical(self).serialize(serializer)
+    }
+}
+
+/// Counts encoded bytes and fails once they pass `MAX_VALUE_BYTES`; the output is never buffered.
+struct ByteBudget(usize);
+
+impl io::Write for ByteBudget {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        if self.0 > MAX_VALUE_BYTES {
+            Err(io::Error::other("value exceeds MAX_VALUE_BYTES"))
+        } else {
+            Ok(buf.len())
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Requires a validated cell, so the measuring encode's recursion is depth-bounded.
+fn check_encoded_size(cell: &WireCell) -> Result<(), WireError> {
+    // The canonical encoding has only string keys, so the budget is its one way to fail.
+    serde_json::to_writer(ByteBudget(0), &Canonical(cell)).map_err(|_| WireError::ValueTooLarge)
+}
+
+/// A cell already checked by its top-level [`WireCell`] serialization.
+struct Canonical<'a>(&'a WireCell);
+
+impl Serialize for Canonical<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
             WireCell::Null => serializer.serialize_unit(),
             WireCell::Bool(b) => serializer.serialize_bool(*b),
             WireCell::Int(n) if is_js_safe(*n) => serializer.serialize_i64(*n),
@@ -80,13 +207,71 @@ impl Serialize for WireCell {
             },
             WireCell::Str(s) => serializer.serialize_str(s),
             WireCell::Bytes(bytes) => envelope(serializer, "bytes", &STANDARD.encode(bytes)),
-            WireCell::List(items) => serializer.collect_seq(items),
+            WireCell::List(items) => serializer.collect_seq(items.iter().map(Canonical)),
             WireCell::Map(map) if map.keys().any(|k| k.starts_with(RESERVED_PREFIX)) => {
-                envelope(serializer, "map", map)
+                envelope(serializer, "map", &CanonicalMap(map))
             }
-            WireCell::Map(map) => serializer.collect_map(map),
+            WireCell::Map(map) => CanonicalMap(map).serialize(serializer),
+            WireCell::Node(node) => envelope(serializer, "node", &EntityPayload::Node(node)),
+            WireCell::Edge(edge) => envelope(serializer, "edge", &EntityPayload::Edge(edge)),
+            WireCell::Path(path) => envelope(serializer, "path", &EntityPayload::Path(path)),
         }
     }
+}
+
+struct CanonicalMap<'a>(&'a BTreeMap<String, WireCell>);
+
+impl Serialize for CanonicalMap<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(key, value)| (key, Canonical(value))))
+    }
+}
+
+/// An entity envelope's payload, in spec member order.
+enum EntityPayload<'a> {
+    Node(&'a WireNode),
+    Edge(&'a WireEdge),
+    Path(&'a WirePath),
+}
+
+impl Serialize for EntityPayload<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            EntityPayload::Node(node) => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry("db", &uuid_string(node.db))?;
+                map.serialize_entry("id", &node.id.0.to_string())?;
+                map.serialize_entry("labels", &node.labels)?;
+                map.serialize_entry("props", &CanonicalMap(&node.props))?;
+                map.end()
+            }
+            EntityPayload::Edge(edge) => {
+                let mut map = serializer.serialize_map(Some(6))?;
+                map.serialize_entry("db", &uuid_string(edge.db))?;
+                map.serialize_entry("id", &edge.id.0.to_string())?;
+                map.serialize_entry("type", &edge.ty)?;
+                map.serialize_entry("src", &edge.src.0.to_string())?;
+                map.serialize_entry("dst", &edge.dst.0.to_string())?;
+                map.serialize_entry("props", &CanonicalMap(&edge.props))?;
+                map.end()
+            }
+            EntityPayload::Path(path) => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("db", &uuid_string(path.db))?;
+                map.serialize_entry("nodes", &id_strings(path.nodes.iter().map(|n| n.0)))?;
+                map.serialize_entry("edges", &id_strings(path.edges.iter().map(|e| e.0)))?;
+                map.end()
+            }
+        }
+    }
+}
+
+fn uuid_string(db: DatabaseId) -> String {
+    format!("{:032x}", db.0)
+}
+
+fn id_strings(ids: impl Iterator<Item = u64>) -> Vec<String> {
+    ids.map(|id| id.to_string()).collect()
 }
 
 fn envelope<S: Serializer, T: Serialize + ?Sized>(
@@ -195,15 +380,24 @@ impl<'de> Visitor<'de> for RawJsonVisitor {
 impl<'de> Deserialize<'de> for WireCell {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let span = Box::<RawValue>::deserialize(deserializer)?;
-        decode_cell(span.get()).map_err(|e| de::Error::custom(serde_message(e)))
+        decode_root(span.get()).map_err(|e| de::Error::custom(serde_message(e)))
     }
+}
+
+fn decode_root(text: &str) -> Result<WireCell, WireError> {
+    // Raw-span preflight: every nested span lies inside this one, and nothing is parsed or
+    // allocated from it yet.
+    if text.len() > MAX_VALUE_BYTES {
+        return Err(WireError::ValueTooLarge);
+    }
+    decode_cell(text, 0)
 }
 
 fn parse_level(text: &str) -> Result<RawJson<'_>, WireError> {
     serde_json::from_str(text).map_err(wire_error)
 }
 
-fn decode_cell(text: &str) -> Result<WireCell, WireError> {
+fn decode_cell(text: &str, depth: usize) -> Result<WireCell, WireError> {
     match parse_level(text)? {
         RawJson::Null => Ok(WireCell::Null),
         RawJson::Bool(b) => Ok(WireCell::Bool(b)),
@@ -218,29 +412,36 @@ fn decode_cell(text: &str) -> Result<WireCell, WireError> {
         RawJson::Str(s) => Ok(WireCell::Str(s)),
         RawJson::Array(children) => children
             .iter()
-            .map(|child| decode_cell(child.get()))
+            .map(|child| decode_cell(child.get(), deeper(depth)?))
             .collect::<Result<_, _>>()
             .map(WireCell::List),
-        RawJson::Object(members) if members.contains_key(TAG_KEY) => decode_envelope(&members),
+        RawJson::Object(members) if members.contains_key(TAG_KEY) => {
+            decode_envelope(&members, depth)
+        }
         RawJson::Object(members) => {
             if members.keys().any(|k| k.starts_with(RESERVED_PREFIX)) {
                 return Err(WireError::MapEscapeRequired);
             }
-            decode_members(&members).map(WireCell::Map)
+            decode_members(&members, depth).map(WireCell::Map)
         }
     }
 }
 
+/// The values of a map at `depth`, each one level deeper.
 fn decode_members(
     members: &BTreeMap<String, &RawValue>,
+    depth: usize,
 ) -> Result<BTreeMap<String, WireCell>, WireError> {
     members
         .iter()
-        .map(|(key, child)| Ok((key.clone(), decode_cell(child.get())?)))
+        .map(|(key, child)| Ok((key.clone(), decode_cell(child.get(), deeper(depth)?)?)))
         .collect()
 }
 
-fn decode_envelope(members: &BTreeMap<String, &RawValue>) -> Result<WireCell, WireError> {
+fn decode_envelope(
+    members: &BTreeMap<String, &RawValue>,
+    depth: usize,
+) -> Result<WireCell, WireError> {
     let (Some(tag), Some(payload), 2) = (
         members.get(TAG_KEY),
         members.get(PAYLOAD_KEY),
@@ -252,14 +453,17 @@ fn decode_envelope(members: &BTreeMap<String, &RawValue>) -> Result<WireCell, Wi
         return Err(WireError::InvalidEnvelope);
     };
     // Checked before the payload is parsed, so an unknown tag wins over any payload fault.
-    let decode: fn(RawJson<'_>) -> Result<WireCell, WireError> = match tag.as_str() {
-        "int" => decode_tagged_int,
-        "f64" => decode_tagged_float,
-        "bytes" => decode_tagged_bytes,
+    let decode: fn(RawJson<'_>, usize) -> Result<WireCell, WireError> = match tag.as_str() {
+        "int" => |payload, _| decode_tagged_int(payload),
+        "f64" => |payload, _| decode_tagged_float(payload),
+        "bytes" => |payload, _| decode_tagged_bytes(payload),
         "map" => decode_map_escape,
+        "node" => decode_node,
+        "edge" => decode_edge,
+        "path" => |payload, _| decode_path(payload),
         _ => return Err(WireError::UnknownTag),
     };
-    decode(parse_level(payload.get())?)
+    decode(parse_level(payload.get())?, depth)
 }
 
 fn decode_tagged_int(payload: RawJson<'_>) -> Result<WireCell, WireError> {
@@ -297,7 +501,7 @@ fn decode_tagged_bytes(payload: RawJson<'_>) -> Result<WireCell, WireError> {
         .map_err(|_| WireError::NonCanonicalBase64)
 }
 
-fn decode_map_escape(payload: RawJson<'_>) -> Result<WireCell, WireError> {
+fn decode_map_escape(payload: RawJson<'_>, depth: usize) -> Result<WireCell, WireError> {
     let RawJson::Object(members) = payload else {
         return Err(WireError::InvalidEnvelope);
     };
@@ -305,5 +509,102 @@ fn decode_map_escape(payload: RawJson<'_>) -> Result<WireCell, WireError> {
     if !members.keys().any(|k| k.starts_with(RESERVED_PREFIX)) {
         return Err(WireError::InvalidEnvelope);
     }
-    decode_members(&members).map(WireCell::Map)
+    decode_members(&members, depth).map(WireCell::Map)
+}
+
+fn decode_node(payload: RawJson<'_>, depth: usize) -> Result<WireCell, WireError> {
+    let [db, id, labels, props] = entity_members(payload, ["db", "id", "labels", "props"])?;
+    Ok(WireCell::Node(WireNode {
+        db: decode_uuid(db)?,
+        id: NodeId(decode_id(id)?),
+        labels: decode_array(labels, decode_string)?,
+        props: decode_props(props, depth)?,
+    }))
+}
+
+fn decode_edge(payload: RawJson<'_>, depth: usize) -> Result<WireCell, WireError> {
+    let [db, id, ty, src, dst, props] =
+        entity_members(payload, ["db", "id", "type", "src", "dst", "props"])?;
+    Ok(WireCell::Edge(WireEdge {
+        db: decode_uuid(db)?,
+        id: EdgeId(decode_id(id)?),
+        ty: decode_string(ty)?,
+        src: NodeId(decode_id(src)?),
+        dst: NodeId(decode_id(dst)?),
+        props: decode_props(props, depth)?,
+    }))
+}
+
+fn decode_path(payload: RawJson<'_>) -> Result<WireCell, WireError> {
+    let [db, nodes, edges] = entity_members(payload, ["db", "nodes", "edges"])?;
+    let path = WirePath {
+        db: decode_uuid(db)?,
+        nodes: decode_array(nodes, |id| decode_id(id).map(NodeId))?,
+        edges: decode_array(edges, |id| decode_id(id).map(EdgeId))?,
+    };
+    check_path(&path)?;
+    Ok(WireCell::Path(path))
+}
+
+/// The payload's member spans in `names` order; the payload must have exactly those members.
+fn entity_members<'a, const N: usize>(
+    payload: RawJson<'a>,
+    names: [&str; N],
+) -> Result<[&'a RawValue; N], WireError> {
+    let RawJson::Object(members) = payload else {
+        return Err(WireError::InvalidEnvelope);
+    };
+    if members.len() != N {
+        return Err(WireError::InvalidEntity);
+    }
+    let spans = names
+        .iter()
+        .map(|name| members.get(*name).copied().ok_or(WireError::InvalidEntity))
+        .collect::<Result<Vec<_>, _>>()?;
+    <[&RawValue; N]>::try_from(spans).map_err(|_| WireError::InvalidEntity)
+}
+
+fn decode_string(span: &RawValue) -> Result<String, WireError> {
+    match parse_level(span.get())? {
+        RawJson::Str(s) => Ok(s),
+        _ => Err(WireError::InvalidEntity),
+    }
+}
+
+/// Lowercase 32-hex, no dashes.
+fn decode_uuid(span: &RawValue) -> Result<DatabaseId, WireError> {
+    let s = decode_string(span)?;
+    let canonical = s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    match u128::from_str_radix(&s, 16) {
+        Ok(db) if canonical => Ok(DatabaseId(db)),
+        _ => Err(WireError::InvalidEntity),
+    }
+}
+
+/// `0|[1-9][0-9]*` within `u64`.
+fn decode_id(span: &RawValue) -> Result<u64, WireError> {
+    let s = decode_string(span)?;
+    match s.parse::<u64>() {
+        // The round-trip comparison rejects `+` and leading zeros, which `parse` accepts.
+        Ok(id) if id.to_string() == s => Ok(id),
+        _ => Err(WireError::InvalidEntity),
+    }
+}
+
+fn decode_array<T>(
+    span: &RawValue,
+    decode: impl Fn(&RawValue) -> Result<T, WireError>,
+) -> Result<Vec<T>, WireError> {
+    match parse_level(span.get())? {
+        RawJson::Array(children) => children.into_iter().map(decode).collect(),
+        _ => Err(WireError::InvalidEntity),
+    }
+}
+
+/// `props` keys are taken literally: it is a fixed payload member, not a cell map.
+fn decode_props(span: &RawValue, depth: usize) -> Result<BTreeMap<String, WireCell>, WireError> {
+    match parse_level(span.get())? {
+        RawJson::Object(members) => decode_members(&members, depth),
+        _ => Err(WireError::InvalidEntity),
+    }
 }

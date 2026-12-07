@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::WireError;
 
 /// serde errors carry only a message, so each typed error crosses serde as a fixed marker.
-const MARKERS: [(&str, WireError); 6] = [
+const MARKERS: [(&str, WireError); 9] = [
     ("grax-wire: duplicate key", WireError::DuplicateKey),
     ("grax-wire: invalid envelope", WireError::InvalidEnvelope),
     ("grax-wire: unknown tag", WireError::UnknownTag),
@@ -19,6 +19,9 @@ const MARKERS: [(&str, WireError); 6] = [
         "grax-wire: map escape required",
         WireError::MapEscapeRequired,
     ),
+    ("grax-wire: invalid entity", WireError::InvalidEntity),
+    ("grax-wire: nesting too deep", WireError::NestingTooDeep),
+    ("grax-wire: value too large", WireError::ValueTooLarge),
 ];
 
 /// Encodes `value` as canonical JSON.

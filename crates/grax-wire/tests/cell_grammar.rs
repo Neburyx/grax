@@ -1,9 +1,11 @@
-//! Criterion 2a-ii: `from_json` decodes non-entity cells strictly and round-trips them byte-exact
-//! (spec :8-73).
+//! Criteria 2a-ii and 2b: `from_json` decodes cells, entity envelopes included, strictly and
+//! round-trips them byte-exact (spec :8-73).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
-use grax_wire::{from_json, to_json, WireCell, WireError};
+use grax_core::{DatabaseId, EdgeId, NodeId};
+use grax_wire::{from_json, to_json, WireCell, WireEdge, WireError, WireNode, WirePath};
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -18,6 +20,43 @@ fn map(entries: &[(&str, WireCell)]) -> WireCell {
 
 fn str_cell(s: &str) -> WireCell {
     WireCell::Str(s.to_owned())
+}
+
+const DB: DatabaseId = DatabaseId(0x1234);
+
+fn node(id: u64, labels: &[&str], props: &[(&str, WireCell)]) -> WireCell {
+    WireCell::Node(WireNode {
+        db: DB,
+        id: NodeId(id),
+        labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+        props: props_of(props),
+    })
+}
+
+fn edge(id: u64, ty: &str, src: u64, dst: u64, props: &[(&str, WireCell)]) -> WireCell {
+    WireCell::Edge(WireEdge {
+        db: DB,
+        id: EdgeId(id),
+        ty: ty.to_owned(),
+        src: NodeId(src),
+        dst: NodeId(dst),
+        props: props_of(props),
+    })
+}
+
+fn path(nodes: &[u64], edges: &[u64]) -> WireCell {
+    WireCell::Path(WirePath {
+        db: DB,
+        nodes: nodes.iter().copied().map(NodeId).collect(),
+        edges: edges.iter().copied().map(EdgeId).collect(),
+    })
+}
+
+fn props_of(entries: &[(&str, WireCell)]) -> BTreeMap<String, WireCell> {
+    entries
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), value.clone()))
+        .collect()
 }
 
 fn assert_round_trips(cases: &[(&str, WireCell)]) {
@@ -47,6 +86,312 @@ fn nested_map_escapes(depth: usize) -> (String, WireCell) {
         cell = map(&[("$grax-k", cell)]);
     }
     (json, cell)
+}
+
+/// `depth` nested nodes, each holding the next in `props.p`, around `0`: three JSON objects per
+/// cell level.
+fn nested_nodes(depth: usize) -> (String, WireCell) {
+    let mut json = "0".to_owned();
+    let mut cell = WireCell::Int(0);
+    for _ in 0..depth {
+        json = format!(
+            r#"{{"$grax":"node","v":{{"db":"00000000000000000000000000001234","id":"1","labels":[],"props":{{"p":{json}}}}}}}"#
+        );
+        cell = node(1, &[], &[("p", cell)]);
+    }
+    (json, cell)
+}
+
+const SPEC_NODE: &str = r#"{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"42","labels":["Person"],"props":{"age":36,"name":"Ada"}}}"#;
+const SPEC_EDGE: &str = r#"{"$grax":"edge","v":{"db":"00000000000000000000000000001234","id":"5","type":"KNOWS","src":"42","dst":"43","props":{"since":2026}}}"#;
+const SPEC_PATH: &str = r#"{"$grax":"path","v":{"db":"00000000000000000000000000001234","nodes":["42","43"],"edges":["5"]}}"#;
+const SPEC_COLLECT: &str = r#"[{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"42","labels":["Person"],"props":{"name":"Ada"}}},{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"43","labels":["Person"],"props":{"name":"Grace"}}}]"#;
+
+#[test]
+fn spec_entity_examples_round_trip_byte_exact() {
+    let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/wire-format.md");
+    let spec = std::fs::read_to_string(&spec_path).unwrap();
+    for literal in [SPEC_NODE, SPEC_EDGE, SPEC_PATH, SPEC_COLLECT] {
+        assert!(spec.contains(literal), "not in the spec: {literal}");
+    }
+    assert_round_trips(&[
+        (
+            SPEC_NODE,
+            node(
+                42,
+                &["Person"],
+                &[("age", WireCell::Int(36)), ("name", str_cell("Ada"))],
+            ),
+        ),
+        (
+            SPEC_EDGE,
+            edge(5, "KNOWS", 42, 43, &[("since", WireCell::Int(2026))]),
+        ),
+        (SPEC_PATH, path(&[42, 43], &[5])),
+        (
+            SPEC_COLLECT,
+            WireCell::List(vec![
+                node(42, &["Person"], &[("name", str_cell("Ada"))]),
+                node(43, &["Person"], &[("name", str_cell("Grace"))]),
+            ]),
+        ),
+    ]);
+}
+
+#[test]
+fn phase5_gate_entity_rows_round_trip() {
+    // grax-server/tests/phase5_gate.rs:913-924 and the `resultcell_json` array at :837.
+    let ada = node(42, &["Person"], &[("name", str_cell("Ada"))]);
+    let knows = edge(5, "KNOWS", 42, 43, &[("since", WireCell::Int(2026))]);
+    let route = path(&[42, 43], &[5]);
+    let ada_json = r#"{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"42","labels":["Person"],"props":{"name":"Ada"}}}"#;
+    let matrix = format!(
+        r#"[null,true,7,1.5,"plain",{{"$grax":"bytes","v":"AAEC/w=="}},{ada_json},{SPEC_EDGE},{SPEC_PATH},[{ada_json}]]"#
+    );
+    assert_round_trips(&[
+        (ada_json, ada.clone()),
+        (SPEC_EDGE, knows.clone()),
+        (SPEC_PATH, route.clone()),
+        (
+            matrix.as_str(),
+            WireCell::List(vec![
+                WireCell::Null,
+                WireCell::Bool(true),
+                WireCell::Int(7),
+                WireCell::Float(1.5),
+                str_cell("plain"),
+                WireCell::Bytes(vec![0, 1, 2, 255]),
+                ada.clone(),
+                knows,
+                route,
+                WireCell::List(vec![ada]),
+            ]),
+        ),
+    ]);
+}
+
+/// Every `<ID>` site holding `id`: a node's `id`, an edge's `src`, a path's `nodes` and `edges`.
+fn id_sites(id: &str) -> [String; 4] {
+    let db = r#""db":"00000000000000000000000000001234""#;
+    [
+        format!(r#"{{"$grax":"node","v":{{{db},"id":{id},"labels":[],"props":{{}}}}}}"#),
+        format!(
+            r#"{{"$grax":"edge","v":{{{db},"id":"1","type":"T","src":{id},"dst":"2","props":{{}}}}}}"#
+        ),
+        format!(r#"{{"$grax":"path","v":{{{db},"nodes":[{id}],"edges":[]}}}}"#),
+        format!(r#"{{"$grax":"path","v":{{{db},"nodes":["1","2"],"edges":[{id}]}}}}"#),
+    ]
+}
+
+fn db_site(db: &str) -> String {
+    format!(r#"{{"$grax":"path","v":{{"db":{db},"nodes":["1"],"edges":[]}}}}"#)
+}
+
+#[test]
+fn entity_identifier_faults() {
+    for id in [
+        r#""042""#,
+        r#""+42""#,
+        r#""-1""#,
+        r#""""#,
+        r#""4 2""#,
+        r#"" 42""#,
+        r#""18446744073709551616""#,
+        "42",
+        "null",
+    ] {
+        for json in id_sites(id) {
+            assert_eq!(
+                from_json::<WireCell>(&json).unwrap_err(),
+                WireError::InvalidEntity,
+                "{json}"
+            );
+        }
+    }
+    for db in [
+        r#""0000000000000000000000000000ABCD""#,
+        r#""0000000000000000000000000001234""#,
+        r#""000000000000000000000000000001234""#,
+        r#""00000000-0000-0000-0000-000000001234""#,
+        r#""0x000000000000000000000000001234""#,
+        r#""+0000000000000000000000000001234""#,
+        r#""000000000000000000000000000012g4""#,
+        "4660",
+    ] {
+        let json = db_site(db);
+        assert_eq!(
+            from_json::<WireCell>(&json).unwrap_err(),
+            WireError::InvalidEntity,
+            "{json}"
+        );
+    }
+
+    for id in [r#""0""#, r#""18446744073709551615""#] {
+        let [node_json, edge_json, path_json, _] = id_sites(id);
+        for json in [node_json, edge_json, path_json] {
+            let cell = from_json::<WireCell>(&json).unwrap();
+            assert_eq!(to_json(&cell).unwrap(), json);
+        }
+    }
+    let max_db = db_site(r#""ffffffffffffffffffffffffffffffff""#);
+    let decoded = from_json::<WireCell>(&max_db).unwrap();
+    assert_eq!(
+        decoded,
+        WireCell::Path(WirePath {
+            db: DatabaseId(u128::MAX),
+            nodes: vec![NodeId(1)],
+            edges: vec![],
+        })
+    );
+    assert_eq!(to_json(&decoded).unwrap(), max_db);
+}
+
+#[test]
+fn entity_payload_member_faults() {
+    let db = r#""db":"00000000000000000000000000001234""#;
+    let node_with = |members: &str| format!(r#"{{"$grax":"node","v":{{{db},{members}}}}}"#);
+    let edge_with = |members: &str| format!(r#"{{"$grax":"edge","v":{{{db},{members}}}}}"#);
+    let path_with = |members: &str| format!(r#"{{"$grax":"path","v":{{{db},{members}}}}}"#);
+    let cases = [
+        // Duplicate members and duplicate property keys.
+        (
+            node_with(r#""id":"1","id":"1","labels":[],"props":{}"#),
+            WireError::DuplicateKey,
+        ),
+        (
+            edge_with(r#""id":"1","type":"T","type":"T","src":"1","dst":"2","props":{}"#),
+            WireError::DuplicateKey,
+        ),
+        (
+            path_with(r#""nodes":["1"],"nodes":["1"],"edges":[]"#),
+            WireError::DuplicateKey,
+        ),
+        (
+            node_with(r#""id":"1","labels":[],"props":{"a":1,"a":2}"#),
+            WireError::DuplicateKey,
+        ),
+        // Extra and missing members.
+        (
+            node_with(r#""id":"1","labels":[],"props":{},"x":0"#),
+            WireError::InvalidEntity,
+        ),
+        (
+            node_with(r#""id":"1","labels":[]"#),
+            WireError::InvalidEntity,
+        ),
+        (
+            node_with(r#""id":"1","labels":[],"prop":{}"#),
+            WireError::InvalidEntity,
+        ),
+        (
+            edge_with(r#""id":"1","type":"T","src":"1","dst":"2","props":{},"x":0"#),
+            WireError::InvalidEntity,
+        ),
+        (
+            edge_with(r#""id":"1","src":"1","dst":"2","props":{}"#),
+            WireError::InvalidEntity,
+        ),
+        (
+            path_with(r#""nodes":["1"],"edges":[],"x":0"#),
+            WireError::InvalidEntity,
+        ),
+        (path_with(r#""nodes":["1"]"#), WireError::InvalidEntity),
+        // Member values of the wrong JSON type.
+        (
+            node_with(r#""id":"1","labels":"Person","props":{}"#),
+            WireError::InvalidEntity,
+        ),
+        (
+            node_with(r#""id":"1","labels":["A",1],"props":{}"#),
+            WireError::InvalidEntity,
+        ),
+        (
+            node_with(r#""id":"1","labels":[],"props":[]"#),
+            WireError::InvalidEntity,
+        ),
+        (
+            edge_with(r#""id":"1","type":7,"src":"1","dst":"2","props":{}"#),
+            WireError::InvalidEntity,
+        ),
+        (
+            path_with(r#""nodes":"1","edges":[]"#),
+            WireError::InvalidEntity,
+        ),
+        // The payload or the envelope itself is malformed.
+        (
+            r#"{"$grax":"node","v":[]}"#.to_owned(),
+            WireError::InvalidEnvelope,
+        ),
+        (
+            r#"{"$grax":"path","v":"42"}"#.to_owned(),
+            WireError::InvalidEnvelope,
+        ),
+        (
+            format!(r#"{{"$grax":"path","v":{{{db},"nodes":["1"],"edges":[]}},"x":0}}"#),
+            WireError::InvalidEnvelope,
+        ),
+    ];
+    for (json, expected) in cases {
+        assert_eq!(
+            from_json::<WireCell>(&json).unwrap_err(),
+            expected,
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn path_count_rule_is_enforced_on_decode_and_encode() {
+    let quoted = |ids: &[u64]| {
+        ids.iter()
+            .map(|id| format!(r#""{id}""#))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let bad_counts: [(&[u64], &[u64]); 3] = [(&[1], &[1]), (&[], &[]), (&[1, 2, 3], &[1])];
+    for (nodes, edges) in bad_counts {
+        let json = format!(
+            r#"{{"$grax":"path","v":{{"db":"00000000000000000000000000001234","nodes":[{}],"edges":[{}]}}}}"#,
+            quoted(nodes),
+            quoted(edges)
+        );
+        let in_list = format!("[1,{json}]");
+        assert_rejects(&[
+            (json.as_str(), WireError::InvalidEntity),
+            (in_list.as_str(), WireError::InvalidEntity),
+        ]);
+        let bad = path(nodes, edges);
+        for cell in [
+            bad.clone(),
+            WireCell::List(vec![WireCell::Null, bad.clone()]),
+            node(1, &[], &[("route", bad)]),
+        ] {
+            assert_eq!(
+                to_json(&cell).unwrap_err(),
+                WireError::InvalidEntity,
+                "{cell:?}"
+            );
+        }
+    }
+    assert_round_trips(&[(
+        r#"{"$grax":"path","v":{"db":"00000000000000000000000000001234","nodes":["1"],"edges":[]}}"#,
+        path(&[1], &[]),
+    )]);
+}
+
+#[test]
+fn entity_props_keys_are_literal() {
+    assert_round_trips(&[(
+        r#"{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"1","labels":[],"props":{"$grax-k":1,"plain":{"$grax":"int","v":"9007199254740992"}}}}"#,
+        node(
+            1,
+            &[],
+            &[
+                ("$grax-k", WireCell::Int(1)),
+                ("plain", WireCell::Int(9_007_199_254_740_992)),
+            ],
+        ),
+    )]);
 }
 
 #[test]
@@ -333,7 +678,7 @@ fn wire_cell_inside_containers_uses_the_owned_span_entry() {
 }
 
 #[test]
-fn depth_64_map_escapes_and_lists_decode() {
+fn depth_64_map_escapes_lists_and_node_props_decode() {
     let (json, cell) = nested_map_escapes(64);
     assert!(
         serde_json::from_str::<serde_json::Value>(&json).is_err(),
@@ -351,6 +696,13 @@ fn depth_64_map_escapes_and_lists_decode() {
     }
     let lists = format!("{}0{}", "[".repeat(64), "]".repeat(64));
     assert_round_trips(&[(lists.as_str(), list)]);
+
+    let (json, cell) = nested_nodes(64);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&json).is_err(),
+        "64 nested node props must exceed serde_json's own recursion limit"
+    );
+    assert_round_trips(&[(json.as_str(), cell)]);
 }
 
 struct FailingValue;
@@ -381,6 +733,56 @@ fn float_strategy() -> impl Strategy<Value = f64> {
     ]
 }
 
+fn entity_strategy(
+    props: impl Strategy<Value = BTreeMap<String, WireCell>> + Clone,
+) -> impl Strategy<Value = WireCell> {
+    prop_oneof![
+        (
+            any::<u128>(),
+            any::<u64>(),
+            proptest::collection::vec("[A-Za-z]{0,4}", 0..3),
+            props.clone(),
+        )
+            .prop_map(|(db, id, labels, props)| WireCell::Node(WireNode {
+                db: DatabaseId(db),
+                id: NodeId(id),
+                labels,
+                props,
+            })),
+        (
+            any::<u128>(),
+            (any::<u64>(), any::<u64>(), any::<u64>()),
+            "[A-Z]{0,4}",
+            props,
+        )
+            .prop_map(|(db, (id, src, dst), ty, props)| WireCell::Edge(WireEdge {
+                db: DatabaseId(db),
+                id: EdgeId(id),
+                ty,
+                src: NodeId(src),
+                dst: NodeId(dst),
+                props,
+            })),
+        (
+            any::<u128>(),
+            proptest::collection::vec(any::<u64>(), 1..5),
+            any::<u64>(),
+        )
+            .prop_map(|(db, nodes, edge_seed)| {
+                let edges = (1..nodes.len() as u64)
+                    .map(|i| EdgeId(edge_seed.wrapping_add(i)))
+                    .collect();
+                WireCell::Path(WirePath {
+                    db: DatabaseId(db),
+                    nodes: nodes.into_iter().map(NodeId).collect(),
+                    edges,
+                })
+            }),
+    ]
+}
+
+const KEYS: &str = "[a-z]{0,4}|\\$grax[a-z-]{0,4}";
+
 fn cell_strategy() -> impl Strategy<Value = WireCell> {
     let leaf = prop_oneof![
         Just(WireCell::Null),
@@ -389,19 +791,20 @@ fn cell_strategy() -> impl Strategy<Value = WireCell> {
         float_strategy().prop_map(WireCell::Float),
         any::<String>().prop_map(WireCell::Str),
         proptest::collection::vec(any::<u8>(), 0..16).prop_map(WireCell::Bytes),
+        entity_strategy(Just(BTreeMap::new())),
     ];
     leaf.prop_recursive(4, 48, 6, |inner| {
         prop_oneof![
             proptest::collection::vec(inner.clone(), 0..6).prop_map(WireCell::List),
-            proptest::collection::btree_map("[a-z]{0,4}|\\$grax[a-z-]{0,4}", inner, 0..6)
-                .prop_map(WireCell::Map),
+            proptest::collection::btree_map(KEYS, inner.clone(), 0..6).prop_map(WireCell::Map),
+            entity_strategy(proptest::collection::btree_map(KEYS, inner, 0..4)),
         ]
     })
 }
 
 proptest! {
     #[test]
-    fn non_entity_cells_round_trip(cell in cell_strategy()) {
+    fn cells_round_trip(cell in cell_strategy()) {
         let json = to_json(&cell).unwrap();
         let decoded = from_json::<WireCell>(&json).unwrap();
         prop_assert_eq!(&decoded, &cell);

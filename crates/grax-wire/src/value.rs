@@ -139,7 +139,8 @@ fn native_decode_error(error: WireError) -> WireError {
         | WireError::ResponseBufferOverflow
         | WireError::UnsupportedVersion
         | WireError::UnknownEnum
-        | WireError::UnsupportedValue => error,
+        | WireError::UnsupportedValue
+        | WireError::InvalidQueryHandle => error,
     }
 }
 

@@ -1,9 +1,13 @@
 //! JSON entry points and the typed-error channel through serde.
 
-use serde::de::DeserializeOwned;
-use serde::Serialize;
+use std::collections::BTreeMap;
 
-use crate::WireError;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use crate::cell::{decode_root, parse_level, RawJson};
+use crate::{WireError, WireQueryHandle, WireRequest, WireRequestedDeadline, WireVersion};
 
 /// The smallest accepted response byte cap: the largest `Committed` acknowledgement always fits
 /// within it.
@@ -13,7 +17,9 @@ pub const MIN_RESPONSE_BYTES: usize = 192;
 const NATIVE_VIOLATION_MSG: &str = "grax-wire: native value violation";
 
 /// serde errors carry only a message, so each typed error crosses serde as a fixed marker.
-const MARKERS: [(&str, WireError); 10] = [
+/// Markers may share a prefix (`"grax-wire: invalid "`): [`wire_error`] matches a whole marker
+/// followed by nothing or serde_json's position suffix, so none can be mistaken for another.
+const MARKERS: [(&str, WireError); 12] = [
     ("grax-wire: duplicate key", WireError::DuplicateKey),
     ("grax-wire: invalid envelope", WireError::InvalidEnvelope),
     ("grax-wire: unknown tag", WireError::UnknownTag),
@@ -30,6 +36,24 @@ const MARKERS: [(&str, WireError); 10] = [
     ("grax-wire: nesting too deep", WireError::NestingTooDeep),
     ("grax-wire: value too large", WireError::ValueTooLarge),
     (NATIVE_VIOLATION_MSG, WireError::UnsupportedValue),
+    (
+        "grax-wire: unsupported version",
+        WireError::UnsupportedVersion,
+    ),
+    (
+        "grax-wire: invalid query handle",
+        WireError::InvalidQueryHandle,
+    ),
+];
+
+const REQUEST_MEMBERS: [&str; 7] = [
+    "query_handle",
+    "requested_deadline",
+    "statement",
+    "params",
+    "mode",
+    "framing",
+    "format_version",
 ];
 
 /// Encodes `value` as canonical JSON.
@@ -65,4 +89,152 @@ pub(crate) fn wire_error(error: serde_json::Error) -> WireError {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(" at line "))
         })
         .map_or(WireError::Codec(message), |(_, marked)| marked.clone())
+}
+
+/// Reads only `format_version`; every other member is skipped by serde_json's non-recursive
+/// `ignore_value`, so the probe neither materializes nor depth-limits the rest of the document.
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(default)]
+    format_version: Option<u32>,
+}
+
+/// The version check every decoder runs first: a non-object or a syntax failure anywhere is
+/// `Codec`, an absent or non-`u32` version is `Codec`, and any other version is
+/// `UnsupportedVersion`.
+pub(crate) fn check_version(text: &str) -> Result<(), WireError> {
+    // serde's derived struct visitor also accepts the array form, so require an object first.
+    if !text
+        .trim_start_matches([' ', '\t', '\n', '\r'])
+        .starts_with('{')
+    {
+        return Err(WireError::Codec("expected a JSON object".to_owned()));
+    }
+    let probe: VersionProbe = serde_json::from_str(text).map_err(wire_error)?;
+    match probe.format_version {
+        None => Err(WireError::Codec("missing format_version".to_owned())),
+        Some(version) if WireVersion(version) == WireVersion::CURRENT => Ok(()),
+        Some(_) => Err(WireError::UnsupportedVersion),
+    }
+}
+
+fn utf8(bytes: &[u8]) -> Result<&str, WireError> {
+    std::str::from_utf8(bytes).map_err(|_| WireError::Codec("body is not UTF-8".to_owned()))
+}
+
+/// Decodes a query request strictly, in spec order: version, handle, deadline, the remaining
+/// members, and `params` last.
+pub fn decode_request(bytes: &[u8]) -> Result<WireRequest, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    let RawJson::Object(members) = parse_level(text)? else {
+        return Err(WireError::Codec("expected a JSON object".to_owned()));
+    };
+    let query_handle = match members.get("query_handle") {
+        Some(span) => serde_json::from_str::<WireQueryHandle>(span.get()).map_err(wire_error)?,
+        None => return Err(WireError::InvalidQueryHandle),
+    };
+    let requested_deadline = match members.get("requested_deadline") {
+        None => None,
+        Some(span) => match parse_level(span.get())? {
+            RawJson::Null => None,
+            RawJson::Object(_) => Some(
+                serde_json::from_str::<WireRequestedDeadline>(span.get()).map_err(wire_error)?,
+            ),
+            _ => {
+                return Err(WireError::Codec(
+                    "requested_deadline must be an object or null".to_owned(),
+                ))
+            }
+        },
+    };
+    let statement = string_member(&members, "statement")?;
+    let mode = enum_member(&members, "mode")?;
+    let framing = enum_member(&members, "framing")?;
+    if members
+        .keys()
+        .any(|key| !REQUEST_MEMBERS.contains(&key.as_str()))
+    {
+        return Err(WireError::Codec("unknown request member".to_owned()));
+    }
+    let RawJson::Object(params) = parse_level(member(&members, "params")?.get())? else {
+        return Err(WireError::Codec("params must be an object".to_owned()));
+    };
+    let params = params
+        .into_iter()
+        .map(|(name, span)| Ok((name, decode_root(span.get())?)))
+        .collect::<Result<_, WireError>>()?;
+    Ok(WireRequest {
+        query_handle,
+        requested_deadline,
+        statement,
+        params,
+        mode,
+        framing,
+        format_version: WireVersion::CURRENT,
+    })
+}
+
+fn member<'a>(
+    members: &BTreeMap<String, &'a RawValue>,
+    name: &str,
+) -> Result<&'a RawValue, WireError> {
+    members
+        .get(name)
+        .copied()
+        .ok_or_else(|| WireError::Codec(format!("missing member `{name}`")))
+}
+
+fn not_a_string(name: &str) -> WireError {
+    WireError::Codec(format!("member `{name}` must be a string"))
+}
+
+fn string_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<String, WireError> {
+    match parse_level(member(members, name)?.get())? {
+        RawJson::Str(s) => Ok(s),
+        _ => Err(not_a_string(name)),
+    }
+}
+
+/// A unit-variant enum spelled as a JSON string; serde's `{"variant":null}` map form is refused.
+fn enum_member<T: DeserializeOwned>(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<T, WireError> {
+    let span = member(members, name)?;
+    match parse_level(span.get())? {
+        RawJson::Str(_) => serde_json::from_str(span.get()).map_err(wire_error),
+        _ => Err(not_a_string(name)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::de::Error as _;
+
+    use super::{serde_message, wire_error, MARKERS};
+    use crate::WireError;
+
+    fn through_serde(message: &str) -> WireError {
+        wire_error(serde_json::Error::custom(message))
+    }
+
+    #[test]
+    fn every_marker_maps_back_to_its_own_variant_only() {
+        for (i, (marker, error)) in MARKERS.iter().enumerate() {
+            for (other, other_error) in &MARKERS[..i] {
+                assert!(marker != other && error != other_error, "{marker}");
+            }
+            assert_eq!(serde_message(error.clone()), *marker);
+            assert_eq!(through_serde(marker), *error);
+            assert_eq!(
+                through_serde(&format!("{marker} at line 1 column 7")),
+                *error
+            );
+            for suffix in ["x", " query handle", " at", ": at line 1"] {
+                let spoofed = format!("{marker}{suffix}");
+                assert_eq!(through_serde(&spoofed), WireError::Codec(spoofed.clone()));
+            }
+        }
+    }
 }

@@ -15,20 +15,22 @@ pub mod version;
 
 pub use cell::{WireCell, WireEdge, WireNode, WirePath, MAX_NESTING_DEPTH, MAX_VALUE_BYTES};
 pub use codec::{
-    decode_cancel_request, decode_error_response, decode_index_ddl_request, decode_index_job,
-    decode_index_list, decode_request, decode_response, decode_schema_response,
+    decode_cancel_request, decode_error_response, decode_health_response, decode_index_ddl_request,
+    decode_index_job, decode_index_list, decode_request, decode_response, decode_schema_response,
     decode_terminal_envelope, from_json, to_json,
 };
 pub use convert::{
     convert_failure, convert_outcome, convert_value, convert_wire_params, EntityNameResolver,
 };
 pub use dto::{
-    WireCancelRequest, WireCancelResponse, WireControlMetadata, WireEffectiveDeadline,
-    WireErrorResponse, WireExecutionMode, WireFramingPreference, WireIndexDdlRequest,
-    WireIndexDescriptor, WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState,
-    WireJobKind, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequest,
-    WireRequestedDeadline, WireResponse, WireResponseBody, WireSchemaResponse, WireStats,
-    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats,
+    WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
+    WireCapabilityId, WireCapabilityMetadata, WireControlMetadata, WireEffectiveDeadline,
+    WireErrorResponse, WireExecutionMode, WireFramingPreference, WireHealthResponse,
+    WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState, WireIndexList,
+    WireIndexState, WireJobKind, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow,
+    WireQueryHandle, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStats, WireTerminalBody, WireTerminalEnvelope,
+    WireTerminalReason, WireTerminalStats,
 };
 pub use error::{WireError, WireErrorCode};
 pub use grax_core::{

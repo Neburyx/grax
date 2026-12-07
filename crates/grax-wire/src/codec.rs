@@ -7,13 +7,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::cell::{decode_root, parse_level, RawJson};
+use crate::dto::{decode_capability_id, decode_capability_metadata};
 use crate::plan::decode_document;
 use crate::{
-    WireCancelRequest, WireControlMetadata, WireEffectiveDeadline, WireError, WireErrorResponse,
-    WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexList, WireNdjsonHeader,
-    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequest, WireRequestedDeadline,
-    WireResponse, WireResponseBody, WireSchemaResponse, WireStats, WireTerminalEnvelope,
-    WireVersion,
+    WireCancelRequest, WireCapabilityAdvertisement, WireCapabilityEntry, WireControlMetadata,
+    WireEffectiveDeadline, WireError, WireErrorResponse, WireHealthResponse, WireIndexDdlRequest,
+    WireIndexDescriptor, WireIndexJob, WireIndexList, WireNdjsonHeader, WireNdjsonRecord,
+    WireNdjsonRow, WireQueryHandle, WireRequest, WireRequestedDeadline, WireResponse,
+    WireResponseBody, WireSchemaResponse, WireStats, WireTerminalEnvelope, WireVersion,
+    MAX_CAPABILITY_ENTRIES,
 };
 
 /// The marker for a value outside the native value model.
@@ -114,6 +116,22 @@ const SCHEMA_MEMBERS: [&str; 4] = [
     "labels",
     "relationship_types",
     "property_keys",
+];
+
+const ADVERTISEMENT_MEMBERS: [&str; 2] = ["format_version", "entries"];
+
+const CAPABILITY_ENTRY_MEMBERS: [&str; 2] = ["id", "metadata"];
+
+const HEALTH_MEMBERS: [&str; 9] = [
+    "format_version",
+    "state",
+    "active_reads",
+    "active_writes",
+    "read_queue_depth",
+    "reserved_bytes",
+    "scheduler_id",
+    "config_fingerprint",
+    "capabilities",
 ];
 
 /// Encodes `value` as canonical JSON.
@@ -568,6 +586,69 @@ pub fn decode_schema_response(bytes: &[u8]) -> Result<WireSchemaResponse, WireEr
     })
 }
 
+/// Decodes a health response strictly. An absent `capabilities` is the empty current
+/// advertisement; a present one, `null` included, goes through the strict advertisement decoder,
+/// which checks its own version.
+pub fn decode_health_response(bytes: &[u8]) -> Result<WireHealthResponse, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    let members = object_level(text, "expected a JSON object")?;
+    only_members(&members, &HEALTH_MEMBERS, "unknown health member")?;
+    let capabilities = match members.get("capabilities") {
+        Some(span) => decode_capability_advertisement(span.get())?,
+        None => WireCapabilityAdvertisement::default(),
+    };
+    Ok(WireHealthResponse {
+        format_version: WireVersion::CURRENT,
+        state: enum_member(&members, "state")?,
+        active_reads: u64_member(&members, "active_reads")?,
+        active_writes: u64_member(&members, "active_writes")?,
+        read_queue_depth: u64_member(&members, "read_queue_depth")?,
+        reserved_bytes: u64_member(&members, "reserved_bytes")?,
+        scheduler_id: u64_member(&members, "scheduler_id")?,
+        config_fingerprint: u64_member(&members, "config_fingerprint")?,
+        capabilities,
+    })
+}
+
+/// The strict advertisement decode shared by [`decode_health_response`] and the advertisement's
+/// `Deserialize`: version first, the count bound before any entry is decoded, and ids required to
+/// be strictly ascending (unsorted or repeated ids are refused, never sorted; U-39).
+pub(crate) fn decode_capability_advertisement(
+    text: &str,
+) -> Result<WireCapabilityAdvertisement, WireError> {
+    check_version(text)?;
+    let members = object_level(text, "capabilities must be a JSON object")?;
+    only_members(
+        &members,
+        &ADVERTISEMENT_MEMBERS,
+        "unknown capabilities member",
+    )?;
+    let items = array_level(member(&members, "entries")?.get(), "entries")?;
+    if items.len() > MAX_CAPABILITY_ENTRIES {
+        return Err(WireError::InvalidMetadata);
+    }
+    let entries = items
+        .into_iter()
+        .map(|span| {
+            let entry = object_level(span.get(), "a capability entry must be an object")?;
+            only_members(
+                &entry,
+                &CAPABILITY_ENTRY_MEMBERS,
+                "unknown capability entry member",
+            )?;
+            Ok(WireCapabilityEntry {
+                id: decode_capability_id(member(&entry, "id")?.get())?,
+                metadata: decode_capability_metadata(member(&entry, "metadata")?.get())?,
+            })
+        })
+        .collect::<Result<Vec<_>, WireError>>()?;
+    if entries.windows(2).any(|pair| pair[0].id >= pair[1].id) {
+        return Err(WireError::InvalidMetadata);
+    }
+    WireCapabilityAdvertisement::new(entries)
+}
+
 /// `str::parse::<u64>` alone would also accept a leading `+`.
 fn canonical_u64_decimal(text: &str) -> bool {
     !text.is_empty()
@@ -648,6 +729,12 @@ fn string_array(
 fn u32_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<u32, WireError> {
     serde_json::from_str(member(members, name)?.get())
         .map_err(|_| WireError::Codec(format!("member `{name}` must be a u32")))
+}
+
+/// Fixed text: serde's integer error would echo the number.
+fn u64_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<u64, WireError> {
+    serde_json::from_str(member(members, name)?.get())
+        .map_err(|_| WireError::Codec(format!("member `{name}` must be a u64")))
 }
 
 fn not_a_string(name: &str) -> WireError {

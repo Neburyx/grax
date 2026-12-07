@@ -8,15 +8,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use syn::visit::Visit;
 
-/// The I-3 rows this crate is expected to carry after W2 pass p4 (the W2 table).
-const EXPECTED_SERDE_ROWS: [&str; 11] = [
+/// The I-3 rows this crate is expected to carry after W3 pass p3 (the 15 pinned rows).
+const EXPECTED_SERDE_ROWS: [&str; 15] = [
     "crates/grax-wire/src/cell.rs: hand-written Deserialize for RawJson",
     "crates/grax-wire/src/cell.rs: hand-written Deserialize for WireCell",
     "crates/grax-wire/src/codec.rs: serde default",
+    "crates/grax-wire/src/dto.rs: hand-written Deserialize for WireCapabilityAdvertisement",
+    "crates/grax-wire/src/dto.rs: hand-written Deserialize for WireCapabilityId",
+    "crates/grax-wire/src/dto.rs: hand-written Deserialize for WireCapabilityMetadata",
     "crates/grax-wire/src/dto.rs: hand-written Deserialize for WireControlMetadata",
     "crates/grax-wire/src/dto.rs: hand-written Deserialize for WireNdjsonRecord",
     "crates/grax-wire/src/dto.rs: hand-written Deserialize for WireQueryHandle",
     "crates/grax-wire/src/dto.rs: hand-written Deserialize for WireResponseBody",
+    "crates/grax-wire/src/dto.rs: serde default",
     "crates/grax-wire/src/dto.rs: serde default",
     "crates/grax-wire/src/plan.rs: hand-written Deserialize for WirePlanDocument",
     "crates/grax-wire/src/plan.rs: serde deserialize_with",

@@ -1,6 +1,6 @@
 //! Query-path DTOs: the request, its handle and control fields, cancellation, the success and error
-//! responses, the terminal envelope and the NDJSON records; and the admin and enumeration
-//! documents.
+//! responses, the terminal envelope and the NDJSON records; the admin and enumeration documents;
+//! and the health response with its capability advertisement.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,9 +13,12 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 use crate::cell::{parse_level, RawJson};
-use crate::codec::{decode_ndjson_record, decode_response_body, serde_message, wire_error};
+use crate::codec::{
+    decode_capability_advertisement, decode_ndjson_record, decode_response_body, serde_message,
+    wire_error,
+};
 use crate::{
-    WireCell, WireError, WireErrorCode, WirePlanDocument, WireVersion,
+    WireCell, WireError, WireErrorCode, WirePlanDocument, WireVersion, MAX_CAPABILITY_ENTRIES,
     MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
     MAX_CAPABILITY_METADATA_VALUE_BYTES,
 };
@@ -165,16 +168,8 @@ pub struct WireControlMetadata {
 impl WireControlMetadata {
     /// Checks the `MAX_CAPABILITY_METADATA_*` bounds, counting bytes of the decoded UTF-8 strings.
     pub fn new(reserved: BTreeMap<String, String>) -> Result<Self, WireError> {
-        let within = reserved.len() <= MAX_CAPABILITY_METADATA_ENTRIES
-            && reserved.iter().all(|(key, value)| {
-                key.len() <= MAX_CAPABILITY_METADATA_KEY_BYTES
-                    && value.len() <= MAX_CAPABILITY_METADATA_VALUE_BYTES
-            });
-        if within {
-            Ok(Self { reserved })
-        } else {
-            Err(WireError::InvalidMetadata)
-        }
+        check_reserved(&reserved)?;
+        Ok(Self { reserved })
     }
 }
 
@@ -183,13 +178,30 @@ impl WireControlMetadata {
 impl<'de> Deserialize<'de> for WireControlMetadata {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let span = Box::<RawValue>::deserialize(deserializer)?;
-        decode_control(span.get()).map_err(|e| de::Error::custom(serde_message(e)))
+        decode_reserved(span.get(), "control must be a JSON object")
+            .and_then(WireControlMetadata::new)
+            .map_err(|e| de::Error::custom(serde_message(e)))
     }
 }
 
-fn decode_control(text: &str) -> Result<WireControlMetadata, WireError> {
+/// The bound check shared by both metadata carriers (U-38); empty keys are allowed.
+fn check_reserved(reserved: &BTreeMap<String, String>) -> Result<(), WireError> {
+    let within = reserved.len() <= MAX_CAPABILITY_METADATA_ENTRIES
+        && reserved.iter().all(|(key, value)| {
+            key.len() <= MAX_CAPABILITY_METADATA_KEY_BYTES
+                && value.len() <= MAX_CAPABILITY_METADATA_VALUE_BYTES
+        });
+    if within {
+        Ok(())
+    } else {
+        Err(WireError::InvalidMetadata)
+    }
+}
+
+/// The `{"reserved":{..}}` decode shared by both metadata carriers; the caller applies the bounds.
+fn decode_reserved(text: &str, not_object: &str) -> Result<BTreeMap<String, String>, WireError> {
     let RawJson::Object(members) = parse_level(text)? else {
-        return Err(WireError::Codec("control must be a JSON object".to_owned()));
+        return Err(WireError::Codec(not_object.to_owned()));
     };
     let reserved = members
         .get("reserved")
@@ -199,7 +211,7 @@ fn decode_control(text: &str) -> Result<WireControlMetadata, WireError> {
             "reserved must be a JSON object".to_owned(),
         ));
     };
-    let reserved = entries
+    entries
         .into_iter()
         .map(|(key, value)| {
             // A raw span starts at its first byte, so this refuses every non-string without
@@ -210,8 +222,7 @@ fn decode_control(text: &str) -> Result<WireControlMetadata, WireError> {
             let value = serde_json::from_str::<String>(value.get()).map_err(wire_error)?;
             Ok((key, value))
         })
-        .collect::<Result<_, WireError>>()?;
-    WireControlMetadata::new(reserved)
+        .collect()
 }
 
 /// An owner cancellation. Encodes its held `format_version`; [`crate::decode_cancel_request`] is
@@ -554,4 +565,152 @@ pub struct WireSchemaResponse {
     pub labels: Vec<String>,
     pub relationship_types: Vec<String>,
     pub property_keys: Vec<String>,
+}
+
+/// A stable capability identifier: non-empty, at most `MAX_CAPABILITY_ID_BYTES` bytes, ASCII
+/// alphanumerics and `._-` (grax-core's grammar, U-37). Orders bytewise.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct WireCapabilityId(String);
+
+impl WireCapabilityId {
+    pub fn parse(text: &str) -> Result<Self, WireError> {
+        grax_core::CapabilityId::parse(text)
+            .map(|_| Self(text.to_owned()))
+            .map_err(|_| WireError::InvalidMetadata)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for WireCapabilityId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let span = Box::<RawValue>::deserialize(deserializer)?;
+        decode_capability_id(span.get()).map_err(|e| de::Error::custom(serde_message(e)))
+    }
+}
+
+pub(crate) fn decode_capability_id(text: &str) -> Result<WireCapabilityId, WireError> {
+    match parse_level(text)? {
+        RawJson::Str(id) => WireCapabilityId::parse(&id),
+        _ => Err(WireError::InvalidMetadata),
+    }
+}
+
+/// Bounded capability metadata, `{"reserved":{..}}`, with the same rules as
+/// [`WireControlMetadata`] (U-38).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WireCapabilityMetadata {
+    reserved: BTreeMap<String, String>,
+}
+
+impl WireCapabilityMetadata {
+    /// Checks the `MAX_CAPABILITY_METADATA_*` bounds, counting bytes of the decoded UTF-8 strings.
+    pub fn new(reserved: BTreeMap<String, String>) -> Result<Self, WireError> {
+        check_reserved(&reserved)?;
+        Ok(Self { reserved })
+    }
+
+    pub fn reserved(&self) -> &BTreeMap<String, String> {
+        &self.reserved
+    }
+}
+
+impl<'de> Deserialize<'de> for WireCapabilityMetadata {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let span = Box::<RawValue>::deserialize(deserializer)?;
+        decode_capability_metadata(span.get()).map_err(|e| de::Error::custom(serde_message(e)))
+    }
+}
+
+pub(crate) fn decode_capability_metadata(text: &str) -> Result<WireCapabilityMetadata, WireError> {
+    decode_reserved(text, "capability metadata must be a JSON object")
+        .and_then(WireCapabilityMetadata::new)
+}
+
+/// One advertised capability.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WireCapabilityEntry {
+    pub id: WireCapabilityId,
+    pub metadata: WireCapabilityMetadata,
+}
+
+/// The bounded capability advertisement carried by health, entries in ascending id order. Every
+/// constructor stores `CURRENT` and the encoder stamps it; the decoder checks the version and
+/// rejects unsorted or repeated ids rather than sorting them (U-39).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WireCapabilityAdvertisement {
+    #[serde(serialize_with = "stamp_current")]
+    pub format_version: WireVersion,
+    entries: Vec<WireCapabilityEntry>,
+}
+
+impl WireCapabilityAdvertisement {
+    /// Sorts by id; more than `MAX_CAPABILITY_ENTRIES` entries or a repeated id (with equal or
+    /// different metadata) is `InvalidMetadata`.
+    pub fn new(mut entries: Vec<WireCapabilityEntry>) -> Result<Self, WireError> {
+        if entries.len() > MAX_CAPABILITY_ENTRIES {
+            return Err(WireError::InvalidMetadata);
+        }
+        entries.sort_by(|left, right| left.id.cmp(&right.id));
+        if entries.windows(2).any(|pair| pair[0].id == pair[1].id) {
+            return Err(WireError::InvalidMetadata);
+        }
+        Ok(Self {
+            format_version: WireVersion::CURRENT,
+            entries,
+        })
+    }
+
+    pub fn entries(&self) -> &[WireCapabilityEntry] {
+        &self.entries
+    }
+}
+
+/// Written by hand because `WireVersion` has no `Default`.
+impl Default for WireCapabilityAdvertisement {
+    fn default() -> Self {
+        Self {
+            format_version: WireVersion::CURRENT,
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// Strict even when reached from a lax derived decode, so the embedded version is always checked.
+impl<'de> Deserialize<'de> for WireCapabilityAdvertisement {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let span = Box::<RawValue>::deserialize(deserializer)?;
+        decode_capability_advertisement(span.get()).map_err(|e| de::Error::custom(serde_message(e)))
+    }
+}
+
+/// The service lifecycle state (`grax.proto` `ServiceState`, lowercased).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WireServiceState {
+    Running,
+    Draining,
+    Stopping,
+    Stopped,
+    Failed,
+}
+
+/// The `GET /health` response; field order is the wire key order. Always encodes `CURRENT`;
+/// [`crate::decode_health_response`] is the strict decoder. The derived decode is lax except for
+/// the advertisement, so `"capabilities":null` is refused on both paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHealthResponse {
+    #[serde(serialize_with = "stamp_current")]
+    pub format_version: WireVersion,
+    pub state: WireServiceState,
+    pub active_reads: u64,
+    pub active_writes: u64,
+    pub read_queue_depth: u64,
+    pub reserved_bytes: u64,
+    pub scheduler_id: u64,
+    pub config_fingerprint: u64,
+    #[serde(default)]
+    pub capabilities: WireCapabilityAdvertisement,
 }

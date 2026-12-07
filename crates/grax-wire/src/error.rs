@@ -29,7 +29,9 @@ pub enum WireError {
     UnsupportedValue,
     /// A missing, `null`, non-string or non-canonical `query_handle`.
     InvalidQueryHandle,
-    /// Metadata over a `MAX_CAPABILITY_METADATA_*` bound or with a non-string value.
+    /// Any capability-carrier fault: metadata over a `MAX_CAPABILITY_METADATA_*` bound or with a
+    /// non-string value, an invalid capability id, more than `MAX_CAPABILITY_ENTRIES` entries, or
+    /// unsorted, duplicate or conflicting ids (U-36).
     InvalidMetadata,
 }
 

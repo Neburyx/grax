@@ -4,9 +4,14 @@
 //! tonic service uses these types directly. Names, tags and attributes follow what prost-build
 //! would emit; `tests/proto_tags.rs` proves every tag against the `.proto`.
 
+use std::collections::BTreeMap;
+
+use grax_core::{DatabaseId, EdgeId, NodeId};
+
+use crate::cell::deeper;
 use crate::{
-    WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireIndexJobState,
-    WireQueryHandle,
+    WireCell, WireEdge, WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode,
+    WireIndexJobState, WireNode, WirePath, WireQueryHandle, MAX_VALUE_BYTES,
 };
 
 /// A statement-execution request (server-streaming `Run`).
@@ -707,4 +712,184 @@ pub fn wire_effective_deadline_to_proto(deadline: &WireEffectiveDeadline) -> Eff
         timeout_ms: deadline.timeout_ms,
         clamped: deadline.clamped,
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Value conversions (spec :642-679)
+// ---------------------------------------------------------------------------------------------
+
+/// A request-direction cell: depth, then protobuf size, then structure (U-48). Depth goes first
+/// because `encoded_len` recurses without a bound.
+pub fn value_to_wire_cell(value: &Value) -> Result<WireCell, WireError> {
+    check_depth(value, 0)?;
+    if prost::Message::encoded_len(value) > MAX_VALUE_BYTES {
+        return Err(WireError::ValueTooLarge);
+    }
+    value_to_cell(value)
+}
+
+/// The protobuf form of a cell; total, with maps and properties in ascending key order.
+pub fn wire_cell_to_value(cell: &WireCell) -> Value {
+    let kind = match cell {
+        WireCell::Null => value::Kind::NullValue(NullValue {}),
+        WireCell::Bool(b) => value::Kind::BoolValue(*b),
+        WireCell::Int(n) => value::Kind::IntValue(*n),
+        WireCell::Float(f) => value::Kind::DoubleValue(*f),
+        WireCell::Str(s) => value::Kind::StringValue(s.clone()),
+        WireCell::Bytes(bytes) => value::Kind::BytesValue(bytes.clone()),
+        WireCell::List(items) => value::Kind::ListValue(ListValue {
+            values: items.iter().map(wire_cell_to_value).collect(),
+        }),
+        WireCell::Map(map) => value::Kind::MapValue(MapValue {
+            entries: map_to_entries(map),
+        }),
+        WireCell::Node(node) => value::Kind::Node(Node {
+            db: node.db.0.to_be_bytes().to_vec(),
+            id: node.id.0,
+            labels: node.labels.clone(),
+            properties: map_to_entries(&node.props),
+        }),
+        WireCell::Edge(edge) => value::Kind::Edge(Edge {
+            db: edge.db.0.to_be_bytes().to_vec(),
+            id: edge.id.0,
+            r#type: edge.ty.clone(),
+            src: edge.src.0,
+            dst: edge.dst.0,
+            properties: map_to_entries(&edge.props),
+        }),
+        WireCell::Path(path) => value::Kind::Path(Path {
+            db: path.db.0.to_be_bytes().to_vec(),
+            nodes: path.nodes.iter().map(|id| id.0).collect(),
+            edges: path.edges.iter().map(|id| id.0).collect(),
+        }),
+    };
+    Value { kind: Some(kind) }
+}
+
+/// Every value of a result row, each checked as a top-level cell.
+pub fn row_to_wire_cells(row: &Row) -> Result<Vec<WireCell>, WireError> {
+    row.values.iter().map(value_to_wire_cell).collect()
+}
+
+/// The named parameters of a `RunRequest`, each checked like any request cell (so depth and size
+/// are enforced here, not by `convert_wire_params`); a repeated name is `DuplicateKey`.
+pub fn run_request_params(request: &RunRequest) -> Result<BTreeMap<String, WireCell>, WireError> {
+    let mut params = BTreeMap::new();
+    for parameter in &request.parameters {
+        let value = parameter.value.as_ref().ok_or(WireError::InvalidEnvelope)?;
+        let cell = value_to_wire_cell(value)?;
+        if params.insert(parameter.name.clone(), cell).is_some() {
+            return Err(WireError::DuplicateKey);
+        }
+    }
+    Ok(params)
+}
+
+/// The depth preflight. Absent `kind` and `MapEntry.value` are left to the structure pass.
+fn check_depth(value: &Value, depth: usize) -> Result<(), WireError> {
+    let entries = match &value.kind {
+        Some(value::Kind::ListValue(list)) => {
+            return list
+                .values
+                .iter()
+                .try_for_each(|item| check_depth(item, deeper(depth)?));
+        }
+        Some(value::Kind::MapValue(MapValue { entries }))
+        | Some(value::Kind::Node(Node {
+            properties: entries,
+            ..
+        }))
+        | Some(value::Kind::Edge(Edge {
+            properties: entries,
+            ..
+        })) => entries,
+        Some(
+            value::Kind::NullValue(_)
+            | value::Kind::BoolValue(_)
+            | value::Kind::IntValue(_)
+            | value::Kind::DoubleValue(_)
+            | value::Kind::StringValue(_)
+            | value::Kind::BytesValue(_)
+            | value::Kind::Path(_),
+        )
+        | None => return Ok(()),
+    };
+    entries
+        .iter()
+        .filter_map(|entry| entry.value.as_ref())
+        .try_for_each(|item| check_depth(item, deeper(depth)?))
+}
+
+fn value_to_cell(value: &Value) -> Result<WireCell, WireError> {
+    Ok(
+        match value.kind.as_ref().ok_or(WireError::InvalidEnvelope)? {
+            value::Kind::NullValue(_) => WireCell::Null,
+            value::Kind::BoolValue(b) => WireCell::Bool(*b),
+            value::Kind::IntValue(n) => WireCell::Int(*n),
+            value::Kind::DoubleValue(f) => WireCell::Float(*f),
+            value::Kind::StringValue(s) => WireCell::Str(s.clone()),
+            value::Kind::BytesValue(bytes) => WireCell::Bytes(bytes.clone()),
+            value::Kind::ListValue(list) => WireCell::List(
+                list.values
+                    .iter()
+                    .map(value_to_cell)
+                    .collect::<Result<_, _>>()?,
+            ),
+            value::Kind::MapValue(map) => WireCell::Map(entries_to_map(&map.entries)?),
+            value::Kind::Node(node) => WireCell::Node(WireNode {
+                db: database_id(&node.db)?,
+                id: NodeId(node.id),
+                labels: node.labels.clone(),
+                props: entries_to_map(&node.properties)?,
+            }),
+            value::Kind::Edge(edge) => WireCell::Edge(WireEdge {
+                db: database_id(&edge.db)?,
+                id: EdgeId(edge.id),
+                ty: edge.r#type.clone(),
+                src: NodeId(edge.src),
+                dst: NodeId(edge.dst),
+                props: entries_to_map(&edge.properties)?,
+            }),
+            value::Kind::Path(path) => {
+                if path.edges.len() + 1 != path.nodes.len() {
+                    return Err(WireError::InvalidEntity);
+                }
+                WireCell::Path(WirePath {
+                    db: database_id(&path.db)?,
+                    nodes: path.nodes.iter().copied().map(NodeId).collect(),
+                    edges: path.edges.iter().copied().map(EdgeId).collect(),
+                })
+            }
+        },
+    )
+}
+
+/// Entries in any order; a repeated key or an absent value is rejected.
+fn entries_to_map(entries: &[MapEntry]) -> Result<BTreeMap<String, WireCell>, WireError> {
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        let value = entry.value.as_ref().ok_or(WireError::InvalidEnvelope)?;
+        if map
+            .insert(entry.key.clone(), value_to_cell(value)?)
+            .is_some()
+        {
+            return Err(WireError::DuplicateKey);
+        }
+    }
+    Ok(map)
+}
+
+fn map_to_entries(map: &BTreeMap<String, WireCell>) -> Vec<MapEntry> {
+    map.iter()
+        .map(|(key, cell)| MapEntry {
+            key: key.clone(),
+            value: Some(wire_cell_to_value(cell)),
+        })
+        .collect()
+}
+
+fn database_id(bytes: &[u8]) -> Result<DatabaseId, WireError> {
+    <[u8; 16]>::try_from(bytes)
+        .map(|bytes| DatabaseId(u128::from_be_bytes(bytes)))
+        .map_err(|_| WireError::InvalidEntity)
 }

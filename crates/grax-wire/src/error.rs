@@ -19,6 +19,8 @@ pub enum WireError {
     NestingTooDeep,
     InvalidEntity,
     InvalidTaggedInt,
+    /// A malformed tagged-value envelope, or a missing protobuf oneof or required sub-message
+    /// (U-45).
     InvalidEnvelope,
     UnsupportedVersion,
     UnknownTag,

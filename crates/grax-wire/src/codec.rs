@@ -9,8 +9,9 @@ use serde_json::value::RawValue;
 use crate::cell::{decode_root, parse_level, RawJson};
 use crate::plan::decode_document;
 use crate::{
-    WireCancelRequest, WireControlMetadata, WireError, WireErrorResponse, WireQueryHandle,
-    WireRequest, WireRequestedDeadline, WireVersion,
+    WireCancelRequest, WireControlMetadata, WireError, WireErrorResponse, WireNdjsonHeader,
+    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequest, WireRequestedDeadline,
+    WireTerminalEnvelope, WireVersion,
 };
 
 /// The smallest accepted response byte cap: the largest `Committed` acknowledgement always fits
@@ -64,6 +65,22 @@ const REQUEST_MEMBERS: [&str; 7] = [
 const CANCEL_MEMBERS: [&str; 3] = ["format_version", "handle", "control"];
 
 const ERROR_MEMBERS: [&str; 4] = ["format_version", "code", "message", "partial_plan"];
+
+const TERMINAL_MEMBERS: [&str; 4] = ["format_version", "handle", "effective_deadline", "body"];
+
+const TERMINAL_RECORD_MEMBERS: [&str; 5] = [
+    "kind",
+    "format_version",
+    "handle",
+    "effective_deadline",
+    "body",
+];
+
+const TERMINAL_KINDS: [&str; 3] = ["clean", "error", "reason"];
+
+const HEADER_MEMBERS: [&str; 3] = ["kind", "format_version", "columns"];
+
+const ROW_MEMBERS: [&str; 2] = ["kind", "values"];
 
 /// Encodes `value` as canonical JSON.
 pub fn to_json<T: Serialize>(value: &T) -> Result<String, WireError> {
@@ -221,6 +238,127 @@ pub fn decode_error_response(bytes: &[u8]) -> Result<WireErrorResponse, WireErro
         message,
         partial_plan,
     })
+}
+
+/// Decodes an admitted terminal envelope strictly. Its body `kind` set is disjoint from the
+/// success body's and its member set from the error response's, so neither decodes here.
+pub fn decode_terminal_envelope(bytes: &[u8]) -> Result<WireTerminalEnvelope, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    decode_terminal_text(text, &TERMINAL_MEMBERS)
+}
+
+/// The strict terminal decode shared with the NDJSON terminal record, which passes a `permitted`
+/// set that also admits its leading `kind`. The caller has already checked the version.
+pub(crate) fn decode_terminal_text(
+    text: &str,
+    permitted: &[&str],
+) -> Result<WireTerminalEnvelope, WireError> {
+    let members = object_level(text, "expected a JSON object")?;
+    only_members(&members, permitted, "unknown terminal member")?;
+    let body = object_level(
+        member(&members, "body")?.get(),
+        "terminal body must be an object",
+    )?;
+    let kind = match body
+        .get("kind")
+        .map(|span| parse_level(span.get()))
+        .transpose()?
+    {
+        Some(RawJson::Str(kind)) => kind,
+        _ => {
+            return Err(WireError::Codec(
+                "missing or non-string body kind".to_owned(),
+            ))
+        }
+    };
+    if !TERMINAL_KINDS.contains(&kind.as_str()) {
+        return Err(WireError::Codec("unknown terminal body kind".to_owned()));
+    }
+    // serde's unit-variant enums also accept the `{"variant":null}` map form; `enum_member`
+    // refuses it on the error response, so it is refused here too.
+    for name in ["code", "reason"] {
+        if let Some(span) = body.get(name) {
+            if !matches!(parse_level(span.get())?, RawJson::Str(_)) {
+                return Err(not_a_string(name));
+            }
+        }
+    }
+    // A derived struct also accepts serde's array form, so each nested object level is checked by
+    // hand before the derive sees it.
+    if let Some(stats) = body.get("stats") {
+        object_level(stats.get(), "stats must be an object")?;
+    }
+    if let Some(deadline) = members.get("effective_deadline") {
+        if !matches!(
+            parse_level(deadline.get())?,
+            RawJson::Null | RawJson::Object(_)
+        ) {
+            return Err(WireError::Codec(
+                "effective_deadline must be an object or null".to_owned(),
+            ));
+        }
+    }
+    serde_json::from_str(text).map_err(wire_error)
+}
+
+/// Decodes one NDJSON record strictly. The `kind` is read first because only it says whether the
+/// record is versioned; a header or terminal then checks its version before anything else.
+pub(crate) fn decode_ndjson_record(text: &str) -> Result<WireNdjsonRecord, WireError> {
+    let members = object_level(text, "an NDJSON record must be a JSON object")?;
+    let kind = match parse_level(member(&members, "kind")?.get())? {
+        RawJson::Str(kind) => kind,
+        _ => return Err(not_a_string("kind")),
+    };
+    match kind.as_str() {
+        "header" => {
+            check_version(text)?;
+            only_members(&members, &HEADER_MEMBERS, "unknown header member")?;
+            let columns = array_level(member(&members, "columns")?.get(), "columns")?
+                .into_iter()
+                .map(|column| match parse_level(column.get())? {
+                    RawJson::Str(column) => Ok(column),
+                    _ => Err(WireError::Codec("columns must be strings".to_owned())),
+                })
+                .collect::<Result<_, WireError>>()?;
+            Ok(WireNdjsonRecord::Header(WireNdjsonHeader {
+                format_version: WireVersion::CURRENT,
+                columns,
+            }))
+        }
+        "row" => {
+            only_members(&members, &ROW_MEMBERS, "unknown row member")?;
+            let values = array_level(member(&members, "values")?.get(), "values")?
+                .into_iter()
+                .map(|value| decode_root(value.get()))
+                .collect::<Result<_, WireError>>()?;
+            Ok(WireNdjsonRecord::Row(WireNdjsonRow { values }))
+        }
+        "terminal" => {
+            check_version(text)?;
+            decode_terminal_text(text, &TERMINAL_RECORD_MEMBERS).map(WireNdjsonRecord::Terminal)
+        }
+        _ => Err(WireError::Codec("unknown NDJSON record kind".to_owned())),
+    }
+}
+
+fn object_level<'a>(
+    text: &'a str,
+    message: &str,
+) -> Result<BTreeMap<String, &'a RawValue>, WireError> {
+    match parse_level(text)? {
+        RawJson::Object(members) => Ok(members),
+        _ => Err(WireError::Codec(message.to_owned())),
+    }
+}
+
+fn array_level<'a>(text: &'a str, name: &str) -> Result<Vec<&'a RawValue>, WireError> {
+    match parse_level(text)? {
+        RawJson::Array(items) => Ok(items),
+        _ => Err(WireError::Codec(format!(
+            "member `{name}` must be an array"
+        ))),
+    }
 }
 
 /// A mandatory handle member: absent is `InvalidQueryHandle`, like `null` or a non-string.

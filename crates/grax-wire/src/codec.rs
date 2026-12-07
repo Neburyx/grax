@@ -15,10 +15,6 @@ use crate::{
     WireVersion,
 };
 
-/// The smallest accepted response byte cap: the largest `Committed` acknowledgement always fits
-/// within it.
-pub const MIN_RESPONSE_BYTES: usize = 192;
-
 /// The marker for a value outside the native value model.
 const NATIVE_VIOLATION_MSG: &str = "grax-wire: native value violation";
 

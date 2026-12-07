@@ -14,15 +14,16 @@ pub mod version;
 
 pub use cell::{WireCell, WireEdge, WireNode, WirePath, MAX_NESTING_DEPTH, MAX_VALUE_BYTES};
 pub use codec::{
-    decode_cancel_request, decode_error_response, decode_request, decode_terminal_envelope,
-    from_json, to_json, MIN_RESPONSE_BYTES,
+    decode_cancel_request, decode_error_response, decode_request, decode_response,
+    decode_terminal_envelope, from_json, to_json, MIN_RESPONSE_BYTES,
 };
 pub use convert::{convert_value, convert_wire_params, EntityNameResolver};
 pub use dto::{
     WireCancelRequest, WireCancelResponse, WireControlMetadata, WireEffectiveDeadline,
-    WireErrorResponse, WireExecutionMode, WireFramingPreference, WireNdjsonHeader,
-    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequest, WireRequestedDeadline,
-    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats,
+    WireErrorResponse, WireExecutionMode, WireFramingPreference, WireIndexJobState,
+    WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequest,
+    WireRequestedDeadline, WireResponse, WireResponseBody, WireStats, WireTerminalBody,
+    WireTerminalEnvelope, WireTerminalReason, WireTerminalStats,
 };
 pub use error::{WireError, WireErrorCode};
 pub use grax_core::{

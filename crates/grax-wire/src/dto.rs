@@ -1,5 +1,5 @@
-//! Query-path DTOs: the request, its handle and control fields, cancellation, the error response,
-//! the terminal envelope and the NDJSON records.
+//! Query-path DTOs: the request, its handle and control fields, cancellation, the success and error
+//! responses, the terminal envelope and the NDJSON records.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 use crate::cell::{parse_level, RawJson};
-use crate::codec::{decode_ndjson_record, serde_message, wire_error};
+use crate::codec::{decode_ndjson_record, decode_response_body, serde_message, wire_error};
 use crate::{
     WireCell, WireError, WireErrorCode, WirePlanDocument, WireVersion,
     MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
@@ -351,5 +351,116 @@ impl<'de> Deserialize<'de> for WireNdjsonRecord {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let span = Box::<RawValue>::deserialize(deserializer)?;
         decode_ndjson_record(span.get()).map_err(|e| de::Error::custom(serde_message(e)))
+    }
+}
+
+/// An admitted, completed query. Always encodes `CURRENT`; [`crate::decode_response`] is the strict
+/// decoder, and the derived decode is lax except for its body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireResponse {
+    #[serde(serialize_with = "stamp_current")]
+    pub format_version: WireVersion,
+    pub handle: Option<WireQueryHandle>,
+    pub effective_deadline: Option<WireEffectiveDeadline>,
+    pub body: WireResponseBody,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WireResponseBody {
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<WireCell>>,
+        stats: WireStats,
+    },
+    Write {
+        columns: Vec<String>,
+        rows: Vec<Vec<WireCell>>,
+        stats: WireStats,
+    },
+    Ddl {
+        job_id: u32,
+        index_id: u32,
+        generation: u32,
+        state: WireIndexJobState,
+    },
+    Plan {
+        plan: WirePlanDocument,
+    },
+    Committed,
+}
+
+/// Rows in a `rows` or `write` body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireStats {
+    pub rows_returned: u64,
+}
+
+/// An index job's lifecycle state (spec :437).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireIndexJobState {
+    Building,
+    Online,
+    Failed,
+    Cancelled,
+    Dropping,
+    Removed,
+}
+
+/// Written by hand because `rows` hold cells and `plan` a plan document, which must never sit
+/// under a buffering `tag`. A plan goes through its checked encode.
+impl Serialize for WireResponseBody {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        match self {
+            Self::Rows {
+                columns,
+                rows,
+                stats,
+            }
+            | Self::Write {
+                columns,
+                rows,
+                stats,
+            } => {
+                let kind = if matches!(self, Self::Rows { .. }) {
+                    "rows"
+                } else {
+                    "write"
+                };
+                map.serialize_entry("kind", kind)?;
+                map.serialize_entry("columns", columns)?;
+                map.serialize_entry("rows", rows)?;
+                map.serialize_entry("stats", stats)?;
+            }
+            Self::Ddl {
+                job_id,
+                index_id,
+                generation,
+                state,
+            } => {
+                map.serialize_entry("kind", "ddl")?;
+                map.serialize_entry("job_id", job_id)?;
+                map.serialize_entry("index_id", index_id)?;
+                map.serialize_entry("generation", generation)?;
+                map.serialize_entry("state", state)?;
+            }
+            Self::Plan { plan } => {
+                map.serialize_entry("kind", "plan")?;
+                map.serialize_entry("plan", plan)?;
+            }
+            Self::Committed => map.serialize_entry("kind", "committed")?,
+        }
+        map.end()
+    }
+}
+
+/// The body span is the one copy ahead of the cell size preflight; cells and the plan decode from
+/// borrowed sub-spans of it.
+impl<'de> Deserialize<'de> for WireResponseBody {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let span = Box::<RawValue>::deserialize(deserializer)?;
+        decode_response_body(span.get()).map_err(|e| de::Error::custom(serde_message(e)))
     }
 }

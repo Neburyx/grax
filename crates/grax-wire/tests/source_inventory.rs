@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use syn::visit::Visit;
 
 /// The I-3 rows this crate is expected to carry at this point of W1.
-const EXPECTED_SERDE_ROWS: [&str; 0] = [];
+const EXPECTED_SERDE_ROWS: [&str; 2] = [
+    "crates/grax-wire/src/cell.rs: hand-written Deserialize for RawJson",
+    "crates/grax-wire/src/cell.rs: hand-written Deserialize for WireCell",
+];
 
 const SERDE_DECODER_SHAPES: [&str; 11] = [
     "default",

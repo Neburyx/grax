@@ -7,9 +7,11 @@ license.workspace = true
 description = "Grax wire format: JSON and protobuf DTOs, codec and fixtures for the Grax query protocol."
 
 [dependencies]
+base64.workspace = true
 grax-core.workspace = true
 serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
-serde_json.workspace = true
+proptest.workspace = true
 syn.workspace = true

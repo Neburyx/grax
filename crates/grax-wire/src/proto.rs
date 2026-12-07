@@ -9,12 +9,15 @@ use std::collections::BTreeMap;
 use grax_core::{DatabaseId, EdgeId, NodeId};
 
 use crate::cell::deeper;
+use crate::plan::{canonical_time_coarse, NON_CANONICAL_TIME_COARSE};
 use crate::{
     WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
     WireCapabilityId, WireCapabilityMetadata, WireCell, WireControlMetadata, WireEdge,
     WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireHealthResponse,
-    WireIndexJobState, WireNode, WirePath, WireQueryHandle, WireSchemaResponse, WireServiceState,
-    WireVersion, MAX_CAPABILITY_ENTRIES, MAX_VALUE_BYTES,
+    WireIndexJobState, WireNode, WirePath, WirePlanArg, WirePlanDocument, WirePlanNode,
+    WirePlanProfile, WireQueryHandle, WireResponseBody, WireSchemaResponse, WireServiceState,
+    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
+    MAX_CAPABILITY_ENTRIES, MAX_VALUE_BYTES,
 };
 
 /// A statement-execution request (server-streaming `Run`).
@@ -1121,4 +1124,244 @@ fn reserved_map<'a>(
         }
     }
     Ok(map)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Terminal, plan and body conversions
+// ---------------------------------------------------------------------------------------------
+
+/// The protobuf terminal envelope, stamped `CURRENT`.
+pub fn wire_terminal_envelope_to_proto(envelope: &WireTerminalEnvelope) -> TerminalEnvelope {
+    let body = match &envelope.body {
+        WireTerminalBody::Clean { stats } => terminal_envelope::Body::Clean(TerminalStats {
+            rows_returned: stats.rows_returned,
+        }),
+        WireTerminalBody::Error { code, message } => {
+            terminal_envelope::Body::Error(TerminalError {
+                code: wire_error_code_to_proto(*code) as i32,
+                message: message.clone(),
+            })
+        }
+        WireTerminalBody::Reason { reason, stats } => {
+            terminal_envelope::Body::Reason(TerminalReasonBody {
+                reason: wire_terminal_reason_to_proto(*reason) as i32,
+                stats: Some(TerminalStats {
+                    rows_returned: stats.rows_returned,
+                }),
+            })
+        }
+    };
+    TerminalEnvelope {
+        format_version: WireVersion::CURRENT.0,
+        handle: envelope.handle.as_ref().map(wire_query_handle_to_proto),
+        effective_deadline: envelope
+            .effective_deadline
+            .as_ref()
+            .map(wire_effective_deadline_to_proto),
+        body: Some(body),
+    }
+}
+
+/// A terminal envelope: version first; an absent handle is `None` (the logical handle is
+/// optional), a present one must be canonical; the body oneof and a reason's `stats` are required.
+pub fn proto_to_terminal_envelope(
+    envelope: &TerminalEnvelope,
+) -> Result<WireTerminalEnvelope, WireError> {
+    check_version(envelope.format_version)?;
+    let handle = envelope
+        .handle
+        .as_ref()
+        .map(proto_query_handle_to_wire)
+        .transpose()?;
+    let body = match envelope.body.as_ref().ok_or(WireError::InvalidEnvelope)? {
+        terminal_envelope::Body::Clean(stats) => WireTerminalBody::Clean {
+            stats: WireTerminalStats {
+                rows_returned: stats.rows_returned,
+            },
+        },
+        terminal_envelope::Body::Error(error) => WireTerminalBody::Error {
+            code: proto_error_code_to_wire(
+                ErrorCode::try_from(error.code).map_err(|_| WireError::UnknownEnum)?,
+            )?,
+            message: error.message.clone(),
+        },
+        terminal_envelope::Body::Reason(body) => WireTerminalBody::Reason {
+            reason: proto_terminal_reason_to_wire(body.reason)?,
+            stats: WireTerminalStats {
+                rows_returned: body
+                    .stats
+                    .as_ref()
+                    .ok_or(WireError::InvalidEnvelope)?
+                    .rows_returned,
+            },
+        },
+    };
+    Ok(WireTerminalEnvelope {
+        format_version: WireVersion::CURRENT,
+        handle,
+        effective_deadline: envelope
+            .effective_deadline
+            .as_ref()
+            .map(proto_effective_deadline_to_wire),
+        body,
+    })
+}
+
+/// A plan document: each root is depth 0 and deeper than `MAX_NESTING_DEPTH` is `NestingTooDeep`,
+/// checked before a child is visited so the recursion stays bounded; `time_coarse` must be
+/// canonical.
+pub fn plan_document_to_wire(plan: &PlanDocument) -> Result<WirePlanDocument, WireError> {
+    Ok(WirePlanDocument {
+        segments: plan
+            .segments
+            .iter()
+            .map(|root| plan_node_to_wire(root, 0))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+/// The terminal `RowBatch` of a buffered body, stamped `CURRENT` with no handle. Unchecked: cells
+/// and plans are converted as held (the `_checked` variant bounds them). `Rows` has no protobuf
+/// terminal of its own, so it becomes `WriteResult` like `Write`, with `rows_returned` copied from
+/// the held stats, never recounted (U-46).
+pub fn wire_body_to_terminal_row_batch(body: &WireResponseBody) -> RowBatch {
+    let body = match body {
+        WireResponseBody::Rows {
+            columns,
+            rows,
+            stats,
+        }
+        | WireResponseBody::Write {
+            columns,
+            rows,
+            stats,
+        } => row_batch::Body::WriteResult(WriteResult {
+            columns: columns.clone(),
+            rows: rows
+                .iter()
+                .map(|row| Row {
+                    values: row.iter().map(wire_cell_to_value).collect(),
+                })
+                .collect(),
+            rows_returned: stats.rows_returned,
+        }),
+        WireResponseBody::Ddl {
+            job_id,
+            index_id,
+            generation,
+            state,
+        } => row_batch::Body::DdlResult(DdlResult {
+            job_id: *job_id,
+            index_id: *index_id,
+            generation: *generation,
+            state: wire_job_state_to_proto(*state) as i32,
+        }),
+        WireResponseBody::Plan { plan } => row_batch::Body::Plan(wire_plan_to_proto(plan)),
+        WireResponseBody::Committed => row_batch::Body::Committed(Committed {}),
+    };
+    RowBatch {
+        format_version: WireVersion::CURRENT.0,
+        handle: None,
+        body: Some(body),
+    }
+}
+
+/// Wildcard-free, so a new wire reason fails to compile here.
+fn wire_terminal_reason_to_proto(reason: WireTerminalReason) -> TerminalReason {
+    match reason {
+        WireTerminalReason::Deadline => TerminalReason::Deadline,
+        WireTerminalReason::Cancelled => TerminalReason::Cancelled,
+        WireTerminalReason::Disconnect => TerminalReason::Disconnect,
+        WireTerminalReason::AdministrativeTermination => TerminalReason::AdministrativeTermination,
+        WireTerminalReason::CommitCritical => TerminalReason::CommitCritical,
+    }
+}
+
+/// Wildcard-free, so a new protobuf reason fails to compile here; `Unspecified` and unknown
+/// discriminants are rejected, never defaulted.
+fn proto_terminal_reason_to_wire(reason: i32) -> Result<WireTerminalReason, WireError> {
+    match TerminalReason::try_from(reason).map_err(|_| WireError::UnknownEnum)? {
+        TerminalReason::Unspecified => Err(WireError::UnknownEnum),
+        TerminalReason::Deadline => Ok(WireTerminalReason::Deadline),
+        TerminalReason::Cancelled => Ok(WireTerminalReason::Cancelled),
+        TerminalReason::Disconnect => Ok(WireTerminalReason::Disconnect),
+        TerminalReason::AdministrativeTermination => {
+            Ok(WireTerminalReason::AdministrativeTermination)
+        }
+        TerminalReason::CommitCritical => Ok(WireTerminalReason::CommitCritical),
+    }
+}
+
+/// Wildcard-free, so a new wire job state fails to compile here.
+fn wire_job_state_to_proto(state: WireIndexJobState) -> IndexJobState {
+    match state {
+        WireIndexJobState::Building => IndexJobState::Building,
+        WireIndexJobState::Online => IndexJobState::Online,
+        WireIndexJobState::Failed => IndexJobState::Failed,
+        WireIndexJobState::Cancelled => IndexJobState::Cancelled,
+        WireIndexJobState::Dropping => IndexJobState::Dropping,
+        WireIndexJobState::Removed => IndexJobState::Removed,
+    }
+}
+
+/// Args, then children, then the profile: the JSON `decode_node` order.
+fn plan_node_to_wire(node: &PlanNode, depth: usize) -> Result<WirePlanNode, WireError> {
+    let args = node
+        .args
+        .iter()
+        .map(|arg| WirePlanArg {
+            name: arg.name.clone(),
+            value: arg.value.clone(),
+        })
+        .collect();
+    let children = node
+        .children
+        .iter()
+        .map(|child| plan_node_to_wire(child, deeper(depth)?))
+        .collect::<Result<_, _>>()?;
+    let profile = match &node.profile {
+        Some(profile) if !canonical_time_coarse(&profile.time_coarse) => {
+            return Err(WireError::Codec(NON_CANONICAL_TIME_COARSE.to_owned()));
+        }
+        Some(profile) => Some(WirePlanProfile {
+            rows: profile.rows,
+            work: profile.work,
+            time_coarse: profile.time_coarse.clone(),
+        }),
+        None => None,
+    };
+    Ok(WirePlanNode {
+        id: node.id,
+        name: node.name.clone(),
+        args,
+        children,
+        profile,
+    })
+}
+
+fn wire_plan_to_proto(plan: &WirePlanDocument) -> PlanDocument {
+    PlanDocument {
+        segments: plan.segments.iter().map(wire_plan_node_to_proto).collect(),
+    }
+}
+
+fn wire_plan_node_to_proto(node: &WirePlanNode) -> PlanNode {
+    PlanNode {
+        id: node.id,
+        name: node.name.clone(),
+        args: node
+            .args
+            .iter()
+            .map(|arg| PlanArg {
+                name: arg.name.clone(),
+                value: arg.value.clone(),
+            })
+            .collect(),
+        children: node.children.iter().map(wire_plan_node_to_proto).collect(),
+        profile: node.profile.as_ref().map(|profile| PlanProfile {
+            rows: profile.rows,
+            work: profile.work,
+            time_coarse: profile.time_coarse.clone(),
+        }),
+    }
 }

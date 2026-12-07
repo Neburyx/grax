@@ -79,7 +79,9 @@ pub trait Topology {
 
 /// Streaming neighbor cursor over one node's outgoing then incoming adjacency cursors.
 ///
-/// Items are pulled one at a time from the storage cursors; nothing is buffered.
+/// Items are pulled one at a time from the storage cursors; nothing is buffered. A direction's
+/// cursor (and its governor charge) is dropped as soon as it reports its end, and both are dropped
+/// at the first error, which is yielded once; after either end or an error the stream is terminal.
 pub struct StoreCursor<'t, C = grax_storage::AdjCursor> {
     out: Option<C>,
     inc: Option<C>,
@@ -97,22 +99,38 @@ where
     type Item = Result<EdgeRef, TopologyError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.out.as_mut().and_then(Iterator::next) {
-            return Some(
-                item.map(|(edge, other, ty)| edge_ref(edge, other, ty, Direction::Outgoing))
-                    .map_err(TopologyError::from),
-            );
+        if let Some(out) = self.out.as_mut() {
+            match out.next() {
+                Some(Ok((edge, other, ty))) => {
+                    return Some(Ok(edge_ref(edge, other, ty, Direction::Outgoing)))
+                }
+                Some(Err(e)) => return Some(Err(self.fail(e))),
+                None => self.out = None,
+            }
         }
         let inc = self.inc.as_mut()?;
         loop {
-            match inc.next()? {
-                Ok((_, other, _)) if self.skip_incoming_self_loops && other == self.node => {}
-                Ok((edge, other, ty)) => {
+            match inc.next() {
+                Some(Ok((_, other, _))) if self.skip_incoming_self_loops && other == self.node => {}
+                Some(Ok((edge, other, ty))) => {
                     return Some(Ok(edge_ref(edge, other, ty, Direction::Incoming)))
                 }
-                Err(e) => return Some(Err(TopologyError::Storage(e))),
+                Some(Err(e)) => return Some(Err(self.fail(e))),
+                None => {
+                    self.inc = None;
+                    return None;
+                }
             }
         }
+    }
+}
+
+impl<C> StoreCursor<'_, C> {
+    /// Release both directions so an error is yielded once and the stream is terminal after it.
+    fn fail(&mut self, e: StorageError) -> TopologyError {
+        self.out = None;
+        self.inc = None;
+        TopologyError::Storage(e)
     }
 }
 
@@ -326,5 +344,199 @@ fn edge_ref(edge: u64, other: u64, ty: u32, dir: Direction) -> EdgeRef {
         other: NodeId(other),
         ty: RelTypeId(ty),
         dir,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Probe-cursor tests for `StoreCursor`'s streaming, release, and terminal semantics. Only
+    //! closed-inventory-allowlisted macros may appear here.
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    type Step = Result<(u64, u64, u32), StorageError>;
+
+    /// One ordered record of every probe event: `"pull out"`, `"drop inc"`, ...
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    struct Probe {
+        name: &'static str,
+        steps: std::vec::IntoIter<Step>,
+        log: Log,
+    }
+
+    impl Iterator for Probe {
+        type Item = Step;
+
+        fn next(&mut self) -> Option<Step> {
+            self.log.borrow_mut().push(format!("pull {}", self.name));
+            self.steps.next()
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push(format!("drop {}", self.name));
+        }
+    }
+
+    fn ok(edge: u64, other: u64) -> Step {
+        Ok((edge, other, 0))
+    }
+
+    fn err() -> Step {
+        Err(StorageError::Io("probe failure".to_string()))
+    }
+
+    fn cursor(
+        node: u64,
+        out: Option<Vec<Step>>,
+        inc: Option<Vec<Step>>,
+        both: bool,
+    ) -> (StoreCursor<'static, Probe>, Log) {
+        let log = Log::default();
+        let probe = |name, steps: Vec<Step>| Probe {
+            name,
+            steps: steps.into_iter(),
+            log: Rc::clone(&log),
+        };
+        let cur = StoreCursor {
+            out: out.map(|steps| probe("out", steps)),
+            inc: inc.map(|steps| probe("inc", steps)),
+            node,
+            skip_incoming_self_loops: both,
+            _borrow: PhantomData,
+        };
+        (cur, log)
+    }
+
+    fn events(log: &Log) -> Vec<String> {
+        log.borrow().clone()
+    }
+
+    /// `(edge, other, outgoing?)` of a successful item; anything else fails the test.
+    fn item(next: Option<Result<EdgeRef, TopologyError>>) -> (u64, u64, bool) {
+        match next {
+            Some(Ok(r)) => {
+                assert!(r.is_primitive());
+                (
+                    r.edge.get(),
+                    r.other.get(),
+                    matches!(r.dir, Direction::Outgoing),
+                )
+            }
+            Some(Err(e)) => panic!("unexpected error item: {e}"),
+            None => panic!("unexpected end of stream"),
+        }
+    }
+
+    fn is_probe_error(next: &Option<Result<EdgeRef, TopologyError>>) -> bool {
+        matches!(next, Some(Err(TopologyError::Storage(StorageError::Io(_)))))
+    }
+
+    #[test]
+    fn pulls_one_storage_item_per_next() {
+        let (mut cur, log) = cursor(1, Some(vec![ok(10, 2), ok(11, 3), ok(12, 4)]), None, false);
+        assert!(events(&log).is_empty(), "opening pulls nothing");
+        for (i, edge) in [10, 11, 12].into_iter().enumerate() {
+            assert_eq!(item(cur.next()), (edge, edge - 8, true));
+            assert_eq!(events(&log).len(), i + 1);
+        }
+        assert!(cur.next().is_none());
+        assert_eq!(
+            events(&log),
+            vec!["pull out", "pull out", "pull out", "pull out", "drop out"]
+        );
+    }
+
+    #[test]
+    fn outgoing_eof_releases_out_cursor_before_incoming() {
+        let (mut cur, log) = cursor(
+            1,
+            Some(vec![ok(10, 2)]),
+            Some(vec![ok(20, 3), ok(21, 4)]),
+            true,
+        );
+        assert_eq!(item(cur.next()), (10, 2, true));
+        // This call observes the outgoing end, releases that cursor, then yields from incoming.
+        assert_eq!(item(cur.next()), (20, 3, false));
+        assert_eq!(
+            events(&log),
+            vec!["pull out", "pull out", "drop out", "pull inc"]
+        );
+        assert_eq!(item(cur.next()), (21, 4, false));
+        assert!(
+            !events(&log).contains(&"drop inc".to_string()),
+            "incoming still open"
+        );
+    }
+
+    #[test]
+    fn incoming_eof_releases_and_stays_terminal() {
+        let (mut cur, log) = cursor(1, None, Some(vec![ok(20, 3)]), false);
+        assert_eq!(item(cur.next()), (20, 3, false));
+        assert!(cur.next().is_none());
+        for _ in 0..3 {
+            assert!(cur.next().is_none());
+        }
+        assert_eq!(
+            events(&log),
+            vec!["pull inc", "pull inc", "drop inc"],
+            "released at the end and never polled again"
+        );
+    }
+
+    #[test]
+    fn error_clears_both_slots_once_then_terminal() {
+        let (mut cur, log) = cursor(
+            1,
+            Some(vec![ok(10, 2), err(), ok(11, 3)]),
+            Some(vec![ok(20, 3)]),
+            true,
+        );
+        assert_eq!(item(cur.next()), (10, 2, true));
+        assert!(is_probe_error(&cur.next()));
+        for _ in 0..3 {
+            assert!(cur.next().is_none());
+        }
+        assert_eq!(
+            events(&log),
+            vec!["pull out", "pull out", "drop out", "drop inc"],
+            "both released at the error; nothing pulled after it"
+        );
+    }
+
+    #[test]
+    fn incoming_error_is_single_and_terminal() {
+        let (mut cur, log) = cursor(
+            1,
+            Some(Vec::new()),
+            Some(vec![ok(20, 3), err(), ok(21, 4)]),
+            false,
+        );
+        assert_eq!(item(cur.next()), (20, 3, false));
+        assert!(is_probe_error(&cur.next()));
+        for _ in 0..3 {
+            assert!(cur.next().is_none());
+        }
+        assert_eq!(
+            events(&log),
+            vec!["pull out", "drop out", "pull inc", "pull inc", "drop inc"]
+        );
+    }
+
+    #[test]
+    fn both_skips_incoming_self_loop() {
+        let (cur, _log) = cursor(
+            5,
+            Some(vec![ok(1, 5)]),
+            Some(vec![ok(1, 5), ok(2, 7)]),
+            true,
+        );
+        let items: Vec<_> = cur.map(|next| item(Some(next))).collect();
+        assert_eq!(items, vec![(1, 5, true), (2, 7, false)]);
     }
 }

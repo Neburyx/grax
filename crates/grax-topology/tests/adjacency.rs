@@ -1,10 +1,14 @@
 //! Criterion 2 (story T-1): snapshot adjacency semantics against a real database.
+//! Criterion 3 (story T-3): the same matrix through a `LocalRead`, read-your-own-writes against a
+//! held snapshot, and governor refusal at cursor open.
 
 mod support;
 
-use grax_core::{Direction, EdgeRef, NodeId, PropMap, RelTypeId};
-use grax_storage::Database;
-use grax_topology::{StoreProductTopology, Topology, TopologyError};
+use grax_core::{
+    Direction, EdgeId, EdgeRef, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId,
+};
+use grax_storage::{Database, StorageError, TopologyReadProduct};
+use grax_topology::{StoreProductTopology, Topology, TopologyError, TopologyImpl};
 use support::TempDb;
 
 const DIRS: [Direction; 3] = [Direction::Outgoing, Direction::Incoming, Direction::Both];
@@ -13,6 +17,7 @@ const TYPES: [Option<u32>; 4] = [None, Some(0), Some(1), Some(9)];
 /// `(edge, other, ty, dir tag)` with tag 0 = `Outgoing`, 1 = `Incoming`.
 type Item = (u64, u64, u32, u8);
 
+#[derive(Clone)]
 struct StoredEdge {
     id: u64,
     src: u64,
@@ -21,7 +26,9 @@ struct StoredEdge {
 }
 
 /// A: A->B (ty 0), A->B (ty 1, parallel), A->C (ty 0), D->A (ty 0), A->A (ty 0, self-loop),
-/// B->A (ty 0). E is isolated; `missing` was never created.
+/// B->A (ty 0). E is isolated; `missing` was never created. `extra` holds nodes created later
+/// (pending in a write owner) that the matrix must also cover.
+#[derive(Clone)]
 struct Fixture {
     a: NodeId,
     b: NodeId,
@@ -29,6 +36,7 @@ struct Fixture {
     d: NodeId,
     e: NodeId,
     missing: NodeId,
+    extra: Vec<NodeId>,
     edges: Vec<StoredEdge>,
     ab0: u64,
     ab1: u64,
@@ -68,6 +76,7 @@ fn build(db: &Database) -> Fixture {
         d,
         e,
         missing: NodeId(max + 1_000_000),
+        extra: Vec::new(),
         edges,
         ab0,
         ab1,
@@ -144,7 +153,8 @@ fn model_between(f: &Fixture, from: u64, into: u64, d: Direction, ty: Option<u32
 
 /// The full criterion-2 matrix over any topology seeing exactly the fixture's committed state.
 fn assert_adjacency_matrix<T: Topology>(topo: &T, f: &Fixture) {
-    let nodes = [f.a, f.b, f.c, f.d, f.e, f.missing];
+    let mut nodes = vec![f.a, f.b, f.c, f.d, f.e, f.missing];
+    nodes.extend(&f.extra);
     for &n in &nodes {
         for d in DIRS {
             for ty in TYPES {
@@ -304,4 +314,129 @@ fn missing_and_isolated_nodes_are_empty() {
             }
         }
     }
+}
+
+#[test]
+fn local_read_adjacency_matrix() {
+    let tmp = TempDb::new("adjacency-local");
+    let f = build(tmp.db());
+    let write = tmp.db().begin_write().unwrap();
+    {
+        let product = StoreProductTopology::new(write.local_read());
+        assert_adjacency_matrix(&product, &f);
+        let selected = TopologyImpl::store(write.local_read());
+        assert_adjacency_matrix(&selected, &f);
+    }
+    write.rollback();
+}
+
+#[test]
+fn local_read_observes_pending_writes_snapshot_does_not() {
+    let tmp = TempDb::new("adjacency-ryow");
+    let f = build(tmp.db());
+    let snapshot = StoreProductTopology::new(tmp.db().snapshot_read().unwrap());
+
+    let write = tmp.db().begin_write().unwrap();
+    let mut pending = f.clone();
+    let mut create = |src: NodeId, dst: NodeId, ty: u32| {
+        let id = write
+            .create_edge(src, dst, RelTypeId(ty), PropMap::new())
+            .unwrap()
+            .get();
+        pending.edges.push(StoredEdge {
+            id,
+            src: src.get(),
+            dst: dst.get(),
+            ty,
+        });
+        id
+    };
+    let bc = create(f.b, f.c, 0);
+    // C already has the committed incoming A->C, so the pending self-loop meets both directions.
+    let cc = create(f.c, f.c, 1);
+    let new_node = write.create_node(vec![], PropMap::new()).unwrap();
+    let fa = create(new_node, f.a, 0);
+    write.delete_edge(EdgeId(f.ab0)).unwrap();
+    pending.edges.retain(|e| e.id != f.ab0);
+    pending.extra.push(new_node);
+    let pending_ids = [bc, cc, fa];
+
+    {
+        let local = StoreProductTopology::new(write.local_read());
+        assert_adjacency_matrix(&local, &pending);
+
+        let (c, ty1) = (f.c.get(), Some(RelTypeId(1)));
+        let both = drain(local.neighbors(f.c, Direction::Both, None).unwrap());
+        assert_eq!(both.iter().filter(|i| i.0 == cc).count(), 1);
+        assert!(
+            both.contains(&(cc, c, 1, 0)),
+            "pending self-loop is Outgoing"
+        );
+        let out = local.degree(f.c, Direction::Outgoing, None).unwrap();
+        let inc = local.degree(f.c, Direction::Incoming, None).unwrap();
+        assert_eq!(
+            local.degree(f.c, Direction::Both, None).unwrap(),
+            out + inc - 1
+        );
+        assert_eq!(both.len() as u64, out + inc - 1);
+        assert_eq!(
+            drain(local.edges_between(f.c, f.c, Direction::Both, ty1).unwrap()),
+            vec![(cc, c, 1, 0)]
+        );
+        let a_out = drain(local.neighbors(f.a, Direction::Outgoing, None).unwrap());
+        assert!(
+            a_out.iter().all(|i| i.0 != f.ab0),
+            "pending delete observed"
+        );
+    }
+
+    // The snapshot held from before the write began sees none of the pending effects.
+    assert_adjacency_matrix(&snapshot, &f);
+    for n in [f.a, f.b, f.c, new_node] {
+        let seen = drain(snapshot.neighbors(n, Direction::Both, None).unwrap());
+        assert!(seen.iter().all(|i| !pending_ids.contains(&i.0)));
+    }
+    assert!(drain(snapshot.neighbors(new_node, Direction::Both, None).unwrap()).is_empty());
+    let a_out = drain(snapshot.neighbors(f.a, Direction::Outgoing, None).unwrap());
+    assert!(a_out.iter().any(|i| i.0 == f.ab0));
+
+    write.rollback();
+}
+
+/// `neighbors` must refuse at open with a typed storage error and leave nothing charged.
+fn assert_refused<T: Topology>(topo: &T, governor: &MemoryGovernor, n: NodeId, d: Direction) {
+    match topo.neighbors(n, d, None) {
+        Err(TopologyError::Storage(StorageError::Resource(limit))) => {
+            assert_eq!(limit.owner, MemoryOwner::Query);
+            assert_eq!(limit.requested, 4096);
+        }
+        Err(other) => panic!("expected a governor refusal for {d:?}, got {other}"),
+        Ok(_) => panic!("governor refusal for {d:?} surfaced as a stream"),
+    }
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), 0);
+}
+
+fn refusal_matrix<R: TopologyReadProduct>(read: impl Fn() -> R, a: NodeId) {
+    let tiny = MemoryGovernor::new(1024);
+    let product = StoreProductTopology::with_governor(read(), tiny.clone());
+    let selected = TopologyImpl::store_with_governor(read(), tiny.clone());
+    for d in DIRS {
+        assert_refused(&product, &tiny, a, d);
+        assert_refused(&selected, &tiny, a, d);
+    }
+    // Room for exactly one cursor: `Both` opens and charges outgoing, then incoming is refused;
+    // the opened outgoing cursor must drop with the failed call.
+    let one = MemoryGovernor::new(4096);
+    let product = StoreProductTopology::with_governor(read(), one.clone());
+    assert_refused(&product, &one, a, Direction::Both);
+}
+
+#[test]
+fn governor_refusal_at_cursor_open_is_an_error() {
+    let tmp = TempDb::new("adjacency-refusal");
+    let f = build(tmp.db());
+    refusal_matrix(|| tmp.db().snapshot_read().unwrap(), f.a);
+    let write = tmp.db().begin_write().unwrap();
+    refusal_matrix(|| write.local_read(), f.a);
+    write.rollback();
 }

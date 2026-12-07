@@ -10,8 +10,9 @@ use crate::cell::{decode_root, parse_level, RawJson};
 use crate::plan::decode_document;
 use crate::{
     WireCancelRequest, WireControlMetadata, WireEffectiveDeadline, WireError, WireErrorResponse,
-    WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequest,
-    WireRequestedDeadline, WireResponse, WireResponseBody, WireStats, WireTerminalEnvelope,
+    WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexList, WireNdjsonHeader,
+    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequest, WireRequestedDeadline,
+    WireResponse, WireResponseBody, WireSchemaResponse, WireStats, WireTerminalEnvelope,
     WireVersion,
 };
 
@@ -88,6 +89,32 @@ const DDL_MEMBERS: [&str; 5] = ["kind", "job_id", "index_id", "generation", "sta
 const PLAN_MEMBERS: [&str; 2] = ["kind", "plan"];
 
 const COMMITTED_MEMBERS: [&str; 1] = ["kind"];
+
+const INDEX_DDL_MEMBERS: [&str; 3] = ["label", "property", "format_version"];
+
+const INDEX_JOB_MEMBERS: [&str; 10] = [
+    "format_version",
+    "job_id",
+    "kind",
+    "index_id",
+    "generation",
+    "label",
+    "property",
+    "state",
+    "error",
+    "progress",
+];
+
+const INDEX_LIST_MEMBERS: [&str; 2] = ["format_version", "indexes"];
+
+const DESCRIPTOR_MEMBERS: [&str; 5] = ["label", "property", "index_id", "generation", "state"];
+
+const SCHEMA_MEMBERS: [&str; 4] = [
+    "format_version",
+    "labels",
+    "relationship_types",
+    "property_keys",
+];
 
 /// Encodes `value` as canonical JSON.
 pub fn to_json<T: Serialize>(value: &T) -> Result<String, WireError> {
@@ -453,6 +480,102 @@ pub(crate) fn decode_ndjson_record(text: &str) -> Result<WireNdjsonRecord, WireE
     }
 }
 
+/// Decodes a `POST`/`DELETE /indexes` request strictly. Identifier grammar is the server's job
+/// (spec :396-402), so `label` and `property` are any strings here.
+pub fn decode_index_ddl_request(bytes: &[u8]) -> Result<WireIndexDdlRequest, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    let members = object_level(text, "expected a JSON object")?;
+    only_members(&members, &INDEX_DDL_MEMBERS, "unknown index request member")?;
+    Ok(WireIndexDdlRequest {
+        label: string_member(&members, "label")?,
+        property: string_member(&members, "property")?,
+        format_version: WireVersion::CURRENT,
+    })
+}
+
+/// Decodes an index job strictly. `error` and `progress` may be absent but never `null`;
+/// `progress` must be a canonical `u64` decimal. `error` is not checked against `state` (U-35).
+pub fn decode_index_job(bytes: &[u8]) -> Result<WireIndexJob, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    let members = object_level(text, "expected a JSON object")?;
+    only_members(&members, &INDEX_JOB_MEMBERS, "unknown index job member")?;
+    let progress = optional_string(&members, "progress")?;
+    if progress
+        .as_deref()
+        .is_some_and(|p| !canonical_u64_decimal(p))
+    {
+        return Err(WireError::Codec(
+            "member `progress` must be a canonical u64 decimal string".to_owned(),
+        ));
+    }
+    Ok(WireIndexJob {
+        format_version: WireVersion::CURRENT,
+        job_id: u32_member(&members, "job_id")?,
+        kind: enum_member(&members, "kind")?,
+        index_id: u32_member(&members, "index_id")?,
+        generation: u32_member(&members, "generation")?,
+        label: string_member(&members, "label")?,
+        property: string_member(&members, "property")?,
+        state: enum_member(&members, "state")?,
+        error: optional_string(&members, "error")?,
+        progress,
+    })
+}
+
+/// Decodes an index list strictly; each descriptor is its own unversioned object level.
+pub fn decode_index_list(bytes: &[u8]) -> Result<WireIndexList, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    let members = object_level(text, "expected a JSON object")?;
+    only_members(&members, &INDEX_LIST_MEMBERS, "unknown index list member")?;
+    let indexes = array_level(member(&members, "indexes")?.get(), "indexes")?
+        .into_iter()
+        .map(|span| {
+            let descriptor = object_level(span.get(), "an index descriptor must be an object")?;
+            only_members(
+                &descriptor,
+                &DESCRIPTOR_MEMBERS,
+                "unknown index descriptor member",
+            )?;
+            Ok(WireIndexDescriptor {
+                label: string_member(&descriptor, "label")?,
+                property: string_member(&descriptor, "property")?,
+                index_id: u32_member(&descriptor, "index_id")?,
+                generation: u32_member(&descriptor, "generation")?,
+                state: enum_member(&descriptor, "state")?,
+            })
+        })
+        .collect::<Result<_, WireError>>()?;
+    Ok(WireIndexList {
+        format_version: WireVersion::CURRENT,
+        indexes,
+    })
+}
+
+/// Decodes a schema response strictly.
+pub fn decode_schema_response(bytes: &[u8]) -> Result<WireSchemaResponse, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    let members = object_level(text, "expected a JSON object")?;
+    only_members(&members, &SCHEMA_MEMBERS, "unknown schema member")?;
+    Ok(WireSchemaResponse {
+        format_version: WireVersion::CURRENT,
+        labels: string_array(&members, "labels")?,
+        relationship_types: string_array(&members, "relationship_types")?,
+        property_keys: string_array(&members, "property_keys")?,
+    })
+}
+
+/// `str::parse::<u64>` alone would also accept a leading `+`.
+fn canonical_u64_decimal(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'))
+        && text.parse::<u64>().is_ok()
+}
+
 fn object_level<'a>(
     text: &'a str,
     message: &str,
@@ -529,6 +652,17 @@ fn u32_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<u32, 
 
 fn not_a_string(name: &str) -> WireError {
     WireError::Codec(format!("member `{name}` must be a string"))
+}
+
+/// Absent is `None`; `null` is refused because encoders omit an absent member.
+fn optional_string(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<Option<String>, WireError> {
+    match members.get(name) {
+        None => Ok(None),
+        Some(_) => string_member(members, name).map(Some),
+    }
 }
 
 fn string_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<String, WireError> {

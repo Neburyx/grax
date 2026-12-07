@@ -9,9 +9,10 @@ use serde_json::value::RawValue;
 use crate::cell::{decode_root, parse_level, RawJson};
 use crate::plan::decode_document;
 use crate::{
-    WireCancelRequest, WireControlMetadata, WireError, WireErrorResponse, WireNdjsonHeader,
-    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequest, WireRequestedDeadline,
-    WireTerminalEnvelope, WireVersion,
+    WireCancelRequest, WireControlMetadata, WireEffectiveDeadline, WireError, WireErrorResponse,
+    WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequest,
+    WireRequestedDeadline, WireResponse, WireResponseBody, WireStats, WireTerminalEnvelope,
+    WireVersion,
 };
 
 /// The smallest accepted response byte cap: the largest `Committed` acknowledgement always fits
@@ -66,7 +67,9 @@ const CANCEL_MEMBERS: [&str; 3] = ["format_version", "handle", "control"];
 
 const ERROR_MEMBERS: [&str; 4] = ["format_version", "code", "message", "partial_plan"];
 
-const TERMINAL_MEMBERS: [&str; 4] = ["format_version", "handle", "effective_deadline", "body"];
+/// Shared by the success and terminal envelopes; they are told apart only by their disjoint body
+/// `kind` sets.
+const ENVELOPE_MEMBERS: [&str; 4] = ["format_version", "handle", "effective_deadline", "body"];
 
 const TERMINAL_RECORD_MEMBERS: [&str; 5] = [
     "kind",
@@ -81,6 +84,14 @@ const TERMINAL_KINDS: [&str; 3] = ["clean", "error", "reason"];
 const HEADER_MEMBERS: [&str; 3] = ["kind", "format_version", "columns"];
 
 const ROW_MEMBERS: [&str; 2] = ["kind", "values"];
+
+const ROWS_MEMBERS: [&str; 4] = ["kind", "columns", "rows", "stats"];
+
+const DDL_MEMBERS: [&str; 5] = ["kind", "job_id", "index_id", "generation", "state"];
+
+const PLAN_MEMBERS: [&str; 2] = ["kind", "plan"];
+
+const COMMITTED_MEMBERS: [&str; 1] = ["kind"];
 
 /// Encodes `value` as canonical JSON.
 pub fn to_json<T: Serialize>(value: &T) -> Result<String, WireError> {
@@ -240,12 +251,122 @@ pub fn decode_error_response(bytes: &[u8]) -> Result<WireErrorResponse, WireErro
     })
 }
 
+/// Decodes a success response strictly: version, the envelope members, `handle`,
+/// `effective_deadline`, then the body from its borrowed span. An error envelope's members and a
+/// terminal body's `kind` are unknown here (`remote_backend.rs` probes all three in turn).
+pub fn decode_response(bytes: &[u8]) -> Result<WireResponse, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    let members = object_level(text, "expected a JSON object")?;
+    only_members(&members, &ENVELOPE_MEMBERS, "unknown response member")?;
+    let handle = members
+        .get("handle")
+        .map(|span| serde_json::from_str::<Option<WireQueryHandle>>(span.get()).map_err(wire_error))
+        .transpose()?
+        .flatten();
+    // A derived struct also accepts serde's array form, so the object level is checked by hand.
+    let effective_deadline = match members.get("effective_deadline") {
+        None => None,
+        Some(span) => match parse_level(span.get())? {
+            RawJson::Null => None,
+            RawJson::Object(_) => Some(
+                serde_json::from_str::<WireEffectiveDeadline>(span.get()).map_err(wire_error)?,
+            ),
+            _ => {
+                return Err(WireError::Codec(
+                    "effective_deadline must be an object or null".to_owned(),
+                ))
+            }
+        },
+    };
+    let body = decode_response_body(member(&members, "body")?.get())?;
+    Ok(WireResponse {
+        format_version: WireVersion::CURRENT,
+        handle,
+        effective_deadline,
+        body,
+    })
+}
+
+/// The strict success body decode shared by [`decode_response`] and the body's `Deserialize`.
+pub(crate) fn decode_response_body(text: &str) -> Result<WireResponseBody, WireError> {
+    let members = object_level(text, "response body must be an object")?;
+    let kind = match members
+        .get("kind")
+        .map(|span| parse_level(span.get()))
+        .transpose()?
+    {
+        Some(RawJson::Str(kind)) => kind,
+        _ => {
+            return Err(WireError::Codec(
+                "missing or non-string body kind".to_owned(),
+            ))
+        }
+    };
+    match kind.as_str() {
+        "rows" | "write" => {
+            only_members(&members, &ROWS_MEMBERS, "unknown rows body member")?;
+            let columns = string_array(&members, "columns")?;
+            let rows = array_level(member(&members, "rows")?.get(), "rows")?
+                .into_iter()
+                .map(|row| {
+                    array_level(row.get(), "rows")?
+                        .into_iter()
+                        .map(|cell| decode_root(cell.get()))
+                        .collect()
+                })
+                .collect::<Result<_, WireError>>()?;
+            let stats = member(&members, "stats")?;
+            object_level(stats.get(), "stats must be an object")?;
+            let stats = serde_json::from_str::<WireStats>(stats.get()).map_err(wire_error)?;
+            Ok(if kind == "rows" {
+                WireResponseBody::Rows {
+                    columns,
+                    rows,
+                    stats,
+                }
+            } else {
+                WireResponseBody::Write {
+                    columns,
+                    rows,
+                    stats,
+                }
+            })
+        }
+        "ddl" => {
+            only_members(&members, &DDL_MEMBERS, "unknown ddl body member")?;
+            Ok(WireResponseBody::Ddl {
+                job_id: u32_member(&members, "job_id")?,
+                index_id: u32_member(&members, "index_id")?,
+                generation: u32_member(&members, "generation")?,
+                // `enum_member` also refuses serde's `{"building":null}` map form (U-29).
+                state: enum_member(&members, "state")?,
+            })
+        }
+        "plan" => {
+            only_members(&members, &PLAN_MEMBERS, "unknown plan body member")?;
+            Ok(WireResponseBody::Plan {
+                plan: decode_document(member(&members, "plan")?.get())?,
+            })
+        }
+        "committed" => {
+            only_members(
+                &members,
+                &COMMITTED_MEMBERS,
+                "unknown committed body member",
+            )?;
+            Ok(WireResponseBody::Committed)
+        }
+        _ => Err(WireError::Codec("unknown response body kind".to_owned())),
+    }
+}
+
 /// Decodes an admitted terminal envelope strictly. Its body `kind` set is disjoint from the
 /// success body's and its member set from the error response's, so neither decodes here.
 pub fn decode_terminal_envelope(bytes: &[u8]) -> Result<WireTerminalEnvelope, WireError> {
     let text = utf8(bytes)?;
     check_version(text)?;
-    decode_terminal_text(text, &TERMINAL_MEMBERS)
+    decode_terminal_text(text, &ENVELOPE_MEMBERS)
 }
 
 /// The strict terminal decode shared with the NDJSON terminal record, which passes a `permitted`
@@ -314,13 +435,7 @@ pub(crate) fn decode_ndjson_record(text: &str) -> Result<WireNdjsonRecord, WireE
         "header" => {
             check_version(text)?;
             only_members(&members, &HEADER_MEMBERS, "unknown header member")?;
-            let columns = array_level(member(&members, "columns")?.get(), "columns")?
-                .into_iter()
-                .map(|column| match parse_level(column.get())? {
-                    RawJson::Str(column) => Ok(column),
-                    _ => Err(WireError::Codec("columns must be strings".to_owned())),
-                })
-                .collect::<Result<_, WireError>>()?;
+            let columns = string_array(&members, "columns")?;
             Ok(WireNdjsonRecord::Header(WireNdjsonHeader {
                 format_version: WireVersion::CURRENT,
                 columns,
@@ -393,6 +508,27 @@ fn member<'a>(
         .get(name)
         .copied()
         .ok_or_else(|| WireError::Codec(format!("missing member `{name}`")))
+}
+
+fn string_array(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<Vec<String>, WireError> {
+    array_level(member(members, name)?.get(), name)?
+        .into_iter()
+        .map(|item| match parse_level(item.get())? {
+            RawJson::Str(item) => Ok(item),
+            _ => Err(WireError::Codec(format!(
+                "member `{name}` must hold strings"
+            ))),
+        })
+        .collect()
+}
+
+/// Fixed text: serde's integer error would echo the number.
+fn u32_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<u32, WireError> {
+    serde_json::from_str(member(members, name)?.get())
+        .map_err(|_| WireError::Codec(format!("member `{name}` must be a u32")))
 }
 
 fn not_a_string(name: &str) -> WireError {

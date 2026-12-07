@@ -1,10 +1,13 @@
 //! Criterion 4: the health response and its capability advertisement (spec :260-287), their strict
-//! decoders, the `MAX_CAPABILITY_*` bounds and the stored advertisement version (round-1 B1).
+//! decoders, the `MAX_CAPABILITY_*` bounds, the stored advertisement version (round-1 B1) and the
+//! health shapes' exclusivity across every strict decoder (W3 holistic N3).
 
 use std::collections::BTreeMap;
 
 use grax_wire::{
-    decode_health_response, from_json, to_json, WireCapabilityAdvertisement, WireCapabilityEntry,
+    decode_cancel_request, decode_error_response, decode_health_response, decode_index_ddl_request,
+    decode_index_job, decode_index_list, decode_request, decode_response, decode_schema_response,
+    decode_terminal_envelope, from_json, to_json, WireCapabilityAdvertisement, WireCapabilityEntry,
     WireCapabilityId, WireCapabilityMetadata, WireError, WireHealthResponse, WireServiceState,
     WireVersion, MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
     MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES,
@@ -773,4 +776,87 @@ fn stored_version_is_current() {
     let mut reassigned = baseline();
     reassigned.format_version = WireVersion(1);
     assert_eq!(to_json(&reassigned).expect("encode"), BASELINE_JSON);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Cross-decoder exclusivity (W3 holistic N3; the counterpart of
+// `admin_documents.rs::admin_shapes_are_mutually_exclusive`)
+// -------------------------------------------------------------------------------------------------
+
+type Probe = fn(&[u8]) -> bool;
+
+/// Every other strict decoder with one canonical document it accepts.
+const OTHER_DECODERS: [(&str, Probe, &str); 9] = [
+    (
+        "request",
+        |b| decode_request(b).is_ok(),
+        r#"{"query_handle":"AAECAwQFBgcICQoLDA0ODw","requested_deadline":null,"statement":"RETURN $p","params":{},"mode":"read","framing":"json","format_version":2}"#,
+    ),
+    // terminal_shell.rs:2310.
+    (
+        "response",
+        |b| decode_response(b).is_ok(),
+        r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"rows","columns":["expr"],"rows":[[1]],"stats":{"rows_returned":1}}}"#,
+    ),
+    // spec :537.
+    (
+        "error",
+        |b| decode_error_response(b).is_ok(),
+        r#"{"format_version":2,"code":"SYNTAX_ERROR","message":"The statement is not valid."}"#,
+    ),
+    // embedded_backend.rs:1280-1281.
+    (
+        "terminal",
+        |b| decode_terminal_envelope(b).is_ok(),
+        r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":1}}}"#,
+    ),
+    (
+        "cancel",
+        |b| decode_cancel_request(b).is_ok(),
+        r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}"#,
+    ),
+    // spec :425, :486, :517 (the rest of `tests/admin_documents.rs`'s goldens).
+    (
+        "index ddl request",
+        |b| decode_index_ddl_request(b).is_ok(),
+        r#"{"label":"Person","property":"name","format_version":2}"#,
+    ),
+    (
+        "index job",
+        |b| decode_index_job(b).is_ok(),
+        r#"{"format_version":2,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}"#,
+    ),
+    (
+        "index list",
+        |b| decode_index_list(b).is_ok(),
+        r#"{"format_version":2,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}"#,
+    ),
+    (
+        "schema",
+        |b| decode_schema_response(b).is_ok(),
+        r#"{"format_version":2,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}"#,
+    ),
+];
+
+#[test]
+fn health_shapes_are_exclusive_across_strict_decoders() {
+    // The positive controls: each health shape and each foreign document decodes where it belongs.
+    assert!(decode_health_response(HEALTH_FIXTURE.as_bytes()).is_ok());
+    assert!(from_json::<WireCapabilityAdvertisement>(BASELINE_JSON).is_ok());
+    for (name, decode, own) in OTHER_DECODERS {
+        assert!(decode(own.as_bytes()), "{name} accepts its own document");
+    }
+
+    for health_shape in [HEALTH_FIXTURE, BASELINE_JSON] {
+        for (name, decode, _) in OTHER_DECODERS {
+            assert!(!decode(health_shape.as_bytes()), "{name} on {health_shape}");
+        }
+    }
+    assert!(decode_health_response(BASELINE_JSON.as_bytes()).is_err());
+    for (name, _, own) in OTHER_DECODERS {
+        assert!(
+            decode_health_response(own.as_bytes()).is_err(),
+            "health on the {name} document"
+        );
+    }
 }

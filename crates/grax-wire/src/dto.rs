@@ -1,5 +1,6 @@
 //! Query-path DTOs: the request, its handle and control fields, cancellation, the success and error
-//! responses, the terminal envelope and the NDJSON records.
+//! responses, the terminal envelope and the NDJSON records; and the admin and enumeration
+//! documents.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -476,4 +477,81 @@ impl<'de> Deserialize<'de> for WireResponseBody {
         let span = Box::<RawValue>::deserialize(deserializer)?;
         decode_response_body(span.get()).map_err(|e| de::Error::custom(serde_message(e)))
     }
+}
+
+/// The `POST`/`DELETE /indexes` request (spec :384-392). A request document, so it encodes its
+/// held `format_version`; [`crate::decode_index_ddl_request`] is the strict decoder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireIndexDdlRequest {
+    pub label: String,
+    pub property: String,
+    pub format_version: WireVersion,
+}
+
+/// Whether an index job creates or drops its index (spec :432).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WireJobKind {
+    Create,
+    Drop,
+}
+
+/// One index job's durable status (spec :425-446). Always encodes `CURRENT`; `error` and
+/// `progress` are omitted when absent, never `null`. [`crate::decode_index_job`] is the strict
+/// decoder, which also requires `progress` to be a canonical `u64` decimal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireIndexJob {
+    #[serde(serialize_with = "stamp_current")]
+    pub format_version: WireVersion,
+    pub job_id: u32,
+    pub kind: WireJobKind,
+    pub index_id: u32,
+    pub generation: u32,
+    pub label: String,
+    pub property: String,
+    pub state: WireIndexJobState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+}
+
+/// An index generation's lifecycle state (spec :500), distinct from [`WireIndexJobState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WireIndexState {
+    Building,
+    Online,
+    Failed,
+    Dropping,
+}
+
+/// Every current index mapping (spec :486-501). Always encodes `CURRENT`;
+/// [`crate::decode_index_list`] is the strict decoder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireIndexList {
+    #[serde(serialize_with = "stamp_current")]
+    pub format_version: WireVersion,
+    pub indexes: Vec<WireIndexDescriptor>,
+}
+
+/// One entry of a [`WireIndexList`]; nested, so it carries no `format_version`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireIndexDescriptor {
+    pub label: String,
+    pub property: String,
+    pub index_id: u32,
+    pub generation: u32,
+    pub state: WireIndexState,
+}
+
+/// Every interned name, each list in ascending dictionary-id order (spec :517-526). Always
+/// encodes `CURRENT`; [`crate::decode_schema_response`] is the strict decoder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireSchemaResponse {
+    #[serde(serialize_with = "stamp_current")]
+    pub format_version: WireVersion,
+    pub labels: Vec<String>,
+    pub relationship_types: Vec<String>,
+    pub property_keys: Vec<String>,
 }

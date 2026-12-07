@@ -5,7 +5,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const NORMAL: [&str; 4] = ["base64", "grax-core", "serde", "serde_json"];
+const NORMAL: [&str; 5] = ["base64", "grax-core", "prost", "serde", "serde_json"];
 
 const FORBIDDEN: [&str; 10] = [
     "grax-query",
@@ -20,8 +20,11 @@ const FORBIDDEN: [&str; 10] = [
     concat!("re", "db"),
 ];
 
-/// grax-wire's declared dependencies as `(name, kind, features)`; `kind` is `None` for normal ones.
-fn declared_dependencies() -> Vec<(String, Option<String>, Vec<String>)> {
+/// One declared dependency: `(name, kind, features, uses default features)`; `kind` is `None` for
+/// normal ones.
+type Declared = (String, Option<String>, Vec<String>, bool);
+
+fn declared_dependencies() -> Vec<Declared> {
     let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
     // `--no-deps` lists declared dependencies without resolving the graph.
     let output = Command::new(env!("CARGO"))
@@ -62,7 +65,10 @@ fn declared_dependencies() -> Vec<(String, Option<String>, Vec<String>)> {
                 .iter()
                 .map(|feature| feature.as_str().expect("feature name").to_owned())
                 .collect();
-            (name, kind, features)
+            let default_features = dependency["uses_default_features"]
+                .as_bool()
+                .expect("uses_default_features flag");
+            (name, kind, features, default_features)
         })
         .collect()
 }
@@ -73,29 +79,40 @@ fn leaf_crate_has_no_query_facade_server_or_runtime_dependency() {
     let features_of = |wanted: &str| {
         dependencies
             .iter()
-            .find(|(name, kind, _)| name == wanted && kind.is_none())
-            .map(|(_, _, features)| features.clone())
+            .find(|(name, kind, _, _)| name == wanted && kind.is_none())
+            .map(|(_, _, features, _)| features.clone())
             .unwrap_or_else(|| panic!("`{wanted}` is not a normal dependency"))
     };
 
     let normal: BTreeSet<&str> = dependencies
         .iter()
-        .filter(|(_, kind, _)| kind.is_none())
-        .map(|(name, _, _)| name.as_str())
+        .filter(|(_, kind, _, _)| kind.is_none())
+        .map(|(name, _, _, _)| name.as_str())
         .collect();
     assert_eq!(normal, BTreeSet::from(NORMAL));
     assert!(features_of("serde_json").iter().any(|f| f == "raw_value"));
     assert!(features_of("serde").iter().any(|f| f == "derive"));
+    // prost keeps its decode recursion limit: `no-recursion-limit` would unify into grax-server's
+    // decode of untrusted request bodies (division F2, U-44).
+    assert!(features_of("prost")
+        .iter()
+        .all(|f| f != "no-recursion-limit"));
+    assert!(
+        dependencies
+            .iter()
+            .any(|(name, kind, _, default)| name == "prost" && kind.is_none() && *default),
+        "prost must keep its default features"
+    );
 
     assert!(
         dependencies
             .iter()
-            .any(|(_, kind, _)| kind.as_deref() == Some("dev")),
+            .any(|(_, kind, _, _)| kind.as_deref() == Some("dev")),
         "the kind filter must see the dev-dependencies"
     );
     let forbidden: Vec<_> = dependencies
         .iter()
-        .filter(|(name, _, _)| FORBIDDEN.contains(&name.as_str()))
+        .filter(|(name, _, _, _)| FORBIDDEN.contains(&name.as_str()))
         .collect();
     assert!(
         forbidden.is_empty(),

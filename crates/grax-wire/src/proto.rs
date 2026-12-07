@@ -4,6 +4,11 @@
 //! tonic service uses these types directly. Names, tags and attributes follow what prost-build
 //! would emit; `tests/proto_tags.rs` proves every tag against the `.proto`.
 
+use crate::{
+    WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireIndexJobState,
+    WireQueryHandle,
+};
+
 /// A statement-execution request (server-streaming `Run`).
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct RunRequest {
@@ -207,4 +212,499 @@ pub struct Path {
     pub nodes: Vec<u64>,
     #[prost(uint64, repeated, tag = "3")]
     pub edges: Vec<u64>,
+}
+
+/// The protobuf mirror of `WireCapabilityId`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CapabilityId {
+    #[prost(string, tag = "1")]
+    pub value: String,
+}
+
+/// One reserved capability-metadata entry.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CapabilityMetadataEntry {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
+
+/// The protobuf mirror of `WireCapabilityMetadata`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CapabilityMetadata {
+    #[prost(message, repeated, tag = "1")]
+    pub reserved: Vec<CapabilityMetadataEntry>,
+}
+
+/// The protobuf mirror of `WireCapabilityEntry`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CapabilityEntry {
+    #[prost(message, optional, tag = "1")]
+    pub id: Option<CapabilityId>,
+    #[prost(message, optional, tag = "2")]
+    pub metadata: Option<CapabilityMetadata>,
+}
+
+/// The protobuf mirror of `WireCapabilityAdvertisement`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CapabilityAdvertisement {
+    #[prost(uint32, tag = "1")]
+    pub format_version: u32,
+    #[prost(message, repeated, tag = "2")]
+    pub entries: Vec<CapabilityEntry>,
+}
+
+/// The durable terminal-completion cause; `Unspecified` (0) is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum TerminalReason {
+    Unspecified = 0,
+    Deadline = 1,
+    Cancelled = 2,
+    Disconnect = 3,
+    AdministrativeTermination = 4,
+    CommitCritical = 5,
+}
+
+/// The protobuf mirror of `WireTerminalStats`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TerminalStats {
+    #[prost(uint64, tag = "1")]
+    pub rows_returned: u64,
+}
+
+/// The protobuf mirror of the `WireTerminalBody::Error` case.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TerminalError {
+    #[prost(enumeration = "ErrorCode", tag = "1")]
+    pub code: i32,
+    #[prost(string, tag = "2")]
+    pub message: String,
+}
+
+/// The protobuf mirror of the `WireTerminalBody::Reason` case.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TerminalReasonBody {
+    #[prost(enumeration = "TerminalReason", tag = "1")]
+    pub reason: i32,
+    #[prost(message, optional, tag = "2")]
+    pub stats: Option<TerminalStats>,
+}
+
+/// The protobuf mirror of `WireTerminalEnvelope`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TerminalEnvelope {
+    #[prost(uint32, tag = "1")]
+    pub format_version: u32,
+    #[prost(message, optional, tag = "2")]
+    pub handle: Option<QueryHandle>,
+    #[prost(message, optional, tag = "3")]
+    pub effective_deadline: Option<EffectiveDeadline>,
+    #[prost(oneof = "terminal_envelope::Body", tags = "4, 5, 6")]
+    pub body: Option<terminal_envelope::Body>,
+}
+
+/// The oneof of [`TerminalEnvelope`].
+pub mod terminal_envelope {
+    /// The terminal completion: clean, a sanitized error, or a reason.
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Body {
+        #[prost(message, tag = "4")]
+        Clean(super::TerminalStats),
+        #[prost(message, tag = "5")]
+        Error(super::TerminalError),
+        #[prost(message, tag = "6")]
+        Reason(super::TerminalReasonBody),
+    }
+}
+
+/// One `Run` stream record.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RowBatch {
+    #[prost(uint32, tag = "1")]
+    pub format_version: u32,
+    #[prost(message, optional, tag = "9")]
+    pub handle: Option<QueryHandle>,
+    #[prost(oneof = "row_batch::Body", tags = "2, 3, 4, 5, 6, 7, 8")]
+    pub body: Option<row_batch::Body>,
+}
+
+/// The oneof of [`RowBatch`].
+pub mod row_batch {
+    /// The record kind.
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Body {
+        #[prost(message, tag = "2")]
+        Header(super::RunHeader),
+        #[prost(message, tag = "3")]
+        Rows(super::Rows),
+        #[prost(message, tag = "4")]
+        Terminal(super::TerminalEnvelope),
+        #[prost(message, tag = "5")]
+        WriteResult(super::WriteResult),
+        #[prost(message, tag = "6")]
+        DdlResult(super::DdlResult),
+        #[prost(message, tag = "7")]
+        Plan(super::PlanDocument),
+        #[prost(message, tag = "8")]
+        Committed(super::Committed),
+    }
+}
+
+/// The first `Run` record: the ordered column names.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RunHeader {
+    #[prost(string, repeated, tag = "1")]
+    pub columns: Vec<String>,
+}
+
+/// One result row, aligned to the header columns.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Row {
+    #[prost(message, repeated, tag = "1")]
+    pub values: Vec<Value>,
+}
+
+/// A bounded chunk of result rows.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Rows {
+    #[prost(message, repeated, tag = "1")]
+    pub rows: Vec<Row>,
+}
+
+/// A write's terminal tabular result.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct WriteResult {
+    #[prost(string, repeated, tag = "1")]
+    pub columns: Vec<String>,
+    #[prost(message, repeated, tag = "2")]
+    pub rows: Vec<Row>,
+    #[prost(uint64, tag = "3")]
+    pub rows_returned: u64,
+}
+
+/// The asynchronous index-DDL registration result.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DdlResult {
+    #[prost(uint32, tag = "1")]
+    pub job_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub index_id: u32,
+    #[prost(uint32, tag = "3")]
+    pub generation: u32,
+    #[prost(enumeration = "IndexJobState", tag = "4")]
+    pub state: i32,
+}
+
+/// The durable index-job lifecycle state; `Unspecified` (0) is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum IndexJobState {
+    Unspecified = 0,
+    Building = 1,
+    Online = 2,
+    Failed = 3,
+    Cancelled = 4,
+    Dropping = 5,
+    Removed = 6,
+}
+
+/// A payload-free acknowledgement that a mutation durably committed.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Committed {}
+
+/// An EXPLAIN or PROFILE plan document.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PlanDocument {
+    #[prost(message, repeated, tag = "1")]
+    pub segments: Vec<PlanNode>,
+}
+
+/// One plan operator.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PlanNode {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(message, repeated, tag = "3")]
+    pub args: Vec<PlanArg>,
+    #[prost(message, repeated, tag = "4")]
+    pub children: Vec<PlanNode>,
+    #[prost(message, optional, tag = "5")]
+    pub profile: Option<PlanProfile>,
+}
+
+/// One named operator argument.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PlanArg {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
+
+/// PROFILE counters; `time_coarse` is a canonical decimal total-nanoseconds string.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PlanProfile {
+    #[prost(uint64, tag = "1")]
+    pub rows: u64,
+    #[prost(uint64, tag = "2")]
+    pub work: u64,
+    #[prost(string, tag = "3")]
+    pub time_coarse: String,
+}
+
+/// The `Schema` RPC response.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SchemaResponse {
+    #[prost(uint32, tag = "1")]
+    pub format_version: u32,
+    #[prost(string, repeated, tag = "2")]
+    pub labels: Vec<String>,
+    #[prost(string, repeated, tag = "3")]
+    pub relationship_types: Vec<String>,
+    #[prost(string, repeated, tag = "4")]
+    pub property_keys: Vec<String>,
+}
+
+/// The `Health` RPC response.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HealthResponse {
+    #[prost(uint32, tag = "1")]
+    pub format_version: u32,
+    #[prost(enumeration = "ServiceState", tag = "2")]
+    pub state: i32,
+    #[prost(uint64, tag = "3")]
+    pub active_reads: u64,
+    #[prost(uint64, tag = "4")]
+    pub active_writes: u64,
+    #[prost(uint64, tag = "5")]
+    pub read_queue_depth: u64,
+    #[prost(uint64, tag = "6")]
+    pub reserved_bytes: u64,
+    #[prost(uint64, tag = "7")]
+    pub scheduler_id: u64,
+    #[prost(uint64, tag = "8")]
+    pub config_fingerprint: u64,
+    #[prost(message, optional, tag = "9")]
+    pub capabilities: Option<CapabilityAdvertisement>,
+}
+
+/// The service lifecycle state; `Unspecified` (0) is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum ServiceState {
+    Unspecified = 0,
+    Running = 1,
+    Draining = 2,
+    Stopping = 3,
+    Stopped = 4,
+    Failed = 5,
+}
+
+/// The error carried in a `tonic::Status` details payload.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ErrorDetail {
+    #[prost(uint32, tag = "1")]
+    pub format_version: u32,
+    #[prost(enumeration = "ErrorCode", tag = "2")]
+    pub code: i32,
+    #[prost(string, tag = "3")]
+    pub message: String,
+    #[prost(message, optional, tag = "4")]
+    pub partial_plan: Option<PlanDocument>,
+}
+
+/// The stable, nonzero protobuf error code; `Unspecified` (0) is never emitted and is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum ErrorCode {
+    Unspecified = 0,
+    SyntaxError = 1,
+    UnsupportedStatement = 2,
+    UnsupportedVersion = 3,
+    ResourceLimit = 4,
+    UndefinedVariable = 5,
+    UnknownFunction = 6,
+    InvalidQuery = 7,
+    UnknownParameter = 8,
+    InvalidArgument = 9,
+    TypeError = 10,
+    DdlRequiresAutoCommit = 11,
+    RequestTooLarge = 12,
+    WriteTooLarge = 13,
+    ArithmeticOverflow = 14,
+    CapacityError = 15,
+    Cancelled = 16,
+    DeadlineExceeded = 17,
+    Busy = 18,
+    DatabaseBusy = 19,
+    SchedulerAlreadyRunning = 20,
+    SchedulerPanicked = 21,
+    AlreadyServing = 22,
+    InvalidConfiguration = 23,
+    UnsupportedFile = 24,
+    MigrationRequired = 25,
+    IoError = 26,
+    CodecError = 27,
+    Corruption = 28,
+    NodeNotFound = 29,
+    EdgeNotFound = 30,
+    MissingEndpoint = 31,
+    NodeHasEdges = 32,
+    IndexEncodingError = 33,
+    IndexAlreadyExists = 34,
+    IndexNotFound = 35,
+    IndexJobNotFound = 36,
+    InternalError = 37,
+    ResponseBufferOverflow = 38,
+    SchedulerStopped = 39,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scalar, enum, handle and deadline conversions
+// ---------------------------------------------------------------------------------------------
+
+/// The protobuf code of a wire error code. Wildcard-free, so a new code fails to compile here.
+pub fn wire_error_code_to_proto(code: WireErrorCode) -> ErrorCode {
+    match code {
+        WireErrorCode::SyntaxError => ErrorCode::SyntaxError,
+        WireErrorCode::UnsupportedStatement => ErrorCode::UnsupportedStatement,
+        WireErrorCode::UnsupportedVersion => ErrorCode::UnsupportedVersion,
+        WireErrorCode::ResourceLimit => ErrorCode::ResourceLimit,
+        WireErrorCode::UndefinedVariable => ErrorCode::UndefinedVariable,
+        WireErrorCode::UnknownFunction => ErrorCode::UnknownFunction,
+        WireErrorCode::InvalidQuery => ErrorCode::InvalidQuery,
+        WireErrorCode::UnknownParameter => ErrorCode::UnknownParameter,
+        WireErrorCode::InvalidArgument => ErrorCode::InvalidArgument,
+        WireErrorCode::TypeError => ErrorCode::TypeError,
+        WireErrorCode::DdlRequiresAutoCommit => ErrorCode::DdlRequiresAutoCommit,
+        WireErrorCode::RequestTooLarge => ErrorCode::RequestTooLarge,
+        WireErrorCode::WriteTooLarge => ErrorCode::WriteTooLarge,
+        WireErrorCode::ArithmeticOverflow => ErrorCode::ArithmeticOverflow,
+        WireErrorCode::CapacityError => ErrorCode::CapacityError,
+        WireErrorCode::Cancelled => ErrorCode::Cancelled,
+        WireErrorCode::DeadlineExceeded => ErrorCode::DeadlineExceeded,
+        WireErrorCode::Busy => ErrorCode::Busy,
+        WireErrorCode::DatabaseBusy => ErrorCode::DatabaseBusy,
+        WireErrorCode::SchedulerAlreadyRunning => ErrorCode::SchedulerAlreadyRunning,
+        WireErrorCode::SchedulerPanicked => ErrorCode::SchedulerPanicked,
+        WireErrorCode::AlreadyServing => ErrorCode::AlreadyServing,
+        WireErrorCode::InvalidConfiguration => ErrorCode::InvalidConfiguration,
+        WireErrorCode::UnsupportedFile => ErrorCode::UnsupportedFile,
+        WireErrorCode::MigrationRequired => ErrorCode::MigrationRequired,
+        WireErrorCode::IoError => ErrorCode::IoError,
+        WireErrorCode::CodecError => ErrorCode::CodecError,
+        WireErrorCode::Corruption => ErrorCode::Corruption,
+        WireErrorCode::NodeNotFound => ErrorCode::NodeNotFound,
+        WireErrorCode::EdgeNotFound => ErrorCode::EdgeNotFound,
+        WireErrorCode::MissingEndpoint => ErrorCode::MissingEndpoint,
+        WireErrorCode::NodeHasEdges => ErrorCode::NodeHasEdges,
+        WireErrorCode::IndexEncodingError => ErrorCode::IndexEncodingError,
+        WireErrorCode::IndexAlreadyExists => ErrorCode::IndexAlreadyExists,
+        WireErrorCode::IndexNotFound => ErrorCode::IndexNotFound,
+        WireErrorCode::IndexJobNotFound => ErrorCode::IndexJobNotFound,
+        WireErrorCode::InternalError => ErrorCode::InternalError,
+        WireErrorCode::ResponseBufferOverflow => ErrorCode::ResponseBufferOverflow,
+        WireErrorCode::SchedulerStopped => ErrorCode::SchedulerStopped,
+    }
+}
+
+/// The wire error code of a protobuf code; `Unspecified` is never emitted, so it is rejected.
+pub fn proto_error_code_to_wire(code: ErrorCode) -> Result<WireErrorCode, WireError> {
+    Ok(match code {
+        ErrorCode::Unspecified => return Err(WireError::UnknownEnum),
+        ErrorCode::SyntaxError => WireErrorCode::SyntaxError,
+        ErrorCode::UnsupportedStatement => WireErrorCode::UnsupportedStatement,
+        ErrorCode::UnsupportedVersion => WireErrorCode::UnsupportedVersion,
+        ErrorCode::ResourceLimit => WireErrorCode::ResourceLimit,
+        ErrorCode::UndefinedVariable => WireErrorCode::UndefinedVariable,
+        ErrorCode::UnknownFunction => WireErrorCode::UnknownFunction,
+        ErrorCode::InvalidQuery => WireErrorCode::InvalidQuery,
+        ErrorCode::UnknownParameter => WireErrorCode::UnknownParameter,
+        ErrorCode::InvalidArgument => WireErrorCode::InvalidArgument,
+        ErrorCode::TypeError => WireErrorCode::TypeError,
+        ErrorCode::DdlRequiresAutoCommit => WireErrorCode::DdlRequiresAutoCommit,
+        ErrorCode::RequestTooLarge => WireErrorCode::RequestTooLarge,
+        ErrorCode::WriteTooLarge => WireErrorCode::WriteTooLarge,
+        ErrorCode::ArithmeticOverflow => WireErrorCode::ArithmeticOverflow,
+        ErrorCode::CapacityError => WireErrorCode::CapacityError,
+        ErrorCode::Cancelled => WireErrorCode::Cancelled,
+        ErrorCode::DeadlineExceeded => WireErrorCode::DeadlineExceeded,
+        ErrorCode::Busy => WireErrorCode::Busy,
+        ErrorCode::DatabaseBusy => WireErrorCode::DatabaseBusy,
+        ErrorCode::SchedulerAlreadyRunning => WireErrorCode::SchedulerAlreadyRunning,
+        ErrorCode::SchedulerPanicked => WireErrorCode::SchedulerPanicked,
+        ErrorCode::AlreadyServing => WireErrorCode::AlreadyServing,
+        ErrorCode::InvalidConfiguration => WireErrorCode::InvalidConfiguration,
+        ErrorCode::UnsupportedFile => WireErrorCode::UnsupportedFile,
+        ErrorCode::MigrationRequired => WireErrorCode::MigrationRequired,
+        ErrorCode::IoError => WireErrorCode::IoError,
+        ErrorCode::CodecError => WireErrorCode::CodecError,
+        ErrorCode::Corruption => WireErrorCode::Corruption,
+        ErrorCode::NodeNotFound => WireErrorCode::NodeNotFound,
+        ErrorCode::EdgeNotFound => WireErrorCode::EdgeNotFound,
+        ErrorCode::MissingEndpoint => WireErrorCode::MissingEndpoint,
+        ErrorCode::NodeHasEdges => WireErrorCode::NodeHasEdges,
+        ErrorCode::IndexEncodingError => WireErrorCode::IndexEncodingError,
+        ErrorCode::IndexAlreadyExists => WireErrorCode::IndexAlreadyExists,
+        ErrorCode::IndexNotFound => WireErrorCode::IndexNotFound,
+        ErrorCode::IndexJobNotFound => WireErrorCode::IndexJobNotFound,
+        ErrorCode::InternalError => WireErrorCode::InternalError,
+        ErrorCode::ResponseBufferOverflow => WireErrorCode::ResponseBufferOverflow,
+        ErrorCode::SchedulerStopped => WireErrorCode::SchedulerStopped,
+    })
+}
+
+/// A `RunRequest.mode`; `Unspecified` and unknown discriminants are rejected, never defaulted.
+pub fn proto_execution_mode(mode: i32) -> Result<WireExecutionMode, WireError> {
+    match ExecutionMode::try_from(mode).map_err(|_| WireError::UnknownEnum)? {
+        ExecutionMode::Unspecified => Err(WireError::UnknownEnum),
+        ExecutionMode::Auto => Ok(WireExecutionMode::Auto),
+        ExecutionMode::Read => Ok(WireExecutionMode::Read),
+        ExecutionMode::Write => Ok(WireExecutionMode::Write),
+    }
+}
+
+/// An index-job state; `Unspecified` is rejected.
+pub fn proto_job_state_to_wire(state: IndexJobState) -> Result<WireIndexJobState, WireError> {
+    match state {
+        IndexJobState::Unspecified => Err(WireError::UnknownEnum),
+        IndexJobState::Building => Ok(WireIndexJobState::Building),
+        IndexJobState::Online => Ok(WireIndexJobState::Online),
+        IndexJobState::Failed => Ok(WireIndexJobState::Failed),
+        IndexJobState::Cancelled => Ok(WireIndexJobState::Cancelled),
+        IndexJobState::Dropping => Ok(WireIndexJobState::Dropping),
+        IndexJobState::Removed => Ok(WireIndexJobState::Removed),
+    }
+}
+
+/// A query handle under the JSON format's canonical-form rule.
+pub fn proto_query_handle_to_wire(handle: &QueryHandle) -> Result<WireQueryHandle, WireError> {
+    WireQueryHandle::parse(&handle.value)
+}
+
+/// The protobuf form of a query handle.
+pub fn wire_query_handle_to_proto(handle: &WireQueryHandle) -> QueryHandle {
+    QueryHandle {
+        value: handle.as_str().to_owned(),
+    }
+}
+
+/// The wire form of an effective deadline.
+pub fn proto_effective_deadline_to_wire(deadline: &EffectiveDeadline) -> WireEffectiveDeadline {
+    WireEffectiveDeadline {
+        timeout_ms: deadline.timeout_ms,
+        clamped: deadline.clamped,
+    }
+}
+
+/// The protobuf form of an effective deadline.
+pub fn wire_effective_deadline_to_proto(deadline: &WireEffectiveDeadline) -> EffectiveDeadline {
+    EffectiveDeadline {
+        timeout_ms: deadline.timeout_ms,
+        clamped: deadline.clamped,
+    }
 }

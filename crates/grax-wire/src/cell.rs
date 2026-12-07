@@ -118,6 +118,18 @@ impl WireCell {
         self.validate_at(0)
     }
 
+    /// Checks a response cell: `validate` first, then its canonical encoding against
+    /// `min(max_bytes, MAX_VALUE_BYTES)`, counted without buffering. Over the limit is
+    /// `ResponseBufferOverflow`, the response-direction size error (spec :296).
+    pub fn validate_response_size(&self, max_bytes: usize) -> Result<(), WireError> {
+        self.validate()?;
+        if fits_within(&Canonical(self), max_bytes.min(MAX_VALUE_BYTES)) {
+            Ok(())
+        } else {
+            Err(WireError::ResponseBufferOverflow)
+        }
+    }
+
     fn validate_at(&self, depth: usize) -> Result<(), WireError> {
         match self {
             WireCell::Null
@@ -167,14 +179,17 @@ impl Serialize for WireCell {
     }
 }
 
-/// Counts encoded bytes and fails once they pass `MAX_VALUE_BYTES`; the output is never buffered.
-struct ByteBudget(usize);
+/// Counts encoded bytes and fails once they pass `limit`; the output is never buffered.
+struct ByteBudget {
+    used: usize,
+    limit: usize,
+}
 
 impl io::Write for ByteBudget {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        if self.0 > MAX_VALUE_BYTES {
-            Err(io::Error::other("value exceeds MAX_VALUE_BYTES"))
+        self.used = self.used.saturating_add(buf.len());
+        if self.used > self.limit {
+            Err(io::Error::other("encoding exceeds its byte limit"))
         } else {
             Ok(buf.len())
         }
@@ -186,9 +201,17 @@ impl io::Write for ByteBudget {
 }
 
 /// Requires an encoding whose depth is already validated, so the measuring recursion is bounded.
-pub(crate) fn check_encoded_size(encoding: &impl Serialize) -> Result<(), WireError> {
+fn fits_within(encoding: &impl Serialize, limit: usize) -> bool {
     // Cell and value encodings have only string keys, so the budget is their one way to fail.
-    serde_json::to_writer(ByteBudget(0), encoding).map_err(|_| WireError::ValueTooLarge)
+    serde_json::to_writer(ByteBudget { used: 0, limit }, encoding).is_ok()
+}
+
+pub(crate) fn check_encoded_size(encoding: &impl Serialize) -> Result<(), WireError> {
+    if fits_within(encoding, MAX_VALUE_BYTES) {
+        Ok(())
+    } else {
+        Err(WireError::ValueTooLarge)
+    }
 }
 
 /// A cell already checked by its top-level [`WireCell`] serialization.

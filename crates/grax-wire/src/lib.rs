@@ -8,6 +8,7 @@ mod convert;
 mod dto;
 mod error;
 pub mod fixtures;
+mod http;
 mod plan;
 mod value;
 pub mod version;
@@ -15,7 +16,7 @@ pub mod version;
 pub use cell::{WireCell, WireEdge, WireNode, WirePath, MAX_NESTING_DEPTH, MAX_VALUE_BYTES};
 pub use codec::{
     decode_cancel_request, decode_error_response, decode_request, decode_response,
-    decode_terminal_envelope, from_json, to_json, MIN_RESPONSE_BYTES,
+    decode_terminal_envelope, from_json, to_json,
 };
 pub use convert::{
     convert_failure, convert_outcome, convert_value, convert_wire_params, EntityNameResolver,
@@ -31,6 +32,10 @@ pub use error::{WireError, WireErrorCode};
 pub use grax_core::{
     MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
     MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES,
+};
+pub use http::{
+    encode_buffered_json, encode_buffered_json_value, encode_ndjson_record,
+    encode_ndjson_record_capped, BufferedRowsWriter, MIN_RESPONSE_BYTES,
 };
 pub use plan::{WirePlanArg, WirePlanDocument, WirePlanNode, WirePlanProfile};
 pub use value::WireValue;

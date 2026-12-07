@@ -10,6 +10,7 @@ mod error;
 pub mod fixtures;
 mod http;
 mod plan;
+pub mod proto;
 mod value;
 pub mod version;
 

@@ -63,7 +63,7 @@ insta = "1"
 trybuild = "=1.0.118"
 expectrl = "0.7"
 signal-hook = "0.3"
-syn = { version = "2", features = ["full"] }
+syn = { version = "2", features = ["full", "visit"] }
 
 [profile.release]
 lto = "thin"

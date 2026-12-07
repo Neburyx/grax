@@ -1,3 +1,5 @@
-//! Placeholder stub so the workspace resolves. Restore the real `grax-wire` crate here.
+//! Grax wire format: the protocol's DTOs, codecs and canonical fixtures.
 
 #![forbid(unsafe_code)]
+
+pub mod fixtures;

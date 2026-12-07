@@ -50,14 +50,22 @@ pub struct WirePlanProfile {
     pub time_coarse: String,
 }
 
+/// The fixed rejection text for a non-canonical `time_coarse`, shared with the protobuf decode.
+pub(crate) const NON_CANONICAL_TIME_COARSE: &str =
+    "time_coarse is not a canonical u128 decimal string";
+
+/// The round-trip comparison rejects `+` and leading zeros, which `parse` accepts.
+pub(crate) fn canonical_time_coarse(text: &str) -> bool {
+    text.parse::<u128>()
+        .is_ok_and(|nanos| nanos.to_string() == text)
+}
+
 fn canonical_nanos<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let s = String::deserialize(deserializer)?;
-    match s.parse::<u128>() {
-        // The round-trip comparison rejects `+` and leading zeros, which `parse` accepts.
-        Ok(nanos) if nanos.to_string() == s => Ok(s),
-        _ => Err(de::Error::custom(
-            "time_coarse is not a canonical u128 decimal string",
-        )),
+    if canonical_time_coarse(&s) {
+        Ok(s)
+    } else {
+        Err(de::Error::custom(NON_CANONICAL_TIME_COARSE))
     }
 }
 

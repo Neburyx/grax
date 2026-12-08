@@ -50,12 +50,12 @@ impl BoundSet {
     }
 }
 
-/// An upper bound on the hashed table for `len` entries: at least twice `len` buckets (the load
-/// factor is 7/8 and the bucket count a power of two), each a `NodeId` and a control byte, plus one
-/// trailing control group.
 // The bound counts no alignment padding, which holds only while a `NodeId` is 8-byte sized.
 const _: () = assert!(size_of::<NodeId>() == 8);
 
+/// An upper bound on the hashed table for `len` entries: at least twice `len` buckets (the load
+/// factor is 7/8 and the bucket count a power of two), each a `NodeId` and a control byte, plus one
+/// trailing control group.
 pub(crate) fn bound_set_bytes(len: usize) -> Result<usize, TraverseError> {
     const CONTROL_GROUP: usize = 16;
     len.checked_mul(2)

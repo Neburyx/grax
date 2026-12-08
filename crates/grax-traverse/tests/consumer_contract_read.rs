@@ -4,12 +4,18 @@
 //! otherwise). A missing member, bound or signature is a compile error here. Behaviour is proven by
 //! each operator's own tests; the assertions here only keep every shape reached from a test.
 
-use grax_core::{LabelId, MemoryGovernor, NodeId, PropMap, Value};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use grax_core::{
+    EdgeId, LabelId, MemoryGovernor, MemoryOwner, NodeId, PropKeyId, PropMap, RelTypeId, RowBatch,
+    Value,
+};
 use grax_storage::{Database, QueryReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
-    AllNodesScan, Caps, CollectProfile, EvalCell, ExecCtx, Filter, Frame, LabelScan, Limit,
-    NoProfile, NodesByIds, OpId, Operator, Predicate, ProfileSink, Project, ProjectFn, Skip,
+    hydrate_reserved_rows_product, preflight_rows_extra_bytes_product, AllNodesScan, Caps,
+    CollectProfile, EvalCell, ExecCtx, Filter, Frame, LabelScan, Limit, NoProfile, NodesByIds,
+    OpId, Operator, Predicate, ProfileSink, Project, ProjectFn, Skip,
 };
 
 /// `execute.rs:2657`.
@@ -203,4 +209,67 @@ fn pipe_and_label_shapes_compile_and_run() {
         )],
     );
     assert_eq!(drain(Box::new(named), &profile), [a]);
+}
+
+/// `phase5_sink.rs:597-607`.
+fn mixed_eval_rows(n: NodeId, e: EdgeId) -> Vec<Vec<EvalCell>> {
+    vec![vec![
+        EvalCell::NodeRef(n),
+        EvalCell::EdgeRef(e),
+        EvalCell::Value(Value::Str("hello".to_string())),
+        EvalCell::Value(Value::List(vec![
+            Value::Int(1),
+            Value::Str("z".to_string()),
+        ])),
+    ]]
+}
+
+#[test]
+fn preflight_and_hydration_shapes() {
+    let target = TemporaryDatabaseTarget::reserve("preflight-mirror").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    // `phase5_sink.rs:610-621`.
+    let mut node_props = PropMap::new();
+    node_props.insert(PropKeyId(1), Value::Int(7));
+    let n = db
+        .create_node(vec![LabelId(1), LabelId(2)], node_props)
+        .expect("create");
+    let m = db.create_node(vec![], PropMap::new()).expect("create");
+    let e = db
+        .create_edge(n, m, RelTypeId(0), PropMap::new())
+        .expect("create");
+    let view = db.snapshot_read().expect("snapshot");
+    let db_id = db.database_id();
+    let op_id = OpId(0);
+
+    // `phase5_sink.rs:667`, `:799`: called with a `&Vec<Vec<EvalCell>>`.
+    let rows = mixed_eval_rows(n, e);
+    let true_total = preflight_rows_extra_bytes_product(&rows, &view, db_id).expect("preflight");
+
+    // `phase5_sink.rs:818`, `:853`: a deliberately wrong reservation, under `catch_unwind`.
+    let governor = MemoryGovernor::new(1_000_000);
+    let profile = CollectProfile::new(1);
+    let ctx = ExecCtx::new(&profile, &governor, Caps::default());
+    let wrong = governor
+        .try_reserve(MemoryOwner::OutputChannel, true_total - 1)
+        .expect("reserve");
+    let rows_uc = rows.clone();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        hydrate_reserved_rows_product(rows_uc, wrong, &view, db_id, op_id, &ctx)
+    }));
+    assert!(result.is_err());
+    assert_eq!(governor.in_use(), 0);
+
+    let exact = governor
+        .try_reserve(MemoryOwner::OutputChannel, true_total)
+        .expect("reserve");
+    let batch =
+        hydrate_reserved_rows_product(rows, exact, &view, db_id, op_id, &ctx).expect("hydrate");
+    assert_eq!(
+        batch.reserved_bytes(),
+        RowBatch::accounted_bytes_for(batch.rows())
+    );
 }

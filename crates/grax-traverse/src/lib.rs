@@ -19,6 +19,7 @@ mod error;
 mod exec;
 mod frame;
 mod pipe;
+mod preflight;
 mod profile;
 mod scan;
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub use error::{map_write_error, TraverseError};
 pub use exec::{Caps, ExecCtx, OpId, Operator, SingleRow};
 pub use frame::Frame;
 pub use pipe::{Filter, Limit, Predicate, Project, ProjectFn, ScopeMark, Skip};
+pub use preflight::{hydrate_reserved_rows_product, preflight_rows_extra_bytes_product};
 pub use profile::{CollectProfile, NoProfile, ProfileSink};
 pub use scan::{AllNodesScan, LabelScan, NodesByIds};
 pub use timed::Timed;

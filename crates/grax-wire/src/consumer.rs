@@ -263,7 +263,7 @@ pub fn consume_proto_terminal(
 }
 
 /// How a read stream ended. `handle` and `effective_deadline` come from the terminal envelope on
-/// every arm.
+/// every read-stream arm; a protobuf unary result takes `RowBatch.handle` and no deadline.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReadOutcome {
     /// `reason` is `None` for a clean completion and `Some` for an early, non-error one.
@@ -311,8 +311,9 @@ pub fn consume_json_ndjson_read(
     stream.finish()
 }
 
-/// Folds a protobuf `Run` stream. Each frame is checked for a body, then its role and position,
-/// then its version and outer handle, then its content. A unary frame is not yet folded here.
+/// Folds a protobuf `Run` response: either a read stream (header, rows*, terminal) or one lone
+/// unary result frame. Each frame is checked for a body, then its role and position, then its
+/// version and outer handle, then its content.
 pub fn consume_proto_run(batches: &[proto::RowBatch]) -> Result<ReadOutcome, ConsumerError> {
     let mut stream = ReadStream::default();
     for batch in batches {
@@ -320,41 +321,117 @@ pub fn consume_proto_run(batches: &[proto::RowBatch]) -> Result<ReadOutcome, Con
             .body
             .as_ref()
             .ok_or(ConsumerError::InvalidPayload(WireError::InvalidEnvelope))?;
-        let role = match body {
-            Frame::Header(_) => Role::Header,
-            Frame::Rows(_) => Role::Rows,
-            Frame::Terminal(_) => Role::Terminal,
+        let frame = match body {
+            Frame::Header(header) => ReadFrame::Header(header),
+            Frame::Rows(rows) => ReadFrame::Rows(rows),
+            Frame::Terminal(envelope) => ReadFrame::Terminal(envelope),
+            // A unary result is a whole response, so it must be the only frame.
             Frame::WriteResult(_) | Frame::DdlResult(_) | Frame::Plan(_) | Frame::Committed(_) => {
-                return Err(ConsumerError::UnexpectedRowBatch);
+                let [sole] = batches else {
+                    return Err(ConsumerError::UnexpectedRowBatch);
+                };
+                let handle = frame_handle(sole)?;
+                return Ok(ReadOutcome::Outcome {
+                    outcome: fold_unary(sole)?,
+                    reason: None,
+                    handle,
+                    effective_deadline: None,
+                });
             }
         };
-        stream.position(role)?;
-        check_version(WireVersion(batch.format_version))?;
+        stream.position(frame.role())?;
         // Validated but unused: a read stream's handle is its terminal envelope's.
-        if let Some(handle) = &batch.handle {
-            proto::proto_query_handle_to_wire(handle).map_err(payload)?;
-        }
-        match body {
-            Frame::Header(header) => stream.accept_header(header.columns.clone()),
-            Frame::Rows(rows) => {
+        frame_handle(batch)?;
+        match frame {
+            ReadFrame::Header(header) => stream.accept_header(header.columns.clone()),
+            ReadFrame::Rows(rows) => {
                 for row in &rows.rows {
                     stream.accept_row(proto::row_to_wire_cells(row).map_err(payload)?)?;
                 }
             }
-            Frame::Terminal(envelope) => stream
+            ReadFrame::Terminal(envelope) => stream
                 .accept_terminal(proto::proto_to_terminal_envelope(envelope).map_err(payload)?)?,
-            Frame::WriteResult(_) | Frame::DdlResult(_) | Frame::Plan(_) | Frame::Committed(_) => {
-                return Err(ConsumerError::UnexpectedRowBatch);
-            }
         }
     }
     stream.finish()
+}
+
+/// A frame's version, then its outer handle: `None` when absent, and canonical when present.
+fn frame_handle(batch: &proto::RowBatch) -> Result<Option<WireQueryHandle>, ConsumerError> {
+    check_version(WireVersion(batch.format_version))?;
+    batch
+        .handle
+        .as_ref()
+        .map(proto::proto_query_handle_to_wire)
+        .transpose()
+        .map_err(payload)
+}
+
+/// The unary fold (division ruling Q1): a lone `WriteResult`, `DdlResult`, `Plan` or `Committed`
+/// frame, whose version and handle the caller has already checked. Protobuf has no unary `Rows`, so
+/// a read's buffered rows arrive as `Write` (U-46).
+fn fold_unary(batch: &proto::RowBatch) -> Result<ConsumerOutcome, ConsumerError> {
+    match &batch.body {
+        Some(Frame::WriteResult(write)) => {
+            let rows = write
+                .rows
+                .iter()
+                .map(proto::row_to_wire_cells)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(payload)?;
+            check_shape(&write.columns, &rows, write.rows_returned)?;
+            Ok(ConsumerOutcome::Write {
+                columns: write.columns.clone(),
+                rows,
+                rows_returned: write.rows_returned,
+            })
+        }
+        Some(Frame::DdlResult(ddl)) => {
+            let state = proto::IndexJobState::try_from(ddl.state)
+                .map_err(|_| WireError::UnknownEnum)
+                .and_then(proto::proto_job_state_to_wire)
+                .map_err(payload)?;
+            Ok(ConsumerOutcome::Ddl {
+                job_id: ddl.job_id,
+                index_id: ddl.index_id,
+                generation: ddl.generation,
+                state,
+            })
+        }
+        Some(Frame::Plan(plan)) => {
+            // The conversion rejects depth and a non-canonical `time_coarse` before uniformity.
+            let plan = proto::plan_document_to_wire(plan).map_err(payload)?;
+            check_plan(&plan)?;
+            Ok(ConsumerOutcome::Plan { plan })
+        }
+        Some(Frame::Committed(_)) => Ok(ConsumerOutcome::Committed),
+        Some(Frame::Header(_) | Frame::Rows(_) | Frame::Terminal(_)) | None => {
+            Err(ConsumerError::UnexpectedRowBatch)
+        }
+    }
 }
 
 enum Role {
     Header,
     Rows,
     Terminal,
+}
+
+/// A protobuf read frame's content, once its role is known.
+enum ReadFrame<'a> {
+    Header(&'a proto::RunHeader),
+    Rows(&'a proto::Rows),
+    Terminal(&'a proto::TerminalEnvelope),
+}
+
+impl ReadFrame<'_> {
+    fn role(&self) -> Role {
+        match self {
+            ReadFrame::Header(_) => Role::Header,
+            ReadFrame::Rows(_) => Role::Rows,
+            ReadFrame::Terminal(_) => Role::Terminal,
+        }
+    }
 }
 
 /// The transport-neutral read-stream grammar (division §3.4 G).
@@ -498,6 +575,15 @@ fn check_table(
         cell.validate().map_err(payload)?;
         check_validated_cell_size(cell).map_err(payload)?;
     }
+    check_shape(columns, rows, declared)
+}
+
+/// Each row's width, then the declared count.
+fn check_shape(
+    columns: &[String],
+    rows: &[Vec<WireCell>],
+    declared: u64,
+) -> Result<(), ConsumerError> {
     if let Some((row, cells)) = rows
         .iter()
         .enumerate()

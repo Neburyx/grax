@@ -91,6 +91,8 @@ const V4_ITEMS: [&str; 7] = [
 
 const V5A_ITEMS: [&str; 2] = ["ApplySeek", "AppliedSeekFn"];
 
+const V5B_ITEMS: [&str; 2] = ["ApplyUnwind", "UnwindSource"];
+
 // ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------
 
 /// The consumer's `ExecError`, cut to the `Traverse` arm and one non-source arm. `thiserror` is a
@@ -918,16 +920,17 @@ fn every_root_export_is_mirrored() {
         .chain(V3B_ITEMS.iter())
         .chain(V4_ITEMS.iter())
         .chain(V5A_ITEMS.iter())
+        .chain(V5B_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4 and V5a names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a and V5b names"
     );
     assert_eq!(
         exports.len(),
-        45,
-        "V1, V2, V3, V3b, V4 and V5a do not overlap"
+        47,
+        "V1, V2, V3, V3b, V4, V5a and V5b do not overlap"
     );
 }
 

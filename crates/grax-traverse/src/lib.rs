@@ -36,6 +36,7 @@ mod sort;
 #[cfg(test)]
 mod test_ops;
 mod timed;
+mod unwind;
 mod varlen;
 
 pub use aggregate::{aggregate_over, AggColumn, AggKind, Aggregate, GroupColumn};
@@ -56,6 +57,7 @@ pub use scan::{AllNodesScan, LabelScan, NodesByIds};
 pub use shortestpath::ShortestPath;
 pub use sort::{Sort, SortColumn};
 pub use timed::Timed;
+pub use unwind::{ApplyUnwind, UnwindSource};
 pub use varlen::{VarLengthExpand, VarTarget};
 
 /// The test-only live-cursor counter and sample point.

@@ -1,5 +1,6 @@
 //! `SetProp` (V6b division, story V6b-1: sub-criterion 2-i-a): the property and replace forms over
-//! real persisted databases, with read-your-own-writes through the write's local read view.
+//! real persisted databases, with read-your-own-writes through the write's local read view. Story
+//! V6b-1b (2-i-b): the label and merge forms, the `SET` type errors, and the failure legs.
 //!
 //! `LocalTraversalReadProduct` is sealed and only the write transaction hands out a `LocalRead`;
 //! J-6 keeps that call out of `src/`, so every `SetProp` proof lives here (division F3, OQ-7).
@@ -10,7 +11,7 @@ use std::rc::Rc;
 use grax_core::{
     DatabaseId, EdgeId, LabelId, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId, Value,
 };
-use grax_storage::{Database, LocalRead, StorageError, WriteTxn};
+use grax_storage::{Database, LocalRead, StorageError, WriteLimits, WriteTxn};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
     Caps, CollectProfile, EvalCell, ExecCtx, Frame, NodesByIds, OpId, Operator, Project, ProjectFn,
@@ -409,4 +410,349 @@ fn replace_a_node_deleted_in_the_same_write_is_dangling() {
     );
     assert_props(node_props(owned.handle(), b), &[]);
     assert_props(edge_props(owned.handle(), e), &[(0, Value::Int(7))]);
+}
+
+// Story V6b-1b: the label and merge forms, type errors and failure legs.
+
+/// A seeded database, reopened under `limits`.
+fn fresh_limited(
+    tag: &str,
+    limits: WriteLimits,
+) -> (
+    TemporaryCleanupAuthority,
+    OwnedTemporaryDatabase<Database>,
+    (NodeId, NodeId, EdgeId),
+) {
+    let (authority, owned) = fresh(tag);
+    let seeded = seed(owned.handle());
+    drop(owned);
+    let owned =
+        OwnedTemporaryDatabase::create(&authority, |p| Database::open_with_limits(p, limits))
+            .expect("reopen under limits");
+    (authority, owned, seeded)
+}
+
+/// One row per id, the node in slot 0 and `bound` in slot 1.
+fn bound(ids: Vec<NodeId>, bound: EvalCell) -> Boxed<'static> {
+    let scan: Boxed<'static> = Box::new(NodesByIds::new(OpId(1), ids, 0));
+    let cell: ProjectFn<'static> = Box::new(move |_| Ok(bound.clone()));
+    Box::new(Project::new(OpId(2), scan, vec![(1, cell)]))
+}
+
+fn cell<'t>(c: EvalCell) -> ProjectFn<'t> {
+    Box::new(move |_| Ok(c.clone()))
+}
+
+fn merge<'t>(slot: usize, entries: &[(u32, Value)]) -> SetItemSpec<'t> {
+    let props = entries
+        .iter()
+        .map(|(k, v)| (PropKeyId(*k), lit(v.clone())))
+        .collect();
+    SetItemSpec::Merge { slot, props }
+}
+
+fn labels(db: &Database, id: NodeId) -> Vec<LabelId> {
+    db.node(id).expect("read").expect("node present").labels
+}
+
+/// Yields its input's rows, then fails where the input would end.
+struct Failing(Boxed<'static>);
+
+impl Operator<CollectProfile> for Failing {
+    fn next(
+        &mut self,
+        frame: &mut Frame,
+        ctx: &ExecCtx<'_, CollectProfile>,
+    ) -> Result<bool, TraverseError> {
+        match self.0.next(frame, ctx)? {
+            true => Ok(true),
+            false => Err(TraverseError::Cap("probe")),
+        }
+    }
+}
+
+#[test]
+fn set_labels_adds_each_label() {
+    let (authority, owned) = fresh("setprop-labels");
+    let (a, b, _) = seed(owned.handle());
+    let items = vec![SetItemSpec::Label {
+        slot: 0,
+        labels: vec![LabelId(2), LabelId(3)],
+    }];
+    set_and_commit(owned.handle(), vec![a], None, items);
+    let owned = reopen(&authority, owned);
+    assert_eq!(
+        labels(owned.handle(), a),
+        [LabelId(1), LabelId(2), LabelId(3)]
+    );
+    assert_eq!(labels(owned.handle(), b), [LabelId(1)]);
+}
+
+#[test]
+fn setting_a_present_label_is_a_no_op() {
+    let (authority, owned) = fresh("setprop-label-again");
+    let (a, _, _) = seed(owned.handle());
+    let items = vec![SetItemSpec::Label {
+        slot: 0,
+        labels: vec![LabelId(1), LabelId(1)],
+    }];
+    let yielded = set_and_commit(owned.handle(), vec![a], None, items);
+    assert_eq!(yielded, [a]);
+    let owned = reopen(&authority, owned);
+    assert_eq!(labels(owned.handle(), a), [LabelId(1)]);
+    assert_props(
+        node_props(owned.handle(), a),
+        &[(0, Value::Int(1)), (1, Value::Int(2))],
+    );
+}
+
+#[test]
+fn merge_keeps_untouched_keys_and_overwrites() {
+    let (authority, owned) = fresh("setprop-merge");
+    let (a, _, _) = seed(owned.handle());
+    let items = vec![merge(0, &[(1, Value::Int(20)), (4, Value::Int(4))])];
+    set_and_commit(owned.handle(), vec![a], None, items);
+    let owned = reopen(&authority, owned);
+    let expected = [(0, Value::Int(1)), (1, Value::Int(20)), (4, Value::Int(4))];
+    assert_props(node_props(owned.handle(), a), &expected);
+}
+
+#[test]
+fn merge_puts_entries_in_written_order_and_null_removes() {
+    let (authority, owned) = fresh("setprop-merge-edge");
+    let (a, _, e) = seed(owned.handle());
+    // Per entry in order: key 0 is put, then removed by the later null.
+    let entries = [(0, Value::Int(8)), (0, Value::Null), (2, Value::Int(2))];
+    set_and_commit(owned.handle(), vec![a], Some(e), vec![merge(1, &entries)]);
+    let owned = reopen(&authority, owned);
+    assert_props(edge_props(owned.handle(), e), &[(2, Value::Int(2))]);
+}
+
+#[test]
+fn an_empty_merge_over_a_non_entity_is_a_no_op() {
+    let (_authority, owned) = fresh("setprop-merge-empty");
+    let db = owned.handle();
+    let (a, _, _) = seed(db);
+    let write = db.begin_write().expect("write");
+    let local = write.local_read();
+    let input = bound(vec![a], EvalCell::Value(Value::Int(5)));
+    let (yielded, end) = set_over(&write, &local, db.database_id(), input, vec![merge(1, &[])]);
+    end.expect("an empty merge checks nothing");
+    assert_eq!(yielded, [a]);
+    assert_eq!(write.mutation_progress().0, 0);
+}
+
+#[test]
+fn a_refused_property_value_is_raised_before_storage() {
+    let (authority, owned) = fresh("setprop-refused");
+    let db = owned.handle();
+    let (a, b, _) = seed(db);
+    let write = db.begin_write().expect("write");
+    let local = write.local_read();
+    let items = vec![SetItemSpec::Property {
+        slot: 0,
+        key: PropKeyId(5),
+        value: cell(EvalCell::NodeRef(b)),
+    }];
+    let (yielded, end) = set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
+    assert!(yielded.is_empty());
+    let refused = matches!(end, Err(TraverseError::NotAPropertyValue("a node")));
+    assert!(refused, "{end:?}");
+    assert_eq!(write.mutation_progress().0, 0, "storage was not called");
+    assert!(!write.is_poisoned());
+    drop(local);
+    let c = write
+        .create_node(vec![LabelId(2)], PropMap::new())
+        .expect("the write goes on");
+    write.commit().expect("commit");
+    let owned = reopen(&authority, owned);
+    assert_props(
+        node_props(owned.handle(), a),
+        &[(0, Value::Int(1)), (1, Value::Int(2))],
+    );
+    assert_eq!(labels(owned.handle(), c), [LabelId(2)]);
+}
+
+#[test]
+fn a_refused_replace_value_is_raised_before_any_read_or_removal() {
+    let (authority, owned) = fresh("setprop-replace-refused");
+    let db = owned.handle();
+    let (a, b, e) = seed(db);
+    let write = db.begin_write().expect("write");
+    let local = write.local_read();
+    let items = vec![SetItemSpec::Replace {
+        slot: 0,
+        props: vec![
+            (PropKeyId(0), lit(Value::Int(10))),
+            (PropKeyId(1), cell(EvalCell::EdgeRef(e))),
+        ],
+    }];
+    let (_, end) = set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
+    assert!(
+        matches!(end, Err(TraverseError::NotAPropertyValue("an edge"))),
+        "{end:?}"
+    );
+    assert_eq!(write.mutation_progress().0, 0, "nothing removed or put");
+    // The whole map is evaluated before the local read: `b`, gone in this write, is not `Dangling`.
+    write.delete_edge(e).expect("pending edge delete");
+    write.delete_node(b).expect("pending node delete");
+    let items = vec![SetItemSpec::Replace {
+        slot: 0,
+        props: vec![(PropKeyId(0), cell(EvalCell::NodeRef(a)))],
+    }];
+    let (_, end) = set_over(&write, &local, db.database_id(), rows(vec![b], None), items);
+    assert!(
+        matches!(end, Err(TraverseError::NotAPropertyValue("a node"))),
+        "{end:?}"
+    );
+    drop(local);
+    write.rollback();
+    let owned = reopen(&authority, owned);
+    assert_props(
+        node_props(owned.handle(), a),
+        &[(0, Value::Int(1)), (1, Value::Int(2))],
+    );
+    assert_props(node_props(owned.handle(), b), &[]);
+}
+
+#[test]
+fn non_entity_targets_are_type_errors() {
+    let (authority, owned) = fresh("setprop-types");
+    let db = owned.handle();
+    let (a, b, e) = seed(db);
+    let write = db.begin_write().expect("write");
+    let local = write.local_read();
+    let refused = || cell(EvalCell::NodeRef(b));
+    let cells = [
+        EvalCell::Value(Value::Int(5)),
+        EvalCell::Value(Value::Null),
+        EvalCell::Empty,
+    ];
+    for target in cells {
+        // A valid value, then a refused one: the target is checked first, so both refusals give
+        // `SlotNotEntity` for every form.
+        let items = [
+            prop(1, 0, Value::Int(10)),
+            SetItemSpec::Property {
+                slot: 1,
+                key: PropKeyId(0),
+                value: refused(),
+            },
+            SetItemSpec::Replace {
+                slot: 1,
+                props: vec![(PropKeyId(0), refused())],
+            },
+            SetItemSpec::Merge {
+                slot: 1,
+                props: vec![(PropKeyId(0), refused())],
+            },
+        ];
+        for (form, item) in items.into_iter().enumerate() {
+            let input = bound(vec![a], target.clone());
+            let (yielded, end) = set_over(&write, &local, db.database_id(), input, vec![item]);
+            assert!(yielded.is_empty());
+            let typed = matches!(end, Err(TraverseError::SlotNotEntity(1)));
+            assert!(typed, "{target:?}, form {form}: {end:?}");
+        }
+    }
+    for target in [EvalCell::EdgeRef(e), EvalCell::Value(Value::Int(5))] {
+        let items = vec![SetItemSpec::Label {
+            slot: 1,
+            labels: vec![LabelId(2)],
+        }];
+        let input = bound(vec![a], target.clone());
+        let (_, end) = set_over(&write, &local, db.database_id(), input, items);
+        let typed = matches!(end, Err(TraverseError::SlotNotNode(1)));
+        assert!(typed, "{target:?}: {end:?}");
+    }
+    assert_eq!(write.mutation_progress().0, 0, "nothing staged");
+    drop(local);
+    write.rollback();
+    let owned = reopen(&authority, owned);
+    assert_eq!(labels(owned.handle(), a), [LabelId(1)]);
+    assert_props(
+        node_props(owned.handle(), a),
+        &[(0, Value::Int(1)), (1, Value::Int(2))],
+    );
+    assert_props(edge_props(owned.handle(), e), &[(0, Value::Int(7))]);
+}
+
+#[test]
+fn each_row_stages_its_own_value() {
+    let (authority, owned) = fresh("setprop-rows");
+    let (a, b, _) = seed(owned.handle());
+    let c = owned
+        .handle()
+        .create_node(Vec::new(), PropMap::new())
+        .expect("c");
+    let own_id: ProjectFn<'static> = Box::new(|frame| {
+        let id = i64::try_from(frame.node_at(0)?.get()).expect("small id");
+        Ok(EvalCell::Value(Value::Int(id)))
+    });
+    let items = vec![SetItemSpec::Property {
+        slot: 0,
+        key: PropKeyId(6),
+        value: own_id,
+    }];
+    let yielded = set_and_commit(owned.handle(), vec![a, b, c], None, items);
+    assert_eq!(yielded, [a, b, c], "three rows, one record_row each");
+    let owned = reopen(&authority, owned);
+    for id in [a, b, c] {
+        let stored = node_props(owned.handle(), id).remove(&PropKeyId(6));
+        let own = i64::try_from(id.get()).expect("small id");
+        assert!(matches!(stored, Some(Value::Int(v)) if v == own), "{id:?}");
+    }
+}
+
+#[test]
+fn an_input_error_is_returned_unchanged_and_fuses() {
+    let (_authority, owned) = fresh("setprop-input-error");
+    let db = owned.handle();
+    let (a, _, _) = seed(db);
+    let write = db.begin_write().expect("write");
+    let local = write.local_read();
+    let input = Box::new(Failing(rows(vec![a], None)));
+    let items = vec![prop(0, 6, Value::Int(6))];
+    let (yielded, end) = set_over(&write, &local, db.database_id(), input, items);
+    assert_eq!(yielded, [a], "the row before the failure is yielded");
+    assert!(matches!(end, Err(TraverseError::Cap("probe"))), "{end:?}");
+    drop(local);
+    write.rollback();
+}
+
+#[test]
+fn storage_refusals_go_through_map_write_error() {
+    let limits = WriteLimits {
+        max_write_mutations: 1,
+        ..WriteLimits::default()
+    };
+    let (authority, owned, (a, _, _)) = fresh_limited("setprop-too-large", limits);
+    let db = owned.handle();
+    let forms = [
+        vec![prop(0, 2, Value::Int(9)), prop(0, 3, Value::Int(9))],
+        vec![SetItemSpec::Label {
+            slot: 0,
+            labels: vec![LabelId(2), LabelId(3)],
+        }],
+    ];
+    for (form, items) in forms.into_iter().enumerate() {
+        let write = db.begin_write().expect("write");
+        let local = write.local_read();
+        let (yielded, end) = set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
+        assert!(yielded.is_empty());
+        let structured = matches!(
+            &end,
+            Err(TraverseError::WriteTooLarge(reason)) if reason.contains("exceeds cap")
+        );
+        assert!(structured, "form {form}: {end:?}");
+        assert!(write.is_poisoned());
+        drop(local);
+        write.rollback();
+    }
+    let owned = reopen(&authority, owned);
+    assert_eq!(labels(owned.handle(), a), [LabelId(1)]);
+    assert_props(
+        node_props(owned.handle(), a),
+        &[(0, Value::Int(1)), (1, Value::Int(2))],
+    );
 }

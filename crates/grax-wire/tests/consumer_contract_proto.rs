@@ -827,6 +827,25 @@ fn enum_oneof_and_bound_shapes() {
     };
     assert_eq!(admin.clone(), admin);
     assert!(format!("{:?}", bodies[0].body).contains("Header"));
+
+    // The member scan's `.r#type` (grax-server/tests/phase5_gate.rs:5103, a prost descriptor)
+    // and `.key` (grax-server/tests/phase5_protocol.rs:3444, a Cypher string) forms, read off a
+    // converted edge.
+    let edge = WireCell::Edge(grax_wire::WireEdge {
+        db: grax_core::DatabaseId(1),
+        id: grax_core::EdgeId(1),
+        ty: "KNOWS".to_owned(),
+        src: grax_core::NodeId(1),
+        dst: grax_core::NodeId(2),
+        props: BTreeMap::from([("k".to_owned(), WireCell::Null)]),
+    });
+    let Some(proto::value::Kind::Edge(edge)) = proto::wire_cell_to_value(&edge).kind else {
+        panic!("a wire edge converts to a `proto::Edge`");
+    };
+    assert_eq!(
+        (edge.r#type.as_str(), edge.properties[0].key.as_str()),
+        ("KNOWS", "k")
+    );
 }
 
 // ---- coverage and the U-44 constants ---------------------------------------------------------

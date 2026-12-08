@@ -3,12 +3,17 @@
 //! `grax_wire` and `grax_wire::proto`, and a std-only scan of their comment-stripped text asserts
 //! that the referenced set is a subset of this file's own `use` items. Names under the public
 //! modules `cell`, `version`, `fixtures` and `proto` are keyed by full path (N6). The B1 check does
-//! the same for the variants of `proto::ExecutionMode` and `proto::ServiceState`.
+//! the same for the variants of `proto::ExecutionMode` and `proto::ServiceState`. Criterion 3
+//! (story W6b-6): every member form a consumer uses is mirrored here or in a
+//! `consumer_contract_*.rs`, and every inventory §1 member is a syn-collected candidate.
 
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use syn::ext::IdentExt;
+use syn::visit::Visit;
 
 use grax_wire::fixtures::{
     all_cases as fixtures_all_cases, FixtureCase, FixtureEncoding, FixtureFamily,
@@ -147,6 +152,96 @@ const CONSUMER_ROOTS: [&str; 4] = [
 /// Public modules whose names are keyed by full module path (division §3.6, N6; `proto` so that a
 /// `proto` name is never met by a top-level name of the same spelling).
 const PATH_MODULES: [&str; 4] = ["cell", "fixtures", "proto", "version"];
+
+/// A criterion-3 candidate: (type, member, kind), the kind `method`, `assoc` or `field`.
+type Member = (String, String, &'static str);
+
+/// Inventory §1 (`plan/restore/W/inventory.md`) members as `line kind Type name…` (division F7).
+/// Associated consts, enum variant fields and free functions are not members (p6 plan D5).
+const INVENTORY_MEMBERS: &str = "
+251 field WireVersion 0
+269 method WireError code
+281 method WireCell validate validate_response_size
+284 field WireNode db id labels props
+284 field WireEdge db id ty src dst props
+285 field WirePath db edges nodes
+300 field WireRequest statement params mode framing format_version
+300 field WireRequest query_handle requested_deadline
+303 field WireRequestedDeadline timeout_ms
+303 field WireEffectiveDeadline timeout_ms clamped
+304 assoc WireQueryHandle from_bytes
+304 method WireQueryHandle as_str
+308 field WireResponse format_version handle effective_deadline body
+312 field WireStats rows_returned
+313 field WireErrorResponse format_version code message partial_plan
+316 field WireTerminalEnvelope format_version handle effective_deadline body
+320 field WireTerminalStats rows_returned
+321 field WireNdjsonHeader format_version columns
+322 field WireNdjsonRow values
+324 field WireCancelRequest format_version handle control
+324 field WireCancelResponse format_version
+326 assoc WireControlMetadata new
+359 field WirePlanDocument segments
+359 field WirePlanNode id name args children profile
+360 field WirePlanArg name value
+360 field WirePlanProfile rows work time_coarse
+365 method WirePlanDocument validate
+374 assoc BufferedRowsWriter start_with_cell_cap
+375 method BufferedRowsWriter write_result_row finish
+378 method WireResponse validate_response_sizes
+384 field WireIndexDdlRequest label property format_version
+385 field WireIndexJob format_version job_id kind index_id generation
+385 field WireIndexJob label property state error progress
+387 field WireIndexList format_version indexes
+388 field WireIndexDescriptor label property index_id generation state
+391 field WireSchemaResponse format_version labels relationship_types property_keys
+392 field WireHealthResponse format_version state active_reads active_writes
+392 field WireHealthResponse read_queue_depth reserved_bytes scheduler_id
+392 field WireHealthResponse config_fingerprint capabilities
+397 assoc WireCapabilityAdvertisement new
+398 method WireCapabilityAdvertisement entries
+400 field WireCapabilityEntry id metadata
+403 assoc WireCapabilityId parse
+404 method WireCapabilityId as_str
+408 assoc WireCapabilityMetadata new
+410 method WireCapabilityMetadata reserved
+425 field ConsumerFailure code message partial_plan
+492 field FixtureCase family encoding id path bytes
+";
+
+/// The trait impls and trait members inventory §1 names, as `line Type item…` (A4, F7): not
+/// candidates, they rest on the mirrors. `Message` stands for every `prost` message.
+const EXCLUDED_TRAIT_IMPLS: &str = "
+270 WireError Error Display
+273 WireErrorCode From
+276 WireErrorCode Copy Eq Debug
+289 EntityNameResolver label reltype propkey
+306 WireQueryHandle Clone Eq Hash
+308 WireResponse Serialize
+313 WireErrorResponse Serialize
+325 WireControlMetadata default
+329 WireIndexJobState From
+338 WireExecutionMode Copy
+338 WireFramingPreference Copy
+338 WireEffectiveDeadline Copy
+339 WireTerminalReason Copy
+339 WireIndexJobState Copy
+344 WireResponse Clone Debug PartialEq
+345 WireTerminalReason Eq Debug
+347 WireCancelResponse Serialize Deserialize PartialEq Debug
+349 WireCancelRequest Serialize
+361 WirePlanDocument From
+399 WireCapabilityAdvertisement PartialEq Debug
+401 WireCapabilityEntry Clone
+405 WireCapabilityId Ord Eq
+412 WireCapabilityMetadata PartialEq
+460 Message decode encode_to_vec
+462 ErrorCode try_from
+462 ServiceState try_from
+462 IndexJobState try_from
+484 Message Default Send Sync
+491 FixtureEncoding PartialEq Debug
+";
 
 /// A fresh directory under the system temp dir, removed on drop (including during a panic).
 /// Adapted from `tests/fixture_loader_rules.rs:157-189` (W6a p5 DV-2 form).
@@ -480,6 +575,156 @@ fn workspace_texts() -> Vec<(PathBuf, String)> {
     texts
 }
 
+/// Criterion 3's candidates (division §3.6): `pub` fns of inherent `impl`s (`method` with a
+/// receiver, else `assoc`) and `pub` named or tuple fields (`field`; a tuple field is its index),
+/// keyed by the bare type name (p6 D1), with the `pub` types seen.
+#[derive(Default)]
+struct Candidates {
+    types: BTreeSet<String>,
+    members: BTreeSet<Member>,
+}
+
+/// `Visibility::Public` only (`pub(crate)` is not a candidate, §3.6).
+fn public(vis: &syn::Visibility) -> bool {
+    matches!(vis, syn::Visibility::Public(_))
+}
+
+impl Visit<'_> for Candidates {
+    fn visit_item_struct(&mut self, item: &syn::ItemStruct) {
+        if public(&item.vis) {
+            let ty = item.ident.to_string();
+            for (index, field) in item.fields.iter().enumerate() {
+                let name = field.ident.as_ref().map(|id| id.unraw().to_string());
+                if public(&field.vis) {
+                    let name = name.unwrap_or_else(|| index.to_string());
+                    self.members.insert((ty.clone(), name, "field"));
+                }
+            }
+            self.types.insert(ty);
+        }
+    }
+
+    fn visit_item_enum(&mut self, item: &syn::ItemEnum) {
+        if public(&item.vis) {
+            self.types.insert(item.ident.to_string());
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &syn::ItemImpl) {
+        let (None, syn::Type::Path(path)) = (&item.trait_, &*item.self_ty) else {
+            return;
+        };
+        let ty = path
+            .path
+            .segments
+            .last()
+            .expect("a type path")
+            .ident
+            .to_string();
+        for fun in &item.items {
+            if let syn::ImplItem::Fn(fun) = fun {
+                if public(&fun.vis) {
+                    let kind = if fun.sig.receiver().is_some() {
+                        "method"
+                    } else {
+                        "assoc"
+                    };
+                    self.members
+                        .insert((ty.clone(), fun.sig.ident.to_string(), kind));
+                }
+            }
+        }
+    }
+}
+
+/// The candidates of the source `texts` (modules are reached by the default visitor), members of
+/// a type no text declares `pub` dropped.
+fn candidates(texts: &[String]) -> BTreeSet<Member> {
+    let mut found = Candidates::default();
+    for text in texts {
+        found.visit_file(&syn::parse_file(text).expect("a source file parses"));
+    }
+    let types = found.types;
+    found
+        .members
+        .into_iter()
+        .filter(|(ty, _, _)| types.contains(ty))
+        .collect()
+}
+
+/// Every `.rs` file under this crate's `src/` (division §3.6: I-2 proves it is the module graph).
+fn source_texts() -> Vec<String> {
+    let mut files = Vec::new();
+    collect_rs_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("read a source file"))
+        .collect()
+}
+
+/// The member forms of `texts` whose name is a candidate of the matching kind (A4, F6): `.x(` (or
+/// `.x::<`) and `::x` for methods and associated functions, `.x` and `x:` for fields. `r#` is
+/// removed first, so that a raw `.r#type` is the form `.type` (p6 D3).
+fn member_forms(texts: &[String], candidates: &BTreeSet<Member>) -> BTreeSet<String> {
+    let names = |field: bool| -> BTreeSet<&str> {
+        candidates
+            .iter()
+            .filter(|(_, _, kind)| (*kind == "field") == field)
+            .map(|(_, name, _)| name.as_str())
+            .collect()
+    };
+    let (fns, fields) = (names(false), names(true));
+    let mut out = BTreeSet::new();
+    for text in texts {
+        let text = text.replace("r#", "");
+        let toks = tokens(&text);
+        for (at, &tok) in toks.iter().enumerate() {
+            let prev = if at == 0 { "" } else { toks[at - 1] };
+            let next = toks.get(at + 1).copied();
+            let call = matches!(next, Some("(" | "::"));
+            out.insert(match prev {
+                "." if call && fns.contains(tok) => format!(".{tok}("),
+                "::" if fns.contains(tok) => format!("::{tok}"),
+                "." if !call && fields.contains(tok) => format!(".{tok}"),
+                _ if next == Some(":") && fields.contains(tok) => format!("{tok}:"),
+                _ => continue,
+            });
+        }
+    }
+    out
+}
+
+/// The comment-stripped, literal-blanked text of each mirror file under `dir`: every
+/// `consumer_contract_*.rs` and `consumer_surface.rs` (criterion 3); blanked, so that a planted
+/// self-test string is not a mirror (p6 D4).
+fn mirror_texts(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    collect_rs_files(dir, &mut files);
+    files.retain(|path| {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        name.starts_with("consumer_contract_") || name == "consumer_surface.rs"
+    });
+    files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("read a mirror file"))
+        .map(|text| strip_comments(&text, false))
+        .collect()
+}
+
+/// The whitespace-separated rows of a text table.
+fn rows(table: &str) -> impl Iterator<Item = Vec<&str>> {
+    table
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .filter(|row| !row.is_empty())
+}
+
 /// Criterion 2: every top-level and `proto` name a consumer references is imported here, with
 /// `all_cases` at both of its paths (W6a F1, N6).
 #[test]
@@ -642,4 +887,113 @@ fn scanner_reads_proto_paths_and_variants() {
     let named = proto_variants(&[(PathBuf::new(), strip_comments(surface, false))]);
     let missing: Vec<_> = variants.difference(&named).collect();
     assert_eq!(missing, ["ExecutionMode::*", "ServiceState::Bogus"]);
+}
+
+/// Criterion 3: every member form a consumer uses appears with the same form in a mirror.
+#[test]
+fn consumer_member_uses_are_mirrored() {
+    let candidates = candidates(&source_texts());
+    let texts: Vec<String> = workspace_texts()
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    let consumer = member_forms(&texts, &candidates);
+    for form in ["::from_bytes", ".as_str(", ".src", "props:"] {
+        assert!(consumer.contains(form), "consumers use `{form}`");
+    }
+    let mirrors = mirror_texts(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"));
+    assert_eq!(
+        mirrors.len(),
+        7,
+        "six `consumer_contract_*.rs` files and this one"
+    );
+    let mirror = member_forms(&mirrors, &candidates);
+    let missing: Vec<_> = consumer.difference(&mirror).collect();
+    assert!(
+        missing.is_empty(),
+        "consumers use member forms no mirror uses: {missing:?}"
+    );
+}
+
+/// Criterion 3: each inventory §1 member is a candidate of its type and kind, and no trait impl or
+/// trait member it names is one (F7).
+#[test]
+fn inventory_members_are_candidates() {
+    let candidates = candidates(&source_texts());
+    let mut count = 0;
+    for row in rows(INVENTORY_MEMBERS) {
+        let [line, kind, ty, names @ ..] = &row[..] else {
+            panic!("a short row: {row:?}");
+        };
+        for name in names {
+            let member = (ty.to_string(), name.to_string(), *kind);
+            let found = candidates.contains(&member);
+            assert!(
+                found,
+                "inventory :{line} `{ty}::{name}` is not a {kind} candidate"
+            );
+            count += 1;
+        }
+    }
+    assert_eq!(
+        count, 116,
+        "inventory §1 names 116 methods, functions and fields"
+    );
+    for row in rows(EXCLUDED_TRAIT_IMPLS) {
+        let [line, ty, items @ ..] = &row[..] else {
+            panic!("a short row: {row:?}");
+        };
+        for item in items {
+            let hit = candidates.iter().any(|(t, n, _)| t == ty && n == item);
+            assert!(!hit, "inventory :{line} `{ty}::{item}` is a candidate");
+        }
+    }
+}
+
+/// 3-1: only `pub` fields of `pub` structs and `pub` fns of inherent impls of `pub` types count;
+/// a tuple field is its index, a raw name is unrawed, and an `impl` in a module of another text
+/// is read.
+#[test]
+fn candidate_collector_keeps_public_inherent_members() {
+    let source = "pub struct S { pub f: u8, pub(crate) g: u8, h: u8, pub r#type: u8 }\n\
+                  pub struct T(pub u32, u8);\nstruct Hidden { pub z: u8 }\n\
+                  impl Hidden { pub fn hid(&self) {} }\npub enum V { A { pub x: u8 } }\n\
+                  impl S { pub fn m(&self) {} pub fn a() {} pub(crate) fn c(&self) {} fn p() {} }\n\
+                  impl Clone for S { pub fn t(&self) {} }\n";
+    let module = "pub mod inner { impl super::T { pub fn e() {} } }\n";
+    let found = candidates(&[source.to_owned(), module.to_owned()]);
+    let expected = [
+        ("S", "a", "assoc"),
+        ("S", "f", "field"),
+        ("S", "m", "method"),
+        ("S", "type", "field"),
+        ("T", "0", "field"),
+        ("T", "e", "assoc"),
+    ];
+    let expected = expected.map(|(ty, name, kind)| (ty.to_owned(), name.to_owned(), kind));
+    assert_eq!(found, expected.into());
+}
+
+/// 3-2, 3-3, the kind rule (A4): a method used as `.m` in a mirror leaves `.m(` missing, as does a
+/// mirror string or a non-mirror file; a field `.g()` is no form; `.r#type` is `.type`.
+#[test]
+fn member_forms_match_form_and_kind() {
+    let source = "pub struct S { pub f: u8, pub g: u8, pub r#type: u8 }\n\
+                  impl S { pub fn m(&self) {} pub fn a() {} }\n";
+    let candidates = candidates(&[source.to_owned()]);
+    let consumer = "x.m::<u8>(); S::a(); x.f; S { f: 1 }; x.g(); x.r#type; y.a; x.h\n\
+                    // z.type S::m\n";
+    let forms = member_forms(&[strip_comments(consumer, true)], &candidates);
+    let expected = [".f", ".m(", ".type", "::a", "f:"];
+    assert_eq!(forms, expected.map(String::from).into());
+    let tree = TempTree::new("members");
+    tree.write(
+        "consumer_contract_a.rs",
+        "x.m; S::a; \"x.m()\"; S { f: 0 };",
+    );
+    tree.write("consumer_surface.rs", "x.f; x.r#type;");
+    tree.write("other.rs", "x.m();");
+    let mirror = member_forms(&mirror_texts(&tree.0), &candidates);
+    let missing: Vec<_> = forms.difference(&mirror).collect();
+    assert_eq!(missing, [".m("]);
 }

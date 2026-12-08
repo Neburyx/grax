@@ -43,7 +43,8 @@ static NULL: Value = Value::Null;
 ///
 /// Cancel and the deadline are checked before every child pull, before the leading evaluation and
 /// before every item, so a cancel between two items of one evaluation stops the next one. A fused
-/// or finished generator checks nothing.
+/// or finished generator checks nothing. The check before every item is a checkpoint, where the
+/// test-only mutation hook runs first.
 pub struct ApplyUnwind<'t, P> {
     id: OpId,
     child: Option<Box<dyn Operator<P> + 't>>,
@@ -171,7 +172,7 @@ impl<P: ProfileSink> ApplyUnwind<'_, P> {
     fn pull(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         loop {
             if let Some(item) = self.items.as_mut().and_then(Iterator::next) {
-                ctx.check_control()?;
+                ctx.checkpoint()?;
                 if self.emitted >= ctx.caps().max_rows {
                     return Err(TraverseError::Cap("max_rows"));
                 }

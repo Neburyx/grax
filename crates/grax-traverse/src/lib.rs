@@ -10,12 +10,25 @@
 //! ```compile_fail
 //! let _ = grax_traverse::cursor_liveness::live_cursors();
 //! ```
+//!
+//! # Test-only control seam
+//!
+//! `control_test` (the mutation hook and the forced deadline) exists under the same gate, and is
+//! pinned absent the same way.
+//!
+//! ```compile_fail
+//! grax_traverse::control_test::on_mutation();
+//! ```
 
 #![forbid(unsafe_code)]
 
 mod aggregate;
 mod applyseek;
 mod cell;
+#[cfg(any(test, feature = "control-test"))]
+pub mod control_test;
+#[cfg(test)]
+mod control_tests;
 mod cursor;
 mod distinct;
 mod eager;

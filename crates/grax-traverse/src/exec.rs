@@ -70,7 +70,9 @@ impl<'a, P> ExecCtx<'a, P> {
 
     /// `Cancelled` if the token was cancelled, else `DeadlineExceeded` if the deadline passed, else
     /// `Ok`. Cancel is checked first, so a cancelled run never reports a deadline. Drivers (V2
-    /// onward) must check before their first pull as well as per row.
+    /// onward) must check before their first pull as well as per row. Under `test` or the
+    /// `control-test` feature, `control_test::set_deadline_forced(true)` makes an attached deadline
+    /// read as passed.
     pub fn check_control(&self) -> Result<(), TraverseError> {
         if self
             .cancel
@@ -79,10 +81,22 @@ impl<'a, P> ExecCtx<'a, P> {
         {
             return Err(TraverseError::Cancelled);
         }
-        if self.deadline.is_some_and(|d| d.is_expired()) {
+        if self
+            .deadline
+            .is_some_and(|d| d.is_expired() || deadline_forced())
+        {
             return Err(TraverseError::DeadlineExceeded);
         }
         Ok(())
+    }
+
+    /// The checkpoint an operator passes before each row it generates or mutation it stages: under
+    /// `test` or the `control-test` feature it first runs the `control_test` mutation hook, so
+    /// whatever the hook arms is seen by this same check.
+    pub(crate) fn checkpoint(&self) -> Result<(), TraverseError> {
+        #[cfg(any(test, feature = "control-test"))]
+        crate::control_test::on_mutation();
+        self.check_control()
     }
 
     /// The caps this statement runs under.
@@ -93,6 +107,17 @@ impl<'a, P> ExecCtx<'a, P> {
     pub(crate) fn profile(&self) -> &'a P {
         self.profile
     }
+}
+
+#[cfg(any(test, feature = "control-test"))]
+fn deadline_forced() -> bool {
+    crate::control_test::forced()
+}
+
+/// Without the seam no deadline is forced.
+#[cfg(not(any(test, feature = "control-test")))]
+const fn deadline_forced() -> bool {
+    false
 }
 
 /// A pull-based pipeline stage.

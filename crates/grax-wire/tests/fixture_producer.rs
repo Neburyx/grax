@@ -1,6 +1,7 @@
-//! Criteria 1a (story W6a-1; pieces 1a-i and 1a-ii under E1), 1b (W6a-2) and 1c (W6a-3): the
-//! producer invariants over every case `all_cases()` returns, the Request, Value and Cell families'
-//! own coverage, the Error family, and the Response and NDJSON pinned ids.
+//! Criteria 1a (story W6a-1; pieces 1a-i and 1a-ii under E1), 1b (W6a-2), 1c (W6a-3) and 1d
+//! (W6a-4): the producer invariants over every case `all_cases()` returns, the Request, Value and
+//! Cell families' own coverage, the Error family, the Response and NDJSON pinned ids, and the Health
+//! and Admin families.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,11 +10,12 @@ use grax_wire::fixtures::{all_cases, FixtureCase, FixtureEncoding, FixtureFamily
 use grax_wire::proto::{self, row_batch, RowBatch, RunRequest};
 use grax_wire::{
     consume_json_failure, consume_json_response, consume_proto_failure, consume_proto_terminal,
-    decode_error_response, decode_request, decode_response, fold_terminal_envelope, from_json,
-    to_json, ConsumerFailure, ConsumerTerminal, TerminalFoldOutcome, WireCell, WireError,
-    WireErrorCode, WireExecutionMode, WireFramingPreference, WireNdjsonHeader, WireNdjsonRecord,
-    WireNdjsonRow, WireQueryHandle, WireRequestedDeadline, WireResponseBody, WireStats, WireValue,
-    WireVersion, WIRE_VERSION,
+    decode_error_response, decode_health_response, decode_index_ddl_request, decode_index_job,
+    decode_index_list, decode_request, decode_response, decode_schema_response,
+    fold_terminal_envelope, from_json, to_json, ConsumerFailure, ConsumerTerminal,
+    TerminalFoldOutcome, WireCell, WireError, WireErrorCode, WireExecutionMode,
+    WireFramingPreference, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle,
+    WireRequestedDeadline, WireResponseBody, WireStats, WireValue, WireVersion, WIRE_VERSION,
 };
 use prost::Message;
 
@@ -862,4 +864,109 @@ fn response_and_ndjson_cases_decode_with_their_twins() {
             assert!(kind(&row_batch_body(&twin)), "{}", twin.id);
         }
     }
+}
+
+// ---- the Health and Admin families (division §3.3; story W6a-4) -------------------------------
+
+/// Tier-3 `health/capability_populated.json`, recorded whole at
+/// `bench/claim-surface-inventory.json:190353-190362`; copied from `tests/health_capabilities.rs:59`.
+const HEALTH_POPULATED: &str = r#"{"format_version":2,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":2,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]}}"#;
+
+type Decodes = fn(&[u8]) -> bool;
+
+#[test]
+fn health_and_admin_cases_decode_with_their_twins() {
+    let cases = all_cases();
+    let health = [("capability_default", 0), ("capability_populated", 1)];
+    let expected = expected_ids("health", health.iter().map(|(name, _)| (*name, true)));
+    assert_eq!(
+        family_ids(&cases, FixtureFamily::Health),
+        expected.iter().map(String::as_str).collect()
+    );
+    // (name, decoder); only the schema has a `grax.v1` message, so only it has a twin.
+    let admin: [(&str, Decodes); 4] = [
+        ("index_ddl_request", |b| decode_index_ddl_request(b).is_ok()),
+        ("index_job", |b| decode_index_job(b).is_ok()),
+        ("index_list", |b| decode_index_list(b).is_ok()),
+        ("schema", |b| decode_schema_response(b).is_ok()),
+    ];
+    let expected = expected_ids(
+        "admin",
+        admin.iter().map(|(name, _)| (*name, *name == "schema")),
+    );
+    assert_eq!(
+        family_ids(&cases, FixtureFamily::Admin),
+        expected.iter().map(String::as_str).collect()
+    );
+
+    // W6a's default health document, then spec/wire-format.md :384, :425, :486, :517 verbatim.
+    let literals = [
+        (
+            "health.capability_default",
+            r#"{"format_version":2,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":2,"entries":[]}}"#,
+        ),
+        ("health.capability_populated", HEALTH_POPULATED),
+        (
+            "admin.index_ddl_request",
+            r#"{"label":"Person","property":"name","format_version":2}"#,
+        ),
+        (
+            "admin.index_job",
+            r#"{"format_version":2,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}"#,
+        ),
+        (
+            "admin.index_list",
+            r#"{"format_version":2,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}"#,
+        ),
+        (
+            "admin.schema",
+            r#"{"format_version":2,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}"#,
+        ),
+    ];
+    for (id, literal) in literals {
+        assert_eq!(case(&cases, id).bytes, literal.as_bytes(), "{id}");
+    }
+
+    for (name, entries) in health {
+        let json = case(&cases, &format!("health.{name}"));
+        let document =
+            decode_health_response(&json.bytes).unwrap_or_else(|e| panic!("{}: {e}", json.id));
+        assert_eq!(
+            document.capabilities.entries().len(),
+            entries,
+            "{}",
+            json.id
+        );
+        let twin = case(&cases, &format!("health.{name}.protobuf"));
+        let message = proto::HealthResponse::decode(twin.bytes.as_slice())
+            .unwrap_or_else(|e| panic!("{}: {e}", twin.id));
+        let document =
+            proto::proto_health_to_wire(&message).unwrap_or_else(|e| panic!("{}: {e}", twin.id));
+        assert_eq!(
+            document.capabilities.entries().len(),
+            entries,
+            "{}",
+            twin.id
+        );
+    }
+    for (name, decodes) in admin {
+        let json = case(&cases, &format!("admin.{name}"));
+        assert!(decodes(&json.bytes), "{}", json.id);
+    }
+    let twin = case(&cases, "admin.schema.protobuf");
+    let schema = proto::SchemaResponse::decode(twin.bytes.as_slice())
+        .unwrap_or_else(|e| panic!("{}: {e}", twin.id));
+    assert_eq!(schema.format_version, WIRE_VERSION.0, "{}", twin.id);
+    assert_eq!(schema.labels, ["Person"], "{}", twin.id);
+    assert_eq!(schema.property_keys, ["name", "age"], "{}", twin.id);
+}
+
+#[test]
+fn health_capability_populated_is_the_tier_three_file() {
+    assert_eq!(HEALTH_POPULATED.len(), 288, "the recorded sentence_end");
+    let cases = all_cases();
+    assert_eq!(
+        case(&cases, "health.capability_populated").bytes,
+        HEALTH_POPULATED.as_bytes()
+    );
 }

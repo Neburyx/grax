@@ -101,6 +101,16 @@ const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
 /// The gated names a consumer imports (`phase6b_slice4d.rs:20`); `cursor_liveness` has none.
 const GATED_CONSUMER_ITEMS: [&str; 1] = ["control_test"];
 
+/// The `control_test` members a consumer calls (`phase6b_slice4d.rs:897`, `:1042`, `:1508-1512`,
+/// `:1730`, `:1787-1800`), each used by a mirror under `MIRROR_GATE`.
+const GATED_CONSUMER_MEMBERS: [&str; 5] = [
+    "ResetGuard",
+    "on_mutation",
+    "set_create_failure_after_successes",
+    "set_deadline_forced",
+    "set_on_mutation",
+];
+
 /// `source_inventory.rs`'s `CURSOR_GATE` tokens, without whitespace.
 const CONTROL_GATE: &str = "any(test,feature=\"control-test\")";
 
@@ -937,6 +947,32 @@ fn mirror_files() -> Vec<syn::File> {
         .collect()
 }
 
+/// Every `control_test::<member>` path in `file`'s functions under exactly `gate` (its own and the
+/// file-level `cfg`s together), by the member's name.
+fn seam_uses(file: &syn::File, gate: &str) -> BTreeSet<String> {
+    struct Uses(BTreeSet<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Uses {
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            let names: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+            if let Some(at) = names.iter().position(|n| n == "control_test") {
+                self.0.extend(names.get(at + 1).cloned());
+            }
+            syn::visit::visit_path(self, path);
+        }
+    }
+    let mut uses = Uses(BTreeSet::new());
+    for item in &file.items {
+        if let syn::Item::Fn(f) = item {
+            let mut cfgs = cfg_tokens(&file.attrs);
+            cfgs.extend(cfg_tokens(&f.attrs));
+            if cfgs == [gate] {
+                syn::visit::Visit::visit_item_fn(&mut uses, f);
+            }
+        }
+    }
+    uses.0
+}
+
 /// The exports no mirror file imports under `gate`: the union of every file's imports covers an
 /// export.
 fn unmirrored(
@@ -1001,6 +1037,25 @@ fn every_gated_root_export_is_listed_and_mirrored() {
         missing.is_empty(),
         "gated consumer names without a mirror under `{MIRROR_GATE}`: {missing:?}"
     );
+    let seam = root_exports(&crate_file("src/control_test.rs"));
+    let members: BTreeSet<String> = GATED_CONSUMER_MEMBERS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let absent: Vec<_> = members.difference(&seam).collect();
+    assert!(
+        absent.is_empty(),
+        "consumer members not in `control_test`: {absent:?}"
+    );
+    let used: BTreeSet<String> = mirror_files()
+        .iter()
+        .flat_map(|m| seam_uses(m, MIRROR_GATE))
+        .collect();
+    let unused: Vec<_> = members.difference(&used).collect();
+    assert!(
+        unused.is_empty(),
+        "consumer `control_test` members no mirror uses under `{MIRROR_GATE}`: {unused:?}"
+    );
 }
 
 #[test]
@@ -1059,6 +1114,14 @@ fn the_guard_sees_items_renames_and_skips_gated_code() {
             .expect("second mirror parses"),
     ];
     assert_eq!(unmirrored(&exports, &mirrors, None), ["Neither"]);
+    let uses = syn::parse_file(
+        "#[cfg(feature = \"control-test\")]\n\
+         fn a() { control_test::Used::<control_test::In>::f(); }\n\
+         fn b() { control_test::Ungated(); }\n#[cfg(test)]\nfn c() { control_test::Other(); }\n",
+    )
+    .expect("the planted seam user parses");
+    let names: Vec<_> = seam_uses(&uses, MIRROR_GATE).into_iter().collect();
+    assert_eq!(names, ["In", "Used"]);
     assert_eq!(
         unmirrored(&exports, &mirrors, Some(MIRROR_GATE)),
         ["First", "Neither", "Second"]

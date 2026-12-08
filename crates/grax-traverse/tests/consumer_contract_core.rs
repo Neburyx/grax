@@ -93,6 +93,18 @@ const V5A_ITEMS: [&str; 2] = ["ApplySeek", "AppliedSeekFn"];
 
 const V5B_ITEMS: [&str; 2] = ["ApplyUnwind", "UnwindSource"];
 
+/// The root's test-only names, each under `CONTROL_GATE`.
+const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
+
+/// The gated names a consumer imports (`phase6b_slice4d.rs:20`); `cursor_liveness` has none.
+const GATED_CONSUMER_ITEMS: [&str; 1] = ["control_test"];
+
+/// `source_inventory.rs`'s `CURSOR_GATE` tokens, without whitespace.
+const CONTROL_GATE: &str = "any(test,feature=\"control-test\")";
+
+/// A mirror's gate: an integration test never sees the library's `cfg(test)`.
+const MIRROR_GATE: &str = "feature=\"control-test\"";
+
 // ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------
 
 /// The consumer's `ExecError`, cut to the `Traverse` arm and one non-source arm. `thiserror` is a
@@ -800,8 +812,15 @@ fn crate_file(rel: &str) -> syn::File {
     syn::parse_file(&text).unwrap_or_else(|e| panic!("failed to parse `{}`: {e}", path.display()))
 }
 
-fn has_cfg(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| a.path().is_ident("cfg"))
+/// The tokens of every `#[cfg(..)]` in `attrs`, without whitespace.
+fn cfg_tokens(attrs: &[syn::Attribute]) -> Vec<String> {
+    let cfgs = attrs.iter().filter_map(|a| match &a.meta {
+        syn::Meta::List(list) if list.path.is_ident("cfg") => {
+            Some(list.tokens.to_string().replace(' ', ""))
+        }
+        _ => None,
+    });
+    cfgs.collect()
 }
 
 fn is_pub(vis: &syn::Visibility) -> bool {
@@ -825,13 +844,13 @@ fn use_leaves(tree: &syn::UseTree, exported: bool, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Every ungated public name at the crate root of a parsed `lib.rs`.
-fn root_exports(file: &syn::File) -> BTreeSet<String> {
+/// Every public name at the crate root of a parsed `lib.rs` whose `cfg` tokens `keep` accepts.
+fn root_exports_where(file: &syn::File, keep: impl Fn(&[String]) -> bool) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for item in &file.items {
         let (attrs, vis, name) = match item {
             syn::Item::Use(u) => {
-                if is_pub(&u.vis) && !has_cfg(&u.attrs) {
+                if is_pub(&u.vis) && keep(&cfg_tokens(&u.attrs)) {
                     use_leaves(&u.tree, true, &mut out);
                 }
                 continue;
@@ -847,25 +866,44 @@ fn root_exports(file: &syn::File) -> BTreeSet<String> {
             syn::Item::Union(i) => (&i.attrs, &i.vis, &i.ident),
             syn::Item::Macro(i) => {
                 let exported = i.attrs.iter().any(|a| a.path().is_ident("macro_export"));
-                if let (true, Some(ident), false) = (exported, &i.ident, has_cfg(&i.attrs)) {
-                    out.insert(ident.to_string());
+                if let (true, Some(ident)) = (exported, &i.ident) {
+                    if keep(&cfg_tokens(&i.attrs)) {
+                        out.insert(ident.to_string());
+                    }
                 }
                 continue;
             }
             _ => continue,
         };
-        if is_pub(vis) && !has_cfg(attrs) {
+        if is_pub(vis) && keep(&cfg_tokens(attrs)) {
             out.insert(name.to_string());
         }
     }
     out
 }
 
-/// Every name this mirror imports from `grax_traverse` (renames by their original name).
-fn mirror_imports(file: &syn::File) -> BTreeSet<String> {
+/// Every ungated public name at the crate root.
+fn root_exports(file: &syn::File) -> BTreeSet<String> {
+    root_exports_where(file, |cfgs| cfgs.is_empty())
+}
+
+/// Every public name at the crate root under exactly `CONTROL_GATE`.
+fn gated_root_exports(file: &syn::File) -> BTreeSet<String> {
+    root_exports_where(file, |cfgs| cfgs == [CONTROL_GATE])
+}
+
+/// Every name this mirror imports from `grax_traverse` (renames by their original name) under
+/// `gate`: with `None`, imports with no `cfg` in a file with none; with `Some(g)`, imports whose
+/// own and file-level `cfg`s together are exactly `[g]`.
+fn mirror_imports(file: &syn::File, gate: Option<&str>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for item in &file.items {
         if let syn::Item::Use(u) = item {
+            let mut cfgs = cfg_tokens(&file.attrs);
+            cfgs.extend(cfg_tokens(&u.attrs));
+            if cfgs != gate.into_iter().map(str::to_string).collect::<Vec<_>>() {
+                continue;
+            }
             if let syn::UseTree::Path(p) = &u.tree {
                 if p.ident == "grax_traverse" {
                     use_leaves(&p.tree, false, &mut out);
@@ -897,9 +935,17 @@ fn mirror_files() -> Vec<syn::File> {
         .collect()
 }
 
-/// The exports no mirror file imports: the union of every file's imports covers an export.
-fn unmirrored(exports: &BTreeSet<String>, mirrors: &[syn::File]) -> Vec<String> {
-    let imported: BTreeSet<String> = mirrors.iter().flat_map(mirror_imports).collect();
+/// The exports no mirror file imports under `gate`: the union of every file's imports covers an
+/// export.
+fn unmirrored(
+    exports: &BTreeSet<String>,
+    mirrors: &[syn::File],
+    gate: Option<&str>,
+) -> Vec<String> {
+    let imported: BTreeSet<String> = mirrors
+        .iter()
+        .flat_map(|m| mirror_imports(m, gate))
+        .collect();
     exports.difference(&imported).cloned().collect()
 }
 
@@ -908,7 +954,7 @@ fn every_root_export_is_mirrored() {
     let exports = root_exports(&crate_file("src/lib.rs"));
     let mirrors = mirror_files();
     assert!(mirrors.len() >= 2, "the core and read mirrors are found");
-    let missing = unmirrored(&exports, &mirrors);
+    let missing = unmirrored(&exports, &mirrors, None);
     assert!(
         missing.is_empty(),
         "root exports without a mirror: {missing:?}"
@@ -935,6 +981,26 @@ fn every_root_export_is_mirrored() {
 }
 
 #[test]
+fn every_gated_root_export_is_listed_and_mirrored() {
+    let lib = crate_file("src/lib.rs");
+    let gated = gated_root_exports(&lib);
+    let expected: BTreeSet<String> = GATED_ITEMS.iter().map(|s| s.to_string()).collect();
+    assert_eq!(
+        gated, expected,
+        "the gated root names are exactly GATED_ITEMS"
+    );
+    let any_cfg = root_exports_where(&lib, |cfgs| !cfgs.is_empty());
+    assert_eq!(any_cfg, gated, "no root export sits under another gate");
+    let consumer: BTreeSet<String> = GATED_CONSUMER_ITEMS.iter().map(|s| s.to_string()).collect();
+    assert!(consumer.is_subset(&gated));
+    let missing = unmirrored(&consumer, &mirror_files(), Some(MIRROR_GATE));
+    assert!(
+        missing.is_empty(),
+        "gated consumer names without a mirror under `{MIRROR_GATE}`: {missing:?}"
+    );
+}
+
+#[test]
 fn the_guard_sees_items_renames_and_skips_gated_code() {
     let planted = syn::parse_file(
         "pub use a::{B, C as D};\npub fn f() {}\npub mod m {}\nfn private() {}\n\
@@ -946,8 +1012,39 @@ fn the_guard_sees_items_renames_and_skips_gated_code() {
     assert_eq!(names, ["B", "D", "f", "m"]);
     let mirror = syn::parse_file("use grax_traverse::{B, C as D};\nuse other::E;\n")
         .expect("the planted mirror parses");
-    let names: Vec<_> = mirror_imports(&mirror).into_iter().collect();
+    let names: Vec<_> = mirror_imports(&mirror, None).into_iter().collect();
     assert_eq!(names, ["B", "C"]);
+
+    let planted = syn::parse_file(
+        "#[cfg(any(test, feature = \"control-test\"))]\npub mod seam {}\n\
+         #[cfg(any(test, feature = \"control-test\"))]\npub use a::Live;\n\
+         #[cfg(feature = \"control-test\")]\npub mod other {}\npub fn open() {}\n",
+    )
+    .expect("the planted gated lib parses");
+    let names: Vec<_> = gated_root_exports(&planted).into_iter().collect();
+    assert_eq!(names, ["Live", "seam"]);
+    let names: Vec<_> = root_exports_where(&planted, |c| !c.is_empty())
+        .into_iter()
+        .collect();
+    assert_eq!(names, ["Live", "other", "seam"]);
+    let mirror = syn::parse_file(
+        "#[cfg(feature = \"control-test\")]\nuse grax_traverse::Gated;\n\
+         use grax_traverse::Plain;\n#[cfg(test)]\nuse grax_traverse::Neither;\n",
+    )
+    .expect("the planted gated mirror parses");
+    let names: Vec<_> = mirror_imports(&mirror, Some(MIRROR_GATE))
+        .into_iter()
+        .collect();
+    assert_eq!(names, ["Gated"]);
+    let names: Vec<_> = mirror_imports(&mirror, None).into_iter().collect();
+    assert_eq!(names, ["Plain"]);
+    let whole = syn::parse_file("#![cfg(feature = \"control-test\")]\nuse grax_traverse::Whole;\n")
+        .expect("the planted gated file parses");
+    assert!(mirror_imports(&whole, None).is_empty());
+    let names: Vec<_> = mirror_imports(&whole, Some(MIRROR_GATE))
+        .into_iter()
+        .collect();
+    assert_eq!(names, ["Whole"]);
 
     let exports: BTreeSet<String> = ["First", "Second", "Neither"]
         .iter()
@@ -958,5 +1055,9 @@ fn the_guard_sees_items_renames_and_skips_gated_code() {
         syn::parse_file("use grax_traverse::{Second};\nuse elsewhere::Neither;\n")
             .expect("second mirror parses"),
     ];
-    assert_eq!(unmirrored(&exports, &mirrors), ["Neither"]);
+    assert_eq!(unmirrored(&exports, &mirrors, None), ["Neither"]);
+    assert_eq!(
+        unmirrored(&exports, &mirrors, Some(MIRROR_GATE)),
+        ["First", "Neither", "Second"]
+    );
 }

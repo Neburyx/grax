@@ -20,6 +20,7 @@ mod exec;
 mod frame;
 mod pipe;
 mod profile;
+mod scan;
 #[cfg(test)]
 mod test_ops;
 mod timed;
@@ -30,6 +31,7 @@ pub use exec::{Caps, ExecCtx, OpId, Operator, SingleRow};
 pub use frame::Frame;
 pub use pipe::{Predicate, ProjectFn, ScopeMark};
 pub use profile::{CollectProfile, NoProfile, ProfileSink};
+pub use scan::{AllNodesScan, NodesByIds};
 pub use timed::Timed;
 
 /// The test-only live-cursor counter and sample point.

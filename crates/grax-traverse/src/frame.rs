@@ -70,7 +70,6 @@ impl Frame {
         self.trail.push(edge);
     }
 
-    #[cfg(test)]
     pub(crate) fn set_slot(&mut self, slot: usize, cell: EvalCell) {
         self.slots[slot] = cell;
     }

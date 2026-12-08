@@ -15,9 +15,9 @@ use grax_storage::{Database, QueryReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
     hydrate_reserved_rows_product, preflight_rows_extra_bytes_product, AllNodesScan, Caps,
-    CollectProfile, Eager, EvalCell, ExecCtx, Filter, Frame, LabelScan, Limit, MaterializeResults,
-    NoProfile, NodesByIds, OpId, Operator, Predicate, ProfileSink, Project, ProjectFn, Skip, Timed,
-    TraverseError,
+    CollectProfile, Distinct, Eager, EvalCell, ExecCtx, Filter, Frame, LabelScan, Limit,
+    MaterializeResults, NoProfile, NodesByIds, OpId, Operator, Predicate, ProfileSink, Project,
+    ProjectFn, Skip, Timed, TraverseError,
 };
 
 /// `execute.rs:2657`.
@@ -414,6 +414,29 @@ fn eager_shape() {
         let child = nodes_by_ids::<CollectProfile>(OpId(0), vec![NodeId(3), NodeId(1)], 0);
         assert_eq!(
             drain(eager(timed, OpId(1), child), &profile),
+            [NodeId(3), NodeId(1)]
+        );
+    }
+}
+
+/// `execute.rs:3799`: `self.maybe_timed(id, Box::new(Distinct::new(id, op, slots)))`.
+fn distinct<'t, P: ProfileSink + 't>(
+    timed: bool,
+    id: OpId,
+    op: BoxedOp<'t, P>,
+    slots: Vec<usize>,
+) -> BoxedOp<'t, P> {
+    maybe_timed(timed, id, Box::new(Distinct::new(id, op, slots)))
+}
+
+#[test]
+fn distinct_shape() {
+    for timed in [false, true] {
+        let profile = CollectProfile::new(2);
+        let child =
+            nodes_by_ids::<CollectProfile>(OpId(0), vec![NodeId(3), NodeId(1), NodeId(3)], 0);
+        assert_eq!(
+            drain(distinct(timed, OpId(1), child, vec![0]), &profile),
             [NodeId(3), NodeId(1)]
         );
     }

@@ -1,10 +1,19 @@
-//! The aggregate functions of `spec/aggregate-semantics.md` and their fold.
+//! The aggregate functions of `spec/aggregate-semantics.md`, their fold and the `Aggregate`
+//! operator that groups rows and folds each group.
 
-use grax_core::{DatabaseId, Value};
+use std::collections::{HashMap, VecDeque};
+use std::mem::size_of;
+
+use grax_core::{DatabaseId, MemoryOwner, Reservation, Value};
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
+use crate::exec::{ExecCtx, OpId, Operator};
+use crate::frame::{cell_bytes, Frame};
+use crate::groupkey::GroupKey;
 use crate::order;
+use crate::pipe::ProjectFn;
+use crate::profile::ProfileSink;
 
 /// One aggregate function. `count` is two kinds: `count(*)` counts rows, `count(e)` non-null values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +72,51 @@ impl Accumulator {
     }
 
     fn push(&mut self, cell: EvalCell, db: DatabaseId) -> Result<(), TraverseError> {
-        if self.kind != AggKind::CountStar && is_null(&cell) {
-            return Ok(());
+        let stores = self.stores(&cell, db)?;
+        self.commit(cell, stores).map(drop)
+    }
+
+    fn skips(&self, cell: &EvalCell) -> bool {
+        self.kind != AggKind::CountStar && is_null(cell)
+    }
+
+    /// Whether pushing `cell` would store it (a `collect` push, or a `min`/`max` first input or
+    /// replacement), decided before anything changes so the caller can reserve first.
+    fn stores(&self, cell: &EvalCell, db: DatabaseId) -> Result<bool, TraverseError> {
+        if self.skips(cell) {
+            return Ok(false);
+        }
+        match &self.state {
+            // Checked even unopposed, so a too-deep input fails whatever its position.
+            State::Extreme(None) => order::order_key(cell, db).map(|_| true),
+            State::Extreme(Some(incumbent)) => {
+                let wanted = if self.kind == AggKind::Min {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+                let ord = order::total_cmp(cell, incumbent, db)?;
+                Ok(ord == wanted || (ord.is_eq() && ranks_before(cell, incumbent)))
+            }
+            State::Collect(_) => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
+    /// The bytes a storing push of `cell` adds, and the bytes of the incumbent it releases.
+    fn store_delta(&self, cell: &EvalCell) -> Result<(usize, usize), TraverseError> {
+        let added = cell_bytes(cell, 0)?;
+        Ok(match &self.state {
+            State::Extreme(Some(old)) => (added, cell_bytes(old, 0)?),
+            State::Collect(_) => (added.saturating_add(size_of::<EvalCell>()), 0),
+            _ => (added, 0),
+        })
+    }
+
+    /// Applies `cell` as `stores` decided; returns the incumbent a `min`/`max` replacement released.
+    fn commit(&mut self, cell: EvalCell, stores: bool) -> Result<Option<EvalCell>, TraverseError> {
+        if self.skips(&cell) {
+            return Ok(None);
         }
         match &mut self.state {
             State::Count(n) => *n = n.checked_add(1).ok_or(TraverseError::Arithmetic("count"))?,
@@ -93,27 +145,11 @@ impl Accumulator {
                     *sum += x;
                 }
             }
-            State::Extreme(best) => {
-                let replace = match best.as_ref() {
-                    // Checked even unopposed, so a too-deep input fails whatever its position.
-                    None => order::order_key(&cell, db).map(|_| true)?,
-                    Some(incumbent) => {
-                        let wanted = if self.kind == AggKind::Min {
-                            std::cmp::Ordering::Less
-                        } else {
-                            std::cmp::Ordering::Greater
-                        };
-                        let ord = order::total_cmp(&cell, incumbent, db)?;
-                        ord == wanted || (ord.is_eq() && ranks_before(&cell, incumbent))
-                    }
-                };
-                if replace {
-                    *best = Some(cell);
-                }
-            }
+            State::Extreme(best) if stores => return Ok(best.replace(cell)),
+            State::Extreme(_) => {}
             State::Collect(items) => items.push(cell),
         }
-        Ok(())
+        Ok(None)
     }
 
     fn finish(self) -> Result<EvalCell, TraverseError> {
@@ -194,14 +230,199 @@ pub fn aggregate_over(
     acc.finish()
 }
 
+/// A grouping key: `key`'s value per row, written to `out_slot` on its group's row.
+pub struct GroupColumn<'t> {
+    pub key: ProjectFn<'t>,
+    pub out_slot: usize,
+}
+
+/// One aggregate: `kind` over `arg`'s value per row (`None` for `count(*)`), its result written to
+/// `out_slot`.
+pub struct AggColumn<'t> {
+    pub kind: AggKind,
+    pub arg: Option<ProjectFn<'t>>,
+    pub out_slot: usize,
+}
+
+/// One group: its key cells as first seen and one accumulator per `AggColumn`.
+struct Group {
+    keys: Vec<EvalCell>,
+    accs: Vec<Accumulator>,
+}
+
+/// Groups its input's rows by the `GroupColumn` keys and emits one row per group.
+///
+/// Keys group under the grouping regime of `aggregate-semantics.md` §7: nodes, relationships and
+/// paths by identity, values with `1 ≡ 1.0`, `NaN ≡ NaN` and `NULL ≡ NULL` (an unbound cell is
+/// `NULL`), and a stored list with an equal runtime list. The whole input is drained on the first
+/// `next` and then dropped; groups are emitted in first-occurrence order, each writing its first-seen
+/// key cells and finalized aggregates into their `out_slot`s and leaving every other slot as the
+/// input left it. With no keys there is exactly one group, even over no rows.
+///
+/// The buffered groups are charged to `MemoryOwner::Query` before they grow and released after the
+/// last row. Any error (including `Arithmetic` from a group's finalize, raised when that group is
+/// emitted) releases the input and the buffer, and every later `next` returns `Ok(false)`.
+pub struct Aggregate<'t, P> {
+    id: OpId,
+    input: Option<Box<dyn Operator<P> + 't>>,
+    groups: Vec<GroupColumn<'t>>,
+    aggs: Vec<AggColumn<'t>>,
+    db: DatabaseId,
+    pending: VecDeque<Group>,
+    reservation: Option<Reservation>,
+}
+
+impl<'t, P> Aggregate<'t, P> {
+    pub fn new(
+        id: OpId,
+        input: Box<dyn Operator<P> + 't>,
+        groups: Vec<GroupColumn<'t>>,
+        aggs: Vec<AggColumn<'t>>,
+        db: DatabaseId,
+    ) -> Self {
+        Self {
+            id,
+            input: Some(input),
+            groups,
+            aggs,
+            db,
+            pending: VecDeque::new(),
+            reservation: None,
+        }
+    }
+}
+
+impl<P: ProfileSink> Aggregate<'_, P> {
+    fn drain(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError> {
+        let Some(mut input) = self.input.take() else {
+            return Ok(());
+        };
+        let mut reservation = ctx.governor.try_reserve(MemoryOwner::Query, 0)?;
+        let mut index: HashMap<GroupKey, usize> = HashMap::new();
+        let mut table: Vec<Group> = Vec::new();
+        if self.groups.is_empty() {
+            self.open(Vec::new(), &mut index, &mut table, &mut reservation)?;
+        }
+        while input.next(frame, ctx)? {
+            let keys = self
+                .groups
+                .iter()
+                .map(|g| match (g.key)(&*frame)? {
+                    EvalCell::Empty => Ok(EvalCell::Value(Value::Null)),
+                    cell => Ok(cell),
+                })
+                .collect::<Result<Vec<_>, TraverseError>>()?;
+            let at = self.open(keys, &mut index, &mut table, &mut reservation)?;
+            for (col, acc) in self.aggs.iter().zip(&mut table[at].accs) {
+                let cell = match &col.arg {
+                    Some(arg) => arg(&*frame)?,
+                    None => EvalCell::Empty,
+                };
+                let stores = acc.stores(&cell, self.db)?;
+                let mut released = 0;
+                if stores {
+                    let (added, old) = acc.store_delta(&cell)?;
+                    reservation.try_grow(added)?;
+                    released = old;
+                }
+                acc.commit(cell, stores)?;
+                reservation.shrink(released);
+            }
+        }
+        self.pending = table.into();
+        self.reservation = Some(reservation);
+        Ok(())
+    }
+
+    /// The index of `keys`' group, opened and charged first if it is new.
+    fn open(
+        &self,
+        keys: Vec<EvalCell>,
+        index: &mut HashMap<GroupKey, usize>,
+        table: &mut Vec<Group>,
+        reservation: &mut Reservation,
+    ) -> Result<usize, TraverseError> {
+        let (key, key_bytes) = GroupKey::of_cells(keys.iter())?;
+        if let Some(&at) = index.get(&key) {
+            return Ok(at);
+        }
+        let mut bytes = key_bytes
+            .saturating_add(self.aggs.len().saturating_mul(size_of::<Accumulator>()))
+            .saturating_add(size_of::<Group>())
+            .saturating_add(size_of::<(GroupKey, usize)>());
+        for cell in &keys {
+            bytes = bytes
+                .saturating_add(size_of::<EvalCell>())
+                .saturating_add(cell_bytes(cell, 0)?);
+        }
+        reservation.try_grow(bytes)?;
+        let accs = self.aggs.iter().map(|a| Accumulator::new(a.kind)).collect();
+        table.push(Group { keys, accs });
+        index.insert(key, table.len() - 1);
+        Ok(table.len() - 1)
+    }
+
+    fn advance(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        self.drain(frame, ctx)?;
+        let Some(group) = self.pending.pop_front() else {
+            return Ok(false);
+        };
+        for (col, cell) in self.groups.iter().zip(group.keys) {
+            frame.set_slot(col.out_slot, cell);
+        }
+        for (col, acc) in self.aggs.iter().zip(group.accs) {
+            frame.set_slot(col.out_slot, acc.finish()?);
+        }
+        if self.pending.is_empty() {
+            self.reservation = None;
+        }
+        ctx.profile().record_row(self.id);
+        Ok(true)
+    }
+
+    /// Releases the input's cursors, the groups and their charge, and fuses the operator.
+    fn finish(&mut self) {
+        self.input = None;
+        self.pending = VecDeque::new();
+        self.reservation = None;
+    }
+}
+
+impl<P: ProfileSink> Operator<P> for Aggregate<'_, P> {
+    fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        let result = self.advance(frame, ctx);
+        if !matches!(result, Ok(true)) {
+            self.finish();
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use grax_core::{DatabaseId, EdgeId, NodeId, Value};
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::mem::size_of;
+    use std::rc::Rc;
 
-    use super::{aggregate_over, Accumulator, AggKind, State};
+    use grax_core::{DatabaseId, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, Value};
+    use grax_storage::Database;
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+
+    use super::{
+        aggregate_over, Accumulator, AggColumn, AggKind, Aggregate, Group, GroupColumn, State,
+    };
     use crate::cell::EvalCell;
     use crate::error::TraverseError;
+    use crate::exec::{Caps, ExecCtx, OpId, Operator};
+    use crate::frame::Frame;
+    use crate::groupkey::{GroupKey, KeyCell};
     use crate::order::tests::{depth_shapes, is_depth_cap};
+    use crate::pipe::ProjectFn;
+    use crate::profile::{CollectProfile, ProfileSink};
+    use crate::scan::AllNodesScan;
     use AggKind::*;
 
     const DB: DatabaseId = DatabaseId(0);
@@ -484,5 +705,364 @@ mod tests {
             check(Min, vec![ok64.clone(), int(1)], ok(int(1)));
             check(Max, vec![int(1), ok64.clone()], ok(ok64));
         }
+    }
+
+    const AGG: OpId = OpId(1);
+
+    /// Writes each scripted row into slots `0..row.len()`, then ends; counts pulls.
+    struct Scripted {
+        rows: VecDeque<Vec<EvalCell>>,
+        pulls: Rc<Cell<usize>>,
+    }
+
+    impl<P: ProfileSink> Operator<P> for Scripted {
+        fn next(
+            &mut self,
+            frame: &mut Frame,
+            _ctx: &ExecCtx<'_, P>,
+        ) -> Result<bool, TraverseError> {
+            self.pulls.set(self.pulls.get() + 1);
+            let Some(row) = self.rows.pop_front() else {
+                return Ok(false);
+            };
+            for (slot, c) in row.into_iter().enumerate() {
+                frame.set_slot(slot, c);
+            }
+            Ok(true)
+        }
+    }
+
+    fn slot(i: usize) -> ProjectFn<'static> {
+        Box::new(move |frame| Ok(frame.get(i).clone()))
+    }
+
+    fn key(from: usize, out_slot: usize) -> GroupColumn<'static> {
+        GroupColumn {
+            key: slot(from),
+            out_slot,
+        }
+    }
+
+    fn agg(kind: AggKind, from: Option<usize>, out_slot: usize) -> AggColumn<'static> {
+        AggColumn {
+            kind,
+            arg: from.map(slot),
+            out_slot,
+        }
+    }
+
+    fn aggregate<P: ProfileSink>(
+        rows: Vec<Vec<EvalCell>>,
+        keys: Vec<GroupColumn<'static>>,
+        aggs: Vec<AggColumn<'static>>,
+    ) -> (Aggregate<'static, P>, Rc<Cell<usize>>) {
+        let pulls = Rc::new(Cell::new(0));
+        let src = Scripted {
+            rows: rows.into(),
+            pulls: Rc::clone(&pulls),
+        };
+        (Aggregate::new(AGG, Box::new(src), keys, aggs, DB), pulls)
+    }
+
+    /// The `out` slots of each emitted row, as Debug text, until the end.
+    fn emitted<P: ProfileSink>(
+        op: &mut Aggregate<'_, P>,
+        frame: &mut Frame,
+        ctx: &ExecCtx<'_, P>,
+        out: &[usize],
+    ) -> Vec<String> {
+        let mut rows = Vec::new();
+        while op.next(frame, ctx).expect("pull") {
+            rows.push(row_of(frame, out));
+        }
+        rows
+    }
+
+    fn row_of(frame: &Frame, out: &[usize]) -> String {
+        format!(
+            "{:?}",
+            out.iter().map(|&s| frame.get(s)).collect::<Vec<_>>()
+        )
+    }
+
+    fn row(cells: &[EvalCell]) -> String {
+        format!("{cells:?}")
+    }
+
+    fn column(cells: Vec<EvalCell>) -> Vec<Vec<EvalCell>> {
+        cells.into_iter().map(|c| vec![c]).collect()
+    }
+
+    fn walk(nodes: &[u64], edge: u64) -> EvalCell {
+        EvalCell::PathRef {
+            nodes: nodes.iter().map(|&n| NodeId(n)).collect(),
+            edges: vec![EdgeId(edge)],
+        }
+    }
+
+    /// Groups slot 0 into slot 1 and counts rows into slot 2.
+    fn count_by_slot_0(cells: Vec<EvalCell>) -> Vec<String> {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let (mut op, _) = aggregate(
+            column(cells),
+            vec![key(0, 1)],
+            vec![agg(CountStar, None, 2)],
+        );
+        let rows = emitted(&mut op, &mut Frame::new(3, 0), &ctx, &[1, 2]);
+        assert_eq!(profile.rows_for(AGG), rows.len() as u64);
+        assert_eq!(profile.work_for(AGG), 0);
+        assert_eq!(gov.in_use(), 0);
+        rows
+    }
+
+    #[test]
+    fn entities_group_by_identity() {
+        let cells = vec![
+            node(1),
+            node(2),
+            node(1),
+            edge(1),
+            edge(1),
+            walk(&[1, 2], 5),
+            walk(&[1, 2], 5),
+            walk(&[2, 1], 5),
+        ];
+        let expected = [
+            row(&[node(1), int(2)]),
+            row(&[node(2), int(1)]),
+            row(&[edge(1), int(2)]),
+            row(&[walk(&[1, 2], 5), int(2)]),
+            row(&[walk(&[2, 1], 5), int(1)]),
+        ];
+        assert_eq!(count_by_slot_0(cells), expected);
+    }
+
+    #[test]
+    fn values_group_under_the_hash_regime() {
+        let cells = vec![
+            int(1),
+            flt(1.0),
+            flt(NAN),
+            s("a"),
+            flt(NAN),
+            empty(),
+            null(),
+            stored(&[1, 2]),
+            list(vec![int(1), int(2)]),
+            s("b"),
+            s("a"),
+        ];
+        // First occurrence order and first representation; the unbound key is emitted as `NULL`.
+        let expected = [
+            row(&[int(1), int(2)]),
+            row(&[flt(NAN), int(2)]),
+            row(&[s("a"), int(2)]),
+            row(&[null(), int(2)]),
+            row(&[stored(&[1, 2]), int(2)]),
+            row(&[s("b"), int(1)]),
+        ];
+        assert_eq!(count_by_slot_0(cells), expected);
+    }
+
+    #[test]
+    fn nodes_of_a_real_scan_are_one_group_each() {
+        let target = TemporaryDatabaseTarget::reserve("aggregate-identity").expect("reserve");
+        let authority = TemporaryCleanupAuthority::new(target);
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+            .expect("create the database");
+        let db = owned.handle();
+        let ids: Vec<NodeId> = (0..3)
+            .map(|_| db.create_node(Vec::new(), PropMap::new()).expect("create"))
+            .collect();
+        let view = db.snapshot_read().expect("snapshot");
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+
+        let scan = AllNodesScan::new(OpId(0), &view, 0);
+        let aggs = vec![agg(CountStar, None, 2), agg(Collect, Some(0), 3)];
+        let mut op = Aggregate::new(AGG, Box::new(scan), vec![key(0, 1)], aggs, DB);
+        let rows = emitted(&mut op, &mut Frame::new(4, 0), &ctx, &[1, 2, 3]);
+        let expected: Vec<String> = ids
+            .iter()
+            .map(|&id| {
+                let n = EvalCell::NodeRef(id);
+                row(&[n.clone(), int(1), list(vec![n])])
+            })
+            .collect();
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn only_out_slots_are_written() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let rows = vec![
+            vec![int(1), s("m1")],
+            vec![int(2), s("m2")],
+            vec![int(1), s("m3")],
+        ];
+        let (mut op, _) = aggregate(rows, vec![key(0, 2)], vec![agg(Sum, Some(0), 3)]);
+        let got = emitted(&mut op, &mut Frame::new(4, 0), &ctx, &[0, 1, 2, 3]);
+        let expected = [
+            row(&[int(1), s("m3"), int(1), int(2)]),
+            row(&[int(1), s("m3"), int(2), int(2)]),
+        ];
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn zero_rows_without_keys_is_one_row_of_empty_values() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut frame = Frame::new(8, 0);
+        let kinds = [CountStar, Count, Sum, Avg, Min, Max, Collect];
+        let aggs = || {
+            kinds
+                .iter()
+                .enumerate()
+                .map(|(i, &kind)| agg(kind, (kind != CountStar).then_some(0), i + 1))
+                .collect::<Vec<_>>()
+        };
+        let out = [1, 2, 3, 4, 5, 6, 7];
+
+        let (mut op, pulls) = aggregate(Vec::new(), Vec::new(), aggs());
+        let empties = [int(0), int(0), int(0), null(), null(), null(), list(vec![])];
+        assert_eq!(emitted(&mut op, &mut frame, &ctx, &out), [row(&empties)]);
+        assert!(!op.next(&mut frame, &ctx).expect("fused"));
+        assert_eq!(pulls.get(), 1);
+
+        let (mut op, _) = aggregate(Vec::new(), vec![key(0, 1)], vec![agg(CountStar, None, 2)]);
+        assert!(emitted(&mut op, &mut frame, &ctx, &[1, 2]).is_empty());
+
+        let (mut op, _) = aggregate(column(vec![int(5)]), Vec::new(), aggs());
+        let one = [
+            int(1),
+            int(1),
+            int(5),
+            flt(5.0),
+            int(5),
+            int(5),
+            list(vec![int(5)]),
+        ];
+        assert_eq!(emitted(&mut op, &mut frame, &ctx, &out), [row(&one)]);
+        assert_eq!(gov.in_use(), 0);
+    }
+
+    #[test]
+    fn several_aggregates_per_group() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut frame = Frame::new(11, 0);
+        let rows = || {
+            vec![
+                vec![s("NYC"), int(30), node(0)],
+                vec![s("LA"), int(20), node(1)],
+                vec![s("NYC"), int(35), node(2)],
+                vec![s("LA"), int(25), node(3)],
+            ]
+        };
+        // `sum` twice over the same argument, as `RETURN sum(a.age), sum(a.age)` compiles.
+        let aggs = || {
+            vec![
+                agg(CountStar, None, 4),
+                agg(Sum, Some(1), 5),
+                agg(Avg, Some(1), 6),
+                agg(Min, Some(1), 7),
+                agg(Max, Some(1), 8),
+                agg(Collect, Some(2), 9),
+                agg(Sum, Some(1), 10),
+            ]
+        };
+        let out = [3, 4, 5, 6, 7, 8, 9, 10];
+
+        let (mut op, _) = aggregate(rows(), vec![key(0, 3)], aggs());
+        let nyc = [s("NYC"), int(2), int(65), flt(32.5)];
+        let nyc_tail = [int(30), int(35), list(vec![node(0), node(2)]), int(65)];
+        let la = [s("LA"), int(2), int(45), flt(22.5)];
+        let la_tail = [int(20), int(25), list(vec![node(1), node(3)]), int(45)];
+        assert_eq!(
+            emitted(&mut op, &mut frame, &ctx, &out),
+            [row(&[nyc, nyc_tail].concat()), row(&[la, la_tail].concat())]
+        );
+
+        let (mut op, _) = aggregate(rows(), Vec::new(), aggs());
+        let all = list((0..4).map(node).collect());
+        let whole = [int(4), int(110), flt(27.5), int(20), int(35), all, int(110)];
+        assert_eq!(emitted(&mut op, &mut frame, &ctx, &out[1..]), [row(&whole)]);
+    }
+
+    #[test]
+    fn an_overflowing_sum_surfaces_from_next() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut frame = Frame::new(4, 0);
+
+        let rows = column(vec![int(MAX), int(MAX)]);
+        let (mut op, _) = aggregate(rows, Vec::new(), vec![agg(Sum, Some(0), 1)]);
+        let got = op.next(&mut frame, &ctx).map(|_| frame.get(1).clone());
+        assert_eq!(text(&got), text(&overflow("sum")));
+
+        let rows = vec![
+            vec![s("b"), int(1)],
+            vec![s("a"), int(MAX)],
+            vec![s("a"), int(MAX)],
+        ];
+        let (mut op, _) = aggregate(rows, vec![key(0, 2)], vec![agg(Sum, Some(1), 3)]);
+        assert!(op.next(&mut frame, &ctx).expect("group b"));
+        assert_eq!(row_of(&frame, &[2, 3]), row(&[s("b"), int(1)]));
+        let got = op.next(&mut frame, &ctx).map(|_| frame.get(3).clone());
+        assert_eq!(text(&got), text(&overflow("sum")));
+    }
+
+    #[test]
+    fn the_charge_covers_the_table() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut frame = Frame::new(7, 0);
+        let rows = vec![
+            vec![s("a"), s("x")],
+            vec![s("b"), s("yy")],
+            vec![s("a"), s("zzzz")],
+            vec![s("c"), null()],
+        ];
+        let aggs = vec![
+            agg(Collect, Some(1), 3),
+            agg(Max, Some(1), 4),
+            agg(Min, Some(1), 5),
+            agg(CountStar, None, 6),
+        ];
+        let (mut op, _) = aggregate(rows, vec![key(0, 2)], aggs);
+
+        // Per group: the key (one `KeyCell` and its text), the stored key cell, four accumulators
+        // and the group and index entries.
+        let group = |k: &str| {
+            (size_of::<KeyCell>() + k.len())
+                + (size_of::<EvalCell>() + k.len())
+                + 4 * size_of::<Accumulator>()
+                + size_of::<Group>()
+                + size_of::<(GroupKey, usize)>()
+        };
+        let collected = 3 * size_of::<EvalCell>() + "x".len() + "yy".len() + "zzzz".len();
+        // `max` replaced "x" with "zzzz" (the "x" released); `min` kept "x" without a charge.
+        let extremes = "zzzz".len() + "yy".len() + "x".len() + "yy".len();
+        let table = group("a") + group("b") + group("c") + collected + extremes;
+
+        assert!(op.next(&mut frame, &ctx).expect("row a"));
+        assert_eq!(gov.in_use_by(MemoryOwner::Query), table);
+        assert!(op.next(&mut frame, &ctx).expect("row b"));
+        assert_eq!(gov.in_use_by(MemoryOwner::Query), table);
+        assert!(op.next(&mut frame, &ctx).expect("row c"));
+        assert_eq!(gov.in_use(), 0, "released with the last row");
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0);
+        assert_eq!(profile.rows_for(AGG), 3);
     }
 }

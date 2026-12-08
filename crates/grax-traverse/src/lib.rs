@@ -36,7 +36,7 @@ mod test_ops;
 mod timed;
 mod varlen;
 
-pub use aggregate::{aggregate_over, AggKind};
+pub use aggregate::{aggregate_over, AggColumn, AggKind, Aggregate, GroupColumn};
 pub use cell::{EvalCell, ResultRow};
 pub use distinct::Distinct;
 pub use eager::Eager;

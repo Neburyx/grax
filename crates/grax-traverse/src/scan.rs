@@ -1,6 +1,6 @@
 //! Source operators that bind one node per row.
 
-use grax_core::NodeId;
+use grax_core::{LabelId, NodeId};
 use grax_storage::{QueryReadProduct, StorageError};
 
 use crate::cell::EvalCell;
@@ -93,6 +93,41 @@ impl<P: ProfileSink, R: QueryReadProduct> Operator<P> for AllNodesScan<'_, R> {
     }
 }
 
+/// Binds every node carrying `label` into `slot`, in storage order; opened lazily, as
+/// [`AllNodesScan`].
+pub struct LabelScan<'t, R: QueryReadProduct> {
+    id: OpId,
+    read: &'t R,
+    label: LabelId,
+    slot: usize,
+    stream: NodeStream<Counted<R::LabelCursor<'t>>>,
+}
+
+impl<'t, R: QueryReadProduct> LabelScan<'t, R> {
+    pub fn new(id: OpId, read: &'t R, label: LabelId, slot: usize) -> Self {
+        Self {
+            id,
+            read,
+            label,
+            slot,
+            stream: NodeStream::Unopened,
+        }
+    }
+}
+
+impl<P: ProfileSink, R: QueryReadProduct> Operator<P> for LabelScan<'_, R> {
+    fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        let (read, label) = (self.read, self.label);
+        self.stream.pull(
+            || cursor::label(read, label, Some(ctx.governor)),
+            self.id,
+            self.slot,
+            frame,
+            ctx,
+        )
+    }
+}
+
 /// Binds each given node into `slot`, in the given order: the compiled form of an index seek,
 /// whose candidates are collected before the plan runs.
 ///
@@ -128,19 +163,19 @@ impl<P: ProfileSink> Operator<P> for NodesByIds {
 
 #[cfg(test)]
 mod tests {
-    use grax_core::{MemoryGovernor, MemoryOwner, NodeId, PropMap};
+    use grax_core::{LabelId, MemoryGovernor, MemoryOwner, NodeId, PropMap};
     use grax_storage::{Database, StorageError};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
 
-    use super::{AllNodesScan, NodeStream, NodesByIds};
+    use super::{AllNodesScan, LabelScan, NodeStream, NodesByIds};
     use crate::cell::EvalCell;
     use crate::cursor::{live_cursors, Counted};
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
-    use crate::profile::CollectProfile;
+    use crate::profile::{CollectProfile, NoProfile};
 
     fn temp_db(tag: &str) -> OwnedTemporaryDatabase<Database> {
         let target = TemporaryDatabaseTarget::reserve(tag).expect("reserve a temporary target");
@@ -293,6 +328,95 @@ mod tests {
         assert_eq!(live_cursors(), 0, "the error drops the cursor");
         assert!(matches!(pull(&mut stream, &mut frame), Ok(false)));
         assert_eq!(profile.rows_for(OpId(0)), 1);
+    }
+
+    fn labelled(db: &Database, labels: &[u32]) -> NodeId {
+        let labels = labels.iter().map(|l| LabelId(*l)).collect();
+        db.create_node(labels, PropMap::new()).expect("create")
+    }
+
+    #[test]
+    fn label_scan_yields_only_that_label_in_storage_order() {
+        let owned = temp_db("label-order");
+        let db = owned.handle();
+        let a = labelled(db, &[1]);
+        labelled(db, &[2]);
+        let c = labelled(db, &[1, 2]);
+        labelled(db, &[]);
+        let e = labelled(db, &[1]);
+        db.delete_node(e).expect("delete");
+        let view = db.snapshot_read().expect("snapshot");
+
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(1);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut scan = LabelScan::new(OpId(0), &view, LabelId(1), 0);
+        assert_eq!(drain(&mut scan, &ctx), [a, c]);
+        assert_eq!(profile.rows_for(OpId(0)), 2);
+        assert_eq!(profile.work_for(OpId(0)), 2);
+        let mut frame = Frame::new(1, 0);
+        for _ in 0..3 {
+            assert!(matches!(scan.next(&mut frame, &ctx), Ok(false)));
+        }
+    }
+
+    #[test]
+    fn label_scan_of_an_unknown_label_yields_nothing() {
+        let owned = temp_db("label-unknown");
+        let db = owned.handle();
+        labelled(db, &[1]);
+        let view = db.snapshot_read().expect("snapshot");
+
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(1);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut scan = LabelScan::new(OpId(0), &view, LabelId(99), 0);
+        let mut frame = Frame::new(1, 0);
+        assert!(matches!(scan.next(&mut frame, &ctx), Ok(false)));
+        assert_eq!(live_cursors(), 0);
+        assert_eq!(profile.rows_for(OpId(0)), 0);
+        assert_eq!(profile.work_for(OpId(0)), 0);
+    }
+
+    #[test]
+    fn label_scan_counts_its_cursor_only_while_live() {
+        let owned = temp_db("label-count");
+        let db = owned.handle();
+        labelled(db, &[1]);
+        labelled(db, &[1]);
+        let view = db.snapshot_read().expect("snapshot");
+
+        let gov = MemoryGovernor::new(1 << 20);
+        let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+        let mut scan = LabelScan::new(OpId(0), &view, LabelId(1), 0);
+        let mut frame = Frame::new(1, 0);
+        assert_eq!(live_cursors(), 0, "building the scan opens nothing");
+        assert!(matches!(scan.next(&mut frame, &ctx), Ok(true)));
+        assert_eq!(live_cursors(), 1);
+        assert!(matches!(scan.next(&mut frame, &ctx), Ok(true)));
+        assert!(matches!(scan.next(&mut frame, &ctx), Ok(false)));
+        assert_eq!(live_cursors(), 0);
+        assert_eq!(gov.in_use_by(MemoryOwner::Query), 0);
+    }
+
+    #[test]
+    fn dropping_a_mid_stream_label_scan_releases_its_cursor() {
+        let owned = temp_db("label-drop");
+        let db = owned.handle();
+        labelled(db, &[1]);
+        labelled(db, &[1]);
+        let view = db.snapshot_read().expect("snapshot");
+
+        let gov = MemoryGovernor::new(1 << 20);
+        let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+        let mut scan = LabelScan::new(OpId(0), &view, LabelId(1), 0);
+        let mut frame = Frame::new(1, 0);
+        assert!(matches!(scan.next(&mut frame, &ctx), Ok(true)));
+        assert_eq!(live_cursors(), 1);
+        assert!(gov.in_use_by(MemoryOwner::Query) > 0);
+        drop(scan);
+        assert_eq!(live_cursors(), 0);
+        assert_eq!(gov.in_use_by(MemoryOwner::Query), 0);
     }
 
     #[test]

@@ -29,9 +29,9 @@ pub use cell::{EvalCell, ResultRow};
 pub use error::{map_write_error, TraverseError};
 pub use exec::{Caps, ExecCtx, OpId, Operator, SingleRow};
 pub use frame::Frame;
-pub use pipe::{Predicate, ProjectFn, ScopeMark};
+pub use pipe::{Filter, Limit, Predicate, Project, ProjectFn, ScopeMark, Skip};
 pub use profile::{CollectProfile, NoProfile, ProfileSink};
-pub use scan::{AllNodesScan, NodesByIds};
+pub use scan::{AllNodesScan, LabelScan, NodesByIds};
 pub use timed::Timed;
 
 /// The test-only live-cursor counter and sample point.

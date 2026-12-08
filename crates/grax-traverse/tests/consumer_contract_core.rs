@@ -51,7 +51,15 @@ const V1_ITEMS: [&str; 17] = [
 
 /// The V2 root names landed so far (V2 division §3.9). Each V2 item story adds exactly the names it
 /// root-exports; all twelve after V2-8.
-const V2_ITEMS: &[&str] = &["AllNodesScan", "NodesByIds"];
+const V2_ITEMS: &[&str] = &[
+    "AllNodesScan",
+    "NodesByIds",
+    "LabelScan",
+    "Filter",
+    "Project",
+    "Skip",
+    "Limit",
+];
 
 // ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------
 

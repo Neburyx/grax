@@ -1,6 +1,6 @@
-//! `VarLengthExpand` DFS core with `VarTarget::Any` and control in the DFS (V3 division 3a-i,
-//! 3a-ii). Integration-level because the local-read case (F1) and the fake topologies belong outside
-//! `src/`.
+//! `VarLengthExpand`: the DFS core with `VarTarget::Any` and control in the DFS (V3 division 3a-i,
+//! 3a-ii), the `Node` and `Set` terminals (3b) and the two-root depth proof (3c). Integration-level
+//! because the local-read case (F1) and the fake topologies belong outside `src/`.
 
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
@@ -15,8 +15,8 @@ use grax_storage::Database;
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::{Neighbors, StoreProductTopology, Topology, TopologyError, TopologyImpl};
 use grax_traverse::{
-    Caps, CollectProfile, Eager, EvalCell, ExecCtx, Expand, Frame, NodesByIds, OpId, Operator,
-    ScopeMark, SingleRow, TraverseError, VarLengthExpand, VarTarget,
+    BoundSet, Caps, CollectProfile, Eager, EvalCell, ExecCtx, Expand, Frame, NodesByIds, OpId,
+    Operator, Project, ProjectFn, ScopeMark, SingleRow, TraverseError, VarLengthExpand, VarTarget,
 };
 
 type Boxed<'t> = Box<dyn Operator<CollectProfile> + 't>;
@@ -896,4 +896,282 @@ mod counted {
         drop(op);
         assert_eq!(live(), 0, "released on drop");
     }
+}
+
+/// `VarLengthExpand` from slot `from` into `to` onto `target`, binding the path into `to + 1`.
+#[allow(clippy::too_many_arguments)]
+fn var_onto<'t, T: Topology + ?Sized>(
+    input: Boxed<'t>,
+    topo: &'t T,
+    from: usize,
+    to: usize,
+    direction: Direction,
+    min: usize,
+    max: usize,
+    target: VarTarget,
+) -> Boxed<'t> {
+    Box::new(VarLengthExpand::new(
+        OpId(1),
+        input,
+        topo,
+        from,
+        to,
+        to + 1,
+        direction,
+        None,
+        min,
+        max,
+        target,
+    ))
+}
+
+/// Every path from slot 0 onto `target`, ending in `to`, with the operator's `(rows, work)`.
+fn walk_onto<'t, T: Topology + ?Sized>(
+    topo: &'t T,
+    input: Boxed<'t>,
+    to: usize,
+    direction: Direction,
+    min: usize,
+    target: VarTarget,
+) -> (Vec<Path>, (u64, u64)) {
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(2);
+    let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+    let mut op = var_onto(input, topo, 0, to, direction, min, 2, target);
+    let paths = drive(op.as_mut(), &ctx, 4, |f| path_of(f, to));
+    (
+        paths,
+        (profile.rows_for(OpId(1)), profile.work_for(OpId(1))),
+    )
+}
+
+/// `ids` into slot 0, with `n` bound in `slot`.
+fn bound_at<'t>(ids: Vec<NodeId>, slot: usize, n: NodeId) -> Boxed<'t> {
+    let item: ProjectFn<'t> = Box::new(move |_| Ok(EvalCell::NodeRef(n)));
+    Box::new(Project::new(OpId(0), seed(ids), vec![(slot, item)]))
+}
+
+fn onto_node<T: Topology + ?Sized>(topo: &T, a: NodeId, b: NodeId) -> Vec<(Vec<Path>, (u64, u64))> {
+    vec![
+        // `phase4_exec.rs:1387-1450`: a repeated variable, so `from`, `to` and the target share a slot.
+        walk_onto(topo, seed(vec![a]), 0, OUT, 1, VarTarget::Node(0)),
+        walk_onto(topo, seed(vec![a]), 0, OUT, 0, VarTarget::Node(0)),
+        walk_onto(topo, bound_at(vec![a], 3, b), 1, OUT, 1, VarTarget::Node(3)),
+        walk_onto(topo, bound_at(vec![a], 3, b), 1, OUT, 0, VarTarget::Node(3)),
+    ]
+}
+
+#[test]
+fn a_node_target_emits_only_paths_ending_there() {
+    let owned = temp_db("varlen-node-target");
+    let db = owned.handle();
+    let (a, b) = (node(db), node(db));
+    let ab = edge(db, a, b);
+    let ba = edge(db, b, a);
+    let cycle = (vec![a, b, a], vec![ab, ba]);
+    let expected = vec![
+        (vec![cycle.clone()], (1, 2)),
+        (vec![(vec![a], vec![]), cycle], (2, 2)),
+        (vec![(vec![a, b], vec![ab])], (1, 2)),
+        // The root is not the goal, so `min = 0` adds no zero-hop row.
+        (vec![(vec![a, b], vec![ab])], (1, 2)),
+    ];
+
+    let store = StoreProductTopology::new(db.snapshot_read().expect("snapshot"));
+    let selector = TopologyImpl::store(db.snapshot_read().expect("snapshot"));
+    assert_eq!(
+        onto_node(&store, a, b),
+        expected,
+        "the 1-hop end b is walked through"
+    );
+    assert_eq!(onto_node(&selector, a, b), expected);
+}
+
+#[test]
+fn a_node_target_slot_must_hold_a_node() {
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(2);
+    let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+    let chain = Chain::new(3);
+    let pulls = Rc::default();
+    let input = counting(vec![NodeId(0)], &pulls);
+    let mut op = var_onto(input, &chain, 0, 1, OUT, 1, 2, VarTarget::Node(3));
+    let mut frame = Frame::new(4, 8);
+    assert!(matches!(
+        op.next(&mut frame, &ctx),
+        Err(TraverseError::SlotNotNode(3))
+    ));
+    assert_eq!(pulls.get(), 1);
+    assert!(chain.calls.borrow().is_empty(), "no stream opened");
+    assert_eq!(gov.in_use_by(MemoryOwner::Query), 0);
+    assert_eq!(live(), 0);
+    assert!(matches!(op.next(&mut frame, &ctx), Ok(false)), "fused");
+    assert_eq!(pulls.get(), 1, "the input was dropped");
+}
+
+fn onto_set<T: Topology + ?Sized>(
+    topo: &T,
+    from: NodeId,
+    direction: Direction,
+    min: usize,
+    members: Vec<NodeId>,
+) -> Vec<Path> {
+    let gov = MemoryGovernor::new(1 << 20);
+    let set = BoundSet::build(members, &gov).expect("set");
+    walk_onto(
+        topo,
+        seed(vec![from]),
+        1,
+        direction,
+        min,
+        VarTarget::Set(set),
+    )
+    .0
+}
+
+#[test]
+fn a_set_target_emits_only_members_and_binds_to() {
+    let owned = temp_db("varlen-set-target");
+    let db = owned.handle();
+    let (a, x, b) = (node(db), node(db), node(db));
+    let ax = edge(db, a, x);
+    let xb = edge(db, x, b);
+    let to_b = (vec![a, x, b], vec![ax, xb]);
+    let from_b = vec![(vec![b, x, a], vec![xb, ax])];
+
+    let store = StoreProductTopology::new(db.snapshot_read().expect("snapshot"));
+    let selector = TopologyImpl::store(db.snapshot_read().expect("snapshot"));
+    for paths in [
+        onto_set(&store, a, OUT, 1, vec![b]),
+        onto_set(&selector, a, OUT, 1, vec![b]),
+        onto_set(&store, a, OUT, 0, vec![b]),
+    ] {
+        assert_eq!(
+            paths,
+            std::slice::from_ref(&to_b),
+            "x is walked through, not emitted"
+        );
+    }
+    // `phase4_exec.rs:1002-1100`: a superset of the true terminal keeps every member end.
+    assert_eq!(
+        onto_set(&selector, a, OUT, 1, vec![x, b]),
+        [(vec![a, x], vec![ax]), to_b.clone()]
+    );
+    assert_eq!(
+        onto_set(&store, a, OUT, 0, vec![a, b]),
+        [(vec![a], vec![]), to_b],
+        "a member root is the zero-hop row"
+    );
+    // `phase4_exec.rs:1451-1525`, `:1707-1790`: driven from b, the edges stay in walk order.
+    for direction in [Direction::Incoming, Direction::Both] {
+        assert_eq!(onto_set(&store, b, direction, 1, vec![a]), from_b);
+        assert_eq!(onto_set(&selector, b, direction, 1, vec![a]), from_b);
+    }
+}
+
+#[test]
+fn the_set_is_released_with_the_walk() {
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(2);
+    let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+    let chain = Chain::new(3);
+    let charge = || gov.in_use_by(MemoryOwner::Query);
+    let onto_2 = || VarTarget::Set(BoundSet::build(vec![NodeId(2)], &gov).expect("set"));
+    let mut frame = Frame::new(4, 8);
+
+    let mut op = var_onto(seed(vec![NodeId(0)]), &chain, 0, 1, OUT, 1, 3, onto_2());
+    let set_only = charge();
+    assert!(set_only > 0);
+    assert!(op.next(&mut frame, &ctx).expect("row"));
+    assert_eq!(edges_of(&frame), [EdgeId(0), EdgeId(1)]);
+    assert!(charge() > set_only, "the stack and the set");
+    assert!(!op.next(&mut frame, &ctx).expect("end"));
+    assert_eq!(charge(), 0, "released at the end");
+    drop(op);
+
+    let mut op = var_onto(seed(vec![NodeId(0)]), &chain, 0, 1, OUT, 3, 2, onto_2());
+    assert!(matches!(op.next(&mut frame, &ctx), Ok(false)), "min > max");
+    assert_eq!(charge(), 0, "released with nothing to emit");
+    drop(op);
+
+    let mut op = var_onto(seed(vec![NodeId(1)]), &Failing, 0, 1, OUT, 1, 3, onto_2());
+    assert!(op.next(&mut frame, &ctx).expect("row"));
+    assert!(matches!(
+        op.next(&mut frame, &ctx),
+        Err(TraverseError::Topology(_))
+    ));
+    assert_eq!(charge(), 0, "released on the error");
+    assert!(matches!(op.next(&mut frame, &ctx), Ok(false)), "fused");
+    drop(op);
+
+    let mut op = var_onto(seed(vec![NodeId(0)]), &chain, 0, 1, OUT, 1, 3, onto_2());
+    assert!(op.next(&mut frame, &ctx).expect("row"));
+    drop(op);
+    assert_eq!(charge(), 0, "released on drop");
+}
+
+const DEPTH: usize = 3;
+
+/// A tree with `fanout` children per node, `DEPTH` levels below its root, built in one write.
+fn tree(db: &Database, fanout: usize) -> NodeId {
+    let w = db.begin_write().expect("begin write");
+    let root = w.create_node(Vec::new(), PropMap::new()).expect("node");
+    let mut level = vec![root];
+    for _ in 0..DEPTH {
+        let mut below = Vec::new();
+        for parent in level {
+            for _ in 0..fanout {
+                let child = w.create_node(Vec::new(), PropMap::new()).expect("node");
+                w.create_edge(parent, child, RelTypeId(0), PropMap::new())
+                    .expect("edge");
+                below.push(child);
+            }
+        }
+        level = below;
+    }
+    w.commit().expect("commit");
+    root
+}
+
+/// `(rows, peak live cursors, peak Query charge)` of a `1..=DEPTH` walk from `root`, sampled at
+/// every row.
+fn peaks<T: Topology + ?Sized>(topo: &T, root: NodeId) -> (usize, usize, usize) {
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(2);
+    let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+    let mut op = var(seed(vec![root]), topo, 0, 1, OUT, None, 1, DEPTH);
+    let samples = drive(op.as_mut(), &ctx, 3, |_| {
+        (live(), gov.in_use_by(MemoryOwner::Query))
+    });
+    drop(op);
+    assert_eq!(gov.in_use_by(MemoryOwner::Query), 0);
+    let peak_live = samples.iter().map(|s| s.0).max().expect("rows");
+    let peak_charge = samples.iter().map(|s| s.1).max().expect("rows");
+    (samples.len(), peak_live, peak_charge)
+}
+
+#[test]
+fn high_fanout_and_chain_reach_equal_depth() {
+    // Two independently owned roots (Phase R 7j-p6): both built and walked before any comparison,
+    // and every topology dropped before either owner closes.
+    let fan_owned = temp_db("varlen-depth-fanout");
+    let chain_owned = temp_db("varlen-depth-chain");
+    let fan_root = tree(fan_owned.handle(), 4);
+    let chain_root = tree(chain_owned.handle(), 1);
+    let fan_topo = StoreProductTopology::new(fan_owned.handle().snapshot_read().expect("snapshot"));
+    let chain_topo =
+        StoreProductTopology::new(chain_owned.handle().snapshot_read().expect("snapshot"));
+    let fan = peaks(&fan_topo, fan_root);
+    let chain = peaks(&chain_topo, chain_root);
+
+    assert_eq!((fan.0, chain.0), (4 + 16 + 64, DEPTH));
+    assert_eq!(fan.1, chain.1, "equal peak live-cursor depth");
+    assert_eq!(fan.2, chain.2, "equal peak stack charge");
+    assert!(fan.2 > 0);
+    if cfg!(feature = "control-test") {
+        assert_eq!(fan.1, DEPTH, "one stream per expanded path node");
+    }
+    drop((fan_topo, chain_topo));
+    fan_owned.close().expect("close the fanout root");
+    chain_owned.close().expect("close the chain root");
 }

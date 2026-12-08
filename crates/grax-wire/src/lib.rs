@@ -22,9 +22,10 @@ pub use codec::{
     decode_terminal_envelope, from_json, to_json,
 };
 pub use consumer::{
-    consume_json_failure, consume_json_response, consume_proto_failure, consume_proto_terminal,
-    fold_terminal_envelope, ConsumerError, ConsumerFailure, ConsumerOutcome, ConsumerTerminal,
-    ReadStreamViolation, TerminalFoldOutcome,
+    consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,
+    consume_proto_run, consume_proto_terminal, fold_terminal_envelope, ConsumerError,
+    ConsumerFailure, ConsumerOutcome, ConsumerTerminal, ReadOutcome, ReadStreamViolation,
+    TerminalFoldOutcome,
 };
 pub use convert::{
     convert_failure, convert_outcome, convert_value, convert_wire_params, EntityNameResolver,

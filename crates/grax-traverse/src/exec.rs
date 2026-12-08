@@ -1,4 +1,10 @@
-//! Execution limits and operator identity. `ExecCtx` and `Operator` join this module in p4.
+//! Execution limits, operator identity, the execution context and the operator contract.
+
+use grax_core::{CancellationToken, Deadline, MemoryGovernor};
+
+use crate::error::TraverseError;
+use crate::frame::Frame;
+use crate::profile::ProfileSink;
 
 /// Per-statement execution caps. Every field is public: consumers build the full literal and use
 /// struct update over [`Caps::default`].
@@ -27,9 +33,113 @@ impl Default for Caps {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OpId(pub u16);
 
+/// What every operator sees while it runs: the profiling sink, the memory governor, the caps and
+/// the optional cancellation token and deadline.
+pub struct ExecCtx<'a, P> {
+    /// The governor operators reserve working memory from.
+    pub governor: &'a MemoryGovernor,
+    profile: &'a P,
+    caps: Caps,
+    cancel: Option<CancellationToken>,
+    deadline: Option<Deadline>,
+}
+
+impl<'a, P> ExecCtx<'a, P> {
+    /// A context with no cancellation token and no deadline.
+    pub fn new(profile: &'a P, governor: &'a MemoryGovernor, caps: Caps) -> Self {
+        Self {
+            governor,
+            profile,
+            caps,
+            cancel: None,
+            deadline: None,
+        }
+    }
+
+    /// Attaches a cancellation token; a later `cancel()` on any clone is observed.
+    pub fn with_cancel(mut self, token: CancellationToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
+    /// Attaches a deadline, checked after the cancellation token.
+    pub fn with_deadline(mut self, deadline: Deadline) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// `Cancelled` if the token was cancelled, else `DeadlineExceeded` if the deadline passed, else
+    /// `Ok`. Cancel is checked first, so a cancelled run never reports a deadline. Drivers (V2
+    /// onward) must check before their first pull as well as per row.
+    pub fn check_control(&self) -> Result<(), TraverseError> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(TraverseError::Cancelled);
+        }
+        if self.deadline.is_some_and(|d| d.is_expired()) {
+            return Err(TraverseError::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
+    /// The caps this statement runs under.
+    pub fn caps(&self) -> Caps {
+        self.caps
+    }
+
+    pub(crate) fn profile(&self) -> &'a P {
+        self.profile
+    }
+}
+
+/// A pull-based pipeline stage.
+///
+/// `next` returns `Ok(true)` when `frame` holds the next row and `Ok(false)` at end of input; after
+/// the first `Ok(false)` every call returns `Ok(false)`. After an `Err` the driver stops, so an
+/// operator need not be fused after an error.
+pub trait Operator<P: ProfileSink> {
+    /// Advances to the next row, writing it into `frame`; see the trait doc for the contract.
+    fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError>;
+}
+
+/// Yields exactly one row, leaving the frame as it is: the anchor of a statement with no `MATCH`.
+/// It does no control check of its own; the drivers check control before the first pull.
+#[derive(Debug)]
+pub struct SingleRow {
+    id: OpId,
+    done: bool,
+}
+
+impl SingleRow {
+    pub fn new(id: OpId) -> Self {
+        Self { id, done: false }
+    }
+}
+
+impl<P: ProfileSink> Operator<P> for SingleRow {
+    fn next(&mut self, _frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        if self.done {
+            return Ok(false);
+        }
+        self.done = true;
+        ctx.profile().record_row(self.id);
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Caps, OpId};
+    use std::time::{Duration, Instant};
+
+    use grax_core::{CancellationToken, Deadline, MemoryGovernor};
+
+    use super::{Caps, ExecCtx, OpId, Operator, SingleRow};
+    use crate::error::TraverseError;
+    use crate::frame::Frame;
+    use crate::profile::{CollectProfile, NoProfile};
 
     #[test]
     fn caps_default_is_exact() {
@@ -78,5 +188,105 @@ mod tests {
         assert_eq!(groups, vec![vec![OpId(0), OpId(3)], vec![]]);
         assert_ne!(groups, vec![vec![OpId(0), OpId(4)], vec![]]);
         assert!(OpId(2) < OpId(10));
+    }
+
+    fn expired() -> Deadline {
+        Deadline::at_instant(
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .expect("clock is past 1ms"),
+        )
+    }
+
+    fn control(cancelled: Option<bool>, deadline: Option<Deadline>) -> Result<(), TraverseError> {
+        let gov = MemoryGovernor::new(1 << 20);
+        let mut ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+        if let Some(cancelled) = cancelled {
+            let token = CancellationToken::new();
+            if cancelled {
+                token.cancel();
+            }
+            ctx = ctx.with_cancel(token);
+        }
+        if let Some(deadline) = deadline {
+            ctx = ctx.with_deadline(deadline);
+        }
+        ctx.check_control()
+    }
+
+    #[test]
+    fn check_control_reports_cancel_first() {
+        assert!(control(None, None).is_ok());
+        assert!(control(
+            Some(false),
+            Some(Deadline::after(Duration::from_secs(3600)))
+        )
+        .is_ok());
+        assert!(matches!(
+            control(Some(true), None),
+            Err(TraverseError::Cancelled)
+        ));
+        assert!(matches!(
+            control(None, Some(expired())),
+            Err(TraverseError::DeadlineExceeded)
+        ));
+        assert!(matches!(
+            control(Some(true), Some(expired())),
+            Err(TraverseError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn check_control_observes_a_later_cancel() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let token = CancellationToken::new();
+        let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default()).with_cancel(token.clone());
+        assert!(ctx.check_control().is_ok());
+        token.cancel();
+        assert!(matches!(ctx.check_control(), Err(TraverseError::Cancelled)));
+    }
+
+    #[test]
+    fn builders_and_accessors() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(1);
+        let caps = Caps {
+            max_rows: 9,
+            ..Caps::default()
+        };
+        let mut ctx = ExecCtx::new(&profile, &gov, caps);
+        ctx = ctx.with_cancel(CancellationToken::new());
+        ctx = ctx.with_deadline(Deadline::after(Duration::from_secs(3600)));
+        assert!(std::ptr::eq(ctx.governor, &gov));
+        assert!(std::ptr::eq(ctx.profile(), &profile));
+        assert_eq!(ctx.caps(), caps);
+        assert!(ctx.check_control().is_ok());
+    }
+
+    #[test]
+    fn single_row_yields_once_then_is_fused() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut frame = Frame::new(1, 0);
+        let mut op = SingleRow::new(OpId(1));
+        assert!(matches!(op.next(&mut frame, &ctx), Ok(true)));
+        for _ in 0..3 {
+            assert!(matches!(op.next(&mut frame, &ctx), Ok(false)));
+        }
+        assert_eq!(profile.rows_for(OpId(1)), 1);
+    }
+
+    #[test]
+    fn single_row_needs_no_control_check() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let token = CancellationToken::new();
+        token.cancel();
+        let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default()).with_cancel(token);
+        let mut frame = Frame::new(0, 0);
+        assert!(matches!(
+            SingleRow::new(OpId(0)).next(&mut frame, &ctx),
+            Ok(true)
+        ));
     }
 }

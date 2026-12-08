@@ -1,13 +1,14 @@
-//! Criterion 1a (story W6a-1; piece 1a-i under E1): the producer invariants over every case
-//! `all_cases()` returns, and the Request family's own coverage.
+//! Criterion 1a (story W6a-1; pieces 1a-i and 1a-ii under E1): the producer invariants over every
+//! case `all_cases()` returns, and the Request, Value and Cell families' own coverage.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use grax_core::DatabaseId;
 use grax_wire::fixtures::{all_cases, FixtureCase, FixtureEncoding, FixtureFamily};
 use grax_wire::proto::{self, RunRequest};
 use grax_wire::{
-    decode_request, WireCell, WireExecutionMode, WireFramingPreference, WireQueryHandle,
-    WireRequestedDeadline, WIRE_VERSION,
+    decode_request, from_json, to_json, WireCell, WireError, WireExecutionMode,
+    WireFramingPreference, WireQueryHandle, WireRequestedDeadline, WireValue, WIRE_VERSION,
 };
 use prost::Message;
 
@@ -361,5 +362,168 @@ fn request_cases_decode_to_their_documents() {
             "{}",
             twin.id
         );
+    }
+}
+
+// ---- the Value and Cell families (division §3.3, §3.6) -----------------------------------------
+
+fn family_ids(cases: &[FixtureCase], family: FixtureFamily) -> BTreeSet<&str> {
+    cases
+        .iter()
+        .filter(|c| c.family == family)
+        .map(|c| c.id.as_str())
+        .collect()
+}
+
+/// `<prefix>.<name>` for every name, plus its `.protobuf` twin where the name is twinned.
+fn expected_ids<'a>(prefix: &str, names: impl Iterator<Item = (&'a str, bool)>) -> Vec<String> {
+    names
+        .flat_map(|(name, twinned)| {
+            let twin = twinned.then(|| format!("{prefix}.{name}.protobuf"));
+            [Some(format!("{prefix}.{name}")), twin]
+        })
+        .flatten()
+        .collect()
+}
+
+/// A twin's cell, re-encoded: compared with the same literal as its JSON sibling, not with it.
+fn twin_json(twin: &FixtureCase) -> String {
+    let value = proto::Value::decode(twin.bytes.as_slice()).unwrap_or_else(|e| panic!("{e}"));
+    let cell = proto::value_to_wire_cell(&value).unwrap_or_else(|e| panic!("{}: {e}", twin.id));
+    to_json(&cell).unwrap_or_else(|e| panic!("{}: {e}", twin.id))
+}
+
+#[test]
+fn value_cases_decode_and_refusals_are_rejected() {
+    // (name, JSON, refused by the native model)
+    let table = [
+        ("bool", "true", false),
+        ("float", "1.5", false),
+        ("float_zero", "0.0", false),
+        ("int_max_safe", "9007199254740991", false),
+        ("int_min_safe", "-9007199254740991", false),
+        ("list", r#"[1,"two",null]"#, false),
+        ("map", r#"{"a":{"b":[true]},"k":3}"#, false),
+        ("null", "null", false),
+        ("string", r#""text""#, false),
+        ("refuse_bytes", r#"{"$grax":"bytes","v":"AA=="}"#, true),
+        ("refuse_inf", r#"{"$grax":"f64","v":"inf"}"#, true),
+        ("refuse_neg_zero", r#"{"$grax":"f64","v":"-0"}"#, true),
+        (
+            "refuse_nested_neg_zero",
+            r#"[{"$grax":"f64","v":"-0"}]"#,
+            true,
+        ),
+        (
+            "refuse_reserved_key",
+            r#"{"$grax":"map","v":{"$grax-user":1}}"#,
+            true,
+        ),
+        (
+            "refuse_unsafe_int",
+            r#"{"$grax":"int","v":"9007199254740992"}"#,
+            true,
+        ),
+    ];
+    let cases = all_cases();
+    let expected = expected_ids(
+        "value",
+        table.iter().map(|(name, _, refused)| (*name, !refused)),
+    );
+    assert_eq!(
+        family_ids(&cases, FixtureFamily::Value),
+        expected.iter().map(String::as_str).collect(),
+        "every valid Value case has its twin; refusals are JSON only"
+    );
+    for (name, literal, refused) in table {
+        let json = case(&cases, &format!("value.{name}"));
+        assert_eq!(json.bytes, literal.as_bytes(), "{}", json.id);
+        let cell: WireCell = from_json(literal).unwrap_or_else(|e| panic!("{}: {e}", json.id));
+        assert_eq!(to_json(&cell).as_deref(), Ok(literal), "{}", json.id);
+        let native = from_json::<WireValue>(literal);
+        if refused {
+            assert_eq!(native, Err(WireError::UnsupportedValue), "{}", json.id);
+        } else {
+            let value = native.unwrap_or_else(|e| panic!("{}: {e}", json.id));
+            assert_eq!(to_json(&value).as_deref(), Ok(literal), "{}", json.id);
+            let twin = case(&cases, &format!("value.{name}.protobuf"));
+            assert_eq!(twin_json(&twin), literal, "{}", twin.id);
+        }
+    }
+}
+
+#[test]
+fn cell_cases_decode_through_both_encodings() {
+    // spec/wire-format.md :144, :150, :156, :164, :172, :176, :184, :188, :199, :207, verbatim;
+    // then the minimal path and the database UUID case.
+    let table = [
+        ("bytes", r#"{"$grax":"bytes","v":"AAEC/w=="}"#),
+        (
+            "collect_node",
+            r#"[{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"42","labels":["Person"],"props":{"name":"Ada"}}},{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"43","labels":["Person"],"props":{"name":"Grace"}}}]"#,
+        ),
+        (
+            "database_uuid",
+            r#"{"$grax":"node","v":{"db":"fedcba98765432100123456789abcdef","id":"1","labels":[],"props":{}}}"#,
+        ),
+        (
+            "edge",
+            r#"{"$grax":"edge","v":{"db":"00000000000000000000000000001234","id":"5","type":"KNOWS","src":"42","dst":"43","props":{"since":2026}}}"#,
+        ),
+        ("float_nan", r#"{"$grax":"f64","v":"nan"}"#),
+        ("float_neg_zero", r#"{"$grax":"f64","v":"-0"}"#),
+        ("int_unsafe", r#"{"$grax":"int","v":"9007199254740992"}"#),
+        (
+            "map_escape",
+            r#"{"$grax":"map","v":{"$grax-user":"literal","plain":1}}"#,
+        ),
+        (
+            "node",
+            r#"{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"42","labels":["Person"],"props":{"age":36,"name":"Ada"}}}"#,
+        ),
+        (
+            "path",
+            r#"{"$grax":"path","v":{"db":"00000000000000000000000000001234","nodes":["42","43"],"edges":["5"]}}"#,
+        ),
+        (
+            "path_single_node",
+            r#"{"$grax":"path","v":{"db":"00000000000000000000000000001234","nodes":["42"],"edges":[]}}"#,
+        ),
+        ("str_lookalike", r#""9007199254740992""#),
+    ];
+    let cases = all_cases();
+    let expected = expected_ids("cell", table.iter().map(|(name, _)| (*name, true)));
+    assert_eq!(
+        family_ids(&cases, FixtureFamily::Cell),
+        expected.iter().map(String::as_str).collect(),
+        "every Cell case has its twin"
+    );
+    for (name, literal) in table {
+        let json = case(&cases, &format!("cell.{name}"));
+        assert_eq!(json.bytes, literal.as_bytes(), "{}", json.id);
+        let cell: WireCell = from_json(literal).unwrap_or_else(|e| panic!("{}: {e}", json.id));
+        assert_eq!(to_json(&cell).as_deref(), Ok(literal), "{}", json.id);
+        let twin = case(&cases, &format!("cell.{name}.protobuf"));
+        assert_eq!(twin_json(&twin), literal, "{}", twin.id);
+    }
+}
+
+#[test]
+fn database_uuid_case_carries_all_sixteen_bytes() {
+    let cases = all_cases();
+    let db = 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef_u128;
+    let json = case(&cases, "cell.database_uuid");
+    match from_json::<WireCell>(std::str::from_utf8(&json.bytes).unwrap()) {
+        Ok(WireCell::Node(node)) => assert_eq!(node.db, DatabaseId(db)),
+        other => panic!("{other:?}"),
+    }
+    let twin = case(&cases, "cell.database_uuid.protobuf");
+    // The protobuf `db` is exactly the 16 network-order bytes.
+    match proto::Value::decode(twin.bytes.as_slice()).map(|v| v.kind) {
+        Ok(Some(proto::value::Kind::Node(node))) => {
+            assert_eq!(node.db, db.to_be_bytes().to_vec());
+            assert_eq!(node.db.len(), 16);
+        }
+        other => panic!("{other:?}"),
     }
 }

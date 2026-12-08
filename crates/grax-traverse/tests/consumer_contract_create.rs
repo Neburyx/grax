@@ -16,6 +16,10 @@
 //! frozen and unfrozen inputs, timed and untimed, a reused endpoint, both written arrows and the
 //! refused undirected one over a real write transaction. Not mirrored (A1 does not itemise them):
 //! the resolvers' `Known` arms and the `BoundRelType::Any` refusal.
+//!
+//! Under `control-test`, `control_test` is used as the consumer's `CreateNodeProperty` flows use it
+//! (`phase6b_slice4d.rs:1486-1537`, `:1729-1885`): the armed hook over an `UNWIND` arm and a
+//! per-item sequence arm, one database each, and the injected create failure.
 
 use std::collections::HashMap;
 
@@ -27,6 +31,13 @@ use grax_traverse::{
     CreateEdgeSpec, CreateNodeSpec, Eager, EvalCell, ExecCtx, Frame, NoProfile, OpId, Operator,
     ProfileSink, ProjectFn, SingleRow, Timed, TraverseError, UnwindSource,
 };
+
+#[cfg(feature = "control-test")]
+use grax_core::{CancellationToken, Deadline, ErrorCode};
+#[cfg(feature = "control-test")]
+use grax_storage::TraversalScanProduct;
+#[cfg(feature = "control-test")]
+use grax_traverse::{control_test, Project};
 
 type BoxedOp<'t, P> = Box<dyn Operator<P> + 't>;
 
@@ -557,4 +568,219 @@ fn a_resolver_refusal_arrives_through_map_write_error() {
     );
     drop(read);
     write.rollback();
+}
+
+// ---- `control_test` (gated) ------------------------------------------------------------------
+
+#[cfg(feature = "control-test")]
+fn reopen(authority: &TemporaryCleanupAuthority, owned: Owned) -> Owned {
+    drop(owned);
+    OwnedTemporaryDatabase::create(authority, |p| Database::open(p)).expect("reopen")
+}
+
+/// The consumer's `normalize_state` (`phase6b_slice4d.rs:245-372`), cut to what a `CREATE`
+/// changes: the commit sequence and counts, then each node and its outgoing relationships.
+#[cfg(feature = "control-test")]
+fn state(db: &Database) -> Vec<String> {
+    let counts = (db.commit_seq(), db.node_count(), db.edge_count());
+    let mut out = vec![format!("{counts:?}")];
+    let view = db.snapshot_read().expect("snapshot");
+    for id in view.all_nodes_cursor(None).expect("cursor") {
+        let id = NodeId(id.expect("id"));
+        let node = db.node(id).expect("read").expect("present");
+        out.push(format!("{id:?} {:?} {:?}", node.labels, node.props));
+        for (edge, _, _) in db.out_neighbors(id).expect("out") {
+            let e = db.edge(edge).expect("read").expect("present");
+            out.push(format!("{:?}", (e.src, e.dst, e.ty, e.props)));
+        }
+    }
+    out
+}
+
+#[cfg(feature = "control-test")]
+#[derive(Clone, Copy, Debug)]
+enum ControlTrip {
+    Cancel,
+    Deadline,
+    Both,
+}
+
+/// One arm of `phase6b_slice4d.rs` over `db`'s `[1, 2]` in one write transaction: `UNWIND $rows
+/// AS r CREATE (:Out {value: r})` (`:646-787`), or per item `WITH $item AS r CREATE ..`
+/// (`sequence`, `:926-1074`, each success followed by `on_mutation()`, `:1042`). Commits on
+/// success, rolls back on error; the terminal, the statements attempted and the nodes staged.
+#[cfg(feature = "control-test")]
+fn run_arm(
+    db: &Database,
+    sequence: bool,
+    ctx: &ExecCtx<'_, CollectProfile>,
+) -> (Result<(), TraverseError>, usize, u64) {
+    let write = db.begin_write().expect("write");
+    let read = write.local_read();
+    let statements: Vec<HashMap<String, Value>> = if sequence {
+        let item = |i| HashMap::from([("item".to_string(), Value::Int(i))]);
+        vec![item(1), item(2)]
+    } else {
+        vec![rows_param(&[1, 2])]
+    };
+    let (mut terminal, mut attempted) = (Ok(()), 0);
+    for params in &statements {
+        attempted += 1;
+        let input: BoxedOp<'_, CollectProfile> = if sequence {
+            let item: ProjectFn<'_> = Box::new(|_| Ok(EvalCell::Value(params["item"].clone())));
+            let unit = Box::new(SingleRow::new(OpId(0)));
+            Box::new(Project::new(OpId(0), unit, vec![(0, item)]))
+        } else {
+            let source = UnwindSource::Parameter("rows".into());
+            Box::new(ApplyUnwind::new(OpId(0), None, source, params, 0))
+        };
+        let mut compiler = Compiler::new(&write, &read, false);
+        let op = compiler.compile_plan(PhysicalPlan::Scan(input), &create_out());
+        terminal = drive(op.expect("compiles"), ctx, 2).map(|_| ());
+        if terminal.is_err() {
+            break;
+        }
+        if sequence {
+            control_test::on_mutation();
+        }
+    }
+    let staged = read.node_count().expect("count");
+    drop(read);
+    if terminal.is_ok() {
+        write.commit().expect("commit");
+    } else {
+        write.rollback();
+    }
+    (terminal, attempted, staged)
+}
+
+/// `phase6b_slice4d.rs:1778-1817`; also the nodes staged when the trip stopped the arm.
+#[cfg(feature = "control-test")]
+fn run_armed_control(
+    db: &Database,
+    sequence: bool,
+    trip: ControlTrip,
+) -> (Result<(), TraverseError>, usize, u64) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let _reset = control_test::ResetGuard::new();
+    let checkpoints = Rc::new(Cell::new(0usize));
+    let observed = Rc::clone(&checkpoints);
+    let token = CancellationToken::new();
+    let armed_token = token.clone();
+    control_test::set_on_mutation(Some(Box::new(move || {
+        let next = observed.get() + 1;
+        observed.set(next);
+        if next == 1 {
+            if matches!(trip, ControlTrip::Cancel | ControlTrip::Both) {
+                armed_token.cancel();
+            }
+            if matches!(trip, ControlTrip::Deadline | ControlTrip::Both) {
+                control_test::set_deadline_forced(true);
+            }
+        }
+    })));
+    let deadline = matches!(trip, ControlTrip::Deadline | ControlTrip::Both)
+        .then(|| Deadline::after(std::time::Duration::from_secs(3600)));
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(8);
+    let mut ctx = ExecCtx::new(&profile, &gov, Caps::default());
+    if matches!(trip, ControlTrip::Cancel | ControlTrip::Both) {
+        ctx = ctx.with_cancel(token.clone());
+    }
+    if let Some(deadline) = deadline {
+        ctx = ctx.with_deadline(deadline);
+    }
+    let (terminal, attempted, staged) = run_arm(db, sequence, &ctx);
+    assert_eq!(attempted, 1, "the first statement stops");
+    assert_eq!(gov.in_use(), 0);
+    (terminal, checkpoints.get(), staged)
+}
+
+/// `phase6b_slice4d.rs:1819-1885`, the `CreateNodeProperty` consumer: one database per arm.
+#[cfg(feature = "control-test")]
+#[test]
+fn controlled_terminals_and_cancel_first_precedence_match() {
+    let gov = MemoryGovernor::new(1 << 20);
+    let far = Deadline::after(std::time::Duration::from_secs(3600));
+    let later = ExecCtx::new(&NoProfile, &gov, Caps::default()).with_deadline(far);
+    for trip in [
+        ControlTrip::Cancel,
+        ControlTrip::Deadline,
+        ControlTrip::Both,
+    ] {
+        let tag = format!("create-control-{trip:?}");
+        let (unwind_authority, unwind_owned, _) = seeded(&format!("{tag}-unwind"));
+        let (sequence_authority, sequence_owned, _) = seeded(&format!("{tag}-sequence"));
+        let unwind_baseline = state(unwind_owned.handle());
+        let sequence_baseline = state(sequence_owned.handle());
+        assert_eq!(unwind_baseline, sequence_baseline);
+        let (unwind, unwind_checkpoints, unwind_staged) =
+            run_armed_control(unwind_owned.handle(), false, trip);
+        let (sequence, sequence_checkpoints, sequence_staged) =
+            run_armed_control(sequence_owned.handle(), true, trip);
+        assert!(later.check_control().is_ok(), "the guard reset the seam");
+        assert_eq!(unwind_checkpoints, 1, "{trip:?}");
+        assert_eq!(sequence_checkpoints, 1, "{trip:?}");
+        // F6: the unwind arm trips on `ApplyUnwind`'s checkpoint, the sequence arm on `Create`'s,
+        // so neither stages a node.
+        assert_eq!((unwind_staged, sequence_staged), (3, 3), "{trip:?}");
+        let expected = if matches!(trip, ControlTrip::Deadline) {
+            ErrorCode::DeadlineExceeded
+        } else {
+            ErrorCode::Cancelled
+        };
+        assert_eq!(unwind.map_err(|e| e.code()), Err(expected));
+        assert_eq!(sequence.map_err(|e| e.code()), Err(expected));
+        assert_eq!(state(unwind_owned.handle()), unwind_baseline);
+        assert_eq!(state(sequence_owned.handle()), sequence_baseline);
+        let unwind_owned = reopen(&unwind_authority, unwind_owned);
+        let sequence_owned = reopen(&sequence_authority, sequence_owned);
+        assert_eq!(state(unwind_owned.handle()), unwind_baseline);
+        assert_eq!(state(sequence_owned.handle()), sequence_baseline);
+    }
+}
+
+/// `phase6b_slice4d.rs:1729-1751` over `:1486-1537`: item one's `CREATE` succeeds, item two's is
+/// staged and then fails with a `TypeError`; both arms roll back to the baseline, which reopens.
+/// Disarmed, both arms commit the same state.
+#[cfg(feature = "control-test")]
+#[test]
+fn an_injected_create_failure_rolls_back_both_arms() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let _reset = control_test::ResetGuard::new();
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(8);
+    let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+    let mut committed = Vec::new();
+    for sequence in [false, true] {
+        let tag = format!("create-staged-failure-{sequence}");
+        let (authority, owned, _) = seeded(&tag);
+        let baseline = state(owned.handle());
+        assert_eq!(baseline.len(), 1 + 3 + 1, "counts, three nodes, one edge");
+        control_test::set_create_failure_after_successes(Some(1));
+        let (terminal, attempted, staged) = run_arm(owned.handle(), sequence, &ctx);
+        control_test::set_create_failure_after_successes(None);
+        assert_eq!(terminal.map_err(|e| e.code()), Err(ErrorCode::TypeError));
+        // F7: one countdown across both items' `Create`s.
+        assert_eq!(attempted, if sequence { 2 } else { 1 });
+        assert_eq!(staged, 3 + 2, "item two was staged before it failed");
+        assert_eq!(state(owned.handle()), baseline);
+        let owned = reopen(&authority, owned);
+        assert_eq!(state(owned.handle()), baseline);
+        let calls = Rc::new(Cell::new(0usize));
+        let seen = Rc::clone(&calls);
+        control_test::set_on_mutation(Some(Box::new(move || seen.set(seen.get() + 1))));
+        let (terminal, _, _) = run_arm(owned.handle(), sequence, &ctx);
+        assert!(terminal.is_ok(), "disarmed, the same statement commits");
+        // Unwind: a checkpoint per row and per node staged (2 + 2). Sequence: per item, the
+        // node's checkpoint and the `on_mutation()` after its success (2 × (1 + 1)).
+        assert_eq!(calls.get(), 4, "hook calls");
+        committed.push(state(owned.handle()));
+    }
+    assert_eq!(committed[0], committed[1], "the arms commit the same state");
+    assert_eq!(committed[0].len(), 1 + 5 + 1);
 }

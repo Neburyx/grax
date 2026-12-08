@@ -57,8 +57,9 @@ struct Walk<S> {
 ///
 /// The cap on `max` is checked on the first poll, before the input is pulled. The walk holds one
 /// stream per expanded path node, and its stack is charged to `MemoryOwner::Query` from the first
-/// poll. After the input ends, or after any error, the operator holds nothing and returns
-/// `Ok(false)` (crate rule R-F).
+/// poll. Control is checked before every step of the walk (not before a zero-hop row). After the
+/// input ends, or after any error, the operator holds nothing and returns `Ok(false)` (crate rule
+/// R-F).
 pub struct VarLengthExpand<'t, P, T: Topology + ?Sized> {
     id: OpId,
     input: Option<Box<dyn Operator<P> + 't>>,
@@ -211,6 +212,9 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for VarLengthExpand<'_, P
                 }
                 continue;
             };
+            if let Err(e) = ctx.check_control() {
+                return Err(self.fuse(frame, e));
+            }
             if walk.streams.len() < walk.nodes.len() {
                 if walk.edges.len() == self.max {
                     backtrack(walk, frame);

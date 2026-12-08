@@ -1,12 +1,15 @@
-//! `VarLengthExpand` DFS core with `VarTarget::Any` (V3 division 3a-i). Integration-level because
-//! the local-read case (F1) and the fake topologies belong outside `src/`.
+//! `VarLengthExpand` DFS core with `VarTarget::Any` and control in the DFS (V3 division 3a-i,
+//! 3a-ii). Integration-level because the local-read case (F1) and the fake topologies belong outside
+//! `src/`.
 
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use grax_core::{
-    Direction, EdgeId, EdgeRef, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId,
+    CancellationToken, Deadline, Direction, EdgeId, EdgeRef, MemoryGovernor, MemoryOwner, NodeId,
+    PropMap, RelTypeId,
 };
 use grax_storage::Database;
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
@@ -603,6 +606,230 @@ fn topology_and_slot_errors_surface_and_fuse() {
     ));
     assert!(matches!(op.next(&mut frame, &ctx), Ok(false)));
     assert_eq!(gov.in_use_by(MemoryOwner::Query), 0);
+}
+
+/// `neighbors(n)` yields `adj[n]` as `(edge, other)` pairs; opening `trip`'s stream cancels `token`.
+struct Scripted {
+    adj: Vec<Vec<(u64, u64)>>,
+    trip: NodeId,
+    token: CancellationToken,
+}
+
+impl Topology for Scripted {
+    type Neighbors<'read> = Neighbors<'read>;
+
+    fn neighbors(
+        &self,
+        n: NodeId,
+        _: Direction,
+        _: Option<RelTypeId>,
+    ) -> Result<Neighbors<'_>, TopologyError> {
+        if n == self.trip {
+            self.token.cancel();
+        }
+        let rel = |&(edge, other): &(u64, u64)| {
+            Ok(EdgeRef {
+                edge: EdgeId(edge),
+                other: NodeId(other),
+                ty: RelTypeId(0),
+                dir: Direction::Outgoing,
+            })
+        };
+        Ok(Neighbors::owned(
+            self.adj[n.0 as usize].iter().map(rel).collect(),
+        ))
+    }
+
+    fn degree(&self, _: NodeId, _: Direction, _: Option<RelTypeId>) -> Result<u64, TopologyError> {
+        Ok(0)
+    }
+
+    fn edges_between(
+        &self,
+        _: NodeId,
+        _: NodeId,
+        _: Direction,
+        _: Option<RelTypeId>,
+    ) -> Result<Neighbors<'_>, TopologyError> {
+        Ok(Neighbors::owned(Vec::new()))
+    }
+}
+
+fn expired() -> Deadline {
+    Deadline::at_instant(
+        Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("clock is past 1ms"),
+    )
+}
+
+fn edges_of(frame: &Frame) -> Vec<EdgeId> {
+    path_of(frame, 1).1
+}
+
+/// After a control error: nothing held, the operator fused, and the same frame walks `topo` from 0
+/// again under a fresh context, starting with `first` (the failed walk's edges left the trail).
+fn assert_released<T: Topology + ?Sized>(
+    op: &mut dyn Operator<CollectProfile>,
+    frame: &mut Frame,
+    ctx: &ExecCtx<'_, CollectProfile>,
+    topo: &T,
+    max: usize,
+    first: &[EdgeId],
+) {
+    assert_eq!(
+        ctx.governor.in_use_by(MemoryOwner::Query),
+        0,
+        "stack released"
+    );
+    assert_eq!(live(), 0, "streams dropped");
+    assert!(matches!(op.next(frame, ctx), Ok(false)), "fused");
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(2);
+    let fresh = ExecCtx::new(&profile, &gov, Caps::default());
+    let mut again = var(seed(vec![NodeId(0)]), topo, 0, 1, OUT, None, 1, max);
+    assert!(again.next(frame, &fresh).expect("row"));
+    assert_eq!(edges_of(frame), first, "the trail was popped");
+}
+
+#[test]
+fn control_is_checked_after_the_first_poll_sequence() {
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(2);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(cancelled.clone());
+    let chain = Chain::new(3);
+    let mut frame = Frame::new(3, 8);
+    for (min, max, expected) in [
+        (1, 65, Some(TraverseError::Cap("max_path_len"))),
+        (3, 2, None),
+    ] {
+        let pulls = Rc::default();
+        let mut op = var(
+            counting(vec![NodeId(0)], &pulls),
+            &chain,
+            0,
+            1,
+            OUT,
+            None,
+            min,
+            max,
+        );
+        match (op.next(&mut frame, &ctx), expected) {
+            (Err(e), Some(want)) => assert_eq!(e.to_string(), want.to_string()),
+            (Ok(false), None) => {}
+            (other, want) => panic!("{min}..{max}: got {other:?}, want {want:?}"),
+        }
+        assert_eq!(pulls.get(), 0, "{min}..{max}: decided before the input");
+        assert_eq!(gov.in_use_by(MemoryOwner::Query), 0);
+    }
+
+    let deadline = ExecCtx::new(&profile, &gov, Caps::default()).with_deadline(expired());
+    let both = ExecCtx::new(&profile, &gov, Caps::default())
+        .with_cancel(cancelled)
+        .with_deadline(expired());
+    for (ctx, want) in [
+        (&ctx, "Cancelled"),
+        (&deadline, "DeadlineExceeded"),
+        (&both, "Cancelled"),
+    ] {
+        let pulls = Rc::default();
+        let mut op = var(
+            counting(vec![NodeId(0)], &pulls),
+            &chain,
+            0,
+            1,
+            OUT,
+            None,
+            1,
+            3,
+        );
+        let err = op.next(&mut frame, ctx).expect_err("the first step fails");
+        assert_eq!(format!("{err:?}"), want);
+        assert_eq!(pulls.get(), 1, "the root was pulled");
+        assert!(chain.calls.borrow().is_empty(), "before any stream opens");
+        assert_eq!(gov.in_use_by(MemoryOwner::Query), 0);
+        assert_eq!(live(), 0);
+        assert!(matches!(op.next(&mut frame, ctx), Ok(false)), "fused");
+        assert_eq!(pulls.get(), 1, "the input was dropped");
+    }
+}
+
+#[test]
+fn a_pre_cancelled_zero_hop_row_comes_first() {
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(2);
+    let token = CancellationToken::new();
+    token.cancel();
+    let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token);
+    let chain = Chain::new(3);
+    let mut frame = Frame::new(3, 8);
+    let mut op = var(seed(vec![NodeId(0)]), &chain, 0, 1, OUT, None, 0, 2);
+    assert!(op.next(&mut frame, &ctx).expect("the zero-hop row"));
+    assert_eq!(path_of(&frame, 1), (vec![NodeId(0)], vec![]));
+    assert!(matches!(
+        op.next(&mut frame, &ctx),
+        Err(TraverseError::Cancelled)
+    ));
+    assert!(chain.calls.borrow().is_empty(), "no step was taken");
+    assert_eq!(gov.in_use_by(MemoryOwner::Query), 0);
+    assert_eq!(live(), 0);
+    assert!(matches!(op.next(&mut frame, &ctx), Ok(false)), "fused");
+}
+
+#[test]
+fn a_cancel_between_rows_stops_the_walk() {
+    let token = CancellationToken::new();
+    let topo = Scripted {
+        adj: vec![vec![(0, 1), (1, 2)], vec![], vec![]],
+        trip: NodeId(99),
+        token: token.clone(),
+    };
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(2);
+    let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token.clone());
+    let mut frame = Frame::new(3, 8);
+    let mut op = var(seed(vec![NodeId(0)]), &topo, 0, 1, OUT, None, 1, 1);
+    assert!(op.next(&mut frame, &ctx).expect("row"));
+    assert_eq!(edges_of(&frame), [EdgeId(0)]);
+    token.cancel();
+    // The next step is the leaf-at-`max` backtrack, before `e1` is reached.
+    assert!(matches!(
+        op.next(&mut frame, &ctx),
+        Err(TraverseError::Cancelled)
+    ));
+    assert_released(op.as_mut(), &mut frame, &ctx, &topo, 1, &[EdgeId(0)]);
+}
+
+#[test]
+fn a_cancel_inside_a_step_is_seen_at_the_next_step() {
+    // Node 1's stream trips the token when it opens; the step that opened it then either skips the
+    // path's own `e0` or finds node 1 empty and backtracks, and the next step must see the cancel.
+    for (adj, work) in [
+        (vec![vec![(0, 1)], vec![(0, 0), (1, 2)], vec![]], 2),
+        (vec![vec![(0, 1), (1, 2)], vec![], vec![]], 1),
+    ] {
+        let token = CancellationToken::new();
+        let topo = Scripted {
+            adj,
+            trip: NodeId(1),
+            token: token.clone(),
+        };
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token);
+        let mut frame = Frame::new(3, 8);
+        let mut op = var(seed(vec![NodeId(0)]), &topo, 0, 1, OUT, None, 1, 2);
+        assert!(op.next(&mut frame, &ctx).expect("row"));
+        assert_eq!(edges_of(&frame), [EdgeId(0)]);
+        assert!(matches!(
+            op.next(&mut frame, &ctx),
+            Err(TraverseError::Cancelled)
+        ));
+        assert_eq!(profile.work_for(OpId(1)), work, "a skipped entry is work");
+        assert_released(op.as_mut(), &mut frame, &ctx, &topo, 2, &[EdgeId(0)]);
+    }
 }
 
 #[cfg(feature = "control-test")]

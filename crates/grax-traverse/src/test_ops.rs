@@ -186,8 +186,13 @@ pub(crate) fn assert_panicked_with<T: std::fmt::Debug>(
 /// The `Query` refusal of a `requested` growth under `cap` with `cap + 1 - requested` in use, i.e.
 /// one byte short.
 pub(crate) fn refused(requested: usize, cap: usize) -> TraverseError {
+    refused_by(MemoryOwner::Query, requested, cap)
+}
+
+/// As [`refused`], for `owner`.
+pub(crate) fn refused_by(owner: MemoryOwner, requested: usize, cap: usize) -> TraverseError {
     TraverseError::Resource(ResourceLimit {
-        owner: MemoryOwner::Query,
+        owner,
         requested,
         in_use: cap + 1 - requested,
         cap,

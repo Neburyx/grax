@@ -15,6 +15,7 @@
 
 mod cell;
 mod cursor;
+mod eager;
 mod error;
 mod exec;
 mod frame;
@@ -28,6 +29,7 @@ mod test_ops;
 mod timed;
 
 pub use cell::{EvalCell, ResultRow};
+pub use eager::Eager;
 pub use error::{map_write_error, TraverseError};
 pub use exec::{Caps, ExecCtx, OpId, Operator, SingleRow};
 pub use frame::Frame;

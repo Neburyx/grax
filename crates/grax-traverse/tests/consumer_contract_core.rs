@@ -62,6 +62,7 @@ const V2_ITEMS: &[&str] = &[
     "preflight_rows_extra_bytes_product",
     "hydrate_reserved_rows_product",
     "MaterializeResults",
+    "Eager",
 ];
 
 // ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------

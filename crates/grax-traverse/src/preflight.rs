@@ -24,7 +24,7 @@ pub(crate) const MAX_RESULT_NESTING_DEPTH: usize = 64;
 
 /// The depth of a child of a cell at `depth`, taken before each child is visited, so an empty
 /// container at the bound is accepted (as in `grax-wire`).
-fn deeper(depth: usize) -> Result<usize, TraverseError> {
+pub(crate) fn deeper(depth: usize) -> Result<usize, TraverseError> {
     if depth < MAX_RESULT_NESTING_DEPTH {
         Ok(depth + 1)
     } else {
@@ -106,7 +106,7 @@ pub(crate) fn cell_extra_bytes<R: QueryReadProduct>(
 }
 
 /// Checks a stored or runtime `Value` against the nesting bound, continuing from `depth`.
-fn value_depth(value: &Value, depth: usize) -> Result<(), TraverseError> {
+pub(crate) fn value_depth(value: &Value, depth: usize) -> Result<(), TraverseError> {
     match value {
         Value::List(items) => items
             .iter()

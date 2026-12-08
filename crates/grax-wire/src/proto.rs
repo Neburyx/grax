@@ -5,6 +5,7 @@
 //! would emit; `tests/proto_tags.rs` proves every tag against the `.proto`.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 
 use grax_core::{DatabaseId, EdgeId, NodeId};
 
@@ -1225,6 +1226,22 @@ pub fn plan_document_to_wire(plan: &PlanDocument) -> Result<WirePlanDocument, Wi
 /// terminal of its own, so it becomes `WriteResult` like `Write`, with `rows_returned` copied from
 /// the held stats, never recounted (U-46).
 pub fn wire_body_to_terminal_row_batch(body: &WireResponseBody) -> RowBatch {
+    match body_row_batch::<Infallible>(
+        body,
+        |cell| Ok(wire_cell_to_value(cell)),
+        |plan| Ok(wire_plan_to_proto(plan)),
+    ) {
+        Ok(batch) => batch,
+        Err(never) => match never {},
+    }
+}
+
+/// The body converter shared by the unchecked and checked variants, so their arms cannot drift.
+fn body_row_batch<E>(
+    body: &WireResponseBody,
+    cell: impl Fn(&WireCell) -> Result<Value, E>,
+    plan: impl Fn(&WirePlanDocument) -> Result<PlanDocument, E>,
+) -> Result<RowBatch, E> {
     let body = match body {
         WireResponseBody::Rows {
             columns,
@@ -1239,10 +1256,12 @@ pub fn wire_body_to_terminal_row_batch(body: &WireResponseBody) -> RowBatch {
             columns: columns.clone(),
             rows: rows
                 .iter()
-                .map(|row| Row {
-                    values: row.iter().map(wire_cell_to_value).collect(),
+                .map(|row| {
+                    Ok(Row {
+                        values: row.iter().map(&cell).collect::<Result<_, E>>()?,
+                    })
                 })
-                .collect(),
+                .collect::<Result<_, E>>()?,
             rows_returned: stats.rows_returned,
         }),
         WireResponseBody::Ddl {
@@ -1256,14 +1275,14 @@ pub fn wire_body_to_terminal_row_batch(body: &WireResponseBody) -> RowBatch {
             generation: *generation,
             state: wire_job_state_to_proto(*state) as i32,
         }),
-        WireResponseBody::Plan { plan } => row_batch::Body::Plan(wire_plan_to_proto(plan)),
+        WireResponseBody::Plan { plan: held } => row_batch::Body::Plan(plan(held)?),
         WireResponseBody::Committed => row_batch::Body::Committed(Committed {}),
     };
-    RowBatch {
+    Ok(RowBatch {
         format_version: WireVersion::CURRENT.0,
         handle: None,
         body: Some(body),
-    }
+    })
 }
 
 /// Wildcard-free, so a new wire reason fails to compile here.
@@ -1364,4 +1383,70 @@ fn wire_plan_node_to_proto(node: &WirePlanNode) -> PlanNode {
             time_coarse: profile.time_coarse.clone(),
         }),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checked and bounded helpers (response direction)
+// ---------------------------------------------------------------------------------------------
+
+/// A response cell: `validate()` (depth 64, path arity; it also bounds the later recursion), then
+/// the conversion, then protobuf size over `MAX_VALUE_BYTES` is `ResponseBufferOverflow` (spec
+/// :789). Raw bytes count unexpanded. Cells past the protobuf decodable depth but within 64 are
+/// accepted (U-44, owner decision "Keep 64, log for later").
+pub fn wire_cell_to_checked_value(cell: &WireCell) -> Result<Value, WireError> {
+    cell.validate()?;
+    let value = wire_cell_to_value(cell);
+    if prost::Message::encoded_len(&value) > MAX_VALUE_BYTES {
+        return Err(WireError::ResponseBufferOverflow);
+    }
+    Ok(value)
+}
+
+/// The encoded length of the commit-truthful fallback batch as sent: stamped, `Committed`, and
+/// carrying the echoed query handle (every canonical handle is 22 characters), so a cap equal to
+/// it still delivers the fallback (F4).
+pub fn committed_row_batch_encoded_len() -> usize {
+    row_batch_encoded_len(&RowBatch {
+        format_version: WireVersion::CURRENT.0,
+        handle: Some(wire_query_handle_to_proto(&WireQueryHandle::from_bytes(
+            [0; 16],
+        ))),
+        body: Some(row_batch::Body::Committed(Committed {})),
+    })
+}
+
+/// The exact encoded length of a `RowBatch`.
+pub fn row_batch_encoded_len(batch: &RowBatch) -> usize {
+    prost::Message::encoded_len(batch)
+}
+
+/// The exact encoded length of any protobuf message.
+pub fn message_encoded_len<M: prost::Message>(message: &M) -> usize {
+    message.encoded_len()
+}
+
+/// A plan for a response: `validate()` first, so an over-deep plan is `NestingTooDeep` and the
+/// conversion's recursion is bounded.
+pub fn wire_plan_document_to_proto_checked(
+    plan: &WirePlanDocument,
+) -> Result<PlanDocument, WireError> {
+    plan.validate()?;
+    Ok(wire_plan_to_proto(plan))
+}
+
+/// [`wire_body_to_terminal_row_batch`] with every cell checked by [`wire_cell_to_checked_value`]
+/// and the plan by [`wire_plan_document_to_proto_checked`].
+pub fn wire_body_to_terminal_row_batch_checked(
+    body: &WireResponseBody,
+) -> Result<RowBatch, WireError> {
+    body_row_batch(
+        body,
+        wire_cell_to_checked_value,
+        wire_plan_document_to_proto_checked,
+    )
+}
+
+/// The `tonic::Status` details payload.
+pub fn encode_error_detail(detail: &ErrorDetail) -> Vec<u8> {
+    prost::Message::encode_to_vec(detail)
 }

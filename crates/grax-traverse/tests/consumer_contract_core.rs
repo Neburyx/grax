@@ -49,6 +49,10 @@ const V1_ITEMS: [&str; 17] = [
     "SingleRow",
 ];
 
+/// The V2 root names landed so far (V2 division §3.9). Each V2 item story adds exactly the names it
+/// root-exports; all twelve after V2-8.
+const V2_ITEMS: &[&str] = &["AllNodesScan", "NodesByIds"];
+
 // ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------
 
 /// The consumer's `ExecError`, cut to the `Traverse` arm and one non-source arm. `thiserror` is a
@@ -832,19 +836,51 @@ fn mirror_imports(file: &syn::File) -> BTreeSet<String> {
     out
 }
 
+/// Every `tests/consumer_contract_*.rs`, parsed.
+fn mirror_files() -> Vec<syn::File> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("failed to list `{}`: {e}", dir.display()))
+        .map(|entry| {
+            entry
+                .expect("directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("consumer_contract_") && name.ends_with(".rs"))
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .map(|name| crate_file(&format!("tests/{name}")))
+        .collect()
+}
+
+/// The exports no mirror file imports: the union of every file's imports covers an export.
+fn unmirrored(exports: &BTreeSet<String>, mirrors: &[syn::File]) -> Vec<String> {
+    let imported: BTreeSet<String> = mirrors.iter().flat_map(mirror_imports).collect();
+    exports.difference(&imported).cloned().collect()
+}
+
 #[test]
 fn every_root_export_is_mirrored() {
     let exports = root_exports(&crate_file("src/lib.rs"));
-    let imports = mirror_imports(&crate_file("tests/consumer_contract_core.rs"));
-    let unmirrored: Vec<_> = exports.difference(&imports).collect();
+    let mirrors = mirror_files();
+    assert!(mirrors.len() >= 2, "the core and read mirrors are found");
+    let missing = unmirrored(&exports, &mirrors);
     assert!(
-        unmirrored.is_empty(),
-        "root exports without a mirror: {unmirrored:?}"
+        missing.is_empty(),
+        "root exports without a mirror: {missing:?}"
     );
-    let expected: BTreeSet<String> = V1_ITEMS.iter().map(|s| s.to_string()).collect();
+    let expected: BTreeSet<String> = V1_ITEMS
+        .iter()
+        .chain(V2_ITEMS)
+        .map(|s| s.to_string())
+        .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface"
+        "the crate root is exactly the §1a surface plus the V2 names landed so far"
     );
 }
 
@@ -862,4 +898,15 @@ fn the_guard_sees_items_renames_and_skips_gated_code() {
         .expect("the planted mirror parses");
     let names: Vec<_> = mirror_imports(&mirror).into_iter().collect();
     assert_eq!(names, ["B", "C"]);
+
+    let exports: BTreeSet<String> = ["First", "Second", "Neither"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let mirrors = [
+        syn::parse_file("use grax_traverse::First;\n").expect("first mirror parses"),
+        syn::parse_file("use grax_traverse::{Second};\nuse elsewhere::Neither;\n")
+            .expect("second mirror parses"),
+    ];
+    assert_eq!(unmirrored(&exports, &mirrors), ["Neither"]);
 }

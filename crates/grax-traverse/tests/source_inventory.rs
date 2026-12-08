@@ -31,9 +31,18 @@ const FORBIDDEN: [&str; 7] = [
     "grax",
 ];
 
-/// J-7's V1 seed list. V2's division fixes the full list from the consumed trait definitions and
-/// never narrows it (round-3 ruling 2).
-const J7_METHODS: [&str; 2] = ["neighbors", "edges_between"];
+/// J-7's list: every cursor- or stream-returning method of the consumed read traits (V2 division
+/// §3.2, from `IndexReadProduct`, `TopologyReadProduct`, `TraversalScanProduct` and `Topology`).
+/// `pair` returns an owned `Vec` and is excluded. Later divisions may only add (round-3 ruling 2).
+const J7_METHODS: [&str; 7] = [
+    "label_cursor",
+    "prop_index_cursor",
+    "out_cursor",
+    "in_cursor",
+    "all_nodes_cursor",
+    "neighbors",
+    "edges_between",
+];
 
 /// The one module allowed to open cursors directly: it holds the counted helper (from V2).
 const CURSOR_MODULE: &str = "cursor.rs";
@@ -630,23 +639,40 @@ fn local_read_calls(src: &Path) -> Vec<String> {
         .collect()
 }
 
-struct MethodCalls<'a> {
+struct CursorCalls<'a> {
     methods: &'a [&'a str],
     found: Vec<String>,
 }
 
-impl<'ast> Visit<'ast> for MethodCalls<'_> {
-    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        let name = unraw(&call.method.to_string());
+impl CursorCalls<'_> {
+    fn check(&mut self, ident: &syn::Ident) {
+        let name = unraw(&ident.to_string());
         if self.methods.contains(&name.as_str()) {
             self.found.push(name);
         }
-        syn::visit::visit_expr_method_call(self, call);
     }
 }
 
-/// `(file, method)` for every call to a method on `methods` in a `.rs` file under `src`, except in
-/// the top-level cursor module.
+impl<'ast> Visit<'ast> for CursorCalls<'_> {
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.check(&call.method);
+        syn::visit::visit_expr_method_call(self, call);
+    }
+
+    /// Path forms, called or used as a value: `Trait::method`, `T::method`, `<R as Trait>::method`.
+    /// A single-segment path is a free function, not a trait method.
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        if path.qself.is_some() || path.path.segments.len() >= 2 {
+            if let Some(last) = path.path.segments.last() {
+                self.check(&last.ident);
+            }
+        }
+        syn::visit::visit_expr_path(self, path);
+    }
+}
+
+/// `(file, method)` for every method-call or path-form use of a method on `methods` in a `.rs` file
+/// under `src`, except in the top-level cursor module.
 fn uncounted_cursor_calls(src: &Path, methods: &[&str]) -> Vec<(String, String)> {
     let mut hits = Vec::new();
     for file in collect_rs_files(src) {
@@ -658,7 +684,7 @@ fn uncounted_cursor_calls(src: &Path, methods: &[&str]) -> Vec<(String, String)>
             .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", file.display()));
         let parsed = syn::parse_file(&text)
             .unwrap_or_else(|e| panic!("failed to parse `{}`: {e}", file.display()));
-        let mut calls = MethodCalls {
+        let mut calls = CursorCalls {
             methods,
             found: Vec::new(),
         };
@@ -904,23 +930,51 @@ fn j6_self_test() {
     assert_eq!(local_read_calls(&tree.0), ["ops/write.rs"]);
 }
 
+/// Positive control: the real walk reaches the scan module, and the exempt cursor module holds
+/// exactly the one list-method call J-7 lets through.
+#[test]
+fn j7_positive_control() {
+    let src = crate_root().join("src");
+    let files: Vec<String> = collect_rs_files(&src)
+        .iter()
+        .map(|f| relative(&src, f))
+        .collect();
+    assert!(files.iter().any(|f| f == "scan.rs"), "walked: {files:?}");
+    let mut calls = CursorCalls {
+        methods: &J7_METHODS,
+        found: Vec::new(),
+    };
+    calls.visit_file(&parse_src(CURSOR_MODULE));
+    assert_eq!(calls.found, ["all_nodes_cursor"]);
+}
+
 #[test]
 fn j7_self_test() {
-    let call = "pub fn f(topo: &T, n: u64) { let _ = topo.neighbors(n); }\n";
+    let method_call = "pub fn f(t: &T) { let _ = t.label_cursor(1, None); }\n";
+    let path_call = "pub fn f(r: &R) { let _ = QueryReadProduct::all_nodes_cursor(r, None); }\n";
+    let qself_call =
+        "mod m { fn g(r: &R) { let _ = <R as IndexReadProduct>::prop_index_cursor(r, a, b, None); } }\n";
+    let path_value = "pub fn f(ns: I) { let _ = ns.map(T::neighbors); }\n";
+    let all = [method_call, path_call, qself_call, path_value].concat();
+
     let tree = TempTree::new("cursor-calls");
-    tree.write("lib.rs", "pub fn free(n: u64) { neighbors(n); }\n");
-    tree.write(CURSOR_MODULE, call);
-    assert!(uncounted_cursor_calls(&tree.0, &J7_METHODS).is_empty());
-    tree.write("scan.rs", call);
-    tree.write(
-        "ops/expand.rs",
-        "mod inner { fn g(t: &T) { t.edges_between(1, 2); } }\n",
+    tree.write("lib.rs", "pub fn free() { edges_between(1, 2); }\n");
+    tree.write(CURSOR_MODULE, &all);
+    assert!(
+        uncounted_cursor_calls(&tree.0, &J7_METHODS).is_empty(),
+        "the cursor module and single-segment free calls are not hits"
     );
+    tree.write("a_method.rs", method_call);
+    tree.write("b_path.rs", path_call);
+    tree.write("ops/c_qself.rs", qself_call);
+    tree.write("ops/d_value.rs", path_value);
     assert_eq!(
         uncounted_cursor_calls(&tree.0, &J7_METHODS),
         [
-            ("ops/expand.rs".to_owned(), "edges_between".to_owned()),
-            ("scan.rs".to_owned(), "neighbors".to_owned()),
+            ("a_method.rs".to_owned(), "label_cursor".to_owned()),
+            ("b_path.rs".to_owned(), "all_nodes_cursor".to_owned()),
+            ("ops/c_qself.rs".to_owned(), "prop_index_cursor".to_owned()),
+            ("ops/d_value.rs".to_owned(), "neighbors".to_owned()),
         ]
     );
 }
@@ -975,17 +1029,76 @@ fn carries_cursor_gate(attrs: &[syn::Attribute]) -> bool {
     cfg_is(attrs, CURSOR_GATE)
 }
 
-/// Every item in `file` that would survive a build without `test` or `control-test`: it lacks the
-/// gate, and is not the narrower `#[cfg(test)]` (the unit-test module).
+struct IdentFinder<'a> {
+    ident: &'a str,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for IdentFinder<'_> {
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        self.found |= ident == self.ident;
+    }
+}
+
+/// Whether `ty` names `ident` anywhere (so `Result<Counted<X>, E>` names `Counted`).
+fn type_names(ty: &syn::Type, ident: &str) -> bool {
+    let mut finder = IdentFinder {
+        ident,
+        found: false,
+    };
+    finder.visit_type(ty);
+    finder.found
+}
+
+/// The counted helper set (V2 division §3.3), defined by rule so later openers join it without
+/// editing the pin: `struct Counted`, its `impl`s, `use`s rooted at `grax_core` or `grax_storage`,
+/// and any `pub(crate) fn` whose return type names `Counted`.
+fn is_helper_item(item: &syn::Item) -> bool {
+    match item {
+        syn::Item::Struct(s) => s.ident == "Counted",
+        syn::Item::Impl(i) => matches!(&*i.self_ty, syn::Type::Path(p)
+            if p.path.segments.last().is_some_and(|seg| seg.ident == "Counted")),
+        syn::Item::Use(u) => matches!(&u.tree, syn::UseTree::Path(p)
+            if p.ident == "grax_core" || p.ident == "grax_storage"),
+        syn::Item::Fn(f) => {
+            matches!(&f.vis, syn::Visibility::Restricted(r) if r.path.is_ident("crate"))
+                && matches!(&f.sig.output, syn::ReturnType::Type(_, ty) if type_names(ty, "Counted"))
+        }
+        _ => false,
+    }
+}
+
+/// Every item in `file` that would survive a build without `test` or `control-test` and is not a
+/// helper item: it lacks the gate, is not the narrower `#[cfg(test)]` (the unit-test module), and
+/// is outside the counted helper set.
 fn ungated_items(file: &syn::File) -> Vec<String> {
     file.items
         .iter()
         .filter(|item| {
             let attrs = item_attrs(item);
-            !carries_cursor_gate(attrs) && !cfg_is(attrs, "test")
+            !carries_cursor_gate(attrs) && !cfg_is(attrs, "test") && !is_helper_item(item)
         })
         .map(item_label)
         .collect()
+}
+
+/// Whether an item belongs to the counter: it names one of the counter's items, or is the
+/// `thread_local!` holding its state.
+fn is_counter_item(item: &syn::Item) -> bool {
+    const COUNTER: [&str; 4] = [
+        "LiveCursorGuard",
+        "live_cursors",
+        "sample_at_mutation",
+        "take_mutation_samples",
+    ];
+    match item {
+        syn::Item::Struct(s) => COUNTER.contains(&s.ident.to_string().as_str()),
+        syn::Item::Fn(f) => COUNTER.contains(&f.sig.ident.to_string().as_str()),
+        syn::Item::Impl(i) => type_names(&i.self_ty, "LiveCursorGuard"),
+        syn::Item::Macro(m) => m.mac.path.is_ident("thread_local"),
+        syn::Item::Use(u) => matches!(&u.tree, syn::UseTree::Path(p) if p.ident == "std"),
+        _ => false,
+    }
 }
 
 fn parse_src(name: &str) -> syn::File {
@@ -998,14 +1111,41 @@ fn parse_src(name: &str) -> syn::File {
 #[test]
 fn cursor_rs_compiles_away_without_the_gate() {
     let cursor = parse_src(CURSOR_MODULE);
+    let counter: Vec<_> = cursor.items.iter().filter(|i| is_counter_item(i)).collect();
     assert!(
-        cursor.items.len() >= 8,
-        "expected the gated uses, thread_local!, guard, impls and functions"
+        counter.len() >= 8,
+        "expected the counter's uses, thread_local!, guard, impls and functions"
     );
+    for item in counter {
+        assert!(
+            carries_cursor_gate(item_attrs(item)),
+            "counter item `{}` lacks the gate",
+            item_label(item)
+        );
+    }
     assert!(
         ungated_items(&cursor).is_empty(),
-        "items in src/{CURSOR_MODULE} without the gate: {:?}",
+        "items in src/{CURSOR_MODULE} outside the gate and the helper set: {:?}",
         ungated_items(&cursor)
+    );
+
+    let counted = cursor
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Struct(s) if s.ident == "Counted" => Some(s),
+            _ => None,
+        })
+        .expect("src/cursor.rs defines `Counted`");
+    let guards: Vec<_> = counted
+        .fields
+        .iter()
+        .filter(|f| type_names(&f.ty, "LiveCursorGuard"))
+        .collect();
+    assert_eq!(guards.len(), 1, "`Counted` holds exactly one guard");
+    assert!(
+        carries_cursor_gate(&guards[0].attrs),
+        "the guard field compiles away without the gate"
     );
 
     let lib = parse_src("lib.rs");
@@ -1028,11 +1168,23 @@ fn cursor_gate_self_test() {
         "#[cfg(any(test, feature = \"control-test\"))]\npub fn gated() {}\npub struct S;\n\
          #[cfg(any(test))]\npub fn test_only() {}\n\
          #[cfg(feature = \"control-test\")]\npub fn feature_only() {}\n\
-         #[cfg(test)]\nmod tests {}\n#[cfg(not(test))]\npub fn not_test() {}\n",
+         #[cfg(test)]\nmod tests {}\n#[cfg(not(test))]\npub fn not_test() {}\n\
+         use grax_storage::StorageError;\nuse std::sync::Arc;\n\
+         pub(crate) struct Counted<C> { c: C }\nimpl<C: Iterator> Iterator for Counted<C> {}\n\
+         pub(crate) fn label(r: &R) -> Result<Counted<X>, E> {}\n\
+         pub fn public_opener() -> Counted<X> {}\npub(crate) fn helperish() -> u8 {}\n",
     )
     .expect("fixture parses");
     assert_eq!(
         ungated_items(&planted),
-        ["struct S", "fn test_only", "fn feature_only", "fn not_test"]
+        [
+            "struct S",
+            "fn test_only",
+            "fn feature_only",
+            "fn not_test",
+            "use",
+            "fn public_opener",
+            "fn helperish",
+        ]
     );
 }

@@ -1,10 +1,15 @@
-//! The live-cursor counter and the sample point: test-only evidence of how many cursors are open
-//! when a write stages a mutation. Everything here exists only under `test` or the `control-test`
-//! feature; a production build compiles this module empty.
+//! Counted cursors and the live-cursor counter.
+//!
+//! [`Counted`] and its openers are the only place `src/` may open a storage cursor (J-7). They are
+//! always compiled; in a production build `Counted` holds just the cursor. The counter items (the
+//! guard, `live_cursors` and the sample point) exist only under `test` or the `control-test`
+//! feature.
 //!
 //! Counting is per opening thread: a guard keeps its opener's counter, so dropping it on another
-//! thread still decrements the right count. V2 adds the counted cursor helper here, the one module
-//! J-7 lets open cursors directly.
+//! thread still decrements the right count.
+
+use grax_core::MemoryGovernor;
+use grax_storage::{StorageError, TraversalScanProduct};
 
 #[cfg(any(test, feature = "control-test"))]
 use std::cell::RefCell;
@@ -68,13 +73,74 @@ pub fn take_mutation_samples() -> Vec<usize> {
     SAMPLES.with(RefCell::take)
 }
 
+/// A cursor counted as live from [`Counted::new`] until it is dropped. Built only after a
+/// successful open, so a refused open counts nothing.
+pub(crate) struct Counted<C> {
+    cursor: C,
+    #[cfg(any(test, feature = "control-test"))]
+    _live: LiveCursorGuard,
+}
+
+impl<C> Counted<C> {
+    pub(crate) fn new(cursor: C) -> Self {
+        Self {
+            cursor,
+            #[cfg(any(test, feature = "control-test"))]
+            _live: LiveCursorGuard::open(),
+        }
+    }
+}
+
+impl<C: Iterator> Iterator for Counted<C> {
+    type Item = C::Item;
+
+    fn next(&mut self) -> Option<C::Item> {
+        self.cursor.next()
+    }
+}
+
+/// Every live node, in storage order.
+pub(crate) fn all_nodes<'r, R: TraversalScanProduct>(
+    read: &'r R,
+    governor: Option<&MemoryGovernor>,
+) -> Result<Counted<R::NodeCursor<'r>>, StorageError> {
+    read.all_nodes_cursor(governor).map(Counted::new)
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;
 
-    use super::{live_cursors, sample_at_mutation, take_mutation_samples, LiveCursorGuard};
+    use super::{
+        live_cursors, sample_at_mutation, take_mutation_samples, Counted, LiveCursorGuard,
+    };
 
     fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+
+    fn assert_send<T: Send>() {}
+
+    /// Compiles only if `Counted<C>: Send` for every `C: Send`.
+    fn counted_is_send_for<C: Send>() {
+        assert_send::<Counted<C>>();
+    }
+
+    #[test]
+    fn counted_is_send_when_its_cursor_is() {
+        counted_is_send_for::<std::vec::IntoIter<u64>>();
+    }
+
+    #[test]
+    fn counted_counts_while_live_and_delegates() {
+        assert_eq!(live_cursors(), 0);
+        let mut counted = Counted::new(vec![1, 2].into_iter());
+        assert_eq!(live_cursors(), 1);
+        assert_eq!(counted.next(), Some(1));
+        assert_eq!(counted.next(), Some(2));
+        assert_eq!(counted.next(), None);
+        assert_eq!(live_cursors(), 1, "exhaustion alone does not release it");
+        drop(counted);
+        assert_eq!(live_cursors(), 0);
+    }
 
     #[test]
     fn guard_is_send_sync_static() {

@@ -55,7 +55,7 @@ ctrlc = "3"
 rustyline = "17"
 thiserror = "2"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "json"] }
 
 # Dev / test
 criterion = "0.5"

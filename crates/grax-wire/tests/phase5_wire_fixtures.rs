@@ -2,7 +2,13 @@
 //! pinned by `grax-server/tests/phase5_fixture_corpus.rs:11-13`). Criterion 1a (story W6b-1): every
 //! valid JSON case and `.ndjson` stream round-trips through its canonical decoder, and every
 //! `.ndjson` case is a Control stream of more than one record. Criterion 1b (story W6b-2): every
-//! valid `.pb` round-trips through its converters.
+//! valid `.pb` round-trips through its converters. Criterion 1c (story W6b-3): every invalid case is
+//! refused with its exact error, every case is in exactly one class, and the unsupported-version
+//! class rows are pinned to the crate's strict version-check sites.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use grax_wire::fixtures::{all_cases, FixtureCase, FixtureEncoding, FixtureFamily};
 use grax_wire::proto::{
@@ -19,6 +25,7 @@ use grax_wire::{
     WireQueryHandle, WireRequestedDeadline, WireValue,
 };
 use prost::Message;
+use syn::visit::{self, Visit};
 
 // ---- the case classifier (division §3.2) -------------------------------------------------------
 
@@ -369,4 +376,543 @@ fn valid_protobuf_cases_round_trip_through_their_converters() {
     }
     // Division F2: 90 valid protobuf cases.
     assert_eq!(count, 90);
+}
+
+// ---- 1c: invalid cases are rejections (story W6b-3) --------------------------------------------
+
+/// Accepted, or refused with the error's `Debug` spelling: `"UnsupportedVersion"` for both
+/// `WireError` and `ConsumerError`. Copied from `tests/fixture_producer.rs:1257-1261`.
+fn refusal<T, E: std::fmt::Debug>(decoded: Result<T, E>) -> Result<(), String> {
+    decoded.map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+/// Decodes and checks a document, or refuses it with the error's `Debug` spelling.
+type Refuses = fn(&[u8]) -> Result<(), String>;
+
+/// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
+/// refuses a version other than `CURRENT`. Copied from `tests/fixture_producer.rs:1265-1309`
+/// (division §3.1 copy rule); W6b-4 reuses these rows for its unsupported-version twins (N9).
+const JSON_VERSIONED: [(&str, &str, Refuses); 13] = [
+    ("request", "request.mode_read", |b| {
+        refusal(decode_request(b))
+    }),
+    ("response", "response.committed", |b| {
+        refusal(decode_response(b))
+    }),
+    ("error_response", "error.invalid_argument", |b| {
+        refusal(decode_error_response(b))
+    }),
+    ("terminal_envelope", "control.terminal_clean", |b| {
+        refusal(decode_terminal_envelope(b))
+    }),
+    ("cancel_request", "control.cancel_request", |b| {
+        refusal(decode_cancel_request(b))
+    }),
+    (
+        "capability_advertisement",
+        "control.capability_advertisement",
+        |b| refusal(from_json::<WireCapabilityAdvertisement>(text(b))),
+    ),
+    ("health_response", "health.capability_populated", |b| {
+        refusal(decode_health_response(b))
+    }),
+    ("index_ddl_request", "admin.index_ddl_request", |b| {
+        refusal(decode_index_ddl_request(b))
+    }),
+    ("index_job", "admin.index_job", |b| {
+        refusal(decode_index_job(b))
+    }),
+    ("index_list", "admin.index_list", |b| {
+        refusal(decode_index_list(b))
+    }),
+    ("schema_response", "admin.schema", |b| {
+        refusal(decode_schema_response(b))
+    }),
+    ("ndjson_header", "ndjson.header", |b| {
+        refusal(from_json::<WireNdjsonRecord>(text(b)))
+    }),
+    ("ndjson_terminal", "ndjson.terminal_clean", |b| {
+        refusal(from_json::<WireNdjsonRecord>(text(b)))
+    }),
+];
+
+/// Copied from `tests/fixture_producer.rs:1311-1339`; this binary's `decoded` returns a `Result`,
+/// so a decode failure is an `Err` that never spells `UnsupportedVersion`.
+const PROTOBUF_VERSIONED: [(&str, &str, Refuses); 7] = [
+    ("response", "response.committed.protobuf", |b| {
+        refusal(consume_proto_run(&[decoded(b)?]))
+    }),
+    ("error_response", "error.invalid_argument.protobuf", |b| {
+        refusal(consume_proto_failure(&decoded(b)?))
+    }),
+    (
+        "terminal_envelope",
+        "control.terminal_clean.protobuf",
+        |b| refusal(proto::proto_to_terminal_envelope(&decoded(b)?)),
+    ),
+    ("cancel_request", "control.cancel_request.protobuf", |b| {
+        refusal(proto::proto_to_cancel_request(&decoded(b)?))
+    }),
+    ("cancel_response", "control.cancel_response.protobuf", |b| {
+        refusal(proto::proto_to_cancel_response(&decoded(b)?))
+    }),
+    (
+        "capability_advertisement",
+        "control.capability_advertisement.protobuf",
+        |b| refusal(proto::proto_to_capability_advertisement(&decoded(b)?)),
+    ),
+    (
+        "health_response",
+        "health.capability_populated.protobuf",
+        |b| refusal(proto::proto_health_to_wire(&decoded(b)?)),
+    ),
+];
+
+/// The strict decoder of a versioned class.
+fn versioned(table: &[(&str, &str, Refuses)], class: &str) -> Refuses {
+    let row = table.iter().find(|(name, ..)| *name == class);
+    row.map(|(.., refuses)| *refuses)
+        .unwrap_or_else(|| panic!("no versioned class {class}"))
+}
+
+/// `(what, its exact refusal)`: the error column of `tests/fixture_producer.rs:1420-1475`.
+const NON_CANONICAL: [(&str, WireError); 9] = [
+    ("base64_unpadded", WireError::NonCanonicalBase64),
+    ("base64_trailing_bits", WireError::NonCanonicalBase64),
+    ("f64_spelling", WireError::InvalidEnvelope),
+    ("id_leading_zero", WireError::InvalidEntity),
+    ("int_native_unsafe", WireError::InvalidTaggedInt),
+    ("int_tag_leading_zero", WireError::InvalidTaggedInt),
+    ("int_tag_safe", WireError::InvalidTaggedInt),
+    ("map_escape_unreserved", WireError::InvalidEnvelope),
+    ("uuid_uppercase", WireError::InvalidEntity),
+];
+
+/// The 1c table: an invalid case's canonical decoder and its exact error, compared by `Debug`
+/// spelling (so `WireError::UnsupportedVersion` also stands for `ConsumerError`'s).
+fn rejection(case: &FixtureCase) -> (Refuses, WireError) {
+    use FixtureEncoding::{Json, Protobuf};
+    use FixtureFamily::{Control, Value};
+    match (case.family, case.encoding, name(case)) {
+        // Still a valid cell; only the native model refuses it.
+        (Value, Json, refuse) if refuse.starts_with("refuse_") => (
+            |b| {
+                from_json::<WireCell>(text(b)).map_err(|e| format!("as a cell: {e:?}"))?;
+                refusal(from_json::<WireValue>(text(b)))
+            },
+            WireError::UnsupportedValue,
+        ),
+        (Control, Json, spelling) if spelling.starts_with("non_canonical_") => {
+            let what = spelling.trim_start_matches("non_canonical_");
+            let row = NON_CANONICAL.iter().find(|(name, _)| *name == what);
+            let (_, error) = row.unwrap_or_else(|| panic!("{}: no spelling row", case.id));
+            (|b| refusal(from_json::<WireCell>(text(b))), error.clone())
+        }
+        (Control, Json, "bound_capability_entries_one_over") => (
+            |b| refusal(from_json::<WireCapabilityAdvertisement>(text(b))),
+            WireError::InvalidMetadata,
+        ),
+        (Control, Json, "bound_cell_depth_one_over") => (
+            |b| refusal(from_json::<WireCell>(text(b))),
+            WireError::NestingTooDeep,
+        ),
+        (Control, Protobuf, "bound_value_bytes_one_over") => (
+            |b| refusal(proto::value_to_wire_cell(&decoded(b)?)),
+            WireError::ValueTooLarge,
+        ),
+        (Control, encoding, rewrite) if rewrite.starts_with("unsupported_version_") => {
+            let class = rewrite.trim_start_matches("unsupported_version_");
+            let table: &[_] = match encoding {
+                Json => &JSON_VERSIONED,
+                Protobuf => &PROTOBUF_VERSIONED,
+            };
+            (versioned(table, class), WireError::UnsupportedVersion)
+        }
+        _ => panic!("{}: no rejection", case.id),
+    }
+}
+
+#[test]
+fn invalid_cases_are_rejected_with_their_exact_errors() {
+    let cases = all_cases();
+    let mut count = 0;
+    for case in cases.iter().filter(|case| class(case) == Class::Invalid) {
+        let (refuses, error) = rejection(case);
+        assert_eq!(
+            refuses(&case.bytes),
+            Err(format!("{error:?}")),
+            "{}",
+            case.id
+        );
+        count += 1;
+    }
+    // Division F2: 6 refusals, 9 non-canonical, 3 one-over, 13 + 7 unsupported-version.
+    assert_eq!(count, 38);
+
+    // Every class row has its case, and its decoder accepts the valid case it rewrites.
+    let find = |id: &str| {
+        let case = cases.iter().find(|case| case.id == id);
+        case.unwrap_or_else(|| panic!("no case {id}"))
+    };
+    for (suffix, table) in [
+        ("", &JSON_VERSIONED[..]),
+        (".protobuf", &PROTOBUF_VERSIONED),
+    ] {
+        for (class, valid, refuses) in table {
+            find(&format!("control.unsupported_version_{class}{suffix}"));
+            assert_eq!(refuses(&find(valid).bytes), Ok(()), "{valid}");
+        }
+    }
+}
+
+#[test]
+fn every_case_is_classified_exactly_once() {
+    let cases = all_cases();
+    let ids: BTreeSet<&str> = cases.iter().map(|case| case.id.as_str()).collect();
+    assert_eq!(ids.len(), cases.len(), "ids are unique");
+    let mut counts = BTreeMap::new();
+    for case in &cases {
+        // Each member has a row in its class's column; an unmapped case panics there.
+        match class(case) {
+            Class::ValidJson if is_stream(case) => assert_eq!(ndjson_violation(case), None),
+            Class::ValidJson => drop(json_round_trip(case)),
+            Class::ValidProtobuf => drop(pb_round_trip(case)),
+            Class::Invalid => drop(rejection(case)),
+        }
+        *counts.entry(format!("{:?}", class(case))).or_insert(0) += 1;
+    }
+    // Division F2: 104 + 90 + 38 = 232.
+    let expected = [("Invalid", 38), ("ValidJson", 104), ("ValidProtobuf", 90)];
+    let expected = expected.map(|(class, count)| (class.to_owned(), count));
+    assert_eq!(counts, BTreeMap::from(expected));
+    assert_eq!(cases.len(), 232);
+}
+
+// ---- 1c: the versioned-class guard (division §3.5) ---------------------------------------------
+
+/// A version-check site's target: a strict class row, or a re-check of a decoded JSON class.
+#[derive(Clone, Copy, Debug)]
+enum Check {
+    Json(&'static str),
+    Protobuf(&'static str),
+    Recheck(&'static str),
+}
+
+/// `(file under src/, enclosing fn, ordinal of the call in it, target)`: every `check_version(`
+/// call in the crate (division F4). `frame_handle` is private, reached from `consume_proto_run`.
+const SITES: [(&str, &str, usize, Check); 24] = [
+    ("codec.rs", "decode_request", 0, Check::Json("request")),
+    (
+        "codec.rs",
+        "decode_cancel_request",
+        0,
+        Check::Json("cancel_request"),
+    ),
+    (
+        "codec.rs",
+        "decode_error_response",
+        0,
+        Check::Json("error_response"),
+    ),
+    ("codec.rs", "decode_response", 0, Check::Json("response")),
+    (
+        "codec.rs",
+        "decode_terminal_envelope",
+        0,
+        Check::Json("terminal_envelope"),
+    ),
+    (
+        "codec.rs",
+        "decode_ndjson_record",
+        0,
+        Check::Json("ndjson_header"),
+    ),
+    (
+        "codec.rs",
+        "decode_ndjson_record",
+        1,
+        Check::Json("ndjson_terminal"),
+    ),
+    (
+        "codec.rs",
+        "decode_index_ddl_request",
+        0,
+        Check::Json("index_ddl_request"),
+    ),
+    ("codec.rs", "decode_index_job", 0, Check::Json("index_job")),
+    (
+        "codec.rs",
+        "decode_index_list",
+        0,
+        Check::Json("index_list"),
+    ),
+    (
+        "codec.rs",
+        "decode_schema_response",
+        0,
+        Check::Json("schema_response"),
+    ),
+    (
+        "codec.rs",
+        "decode_health_response",
+        0,
+        Check::Json("health_response"),
+    ),
+    (
+        "codec.rs",
+        "decode_capability_advertisement",
+        0,
+        Check::Json("capability_advertisement"),
+    ),
+    (
+        "proto.rs",
+        "proto_health_to_wire",
+        0,
+        Check::Protobuf("health_response"),
+    ),
+    (
+        "proto.rs",
+        "proto_to_capability_advertisement",
+        0,
+        Check::Protobuf("capability_advertisement"),
+    ),
+    (
+        "proto.rs",
+        "proto_to_cancel_request",
+        0,
+        Check::Protobuf("cancel_request"),
+    ),
+    (
+        "proto.rs",
+        "proto_to_cancel_response",
+        0,
+        Check::Protobuf("cancel_response"),
+    ),
+    (
+        "proto.rs",
+        "proto_to_terminal_envelope",
+        0,
+        Check::Protobuf("terminal_envelope"),
+    ),
+    (
+        "consumer.rs",
+        "consume_json_response",
+        0,
+        Check::Recheck("response"),
+    ),
+    (
+        "consumer.rs",
+        "consume_json_failure",
+        0,
+        Check::Recheck("error_response"),
+    ),
+    (
+        "consumer.rs",
+        "consume_proto_failure",
+        0,
+        Check::Protobuf("error_response"),
+    ),
+    (
+        "consumer.rs",
+        "fold_terminal_envelope",
+        0,
+        Check::Recheck("terminal_envelope"),
+    ),
+    (
+        "consumer.rs",
+        "consume_json_ndjson_read",
+        0,
+        Check::Recheck("ndjson_header"),
+    ),
+    (
+        "consumer.rs",
+        "frame_handle",
+        0,
+        Check::Protobuf("response"),
+    ),
+];
+
+/// The `check_version(` calls of one file, each keyed by its innermost enclosing `fn` and its
+/// ordinal there, in source order. A call outside any `fn` is keyed by the empty name.
+#[derive(Default)]
+struct SiteScan {
+    enclosing: Vec<String>,
+    ordinals: BTreeMap<String, usize>,
+    sites: Vec<(String, usize)>,
+}
+
+impl SiteScan {
+    fn within(&mut self, name: &syn::Ident, visit: impl FnOnce(&mut Self)) {
+        self.enclosing.push(name.to_string());
+        visit(self);
+        self.enclosing.pop();
+    }
+}
+
+impl<'ast> Visit<'ast> for SiteScan {
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.within(&node.sig.ident, |scan| visit::visit_item_fn(scan, node));
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        self.within(&node.sig.ident, |scan| {
+            visit::visit_impl_item_fn(scan, node)
+        });
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(callee) = &*node.func {
+            if callee
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "check_version")
+            {
+                let enclosing = self.enclosing.last().cloned().unwrap_or_default();
+                let ordinal = self.ordinals.entry(enclosing.clone()).or_default();
+                self.sites.push((enclosing, *ordinal));
+                *ordinal += 1;
+            }
+        }
+        visit::visit_expr_call(self, node);
+    }
+}
+
+fn rs_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+    for entry in entries {
+        let path = entry.unwrap_or_else(|error| panic!("{error}")).path();
+        if path.is_dir() {
+            rs_files(&path, files);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+/// Every bare `check_version` identifier token in the text, except the one after `fn` in a
+/// definition. A `use` of it is counted (no `src/` file imports it), so a call through a function
+/// pointer or a renamed import has a token that syn does not key as a call, and the guard fails.
+fn identifier_uses(source: &str) -> usize {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let uses = source.match_indices("check_version").filter(|(at, token)| {
+        let (before, after) = (&source[..*at], &source[at + token.len()..]);
+        !before.ends_with(ident) && !after.starts_with(ident) && !before.ends_with("fn ")
+    });
+    uses.count()
+}
+
+/// Per file under `root` with any use: the identifier-token count of `check_version` (definitions
+/// excluded) and the syn-keyed call sites.
+fn version_sites(root: &Path) -> BTreeMap<String, (usize, Vec<(String, usize)>)> {
+    let mut files = Vec::new();
+    rs_files(root, &mut files);
+    let mut sites = BTreeMap::new();
+    for path in files {
+        let source =
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let calls = identifier_uses(&source);
+        let mut scan = SiteScan::default();
+        let file = syn::parse_file(&source).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        scan.visit_file(&file);
+        if calls > 0 || !scan.sites.is_empty() {
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            sites.insert(relative, (calls, scan.sites));
+        }
+    }
+    sites
+}
+
+#[test]
+fn versioned_classes_match_the_strict_check_sites() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let scanned = version_sites(&src);
+    let counts: BTreeMap<&str, usize> = scanned
+        .iter()
+        .map(|(file, (calls, _))| (file.as_str(), *calls))
+        .collect();
+    // Division F4: 13 JSON, 5 protobuf and 6 consumer sites, and no other file.
+    let expected = BTreeMap::from([("codec.rs", 13), ("consumer.rs", 6), ("proto.rs", 5)]);
+    assert_eq!(counts, expected);
+    let mut keys = BTreeSet::new();
+    for (file, (calls, sites)) in &scanned {
+        assert_eq!(
+            sites.len(),
+            *calls,
+            "{file}: a use syn does not key as a call"
+        );
+        keys.extend(
+            sites
+                .iter()
+                .map(|(name, n)| (file.as_str(), name.as_str(), *n)),
+        );
+    }
+    let table: BTreeSet<_> = SITES
+        .iter()
+        .map(|(file, name, n, _)| (*file, *name, *n))
+        .collect();
+    assert_eq!(table.len(), SITES.len(), "a SITES key repeats");
+    assert_eq!(keys, table);
+
+    // The strict sites cover the class rows one to one; a re-check names a JSON row.
+    let classes = |table: &[(&'static str, &str, Refuses)]| -> BTreeSet<&'static str> {
+        table.iter().map(|(class, ..)| *class).collect()
+    };
+    let (json, protobuf) = (classes(&JSON_VERSIONED), classes(&PROTOBUF_VERSIONED));
+    let (mut strict_json, mut strict_protobuf) = (BTreeSet::new(), BTreeSet::new());
+    for (file, name, _, check) in SITES {
+        match check {
+            Check::Json(class) => assert!(strict_json.insert(class), "{file} {name}"),
+            Check::Protobuf(class) => assert!(strict_protobuf.insert(class), "{file} {name}"),
+            Check::Recheck(class) => assert!(json.contains(class), "{file} {name}"),
+        }
+    }
+    assert_eq!(strict_json, json);
+    assert_eq!(strict_protobuf, protobuf);
+}
+
+#[test]
+fn site_scanner_keys_calls_by_enclosing_fn_and_ordinal() {
+    let root = std::env::temp_dir().join(format!("grax-w6b-sites-{}", std::process::id()));
+    fs::create_dir_all(root.join("sub")).unwrap_or_else(|error| panic!("{error}"));
+    let planted = [
+        (
+            "a.rs",
+            "fn check_version(v: u32) -> Option<()> { None }\n\
+             fn a() { check_version(1); }\n\
+             fn b() { check_version(1); crate::check_version(2); }\n\
+             impl T { fn c(&self) { let _ = check_version(3); } }\n\
+             fn e() { Some(check_version(4)); }\n",
+        ),
+        (
+            "sub/d.rs",
+            "fn d() { assert!(check_version(1).is_none()); }\n",
+        ),
+        // A function pointer and a renamed import: two tokens, no keyed call.
+        (
+            "sub/f.rs",
+            "use crate::check_version as cv;\nfn f() { [2u32].map(check_version); cv(1); }\n",
+        ),
+        ("sub/e.txt", "fn e() { check_version(1); }\n"),
+    ];
+    for (file, source) in planted {
+        fs::write(root.join(file), source).unwrap_or_else(|error| panic!("{error}"));
+    }
+    let scanned = version_sites(&root);
+    fs::remove_dir_all(&root).unwrap_or_else(|error| panic!("{error}"));
+    let keys = |sites: &[(&str, usize)]| -> Vec<(String, usize)> {
+        sites
+            .iter()
+            .map(|(name, n)| (name.to_string(), *n))
+            .collect()
+    };
+    let a = keys(&[("a", 0), ("b", 0), ("b", 1), ("c", 0), ("e", 0)]);
+    // The macro call, the function pointer and the import are tokens that syn does not key.
+    let expected = BTreeMap::from([
+        ("a.rs".to_owned(), (5, a)),
+        ("sub/d.rs".to_owned(), (1, vec![])),
+        ("sub/f.rs".to_owned(), (2, vec![])),
+    ]);
+    assert_eq!(scanned, expected);
 }

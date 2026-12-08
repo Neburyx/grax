@@ -4,7 +4,8 @@
 //! `.ndjson` case is a Control stream of more than one record. Criterion 1b (story W6b-2): every
 //! valid `.pb` round-trips through its converters. Criterion 1c (story W6b-3): every invalid case is
 //! refused with its exact error, every case is in exactly one class, and the unsupported-version
-//! class rows are pinned to the crate's strict version-check sites.
+//! class rows are pinned to the crate's strict version-check sites. Criterion 1d (story W6b-4):
+//! every JSON case and its `.protobuf` twin fold to equal consumer or converter outputs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -17,12 +18,13 @@ use grax_wire::proto::{
     TerminalEnvelope,
 };
 use grax_wire::{
-    consume_json_ndjson_read, consume_proto_failure, consume_proto_run, decode_cancel_request,
-    decode_error_response, decode_health_response, decode_index_ddl_request, decode_index_job,
-    decode_index_list, decode_request, decode_response, decode_schema_response,
-    decode_terminal_envelope, encode_ndjson_record, from_json, to_json, WireCancelResponse,
-    WireCapabilityAdvertisement, WireCell, WireEffectiveDeadline, WireError, WireNdjsonRecord,
-    WireQueryHandle, WireRequestedDeadline, WireValue,
+    consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,
+    consume_proto_run, consume_proto_terminal, decode_cancel_request, decode_error_response,
+    decode_health_response, decode_index_ddl_request, decode_index_job, decode_index_list,
+    decode_request, decode_response, decode_schema_response, decode_terminal_envelope,
+    encode_ndjson_record, fold_terminal_envelope, from_json, to_json, ConsumerOutcome, ReadOutcome,
+    WireCancelResponse, WireCapabilityAdvertisement, WireCell, WireEffectiveDeadline, WireError,
+    WireNdjsonRecord, WireQueryHandle, WireRequestedDeadline, WireValue, WireVersion,
 };
 use prost::Message;
 use syn::visit::{self, Visit};
@@ -915,4 +917,337 @@ fn site_scanner_keys_calls_by_enclosing_fn_and_ordinal() {
         ("sub/f.rs".to_owned(), (2, vec![])),
     ]);
     assert_eq!(scanned, expected);
+}
+
+// ---- 1d: the float-aware comparator (story W6b-4) ----------------------------------------------
+
+/// Copied from `tests/phase5_prop.rs:514-591` (division §3.1 copy rule; `json_eq_read` is not
+/// needed here). A finite `f64` must equal a bare `serde_json` round trip of the expected value;
+/// every NaN equals every NaN (JSON canonicalizes NaN, U-16); the other exceptional values are exact.
+fn json_float_eq(expected: f64, actual: f64) -> bool {
+    if expected.is_nan() {
+        actual.is_nan()
+    } else if expected.is_finite() {
+        let text = serde_json::to_string(&expected).expect("finite floats encode");
+        let round_trip: f64 = serde_json::from_str(&text).expect("and decode");
+        actual.to_bits() == round_trip.to_bits()
+    } else {
+        actual.to_bits() == expected.to_bits()
+    }
+}
+
+fn json_eq_map(expected: &BTreeMap<String, WireCell>, actual: &BTreeMap<String, WireCell>) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|((ek, ev), (ak, av))| ek == ak && json_eq_cell(ev, av))
+}
+
+fn json_eq_cells(expected: &[WireCell], actual: &[WireCell]) -> bool {
+    expected.len() == actual.len() && expected.iter().zip(actual).all(|(e, a)| json_eq_cell(e, a))
+}
+
+fn json_eq_cell(expected: &WireCell, actual: &WireCell) -> bool {
+    match (expected, actual) {
+        (WireCell::Float(e), WireCell::Float(a)) => json_float_eq(*e, *a),
+        (WireCell::List(e), WireCell::List(a)) => json_eq_cells(e, a),
+        (WireCell::Map(e), WireCell::Map(a)) => json_eq_map(e, a),
+        (WireCell::Node(e), WireCell::Node(a)) => {
+            (e.db, e.id, &e.labels) == (a.db, a.id, &a.labels) && json_eq_map(&e.props, &a.props)
+        }
+        (WireCell::Edge(e), WireCell::Edge(a)) => {
+            (e.db, e.id, &e.ty, e.src, e.dst) == (a.db, a.id, &a.ty, a.src, a.dst)
+                && json_eq_map(&e.props, &a.props)
+        }
+        (e, a) => e == a,
+    }
+}
+
+fn json_eq_outcome(expected: &ConsumerOutcome, actual: &ConsumerOutcome) -> bool {
+    match (expected, actual) {
+        (
+            ConsumerOutcome::Rows {
+                columns: ec,
+                rows: er,
+                rows_returned: en,
+            },
+            ConsumerOutcome::Rows {
+                columns: ac,
+                rows: ar,
+                rows_returned: an,
+            },
+        )
+        | (
+            ConsumerOutcome::Write {
+                columns: ec,
+                rows: er,
+                rows_returned: en,
+            },
+            ConsumerOutcome::Write {
+                columns: ac,
+                rows: ar,
+                rows_returned: an,
+            },
+        ) => {
+            ec == ac
+                && en == an
+                && er.len() == ar.len()
+                && er.iter().zip(ar).all(|(e, a)| json_eq_cells(e, a))
+        }
+        (e, a) => e == a,
+    }
+}
+
+// ---- 1d: twins fold equal (story W6b-4) --------------------------------------------------------
+
+/// Decoded, converted or folded, or the error's `Debug` spelling (the value-keeping `refusal`).
+fn wire<T, E: std::fmt::Debug>(converted: Result<T, E>) -> Result<T, String> {
+    converted.map_err(|e| format!("{e:?}"))
+}
+
+/// Through a converter pair, both ways: the twin converts onto the JSON value, and the JSON value
+/// converts back onto the twin's message (division §3.4; D2).
+fn both_ways<M: Message + Default + PartialEq, W: PartialEq>(
+    json: Result<W, WireError>,
+    pb: &[u8],
+    to_wire: impl Fn(&M) -> Result<W, WireError>,
+    to_proto: impl Fn(&W) -> M,
+) -> Result<bool, String> {
+    let (json, message) = (wire(json)?, decoded::<M>(pb)?);
+    Ok(wire(to_wire(&message))? == json && to_proto(&json) == message)
+}
+
+/// The fold of division §3.4 for a JSON case and its twin's bytes: `Ok(true)` when they fold equal.
+/// The protobuf side is the comparator's `expected` (D4).
+fn twins_fold(json: &FixtureCase, pb: &[u8]) -> Result<bool, String> {
+    use FixtureFamily::{Admin, Cell, Control, Error, Health, Ndjson, Request, Response, Value};
+    let j = json.bytes.as_slice();
+    match (json.family, name(json)) {
+        (Value | Cell, _) => {
+            let cell = wire(proto::value_to_wire_cell(&decoded(pb)?))?;
+            Ok(json_eq_cell(&cell, &wire(from_json::<WireCell>(text(j)))?))
+        }
+        (Response, _) => {
+            let response = wire(decode_response(j))?;
+            // The handle is not compared: the protobuf unary twins carry none (DV-1).
+            // Always `None` against `None` on this corpus (the unary arm sets no deadline): it only
+            // asserts that the JSON document carries none.
+            let deadline = response.effective_deadline;
+            let folded = wire(consume_json_response(response))?;
+            Ok(match wire(consume_proto_run(&[decoded(pb)?]))? {
+                ReadOutcome::Outcome {
+                    outcome,
+                    reason: None,
+                    effective_deadline,
+                    ..
+                } => json_eq_outcome(&outcome, &folded) && effective_deadline == deadline,
+                _ => false,
+            })
+        }
+        (Ndjson, _) => {
+            let batch: RowBatch = decoded(pb)?;
+            Ok(
+                match (wire(from_json::<WireNdjsonRecord>(text(j)))?, batch.body) {
+                    (WireNdjsonRecord::Header(header), Some(row_batch::Body::Header(frame))) => {
+                        (header.format_version, header.columns)
+                            == (WireVersion(batch.format_version), frame.columns)
+                    }
+                    (WireNdjsonRecord::Row(row), Some(row_batch::Body::Rows(frame))) => {
+                        let rows = frame.rows.iter().map(proto::row_to_wire_cells);
+                        let rows = wire(rows.collect::<Result<Vec<_>, _>>())?;
+                        rows.len() == 1 && json_eq_cells(&rows[0], &row.values)
+                    }
+                    (
+                        WireNdjsonRecord::Terminal(envelope),
+                        Some(row_batch::Body::Terminal(frame)),
+                    ) => wire(proto::proto_to_terminal_envelope(&frame))? == envelope,
+                    _ => false,
+                },
+            )
+        }
+        (Error, _) => {
+            let folded = wire(consume_json_failure(wire(decode_error_response(j))?))?;
+            Ok(wire(consume_proto_failure(&decoded(pb)?))? == folded)
+        }
+        // Field by field; framing is excluded (`request.framing_ndjson.pb` is `mode_read.pb`).
+        (Request, _) => {
+            let (json, request) = (wire(decode_request(j))?, decoded::<RunRequest>(pb)?);
+            let handle = request.query_handle.as_ref();
+            let handle = wire(handle.map(proto::proto_query_handle_to_wire).transpose())?;
+            let deadline = request.requested_deadline.as_ref();
+            let deadline = deadline.map(|d| WireRequestedDeadline {
+                timeout_ms: d.timeout_ms,
+            });
+            let mode = wire(proto::proto_execution_mode(request.mode))?;
+            Ok((json.format_version, &json.statement, json.mode)
+                == (
+                    WireVersion(request.format_version),
+                    &request.statement,
+                    mode,
+                )
+                && (Some(json.query_handle), json.requested_deadline) == (handle, deadline)
+                && json.params == wire(proto::run_request_params(&request))?)
+        }
+        (Health, _) => both_ways::<HealthResponse, _>(
+            decode_health_response(j),
+            pb,
+            proto::proto_health_to_wire,
+            proto::wire_health_to_proto,
+        ),
+        (Admin, "schema") => {
+            let schema = proto::wire_schema_to_proto(&wire(decode_schema_response(j))?);
+            Ok(schema == decoded::<SchemaResponse>(pb)?)
+        }
+        (Control, "query_handle") => both_ways::<QueryHandle, _>(
+            from_json::<WireQueryHandle>(text(j)),
+            pb,
+            proto::proto_query_handle_to_wire,
+            proto::wire_query_handle_to_proto,
+        ),
+        (Control, "cancel_request") => both_ways::<CancelRequest, _>(
+            decode_cancel_request(j),
+            pb,
+            proto::proto_to_cancel_request,
+            proto::wire_cancel_request_to_proto,
+        ),
+        (Control, "cancel_response") => both_ways::<CancelResponse, _>(
+            from_json::<WireCancelResponse>(text(j)),
+            pb,
+            proto::proto_to_cancel_response,
+            proto::wire_cancel_response_to_proto,
+        ),
+        (Control, "deadline_effective" | "deadline_clamped") => both_ways::<EffectiveDeadline, _>(
+            from_json::<WireEffectiveDeadline>(text(j)),
+            pb,
+            |deadline| Ok(proto::proto_effective_deadline_to_wire(deadline)),
+            proto::wire_effective_deadline_to_proto,
+        ),
+        (Control, "capability_advertisement") => both_ways::<CapabilityAdvertisement, _>(
+            from_json::<WireCapabilityAdvertisement>(text(j)),
+            pb,
+            proto::proto_to_capability_advertisement,
+            proto::wire_capability_advertisement_to_proto,
+        ),
+        // The consumer fold, then the converter pair: the fold drops the handle and the deadline.
+        (Control, terminal) if terminal.starts_with("terminal_") => {
+            let envelope = wire(decode_terminal_envelope(j))?;
+            let folded = wire(fold_terminal_envelope(envelope.clone()))?;
+            Ok(wire(consume_proto_terminal(&decoded(pb)?))? == folded
+                && both_ways::<TerminalEnvelope, _>(
+                    Ok(envelope),
+                    pb,
+                    proto::proto_to_terminal_envelope,
+                    proto::wire_terminal_envelope_to_proto,
+                )?)
+        }
+        // Both refused by their class rows' strict decoders (the 1c copies, N9).
+        (Control, rewrite) if rewrite.starts_with("unsupported_version_") => {
+            let class = rewrite.trim_start_matches("unsupported_version_");
+            let refused = Err(format!("{:?}", WireError::UnsupportedVersion));
+            Ok(versioned(&JSON_VERSIONED, class)(j) == refused
+                && versioned(&PROTOBUF_VERSIONED, class)(pb) == refused)
+        }
+        _ => panic!("{}: no twin fold", json.id),
+    }
+}
+
+/// The `.protobuf` cases with no JSON sibling (division §4 W6b-4; U-62 for the third).
+const PROTOBUF_ONLY: [&str; 3] = [
+    "control.bound_value_bytes_exact.protobuf",
+    "control.bound_value_bytes_one_over.protobuf",
+    "control.unsupported_version_cancel_response.protobuf",
+];
+
+/// `(JSON, protobuf)` for every `.protobuf` case with a sibling, in manifest order.
+fn twin_pairs(cases: &[FixtureCase]) -> Vec<(&FixtureCase, &FixtureCase)> {
+    let by_id: BTreeMap<&str, &FixtureCase> =
+        cases.iter().map(|case| (case.id.as_str(), case)).collect();
+    let (mut pairs, mut only) = (Vec::new(), Vec::new());
+    for pb in cases
+        .iter()
+        .filter(|c| c.encoding == FixtureEncoding::Protobuf)
+    {
+        let sibling = pb.id.strip_suffix(".protobuf");
+        let sibling = sibling.unwrap_or_else(|| panic!("{}: no .protobuf suffix", pb.id));
+        match by_id.get(sibling) {
+            Some(json) => pairs.push((*json, pb)),
+            None => only.push(pb.id.as_str()),
+        }
+    }
+    assert_eq!(only, PROTOBUF_ONLY);
+    pairs
+}
+
+#[test]
+fn every_protobuf_case_has_its_json_twin_except_three() {
+    let cases = all_cases();
+    let mut counts = BTreeMap::new();
+    for (json, pb) in twin_pairs(&cases) {
+        assert_eq!(json.encoding, FixtureEncoding::Json, "{}", json.id);
+        assert_eq!(class(json) == Class::Invalid, class(pb) == Class::Invalid);
+        let unsupported = name(json).starts_with("unsupported_version_");
+        assert_eq!(class(json) == Class::Invalid, unsupported, "{}", json.id);
+        let key = if unsupported {
+            "unsupported_version"
+        } else {
+            family_str(json.family)
+        };
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    // Division F2: 89 valid pairs and 6 unsupported-version pairs.
+    let expected = BTreeMap::from([
+        ("admin", 1),
+        ("cell", 12),
+        ("control", 13),
+        ("error", 39),
+        ("health", 2),
+        ("ndjson", 3),
+        ("request", 6),
+        ("response", 4),
+        ("unsupported_version", 6),
+        ("value", 9),
+    ]);
+    assert_eq!(counts, expected);
+}
+
+#[test]
+fn json_and_protobuf_twins_fold_equal() {
+    let cases = all_cases();
+    let pairs = twin_pairs(&cases);
+    for (json, pb) in &pairs {
+        assert_eq!(twins_fold(json, &pb.bytes), Ok(true), "{}", pb.id);
+    }
+    assert_eq!(pairs.len(), 95);
+
+    // D3: within a group, a JSON case folded against the next pair's twin is not equal.
+    let mut groups: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    for (json, pb) in pairs
+        .into_iter()
+        .filter(|(json, _)| class(json) != Class::Invalid)
+    {
+        let group = match json.family {
+            FixtureFamily::Control if name(json).starts_with("terminal_") => "terminal",
+            FixtureFamily::Control if name(json).starts_with("deadline_") => "deadline",
+            FixtureFamily::Control | FixtureFamily::Admin => continue,
+            family => family_str(family),
+        };
+        groups.entry(group).or_default().push((json, pb));
+    }
+    let mut rotated = 0;
+    for group in groups.values() {
+        for (i, (json, _)) in group.iter().enumerate() {
+            let (_, next) = group[(i + 1) % group.len()];
+            assert_ne!(
+                twins_fold(json, &next.bytes),
+                Ok(true),
+                "{} {}",
+                json.id,
+                next.id
+            );
+            rotated += 1;
+        }
+    }
+    // 89 valid pairs less 4 control documents, 1 admin.
+    assert_eq!(rotated, 84);
 }

@@ -1,0 +1,865 @@
+//! Criterion 1-ii (story V1-7): every consumer call shape of the V1 surface (inventory §1a), as
+//! `grax-query`, `grax`, `grax-server` and `grax-cli` use it.
+//!
+//! Each block cites the consumer line it mirrors (`grax-query/src/` unless the path says otherwise).
+//! A missing member, field, variant, derive or signature is a compile error here, before the
+//! consumers themselves can build. Behaviour is proven by the p1–p5 tests; the assertions here only
+//! keep each shape exercised. `every_root_export_is_mirrored` keeps a new public root item from
+//! landing without a mirror.
+//!
+//! `grax_index::IndexError` is out of reach (J-5 forbids the dependency), so `IndexStandIn` stands
+//! in for it and only the arm results of `index_error_to_traverse` are mirrored.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use grax_core::cmp::{self, Trilean};
+use grax_core::{
+    CancellationToken, Deadline, EdgeId, ErrorCode, MemoryGovernor, MemoryOwner, NodeId,
+    ResourceLimit, ResultCell, Value,
+};
+use grax_storage::StorageError;
+use grax_topology::TopologyError;
+use grax_traverse::{
+    map_write_error, Caps, CollectProfile, EvalCell, ExecCtx, Frame, NoProfile, OpId, Operator,
+    Predicate, Predicate as KeepFn, ProfileSink, ProjectFn, ResultRow, ScopeMark, SingleRow, Timed,
+    TraverseError,
+};
+
+/// The 17 root names of inventory §1a: the exact public surface of the crate root.
+const V1_ITEMS: [&str; 17] = [
+    "TraverseError",
+    "map_write_error",
+    "Caps",
+    "EvalCell",
+    "Frame",
+    "OpId",
+    "ResultRow",
+    "Predicate",
+    "ProjectFn",
+    "ExecCtx",
+    "Operator",
+    "ProfileSink",
+    "NoProfile",
+    "CollectProfile",
+    "Timed",
+    "ScopeMark",
+    "SingleRow",
+];
+
+// ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------
+
+/// The consumer's `ExecError`, cut to the `Traverse` arm and one non-source arm. `thiserror` is a
+/// normal dependency of this crate, so the replica derives exactly as the consumer does.
+#[derive(Debug, thiserror::Error)]
+enum ExecError {
+    /// `execute.rs:150-151`.
+    #[error("unsupported in this slice: {0}")]
+    Unsupported(&'static str),
+    /// `execute.rs:163-164`.
+    #[error(transparent)]
+    Traverse(#[from] TraverseError),
+}
+
+impl ExecError {
+    /// `execute.rs:174-184`: exhaustive, and the typed-source arm delegates in const context.
+    const fn code(&self) -> ErrorCode {
+        match self {
+            ExecError::Unsupported(_) => ErrorCode::UnsupportedStatement,
+            ExecError::Traverse(source) => source.code(),
+        }
+    }
+}
+
+/// `execute.rs:174-184`: the delegation compiles in a const item, so `TraverseError::code` is
+/// `const`.
+const CANCELLED_CODE: ErrorCode = ExecError::Traverse(TraverseError::Cancelled).code();
+
+/// Stand-in for `grax_index::IndexError` (round 1 N1): only its two arms' shapes.
+#[derive(Debug)]
+enum IndexStandIn {
+    Storage(StorageError),
+    Encoding,
+}
+
+/// `execute.rs:226-231`: the arm results are the consumer's exactly.
+fn index_error_to_traverse(e: IndexStandIn) -> TraverseError {
+    match e {
+        IndexStandIn::Storage(s) => TraverseError::Storage(s),
+        IndexStandIn::Encoding => TraverseError::Dangling("index"),
+    }
+}
+
+// ---- TraverseError matches -----------------------------------------------------------------
+
+/// `tests/phase6b_slice4b_resource_boundaries.rs:273-275`.
+fn is_cap(err: &ExecError, which: &str) -> bool {
+    matches!(err, ExecError::Traverse(TraverseError::Cap(c)) if *c == which)
+}
+
+fn busy(reason: &str) -> StorageError {
+    StorageError::Busy {
+        reason: reason.to_string(),
+    }
+}
+
+#[test]
+fn cap_matches_take_the_consumer_shapes() {
+    let rows = ExecError::Traverse(TraverseError::Cap("max_rows"));
+    assert!(is_cap(&rows, "max_rows"));
+    assert!(!is_cap(&rows, "max_unwind_list_len"));
+    // `tests/phase4_exec.rs:360`, `tests/phase4_profile.rs:363`,
+    // `grax/tests/phase6b_slice4b_commit_truth.rs:277`.
+    assert!(matches!(
+        rows,
+        ExecError::Traverse(TraverseError::Cap("max_rows"))
+    ));
+    // `grax/src/unwind_rows.rs:57`: constructed; `grax/tests/phase6_facade_compatibility.rs:588-590`:
+    // matched by literal.
+    let unwind = ExecError::Traverse(TraverseError::Cap("max_unwind_list_len"));
+    match unwind {
+        ExecError::Traverse(TraverseError::Cap("max_unwind_list_len")) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(!is_cap(&ExecError::Unsupported("x"), "max_rows"));
+}
+
+#[test]
+fn payload_variants_match_by_field() {
+    // `tests/phase5_error.rs:2355-2357` and `:2406-2414`.
+    let too_large = ExecError::Traverse(TraverseError::WriteTooLarge("payload".to_string()));
+    let has_edges = ExecError::Traverse(TraverseError::NodeHasEdges(NodeId(7)));
+    match &too_large {
+        ExecError::Traverse(TraverseError::WriteTooLarge(payload)) => {
+            assert_eq!(payload, "payload")
+        }
+        other => panic!("{other:?}"),
+    }
+    match &has_edges {
+        ExecError::Traverse(TraverseError::NodeHasEdges(node)) => assert_eq!(*node, NodeId(7)),
+        other => panic!("{other:?}"),
+    }
+    // `tests/phase5_error.rs:2362-2367`: the nested topology hop goes through the real `From`.
+    let nested = TopologyError::Storage(busy("held"));
+    let traverse: TraverseError = TraverseError::Topology(nested);
+    let exec: ExecError = traverse.into();
+    assert!(matches!(
+        &exec,
+        ExecError::Traverse(TraverseError::Topology(TopologyError::Storage(
+            StorageError::Busy { reason }
+        ))) if reason == "held"
+    ));
+    assert!(exec.source().is_some());
+    assert_eq!(exec.to_string(), exec_inner_text(&exec));
+}
+
+fn exec_inner_text(e: &ExecError) -> String {
+    match e {
+        ExecError::Traverse(source) => source.to_string(),
+        ExecError::Unsupported(what) => format!("unsupported in this slice: {what}"),
+    }
+}
+
+/// A governor refusal reaches `TraverseError::Resource` through `#[from]`.
+fn reserve(governor: &MemoryGovernor, bytes: usize) -> Result<(), TraverseError> {
+    let _reservation = governor.try_reserve(MemoryOwner::EagerFrontier, bytes)?;
+    Ok(())
+}
+
+#[test]
+fn resource_refusal_reads_the_owner() -> Result<(), String> {
+    let governor = MemoryGovernor::new(8);
+    let refused = reserve(&governor, 64).map_err(ExecError::from);
+    // `tests/phase6c_slice1.rs:2285-2289`.
+    let Err(ExecError::Traverse(TraverseError::Resource(limit))) = &refused else {
+        return Err(format!("expected a Resource refusal, got {refused:?}"));
+    };
+    assert_eq!(limit.owner, MemoryOwner::EagerFrontier);
+    let direct: TraverseError = ResourceLimit::clone(limit).into();
+    assert!(matches!(direct, TraverseError::Resource(_)));
+    Ok(())
+}
+
+#[test]
+fn shape_variants_take_their_consumer_payloads() {
+    let cases = [
+        // `tests/phase4_write_set.rs:505`.
+        (TraverseError::SlotNotEntity(2), "SlotNotEntity"),
+        // `tests/phase4_write_delete.rs:317`.
+        (TraverseError::NotAnEntity("an integer"), "NotAnEntity"),
+        // `tests/phase5_statement.rs:3564`.
+        (
+            TraverseError::NotAPropertyValue("an edge"),
+            "NotAPropertyValue",
+        ),
+        // `tests/phase4_agg.rs:159`.
+        (TraverseError::Arithmetic("sum"), "Arithmetic"),
+    ];
+    for (err, name) in cases {
+        let matched = match err {
+            TraverseError::SlotNotEntity(_) => "SlotNotEntity",
+            TraverseError::NotAnEntity(_) => "NotAnEntity",
+            TraverseError::NotAPropertyValue("an edge") => "NotAPropertyValue",
+            TraverseError::Arithmetic(_) => "Arithmetic",
+            _ => "other",
+        };
+        assert_eq!(matched, name);
+    }
+}
+
+#[test]
+fn codes_delegate_through_the_replica() {
+    assert_eq!(CANCELLED_CODE, ErrorCode::Cancelled);
+    // `grax-server/src/read_executor.rs:4626-4630`.
+    let error = ExecError::from(TraverseError::Cancelled);
+    match &error {
+        ExecError::Traverse(source) => {
+            assert_eq!(source.code(), ErrorCode::Cancelled);
+            assert_eq!(error.code(), ErrorCode::Cancelled);
+        }
+        other => panic!("{other:?}"),
+    }
+    // `grax-cli/src/embedded_backend.rs:1582-1584`.
+    assert!(matches!(error, ExecError::Traverse(_)));
+    assert!(!matches!(
+        ExecError::Unsupported("x"),
+        ExecError::Traverse(_)
+    ));
+    assert_eq!(
+        ExecError::Unsupported("x").code(),
+        ErrorCode::UnsupportedStatement
+    );
+}
+
+/// `execute.rs:3930-3933`: `map_write_error` as a `fn` path in `map_err`.
+fn intern_label(outcome: Result<u32, StorageError>) -> Result<u32, TraverseError> {
+    let id = outcome.map_err(map_write_error)?;
+    Ok(id)
+}
+
+#[test]
+fn map_write_error_is_a_fn_path_and_index_arms_map() {
+    assert_eq!(intern_label(Ok(3)).ok(), Some(3));
+    assert!(intern_label(Err(busy("w"))).is_err());
+    assert!(matches!(
+        index_error_to_traverse(IndexStandIn::Storage(busy("i"))),
+        TraverseError::Storage(StorageError::Busy { .. })
+    ));
+    assert!(matches!(
+        index_error_to_traverse(IndexStandIn::Encoding),
+        TraverseError::Dangling("index")
+    ));
+}
+
+// ---- Caps ----------------------------------------------------------------------------------
+
+/// `physical.rs:1227-1233`: struct update from the default, through the full path.
+fn unwind_caps(has_unwind: bool) -> grax_traverse::Caps {
+    if has_unwind {
+        grax_traverse::Caps {
+            max_rows: 1_000,
+            max_unwind_list_len: 1_000,
+            ..grax_traverse::Caps::default()
+        }
+    } else {
+        grax_traverse::Caps::default()
+    }
+}
+
+#[test]
+fn caps_take_the_consumer_shapes() {
+    // `tests/phase4_exec.rs:351-355`: the full literal.
+    let caps = Caps {
+        max_rows: 2,
+        max_unwind_list_len: u64::MAX,
+        max_path_len: 64,
+    };
+    // `explain.rs:139-140`.
+    let args = [
+        caps.max_rows.to_string(),
+        caps.max_unwind_list_len.to_string(),
+    ];
+    assert_eq!(args[0], "2");
+    let unwind = unwind_caps(true);
+    assert_eq!(unwind.max_path_len, Caps::default().max_path_len);
+    assert_ne!(unwind, unwind_caps(false));
+    // `grax/src/fluent.rs:120`.
+    let frame = Frame::new(2, caps.max_path_len);
+    // `execute.rs:2065-2067`: the path cap widens by the pattern's relationship count.
+    let rel_count = 3;
+    let max_path_edges = caps.max_path_len.saturating_add(rel_count);
+    let wide = Frame::new(2, max_path_edges);
+    assert!(matches!(
+        (frame.get(1), wide.get(1)),
+        (EvalCell::Empty, EvalCell::Empty)
+    ));
+}
+
+// ---- EvalCell ------------------------------------------------------------------------------
+
+/// `eval.rs:126`.
+static NULL_CELL: EvalCell = EvalCell::Value(Value::Null);
+
+fn tri(b: bool) -> Trilean {
+    if b {
+        Trilean::True
+    } else {
+        Trilean::False
+    }
+}
+
+/// `eval.rs:521-545`: the glob-imported variants, the named `PathRef` fields and the nested
+/// `grax_core::Value` arms.
+fn pred_eq_cell(a: &EvalCell, b: &EvalCell) -> Trilean {
+    use EvalCell::*;
+    match (a, b) {
+        (Value(x), Value(y)) => cmp::pred_eq(x, y),
+        (Value(grax_core::Value::Null), _) | (_, Value(grax_core::Value::Null)) => Trilean::Unknown,
+        (NodeRef(x), NodeRef(y)) => tri(x == y),
+        (EdgeRef(x), EdgeRef(y)) => tri(x == y),
+        (
+            PathRef {
+                nodes: n1,
+                edges: e1,
+            },
+            PathRef {
+                nodes: n2,
+                edges: e2,
+            },
+        ) => tri(n1 == n2 && e1 == e2),
+        (List(_), List(_))
+        | (List(_), Value(grax_core::Value::List(_)))
+        | (Value(grax_core::Value::List(_)), List(_)) => Trilean::Unknown,
+        (Map(_), Map(_))
+        | (Map(_), Value(grax_core::Value::Map(_)))
+        | (Value(grax_core::Value::Map(_)), Map(_)) => Trilean::Unknown,
+        _ => Trilean::False,
+    }
+}
+
+/// `execute.rs:237-257`: the `correlated_value` matches over a frame cell.
+fn correlated_value(cell: &EvalCell, field: &str) -> Result<Option<Value>, TraverseError> {
+    let value = match cell {
+        grax_traverse::EvalCell::Value(Value::Map(values)) => values.get(field).cloned(),
+        grax_traverse::EvalCell::Map(values) => match values.get(field) {
+            Some(grax_traverse::EvalCell::Value(value)) => Some(value.clone()),
+            _ => None,
+        },
+        grax_traverse::EvalCell::Value(value) => Some(value.clone()),
+        _ => None,
+    };
+    if value.is_some() {
+        return Ok(value);
+    }
+    let grax_traverse::EvalCell::NodeRef(node) = cell else {
+        return Ok(None);
+    };
+    // `execute.rs:255-257`: a vanished node is `Dangling("node")`.
+    let snapshot: Option<NodeId> = (node.0 != 0).then_some(*node);
+    snapshot.ok_or(TraverseError::Dangling("node"))?;
+    Ok(None)
+}
+
+/// `execute.rs:4340-4344`: a guarded nested match on an evaluated cell.
+fn skip_limit(cell: EvalCell) -> Result<u64, ExecError> {
+    match cell {
+        grax_traverse::EvalCell::Value(Value::Int(n)) if n >= 0 => Ok(n as u64),
+        grax_traverse::EvalCell::Value(_) => Err(ExecError::Unsupported("SKIP/LIMIT")),
+        _ => Err(ExecError::Unsupported("SKIP/LIMIT")),
+    }
+}
+
+#[test]
+fn eval_cell_takes_the_consumer_shapes() {
+    let path = EvalCell::PathRef {
+        nodes: vec![NodeId(1), NodeId(2)],
+        edges: vec![EdgeId(3)],
+    };
+    assert!(matches!(pred_eq_cell(&path, &path.clone()), Trilean::True));
+    assert!(matches!(pred_eq_cell(&NULL_CELL, &path), Trilean::Unknown));
+    assert!(matches!(
+        pred_eq_cell(&EvalCell::NodeRef(NodeId(1)), &EvalCell::EdgeRef(EdgeId(1))),
+        Trilean::False
+    ));
+    assert!(matches!(
+        pred_eq_cell(
+            &EvalCell::List(vec![]),
+            &EvalCell::Value(Value::List(vec![]))
+        ),
+        Trilean::Unknown
+    ));
+    assert!(matches!(
+        pred_eq_cell(
+            &EvalCell::Map(BTreeMap::new()),
+            &EvalCell::Map(BTreeMap::new())
+        ),
+        Trilean::Unknown
+    ));
+
+    let runtime = EvalCell::Map(BTreeMap::from([(
+        "k".to_string(),
+        EvalCell::Value(Value::Int(1)),
+    )]));
+    let stored = EvalCell::Value(Value::Map(BTreeMap::from([(
+        "k".to_string(),
+        Value::Int(2),
+    )])));
+    assert!(matches!(
+        correlated_value(&runtime, "k"),
+        Ok(Some(Value::Int(1)))
+    ));
+    assert!(matches!(
+        correlated_value(&stored, "k"),
+        Ok(Some(Value::Int(2)))
+    ));
+    assert!(matches!(
+        correlated_value(&EvalCell::NodeRef(NodeId(5)), "k"),
+        Ok(None)
+    ));
+    assert!(matches!(
+        correlated_value(&EvalCell::NodeRef(NodeId(0)), "k"),
+        Err(TraverseError::Dangling("node"))
+    ));
+    assert_eq!(skip_limit(EvalCell::Value(Value::Int(4))).ok(), Some(4));
+    assert!(skip_limit(EvalCell::Value(Value::Int(-1))).is_err());
+    assert!(skip_limit(EvalCell::Empty).is_err());
+}
+
+// ---- Predicate, ProjectFn, Frame -----------------------------------------------------------
+
+/// `execute.rs:3172-3191`: a `ProjectFn` that moves a captured slot and lists a path's edges.
+fn path_edges<'t>(path_slot: usize, reversed: bool) -> ProjectFn<'t> {
+    Box::new(move |frame: &Frame| {
+        let mut edges = match frame.get(path_slot) {
+            grax_traverse::EvalCell::PathRef { edges, .. } => edges.clone(),
+            _ => {
+                return Err(TraverseError::Dangling("variable-length path slot"));
+            }
+        };
+        if reversed {
+            edges.reverse();
+        }
+        Ok(grax_traverse::EvalCell::List(
+            edges
+                .into_iter()
+                .map(grax_traverse::EvalCell::EdgeRef)
+                .collect(),
+        ))
+    })
+}
+
+/// `execute.rs:4420-4425`.
+fn slot_read_fn<'a>(slot: usize) -> ProjectFn<'a> {
+    Box::new(move |frame: &Frame| Ok(frame.get(slot).clone()))
+}
+
+/// `execute.rs:3615-3648`: a `KeepFn` capturing non-`Send` borrowed locals, reading slots through
+/// `node_at` and `get(..).as_edge()`.
+fn residual_keep<'t>(checks: &'t [usize], seen: &'t std::cell::Cell<u32>) -> KeepFn<'t> {
+    Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
+        for &slot in checks {
+            seen.set(seen.get() + 1);
+            if slot == 0 {
+                let id = frame.node_at(slot)?;
+                (id.0 != 0)
+                    .then_some(id)
+                    .ok_or(TraverseError::Dangling("node"))?;
+            } else {
+                let eid = frame
+                    .get(slot)
+                    .as_edge()
+                    .ok_or(TraverseError::SlotNotNode(slot))?;
+                (eid.0 != 0)
+                    .then_some(eid)
+                    .ok_or(TraverseError::Dangling("edge"))?;
+            }
+        }
+        Ok(true)
+    })
+}
+
+#[test]
+fn closures_take_the_consumer_shapes() {
+    // `grax/tests/embedded_gate.rs:1697-1699`.
+    let filter: Predicate<'_> = Box::new(|_frame| -> Result<bool, TraverseError> { Ok(true) });
+    let frame = Frame::new(2, Caps::default().max_path_len);
+    assert!(matches!(filter(&frame), Ok(true)));
+
+    let seen = std::cell::Cell::new(0);
+    let none: [usize; 0] = [];
+    assert!(matches!(residual_keep(&none, &seen)(&frame), Ok(true)));
+    assert!(matches!(
+        residual_keep(&[0], &seen)(&frame),
+        Err(TraverseError::SlotNotNode(0))
+    ));
+    assert!(matches!(
+        residual_keep(&[1], &seen)(&frame),
+        Err(TraverseError::SlotNotNode(1))
+    ));
+    assert_eq!(seen.get(), 2);
+
+    assert!(matches!(
+        path_edges(1, true)(&frame),
+        Err(TraverseError::Dangling("variable-length path slot"))
+    ));
+    assert!(matches!(slot_read_fn(0)(&frame), Ok(EvalCell::Empty)));
+    // A frame is owned by value and moves into its driver.
+    let owned = frame;
+    assert!(owned.node_at(1).is_err());
+}
+
+// ---- OpId, ResultRow -----------------------------------------------------------------------
+
+/// `profile.rs:81-87`: the per-node read of a collected profile.
+fn annotate_node(
+    node: usize,
+    groups: &[Vec<OpId>],
+    collect: &CollectProfile,
+) -> (u64, Duration, u64) {
+    let ids: &[OpId] = groups.get(node).map(Vec::as_slice).unwrap_or(&[]);
+    let (rows, time_coarse) = match ids.last() {
+        Some(&id) => (collect.rows_for(id), collect.time_coarse_for(id)),
+        None => (0, Duration::ZERO),
+    };
+    let work = ids.iter().map(|&id| collect.work_for(id)).sum();
+    (rows, time_coarse, work)
+}
+
+/// `grax/src/result_set.rs:590-600`.
+fn sorted_ints(rows: &[ResultRow], col: usize) -> Vec<i64> {
+    let mut v: Vec<i64> = rows
+        .iter()
+        .map(|row| match &row[col] {
+            ResultCell::Value(Value::Int(i)) => *i,
+            other => panic!("expected an Int at column {col}, got {other:?}"),
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn op_ids_and_result_rows_take_the_consumer_shapes() {
+    // `execute.rs:5128-5131`.
+    let groups = vec![vec![OpId(3)], vec![OpId(1), OpId(2)], vec![OpId(0)]];
+    assert_eq!(
+        groups,
+        vec![vec![OpId(3)], vec![OpId(1), OpId(2)], vec![OpId(0)]]
+    );
+    let collect = CollectProfile::new(4);
+    assert_eq!(annotate_node(9, &groups, &collect), (0, Duration::ZERO, 0));
+    // `grax/src/result_set.rs:399`: batches are `Vec<ResultRow>`.
+    let batch: Vec<ResultRow> = vec![
+        vec![ResultCell::Value(Value::Int(2))],
+        vec![ResultCell::Value(Value::Int(1))],
+    ];
+    assert_eq!(sorted_ints(&batch, 0), [1, 2]);
+}
+
+// ---- ExecCtx, operators and profiling ------------------------------------------------------
+
+/// `execute.rs:2657`.
+type BoxedOp<'t, P> = Box<dyn Operator<P> + 't>;
+
+/// `execute.rs:3248-3262`: an applied-seek closure typed over the context, reading `ctx.governor`.
+type AppliedSeekFn<'t, P> =
+    Box<dyn Fn(&Frame, &ExecCtx<'_, P>) -> Result<usize, TraverseError> + 't>;
+
+/// The `Compiler` fields the V1 shapes touch (`execute.rs:2660-2880`).
+struct Compiler<'t, P> {
+    profile: &'t P,
+    timed: bool,
+    incoming: Option<BoxedOp<'t, P>>,
+    next_id: u16,
+}
+
+impl<'t, P: ProfileSink + 't> Compiler<'t, P> {
+    fn fresh_id(&mut self) -> OpId {
+        let id = OpId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    /// `execute.rs:2771-2777`.
+    fn maybe_timed(&self, id: OpId, op: BoxedOp<'t, P>) -> BoxedOp<'t, P> {
+        if self.timed {
+            Box::new(Timed::new(id, op))
+        } else {
+            op
+        }
+    }
+
+    /// `execute.rs:2864-2878`: the `Unit` base, chained or not.
+    fn compile_unit(&mut self) -> BoxedOp<'t, P> {
+        match self.incoming.take() {
+            Some(op) => {
+                let id = self.fresh_id();
+                self.maybe_timed(id, Box::new(ScopeMark::new(id, op)))
+            }
+            None => {
+                let id = self.fresh_id();
+                self.maybe_timed(id, Box::new(SingleRow::new(id)))
+            }
+        }
+    }
+
+    /// `execute.rs:3386-3391`: seek work is recorded through the compiler's `&'t P`.
+    fn record_seek(&mut self, ids: &[NodeId]) -> OpId {
+        let id = self.fresh_id();
+        self.profile.record_work(id, ids.len() as u64);
+        id
+    }
+
+    fn seek_fn(&self) -> AppliedSeekFn<'t, P> {
+        Box::new(move |frame, ctx: &ExecCtx<'_, P>| {
+            let bound = usize::from(frame.node_at(0).is_ok());
+            Ok(ctx.governor.cap() + bound)
+        })
+    }
+}
+
+/// `execute.rs:2125-2141`: the drive builds its context from independent borrows.
+fn drive<'t, P>(
+    root: &mut BoxedOp<'t, P>,
+    profile: &P,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&CancellationToken>,
+    deadline: Option<Deadline>,
+    frame: &mut Frame,
+) -> Result<u64, ExecError>
+where
+    P: ProfileSink + 't,
+{
+    let mut ctx = ExecCtx::new(profile, governor, caps);
+    if let Some(token) = cancel {
+        ctx = ctx.with_cancel(token.clone());
+    }
+    if let Some(deadline) = deadline {
+        ctx = ctx.with_deadline(deadline);
+    }
+    let mut rows = 0;
+    while root.next(frame, &ctx)? {
+        rows += 1;
+    }
+    Ok(rows)
+}
+
+/// `execute.rs:3428-3438`: a cancel-first control poll before any cursor opens.
+fn poll_control<P: ProfileSink>(
+    profile: &P,
+    governor: &MemoryGovernor,
+    caps: Caps,
+    cancel: Option<&CancellationToken>,
+    deadline: Option<Deadline>,
+) -> Result<(), TraverseError> {
+    let mut control = ExecCtx::new(profile, governor, caps);
+    if let Some(cancel) = cancel {
+        control = control.with_cancel(cancel.clone());
+    }
+    if let Some(deadline) = deadline {
+        control = control.with_deadline(deadline);
+    }
+    control.check_control()?;
+    Ok(())
+}
+
+#[test]
+fn a_compiled_chain_drives_and_profiles() -> Result<(), ExecError> {
+    // `tests/phase5_sink.rs:703-705`.
+    let collect = CollectProfile::new(3);
+    let governor = MemoryGovernor::new(1 << 20);
+    let mut compiler = Compiler {
+        profile: &collect,
+        timed: true,
+        incoming: None,
+        next_id: 0,
+    };
+    let base = compiler.compile_unit();
+    compiler.incoming = Some(base);
+    let mut root = compiler.compile_unit();
+    let seek = compiler.record_seek(&[NodeId(1), NodeId(2)]);
+    let caps = Caps::default();
+    let mut frame = Frame::new(1, caps.max_path_len);
+    let token = CancellationToken::new();
+    let deadline = Deadline::after(Duration::from_secs(3600));
+    let rows = drive(
+        &mut root,
+        &collect,
+        &governor,
+        caps,
+        Some(&token),
+        Some(deadline),
+        &mut frame,
+    )?;
+    assert_eq!(rows, 1);
+    let ctx = ExecCtx::new(&collect, &governor, Caps::default());
+    assert_eq!(compiler.seek_fn()(&frame, &ctx).ok(), Some(1 << 20));
+    assert_eq!(ctx.caps(), Caps::default());
+
+    let groups = vec![vec![OpId(0)], vec![OpId(1)], vec![seek]];
+    assert_eq!(annotate_node(0, &groups, &collect).0, 1);
+    assert_eq!(annotate_node(1, &groups, &collect).0, 1);
+    assert_eq!(annotate_node(2, &groups, &collect).2, 2);
+    Ok(())
+}
+
+#[test]
+fn no_profile_drives_untimed_and_control_polls_cancel_first() -> Result<(), ExecError> {
+    let governor = MemoryGovernor::new(1 << 20);
+    // `grax/src/producer.rs:303`: `&NoProfile` by reference; `grax/src/fluent.rs:123`: by value.
+    let sink = NoProfile;
+    let mut compiler = Compiler {
+        profile: &sink,
+        timed: false,
+        incoming: None,
+        next_id: 0,
+    };
+    let mut root = compiler.compile_unit();
+    let mut frame = Frame::new(0, 0);
+    assert_eq!(
+        drive(
+            &mut root,
+            &NoProfile,
+            &governor,
+            Caps::default(),
+            None,
+            None,
+            &mut frame
+        )?,
+        1
+    );
+
+    let token = CancellationToken::new();
+    assert!(poll_control(&NoProfile, &governor, Caps::default(), Some(&token), None).is_ok());
+    token.cancel();
+    let expired = Deadline::after(Duration::ZERO);
+    let err = poll_control(
+        &NoProfile,
+        &governor,
+        Caps::default(),
+        Some(&token),
+        Some(expired),
+    );
+    assert!(matches!(err, Err(TraverseError::Cancelled)));
+    Ok(())
+}
+
+// ---- coverage guard ------------------------------------------------------------------------
+
+fn crate_file(rel: &str) -> syn::File {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()));
+    syn::parse_file(&text).unwrap_or_else(|e| panic!("failed to parse `{}`: {e}", path.display()))
+}
+
+fn has_cfg(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| a.path().is_ident("cfg"))
+}
+
+fn is_pub(vis: &syn::Visibility) -> bool {
+    matches!(vis, syn::Visibility::Public(_))
+}
+
+/// Leaf names of a `use` tree. `exported` gives a rename's new name; otherwise its original name.
+fn use_leaves(tree: &syn::UseTree, exported: bool, out: &mut BTreeSet<String>) {
+    match tree {
+        syn::UseTree::Path(p) => use_leaves(&p.tree, exported, out),
+        syn::UseTree::Name(n) => {
+            out.insert(n.ident.to_string());
+        }
+        syn::UseTree::Rename(r) => {
+            out.insert(if exported { &r.rename } else { &r.ident }.to_string());
+        }
+        syn::UseTree::Glob(_) => {
+            out.insert("*".to_string());
+        }
+        syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_leaves(t, exported, out)),
+    }
+}
+
+/// Every ungated public name at the crate root of a parsed `lib.rs`.
+fn root_exports(file: &syn::File) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for item in &file.items {
+        let (attrs, vis, name) = match item {
+            syn::Item::Use(u) => {
+                if is_pub(&u.vis) && !has_cfg(&u.attrs) {
+                    use_leaves(&u.tree, true, &mut out);
+                }
+                continue;
+            }
+            syn::Item::Fn(i) => (&i.attrs, &i.vis, &i.sig.ident),
+            syn::Item::Struct(i) => (&i.attrs, &i.vis, &i.ident),
+            syn::Item::Enum(i) => (&i.attrs, &i.vis, &i.ident),
+            syn::Item::Trait(i) => (&i.attrs, &i.vis, &i.ident),
+            syn::Item::Type(i) => (&i.attrs, &i.vis, &i.ident),
+            syn::Item::Const(i) => (&i.attrs, &i.vis, &i.ident),
+            syn::Item::Static(i) => (&i.attrs, &i.vis, &i.ident),
+            syn::Item::Mod(i) => (&i.attrs, &i.vis, &i.ident),
+            syn::Item::Union(i) => (&i.attrs, &i.vis, &i.ident),
+            syn::Item::Macro(i) => {
+                let exported = i.attrs.iter().any(|a| a.path().is_ident("macro_export"));
+                if let (true, Some(ident), false) = (exported, &i.ident, has_cfg(&i.attrs)) {
+                    out.insert(ident.to_string());
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if is_pub(vis) && !has_cfg(attrs) {
+            out.insert(name.to_string());
+        }
+    }
+    out
+}
+
+/// Every name this mirror imports from `grax_traverse` (renames by their original name).
+fn mirror_imports(file: &syn::File) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for item in &file.items {
+        if let syn::Item::Use(u) = item {
+            if let syn::UseTree::Path(p) = &u.tree {
+                if p.ident == "grax_traverse" {
+                    use_leaves(&p.tree, false, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn every_root_export_is_mirrored() {
+    let exports = root_exports(&crate_file("src/lib.rs"));
+    let imports = mirror_imports(&crate_file("tests/consumer_contract_core.rs"));
+    let unmirrored: Vec<_> = exports.difference(&imports).collect();
+    assert!(
+        unmirrored.is_empty(),
+        "root exports without a mirror: {unmirrored:?}"
+    );
+    let expected: BTreeSet<String> = V1_ITEMS.iter().map(|s| s.to_string()).collect();
+    assert_eq!(
+        exports, expected,
+        "the crate root is exactly the §1a surface"
+    );
+}
+
+#[test]
+fn the_guard_sees_items_renames_and_skips_gated_code() {
+    let planted = syn::parse_file(
+        "pub use a::{B, C as D};\npub fn f() {}\npub mod m {}\nfn private() {}\n\
+         #[cfg(feature = \"x\")]\npub mod gated {}\n#[cfg(test)]\npub use z::Y;\n\
+         pub(crate) struct Inner;\n",
+    )
+    .expect("the planted lib parses");
+    let names: Vec<_> = root_exports(&planted).into_iter().collect();
+    assert_eq!(names, ["B", "D", "f", "m"]);
+    let mirror = syn::parse_file("use grax_traverse::{B, C as D};\nuse other::E;\n")
+        .expect("the planted mirror parses");
+    let names: Vec<_> = mirror_imports(&mirror).into_iter().collect();
+    assert_eq!(names, ["B", "C"]);
+}

@@ -95,7 +95,7 @@ const V5B_ITEMS: [&str; 2] = ["ApplyUnwind", "UnwindSource"];
 
 const V6A_ITEMS: [&str; 3] = ["Create", "CreateEdgeSpec", "CreateNodeSpec"];
 
-const V6B_ITEMS: [&str; 2] = ["SetItemSpec", "SetProp"];
+const V6B_ITEMS: [&str; 4] = ["SetItemSpec", "SetProp", "Remove", "RemoveItemSpec"];
 
 /// The root's test-only names, each under `CONTROL_GATE`.
 const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
@@ -1017,7 +1017,7 @@ fn every_root_export_is_mirrored() {
     );
     assert_eq!(
         exports.len(),
-        52,
+        54,
         "V1, V2, V3, V3b, V4, V5a, V5b, V6a and V6b do not overlap"
     );
 }

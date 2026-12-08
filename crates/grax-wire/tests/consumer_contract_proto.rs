@@ -893,7 +893,8 @@ fn mirror_covers_all_32_functions() {
     );
 }
 
-/// p7 review F1: the measured U-44 bounds are test-local in two binaries and must agree.
+/// p7 review F1: the measured U-44 bounds are test-local in three binaries and must agree (W5-9
+/// added the parity copy).
 #[test]
 fn u44_constants_agree_across_test_binaries() {
     let constants = |name: &str| -> BTreeMap<String, String> {
@@ -919,4 +920,5 @@ fn u44_constants_agree_across_test_binaries() {
     let values = constants("proto_values.rs");
     assert_eq!(values.len(), 2, "{values:?}");
     assert_eq!(constants("proto_checked.rs"), values);
+    assert_eq!(constants("phase5_prop.rs"), values);
 }

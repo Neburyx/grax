@@ -2,6 +2,7 @@
 //! crosses the engine boundary (ADR-033).
 
 use std::mem::size_of;
+use std::num::NonZeroUsize;
 
 use grax_core::{DatabaseId, MemoryOwner, Reservation, ResultCell, RowBatch};
 use grax_storage::QueryReadProduct;
@@ -13,7 +14,8 @@ use crate::frame::Frame;
 use crate::preflight::{cell_extra_bytes, hydrate_cell};
 use crate::profile::ProfileSink;
 
-/// Drives its input to the end and hydrates the `outputs` slots of every row into one `RowBatch`.
+/// Drives its input to the end and hydrates the `outputs` slots of every row into owned
+/// `RowBatch`es: one from `into_batch`, one per chunk from `drive_chunked`.
 pub struct MaterializeResults<'t, P, R> {
     id: OpId,
     input: Box<dyn Operator<P> + 't>,
@@ -21,6 +23,8 @@ pub struct MaterializeResults<'t, P, R> {
     db: DatabaseId,
     outputs: Vec<usize>,
     frame: Frame,
+    /// Rows materialized so far, across chunks: `max_rows` is per statement.
+    produced: u64,
 }
 
 impl<'t, P: ProfileSink + 't, R: QueryReadProduct> MaterializeResults<'t, P, R> {
@@ -39,6 +43,7 @@ impl<'t, P: ProfileSink + 't, R: QueryReadProduct> MaterializeResults<'t, P, R> 
             db,
             outputs,
             frame,
+            produced: 0,
         }
     }
 
@@ -48,17 +53,53 @@ impl<'t, P: ProfileSink + 't, R: QueryReadProduct> MaterializeResults<'t, P, R> 
     pub fn into_batch(mut self, ctx: &ExecCtx<'_, P>) -> Result<RowBatch, TraverseError> {
         let mut reservation = ctx.governor.try_reserve(MemoryOwner::OutputChannel, 0)?;
         let mut rows = Vec::new();
+        self.fill(ctx, &mut reservation, &mut rows, usize::MAX)?;
+        Ok(RowBatch::from_reserved_rows(rows, reservation))
+    }
+
+    /// The same drive in batches of at most `batch_rows`, each with its own `OutputChannel` charge,
+    /// handed to `on_batch` as soon as it is full. An empty chunk is never delivered. A consumer that
+    /// wants to stop early cancels the token, which is observed before the next pull.
+    pub fn drive_chunked(
+        mut self,
+        ctx: &ExecCtx<'_, P>,
+        batch_rows: NonZeroUsize,
+        mut on_batch: impl FnMut(RowBatch),
+    ) -> Result<(), TraverseError> {
         loop {
+            let mut reservation = ctx.governor.try_reserve(MemoryOwner::OutputChannel, 0)?;
+            let mut rows = Vec::new();
+            let ended = self.fill(ctx, &mut reservation, &mut rows, batch_rows.get())?;
+            if !rows.is_empty() {
+                on_batch(RowBatch::from_reserved_rows(rows, reservation));
+            }
+            if ended {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Pulls and materializes rows until `rows` holds `limit` (`Ok(false)`) or the input ends
+    /// (`Ok(true)`), checking control before every pull.
+    fn fill(
+        &mut self,
+        ctx: &ExecCtx<'_, P>,
+        reservation: &mut Reservation,
+        rows: &mut Vec<ResultRow>,
+        limit: usize,
+    ) -> Result<bool, TraverseError> {
+        while rows.len() < limit {
             ctx.check_control()?;
             if !self.input.next(&mut self.frame, ctx)? {
-                break;
+                return Ok(true);
             }
-            if rows.len() as u64 >= ctx.caps().max_rows {
+            if self.produced >= ctx.caps().max_rows {
                 return Err(TraverseError::Cap("max_rows"));
             }
-            rows.push(self.materialize_row(&mut reservation, ctx)?);
+            rows.push(self.materialize_row(reservation, ctx)?);
+            self.produced += 1;
         }
-        Ok(RowBatch::from_reserved_rows(rows, reservation))
+        Ok(false)
     }
 
     /// Reserves the whole row (fixed slots, then each cell by peek) before hydrating any of it, so a

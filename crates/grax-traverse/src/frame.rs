@@ -1,23 +1,31 @@
 //! The row a pipeline builds slot by slot.
 
-use grax_core::NodeId;
+use grax_core::{EdgeId, NodeId};
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
 
 /// One row under construction: a fixed number of slots, each an [`EvalCell`]. Owned by value by
-/// the driver and lent to each operator. p4 (V1-5) adds the used-edge trail and its scope base.
+/// the driver and lent to each operator.
+///
+/// It also carries the used-edge trail: the relationships bound by the current chain of
+/// expansions. Relationship uniqueness is checked against `trail[scope_base..]`, and `ScopeMark`
+/// moves the base so a `WITH` starts a fresh scope.
 #[derive(Debug)]
 pub struct Frame {
     slots: Vec<EvalCell>,
+    trail: Vec<EdgeId>,
+    scope_base: usize,
 }
 
 impl Frame {
-    /// A frame of `total_slots` empty slots. `_max_path_edges` will size the used-edge trail
-    /// (V1-5); it is accepted now because consumers already pass it.
-    pub fn new(total_slots: usize, _max_path_edges: usize) -> Self {
+    /// A frame of `total_slots` empty slots. The trail is pre-sized to `max_path_edges`, so
+    /// expansions within the path cap never reallocate it.
+    pub fn new(total_slots: usize, max_path_edges: usize) -> Self {
         Self {
             slots: vec![EvalCell::Empty; total_slots],
+            trail: Vec::with_capacity(max_path_edges),
+            scope_base: 0,
         }
     }
 
@@ -40,6 +48,31 @@ impl Frame {
             EvalCell::NodeRef(id) => Ok(*id),
             _ => Err(TraverseError::SlotNotNode(slot)),
         }
+    }
+
+    // V3's expansions add the production push and pop, and check uniqueness against
+    // `trail[scope_base..]`.
+    pub(crate) fn trail_len(&self) -> usize {
+        self.trail.len()
+    }
+
+    pub(crate) fn scope_base(&self) -> usize {
+        self.scope_base
+    }
+
+    pub(crate) fn set_scope_base(&mut self, base: usize) {
+        self.scope_base = base;
+    }
+
+    /// The synthetic sources' hook; production has no push until V3.
+    #[cfg(test)]
+    pub(crate) fn push_edge(&mut self, edge: EdgeId) {
+        self.trail.push(edge);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_slot(&mut self, slot: usize, cell: EvalCell) {
+        self.slots[slot] = cell;
     }
 }
 
@@ -114,5 +147,23 @@ mod tests {
     #[should_panic]
     fn an_empty_frame_has_no_slot_zero() {
         Frame::new(0, 0).get(0);
+    }
+
+    #[test]
+    fn trail_is_presized_and_the_scope_base_starts_at_zero() {
+        let frame = Frame::new(2, 8);
+        assert_eq!(frame.trail_len(), 0);
+        assert!(frame.trail.capacity() >= 8);
+        assert_eq!(frame.scope_base(), 0);
+    }
+
+    #[test]
+    fn trail_grows_and_the_scope_base_is_settable() {
+        let mut frame = Frame::new(0, 0);
+        frame.push_edge(EdgeId(1));
+        frame.push_edge(EdgeId(2));
+        assert_eq!(frame.trail_len(), 2);
+        frame.set_scope_base(2);
+        assert_eq!(frame.scope_base(), 2);
     }
 }

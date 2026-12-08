@@ -1,7 +1,8 @@
-//! Criteria 1a (story W6a-1; pieces 1a-i and 1a-ii under E1), 1b (W6a-2), 1c (W6a-3), 1d (W6a-4)
-//! and 1e (W6a-5): the producer invariants over every case `all_cases()` returns, the Request, Value
-//! and Cell families' own coverage, the Error family, the Response and NDJSON pinned ids, the Health
-//! and Admin families, and the Control documents and streams.
+//! Criteria 1a (story W6a-1; pieces 1a-i and 1a-ii under E1), 1b (W6a-2), 1c (W6a-3), 1d (W6a-4),
+//! 1e (W6a-5) and 1f-i (W6a-6, under E4): the producer invariants over every case `all_cases()`
+//! returns, the Request, Value and Cell families' own coverage, the Error family, the Response and
+//! NDJSON pinned ids, the Health and Admin families, the Control documents and streams, and the
+//! unsupported-version cases.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,14 +11,15 @@ use grax_wire::fixtures::{all_cases, FixtureCase, FixtureEncoding, FixtureFamily
 use grax_wire::proto::{self, row_batch, RowBatch, RunRequest};
 use grax_wire::{
     consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,
-    consume_proto_terminal, decode_cancel_request, decode_error_response, decode_health_response,
-    decode_index_ddl_request, decode_index_job, decode_index_list, decode_request, decode_response,
-    decode_schema_response, decode_terminal_envelope, fold_terminal_envelope, from_json, to_json,
-    ConsumerFailure, ConsumerOutcome, ConsumerTerminal, ReadOutcome, TerminalFoldOutcome,
-    WireCancelResponse, WireCapabilityAdvertisement, WireCell, WireEffectiveDeadline, WireError,
-    WireErrorCode, WireExecutionMode, WireFramingPreference, WireNdjsonHeader, WireNdjsonRecord,
-    WireNdjsonRow, WireQueryHandle, WireRequestedDeadline, WireResponseBody, WireStats,
-    WireTerminalBody, WireTerminalReason, WireValue, WireVersion, WIRE_VERSION,
+    consume_proto_run, consume_proto_terminal, decode_cancel_request, decode_error_response,
+    decode_health_response, decode_index_ddl_request, decode_index_job, decode_index_list,
+    decode_request, decode_response, decode_schema_response, decode_terminal_envelope,
+    fold_terminal_envelope, from_json, to_json, ConsumerFailure, ConsumerOutcome, ConsumerTerminal,
+    ReadOutcome, TerminalFoldOutcome, WireCancelResponse, WireCapabilityAdvertisement, WireCell,
+    WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireFramingPreference,
+    WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequestedDeadline,
+    WireResponseBody, WireStats, WireTerminalBody, WireTerminalReason, WireValue, WireVersion,
+    WIRE_VERSION,
 };
 use prost::Message;
 
@@ -1246,5 +1248,161 @@ fn control_stream_mid_stream_error_is_an_in_band_error_terminal() {
     match consume_json_ndjson_read(records) {
         Ok(ReadOutcome::Failure { failure, .. }) => assert_eq!(failure, public_internal_error()),
         other => panic!("{other:?}"),
+    }
+}
+
+// ---- the unsupported-version cases (division §3.6; story W6a-6, piece 1f-i under E4) ------------
+
+/// Accepted, or refused with the error's `Debug` spelling: `"UnsupportedVersion"` for both
+/// `WireError` and `ConsumerError`.
+fn refusal<T, E: std::fmt::Debug>(decoded: Result<T, E>) -> Result<(), String> {
+    decoded.map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+type Refuses = fn(&[u8]) -> Result<(), String>;
+
+/// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
+/// refuses a version other than `CURRENT`.
+const JSON_VERSIONED: [(&str, &str, Refuses); 13] = [
+    ("request", "request.mode_read", |b| {
+        refusal(decode_request(b))
+    }),
+    ("response", "response.committed", |b| {
+        refusal(decode_response(b))
+    }),
+    ("error_response", "error.invalid_argument", |b| {
+        refusal(decode_error_response(b))
+    }),
+    ("terminal_envelope", "control.terminal_clean", |b| {
+        refusal(decode_terminal_envelope(b))
+    }),
+    ("cancel_request", "control.cancel_request", |b| {
+        refusal(decode_cancel_request(b))
+    }),
+    (
+        "capability_advertisement",
+        "control.capability_advertisement",
+        |b| refusal(from_json::<WireCapabilityAdvertisement>(text(b))),
+    ),
+    ("health_response", "health.capability_populated", |b| {
+        refusal(decode_health_response(b))
+    }),
+    ("index_ddl_request", "admin.index_ddl_request", |b| {
+        refusal(decode_index_ddl_request(b))
+    }),
+    ("index_job", "admin.index_job", |b| {
+        refusal(decode_index_job(b))
+    }),
+    ("index_list", "admin.index_list", |b| {
+        refusal(decode_index_list(b))
+    }),
+    ("schema_response", "admin.schema", |b| {
+        refusal(decode_schema_response(b))
+    }),
+    ("ndjson_header", "ndjson.header", |b| {
+        refusal(from_json::<WireNdjsonRecord>(text(b)))
+    }),
+    ("ndjson_terminal", "ndjson.terminal_clean", |b| {
+        refusal(from_json::<WireNdjsonRecord>(text(b)))
+    }),
+];
+
+const PROTOBUF_VERSIONED: [(&str, &str, Refuses); 7] = [
+    ("response", "response.committed.protobuf", |b| {
+        refusal(consume_proto_run(&[decoded(b)]))
+    }),
+    ("error_response", "error.invalid_argument.protobuf", |b| {
+        refusal(consume_proto_failure(&decoded(b)))
+    }),
+    (
+        "terminal_envelope",
+        "control.terminal_clean.protobuf",
+        |b| refusal(proto::proto_to_terminal_envelope(&decoded(b))),
+    ),
+    ("cancel_request", "control.cancel_request.protobuf", |b| {
+        refusal(proto::proto_to_cancel_request(&decoded(b)))
+    }),
+    ("cancel_response", "control.cancel_response.protobuf", |b| {
+        refusal(proto::proto_to_cancel_response(&decoded(b)))
+    }),
+    (
+        "capability_advertisement",
+        "control.capability_advertisement.protobuf",
+        |b| refusal(proto::proto_to_capability_advertisement(&decoded(b))),
+    ),
+    (
+        "health_response",
+        "health.capability_populated.protobuf",
+        |b| refusal(proto::proto_health_to_wire(&decoded(b))),
+    ),
+];
+
+fn generic_json(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
+#[test]
+fn unsupported_version_json_cases_are_refused_by_their_strict_decoders() {
+    let cases = all_cases();
+    let mut expected: BTreeSet<String> = JSON_VERSIONED
+        .iter()
+        .map(|(class, _, _)| format!("control.unsupported_version_{class}"))
+        .collect();
+    expected.extend(
+        PROTOBUF_VERSIONED
+            .iter()
+            .map(|(class, _, _)| format!("control.unsupported_version_{class}.protobuf")),
+    );
+    let produced: BTreeSet<String> = family_ids(&cases, FixtureFamily::Control)
+        .into_iter()
+        .filter(|id| id.starts_with("control.unsupported_version_"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(produced, expected);
+
+    for (class, valid, refuses) in JSON_VERSIONED {
+        let valid = case(&cases, valid);
+        let rewritten = case(&cases, &format!("control.unsupported_version_{class}"));
+        assert_eq!(refuses(&valid.bytes), Ok(()), "{}", valid.id);
+        assert_eq!(
+            refuses(&rewritten.bytes),
+            Err("UnsupportedVersion".to_owned()),
+            "{}",
+            rewritten.id
+        );
+        // Only the version differs from the valid case.
+        let mut document = generic_json(&rewritten.bytes);
+        assert_eq!(document["format_version"], 1, "{}", rewritten.id);
+        document["format_version"] = 2.into();
+        assert_eq!(document, generic_json(&valid.bytes), "{}", rewritten.id);
+    }
+
+    // Tripwire (pass plan U-62): spec :217-219 wants every response decoder to refuse this, but no
+    // strict JSON cancel-response decoder exists yet, so there is no case. When one lands, this
+    // fails, and `control.unsupported_version_cancel_response` must be added.
+    assert_eq!(
+        from_json::<WireCancelResponse>(r#"{"format_version":1}"#),
+        Ok(WireCancelResponse {
+            format_version: WireVersion(1)
+        })
+    );
+}
+
+#[test]
+fn unsupported_version_protobuf_cases_are_refused_by_their_strict_decoders() {
+    let cases = all_cases();
+    for (class, valid, refuses) in PROTOBUF_VERSIONED {
+        let valid = case(&cases, valid);
+        let id = format!("control.unsupported_version_{class}.protobuf");
+        let rewritten = case(&cases, &id);
+        assert_eq!(refuses(&valid.bytes), Ok(()), "{}", valid.id);
+        assert_eq!(
+            refuses(&rewritten.bytes),
+            Err("UnsupportedVersion".to_owned()),
+            "{id}"
+        );
+        // `format_version` is field 1 of every versioned message, so prost encodes it first.
+        let tail = valid.bytes.strip_prefix(b"\x08\x02").expect(&valid.id);
+        assert_eq!(rewritten.bytes, [b"\x08\x01", tail].concat(), "{id}");
     }
 }

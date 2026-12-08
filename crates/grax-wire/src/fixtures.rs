@@ -1,4 +1,7 @@
-//! Canonical wire fixture descriptors.
+//! Canonical wire fixture descriptors and their producer.
+
+mod build;
+mod seed;
 
 /// The protocol document family a fixture belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,4 +32,9 @@ pub struct FixtureCase {
     pub id: String,
     pub path: String,
     pub bytes: Vec<u8>,
+}
+
+/// Every canonical fixture case, sorted strictly by id.
+pub fn all_cases() -> Vec<FixtureCase> {
+    build::sorted(seed::cases())
 }

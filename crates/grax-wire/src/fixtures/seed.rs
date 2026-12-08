@@ -116,7 +116,7 @@ fn run_request(request: &WireRequest) -> RunRequest {
 }
 
 /// A twin's value; a refusal here is a producer bug.
-fn checked(cell: &WireCell, what: &str) -> proto::Value {
+pub(super) fn checked(cell: &WireCell, what: &str) -> proto::Value {
     proto::wire_cell_to_checked_value(cell)
         .unwrap_or_else(|error| panic!("{what} does not encode: {error}"))
 }

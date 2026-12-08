@@ -1,14 +1,19 @@
-//! Criterion 1a (story W6a-1; pieces 1a-i and 1a-ii under E1): the producer invariants over every
-//! case `all_cases()` returns, and the Request, Value and Cell families' own coverage.
+//! Criteria 1a (story W6a-1; pieces 1a-i and 1a-ii under E1), 1b (W6a-2) and 1c (W6a-3): the
+//! producer invariants over every case `all_cases()` returns, the Request, Value and Cell families'
+//! own coverage, the Error family, and the Response and NDJSON pinned ids.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use grax_core::DatabaseId;
+use grax_core::{DatabaseId, ErrorCode};
 use grax_wire::fixtures::{all_cases, FixtureCase, FixtureEncoding, FixtureFamily};
-use grax_wire::proto::{self, RunRequest};
+use grax_wire::proto::{self, row_batch, RowBatch, RunRequest};
 use grax_wire::{
-    decode_request, from_json, to_json, WireCell, WireError, WireExecutionMode,
-    WireFramingPreference, WireQueryHandle, WireRequestedDeadline, WireValue, WIRE_VERSION,
+    consume_json_failure, consume_json_response, consume_proto_failure, consume_proto_terminal,
+    decode_error_response, decode_request, decode_response, fold_terminal_envelope, from_json,
+    to_json, ConsumerFailure, ConsumerTerminal, TerminalFoldOutcome, WireCell, WireError,
+    WireErrorCode, WireExecutionMode, WireFramingPreference, WireNdjsonHeader, WireNdjsonRecord,
+    WireNdjsonRow, WireQueryHandle, WireRequestedDeadline, WireResponseBody, WireStats, WireValue,
+    WireVersion, WIRE_VERSION,
 };
 use prost::Message;
 
@@ -525,5 +530,336 @@ fn database_uuid_case_carries_all_sixteen_bytes() {
             assert_eq!(node.db.len(), 16);
         }
         other => panic!("{other:?}"),
+    }
+}
+
+// ---- the Error family (division §3.3, §3.5; story W6a-2) ---------------------------------------
+
+/// No wildcard: a new `WireErrorCode` fails to compile here until its `<name>` is listed.
+fn error_name(code: WireErrorCode) -> &'static str {
+    use WireErrorCode::*;
+    match code {
+        SyntaxError => "syntax_error",
+        UnsupportedStatement => "unsupported_statement",
+        UnsupportedVersion => "unsupported_version",
+        ResourceLimit => "resource_limit",
+        UndefinedVariable => "undefined_variable",
+        UnknownFunction => "unknown_function",
+        InvalidQuery => "invalid_query",
+        UnknownParameter => "unknown_parameter",
+        InvalidArgument => "invalid_argument",
+        TypeError => "type_error",
+        DdlRequiresAutoCommit => "ddl_requires_auto_commit",
+        RequestTooLarge => "request_too_large",
+        WriteTooLarge => "write_too_large",
+        ArithmeticOverflow => "arithmetic_overflow",
+        CapacityError => "capacity_error",
+        Cancelled => "cancelled",
+        DeadlineExceeded => "deadline_exceeded",
+        Busy => "busy",
+        DatabaseBusy => "database_busy",
+        SchedulerAlreadyRunning => "scheduler_already_running",
+        SchedulerPanicked => "scheduler_panicked",
+        AlreadyServing => "already_serving",
+        InvalidConfiguration => "invalid_configuration",
+        UnsupportedFile => "unsupported_file",
+        MigrationRequired => "migration_required",
+        IoError => "io_error",
+        CodecError => "codec_error",
+        Corruption => "corruption",
+        NodeNotFound => "node_not_found",
+        EdgeNotFound => "edge_not_found",
+        MissingEndpoint => "missing_endpoint",
+        NodeHasEdges => "node_has_edges",
+        IndexEncodingError => "index_encoding_error",
+        IndexAlreadyExists => "index_already_exists",
+        IndexNotFound => "index_not_found",
+        IndexJobNotFound => "index_job_not_found",
+        InternalError => "internal_error",
+        ResponseBufferOverflow => "response_buffer_overflow",
+        SchedulerStopped => "scheduler_stopped",
+    }
+}
+
+/// Enumerated apart from the producer: protobuf codes 1..=39 mirror the codes in order
+/// (`grax.proto:384-386`).
+fn every_error_code() -> Vec<WireErrorCode> {
+    (1..)
+        .map_while(|n| proto::ErrorCode::try_from(n).ok())
+        .map(|code| proto::proto_error_code_to_wire(code).unwrap())
+        .collect()
+}
+
+fn error_detail(case: &FixtureCase) -> proto::ErrorDetail {
+    proto::ErrorDetail::decode(case.bytes.as_slice()).unwrap_or_else(|e| panic!("{}: {e}", case.id))
+}
+
+/// The fold every pinned error id must give (division §3.5).
+fn public_failure(code: WireErrorCode) -> ConsumerFailure {
+    ConsumerFailure {
+        code,
+        message: ErrorCode::from(code).public_message().to_owned(),
+        partial_plan: None,
+    }
+}
+
+#[test]
+fn every_error_code_has_a_json_case_and_a_twin() {
+    let codes = every_error_code();
+    assert_eq!(codes.len(), 39);
+    let cases = all_cases();
+    let expected = expected_ids("error", codes.iter().map(|code| (error_name(*code), true)));
+    assert_eq!(
+        family_ids(&cases, FixtureFamily::Error),
+        expected.iter().map(String::as_str).collect(),
+        "one JSON case and one twin per code"
+    );
+    for code in codes {
+        let failure = public_failure(code);
+        let json = case(&cases, &format!("error.{}", error_name(code)));
+        let response =
+            decode_error_response(&json.bytes).unwrap_or_else(|e| panic!("{}: {e}", json.id));
+        assert_eq!(
+            (response.code, &response.message, &response.partial_plan),
+            (code, &failure.message, &None),
+            "{}",
+            json.id
+        );
+        let twin = case(&cases, &format!("error.{}.protobuf", error_name(code)));
+        let detail = error_detail(&twin);
+        let twin_code = proto::ErrorCode::try_from(detail.code)
+            .map_err(|_| WireError::UnknownEnum)
+            .and_then(proto::proto_error_code_to_wire);
+        assert_eq!(
+            (
+                detail.format_version,
+                twin_code,
+                &detail.message,
+                &detail.partial_plan
+            ),
+            (WIRE_VERSION.0, Ok(code), &failure.message, &None),
+            "{}",
+            twin.id
+        );
+    }
+}
+
+#[test]
+fn pinned_error_ids_fold_to_their_public_failure() {
+    // grax-server/tests/phase5_fixture_corpus.rs:265, :315, :384 and their twins :686, :717, :767.
+    let cases = all_cases();
+    for code in [
+        WireErrorCode::SyntaxError,
+        WireErrorCode::UnsupportedVersion,
+        WireErrorCode::InvalidArgument,
+    ] {
+        let json = case(&cases, &format!("error.{}", error_name(code)));
+        let folded = decode_error_response(&json.bytes)
+            .map_err(|e| format!("{e}"))
+            .and_then(|response| consume_json_failure(response).map_err(|e| format!("{e:?}")));
+        assert_eq!(folded, Ok(public_failure(code)), "{}", json.id);
+        let twin = case(&cases, &format!("error.{}.protobuf", error_name(code)));
+        assert_eq!(
+            consume_proto_failure(&error_detail(&twin)),
+            Ok(public_failure(code)),
+            "{}",
+            twin.id
+        );
+    }
+}
+
+#[test]
+fn tier_three_error_files_are_reproduced_byte_for_byte() {
+    // bench/claim-surface-inventory.json:190262-190355: each record's sentence is the whole file.
+    let anchors: [(&str, &[u8]); 6] = [
+        (
+            "error.unsupported_file",
+            br#"{"format_version":2,"code":"UNSUPPORTED_FILE","message":"The database file layout is unsupported."}"#,
+        ),
+        (
+            "error.unsupported_file.protobuf",
+            b"\x08\x02\x10\x18\x1a\x28The database file layout is unsupported.",
+        ),
+        (
+            "error.unsupported_statement",
+            br#"{"format_version":2,"code":"UNSUPPORTED_STATEMENT","message":"The statement uses an unsupported feature."}"#,
+        ),
+        (
+            "error.unsupported_statement.protobuf",
+            b"\x08\x02\x10\x02\x1a\x2aThe statement uses an unsupported feature.",
+        ),
+        (
+            "error.unsupported_version",
+            br#"{"format_version":2,"code":"UNSUPPORTED_VERSION","message":"The wire format version is not supported."}"#,
+        ),
+        (
+            "error.unsupported_version.protobuf",
+            b"\x08\x02\x10\x03\x1a\x29The wire format version is not supported.",
+        ),
+    ];
+    let lengths: Vec<usize> = anchors.iter().map(|(_, bytes)| bytes.len()).collect();
+    assert_eq!(lengths, [99, 46, 106, 48, 103, 47], "the recorded lengths");
+    let cases = all_cases();
+    for (id, bytes) in anchors {
+        assert_eq!(case(&cases, id).bytes, bytes, "{id}");
+    }
+}
+
+// ---- the Response and NDJSON families (division §3.3, §3.5; story W6a-3) -----------------------
+
+fn row_batch_body(case: &FixtureCase) -> row_batch::Body {
+    let batch =
+        RowBatch::decode(case.bytes.as_slice()).unwrap_or_else(|e| panic!("{}: {e}", case.id));
+    assert_eq!(batch.format_version, WIRE_VERSION.0, "{}", case.id);
+    // grpc.rs frames every unary and stream `RowBatch` with no outer handle.
+    assert!(batch.handle.is_none(), "{}", case.id);
+    batch.body.unwrap_or_else(|| panic!("{}: no body", case.id))
+}
+
+fn ndjson_record(case: &FixtureCase) -> WireNdjsonRecord {
+    from_json(std::str::from_utf8(&case.bytes).unwrap())
+        .unwrap_or_else(|e| panic!("{}: {e}", case.id))
+}
+
+#[test]
+fn pinned_response_and_ndjson_ids_hold_their_semantics() {
+    let cases = all_cases();
+    let body = |id: &str| {
+        decode_response(&case(&cases, id).bytes)
+            .unwrap_or_else(|e| panic!("{id}: {e}"))
+            .body
+    };
+    // phase5_fixture_corpus.rs:166-188: the body of `RETURN 1 AS n`, JSON only.
+    assert_eq!(
+        body("response.rows"),
+        WireResponseBody::Rows {
+            columns: vec!["n".to_owned()],
+            rows: vec![vec![WireCell::Int(1)]],
+            stats: WireStats { rows_returned: 1 },
+        }
+    );
+    assert!(!cases.iter().any(|c| c.id == "response.rows.protobuf"));
+    // :345-351, :845-851.
+    assert_eq!(body("response.committed"), WireResponseBody::Committed);
+
+    // :215-231.
+    assert_eq!(
+        ndjson_record(&case(&cases, "ndjson.header")),
+        WireNdjsonRecord::Header(WireNdjsonHeader {
+            format_version: WireVersion::CURRENT,
+            columns: vec!["n".to_owned()],
+        })
+    );
+    assert_eq!(
+        ndjson_record(&case(&cases, "ndjson.row")),
+        WireNdjsonRecord::Row(WireNdjsonRow {
+            values: vec![WireCell::Int(1)],
+        })
+    );
+    // :563-580.
+    match row_batch_body(&case(&cases, "ndjson.header.protobuf")) {
+        row_batch::Body::Header(header) => assert_eq!(header.columns, ["n"]),
+        other => panic!("{other:?}"),
+    }
+    match row_batch_body(&case(&cases, "ndjson.row.protobuf")) {
+        row_batch::Body::Rows(rows) => {
+            let rows: Vec<Vec<WireCell>> = rows
+                .rows
+                .iter()
+                .map(|row| proto::row_to_wire_cells(row).unwrap())
+                .collect();
+            assert_eq!(rows, [[WireCell::Int(1)]]);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // :195 (comment): a clean terminal with `rows_returned: 3`.
+    let clean = Ok(TerminalFoldOutcome::Terminal(ConsumerTerminal::Clean {
+        rows_returned: 3,
+    }));
+    match ndjson_record(&case(&cases, "ndjson.terminal_clean")) {
+        WireNdjsonRecord::Terminal(envelope) => {
+            assert_eq!(fold_terminal_envelope(envelope), clean)
+        }
+        other => panic!("{other:?}"),
+    }
+    match row_batch_body(&case(&cases, "ndjson.terminal_clean.protobuf")) {
+        row_batch::Body::Terminal(envelope) => {
+            assert_eq!(consume_proto_terminal(&envelope), clean)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+type BodyKind = fn(&row_batch::Body) -> bool;
+
+#[test]
+fn response_and_ndjson_cases_decode_with_their_twins() {
+    let cases = all_cases();
+    // (name, the twin's body kind; `None` for `rows`, which is never unary)
+    let twins: [(&str, Option<BodyKind>); 5] = [
+        (
+            "committed",
+            Some(|b| matches!(b, row_batch::Body::Committed(_))),
+        ),
+        ("ddl", Some(|b| matches!(b, row_batch::Body::DdlResult(_)))),
+        ("plan", Some(|b| matches!(b, row_batch::Body::Plan(_)))),
+        ("rows", None),
+        (
+            "write",
+            Some(|b| matches!(b, row_batch::Body::WriteResult(_))),
+        ),
+    ];
+    let expected = expected_ids(
+        "response",
+        twins.iter().map(|(name, kind)| (*name, kind.is_some())),
+    );
+    assert_eq!(
+        family_ids(&cases, FixtureFamily::Response),
+        expected.iter().map(String::as_str).collect()
+    );
+    let expected = expected_ids(
+        "ndjson",
+        ["header", "row", "terminal_clean"]
+            .map(|name| (name, true))
+            .into_iter(),
+    );
+    assert_eq!(
+        family_ids(&cases, FixtureFamily::Ndjson),
+        expected.iter().map(String::as_str).collect()
+    );
+
+    // spec/wire-format.md :412, :365, :370 verbatim; then `write`.
+    let literals = [
+        (
+            "response.ddl",
+            r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":0,"index_id":0,"generation":0,"state":"building"}}"#,
+        ),
+        (
+            "response.plan",
+            r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Create","args":[],"children":[{"id":1,"name":"Unit","args":[],"children":[],"profile":{"rows":1,"work":0,"time_coarse":"458"}}],"profile":{"rows":1,"work":0,"time_coarse":"294750"}}]}}}"#,
+        ),
+        (
+            "response.committed",
+            r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}"#,
+        ),
+        (
+            "response.write",
+            r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"write","columns":["created"],"rows":[[1]],"stats":{"rows_returned":1}}}"#,
+        ),
+    ];
+    for (id, literal) in literals {
+        assert_eq!(case(&cases, id).bytes, literal.as_bytes(), "{id}");
+    }
+
+    for (name, kind) in twins {
+        let json = case(&cases, &format!("response.{name}"));
+        let response = decode_response(&json.bytes).unwrap_or_else(|e| panic!("{}: {e}", json.id));
+        // The consumer fold also checks the plan's uniform profile and canonical `time_coarse`.
+        assert!(consume_json_response(response).is_ok(), "{}", json.id);
+        if let Some(kind) = kind {
+            let twin = case(&cases, &format!("response.{name}.protobuf"));
+            assert!(kind(&row_batch_body(&twin)), "{}", twin.id);
+        }
     }
 }

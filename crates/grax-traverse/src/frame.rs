@@ -1,9 +1,13 @@
 //! The row a pipeline builds slot by slot.
 
+use std::mem::size_of;
+
+use grax_core::resultcell::value_extra_bytes;
 use grax_core::{EdgeId, NodeId};
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
+use crate::preflight::{deeper, value_depth};
 
 /// One row under construction: a fixed number of slots, each an [`EvalCell`]. Owned by value by
 /// the driver and lent to each operator.
@@ -73,6 +77,73 @@ impl Frame {
     pub(crate) fn set_slot(&mut self, slot: usize, cell: EvalCell) {
         self.slots[slot] = cell;
     }
+
+    pub(crate) fn snapshot(&self) -> FrameSnapshot {
+        FrameSnapshot {
+            slots: self.slots.clone(),
+            trail: self.trail.clone(),
+            scope_base: self.scope_base,
+        }
+    }
+
+    /// Puts `snap` back, refilling the trail in place so its pre-sized capacity is kept.
+    pub(crate) fn restore(&mut self, snap: FrameSnapshot) {
+        self.slots = snap.slots;
+        self.trail.clear();
+        self.trail.extend_from_slice(&snap.trail);
+        self.scope_base = snap.scope_base;
+    }
+
+    /// The bytes a snapshot of this frame holds, for `EagerFrontier` accounting. Nesting past
+    /// `MAX_RESULT_NESTING_DEPTH` is refused, as in preflight.
+    pub(crate) fn measured_bytes(&self) -> Result<usize, TraverseError> {
+        let mut total = self.slots.len().saturating_mul(size_of::<EvalCell>());
+        for cell in &self.slots {
+            total = total.saturating_add(cell_bytes(cell, 0)?);
+        }
+        Ok(total.saturating_add(self.trail.len().saturating_mul(size_of::<EdgeId>())))
+    }
+}
+
+/// A frame's slots, trail and scope base, as `Eager` buffers them.
+pub(crate) struct FrameSnapshot {
+    slots: Vec<EvalCell>,
+    trail: Vec<EdgeId>,
+    scope_base: usize,
+}
+
+fn cell_bytes(cell: &EvalCell, depth: usize) -> Result<usize, TraverseError> {
+    Ok(match cell {
+        EvalCell::Empty | EvalCell::NodeRef(_) | EvalCell::EdgeRef(_) => 0,
+        EvalCell::Value(value) => {
+            value_depth(value, depth)?;
+            value_extra_bytes(value)
+        }
+        EvalCell::PathRef { nodes, edges } => nodes
+            .len()
+            .saturating_mul(size_of::<NodeId>())
+            .saturating_add(edges.len().saturating_mul(size_of::<EdgeId>())),
+        EvalCell::List(items) => {
+            let mut total = 0usize;
+            for item in items {
+                total = total
+                    .saturating_add(size_of::<EvalCell>())
+                    .saturating_add(cell_bytes(item, deeper(depth)?)?);
+            }
+            total
+        }
+        EvalCell::Map(map) => {
+            let mut total = 0usize;
+            for (key, value) in map {
+                total = total
+                    .saturating_add(size_of::<String>())
+                    .saturating_add(key.len())
+                    .saturating_add(size_of::<EvalCell>())
+                    .saturating_add(cell_bytes(value, deeper(depth)?)?);
+            }
+            total
+        }
+    })
 }
 
 #[cfg(test)]
@@ -80,6 +151,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use grax_core::{EdgeId, NodeId, Value};
+
+    use std::mem::size_of;
 
     use super::Frame;
     use crate::cell::EvalCell;
@@ -164,5 +237,102 @@ mod tests {
         assert_eq!(frame.trail_len(), 2);
         frame.set_scope_base(2);
         assert_eq!(frame.scope_base(), 2);
+    }
+
+    #[test]
+    fn snapshot_and_restore_round_trip() {
+        let mut frame = Frame::new(4, 8);
+        frame.set_slot(0, EvalCell::NodeRef(NodeId(4)));
+        frame.set_slot(1, EvalCell::Value(Value::Str("kept".to_owned())));
+        frame.set_slot(
+            2,
+            EvalCell::PathRef {
+                nodes: vec![NodeId(1), NodeId(2)],
+                edges: vec![EdgeId(5)],
+            },
+        );
+        let mut map = BTreeMap::new();
+        map.insert("k".to_owned(), EvalCell::Value(Value::Int(3)));
+        frame.set_slot(3, EvalCell::Map(map));
+        frame.push_edge(EdgeId(1));
+        frame.push_edge(EdgeId(2));
+        frame.set_scope_base(1);
+        let snap = frame.snapshot();
+
+        frame.set_slot(0, EvalCell::Empty);
+        frame.set_slot(1, EvalCell::NodeRef(NodeId(9)));
+        frame.set_slot(2, EvalCell::Empty);
+        frame.set_slot(3, EvalCell::Value(Value::Null));
+        frame.push_edge(EdgeId(3));
+        frame.set_scope_base(3);
+        frame.restore(snap);
+
+        assert!(matches!(frame.get(0), EvalCell::NodeRef(NodeId(4))));
+        assert!(matches!(frame.get(1), EvalCell::Value(Value::Str(s)) if s == "kept"));
+        assert!(matches!(
+            frame.get(2),
+            EvalCell::PathRef { nodes, edges }
+                if nodes == &[NodeId(1), NodeId(2)] && edges == &[EdgeId(5)]
+        ));
+        assert!(matches!(
+            frame.get(3),
+            EvalCell::Map(m) if m.len() == 1 && matches!(m.get("k"), Some(EvalCell::Value(Value::Int(3))))
+        ));
+        assert_eq!(frame.trail, [EdgeId(1), EdgeId(2)]);
+        assert_eq!(frame.scope_base(), 1);
+        assert!(frame.trail.capacity() >= 8, "the pre-sized trail is kept");
+    }
+
+    fn wrapped(levels: usize) -> EvalCell {
+        (0..levels).fold(EvalCell::Value(Value::Int(1)), |cell, _| {
+            EvalCell::List(vec![cell])
+        })
+    }
+
+    #[test]
+    fn the_measure_is_exact_and_bounded() {
+        let cell = size_of::<EvalCell>();
+        let mut frame = Frame::new(6, 4);
+        frame.set_slot(1, EvalCell::NodeRef(NodeId(1)));
+        frame.set_slot(2, EvalCell::Value(Value::Str("abcde".to_owned())));
+        frame.set_slot(
+            3,
+            EvalCell::PathRef {
+                nodes: vec![NodeId(1), NodeId(2)],
+                edges: vec![EdgeId(7)],
+            },
+        );
+        frame.set_slot(
+            4,
+            EvalCell::List(vec![
+                EvalCell::EdgeRef(EdgeId(7)),
+                EvalCell::Value(Value::Bytes(vec![0; 3])),
+            ]),
+        );
+        let mut map = BTreeMap::new();
+        map.insert(
+            "key".to_owned(),
+            EvalCell::Value(Value::Str("xy".to_owned())),
+        );
+        frame.set_slot(5, EvalCell::Map(map));
+        for e in 0..3 {
+            frame.push_edge(EdgeId(e));
+        }
+        let expected = 6 * cell
+            + 5
+            + (2 * size_of::<NodeId>() + size_of::<EdgeId>())
+            + (2 * cell + 3)
+            + (size_of::<String>() + 3 + cell + 2)
+            + 3 * size_of::<EdgeId>();
+        assert_eq!(frame.measured_bytes().expect("measure"), expected);
+
+        let mut deep = Frame::new(1, 0);
+        deep.set_slot(0, wrapped(64));
+        assert!(deep.measured_bytes().is_ok());
+        deep.set_slot(0, wrapped(65));
+        assert!(matches!(
+            deep.measured_bytes(),
+            Err(TraverseError::Cap("max_result_nesting_depth"))
+        ));
     }
 }

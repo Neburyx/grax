@@ -15,8 +15,8 @@ use grax_storage::{Database, QueryReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
     hydrate_reserved_rows_product, preflight_rows_extra_bytes_product, AllNodesScan, Caps,
-    CollectProfile, EvalCell, ExecCtx, Filter, Frame, LabelScan, Limit, MaterializeResults,
-    NoProfile, NodesByIds, OpId, Operator, Predicate, ProfileSink, Project, ProjectFn, Skip,
+    CollectProfile, Eager, EvalCell, ExecCtx, Filter, Frame, LabelScan, Limit, MaterializeResults,
+    NoProfile, NodesByIds, OpId, Operator, Predicate, ProfileSink, Project, ProjectFn, Skip, Timed,
     TraverseError,
 };
 
@@ -382,4 +382,39 @@ fn chunked_materialize_shape() {
     let batch_rows = NonZeroUsize::new(1).expect("non-zero");
     drive_chunks(mat, ctx, batch_rows, &mut sink).expect("two chunks");
     assert_eq!(sink.batches.len(), 2);
+}
+
+/// `execute.rs:2771-2777`.
+fn maybe_timed<'t, P: ProfileSink + 't>(
+    timed: bool,
+    id: OpId,
+    op: BoxedOp<'t, P>,
+) -> BoxedOp<'t, P> {
+    if timed {
+        Box::new(Timed::new(id, op))
+    } else {
+        op
+    }
+}
+
+/// `execute.rs:4021`, `:4060`, `:4104`: `self.maybe_timed(eager_id, Box::new(Eager::new(eager_id,
+/// child)))`.
+fn eager<'t, P: ProfileSink + 't>(
+    timed: bool,
+    eager_id: OpId,
+    child: BoxedOp<'t, P>,
+) -> BoxedOp<'t, P> {
+    maybe_timed(timed, eager_id, Box::new(Eager::new(eager_id, child)))
+}
+
+#[test]
+fn eager_shape() {
+    for timed in [false, true] {
+        let profile = CollectProfile::new(2);
+        let child = nodes_by_ids::<CollectProfile>(OpId(0), vec![NodeId(3), NodeId(1)], 0);
+        assert_eq!(
+            drain(eager(timed, OpId(1), child), &profile),
+            [NodeId(3), NodeId(1)]
+        );
+    }
 }

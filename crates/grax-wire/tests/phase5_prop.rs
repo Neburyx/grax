@@ -1,25 +1,27 @@
-//! W5 criterion 5 (spec :858-893), piece 5a: `wire_parity_embedded_json_protobuf`. A generated
-//! logical case is sent through every encoding the server uses for it, each result is folded by
-//! `consume_*`, and each is compared with one test-local expectation, never with another encoding.
-//! Protobuf is held to bit-exact equality; JSON to the float-round-trip-aware equality of spec
-//! :874-880.
+//! W5 criterion 5 (spec :858-893): `wire_parity_embedded_json_protobuf` (piece 5a) and
+//! `wire_error_code_parity_http_grpc` (piece 5b). A generated logical case or failure is sent
+//! through every encoding the server uses for it, each result is folded by `consume_*`, and each is
+//! compared with one test-local expectation, never with another encoding. Protobuf and failures are
+//! held to exact equality; JSON successes to the float-round-trip-aware equality of spec :874-880.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use grax_core::{
-    DatabaseId, EdgeId, EdgeSnapshot, IndexJobState, LabelId, NodeId, NodeSnapshot, PathSnapshot,
-    PropKeyId, PropMap, PublicPlanArg, PublicPlanDocument, PublicPlanNode, PublicPlanProfile,
-    RelTypeId, ResultCell, StatementOutcome, Value,
+    DatabaseId, EdgeId, EdgeSnapshot, ErrorCode, IndexJobState, LabelId, NodeId, NodeSnapshot,
+    PathSnapshot, PropKeyId, PropMap, PublicPlanArg, PublicPlanDocument, PublicPlanNode,
+    PublicPlanProfile, RelTypeId, ResultCell, StatementFailure, StatementOutcome, Value,
 };
 use grax_wire::proto::{self, row_batch::Body as Frame};
 use grax_wire::{
-    consume_json_ndjson_read, consume_json_response, consume_proto_run, convert_outcome,
-    decode_response, encode_ndjson_record, from_json, to_json, ConsumerOutcome, EntityNameResolver,
-    ReadOutcome, WireCell, WireEdge, WireEffectiveDeadline, WireError, WireIndexJobState,
-    WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireNode, WirePlanArg, WirePlanDocument,
-    WirePlanNode, WirePlanProfile, WireQueryHandle, WireResponse, WireResponseBody,
-    WireTerminalBody, WireTerminalEnvelope, WireTerminalStats, WireVersion,
+    consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,
+    consume_proto_run, convert_failure, convert_outcome, decode_error_response, decode_response,
+    encode_ndjson_record, from_json, to_json, ConsumerFailure, ConsumerOutcome, EntityNameResolver,
+    ReadOutcome, WireCell, WireEdge, WireEffectiveDeadline, WireError, WireErrorCode,
+    WireIndexJobState, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireNode, WirePlanArg,
+    WirePlanDocument, WirePlanNode, WirePlanProfile, WireQueryHandle, WireResponse,
+    WireResponseBody, WireTerminalBody, WireTerminalEnvelope, WireTerminalStats, WireVersion,
+    WIRE_VERSION,
 };
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
@@ -826,4 +828,259 @@ fn json_float_comparator_self_test() {
             clamped: false
         }))
     ));
+}
+
+// ---- piece 5b: HTTP/gRPC error-code parity ------------------------------------------------------
+
+/// Every core code with its wire spelling, written out independently of the `From` impls.
+const ALL_CODE_PAIRS: [(ErrorCode, WireErrorCode); 39] = [
+    (ErrorCode::SyntaxError, WireErrorCode::SyntaxError),
+    (
+        ErrorCode::UnsupportedStatement,
+        WireErrorCode::UnsupportedStatement,
+    ),
+    (
+        ErrorCode::UnsupportedVersion,
+        WireErrorCode::UnsupportedVersion,
+    ),
+    (ErrorCode::ResourceLimit, WireErrorCode::ResourceLimit),
+    (
+        ErrorCode::UndefinedVariable,
+        WireErrorCode::UndefinedVariable,
+    ),
+    (ErrorCode::UnknownFunction, WireErrorCode::UnknownFunction),
+    (ErrorCode::InvalidQuery, WireErrorCode::InvalidQuery),
+    (ErrorCode::UnknownParameter, WireErrorCode::UnknownParameter),
+    (ErrorCode::InvalidArgument, WireErrorCode::InvalidArgument),
+    (ErrorCode::TypeError, WireErrorCode::TypeError),
+    (
+        ErrorCode::DdlRequiresAutoCommit,
+        WireErrorCode::DdlRequiresAutoCommit,
+    ),
+    (ErrorCode::RequestTooLarge, WireErrorCode::RequestTooLarge),
+    (ErrorCode::WriteTooLarge, WireErrorCode::WriteTooLarge),
+    (
+        ErrorCode::ArithmeticOverflow,
+        WireErrorCode::ArithmeticOverflow,
+    ),
+    (ErrorCode::CapacityError, WireErrorCode::CapacityError),
+    (ErrorCode::Cancelled, WireErrorCode::Cancelled),
+    (ErrorCode::DeadlineExceeded, WireErrorCode::DeadlineExceeded),
+    (ErrorCode::Busy, WireErrorCode::Busy),
+    (ErrorCode::DatabaseBusy, WireErrorCode::DatabaseBusy),
+    (
+        ErrorCode::SchedulerAlreadyRunning,
+        WireErrorCode::SchedulerAlreadyRunning,
+    ),
+    (
+        ErrorCode::SchedulerPanicked,
+        WireErrorCode::SchedulerPanicked,
+    ),
+    (ErrorCode::AlreadyServing, WireErrorCode::AlreadyServing),
+    (
+        ErrorCode::InvalidConfiguration,
+        WireErrorCode::InvalidConfiguration,
+    ),
+    (ErrorCode::UnsupportedFile, WireErrorCode::UnsupportedFile),
+    (
+        ErrorCode::MigrationRequired,
+        WireErrorCode::MigrationRequired,
+    ),
+    (ErrorCode::IoError, WireErrorCode::IoError),
+    (ErrorCode::CodecError, WireErrorCode::CodecError),
+    (ErrorCode::Corruption, WireErrorCode::Corruption),
+    (ErrorCode::NodeNotFound, WireErrorCode::NodeNotFound),
+    (ErrorCode::EdgeNotFound, WireErrorCode::EdgeNotFound),
+    (ErrorCode::MissingEndpoint, WireErrorCode::MissingEndpoint),
+    (ErrorCode::NodeHasEdges, WireErrorCode::NodeHasEdges),
+    (
+        ErrorCode::IndexEncodingError,
+        WireErrorCode::IndexEncodingError,
+    ),
+    (
+        ErrorCode::IndexAlreadyExists,
+        WireErrorCode::IndexAlreadyExists,
+    ),
+    (ErrorCode::IndexNotFound, WireErrorCode::IndexNotFound),
+    (ErrorCode::IndexJobNotFound, WireErrorCode::IndexJobNotFound),
+    (ErrorCode::InternalError, WireErrorCode::InternalError),
+    (
+        ErrorCode::ResponseBufferOverflow,
+        WireErrorCode::ResponseBufferOverflow,
+    ),
+    (ErrorCode::SchedulerStopped, WireErrorCode::SchedulerStopped),
+];
+
+/// A PROFILE partial plan: uniformly profiled, canonical `time_coarse`.
+fn profiled_plan() -> impl Strategy<Value = PublicPlanDocument> {
+    vec(plan_node(true), 1..3).prop_map(|segments| PublicPlanDocument { segments })
+}
+
+/// `http.rs:1540-1558` `error_response`: `convert_failure`, then `to_json`.
+fn http_failure(failure: &StatementFailure) -> ConsumerFailure {
+    let json = to_json(&convert_failure(failure)).expect("JSON encodes");
+    consume_json_failure(decode_error_response(json.as_bytes()).expect("JSON decodes"))
+        .expect("folds")
+}
+
+/// `grpc.rs:238-241` lowers the plan with `WirePlanDocument::from`; `grpc.rs:198-214` `status_for`
+/// builds and encodes the detail.
+fn grpc_failure(code: ErrorCode, plan: Option<&PublicPlanDocument>) -> ConsumerFailure {
+    let plan = plan.cloned().map(WirePlanDocument::from);
+    let detail = proto::ErrorDetail {
+        format_version: WIRE_VERSION.0,
+        code: i32::from(proto::wire_error_code_to_proto(WireErrorCode::from(code))),
+        message: code.public_message().to_owned(),
+        partial_plan: plan
+            .as_ref()
+            .and_then(|plan| proto::wire_plan_document_to_proto_checked(plan).ok()),
+    };
+    let bytes = proto::encode_error_detail(&detail);
+    consume_proto_failure(&proto::ErrorDetail::decode(bytes.as_slice()).expect("protobuf decodes"))
+        .expect("folds")
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 32,
+        rng_seed: RngSeed::Fixed(0x5eed_005b),
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn wire_error_code_parity_http_grpc(plan in profiled_plan()) {
+        for (core, wire) in ALL_CODE_PAIRS {
+            for partial_plan in [None, Some(&plan)] {
+                let expected = ConsumerFailure {
+                    code: wire,
+                    message: core.public_message().to_owned(),
+                    partial_plan: partial_plan.map(|plan| WirePlanDocument {
+                        segments: plan.segments.iter().map(expect_plan_node).collect(),
+                    }),
+                };
+                let failure = StatementFailure {
+                    code: core,
+                    partial_plan: partial_plan.cloned(),
+                };
+                for (transport, folded) in [
+                    ("HTTP", http_failure(&failure)),
+                    ("gRPC", grpc_failure(core, partial_plan)),
+                ] {
+                    prop_assert_eq!(&folded, &expected, "{} {:?}", transport, core);
+                    prop_assert_eq!(ErrorCode::from(folded.code), core, "{} lower code", transport);
+                }
+            }
+        }
+    }
+}
+
+/// The row of `ALL_CODE_PAIRS` holding each code. Wildcard-free, so a new core or wire code does
+/// not compile until it is given a row here, and `every_code_has_its_row` then needs that row.
+fn core_row(code: ErrorCode) -> usize {
+    match code {
+        ErrorCode::SyntaxError => 0,
+        ErrorCode::UnsupportedStatement => 1,
+        ErrorCode::UnsupportedVersion => 2,
+        ErrorCode::ResourceLimit => 3,
+        ErrorCode::UndefinedVariable => 4,
+        ErrorCode::UnknownFunction => 5,
+        ErrorCode::InvalidQuery => 6,
+        ErrorCode::UnknownParameter => 7,
+        ErrorCode::InvalidArgument => 8,
+        ErrorCode::TypeError => 9,
+        ErrorCode::DdlRequiresAutoCommit => 10,
+        ErrorCode::RequestTooLarge => 11,
+        ErrorCode::WriteTooLarge => 12,
+        ErrorCode::ArithmeticOverflow => 13,
+        ErrorCode::CapacityError => 14,
+        ErrorCode::Cancelled => 15,
+        ErrorCode::DeadlineExceeded => 16,
+        ErrorCode::Busy => 17,
+        ErrorCode::DatabaseBusy => 18,
+        ErrorCode::SchedulerAlreadyRunning => 19,
+        ErrorCode::SchedulerPanicked => 20,
+        ErrorCode::AlreadyServing => 21,
+        ErrorCode::InvalidConfiguration => 22,
+        ErrorCode::UnsupportedFile => 23,
+        ErrorCode::MigrationRequired => 24,
+        ErrorCode::IoError => 25,
+        ErrorCode::CodecError => 26,
+        ErrorCode::Corruption => 27,
+        ErrorCode::NodeNotFound => 28,
+        ErrorCode::EdgeNotFound => 29,
+        ErrorCode::MissingEndpoint => 30,
+        ErrorCode::NodeHasEdges => 31,
+        ErrorCode::IndexEncodingError => 32,
+        ErrorCode::IndexAlreadyExists => 33,
+        ErrorCode::IndexNotFound => 34,
+        ErrorCode::IndexJobNotFound => 35,
+        ErrorCode::InternalError => 36,
+        ErrorCode::ResponseBufferOverflow => 37,
+        ErrorCode::SchedulerStopped => 38,
+    }
+}
+
+fn wire_row(code: WireErrorCode) -> usize {
+    match code {
+        WireErrorCode::SyntaxError => 0,
+        WireErrorCode::UnsupportedStatement => 1,
+        WireErrorCode::UnsupportedVersion => 2,
+        WireErrorCode::ResourceLimit => 3,
+        WireErrorCode::UndefinedVariable => 4,
+        WireErrorCode::UnknownFunction => 5,
+        WireErrorCode::InvalidQuery => 6,
+        WireErrorCode::UnknownParameter => 7,
+        WireErrorCode::InvalidArgument => 8,
+        WireErrorCode::TypeError => 9,
+        WireErrorCode::DdlRequiresAutoCommit => 10,
+        WireErrorCode::RequestTooLarge => 11,
+        WireErrorCode::WriteTooLarge => 12,
+        WireErrorCode::ArithmeticOverflow => 13,
+        WireErrorCode::CapacityError => 14,
+        WireErrorCode::Cancelled => 15,
+        WireErrorCode::DeadlineExceeded => 16,
+        WireErrorCode::Busy => 17,
+        WireErrorCode::DatabaseBusy => 18,
+        WireErrorCode::SchedulerAlreadyRunning => 19,
+        WireErrorCode::SchedulerPanicked => 20,
+        WireErrorCode::AlreadyServing => 21,
+        WireErrorCode::InvalidConfiguration => 22,
+        WireErrorCode::UnsupportedFile => 23,
+        WireErrorCode::MigrationRequired => 24,
+        WireErrorCode::IoError => 25,
+        WireErrorCode::CodecError => 26,
+        WireErrorCode::Corruption => 27,
+        WireErrorCode::NodeNotFound => 28,
+        WireErrorCode::EdgeNotFound => 29,
+        WireErrorCode::MissingEndpoint => 30,
+        WireErrorCode::NodeHasEdges => 31,
+        WireErrorCode::IndexEncodingError => 32,
+        WireErrorCode::IndexAlreadyExists => 33,
+        WireErrorCode::IndexNotFound => 34,
+        WireErrorCode::IndexJobNotFound => 35,
+        WireErrorCode::InternalError => 36,
+        WireErrorCode::ResponseBufferOverflow => 37,
+        WireErrorCode::SchedulerStopped => 38,
+    }
+}
+
+#[test]
+fn every_code_has_its_row() {
+    for (row, (core, wire)) in ALL_CODE_PAIRS.into_iter().enumerate() {
+        assert_eq!((core_row(core), wire_row(wire)), (row, row), "{core:?}");
+    }
+}
+
+#[test]
+fn all_code_pairs_are_distinct() {
+    let cores: BTreeSet<String> = ALL_CODE_PAIRS
+        .iter()
+        .map(|(c, _)| format!("{c:?}"))
+        .collect();
+    let wires: BTreeSet<String> = ALL_CODE_PAIRS
+        .iter()
+        .map(|(_, w)| format!("{w:?}"))
+        .collect();
+    assert_eq!(cores.len(), ALL_CODE_PAIRS.len(), "a core code repeats");
+    assert_eq!(wires.len(), ALL_CODE_PAIRS.len(), "a wire code repeats");
 }

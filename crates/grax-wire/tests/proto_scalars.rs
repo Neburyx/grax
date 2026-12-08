@@ -144,6 +144,9 @@ fn error_code_matches_are_wildcard_free() {
     for (name, scrutinee, arms) in [
         ("wire_error_code_to_proto", "WireErrorCode", 39),
         ("proto_error_code_to_wire", "ErrorCode", 40),
+        // W4 holistic N1: the other two scalar enum helpers in `src/proto.rs`.
+        ("proto_execution_mode", "ExecutionMode", 4),
+        ("proto_job_state_to_wire", "IndexJobState", 7),
     ] {
         let found = match_arms(name);
         assert_eq!(found.len(), arms, "{name}: arm count");

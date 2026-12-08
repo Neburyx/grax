@@ -215,7 +215,7 @@ pub struct Edge {
     pub properties: Vec<MapEntry>,
 }
 
-/// A path; `edges.len() + 1 == nodes.len()` is checked by the conversion (W4-4).
+/// A path; `edges.len() + 1 == nodes.len()` is checked by `value_to_wire_cell`.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Path {
     #[prost(bytes = "vec", tag = "1")]

@@ -17,25 +17,37 @@
 //! refused undirected one over a real write transaction. Not mirrored (A1 does not itemise them):
 //! the resolvers' `Known` arms and the `BoundRelType::Any` refusal.
 //!
+//! The §3.7 flows then run the consumer's `CREATE` statements through that compile path over real
+//! databases, each committed or rolled back and then reopened: `UNWIND`-led creates under
+//! `max_rows`, a chain, a reused endpoint, the Halloween freeze under `LIMIT` and `SKIP`, the
+//! non-storable payloads after a staged prefix, and R16 with its duplicate anchors over a
+//! correlated seek stand-in (each flow cites its consumer test).
+//!
 //! Under `control-test`, `control_test` is used as the consumer's `CreateNodeProperty` flows use it
 //! (`phase6b_slice4d.rs:1486-1537`, `:1729-1885`): the armed hook over an `UNWIND` arm and a
 //! per-item sequence arm, one database each, and the injected create failure.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use grax_core::{LabelId, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId, Value};
-use grax_storage::{Database, WriteLimits, WriteTxn};
+use grax_core::cmp::total_cmp;
+use grax_core::{
+    CancellationToken, DatabaseId, ErrorCode, LabelId, MemoryGovernor, NodeId, PropKeyId, PropMap,
+    RelTypeId, Value,
+};
+use grax_storage::{
+    Database, IndexReadProduct, LocalRead, TraversalScanProduct, WriteLimits, WriteTxn,
+};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
     map_write_error, AppliedSeekFn, ApplySeek, ApplyUnwind, Caps, CollectProfile, Create,
-    CreateEdgeSpec, CreateNodeSpec, Eager, EvalCell, ExecCtx, Frame, NoProfile, OpId, Operator,
-    ProfileSink, ProjectFn, SingleRow, Timed, TraverseError, UnwindSource,
+    CreateEdgeSpec, CreateNodeSpec, Eager, EvalCell, ExecCtx, Frame, LabelScan, Limit, NoProfile,
+    NodesByIds, OpId, Operator, ProfileSink, ProjectFn, SingleRow, Skip, Timed, TraverseError,
+    UnwindSource,
 };
 
 #[cfg(feature = "control-test")]
-use grax_core::{CancellationToken, Deadline, ErrorCode};
-#[cfg(feature = "control-test")]
-use grax_storage::TraversalScanProduct;
+use grax_core::Deadline;
 #[cfg(feature = "control-test")]
 use grax_traverse::{control_test, Project};
 
@@ -570,9 +582,8 @@ fn a_resolver_refusal_arrives_through_map_write_error() {
     write.rollback();
 }
 
-// ---- `control_test` (gated) ------------------------------------------------------------------
+// ---- durable state -----------------------------------------------------------------------------
 
-#[cfg(feature = "control-test")]
 fn reopen(authority: &TemporaryCleanupAuthority, owned: Owned) -> Owned {
     drop(owned);
     OwnedTemporaryDatabase::create(authority, |p| Database::open(p)).expect("reopen")
@@ -580,7 +591,6 @@ fn reopen(authority: &TemporaryCleanupAuthority, owned: Owned) -> Owned {
 
 /// The consumer's `normalize_state` (`phase6b_slice4d.rs:245-372`), cut to what a `CREATE`
 /// changes: the commit sequence and counts, then each node and its outgoing relationships.
-#[cfg(feature = "control-test")]
 fn state(db: &Database) -> Vec<String> {
     let counts = (db.commit_seq(), db.node_count(), db.edge_count());
     let mut out = vec![format!("{counts:?}")];
@@ -596,6 +606,470 @@ fn state(db: &Database) -> Vec<String> {
     }
     out
 }
+
+// ---- the §3.7 flows, committed or rolled back, then reopened ---------------------------------
+
+/// `UNWIND $rows AS r`, `r` in slot 0: the `Create` arm's input, already compiled.
+fn unwound<'t, P: ProfileSink + 't>(params: &'t HashMap<String, Value>) -> BoxedOp<'t, P> {
+    let source = UnwindSource::Parameter("rows".into());
+    Box::new(ApplyUnwind::new(OpId(0), None, source, params, 0))
+}
+
+/// The node in `slot` of a driven row.
+fn node_in(row: &[EvalCell], slot: usize) -> NodeId {
+    let EvalCell::NodeRef(id) = row[slot] else {
+        panic!("slot {slot} holds a node: {row:?}")
+    };
+    id
+}
+
+/// A committed node as `state` renders it, without its id.
+fn node_line(db: &Database, id: NodeId) -> String {
+    let node = db.node(id).expect("read").expect("present");
+    format!("{:?} {:?}", node.labels, node.props)
+}
+
+/// `id`'s committed outgoing relationships of type `ty`, each as `target props` (at most one here).
+fn out_of(db: &Database, id: NodeId, ty: RelTypeId) -> Vec<String> {
+    let mut out = Vec::new();
+    for (edge, target, t) in db.out_neighbors(id).expect("out") {
+        if t == ty {
+            let e = db.edge(edge).expect("read").expect("present");
+            out.push(format!("{target:?} {:?}", e.props));
+        }
+    }
+    out
+}
+
+/// `UNWIND $rows AS r CREATE (:Out {value: r})` under `max_rows: 2`
+/// (`phase6b_slice4d.rs:1673-1688`). Two rows commit one node each, holding its own row's value,
+/// in row order (`phase4_write.rs:194-207`, `:621-652`; `phase6b_slice4b_live.rs:419-439`), with
+/// the generator's rows counted beneath the write (`:615-672`). A third row is the generator's
+/// `ResourceLimit` before anything is staged, and the rollback reopens to the baseline.
+#[test]
+fn an_unwind_led_create_commits_a_node_per_row_under_max_rows() {
+    for rows in [&[1, 2][..], &[1, 2, 3]] {
+        let (authority, owned, _) = seeded("contract-create-unwind");
+        let baseline = state(owned.handle());
+        let params = rows_param(rows);
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(4);
+        let caps = Caps {
+            max_rows: 2,
+            ..Caps::default()
+        };
+        let ctx = ExecCtx::new(&profile, &gov, caps);
+        let write = owned.handle().begin_write().expect("write");
+        let read = write.local_read();
+        let out = write.intern_label("Out").expect("Out");
+        let value = write.intern_propkey("value").expect("value");
+        let mut compiler = Compiler::new(&write, &read, false);
+        let plan = PhysicalPlan::Scan(unwound(&params));
+        let op = compiler
+            .compile_plan(plan, &create_out())
+            .expect("compiles");
+        let got = drive(op, &ctx, 2);
+        let staged = read.node_count().expect("count") - 3;
+        drop(read);
+        if rows.len() > 2 {
+            let Err(error) = got else {
+                panic!("a third row is refused")
+            };
+            assert!(matches!(error, TraverseError::Cap("max_rows")), "{error:?}");
+            assert_eq!((error.code(), staged), (ErrorCode::ResourceLimit, 0));
+            // The generator's refusal: the input `Eager` caps `max_rows` too, after a third yield.
+            assert_eq!(profile.rows_for(OpId(0)), 2, "a generator refusal");
+            write.rollback();
+            let owned = reopen(&authority, owned);
+            assert_eq!(state(owned.handle()), baseline);
+            continue;
+        }
+        write.commit().expect("commit");
+        // `ApplyUnwind` is `OpId(0)`; `Create` is `OpId(2)`, between the two `Eager`s.
+        assert_eq!(
+            profile.rows_for(OpId(0)),
+            2,
+            "the generator beneath the write"
+        );
+        assert_eq!(
+            profile.rows_for(OpId(2)),
+            2,
+            "one Create row per generated row"
+        );
+        let owned = reopen(&authority, owned);
+        let got = got.expect("drive");
+        assert_eq!((got.len(), staged), (2, 2));
+        for (row, &r) in got.iter().zip(rows) {
+            let props = PropMap::from([(value, Value::Int(r))]);
+            let want = format!("{:?} {props:?}", [out]);
+            assert_eq!(node_line(owned.handle(), node_in(row, 1)), want);
+        }
+    }
+}
+
+/// `UNWIND [7] AS r CREATE (x:Out {value: r})-[:OUT {value: r}]->(y ..)-[:OUT ..]->(z ..)`,
+/// committed (`phase4_write.rs:228-246`, `:346-370`, `:486-506`): after reopen every node holds the
+/// row's value, and the two relationships, with theirs, run `x -> y -> z` in written order.
+#[test]
+fn a_created_chain_commits_in_written_order() {
+    let (authority, owned, _) = seeded("contract-create-chain");
+    let params = rows_param(&[7]);
+    let gov = MemoryGovernor::new(1 << 20);
+    let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+    let write = owned.handle().begin_write().expect("write");
+    let read = write.local_read();
+    let out = write.intern_label("Out").expect("Out");
+    let ty = write.intern_reltype("OUT").expect("OUT");
+    let value = write.intern_propkey("value").expect("value");
+    let mut compiler = Compiler::new(&write, &read, false);
+    let plan = PhysicalPlan::Scan(unwound(&params));
+    let path = chain(|| PatternDirection::Outgoing);
+    let op = compiler.compile_plan(plan, &path).expect("compiles");
+    let row = drive(op, &ctx, 6).expect("drive").remove(0);
+    drop(read);
+    write.commit().expect("commit");
+    let owned = reopen(&authority, owned);
+    let db = owned.handle();
+    let [x, y, z] = [1, 2, 4].map(|slot| node_in(&row, slot));
+    let props = PropMap::from([(value, Value::Int(7))]);
+    for id in [x, y, z] {
+        assert_eq!(node_line(db, id), format!("{:?} {props:?}", [out]));
+    }
+    assert_eq!(out_of(db, x, ty), [format!("{y:?} {props:?}")]);
+    assert_eq!(out_of(db, y, ty), [format!("{z:?} {props:?}")]);
+    assert!(out_of(db, z, ty).is_empty());
+}
+
+/// `MATCH (a:Anchor {key: 'a'}) CREATE (a)-[:KNOWS]->(b:Out)`, committed
+/// (`phase4_write.rs:249-278`): one node is new, `a` is not created again, and `a` holds exactly
+/// the one new relationship.
+#[test]
+fn a_reused_endpoint_is_not_created_again() {
+    let (authority, owned, [a, _]) = seeded("contract-create-reuse");
+    let gov = MemoryGovernor::new(1 << 20);
+    let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+    let write = owned.handle().begin_write().expect("write");
+    let read = write.local_read();
+    let anchor = write.intern_label("Anchor").expect("Anchor");
+    let mut compiler = Compiler::new(&write, &read, false);
+    let matched: BoxedOp<'_, NoProfile> = Box::new(NodesByIds::new(OpId(0), vec![a], 0));
+    let path = arrow(0, "KNOWS", Vec::new(), (NodeBinding::Fresh(1), vec!["Out"]));
+    let op = compiler.compile_plan(PhysicalPlan::Scan(matched), &path);
+    let row = drive(op.expect("compiles"), &ctx, 2)
+        .expect("drive")
+        .remove(0);
+    let knows = write.intern_reltype("KNOWS").expect("KNOWS");
+    drop(read);
+    write.commit().expect("commit");
+    let owned = reopen(&authority, owned);
+    let db = owned.handle();
+    assert_eq!(db.node_count().expect("nodes"), 3 + 1);
+    assert_eq!(
+        db.label_cardinality(anchor).expect("anchors"),
+        2,
+        "`a` reused"
+    );
+    let b = node_in(&row, 1);
+    assert_eq!(
+        out_of(db, a, knows),
+        [format!("{b:?} {:?}", PropMap::new())]
+    );
+}
+
+/// `MATCH (a:Anchor) CREATE (:Anchor) RETURN ..`, plain, `LIMIT 1` or `SKIP 1`, committed: exactly
+/// one node per pre-existing anchor is created (Halloween, `phase4_write.rs:281-314`), and `LIMIT`
+/// and `SKIP` shape the rows returned, never the rows created (`:543-618`). Uncontrolled (the
+/// consumer's path), `Create` batches this single-node shape (`create.rs:344`), whose chunk alone
+/// freezes the match and stages every row first; under a never-fired token it streams, so the
+/// input-side `Eager` freezes the match and the output-side one stages every row before a yield.
+#[test]
+fn the_match_is_frozen_and_limit_or_skip_create_every_row() {
+    let tops = [("", 2), ("LIMIT 1", 1), ("SKIP 1", 1)];
+    let legs = [false, true].map(|streaming| tops.map(|top| (streaming, top)));
+    for (streaming, (top, returned)) in legs.into_iter().flatten() {
+        let (authority, owned, _) = seeded("contract-create-halloween");
+        let gov = MemoryGovernor::new(1 << 20);
+        let mut ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+        if streaming {
+            ctx = ctx.with_cancel(CancellationToken::new());
+        }
+        let write = owned.handle().begin_write().expect("write");
+        let read = write.local_read();
+        let anchor = write.intern_label("Anchor").expect("Anchor");
+        let mut compiler = Compiler::new(&write, &read, false);
+        let scan: BoxedOp<'_, NoProfile> = Box::new(LabelScan::new(OpId(0), &read, anchor, 0));
+        let again = vec![BoundCreatePath {
+            start: BoundCreateNode {
+                binding: NodeBinding::Fresh(1),
+                labels: vec!["Anchor"],
+                props: Vec::new(),
+            },
+            steps: Vec::new(),
+        }];
+        let op = compiler.compile_plan(PhysicalPlan::Scan(scan), &again);
+        let op = op.expect("compiles");
+        let op: BoxedOp<'_, NoProfile> = match top {
+            "LIMIT 1" => Box::new(Limit::new(OpId(9), op, 1)),
+            "SKIP 1" => Box::new(Skip::new(OpId(9), op, 1)),
+            _ => op,
+        };
+        let rows = drive(op, &ctx, 2).expect("drive").len();
+        assert_eq!(rows, returned, "{top}, streaming {streaming}");
+        drop(read);
+        write.commit().expect("commit");
+        let owned = reopen(&authority, owned);
+        let anchors = owned.handle().label_cardinality(anchor).expect("anchors");
+        assert_eq!(anchors, 2 + 2, "{top}, streaming {streaming}");
+    }
+}
+
+/// `UNWIND [7] AS r CREATE <the chain> CREATE (w:Out {value: v})`, `v` the staged relationship, a
+/// staged node or an unbound name (`phase5_statement.rs:3523-3566`, `:4008`;
+/// `phase4_write.rs:509-540`): the second `CREATE` fails with that payload after the first staged
+/// its three nodes and two relationships, and the rollback reopens to the baseline
+/// (`phase4_write.rs:675-718`).
+#[test]
+fn a_non_storable_value_fails_after_the_staged_prefix_and_rolls_back() {
+    for (slot, payload) in [(3, "an edge"), (1, "a node"), (7, "an unbound value")] {
+        let (authority, owned, _) = seeded("contract-create-payload");
+        let baseline = state(owned.handle());
+        let params = rows_param(&[7]);
+        let gov = MemoryGovernor::new(1 << 20);
+        let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+        let write = owned.handle().begin_write().expect("write");
+        let read = write.local_read();
+        let mut compiler = Compiler::new(&write, &read, false);
+        let plan = PhysicalPlan::Scan(unwound(&params));
+        let first = compiler.compile_plan(plan, &chain(|| PatternDirection::Outgoing));
+        let second = vec![BoundCreatePath {
+            start: BoundCreateNode {
+                binding: NodeBinding::Fresh(6),
+                labels: vec!["Out"],
+                props: vec![("value", slot)],
+            },
+            steps: Vec::new(),
+        }];
+        let plan = PhysicalPlan::Scan(first.expect("first compiles"));
+        let op = compiler
+            .compile_plan(plan, &second)
+            .expect("second compiles");
+        let got = drive(op, &ctx, 8);
+        let staged = (
+            read.node_count().expect("nodes"),
+            read.edge_count().expect("edges"),
+        );
+        drop(read);
+        let Err(error) = got else {
+            panic!("{payload}: refused")
+        };
+        assert!(
+            matches!(error, TraverseError::NotAPropertyValue(p) if p == payload),
+            "{error:?}"
+        );
+        assert_eq!(
+            staged,
+            (3 + 3, 1 + 2),
+            "{payload}: the first CREATE's prefix"
+        );
+        write.rollback();
+        let owned = reopen(&authority, owned);
+        assert_eq!(state(owned.handle()), baseline);
+    }
+}
+
+/// `(a)-[:rel_type {props}]->(to)`, `a` reused from slot `from`; `to` with its labels.
+fn arrow(
+    from: usize,
+    rel_type: &'static str,
+    props: Vec<(&'static str, usize)>,
+    (to, labels): (NodeBinding, Vec<&'static str>),
+) -> Vec<BoundCreatePath> {
+    let node = |binding, labels| BoundCreateNode {
+        binding,
+        labels,
+        props: Vec::new(),
+    };
+    let edge = BoundCreateEdge {
+        slot: None,
+        rel_type,
+        direction: PatternDirection::Outgoing,
+        props,
+    };
+    vec![BoundCreatePath {
+        start: node(NodeBinding::Reused(from), Vec::new()),
+        steps: vec![(edge, node(to, labels))],
+    }]
+}
+
+/// `Person`s keyed `keys`, in order; committed (R16's write interns `KNOWS` and `weight`).
+fn persons(keys: &[i64]) -> (TemporaryCleanupAuthority, Owned, Vec<NodeId>) {
+    let target = TemporaryDatabaseTarget::reserve("contract-create-r16").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |p| Database::create(p)).expect("db");
+    let write = owned.handle().begin_write().expect("write");
+    let person = write.intern_label("Person").expect("Person");
+    let key = write.intern_propkey("key").expect("key");
+    let ids = keys
+        .iter()
+        .map(|&k| {
+            let props = PropMap::from([(key, Value::Int(k))]);
+            write.create_node(vec![person], props).expect("person")
+        })
+        .collect();
+    write.commit().expect("commit");
+    (authority, owned, ids)
+}
+
+/// One R16 row, `{s, d, w}`.
+fn r16_row((s, d, w): (i64, i64, i64)) -> Value {
+    let field = |name: &str, v| (name.to_string(), Value::Int(v));
+    Value::Map([field("s", s), field("d", d), field("w", w)].into())
+}
+
+/// A committed `KNOWS` as `r16` renders it.
+fn knows_line(a: NodeId, b: NodeId, row: (i64, i64, i64)) -> String {
+    format!("{a:?} {b:?} {:?}", [r16_row(row)])
+}
+
+/// R16's correlated seek (`BoundValueAnchorSource::OtherField`, `execute.rs:242-249`): the
+/// `Person`s whose `key` equals `field` of the row in slot 0, from the write's label cursor (the
+/// `grax_index` seek is out of reach, J-5; `consumer_contract_unwind.rs`'s twin is in another test
+/// crate).
+fn field_seek<'t>(
+    read: &'t LocalRead<'_>,
+    db: DatabaseId,
+    (person, key): (LabelId, PropKeyId),
+    field: &'static str,
+) -> AppliedSeekFn<'t, CollectProfile> {
+    Box::new(move |frame, ctx| {
+        let EvalCell::Value(Value::Map(row)) = frame.get(0) else {
+            return Err(TraverseError::Dangling("an R16 row"));
+        };
+        let want = row[field].clone();
+        let cursor = read.label_cursor(person.get(), Some(ctx.governor))?;
+        let hits = cursor.filter_map(move |id| {
+            let id = match id {
+                Ok(id) => NodeId(id),
+                Err(e) => return Some(Err(TraverseError::from(e))),
+            };
+            match read.node(id, db) {
+                Ok(node) => {
+                    let found = node.and_then(|n| n.props.get(&key).map(|k| total_cmp(k, &want)));
+                    (found == Some(Ordering::Equal)).then_some(Ok(id))
+                }
+                Err(e) => Some(Err(TraverseError::from(e))),
+            }
+        });
+        Ok(Box::new(hits) as Box<dyn Iterator<Item = _>>)
+    })
+}
+
+/// R16 (`phase6b_slice4f.rs:19-21`) over `rows`: `UNWIND $rows AS r MATCH (a:Person {key: r.s})
+/// MATCH (b:Person {key: r.d}) CREATE (a)-[:KNOWS {weight: r}]->(b)`, the two `ApplySeek`s over
+/// `ApplyUnwind` and `Create` over them with no input-side `Eager`; committed and reopened. The
+/// rows out and every committed `KNOWS` (`knows_line`), sorted. The stand-in's property values are
+/// slot reads, so `weight` holds the row `r` rather than `r.w`.
+fn r16(
+    authority: &TemporaryCleanupAuthority,
+    owned: Owned,
+    people: &[NodeId],
+    rows: &[(i64, i64, i64)],
+) -> (usize, Vec<String>) {
+    let list = Value::List(rows.iter().map(|&row| r16_row(row)).collect());
+    let params = HashMap::from([("rows".to_string(), list)]);
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(16);
+    let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+    let db = owned.handle().database_id();
+    let write = owned.handle().begin_write().expect("write");
+    let read = write.local_read();
+    let person = write.intern_label("Person").expect("Person");
+    let key = write.intern_propkey("key").expect("key");
+    let knows = write.intern_reltype("KNOWS").expect("KNOWS");
+    let mut compiler = Compiler::new(&write, &read, false);
+    let inner: BoxedOp<'_, CollectProfile> = Box::new(ApplySeek::new(
+        OpId(10),
+        unwound(&params),
+        1,
+        field_seek(&read, db, (person, key), "s"),
+        None,
+    ));
+    let outer: BoxedOp<'_, CollectProfile> = Box::new(ApplySeek::new(
+        OpId(11),
+        inner,
+        2,
+        field_seek(&read, db, (person, key), "d"),
+        None,
+    ));
+    let path = arrow(
+        1,
+        "KNOWS",
+        vec![("weight", 0)],
+        (NodeBinding::Reused(2), Vec::new()),
+    );
+    let op = compiler.compile_plan(PhysicalPlan::ApplySeek(outer), &path);
+    let out = drive(op.expect("compiles"), &ctx, 3).expect("drive").len();
+    assert_eq!(compiler.node_groups[0].len(), 2, "no input-side Eager");
+    // `Create` is `OpId(1)`: the frozen input takes no id.
+    assert_eq!(
+        profile.rows_for(OpId(1)),
+        out as u64,
+        "one Create row per mutation"
+    );
+    assert_eq!(gov.in_use(), 0);
+    drop(read);
+    write.commit().expect("commit");
+    let owned = reopen(authority, owned);
+    let db = owned.handle();
+    let mut edges = Vec::new();
+    for &a in people {
+        for (edge, b, ty) in db.out_neighbors(a).expect("out") {
+            let e = db.edge(edge).expect("read").expect("present");
+            assert_eq!(ty, knows);
+            let props: Vec<_> = e.props.into_values().collect();
+            edges.push(format!("{a:?} {b:?} {props:?}"));
+        }
+    }
+    edges.sort();
+    (out, edges)
+}
+
+/// R16 (`phase6b_slice4f.rs:246-300`, at 20 rows for 1000): one `KNOWS` per generated row, from
+/// the `Person` keyed `s` to the one keyed `d`, one result row per mutation, durable.
+#[test]
+fn r16_creates_one_relationship_per_generated_row() {
+    let (authority, owned, people) = persons(&(0..40).collect::<Vec<_>>());
+    let rows: Vec<_> = (0..20).map(|i| (i, 20 + i, 7_000 + i)).collect();
+    let (out, edges) = r16(&authority, owned, &people, &rows);
+    assert_eq!(out, 20);
+    let at = |k: i64| people[k as usize];
+    let mut want: Vec<_> = rows
+        .iter()
+        .map(|&r| knows_line(at(r.0), at(r.1), r))
+        .collect();
+    want.sort();
+    assert_eq!(edges, want);
+}
+
+/// `phase6b_slice4f.rs:302-325`: keys `1, 1, 2, 2, 2` and one row `(1, 2, 9)` create the full
+/// cross product, six relationships.
+#[test]
+fn duplicate_anchors_keep_the_full_cross_product() {
+    let (authority, owned, people) = persons(&[1, 1, 2, 2, 2]);
+    let (out, edges) = r16(&authority, owned, &people, &[(1, 2, 9)]);
+    assert_eq!(out, 6);
+    let mut want = Vec::new();
+    for &a in &people[..2] {
+        for &b in &people[2..] {
+            want.push(knows_line(a, b, (1, 2, 9)));
+        }
+    }
+    // Ids below 10, so this order is already the sorted one.
+    assert!(people.iter().all(|n| n.0 < 10), "{people:?}");
+    assert_eq!(edges, want);
+}
+
+// ---- `control_test` (gated) ------------------------------------------------------------------
 
 #[cfg(feature = "control-test")]
 #[derive(Clone, Copy, Debug)]
@@ -724,7 +1198,7 @@ fn controlled_terminals_and_cancel_first_precedence_match() {
         assert_eq!(unwind_checkpoints, 1, "{trip:?}");
         assert_eq!(sequence_checkpoints, 1, "{trip:?}");
         // F6: the unwind arm trips on `ApplyUnwind`'s checkpoint, the sequence arm on `Create`'s,
-        // so neither stages a node.
+        // so neither stages a node: the seeded three remain.
         assert_eq!((unwind_staged, sequence_staged), (3, 3), "{trip:?}");
         let expected = if matches!(trip, ControlTrip::Deadline) {
             ErrorCode::DeadlineExceeded
@@ -776,9 +1250,12 @@ fn an_injected_create_failure_rolls_back_both_arms() {
         control_test::set_on_mutation(Some(Box::new(move || seen.set(seen.get() + 1))));
         let (terminal, _, _) = run_arm(owned.handle(), sequence, &ctx);
         assert!(terminal.is_ok(), "disarmed, the same statement commits");
-        // Unwind: a checkpoint per row and per node staged (2 + 2). Sequence: per item, the
-        // node's checkpoint and the `on_mutation()` after its success (2 × (1 + 1)).
+        // Unwind: a checkpoint per row (`unwind.rs:175`) and per node staged (2 + 2). Sequence: per
+        // item, the node's checkpoint and the `on_mutation()` after its success (2 × (1 + 1)). No
+        // control is attached, so `Create` batches and its checkpoint is the fill's
+        // (`create.rs:189`).
         assert_eq!(calls.get(), 4, "hook calls");
+        let owned = reopen(&authority, owned);
         committed.push(state(owned.handle()));
     }
     assert_eq!(committed[0], committed[1], "the arms commit the same state");

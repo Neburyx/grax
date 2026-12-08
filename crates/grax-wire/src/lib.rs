@@ -4,6 +4,7 @@
 
 pub mod cell;
 mod codec;
+mod consumer;
 mod convert;
 mod dto;
 mod error;
@@ -20,6 +21,7 @@ pub use codec::{
     decode_index_job, decode_index_list, decode_request, decode_response, decode_schema_response,
     decode_terminal_envelope, from_json, to_json,
 };
+pub use consumer::{consume_json_response, ConsumerError, ConsumerOutcome, ReadStreamViolation};
 pub use convert::{
     convert_failure, convert_outcome, convert_value, convert_wire_params, EntityNameResolver,
 };

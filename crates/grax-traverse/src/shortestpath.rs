@@ -125,6 +125,8 @@ impl Search {
 /// `to` is read, never written. The search is breadth-first and drains each node's relationships
 /// in the topology's order, and a node keeps the first relationship it was reached through, so
 /// ties go to the earlier neighbor. `from == to` is the zero-hop path, found without a search.
+/// A relationship already bound in the current uniqueness scope is examined but not walked
+/// (ADR-040); the emitted path's relationships are bound on the trail until the next poll.
 ///
 /// The cap on `max` is checked on the first poll, before the input is pulled. Control is checked
 /// before each frontier node's relationships are read (not before a zero-hop row).
@@ -144,6 +146,7 @@ pub struct ShortestPath<'t, P, T: Topology + ?Sized> {
     direction: Direction,
     rel_type: Option<RelTypeId>,
     max: usize,
+    pushed: usize,
 }
 
 impl<'t, P, T: Topology + ?Sized> ShortestPath<'t, P, T> {
@@ -169,6 +172,7 @@ impl<'t, P, T: Topology + ?Sized> ShortestPath<'t, P, T> {
             direction,
             rel_type,
             max,
+            pushed: 0,
         }
     }
 
@@ -183,6 +187,7 @@ impl<P: ProfileSink, T: Topology + ?Sized> ShortestPath<'_, P, T> {
     /// stream are dropped before this returns.
     fn search(
         &self,
+        frame: &Frame,
         ctx: &ExecCtx<'_, P>,
         from: NodeId,
         to: NodeId,
@@ -194,7 +199,7 @@ impl<P: ProfileSink, T: Topology + ?Sized> ShortestPath<'_, P, T> {
             for rel in stream {
                 let rel = rel?;
                 ctx.profile().record_work(self.id, 1);
-                if search.parents.contains_key(&rel.other) {
+                if frame.edge_in_scope(rel.edge) || search.parents.contains_key(&rel.other) {
                     continue;
                 }
                 search.discover(rel.other, (node, rel.edge), ctx.governor)?;
@@ -213,6 +218,12 @@ impl<P: ProfileSink, T: Topology + ?Sized> ShortestPath<'_, P, T> {
 
 impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for ShortestPath<'_, P, T> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        // Unbind the previous row's path first: the input is pulled, the input's end is seen and
+        // every error after a row arises only below this point, so each finds the trail as the
+        // input left it.
+        for _ in 0..std::mem::take(&mut self.pushed) {
+            frame.pop_edge();
+        }
         // A statement's caps and `max` are fixed, so this fails on the first poll or never.
         if self.input.is_some() {
             if let Err(e) = check_path_len(self.max, ctx.caps()) {
@@ -243,12 +254,16 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for ShortestPath<'_, P, T
             } else if self.max == 0 {
                 None
             } else {
-                match self.search(ctx, from, to) {
+                match self.search(frame, ctx, from, to) {
                     Ok(path) => path,
                     Err(e) => return Err(self.fuse(e)),
                 }
             };
             if let Some((nodes, edges)) = path {
+                for &edge in &edges {
+                    frame.push_edge(edge);
+                }
+                self.pushed = edges.len();
                 frame.set_slot(self.path_slot, EvalCell::PathRef { nodes, edges });
                 ctx.profile().record_row(self.id);
                 return Ok(true);
@@ -281,6 +296,8 @@ mod tests {
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
+    use crate::ops::Expand;
+    use crate::pipe::ScopeMark;
     use crate::profile::{CollectProfile, ProfileSink};
 
     type Topo = StoreProductTopology<SnapshotRead>;
@@ -297,6 +314,21 @@ mod tests {
         Vec<NodeId>,
         Vec<EdgeId>,
     ) {
+        let typed: Vec<_> = edges.iter().map(|&(f, t)| (f, t, 0)).collect();
+        typed_graph(tag, n, &typed)
+    }
+
+    /// As `graph`, each edge `(from, to, type)`.
+    fn typed_graph(
+        tag: &str,
+        n: usize,
+        edges: &[(usize, usize, u32)],
+    ) -> (
+        OwnedTemporaryDatabase<Database>,
+        Topo,
+        Vec<NodeId>,
+        Vec<EdgeId>,
+    ) {
         let target = TemporaryDatabaseTarget::reserve(tag).expect("reserve a temporary target");
         let authority = TemporaryCleanupAuthority::new(target);
         let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
@@ -307,8 +339,8 @@ mod tests {
             .collect();
         let rels = edges
             .iter()
-            .map(|&(f, t)| {
-                db.create_edge(ids[f], ids[t], RelTypeId(0), PropMap::new())
+            .map(|&(f, t, ty)| {
+                db.create_edge(ids[f], ids[t], RelTypeId(ty), PropMap::new())
                     .expect("edge")
             })
             .collect();
@@ -330,31 +362,38 @@ mod tests {
         }
     }
 
-    /// Drives `ShortestPath(0 → 1, path in 2, Outgoing, any type, max)` over `pairs`, checking on
-    /// every row the k+1 rule, both ends against the bound slots, no open cursor and the `Query`
-    /// charge at its baseline. Returns the paths, then the operator's rows and work.
+    /// Drives `ShortestPath(0 → 1, path in 2, Outgoing, any type, max)` over `pairs`.
     fn drive(
         topo: &Topo,
         gov: &MemoryGovernor,
         pairs: &[(NodeId, NodeId)],
         max: usize,
     ) -> Result<(Vec<Path>, u64, u64), TraverseError> {
-        let profile = CollectProfile::new(2);
+        let input = Box::new(Pairs(pairs.iter().copied()));
+        drive_in(topo, gov, input, 0, Direction::Outgoing, None, max)
+    }
+
+    type Boxed<'t> = Box<dyn Operator<CollectProfile> + 't>;
+
+    /// Drives `ShortestPath(0 → 1, path in 2, direction, rel_type, max)` over `input` in a frame of
+    /// five slots, checking on every row the k+1 rule, both ends against the bound slots, the
+    /// path's edges on top of the trail, only the input's `below` streams open and the `Query`
+    /// charge at its baseline; and at the end, no open cursor and an empty trail. Returns the
+    /// paths, then the operator's rows and work.
+    fn drive_in<'t, T: Topology + ?Sized>(
+        topo: &'t T,
+        gov: &MemoryGovernor,
+        input: Boxed<'t>,
+        below: usize,
+        direction: Direction,
+        rel_type: Option<RelTypeId>,
+        max: usize,
+    ) -> Result<(Vec<Path>, u64, u64), TraverseError> {
+        let profile = CollectProfile::new(5);
         let ctx = ExecCtx::new(&profile, gov, Caps::default());
         let baseline = gov.in_use_by(MemoryOwner::Query);
-        let input = Box::new(Pairs(pairs.iter().copied()));
-        let mut op = ShortestPath::new(
-            OpId(1),
-            input,
-            topo,
-            0,
-            1,
-            2,
-            Direction::Outgoing,
-            None,
-            max,
-        );
-        let mut frame = Frame::new(3, 8);
+        let mut op = ShortestPath::new(OpId(1), input, topo, 0, 1, 2, direction, rel_type, max);
+        let mut frame = Frame::new(5, 8);
         let mut paths = Vec::new();
         while op.next(&mut frame, &ctx)? {
             let EvalCell::PathRef { nodes, edges } = frame.get(2) else {
@@ -367,7 +406,8 @@ mod tests {
                 ends,
                 "from the bound ends"
             );
-            assert_eq!(live_cursors(), 0, "no stream outlives its row");
+            assert!(frame.trail().ends_with(edges), "bound while live");
+            assert_eq!(live_cursors(), below, "no stream outlives its row");
             assert_eq!(
                 gov.in_use_by(MemoryOwner::Query),
                 baseline,
@@ -377,6 +417,7 @@ mod tests {
         }
         assert_eq!(live_cursors(), 0);
         assert_eq!(gov.in_use_by(MemoryOwner::Query), baseline);
+        assert_eq!(frame.trail_len(), 0, "unbound at the end");
         Ok((paths, profile.rows_for(OpId(1)), profile.work_for(OpId(1))))
     }
 
@@ -502,6 +543,124 @@ mod tests {
         assert_eq!(paths, expected);
         // Entries examined per row: 1, 2, 0, 2 (no path), 1.
         assert_eq!((rows, work), (4, 6));
+    }
+
+    #[test]
+    fn direction_and_type_filters_choose_the_edges_walked() {
+        let outgoing = Direction::Outgoing;
+        let pairs = |topo: &Topo, from, to, direction, rel_type, max| {
+            let input = Box::new(Pairs([(from, to)].into_iter()));
+            drive_in(topo, &gov(), input, 0, direction, rel_type, max).expect("drive")
+        };
+
+        // c→b→a: walked backwards from a, forwards from c; edges in walk order either way.
+        let (_db, topo, n, e) = graph("shortest-incoming", 3, &[(2, 1), (1, 0)]);
+        let (a, b, c) = (n[0], n[1], n[2]);
+        let from_a = pairs(&topo, a, c, Direction::Incoming, None, 3).0;
+        assert_eq!(from_a, [(vec![a, b, c], vec![e[1], e[0]])]);
+        let from_c = pairs(&topo, c, a, outgoing, None, 3).0;
+        assert_eq!(from_c, [(vec![c, b, a], vec![e[0], e[1]])]);
+        assert_eq!(pairs(&topo, a, c, outgoing, None, 3).0, []);
+
+        // c→a (created first), a→b, b→t, c→t: under `Both` a's outgoing entry comes first, so b
+        // is reached before c and ends the tie.
+        let edges = [(2, 0), (0, 1), (1, 3), (2, 3)];
+        let (_db, topo, n, e) = graph("shortest-both", 4, &edges);
+        let (a, b, t) = (n[0], n[1], n[3]);
+        let (paths, _, work) = pairs(&topo, a, t, Direction::Both, None, 3);
+        assert_eq!((paths, work), (vec![(vec![a, b, t], vec![e[1], e[2]])], 3));
+        assert_eq!(pairs(&topo, a, t, Direction::Incoming, None, 3).0, []);
+
+        // a→t of type 1, and a→b→t of type 0.
+        let edges = [(0, 2, 1), (0, 1, 0), (1, 2, 0)];
+        let (_db, topo, n, e) = typed_graph("shortest-typed", 3, &edges);
+        let (a, b, t) = (n[0], n[1], n[2]);
+        let direct = vec![(vec![a, t], vec![e[0]])];
+        let typed = vec![(vec![a, b, t], vec![e[1], e[2]])];
+        let cases = [
+            (None, 3, &direct),
+            (Some(RelTypeId(0)), 3, &typed),
+            (Some(RelTypeId(1)), 3, &direct),
+            (Some(RelTypeId(0)), 1, &vec![]),
+        ];
+        for (rel_type, max, expected) in cases {
+            let paths = pairs(&topo, a, t, outgoing, rel_type, max).0;
+            assert_eq!(&paths, expected, "{rel_type:?} {max}");
+        }
+    }
+
+    /// Records the trail at each pull of `input`, before pulling it.
+    struct Probe<'t> {
+        input: Boxed<'t>,
+        seen: &'t RefCell<Vec<Vec<EdgeId>>>,
+    }
+
+    impl Operator<CollectProfile> for Probe<'_> {
+        fn next(
+            &mut self,
+            frame: &mut Frame,
+            ctx: &ExecCtx<'_, CollectProfile>,
+        ) -> Result<bool, TraverseError> {
+            self.seen.borrow_mut().push(frame.trail().to_vec());
+            self.input.next(frame, ctx)
+        }
+    }
+
+    /// `(a, t)` into slots 0 and 1, then `Expand` from slot 0 binding each relationship of a into
+    /// slots 3 and 4.
+    fn bound_upstream<'t>(topo: &'t Topo, a: NodeId, t: NodeId) -> Boxed<'t> {
+        let pairs = Box::new(Pairs([(a, t)].into_iter()));
+        let (out, any) = (Direction::Outgoing, None);
+        Box::new(Expand::new(OpId(2), pairs, topo, 0, 3, 4, out, any))
+    }
+
+    #[test]
+    fn an_edge_bound_upstream_is_not_walked() {
+        // a→b→t and a→c→d→t; the upstream `Expand` binds a→b, then a→c.
+        let edges = [(0, 1), (1, 4), (0, 2), (2, 3), (3, 4)];
+        let (_db, topo, n, e) = graph("shortest-upstream", 5, &edges);
+        let (a, b, c, d, t) = (n[0], n[1], n[2], n[3], n[4]);
+        let seen = RefCell::default();
+        let input = Box::new(Probe {
+            input: bound_upstream(&topo, a, t),
+            seen: &seen,
+        });
+        let out = Direction::Outgoing;
+        let (paths, rows, work) = drive_in(&topo, &gov(), input, 1, out, None, 3).expect("drive");
+        let expected = [
+            (vec![a, c, d, t], vec![e[2], e[3], e[4]]),
+            (vec![a, b, t], vec![e[0], e[1]]),
+        ];
+        assert_eq!(paths, expected);
+        // Each row skips the bound edge: entries 2 + 1 + 1, then 2 + 1.
+        assert_eq!((rows, work), (2, 7));
+        // At each pull the trail holds only what the input itself bound.
+        assert_eq!(*seen.borrow(), [vec![], vec![e[0]], vec![e[2]]]);
+
+        // a→b→t only: with a→b bound there is no path.
+        let (_db, topo, n, _) = graph("shortest-upstream-only", 3, &[(0, 1), (1, 2)]);
+        let input = bound_upstream(&topo, n[0], n[2]);
+        let (paths, rows, work) = drive_in(&topo, &gov(), input, 1, out, None, 3).expect("drive");
+        assert_eq!((paths.len(), rows, work), (0, 0, 1));
+    }
+
+    #[test]
+    fn a_scope_mark_makes_an_upstream_edge_usable_again() {
+        let (_db, topo, n, e) = graph("shortest-scope", 3, &[(0, 1), (1, 2)]);
+        let (a, b, t) = (n[0], n[1], n[2]);
+        for scoped in [true, false] {
+            let mut input = bound_upstream(&topo, a, t);
+            if scoped {
+                input = Box::new(ScopeMark::new(OpId(3), input));
+            }
+            let out = Direction::Outgoing;
+            let (paths, _, work) = drive_in(&topo, &gov(), input, 1, out, None, 3).expect("drive");
+            if scoped {
+                assert_eq!((paths, work), (vec![(vec![a, b, t], vec![e[0], e[1]])], 2));
+            } else {
+                assert_eq!((paths.len(), work), (0, 1));
+            }
+        }
     }
 
     /// hashbrown's bucket count for a table of this usable capacity (inverse of its 7/8 rule).
@@ -735,6 +894,7 @@ mod tests {
             (BASE, BASE)
         );
         assert_eq!(live_cursors(), 0, "streams dropped");
+        assert_eq!(frame.trail_len(), 0, "a row's path unbound");
         let before = pulls.get();
         assert!(matches!(op.next(frame, ctx), Ok(false)), "fused");
         assert_eq!(pulls.get(), before, "input not pulled again");
@@ -834,6 +994,7 @@ mod tests {
         token.cancel();
         let cancelled = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token);
         for (rows, ctx) in [(&rows[..], &ctx), (&[][..], &ctx), (&rows[..], &cancelled)] {
+            let mut frame = Frame::new(3, 8);
             let pulls = Cell::new(0);
             let mut op = over(rows, &pulls, false, &fake, 65);
             let error = op.next(&mut frame, ctx);
@@ -949,6 +1110,7 @@ mod tests {
             let mut op = over(rows, &pulls, true, &fake, 3);
             for _ in rows {
                 assert!(op.next(&mut frame, &ctx).expect("row"));
+                assert_eq!(frame.trail(), [EdgeId(1)], "bound while live");
             }
             let error = op.next(&mut frame, &ctx);
             assert!(matches!(error, Err(TraverseError::Dangling("input"))));

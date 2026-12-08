@@ -2,6 +2,7 @@
 
 mod build;
 mod error;
+mod health_admin;
 mod response;
 mod seed;
 
@@ -41,5 +42,6 @@ pub fn all_cases() -> Vec<FixtureCase> {
     let mut cases = seed::cases();
     cases.extend(error::cases());
     cases.extend(response::cases());
+    cases.extend(health_admin::cases());
     build::sorted(cases)
 }

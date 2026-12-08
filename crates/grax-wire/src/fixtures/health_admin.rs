@@ -1,0 +1,116 @@
+//! The Health family (the capability advertisement empty and populated, each with its
+//! `HealthResponse` twin) and the Admin family (the index documents, which have no `grax.v1`
+//! message, and the schema with its `SchemaResponse` twin).
+
+use std::collections::BTreeMap;
+
+use super::build::{json_case, protobuf_case};
+use super::{FixtureCase, FixtureFamily};
+use crate::proto;
+use crate::{
+    WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata,
+    WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState,
+    WireIndexList, WireIndexState, WireJobKind, WireSchemaResponse, WireServiceState, WireVersion,
+};
+
+pub(super) fn cases() -> Vec<FixtureCase> {
+    let mut cases = Vec::new();
+    health_cases(&mut cases);
+    admin_cases(&mut cases);
+    cases
+}
+
+/// An advertisement of `(id, reserved metadata)` entries, sorted by id on construction (U-39).
+fn advertisement(entries: &[(&str, &[(&str, &str)])]) -> WireCapabilityAdvertisement {
+    let entries = entries
+        .iter()
+        .map(|(id, reserved)| {
+            let reserved: BTreeMap<String, String> = reserved
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            WireCapabilityEntry {
+                id: WireCapabilityId::parse(id)
+                    .unwrap_or_else(|error| panic!("capability id {id}: {error}")),
+                metadata: WireCapabilityMetadata::new(reserved)
+                    .unwrap_or_else(|error| panic!("capability {id} metadata: {error}")),
+            }
+        })
+        .collect();
+    WireCapabilityAdvertisement::new(entries)
+        .unwrap_or_else(|error| panic!("capability advertisement: {error}"))
+}
+
+/// Both documents carry the counters of the tier-3 `capability_populated` file, so `default`
+/// differs from it only in its advertisement.
+fn health_cases(cases: &mut Vec<FixtureCase>) {
+    let health = |capabilities| WireHealthResponse {
+        format_version: WireVersion::CURRENT,
+        state: WireServiceState::Running,
+        active_reads: 1,
+        active_writes: 0,
+        read_queue_depth: 2,
+        reserved_bytes: 4096,
+        scheduler_id: 7,
+        config_fingerprint: 0xDEAD_BEEF,
+        capabilities,
+    };
+    let documents = [
+        ("capability_default", WireCapabilityAdvertisement::default()),
+        (
+            "capability_populated",
+            advertisement(&[("cap.fixture.example", &[("example", "fixture")])]),
+        ),
+    ];
+    for (name, capabilities) in documents {
+        let health = health(capabilities);
+        cases.push(json_case(FixtureFamily::Health, name, &health));
+        let twin = proto::wire_health_to_proto(&health);
+        cases.push(protobuf_case(FixtureFamily::Health, name, &twin));
+    }
+}
+
+/// The spec examples (spec :384, :425, :486, :517) byte for byte.
+fn admin_cases(cases: &mut Vec<FixtureCase>) {
+    use FixtureFamily::Admin;
+    let request = WireIndexDdlRequest {
+        label: "Person".to_owned(),
+        property: "name".to_owned(),
+        format_version: WireVersion::CURRENT,
+    };
+    cases.push(json_case(Admin, "index_ddl_request", &request));
+    let job = WireIndexJob {
+        format_version: WireVersion::CURRENT,
+        job_id: 0,
+        kind: WireJobKind::Create,
+        index_id: 0,
+        generation: 0,
+        label: "Person".to_owned(),
+        property: "name".to_owned(),
+        state: WireIndexJobState::Online,
+        error: None,
+        progress: Some("3".to_owned()),
+    };
+    cases.push(json_case(Admin, "index_job", &job));
+    let list = WireIndexList {
+        format_version: WireVersion::CURRENT,
+        indexes: vec![WireIndexDescriptor {
+            label: "Person".to_owned(),
+            property: "name".to_owned(),
+            index_id: 0,
+            generation: 0,
+            state: WireIndexState::Online,
+        }],
+    };
+    cases.push(json_case(Admin, "index_list", &list));
+    let schema = WireSchemaResponse {
+        format_version: WireVersion::CURRENT,
+        labels: vec!["Person".to_owned()],
+        relationship_types: vec!["KNOWS".to_owned()],
+        property_keys: vec!["name".to_owned(), "age".to_owned()],
+    };
+    cases.push(json_case(Admin, "schema", &schema));
+    // The only Admin document a `grax.v1` message carries.
+    let twin = proto::wire_schema_to_proto(&schema);
+    cases.push(protobuf_case(Admin, "schema", &twin));
+}

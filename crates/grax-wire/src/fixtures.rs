@@ -1,5 +1,6 @@
 //! Canonical wire fixture descriptors and their producer.
 
+mod bounds;
 mod build;
 mod control;
 mod error;
@@ -45,5 +46,7 @@ pub fn all_cases() -> Vec<FixtureCase> {
     cases.extend(response::cases());
     cases.extend(health_admin::cases());
     cases.extend(control::cases());
+    let invalid = bounds::cases(&cases);
+    cases.extend(invalid);
     build::sorted(cases)
 }

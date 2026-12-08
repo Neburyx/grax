@@ -310,7 +310,7 @@ const fn injected_failure() -> bool {
 }
 
 /// Converts a cell to a storable value. `Null` passes through: storage drops null entries.
-fn property_value(cell: &EvalCell) -> Result<Value, TraverseError> {
+pub(crate) fn property_value(cell: &EvalCell) -> Result<Value, TraverseError> {
     match cell {
         EvalCell::Value(v) => Ok(v.clone()),
         EvalCell::Empty => Err(TraverseError::NotAPropertyValue("an unbound value")),

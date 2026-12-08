@@ -1,0 +1,1 @@
+{"query_handle":"ABEiM0RVZneImaq7zN3u_w","requested_deadline":null,"statement":"RETURN $i AS i","params":{"b":true,"f":1.5,"i":42,"l":[1,"two"],"m":{"k":3},"n":null,"s":"text"},"mode":"read","framing":"json","format_version":2}

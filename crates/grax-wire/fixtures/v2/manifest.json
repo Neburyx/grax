@@ -1,0 +1,1394 @@
+[
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.index_ddl_request",
+    "path": "admin/index_ddl_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.index_job",
+    "path": "admin/index_job.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.index_list",
+    "path": "admin/index_list.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.schema",
+    "path": "admin/schema.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "admin",
+    "id": "admin.schema.protobuf",
+    "path": "admin/schema.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.bytes",
+    "path": "cell/bytes.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.bytes.protobuf",
+    "path": "cell/bytes.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.collect_node",
+    "path": "cell/collect_node.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.collect_node.protobuf",
+    "path": "cell/collect_node.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.database_uuid",
+    "path": "cell/database_uuid.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.database_uuid.protobuf",
+    "path": "cell/database_uuid.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.edge",
+    "path": "cell/edge.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.edge.protobuf",
+    "path": "cell/edge.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.float_nan",
+    "path": "cell/float_nan.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.float_nan.protobuf",
+    "path": "cell/float_nan.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.float_neg_zero",
+    "path": "cell/float_neg_zero.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.float_neg_zero.protobuf",
+    "path": "cell/float_neg_zero.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.int_unsafe",
+    "path": "cell/int_unsafe.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.int_unsafe.protobuf",
+    "path": "cell/int_unsafe.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.map_escape",
+    "path": "cell/map_escape.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.map_escape.protobuf",
+    "path": "cell/map_escape.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.node",
+    "path": "cell/node.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.node.protobuf",
+    "path": "cell/node.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.path",
+    "path": "cell/path.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.path.protobuf",
+    "path": "cell/path.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.path_single_node",
+    "path": "cell/path_single_node.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.path_single_node.protobuf",
+    "path": "cell/path_single_node.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "cell",
+    "id": "cell.str_lookalike",
+    "path": "cell/str_lookalike.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "cell",
+    "id": "cell.str_lookalike.protobuf",
+    "path": "cell/str_lookalike.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.bound_capability_entries_exact",
+    "path": "control/bound_capability_entries_exact.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.bound_capability_entries_one_over",
+    "path": "control/bound_capability_entries_one_over.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.bound_cell_depth_exact",
+    "path": "control/bound_cell_depth_exact.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.bound_cell_depth_one_over",
+    "path": "control/bound_cell_depth_one_over.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.bound_value_bytes_exact.protobuf",
+    "path": "control/bound_value_bytes_exact.pb"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.bound_value_bytes_one_over.protobuf",
+    "path": "control/bound_value_bytes_one_over.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.cancel_request",
+    "path": "control/cancel_request.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.cancel_request.protobuf",
+    "path": "control/cancel_request.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.cancel_response",
+    "path": "control/cancel_response.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.cancel_response.protobuf",
+    "path": "control/cancel_response.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.capability_advertisement",
+    "path": "control/capability_advertisement.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.capability_advertisement.protobuf",
+    "path": "control/capability_advertisement.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.deadline_clamped",
+    "path": "control/deadline_clamped.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.deadline_clamped.protobuf",
+    "path": "control/deadline_clamped.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.deadline_effective",
+    "path": "control/deadline_effective.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.deadline_effective.protobuf",
+    "path": "control/deadline_effective.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.deadline_requested",
+    "path": "control/deadline_requested.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.non_canonical_base64_trailing_bits",
+    "path": "control/non_canonical_base64_trailing_bits.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.non_canonical_base64_unpadded",
+    "path": "control/non_canonical_base64_unpadded.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.non_canonical_f64_spelling",
+    "path": "control/non_canonical_f64_spelling.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.non_canonical_id_leading_zero",
+    "path": "control/non_canonical_id_leading_zero.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.non_canonical_int_native_unsafe",
+    "path": "control/non_canonical_int_native_unsafe.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.non_canonical_int_tag_leading_zero",
+    "path": "control/non_canonical_int_tag_leading_zero.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.non_canonical_int_tag_safe",
+    "path": "control/non_canonical_int_tag_safe.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.non_canonical_map_escape_unreserved",
+    "path": "control/non_canonical_map_escape_unreserved.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.non_canonical_uuid_uppercase",
+    "path": "control/non_canonical_uuid_uppercase.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.query_handle",
+    "path": "control/query_handle.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.query_handle.protobuf",
+    "path": "control/query_handle.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.stream_clean",
+    "path": "control/stream_clean.ndjson"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.stream_empty_rows",
+    "path": "control/stream_empty_rows.ndjson"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.stream_mid_stream_error",
+    "path": "control/stream_mid_stream_error.ndjson"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.stream_reason_administrative_termination",
+    "path": "control/stream_reason_administrative_termination.ndjson"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.stream_reason_cancelled",
+    "path": "control/stream_reason_cancelled.ndjson"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.stream_reason_commit_critical",
+    "path": "control/stream_reason_commit_critical.ndjson"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.stream_reason_deadline",
+    "path": "control/stream_reason_deadline.ndjson"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.stream_reason_disconnect",
+    "path": "control/stream_reason_disconnect.ndjson"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.terminal_clean",
+    "path": "control/terminal_clean.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.terminal_clean.protobuf",
+    "path": "control/terminal_clean.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.terminal_error",
+    "path": "control/terminal_error.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.terminal_error.protobuf",
+    "path": "control/terminal_error.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.terminal_reason_administrative_termination",
+    "path": "control/terminal_reason_administrative_termination.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.terminal_reason_administrative_termination.protobuf",
+    "path": "control/terminal_reason_administrative_termination.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.terminal_reason_cancelled",
+    "path": "control/terminal_reason_cancelled.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.terminal_reason_cancelled.protobuf",
+    "path": "control/terminal_reason_cancelled.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.terminal_reason_commit_critical",
+    "path": "control/terminal_reason_commit_critical.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.terminal_reason_commit_critical.protobuf",
+    "path": "control/terminal_reason_commit_critical.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.terminal_reason_deadline",
+    "path": "control/terminal_reason_deadline.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.terminal_reason_deadline.protobuf",
+    "path": "control/terminal_reason_deadline.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.terminal_reason_disconnect",
+    "path": "control/terminal_reason_disconnect.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.terminal_reason_disconnect.protobuf",
+    "path": "control/terminal_reason_disconnect.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_cancel_request",
+    "path": "control/unsupported_version_cancel_request.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.unsupported_version_cancel_request.protobuf",
+    "path": "control/unsupported_version_cancel_request.pb"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.unsupported_version_cancel_response.protobuf",
+    "path": "control/unsupported_version_cancel_response.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_capability_advertisement",
+    "path": "control/unsupported_version_capability_advertisement.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.unsupported_version_capability_advertisement.protobuf",
+    "path": "control/unsupported_version_capability_advertisement.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_error_response",
+    "path": "control/unsupported_version_error_response.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.unsupported_version_error_response.protobuf",
+    "path": "control/unsupported_version_error_response.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_health_response",
+    "path": "control/unsupported_version_health_response.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.unsupported_version_health_response.protobuf",
+    "path": "control/unsupported_version_health_response.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_index_ddl_request",
+    "path": "control/unsupported_version_index_ddl_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_index_job",
+    "path": "control/unsupported_version_index_job.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_index_list",
+    "path": "control/unsupported_version_index_list.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_ndjson_header",
+    "path": "control/unsupported_version_ndjson_header.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_ndjson_terminal",
+    "path": "control/unsupported_version_ndjson_terminal.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_request",
+    "path": "control/unsupported_version_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_response",
+    "path": "control/unsupported_version_response.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.unsupported_version_response.protobuf",
+    "path": "control/unsupported_version_response.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_schema_response",
+    "path": "control/unsupported_version_schema_response.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_terminal_envelope",
+    "path": "control/unsupported_version_terminal_envelope.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "control",
+    "id": "control.unsupported_version_terminal_envelope.protobuf",
+    "path": "control/unsupported_version_terminal_envelope.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.already_serving",
+    "path": "error/already_serving.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.already_serving.protobuf",
+    "path": "error/already_serving.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.arithmetic_overflow",
+    "path": "error/arithmetic_overflow.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.arithmetic_overflow.protobuf",
+    "path": "error/arithmetic_overflow.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.busy",
+    "path": "error/busy.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.busy.protobuf",
+    "path": "error/busy.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.cancelled",
+    "path": "error/cancelled.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.cancelled.protobuf",
+    "path": "error/cancelled.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.capacity_error",
+    "path": "error/capacity_error.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.capacity_error.protobuf",
+    "path": "error/capacity_error.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.codec_error",
+    "path": "error/codec_error.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.codec_error.protobuf",
+    "path": "error/codec_error.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.corruption",
+    "path": "error/corruption.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.corruption.protobuf",
+    "path": "error/corruption.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.database_busy",
+    "path": "error/database_busy.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.database_busy.protobuf",
+    "path": "error/database_busy.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.ddl_requires_auto_commit",
+    "path": "error/ddl_requires_auto_commit.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.ddl_requires_auto_commit.protobuf",
+    "path": "error/ddl_requires_auto_commit.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.deadline_exceeded",
+    "path": "error/deadline_exceeded.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.deadline_exceeded.protobuf",
+    "path": "error/deadline_exceeded.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.edge_not_found",
+    "path": "error/edge_not_found.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.edge_not_found.protobuf",
+    "path": "error/edge_not_found.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.index_already_exists",
+    "path": "error/index_already_exists.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.index_already_exists.protobuf",
+    "path": "error/index_already_exists.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.index_encoding_error",
+    "path": "error/index_encoding_error.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.index_encoding_error.protobuf",
+    "path": "error/index_encoding_error.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.index_job_not_found",
+    "path": "error/index_job_not_found.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.index_job_not_found.protobuf",
+    "path": "error/index_job_not_found.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.index_not_found",
+    "path": "error/index_not_found.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.index_not_found.protobuf",
+    "path": "error/index_not_found.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.internal_error",
+    "path": "error/internal_error.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.internal_error.protobuf",
+    "path": "error/internal_error.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.invalid_argument",
+    "path": "error/invalid_argument.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.invalid_argument.protobuf",
+    "path": "error/invalid_argument.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.invalid_configuration",
+    "path": "error/invalid_configuration.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.invalid_configuration.protobuf",
+    "path": "error/invalid_configuration.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.invalid_query",
+    "path": "error/invalid_query.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.invalid_query.protobuf",
+    "path": "error/invalid_query.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.io_error",
+    "path": "error/io_error.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.io_error.protobuf",
+    "path": "error/io_error.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.migration_required",
+    "path": "error/migration_required.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.migration_required.protobuf",
+    "path": "error/migration_required.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.missing_endpoint",
+    "path": "error/missing_endpoint.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.missing_endpoint.protobuf",
+    "path": "error/missing_endpoint.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.node_has_edges",
+    "path": "error/node_has_edges.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.node_has_edges.protobuf",
+    "path": "error/node_has_edges.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.node_not_found",
+    "path": "error/node_not_found.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.node_not_found.protobuf",
+    "path": "error/node_not_found.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.request_too_large",
+    "path": "error/request_too_large.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.request_too_large.protobuf",
+    "path": "error/request_too_large.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.resource_limit",
+    "path": "error/resource_limit.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.resource_limit.protobuf",
+    "path": "error/resource_limit.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.response_buffer_overflow",
+    "path": "error/response_buffer_overflow.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.response_buffer_overflow.protobuf",
+    "path": "error/response_buffer_overflow.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.scheduler_already_running",
+    "path": "error/scheduler_already_running.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.scheduler_already_running.protobuf",
+    "path": "error/scheduler_already_running.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.scheduler_panicked",
+    "path": "error/scheduler_panicked.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.scheduler_panicked.protobuf",
+    "path": "error/scheduler_panicked.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.scheduler_stopped",
+    "path": "error/scheduler_stopped.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.scheduler_stopped.protobuf",
+    "path": "error/scheduler_stopped.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.syntax_error",
+    "path": "error/syntax_error.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.syntax_error.protobuf",
+    "path": "error/syntax_error.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.type_error",
+    "path": "error/type_error.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.type_error.protobuf",
+    "path": "error/type_error.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.undefined_variable",
+    "path": "error/undefined_variable.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.undefined_variable.protobuf",
+    "path": "error/undefined_variable.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.unknown_function",
+    "path": "error/unknown_function.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.unknown_function.protobuf",
+    "path": "error/unknown_function.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.unknown_parameter",
+    "path": "error/unknown_parameter.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.unknown_parameter.protobuf",
+    "path": "error/unknown_parameter.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.unsupported_file",
+    "path": "error/unsupported_file.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.unsupported_file.protobuf",
+    "path": "error/unsupported_file.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.unsupported_statement",
+    "path": "error/unsupported_statement.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.unsupported_statement.protobuf",
+    "path": "error/unsupported_statement.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.unsupported_version",
+    "path": "error/unsupported_version.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.unsupported_version.protobuf",
+    "path": "error/unsupported_version.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.write_too_large",
+    "path": "error/write_too_large.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.write_too_large.protobuf",
+    "path": "error/write_too_large.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "health",
+    "id": "health.capability_default",
+    "path": "health/capability_default.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "health",
+    "id": "health.capability_default.protobuf",
+    "path": "health/capability_default.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "health",
+    "id": "health.capability_populated",
+    "path": "health/capability_populated.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "health",
+    "id": "health.capability_populated.protobuf",
+    "path": "health/capability_populated.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "ndjson",
+    "id": "ndjson.header",
+    "path": "ndjson/header.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "ndjson",
+    "id": "ndjson.header.protobuf",
+    "path": "ndjson/header.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "ndjson",
+    "id": "ndjson.row",
+    "path": "ndjson/row.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "ndjson",
+    "id": "ndjson.row.protobuf",
+    "path": "ndjson/row.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "ndjson",
+    "id": "ndjson.terminal_clean",
+    "path": "ndjson/terminal_clean.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "ndjson",
+    "id": "ndjson.terminal_clean.protobuf",
+    "path": "ndjson/terminal_clean.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "request",
+    "id": "request.framing_ndjson",
+    "path": "request/framing_ndjson.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "request",
+    "id": "request.framing_ndjson.protobuf",
+    "path": "request/framing_ndjson.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "request",
+    "id": "request.mode_auto",
+    "path": "request/mode_auto.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "request",
+    "id": "request.mode_auto.protobuf",
+    "path": "request/mode_auto.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "request",
+    "id": "request.mode_read",
+    "path": "request/mode_read.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "request",
+    "id": "request.mode_read.protobuf",
+    "path": "request/mode_read.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "request",
+    "id": "request.mode_write",
+    "path": "request/mode_write.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "request",
+    "id": "request.mode_write.protobuf",
+    "path": "request/mode_write.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "request",
+    "id": "request.params",
+    "path": "request/params.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "request",
+    "id": "request.params.protobuf",
+    "path": "request/params.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "request",
+    "id": "request.requested_deadline",
+    "path": "request/requested_deadline.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "request",
+    "id": "request.requested_deadline.protobuf",
+    "path": "request/requested_deadline.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "response",
+    "id": "response.committed",
+    "path": "response/committed.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "response",
+    "id": "response.committed.protobuf",
+    "path": "response/committed.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "response",
+    "id": "response.ddl",
+    "path": "response/ddl.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "response",
+    "id": "response.ddl.protobuf",
+    "path": "response/ddl.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "response",
+    "id": "response.plan",
+    "path": "response/plan.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "response",
+    "id": "response.plan.protobuf",
+    "path": "response/plan.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "response",
+    "id": "response.rows",
+    "path": "response/rows.json"
+  },
+  {
+    "encoding": "json",
+    "family": "response",
+    "id": "response.write",
+    "path": "response/write.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "response",
+    "id": "response.write.protobuf",
+    "path": "response/write.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.bool",
+    "path": "value/bool.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "value",
+    "id": "value.bool.protobuf",
+    "path": "value/bool.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.float",
+    "path": "value/float.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "value",
+    "id": "value.float.protobuf",
+    "path": "value/float.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.float_zero",
+    "path": "value/float_zero.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "value",
+    "id": "value.float_zero.protobuf",
+    "path": "value/float_zero.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.int_max_safe",
+    "path": "value/int_max_safe.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "value",
+    "id": "value.int_max_safe.protobuf",
+    "path": "value/int_max_safe.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.int_min_safe",
+    "path": "value/int_min_safe.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "value",
+    "id": "value.int_min_safe.protobuf",
+    "path": "value/int_min_safe.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.list",
+    "path": "value/list.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "value",
+    "id": "value.list.protobuf",
+    "path": "value/list.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.map",
+    "path": "value/map.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "value",
+    "id": "value.map.protobuf",
+    "path": "value/map.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.null",
+    "path": "value/null.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "value",
+    "id": "value.null.protobuf",
+    "path": "value/null.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.refuse_bytes",
+    "path": "value/refuse_bytes.json"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.refuse_inf",
+    "path": "value/refuse_inf.json"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.refuse_neg_zero",
+    "path": "value/refuse_neg_zero.json"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.refuse_nested_neg_zero",
+    "path": "value/refuse_nested_neg_zero.json"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.refuse_reserved_key",
+    "path": "value/refuse_reserved_key.json"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.refuse_unsafe_int",
+    "path": "value/refuse_unsafe_int.json"
+  },
+  {
+    "encoding": "json",
+    "family": "value",
+    "id": "value.string",
+    "path": "value/string.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "value",
+    "id": "value.string.protobuf",
+    "path": "value/string.pb"
+  }
+]

@@ -1,0 +1,1 @@
+{"active_reads":1,"active_writes":0,"capabilities":{"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}],"format_version":2},"config_fingerprint":3735928559,"format_version":1,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"state":"running"}

@@ -1,0 +1,1 @@
+'SThe database's index scheduler has stopped; reopen the database to restart serving.

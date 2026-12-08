@@ -1,0 +1,4 @@
+{"kind":"header","format_version":2,"columns":["n"]}
+{"kind":"row","values":[1]}
+{"kind":"row","values":[2]}
+{"kind":"terminal","format_version":2,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false},"body":{"kind":"clean","stats":{"rows_returned":2}}}

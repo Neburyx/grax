@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+mod aggregate;
 mod cell;
 mod cursor;
 mod distinct;
@@ -24,6 +25,7 @@ mod groupkey;
 mod into;
 mod materialize;
 mod ops;
+mod order;
 mod pipe;
 mod preflight;
 mod profile;
@@ -34,6 +36,7 @@ mod test_ops;
 mod timed;
 mod varlen;
 
+pub use aggregate::{aggregate_over, AggKind};
 pub use cell::{EvalCell, ResultRow};
 pub use distinct::Distinct;
 pub use eager::Eager;

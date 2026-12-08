@@ -4,12 +4,12 @@
 //! otherwise). A missing member, bound or signature is a compile error here. Behaviour is proven by
 //! each operator's own tests; the assertions here only keep every shape reached from a test.
 
-use grax_core::{MemoryGovernor, NodeId, PropMap};
+use grax_core::{LabelId, MemoryGovernor, NodeId, PropMap, Value};
 use grax_storage::{Database, QueryReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
-    AllNodesScan, Caps, CollectProfile, ExecCtx, Frame, NoProfile, NodesByIds, OpId, Operator,
-    ProfileSink,
+    AllNodesScan, Caps, CollectProfile, EvalCell, ExecCtx, Filter, Frame, LabelScan, Limit,
+    NoProfile, NodesByIds, OpId, Operator, Predicate, ProfileSink, Project, ProjectFn, Skip,
 };
 
 /// `execute.rs:2657`.
@@ -39,10 +39,71 @@ fn empty_nodes_by_ids<'t, P: ProfileSink + 't>(id: OpId) -> BoxedOp<'t, P> {
     Box::new(NodesByIds::new(id, Vec::new(), 0))
 }
 
+/// `execute.rs:2982`: `LabelScan::new(id, self.view, *label, slot.0)` from a `&LabelId`.
+fn label_scan<'t, P: ProfileSink + 't, R: QueryReadProduct>(
+    view: &'t R,
+    id: OpId,
+    label: &LabelId,
+    slot: usize,
+) -> BoxedOp<'t, P> {
+    Box::new(LabelScan::new(id, view, *label, slot))
+}
+
+/// `execute.rs:3393-3401`: the seek fallback, `LabelScan::new(id, self.view, key.label, slot)`.
+struct IndexKey {
+    label: LabelId,
+}
+
+fn label_fallback<'t, P: ProfileSink + 't, R: QueryReadProduct>(
+    view: &'t R,
+    id: OpId,
+    key: IndexKey,
+    slot: usize,
+) -> BoxedOp<'t, P> {
+    Box::new(LabelScan::new(id, view, key.label, slot))
+}
+
+/// `execute.rs:2789` and `:3579`: `Filter::new(id, child, pred)`.
+fn filter<'t, P: ProfileSink + 't>(
+    id: OpId,
+    child: BoxedOp<'t, P>,
+    pred: Predicate<'t>,
+) -> BoxedOp<'t, P> {
+    Box::new(Filter::new(id, child, pred))
+}
+
+/// `execute.rs:2824` and `:2831`: `Skip::new(id, child, n)` and `Limit::new(id, child, n)`.
+fn skip_then_limit<'t, P: ProfileSink + 't>(
+    child: BoxedOp<'t, P>,
+    skip: u64,
+    limit: u64,
+) -> BoxedOp<'t, P> {
+    let skipped: BoxedOp<'t, P> = Box::new(Skip::new(OpId(0), child, skip));
+    Box::new(Limit::new(OpId(1), skipped, limit))
+}
+
+/// `execute.rs:2907`: the provably empty generator, `Limit::new(id, child, 0)`.
+fn empty_limit<'t, P: ProfileSink + 't>(id: OpId, child: BoxedOp<'t, P>) -> BoxedOp<'t, P> {
+    Box::new(Limit::new(id, child, 0))
+}
+
+/// `execute.rs:3703`: `Project::new(id, child, proj_items)`, and `:3195`'s single
+/// `vec![(edge_slot.0, item)]`.
+fn project<'t, P: ProfileSink + 't>(
+    id: OpId,
+    child: BoxedOp<'t, P>,
+    proj_items: Vec<(usize, ProjectFn<'t>)>,
+    slot: usize,
+    item: ProjectFn<'t>,
+) -> BoxedOp<'t, P> {
+    let inner: BoxedOp<'t, P> = Box::new(Project::new(id, child, proj_items));
+    Box::new(Project::new(id, inner, vec![(slot, item)]))
+}
+
 fn drain<P: ProfileSink>(mut op: BoxedOp<'_, P>, profile: &P) -> Vec<NodeId> {
     let gov = MemoryGovernor::new(1 << 20);
     let ctx = ExecCtx::new(profile, &gov, Caps::default());
-    let mut frame = Frame::new(1, 0);
+    let mut frame = Frame::new(2, 0);
     let mut seen = Vec::new();
     while op.next(&mut frame, &ctx).expect("pull") {
         seen.push(frame.node_at(0).expect("a node row"));
@@ -80,4 +141,66 @@ fn read_scan_shapes_compile_and_run() {
     // `phase5_sink.rs:673`: `NodesByIds::new(OpId(0), vec![n], 0)`, used unboxed.
     let src = NodesByIds::new(OpId(0), vec![a], 0);
     assert_eq!(drain(Box::new(src), &NoProfile), [a]);
+}
+
+#[test]
+fn pipe_and_label_shapes_compile_and_run() {
+    let target = TemporaryDatabaseTarget::reserve("pipe-mirror").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let label = LabelId(3);
+    let a = db.create_node(vec![label], PropMap::new()).expect("create");
+    db.create_node(Vec::new(), PropMap::new()).expect("create");
+    let c = db.create_node(vec![label], PropMap::new()).expect("create");
+    let view = db.snapshot_read().expect("snapshot");
+
+    assert_eq!(
+        drain(
+            label_scan::<NoProfile, _>(&view, OpId(0), &label, 0),
+            &NoProfile
+        ),
+        [a, c]
+    );
+    let profile = CollectProfile::new(2);
+    assert_eq!(
+        drain(
+            label_fallback(&view, OpId(0), IndexKey { label }, 0),
+            &profile
+        ),
+        [a, c]
+    );
+
+    let keep_c: Predicate<'_> = Box::new(|frame| Ok(frame.node_at(0)? == c));
+    let src = label_scan::<NoProfile, _>(&view, OpId(0), &label, 0);
+    assert_eq!(drain(filter(OpId(1), src, keep_c), &NoProfile), [c]);
+
+    let src = nodes_by_ids::<NoProfile>(OpId(0), vec![a, c, a, c], 0);
+    assert_eq!(drain(skip_then_limit(src, 1, 2), &NoProfile), [c, a]);
+    let src = nodes_by_ids::<NoProfile>(OpId(0), vec![a], 0);
+    assert!(drain(empty_limit(OpId(1), src), &NoProfile).is_empty());
+
+    let first: ProjectFn<'_> = Box::new(|_f| Ok(EvalCell::Value(Value::Int(1))));
+    let second: ProjectFn<'_> = Box::new(|f| Ok(f.get(0).clone()));
+    let src = nodes_by_ids::<NoProfile>(OpId(0), vec![c], 0);
+    assert_eq!(
+        drain(
+            project(OpId(1), src, vec![(1, first)], 0, second),
+            &NoProfile
+        ),
+        [c]
+    );
+
+    // `phase5_sink.rs:671-685`: the named `Project<'_, CollectProfile>` over a `NodesByIds`.
+    let big = String::from("big");
+    let named: Project<'_, CollectProfile> = Project::new(
+        OpId(1),
+        Box::new(NodesByIds::new(OpId(0), vec![a], 0)),
+        vec![(
+            1,
+            Box::new(move |_f: &Frame| Ok(EvalCell::Value(Value::Str(big.clone())))),
+        )],
+    );
+    assert_eq!(drain(Box::new(named), &profile), [a]);
 }

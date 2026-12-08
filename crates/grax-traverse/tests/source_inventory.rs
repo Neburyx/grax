@@ -945,7 +945,7 @@ fn j7_positive_control() {
         found: Vec::new(),
     };
     calls.visit_file(&parse_src(CURSOR_MODULE));
-    assert_eq!(calls.found, ["all_nodes_cursor"]);
+    assert_eq!(calls.found, ["all_nodes_cursor", "label_cursor"]);
 }
 
 #[test]

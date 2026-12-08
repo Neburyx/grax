@@ -8,8 +8,8 @@
 //! Counting is per opening thread: a guard keeps its opener's counter, so dropping it on another
 //! thread still decrements the right count.
 
-use grax_core::MemoryGovernor;
-use grax_storage::{StorageError, TraversalScanProduct};
+use grax_core::{LabelId, MemoryGovernor};
+use grax_storage::{IndexReadProduct, StorageError, TraversalScanProduct};
 
 #[cfg(any(test, feature = "control-test"))]
 use std::cell::RefCell;
@@ -105,6 +105,15 @@ pub(crate) fn all_nodes<'r, R: TraversalScanProduct>(
     governor: Option<&MemoryGovernor>,
 ) -> Result<Counted<R::NodeCursor<'r>>, StorageError> {
     read.all_nodes_cursor(governor).map(Counted::new)
+}
+
+/// Every node carrying `label`, in storage order.
+pub(crate) fn label<'r, R: IndexReadProduct>(
+    read: &'r R,
+    label: LabelId,
+    governor: Option<&MemoryGovernor>,
+) -> Result<Counted<R::LabelCursor<'r>>, StorageError> {
+    read.label_cursor(label.get(), governor).map(Counted::new)
 }
 
 #[cfg(test)]

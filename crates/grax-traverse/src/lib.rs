@@ -1,9 +1,20 @@
 //! The traversal executor that `grax-query` drives: the operator pipeline, row frames, execution
 //! context, profiling sinks and the `TraverseError` vocabulary.
+//!
+//! # Test-only cursor liveness
+//!
+//! `cursor_liveness` (the live-cursor counter and its sample point) exists only under `test` or
+//! the `control-test` feature. A production build does not have it, which this doctest pins; it is
+//! meant for a doc run without `control-test`.
+//!
+//! ```compile_fail
+//! let _ = grax_traverse::cursor_liveness::live_cursors();
+//! ```
 
 #![forbid(unsafe_code)]
 
 mod cell;
+mod cursor;
 mod error;
 mod exec;
 mod frame;
@@ -20,3 +31,11 @@ pub use frame::Frame;
 pub use pipe::{Predicate, ProjectFn, ScopeMark};
 pub use profile::{CollectProfile, NoProfile, ProfileSink};
 pub use timed::Timed;
+
+/// The test-only live-cursor counter and sample point.
+#[cfg(any(test, feature = "control-test"))]
+pub mod cursor_liveness {
+    pub use crate::cursor::{
+        live_cursors, sample_at_mutation, take_mutation_samples, LiveCursorGuard,
+    };
+}

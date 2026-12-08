@@ -1,15 +1,16 @@
 //! Counted cursors and the live-cursor counter.
 //!
-//! [`Counted`] and its openers are the only place `src/` may open a storage cursor (J-7). They are
-//! always compiled; in a production build `Counted` holds just the cursor. The counter items (the
-//! guard, `live_cursors` and the sample point) exist only under `test` or the `control-test`
-//! feature.
+//! [`Counted`] and its openers are the only place `src/` may open a storage cursor or a topology
+//! stream (J-7). They are always compiled; in a production build `Counted` holds just the cursor.
+//! The counter items (the guard, `live_cursors` and the sample point) exist only under `test` or
+//! the `control-test` feature.
 //!
 //! Counting is per opening thread: a guard keeps its opener's counter, so dropping it on another
 //! thread still decrements the right count.
 
-use grax_core::{LabelId, MemoryGovernor};
+use grax_core::{Direction, LabelId, MemoryGovernor, NodeId, RelTypeId};
 use grax_storage::{IndexReadProduct, StorageError, TraversalScanProduct};
+use grax_topology::{Topology, TopologyError};
 
 #[cfg(any(test, feature = "control-test"))]
 use std::cell::RefCell;
@@ -114,6 +115,18 @@ pub(crate) fn label<'r, R: IndexReadProduct>(
     governor: Option<&MemoryGovernor>,
 ) -> Result<Counted<R::LabelCursor<'r>>, StorageError> {
     read.label_cursor(label.get(), governor).map(Counted::new)
+}
+
+/// `node`'s relationships in `direction`, optionally of one type, in the topology's order.
+pub(crate) fn adjacent<'t, T: Topology + ?Sized>(
+    topology: &'t T,
+    node: NodeId,
+    direction: Direction,
+    rel_type: Option<RelTypeId>,
+) -> Result<Counted<T::Neighbors<'t>>, TopologyError> {
+    topology
+        .neighbors(node, direction, rel_type)
+        .map(Counted::new)
 }
 
 #[cfg(test)]

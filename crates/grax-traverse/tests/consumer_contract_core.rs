@@ -65,6 +65,9 @@ const V2_ITEMS: [&str; 12] = [
     "Distinct",
 ];
 
+/// The V3 names root-exported so far (V3 division §3.4).
+const V3_ITEMS: [&str; 1] = ["Expand"];
+
 // ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------
 
 /// The consumer's `ExecError`, cut to the `Traverse` arm and one non-source arm. `thiserror` is a
@@ -888,13 +891,14 @@ fn every_root_export_is_mirrored() {
     let expected: BTreeSet<String> = V1_ITEMS
         .iter()
         .chain(V2_ITEMS.iter())
+        .chain(V3_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the twelve V2 names"
+        "the crate root is exactly the §1a surface plus the V2 and landed V3 names"
     );
-    assert_eq!(exports.len(), 29, "V1 and V2 names do not overlap");
+    assert_eq!(exports.len(), 30, "V1, V2 and V3 names do not overlap");
 }
 
 #[test]

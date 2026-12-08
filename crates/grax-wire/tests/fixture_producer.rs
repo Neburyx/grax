@@ -1,7 +1,7 @@
-//! Criteria 1a (story W6a-1; pieces 1a-i and 1a-ii under E1), 1b (W6a-2), 1c (W6a-3) and 1d
-//! (W6a-4): the producer invariants over every case `all_cases()` returns, the Request, Value and
-//! Cell families' own coverage, the Error family, the Response and NDJSON pinned ids, and the Health
-//! and Admin families.
+//! Criteria 1a (story W6a-1; pieces 1a-i and 1a-ii under E1), 1b (W6a-2), 1c (W6a-3), 1d (W6a-4)
+//! and 1e (W6a-5): the producer invariants over every case `all_cases()` returns, the Request, Value
+//! and Cell families' own coverage, the Error family, the Response and NDJSON pinned ids, the Health
+//! and Admin families, and the Control documents and streams.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,13 +9,15 @@ use grax_core::{DatabaseId, ErrorCode};
 use grax_wire::fixtures::{all_cases, FixtureCase, FixtureEncoding, FixtureFamily};
 use grax_wire::proto::{self, row_batch, RowBatch, RunRequest};
 use grax_wire::{
-    consume_json_failure, consume_json_response, consume_proto_failure, consume_proto_terminal,
-    decode_error_response, decode_health_response, decode_index_ddl_request, decode_index_job,
-    decode_index_list, decode_request, decode_response, decode_schema_response,
-    fold_terminal_envelope, from_json, to_json, ConsumerFailure, ConsumerTerminal,
-    TerminalFoldOutcome, WireCell, WireError, WireErrorCode, WireExecutionMode,
-    WireFramingPreference, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle,
-    WireRequestedDeadline, WireResponseBody, WireStats, WireValue, WireVersion, WIRE_VERSION,
+    consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,
+    consume_proto_terminal, decode_cancel_request, decode_error_response, decode_health_response,
+    decode_index_ddl_request, decode_index_job, decode_index_list, decode_request, decode_response,
+    decode_schema_response, decode_terminal_envelope, fold_terminal_envelope, from_json, to_json,
+    ConsumerFailure, ConsumerOutcome, ConsumerTerminal, ReadOutcome, TerminalFoldOutcome,
+    WireCancelResponse, WireCapabilityAdvertisement, WireCell, WireEffectiveDeadline, WireError,
+    WireErrorCode, WireExecutionMode, WireFramingPreference, WireNdjsonHeader, WireNdjsonRecord,
+    WireNdjsonRow, WireQueryHandle, WireRequestedDeadline, WireResponseBody, WireStats,
+    WireTerminalBody, WireTerminalReason, WireValue, WireVersion, WIRE_VERSION,
 };
 use prost::Message;
 
@@ -969,4 +971,280 @@ fn health_capability_populated_is_the_tier_three_file() {
         case(&cases, "health.capability_populated").bytes,
         HEALTH_POPULATED.as_bytes()
     );
+}
+
+// ---- the Control documents and streams (division §3.3, §3.5; story W6a-5) ---------------------
+
+/// Decodes one encoding of a document and re-encodes it as JSON, for comparison with a literal.
+type Renders = fn(&[u8]) -> String;
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
+}
+
+fn json_of<T: serde::Serialize>(document: Result<T, WireError>) -> String {
+    to_json(&document.unwrap_or_else(|e| panic!("{e}"))).unwrap()
+}
+
+fn decoded<M: Message + Default>(bytes: &[u8]) -> M {
+    M::decode(bytes).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The NDJSON read-fold input: one record per newline-terminated line (division §3.4).
+fn stream_records(case: &FixtureCase) -> Vec<WireNdjsonRecord> {
+    let body = text(&case.bytes)
+        .strip_suffix('\n')
+        .unwrap_or_else(|| panic!("{}: no final newline", case.id));
+    body.split('\n')
+        .map(|line| {
+            // `from_json` tolerates surrounding whitespace; the encoder emits none.
+            assert_eq!(line, line.trim(), "{}: padded line", case.id);
+            from_json(line).unwrap_or_else(|e| panic!("{}: {e}", case.id))
+        })
+        .collect()
+}
+
+/// The request handle `00 11 … ff` of the Request family, which the terminals echo.
+const REQUEST_HANDLE: &str = "ABEiM0RVZneImaq7zN3u_w";
+
+fn request_handle() -> Option<WireQueryHandle> {
+    Some(from_json(&format!("\"{REQUEST_HANDLE}\"")).unwrap())
+}
+
+const UNCLAMPED: Option<WireEffectiveDeadline> = Some(WireEffectiveDeadline {
+    timeout_ms: 5000,
+    clamped: false,
+});
+
+#[test]
+fn control_documents_decode_with_their_twins() {
+    let cases = all_cases();
+    // (name, literal, JSON renderer, twin renderer): spec :242 and :251 verbatim for the cancel
+    // documents; the requested deadline has no W4 conversion, so no twin; the query handle's twin
+    // follows the §3.3 rule (pass plan DV-1).
+    let documents: [(&str, &str, Renders, Option<Renders>); 7] = [
+        (
+            "query_handle",
+            r#""ABEiM0RVZneImaq7zN3u_w""#,
+            |b| json_of(from_json::<WireQueryHandle>(text(b))),
+            Some(|b| json_of(proto::proto_query_handle_to_wire(&decoded(b)))),
+        ),
+        (
+            "cancel_request",
+            r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}"#,
+            |b| json_of(decode_cancel_request(b)),
+            Some(|b| json_of(proto::proto_to_cancel_request(&decoded(b)))),
+        ),
+        (
+            "cancel_response",
+            r#"{"format_version":2}"#,
+            |b| json_of(from_json::<WireCancelResponse>(text(b))),
+            Some(|b| json_of(proto::proto_to_cancel_response(&decoded(b)))),
+        ),
+        (
+            "deadline_requested",
+            r#"{"timeout_ms":5000}"#,
+            |b| json_of(from_json::<WireRequestedDeadline>(text(b))),
+            None,
+        ),
+        (
+            "deadline_effective",
+            r#"{"timeout_ms":5000,"clamped":false}"#,
+            |b| json_of(from_json::<WireEffectiveDeadline>(text(b))),
+            Some(|b| json_of(Ok(proto::proto_effective_deadline_to_wire(&decoded(b))))),
+        ),
+        (
+            "deadline_clamped",
+            r#"{"timeout_ms":30000,"clamped":true}"#,
+            |b| json_of(from_json::<WireEffectiveDeadline>(text(b))),
+            Some(|b| json_of(Ok(proto::proto_effective_deadline_to_wire(&decoded(b))))),
+        ),
+        (
+            "capability_advertisement",
+            r#"{"format_version":2,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]}"#,
+            |b| json_of(from_json::<WireCapabilityAdvertisement>(text(b))),
+            Some(|b| json_of(proto::proto_to_capability_advertisement(&decoded(b)))),
+        ),
+    ];
+    let present = r#""handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false}"#;
+    let reason = |reason: &str| {
+        format!(
+            r#"{{"format_version":2,{present},"body":{{"kind":"reason","reason":"{reason}","stats":{{"rows_returned":1}}}}}}"#
+        )
+    };
+    let terminals = [
+        (
+            "terminal_clean",
+            r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":3}}}"#.to_owned(),
+        ),
+        (
+            "terminal_error",
+            format!(
+                r#"{{"format_version":2,{present},"body":{{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}}}"#
+            ),
+        ),
+        ("terminal_reason_administrative_termination", reason("administrative_termination")),
+        ("terminal_reason_cancelled", reason("cancelled")),
+        ("terminal_reason_commit_critical", reason("commit_critical")),
+        ("terminal_reason_deadline", reason("deadline")),
+        ("terminal_reason_disconnect", reason("disconnect")),
+    ];
+
+    // The §3.6 cases (W6a-6) and the `.ndjson` streams are outside this set; a stream twin would be
+    // a `.pb` and so would show up here.
+    let names = documents
+        .iter()
+        .map(|(name, _, _, twin)| (*name, twin.is_some()))
+        .chain(terminals.iter().map(|(name, _)| (*name, true)));
+    let expected = expected_ids("control", names);
+    let documents_ids: BTreeSet<&str> = family_ids(&cases, FixtureFamily::Control)
+        .into_iter()
+        .filter(|id| {
+            !CONTROL_PREFIXES
+                .iter()
+                .any(|p| id.starts_with(&format!("control.{p}")))
+        })
+        .filter(|id| !case(&cases, id).path.ends_with(".ndjson"))
+        .collect();
+    assert_eq!(documents_ids, expected.iter().map(String::as_str).collect());
+
+    for (name, literal, json, twin) in documents {
+        let document = case(&cases, &format!("control.{name}"));
+        assert_eq!(text(&document.bytes), literal, "{}", document.id);
+        assert_eq!(json(&document.bytes), literal, "{} decoded", document.id);
+        if let Some(twin) = twin {
+            let id = format!("control.{name}.protobuf");
+            assert_eq!(twin(&case(&cases, &id).bytes), literal, "{id}");
+        }
+    }
+    for (name, literal) in terminals {
+        let envelope = case(&cases, &format!("control.{name}"));
+        assert_eq!(text(&envelope.bytes), literal, "{}", envelope.id);
+        let decoded_json = json_of(decode_terminal_envelope(&envelope.bytes));
+        assert_eq!(decoded_json, literal, "{} decoded", envelope.id);
+        let twin = case(&cases, &format!("control.{name}.protobuf"));
+        let twin_json = json_of(proto::proto_to_terminal_envelope(&decoded(&twin.bytes)));
+        assert_eq!(twin_json, literal, "{}", twin.id);
+    }
+}
+
+#[test]
+fn control_deadline_clamped_is_thirty_seconds_clamped() {
+    // phase5_fixture_corpus.rs:392-397 (comment): the corpus's 30,000 ms clamped example.
+    let pinned = WireEffectiveDeadline {
+        timeout_ms: 30_000,
+        clamped: true,
+    };
+    let cases = all_cases();
+    let json = case(&cases, "control.deadline_clamped");
+    assert_eq!(
+        from_json::<WireEffectiveDeadline>(text(&json.bytes)),
+        Ok(pinned)
+    );
+    let twin = case(&cases, "control.deadline_clamped.protobuf");
+    let twin = proto::EffectiveDeadline::decode(twin.bytes.as_slice()).unwrap();
+    assert_eq!(proto::proto_effective_deadline_to_wire(&twin), pinned);
+}
+
+fn public_internal_error() -> ConsumerFailure {
+    let code = WireErrorCode::InternalError;
+    ConsumerFailure {
+        code,
+        message: ErrorCode::from(code).public_message().to_owned(),
+        partial_plan: None,
+    }
+}
+
+#[test]
+fn control_streams_fold_to_their_read_outcomes() {
+    let rows = |count: i64, reason| ReadOutcome::Outcome {
+        outcome: ConsumerOutcome::Rows {
+            columns: vec!["n".to_owned()],
+            rows: (1..=count).map(|n| vec![WireCell::Int(n)]).collect(),
+            rows_returned: count as u64,
+        },
+        reason,
+        handle: request_handle(),
+        effective_deadline: UNCLAMPED,
+    };
+    use WireTerminalReason::{
+        AdministrativeTermination, Cancelled, CommitCritical, Deadline, Disconnect,
+    };
+    let streams = [
+        ("stream_clean", rows(2, None)),
+        ("stream_empty_rows", rows(0, None)),
+        (
+            "stream_mid_stream_error",
+            ReadOutcome::Failure {
+                failure: public_internal_error(),
+                handle: request_handle(),
+                effective_deadline: UNCLAMPED,
+            },
+        ),
+        (
+            "stream_reason_administrative_termination",
+            rows(1, Some(AdministrativeTermination)),
+        ),
+        ("stream_reason_cancelled", rows(1, Some(Cancelled))),
+        (
+            "stream_reason_commit_critical",
+            rows(1, Some(CommitCritical)),
+        ),
+        ("stream_reason_deadline", rows(1, Some(Deadline))),
+        ("stream_reason_disconnect", rows(1, Some(Disconnect))),
+    ];
+    let cases = all_cases();
+    let stream_ids: BTreeSet<&str> = cases
+        .iter()
+        .filter(|c| c.family == FixtureFamily::Control && c.path.ends_with(".ndjson"))
+        .map(|c| c.id.as_str())
+        .collect();
+    let expected: BTreeSet<String> = streams
+        .iter()
+        .map(|(name, _)| format!("control.{name}"))
+        .collect();
+    assert_eq!(stream_ids, expected.iter().map(String::as_str).collect());
+    for (name, outcome) in streams {
+        let stream = case(&cases, &format!("control.{name}"));
+        assert_eq!(stream.path, format!("control/{name}.ndjson"));
+        let folded = consume_json_ndjson_read(stream_records(&stream));
+        assert_eq!(folded, Ok(outcome), "{}", stream.id);
+    }
+}
+
+#[test]
+fn control_stream_mid_stream_error_is_an_in_band_error_terminal() {
+    let cases = all_cases();
+    let stream = case(&cases, "control.stream_mid_stream_error");
+    let literal = concat!(
+        r#"{"kind":"header","format_version":2,"columns":["n"]}"#,
+        "\n",
+        r#"{"kind":"row","values":[1]}"#,
+        "\n",
+        r#"{"kind":"terminal","format_version":2,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false},"body":{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}"#,
+        "\n",
+    );
+    assert_eq!(text(&stream.bytes), literal);
+
+    // phase5_fixture_corpus.rs:430-432 (comment): header, at least one row, then an in-band
+    // `Terminal{Error}` record.
+    let records = stream_records(&stream);
+    let [WireNdjsonRecord::Header(_), middle @ .., WireNdjsonRecord::Terminal(terminal)] =
+        records.as_slice()
+    else {
+        panic!("{records:?}");
+    };
+    assert!(!middle.is_empty(), "no row before the terminal");
+    assert!(
+        middle.iter().all(|r| matches!(r, WireNdjsonRecord::Row(_))),
+        "{middle:?}"
+    );
+    assert!(
+        matches!(terminal.body, WireTerminalBody::Error { .. }),
+        "{terminal:?}"
+    );
+    match consume_json_ndjson_read(records) {
+        Ok(ReadOutcome::Failure { failure, .. }) => assert_eq!(failure, public_internal_error()),
+        other => panic!("{other:?}"),
+    }
 }

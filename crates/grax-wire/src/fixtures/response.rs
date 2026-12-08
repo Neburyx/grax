@@ -21,7 +21,7 @@ pub(super) fn cases() -> Vec<FixtureCase> {
 }
 
 /// The spec examples' handle, `"AAAAAAAAAAAAAAAAAAAAAA"`.
-fn zero_handle() -> WireQueryHandle {
+pub(super) fn zero_handle() -> WireQueryHandle {
     WireQueryHandle::from_bytes([0; 16])
 }
 

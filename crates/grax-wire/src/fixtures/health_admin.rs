@@ -21,7 +21,7 @@ pub(super) fn cases() -> Vec<FixtureCase> {
 }
 
 /// An advertisement of `(id, reserved metadata)` entries, sorted by id on construction (U-39).
-fn advertisement(entries: &[(&str, &[(&str, &str)])]) -> WireCapabilityAdvertisement {
+pub(super) fn advertisement(entries: &[(&str, &[(&str, &str)])]) -> WireCapabilityAdvertisement {
     let entries = entries
         .iter()
         .map(|(id, reserved)| {

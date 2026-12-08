@@ -4,7 +4,7 @@
 use serde::Serialize;
 
 use super::{FixtureCase, FixtureEncoding, FixtureFamily};
-use crate::to_json;
+use crate::{encode_ndjson_record, to_json, WireNdjsonRecord};
 
 fn family_name(family: FixtureFamily) -> &'static str {
     match family {
@@ -57,6 +57,32 @@ pub(super) fn protobuf_bytes_case(
         encoding: FixtureEncoding::Protobuf,
         id: format!("{family_name}.{name}.protobuf"),
         path: format!("{family_name}/{name}.pb"),
+        bytes,
+    }
+}
+
+/// A multi-record stream at `<family>/<name>.ndjson`, framed by the server's own record encoder, so
+/// every line, the last included, ends with a newline.
+pub(super) fn ndjson_stream_case(
+    family: FixtureFamily,
+    name: &str,
+    records: &[WireNdjsonRecord],
+) -> FixtureCase {
+    let family_name = family_name(family);
+    let id = format!("{family_name}.{name}");
+    let bytes = records
+        .iter()
+        .map(|record| {
+            encode_ndjson_record(record)
+                .unwrap_or_else(|error| panic!("fixture {id} does not encode: {error}"))
+        })
+        .collect::<String>()
+        .into_bytes();
+    FixtureCase {
+        family,
+        encoding: FixtureEncoding::Json,
+        path: format!("{family_name}/{name}.ndjson"),
+        id,
         bytes,
     }
 }

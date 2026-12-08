@@ -54,8 +54,6 @@ impl Frame {
         }
     }
 
-    // V3's expansions add the production push and pop, and check uniqueness against
-    // `trail[scope_base..]`.
     pub(crate) fn trail_len(&self) -> usize {
         self.trail.len()
     }
@@ -68,10 +66,25 @@ impl Frame {
         self.scope_base = base;
     }
 
-    /// The synthetic sources' hook; production has no push until V3.
-    #[cfg(test)]
+    /// Records `edge` as bound by an expansion; the expansion pops it before it advances again.
     pub(crate) fn push_edge(&mut self, edge: EdgeId) {
         self.trail.push(edge);
+    }
+
+    pub(crate) fn pop_edge(&mut self) {
+        self.trail.pop();
+    }
+
+    /// Whether `edge` is already bound in the current uniqueness scope, `trail[scope_base..]`.
+    pub(crate) fn edge_in_scope(&self, edge: EdgeId) -> bool {
+        self.trail
+            .get(self.scope_base..)
+            .is_some_and(|scope| scope.contains(&edge))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trail(&self) -> &[EdgeId] {
+        &self.trail
     }
 
     pub(crate) fn set_slot(&mut self, slot: usize, cell: EvalCell) {
@@ -235,8 +248,22 @@ mod tests {
         frame.push_edge(EdgeId(1));
         frame.push_edge(EdgeId(2));
         assert_eq!(frame.trail_len(), 2);
+        assert!(frame.edge_in_scope(EdgeId(1)) && frame.edge_in_scope(EdgeId(2)));
+        frame.set_scope_base(1);
+        assert!(
+            !frame.edge_in_scope(EdgeId(1)),
+            "below the base is out of scope"
+        );
+        assert!(frame.edge_in_scope(EdgeId(2)));
+        frame.pop_edge();
+        assert_eq!(frame.trail(), [EdgeId(1)]);
+        assert!(!frame.edge_in_scope(EdgeId(2)));
         frame.set_scope_base(2);
         assert_eq!(frame.scope_base(), 2);
+        assert!(
+            !frame.edge_in_scope(EdgeId(1)),
+            "a base past the end is an empty scope"
+        );
     }
 
     #[test]

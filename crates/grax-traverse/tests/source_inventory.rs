@@ -931,7 +931,7 @@ fn j6_self_test() {
 }
 
 /// Positive control: the real walk reaches the scan module, and the exempt cursor module holds
-/// exactly the one list-method call J-7 lets through.
+/// exactly the list-method calls J-7 lets through, one per opener.
 #[test]
 fn j7_positive_control() {
     let src = crate_root().join("src");
@@ -945,7 +945,10 @@ fn j7_positive_control() {
         found: Vec::new(),
     };
     calls.visit_file(&parse_src(CURSOR_MODULE));
-    assert_eq!(calls.found, ["all_nodes_cursor", "label_cursor"]);
+    assert_eq!(
+        calls.found,
+        ["all_nodes_cursor", "label_cursor", "neighbors"]
+    );
 }
 
 #[test]
@@ -1051,15 +1054,15 @@ fn type_names(ty: &syn::Type, ident: &str) -> bool {
 }
 
 /// The counted helper set (V2 division §3.3), defined by rule so later openers join it without
-/// editing the pin: `struct Counted`, its `impl`s, `use`s rooted at `grax_core` or `grax_storage`,
-/// and any `pub(crate) fn` whose return type names `Counted`.
+/// editing the pin: `struct Counted`, its `impl`s, `use`s rooted at `grax_core`, `grax_storage` or
+/// `grax_topology`, and any `pub(crate) fn` whose return type names `Counted`.
 fn is_helper_item(item: &syn::Item) -> bool {
     match item {
         syn::Item::Struct(s) => s.ident == "Counted",
         syn::Item::Impl(i) => matches!(&*i.self_ty, syn::Type::Path(p)
             if p.path.segments.last().is_some_and(|seg| seg.ident == "Counted")),
         syn::Item::Use(u) => matches!(&u.tree, syn::UseTree::Path(p)
-            if p.ident == "grax_core" || p.ident == "grax_storage"),
+            if p.ident == "grax_core" || p.ident == "grax_storage" || p.ident == "grax_topology"),
         syn::Item::Fn(f) => {
             matches!(&f.vis, syn::Visibility::Restricted(r) if r.path.is_ident("crate"))
                 && matches!(&f.sig.output, syn::ReturnType::Type(_, ty) if type_names(ty, "Counted"))
@@ -1169,7 +1172,7 @@ fn cursor_gate_self_test() {
          #[cfg(any(test))]\npub fn test_only() {}\n\
          #[cfg(feature = \"control-test\")]\npub fn feature_only() {}\n\
          #[cfg(test)]\nmod tests {}\n#[cfg(not(test))]\npub fn not_test() {}\n\
-         use grax_storage::StorageError;\nuse std::sync::Arc;\n\
+         use grax_storage::StorageError;\nuse grax_topology::Topology;\nuse std::sync::Arc;\n\
          pub(crate) struct Counted<C> { c: C }\nimpl<C: Iterator> Iterator for Counted<C> {}\n\
          pub(crate) fn label(r: &R) -> Result<Counted<X>, E> {}\n\
          pub fn public_opener() -> Counted<X> {}\npub(crate) fn helperish() -> u8 {}\n",

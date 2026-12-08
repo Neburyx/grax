@@ -31,6 +31,7 @@ mod scan;
 #[cfg(test)]
 mod test_ops;
 mod timed;
+mod varlen;
 
 pub use cell::{EvalCell, ResultRow};
 pub use distinct::Distinct;
@@ -46,6 +47,7 @@ pub use preflight::{hydrate_reserved_rows_product, preflight_rows_extra_bytes_pr
 pub use profile::{CollectProfile, NoProfile, ProfileSink};
 pub use scan::{AllNodesScan, LabelScan, NodesByIds};
 pub use timed::Timed;
+pub use varlen::{VarLengthExpand, VarTarget};
 
 /// The test-only live-cursor counter and sample point.
 #[cfg(any(test, feature = "control-test"))]

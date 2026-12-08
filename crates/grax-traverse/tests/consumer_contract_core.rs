@@ -75,6 +75,9 @@ const V3_ITEMS: [&str; 6] = [
     "VarTarget",
 ];
 
+/// The V3b name (V3b division §3.4).
+const V3B_ITEMS: [&str; 1] = ["ShortestPath"];
+
 // ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------
 
 /// The consumer's `ExecError`, cut to the `Traverse` arm and one non-source arm. `thiserror` is a
@@ -899,13 +902,14 @@ fn every_root_export_is_mirrored() {
         .iter()
         .chain(V2_ITEMS.iter())
         .chain(V3_ITEMS.iter())
+        .chain(V3B_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2 and landed V3 names"
+        "the crate root is exactly the §1a surface plus the V2, V3 and V3b names"
     );
-    assert_eq!(exports.len(), 35, "V1, V2 and V3 names do not overlap");
+    assert_eq!(exports.len(), 36, "V1, V2, V3 and V3b names do not overlap");
 }
 
 #[test]

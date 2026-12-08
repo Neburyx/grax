@@ -4,13 +4,13 @@
 //! otherwise). A missing member, bound or signature is a compile error here. Behaviour is proven by
 //! each operator's own tests; the assertions here only keep every shape reached from a test.
 
-use grax_core::{Direction, EdgeId, MemoryGovernor, NodeId, PropMap, RelTypeId};
+use grax_core::{Direction, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId};
 use grax_storage::{Database, SnapshotRead};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::{StoreProductTopology, Topology, TopologyImpl};
 use grax_traverse::{
-    Caps, CollectProfile, EvalCell, ExecCtx, Expand, ExpandInto, Frame, IntoTarget, NodesByIds,
-    OpId, Operator, ProfileSink, Timed,
+    BoundSet, Caps, CollectProfile, EvalCell, ExecCtx, Expand, ExpandInto, Frame, IntoTarget,
+    NodesByIds, OpId, Operator, ProfileSink, Timed, TraverseError,
 };
 
 /// `execute.rs:2657`.
@@ -77,28 +77,60 @@ fn expand<'t, P: ProfileSink + 't, T: Topology + ?Sized>(
     )
 }
 
-/// `physical.rs:52` `PhysicalCloseTarget`, the `Slot` arm (`BuildSet` lands with `IntoTarget::Set`).
-enum CloseTarget {
-    Slot(Slot),
+/// `execute.rs:140-184`, cut to the arm `build_set`'s `?` needs.
+#[derive(Debug, thiserror::Error)]
+enum ExecError {
+    #[error(transparent)]
+    Traverse(#[from] TraverseError),
 }
 
-/// `execute.rs:3056-3104`: the target becomes `(IntoTarget::Node(s.0), s.0)`, then
-/// `self.maybe_timed(id, Box::new(ExpandInto::new(id, child, self.topology, from.0, edge_slot,
-/// *direction, rel_ty(rel_type), into_target)))`; `node_slot` feeds the target's checks.
+/// `execute.rs:3418-3505`: the consumer's own raw-id `Query` reservation stays alive across
+/// `BoundSet::build(ids, self.governor)?`, which reserves the hashed set separately.
+fn build_set(ids: Vec<NodeId>, governor: &MemoryGovernor) -> Result<BoundSet, ExecError> {
+    let raw_reservation = governor
+        .try_reserve(MemoryOwner::Query, 0)
+        .map_err(TraverseError::from)?;
+    let set = BoundSet::build(ids, governor)?;
+    drop(raw_reservation);
+    Ok(set)
+}
+
+/// `physical.rs:57-71` `PhysicalCloseTarget`; the `BuildSet` arm's seek is reduced to its resolved
+/// candidate ids.
+enum CloseTarget {
+    Slot(Slot),
+    BuildSet { ids: Vec<NodeId>, to_slot: Slot },
+}
+
+/// `execute.rs:3056-3104`: the target becomes `(IntoTarget::Node(s.0), s.0)` or `(IntoTarget::Set
+/// { set, to_slot: to_slot.0 }, to_slot.0)`, then `self.maybe_timed(id, Box::new(ExpandInto::new(id,
+/// child, self.topology, from.0, edge_slot, *direction, rel_ty(rel_type), into_target)))`;
+/// `node_slot` feeds the target's checks.
 #[allow(clippy::too_many_arguments)]
 fn expand_into<'t, P: ProfileSink + 't, T: Topology + ?Sized>(
     timed: bool,
     id: OpId,
     child: BoxedOp<'t, P>,
     topology: &'t T,
+    governor: &MemoryGovernor,
     from: Slot,
     target: &CloseTarget,
     edge_slot: usize,
     direction: &Direction,
     rel_type: &BoundRelType,
-) -> (BoxedOp<'t, P>, usize) {
+) -> Result<(BoxedOp<'t, P>, usize), ExecError> {
     let (into_target, node_slot) = match target {
         CloseTarget::Slot(s) => (IntoTarget::Node(s.0), s.0),
+        CloseTarget::BuildSet { ids, to_slot } => {
+            let set = build_set(ids.clone(), governor)?;
+            (
+                IntoTarget::Set {
+                    set,
+                    to_slot: to_slot.0,
+                },
+                to_slot.0,
+            )
+        }
     };
     let op = maybe_timed(
         timed,
@@ -114,7 +146,7 @@ fn expand_into<'t, P: ProfileSink + 't, T: Topology + ?Sized>(
             into_target,
         )),
     );
-    (op, node_slot)
+    Ok((op, node_slot))
 }
 
 /// a -> b -> a: scan(a), expand to b, close back onto a; the closing edge per timed arm.
@@ -144,12 +176,14 @@ fn close_back<T: Topology + ?Sized>(topology: &T, a: NodeId) -> Vec<EdgeId> {
             OpId(2),
             child,
             topology,
+            &gov,
             Slot(1),
             &target,
             3,
             &out,
             &any,
-        );
+        )
+        .expect("compile");
         assert_eq!(node_slot, 0);
         let mut frame = Frame::new(4, 8);
         while op.next(&mut frame, &ctx).expect("pull") {
@@ -239,4 +273,75 @@ fn expand_into_shape() {
         TopologyImpl::store(db.snapshot_read().expect("snapshot"));
     assert_eq!(close_back(&store, a), [ba, ba]);
     assert_eq!(close_back(&selector, a), [ba, ba]);
+}
+
+/// scan(a), then close from a onto the built set `{b}`: `(b, edge)` per timed arm.
+fn close_onto_set<T: Topology + ?Sized>(
+    topology: &T,
+    a: NodeId,
+    b: NodeId,
+) -> Vec<(NodeId, EdgeId)> {
+    let mut rows = Vec::new();
+    for timed in [false, true] {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let scan: BoxedOp<'_, CollectProfile> = Box::new(NodesByIds::new(OpId(0), vec![a], 0));
+        let target = CloseTarget::BuildSet {
+            ids: vec![b],
+            to_slot: Slot(1),
+        };
+        let (mut op, node_slot) = expand_into(
+            timed,
+            OpId(1),
+            scan,
+            topology,
+            &gov,
+            Slot(0),
+            &target,
+            2,
+            &Direction::Outgoing,
+            &BoundRelType::Any,
+        )
+        .expect("compile");
+        assert_eq!(node_slot, 1);
+        let mut frame = Frame::new(3, 8);
+        while op.next(&mut frame, &ctx).expect("pull") {
+            match (frame.get(1), frame.get(2)) {
+                (EvalCell::NodeRef(n), EvalCell::EdgeRef(e)) => rows.push((*n, *e)),
+                other => panic!("unexpected cells {other:?}"),
+            }
+        }
+    }
+    rows
+}
+
+#[test]
+fn expand_into_set_shape() {
+    let target = TemporaryDatabaseTarget::reserve("mirror-expand-into-set").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let a = db.create_node(Vec::new(), PropMap::new()).expect("node");
+    let b = db.create_node(Vec::new(), PropMap::new()).expect("node");
+    let c = db.create_node(Vec::new(), PropMap::new()).expect("node");
+    let ab = db
+        .create_edge(a, b, RelTypeId(0), PropMap::new())
+        .expect("a->b");
+    db.create_edge(a, c, RelTypeId(0), PropMap::new())
+        .expect("a->c");
+
+    let store: StoreProductTopology<SnapshotRead> =
+        StoreProductTopology::new(db.snapshot_read().expect("snapshot"));
+    let selector: TopologyImpl<SnapshotRead> =
+        TopologyImpl::store(db.snapshot_read().expect("snapshot"));
+    assert_eq!(close_onto_set(&store, a, b), [(b, ab), (b, ab)]);
+    assert_eq!(close_onto_set(&selector, a, b), [(b, ab), (b, ab)]);
+
+    let refusing = MemoryGovernor::new(0);
+    assert!(matches!(
+        build_set(vec![a, b], &refusing),
+        Err(ExecError::Traverse(TraverseError::Resource(_)))
+    ));
 }

@@ -38,7 +38,7 @@ pub use eager::Eager;
 pub use error::{map_write_error, TraverseError};
 pub use exec::{Caps, ExecCtx, OpId, Operator, SingleRow};
 pub use frame::Frame;
-pub use into::{ExpandInto, IntoTarget};
+pub use into::{BoundSet, ExpandInto, IntoTarget};
 pub use materialize::MaterializeResults;
 pub use ops::Expand;
 pub use pipe::{Filter, Limit, Predicate, Project, ProjectFn, ScopeMark, Skip};

@@ -1,0 +1,1 @@
+Index DDL requires auto-commit.

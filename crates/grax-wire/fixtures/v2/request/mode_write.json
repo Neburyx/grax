@@ -1,0 +1,1 @@
+{"query_handle":"ABEiM0RVZneImaq7zN3u_w","requested_deadline":null,"statement":"CREATE (:Fixture {name: $name})","params":{"name":"fixture"},"mode":"write","framing":"json","format_version":2}

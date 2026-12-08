@@ -1,0 +1,1 @@
+{"query_handle":"ABEiM0RVZneImaq7zN3u_w","requested_deadline":{"timeout_ms":5000},"statement":"RETURN 1 AS n","params":{},"mode":"read","framing":"json","format_version":2}

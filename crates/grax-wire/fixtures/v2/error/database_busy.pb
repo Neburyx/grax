@@ -1,0 +1,1 @@
+.The database is already open by another owner.

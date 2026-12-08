@@ -1,0 +1,250 @@
+//! Variable-length expansion: a depth-first walk over relationship paths.
+
+use std::mem::size_of;
+
+use grax_core::{Direction, EdgeId, MemoryOwner, NodeId, RelTypeId, Reservation, ResourceLimit};
+use grax_topology::Topology;
+
+use crate::cell::EvalCell;
+use crate::cursor::{self, Counted};
+use crate::error::TraverseError;
+use crate::exec::{Caps, ExecCtx, OpId, Operator};
+use crate::frame::Frame;
+use crate::profile::ProfileSink;
+
+/// Which path ends a [`VarLengthExpand`] emits.
+pub enum VarTarget {
+    /// Every path end.
+    Any,
+}
+
+impl VarTarget {
+    fn accepts(&self, _end: NodeId) -> bool {
+        match self {
+            VarTarget::Any => true,
+        }
+    }
+}
+
+/// `Cap("max_path_len")` when a path of `max` relationships is longer than the caps allow.
+pub(crate) fn check_path_len(max: usize, caps: Caps) -> Result<(), TraverseError> {
+    if max > caps.max_path_len {
+        return Err(TraverseError::Cap("max_path_len"));
+    }
+    Ok(())
+}
+
+/// The walk's stack for paths of up to `max` relationships: a stream, an edge and a node per
+/// relationship, plus the root node.
+fn stack_bytes<S>(max: usize) -> Option<usize> {
+    let per_level = size_of::<S>() + size_of::<EdgeId>() + size_of::<NodeId>();
+    max.checked_mul(per_level)?.checked_add(size_of::<NodeId>())
+}
+
+/// The current path and one open stream per expanded path node.
+struct Walk<S> {
+    streams: Vec<S>,
+    nodes: Vec<NodeId>,
+    edges: Vec<EdgeId>,
+    _reservation: Reservation,
+}
+
+/// For each input row, emits every path of `min..=max` relationships (in `direction`, optionally of
+/// one type) starting at the node in `from`, depth-first and in pre-order: a path is emitted before
+/// its extensions. `to` is bound to the path's end and `path_slot` to the path, its edges in walk
+/// order from `from`. A relationship already bound in the current uniqueness scope, or already on
+/// the path, is examined but not walked (ADR-040).
+///
+/// The cap on `max` is checked on the first poll, before the input is pulled. The walk holds one
+/// stream per expanded path node, and its stack is charged to `MemoryOwner::Query` from the first
+/// poll. After the input ends, or after any error, the operator holds nothing and returns
+/// `Ok(false)` (crate rule R-F).
+pub struct VarLengthExpand<'t, P, T: Topology + ?Sized> {
+    id: OpId,
+    input: Option<Box<dyn Operator<P> + 't>>,
+    topology: &'t T,
+    from: usize,
+    to: usize,
+    path_slot: usize,
+    direction: Direction,
+    rel_type: Option<RelTypeId>,
+    min: usize,
+    max: usize,
+    target: VarTarget,
+    walk: Option<Walk<Counted<T::Neighbors<'t>>>>,
+}
+
+impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: OpId,
+        input: Box<dyn Operator<P> + 't>,
+        topology: &'t T,
+        from: usize,
+        to: usize,
+        path_slot: usize,
+        direction: Direction,
+        rel_type: Option<RelTypeId>,
+        min: usize,
+        max: usize,
+        target: VarTarget,
+    ) -> Self {
+        Self {
+            id,
+            input: Some(input),
+            topology,
+            from,
+            to,
+            path_slot,
+            direction,
+            rel_type,
+            min,
+            max,
+            target,
+            walk: None,
+        }
+    }
+
+    /// The first poll: the cap, then the stack. `Ok(false)` when no path can be emitted.
+    fn start(&mut self, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        check_path_len(self.max, ctx.caps())?;
+        if self.min > self.max {
+            return Ok(false);
+        }
+        let bytes = stack_bytes::<Counted<T::Neighbors<'t>>>(self.max)
+            .ok_or(TraverseError::Cap("max_path_len"))?;
+        let reservation = ctx.governor.try_reserve(MemoryOwner::Query, bytes)?;
+        let refused = |_| {
+            TraverseError::Resource(ResourceLimit {
+                owner: MemoryOwner::Query,
+                requested: bytes,
+                in_use: ctx.governor.in_use(),
+                cap: ctx.governor.cap(),
+            })
+        };
+        let mut walk = Walk {
+            streams: Vec::new(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            _reservation: reservation,
+        };
+        walk.streams.try_reserve_exact(self.max).map_err(refused)?;
+        walk.nodes
+            .try_reserve_exact(self.max + 1)
+            .map_err(refused)?;
+        walk.edges.try_reserve_exact(self.max).map_err(refused)?;
+        self.walk = Some(walk);
+        Ok(true)
+    }
+
+    fn release(&mut self, frame: &mut Frame) {
+        if let Some(walk) = self.walk.take() {
+            for _ in &walk.edges {
+                frame.pop_edge();
+            }
+        }
+        self.input = None;
+    }
+
+    fn fuse(&mut self, frame: &mut Frame, error: TraverseError) -> TraverseError {
+        self.release(frame);
+        error
+    }
+}
+
+/// Steps back from the path's end, taking its edge off the trail; at the root this ends the row.
+fn backtrack<S>(walk: &mut Walk<S>, frame: &mut Frame) {
+    if walk.edges.pop().is_some() {
+        frame.pop_edge();
+    }
+    walk.nodes.pop();
+}
+
+fn bind<S>(walk: &Walk<S>, frame: &mut Frame, to: usize, path_slot: usize, end: NodeId) {
+    frame.set_slot(to, EvalCell::NodeRef(end));
+    frame.set_slot(
+        path_slot,
+        EvalCell::PathRef {
+            nodes: walk.nodes.clone(),
+            edges: walk.edges.clone(),
+        },
+    );
+}
+
+impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for VarLengthExpand<'_, P, T> {
+    fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        if self.walk.is_none() && self.input.is_some() {
+            match self.start(ctx) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.release(frame);
+                    return Ok(false);
+                }
+                Err(e) => return Err(self.fuse(frame, e)),
+            }
+        }
+        loop {
+            let Some(walk) = self.walk.as_mut() else {
+                return Ok(false);
+            };
+            let Some(&top) = walk.nodes.last() else {
+                let Some(input) = self.input.as_mut() else {
+                    return Ok(false);
+                };
+                match input.next(frame, ctx) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.release(frame);
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(self.fuse(frame, e)),
+                }
+                let root = match frame.node_at(self.from) {
+                    Ok(root) => root,
+                    Err(e) => return Err(self.fuse(frame, e)),
+                };
+                walk.nodes.push(root);
+                if self.min == 0 && self.target.accepts(root) {
+                    bind(walk, frame, self.to, self.path_slot, root);
+                    ctx.profile().record_row(self.id);
+                    return Ok(true);
+                }
+                continue;
+            };
+            if walk.streams.len() < walk.nodes.len() {
+                if walk.edges.len() == self.max {
+                    backtrack(walk, frame);
+                    continue;
+                }
+                match cursor::adjacent(self.topology, top, self.direction, self.rel_type) {
+                    Ok(stream) => walk.streams.push(stream),
+                    Err(e) => return Err(self.fuse(frame, e.into())),
+                }
+            }
+            let Some(stream) = walk.streams.last_mut() else {
+                continue;
+            };
+            match stream.next() {
+                Some(Ok(rel)) => {
+                    ctx.profile().record_work(self.id, 1);
+                    if frame.edge_in_scope(rel.edge) {
+                        continue;
+                    }
+                    frame.push_edge(rel.edge);
+                    walk.edges.push(rel.edge);
+                    walk.nodes.push(rel.other);
+                    if walk.edges.len() >= self.min && self.target.accepts(rel.other) {
+                        bind(walk, frame, self.to, self.path_slot, rel.other);
+                        ctx.profile().record_row(self.id);
+                        return Ok(true);
+                    }
+                }
+                Some(Err(e)) => return Err(self.fuse(frame, e.into())),
+                None => {
+                    walk.streams.pop();
+                    backtrack(walk, frame);
+                }
+            }
+        }
+    }
+}

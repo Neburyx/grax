@@ -14,6 +14,7 @@ use crate::error::TraverseError;
 use crate::exec::{ExecCtx, OpId, Operator};
 use crate::frame::Frame;
 use crate::profile::ProfileSink;
+use crate::varlen::check_path_len;
 
 /// The nodes a search holds before its first doubling.
 const CAP0: usize = 8;
@@ -125,6 +126,9 @@ impl Search {
 /// in the topology's order, and a node keeps the first relationship it was reached through, so
 /// ties go to the earlier neighbor. `from == to` is the zero-hop path, found without a search.
 ///
+/// The cap on `max` is checked on the first poll, before the input is pulled. Control is checked
+/// before each frontier node's relationships are read (not before a zero-hop row).
+///
 /// The frontier and the visited set grow with the nodes reached within `max` hops, not with `max`
 /// (they are not O(depth)); they are charged to `MemoryOwner::Query` before they grow, a refusal
 /// being `Resource(_)`, and released before each row is returned. One relationship stream is open
@@ -185,6 +189,7 @@ impl<P: ProfileSink, T: Topology + ?Sized> ShortestPath<'_, P, T> {
     ) -> Result<Option<Path>, TraverseError> {
         let mut search = Search::start(from, ctx.governor)?;
         while let Some((node, depth)) = search.queue.pop_front() {
+            ctx.check_control()?;
             let stream = cursor::adjacent(self.topology, node, self.direction, self.rel_type)?;
             for rel in stream {
                 let rel = rel?;
@@ -208,6 +213,12 @@ impl<P: ProfileSink, T: Topology + ?Sized> ShortestPath<'_, P, T> {
 
 impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for ShortestPath<'_, P, T> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        // A statement's caps and `max` are fixed, so this fails on the first poll or never.
+        if self.input.is_some() {
+            if let Err(e) = check_path_len(self.max, ctx.caps()) {
+                return Err(self.fuse(e));
+            }
+        }
         loop {
             let Some(input) = self.input.as_mut() else {
                 return Ok(false);
@@ -248,19 +259,25 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for ShortestPath<'_, P, T
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, VecDeque};
     use std::mem::size_of;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::time::Duration;
 
-    use grax_core::{Direction, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId};
+    use grax_core::{
+        CancellationToken, Deadline, Direction, EdgeId, EdgeRef, MemoryGovernor, MemoryOwner,
+        NodeId, PropMap, RelTypeId, Reservation,
+    };
     use grax_storage::{Database, SnapshotRead};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
-    use grax_topology::StoreProductTopology;
+    use grax_topology::{StoreProductTopology, Topology, TopologyError};
 
     use super::{search_bytes, Parent, Path, ShortestPath, CAP0};
     use crate::cell::EvalCell;
-    use crate::cursor::{self, live_cursors};
+    use crate::cursor::{self, live_cursors, Counted};
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
@@ -530,5 +547,506 @@ mod tests {
         for cap in [usize::MAX / 2, usize::MAX] {
             assert_eq!(search_bytes(cap), usize::MAX, "{cap} saturates");
         }
+    }
+
+    /// What the fake does on its `k`-th `neighbors` call (counted from 1), after sampling.
+    #[derive(Clone, Copy)]
+    enum Trip {
+        Never,
+        Cancel(usize),
+        Panic(usize),
+        FailOpen(usize),
+        FailItem(usize),
+    }
+
+    /// Node `n`'s relationships are `adj[n]` as `(edge, other)`. Every `neighbors` call first records
+    /// the `Query` charge and the open cursors, then acts on `trip`; a `Panic` stream panics when
+    /// read past its entries, so it is open (and counted) during the unwind. It charges nothing.
+    struct Fake {
+        adj: Vec<Vec<(u64, u64)>>,
+        gov: MemoryGovernor,
+        token: CancellationToken,
+        trip: Trip,
+        seen: RefCell<Vec<(usize, usize)>>,
+    }
+
+    impl Fake {
+        fn new(adj: Vec<Vec<(u64, u64)>>, gov: &MemoryGovernor, trip: Trip) -> Self {
+            Self {
+                adj,
+                gov: gov.clone(),
+                token: CancellationToken::new(),
+                trip,
+                seen: RefCell::default(),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.seen.borrow().len()
+        }
+    }
+
+    type Stream<'read> = Box<dyn Iterator<Item = Result<EdgeRef, TopologyError>> + 'read>;
+
+    impl Topology for Fake {
+        type Neighbors<'read> = Stream<'read>;
+
+        fn neighbors(
+            &self,
+            n: NodeId,
+            _: Direction,
+            _: Option<RelTypeId>,
+        ) -> Result<Stream<'_>, TopologyError> {
+            let sample = (self.gov.in_use_by(MemoryOwner::Query), live_cursors());
+            self.seen.borrow_mut().push(sample);
+            let call = self.calls();
+            let rel = |&(edge, other): &(u64, u64)| {
+                Ok(EdgeRef {
+                    edge: EdgeId(edge),
+                    other: NodeId(other),
+                    ty: RelTypeId(0),
+                    dir: Direction::Outgoing,
+                })
+            };
+            let mut items: Vec<_> = self.adj[n.0 as usize].iter().map(rel).collect();
+            match self.trip {
+                Trip::Cancel(k) if k == call => self.token.cancel(),
+                Trip::Panic(k) if k == call => {
+                    let past_the_end = std::iter::from_fn(move || panic!("stream of call {call}"));
+                    return Ok(Box::new(items.into_iter().chain(past_the_end)));
+                }
+                Trip::FailOpen(k) if k == call => return Err(TopologyError::MissingNode(n)),
+                Trip::FailItem(k) if k == call => items.push(Err(TopologyError::MissingNode(n))),
+                _ => {}
+            }
+            Ok(Box::new(items.into_iter()))
+        }
+
+        fn degree(
+            &self,
+            _: NodeId,
+            _: Direction,
+            _: Option<RelTypeId>,
+        ) -> Result<u64, TopologyError> {
+            Ok(0)
+        }
+
+        fn edges_between(
+            &self,
+            _: NodeId,
+            _: NodeId,
+            _: Direction,
+            _: Option<RelTypeId>,
+        ) -> Result<Stream<'_>, TopologyError> {
+            Ok(Box::new(std::iter::empty()))
+        }
+    }
+
+    /// Node 0 with leaves 1..=9, leaf 9 → node 10, and an isolated node 11; edge `i` reaches node
+    /// `i`. The eighth leaf finds the state full (`from` and seven leaves), so node 0's stream
+    /// doubles it.
+    fn hub() -> Vec<Vec<(u64, u64)>> {
+        let mut adj = vec![Vec::new(); 12];
+        adj[0] = (1..=9).map(|leaf| (leaf, leaf)).collect();
+        adj[9] = vec![(10, 10)];
+        adj
+    }
+
+    type Ends = (Option<u64>, Option<u64>);
+
+    /// Counts its pulls; each row binds slots 0 and 1 (`None` leaves the slot empty). Out of rows it
+    /// ends, or fails if `fail`.
+    struct Rows<'a> {
+        rows: VecDeque<Ends>,
+        pulls: &'a Cell<usize>,
+        fail: bool,
+    }
+
+    impl<P: ProfileSink> Operator<P> for Rows<'_> {
+        fn next(&mut self, frame: &mut Frame, _: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+            self.pulls.set(self.pulls.get() + 1);
+            let Some((from, to)) = self.rows.pop_front() else {
+                return if self.fail {
+                    Err(TraverseError::Dangling("input"))
+                } else {
+                    Ok(false)
+                };
+            };
+            let cell =
+                |end: Option<u64>| end.map_or(EvalCell::Empty, |n| EvalCell::NodeRef(NodeId(n)));
+            frame.set_slot(0, cell(from));
+            frame.set_slot(1, cell(to));
+            Ok(true)
+        }
+    }
+
+    /// `ShortestPath(0 → 1, path in 2, Outgoing, any type, max)` over `rows`, then `fail`.
+    fn over<'t, T: Topology + ?Sized>(
+        rows: &[Ends],
+        pulls: &'t Cell<usize>,
+        fail: bool,
+        topo: &'t T,
+        max: usize,
+    ) -> ShortestPath<'t, CollectProfile, T> {
+        let rows = rows.iter().copied().collect();
+        let input = Box::new(Rows { rows, pulls, fail });
+        ShortestPath::new(
+            OpId(1),
+            input,
+            topo,
+            0,
+            1,
+            2,
+            Direction::Outgoing,
+            None,
+            max,
+        )
+    }
+
+    fn nodes_at(frame: &Frame) -> Vec<u64> {
+        let EvalCell::PathRef { nodes, .. } = frame.get(2) else {
+            panic!("not a path: {:?}", frame.get(2));
+        };
+        nodes.iter().map(|n| n.0).collect()
+    }
+
+    /// A `Query` charge every governed case holds throughout, so "back at baseline" is not "back
+    /// at zero".
+    const BASE: usize = 100;
+
+    /// A governor with `room` bytes beyond `BASE`, and the `BASE` reservation.
+    fn governed(room: usize) -> (MemoryGovernor, Reservation) {
+        let gov = MemoryGovernor::new(BASE + room);
+        let held = gov.try_reserve(MemoryOwner::Query, BASE).expect("baseline");
+        (gov, held)
+    }
+
+    /// After an error: the charge back at `BASE`, no open cursor, and the operator fused, without
+    /// pulling its input again.
+    fn assert_fused<T: Topology + ?Sized>(
+        op: &mut ShortestPath<'_, CollectProfile, T>,
+        frame: &mut Frame,
+        ctx: &ExecCtx<'_, CollectProfile>,
+        pulls: &Cell<usize>,
+    ) {
+        let gov = ctx.governor;
+        assert_eq!(
+            (gov.in_use(), gov.in_use_by(MemoryOwner::Query)),
+            (BASE, BASE)
+        );
+        assert_eq!(live_cursors(), 0, "streams dropped");
+        let before = pulls.get();
+        assert!(matches!(op.next(frame, ctx), Ok(false)), "fused");
+        assert_eq!(pulls.get(), before, "input not pulled again");
+    }
+
+    #[test]
+    fn the_charge_is_exact_mid_search_and_released_on_every_row() {
+        let (gov, _held) = governed(1 << 20);
+        let fake = Fake::new(hub(), &gov, Trip::Never);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let pulls = Cell::new(0);
+        let rows = [
+            (Some(0), Some(10)),
+            (Some(0), Some(11)),
+            (Some(0), Some(10)),
+            (Some(0), Some(1)),
+        ];
+        let mut op = over(&rows, &pulls, false, &fake, 3);
+        let mut frame = Frame::new(3, 8);
+        // Node 0 is expanded at the first capacity and doubles it, so every later node is expanded
+        // at the second; each stream opens with no other open.
+        let small = (BASE + search_bytes(CAP0), 0);
+        let big = (BASE + search_bytes(2 * CAP0), 0);
+        let mut expected = vec![small];
+        expected.extend([big; 9]);
+        assert!(op.next(&mut frame, &ctx).expect("row 1"));
+        assert_eq!(nodes_at(&frame), [0, 9, 10]);
+        assert_eq!(*fake.seen.borrow(), expected);
+        assert_eq!(gov.in_use_by(MemoryOwner::Query), BASE);
+
+        // Row 2 has no path (node 10 is expanded too); row 3 repeats row 1.
+        assert!(op.next(&mut frame, &ctx).expect("row 3"));
+        expected.push(small);
+        expected.extend([big; 10]);
+        expected.push(small);
+        expected.extend([big; 9]);
+        assert_eq!(*fake.seen.borrow(), expected);
+        assert_eq!(gov.in_use_by(MemoryOwner::Query), BASE);
+
+        drop(op);
+        let after = (live_cursors(), gov.in_use_by(MemoryOwner::Query));
+        assert_eq!(
+            (after, pulls.get()),
+            ((0, BASE), 3),
+            "dropped with a row left"
+        );
+    }
+
+    #[test]
+    fn a_refused_charge_is_a_resource_error_with_nothing_grown() {
+        let (small, big) = (search_bytes(CAP0), search_bytes(2 * CAP0));
+        // No room for the state, then room for it but not for its doubling inside node 0's stream.
+        for (room, requested, calls) in [(small - 1, small, 0), (small, big - small, 1)] {
+            let (gov, _held) = governed(room);
+            let fake = Fake::new(hub(), &gov, Trip::Never);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let pulls = Cell::new(0);
+            let mut op = over(&[(Some(0), Some(10))], &pulls, false, &fake, 3);
+            let mut frame = Frame::new(3, 8);
+            match op.next(&mut frame, &ctx) {
+                Err(TraverseError::Resource(limit)) => assert_eq!(limit.requested, requested),
+                other => panic!("{room}: {other:?}"),
+            }
+            assert_eq!(fake.calls(), calls, "{room}");
+            assert_fused(&mut op, &mut frame, &ctx, &pulls);
+        }
+
+        // The doubled state fits exactly.
+        let (gov, _held) = governed(big);
+        let fake = Fake::new(hub(), &gov, Trip::Never);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let pulls = Cell::new(0);
+        let mut op = over(&[(Some(0), Some(10))], &pulls, false, &fake, 3);
+        let mut frame = Frame::new(3, 8);
+        assert!(op.next(&mut frame, &ctx).expect("row"));
+        assert_eq!(nodes_at(&frame), [0, 9, 10]);
+    }
+
+    #[test]
+    fn max_path_len_is_checked_on_the_first_poll() {
+        let (gov, _held) = governed(1 << 20);
+        let fake = Fake::new(vec![vec![(1, 1)], Vec::new()], &gov, Trip::Never);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let rows = [(Some(0), Some(1))];
+        let mut frame = Frame::new(3, 8);
+        let pulls = Cell::new(0);
+        let mut op = over(&rows, &pulls, false, &fake, 64);
+        assert!(op.next(&mut frame, &ctx).expect("64 is accepted"));
+        assert_eq!(nodes_at(&frame), [0, 1]);
+
+        // 65 fails before the input is pulled, over an empty input too, and before control.
+        let token = CancellationToken::new();
+        token.cancel();
+        let cancelled = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token);
+        for (rows, ctx) in [(&rows[..], &ctx), (&[][..], &ctx), (&rows[..], &cancelled)] {
+            let pulls = Cell::new(0);
+            let mut op = over(rows, &pulls, false, &fake, 65);
+            let error = op.next(&mut frame, ctx);
+            assert!(matches!(error, Err(TraverseError::Cap("max_path_len"))));
+            assert_eq!(pulls.get(), 0, "input not pulled");
+            assert_fused(&mut op, &mut frame, ctx, &pulls);
+        }
+        assert_eq!(fake.calls(), 1, "only the accepted row opened a stream");
+    }
+
+    #[test]
+    fn control_is_checked_before_each_frontier_node() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let token = CancellationToken::new();
+        token.cancel();
+        let expired = Deadline::after(Duration::ZERO);
+        let stopped = [
+            (
+                ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token),
+                TraverseError::Cancelled,
+            ),
+            (
+                ExecCtx::new(&profile, &gov, Caps::default()).with_deadline(expired),
+                TraverseError::DeadlineExceeded,
+            ),
+        ];
+        for (ctx, want) in &stopped {
+            let fake = Fake::new(
+                vec![vec![(1, 1)], vec![(2, 2)], Vec::new()],
+                &gov,
+                Trip::Never,
+            );
+            let pulls = Cell::new(0);
+            let mut frame = Frame::new(3, 8);
+            let rows = [(Some(0), Some(0)), (Some(0), Some(2))];
+            let mut op = over(&rows, &pulls, false, &fake, 3);
+            // The zero-hop row needs no search, so a stopped context still gets it.
+            assert!(op.next(&mut frame, ctx).expect("zero-hop row"));
+            assert_eq!(nodes_at(&frame), [0]);
+            let error = op.next(&mut frame, ctx).expect_err("stopped");
+            assert_eq!(error.to_string(), want.to_string());
+            assert_eq!(fake.calls(), 0, "no stream opened");
+            assert_fused(&mut op, &mut frame, ctx, &pulls);
+        }
+
+        // Node 1's open cancels; node 2, on the same level, is not expanded.
+        let adj = vec![vec![(1, 1), (2, 2)], Vec::new(), vec![(3, 3)], Vec::new()];
+        let fake = Fake::new(adj, &gov, Trip::Cancel(2));
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(fake.token.clone());
+        let pulls = Cell::new(0);
+        let mut frame = Frame::new(3, 8);
+        let mut op = over(&[(Some(0), Some(3))], &pulls, false, &fake, 3);
+        let error = op.next(&mut frame, &ctx);
+        assert!(matches!(error, Err(TraverseError::Cancelled)));
+        assert_eq!((fake.calls(), profile.work_for(OpId(1))), (2, 2));
+        assert_fused(&mut op, &mut frame, &ctx, &pulls);
+    }
+
+    #[test]
+    fn a_topology_error_or_a_panic_releases_the_search() {
+        // A refused open at node 1, then an item error in node 0's stream after it doubled.
+        for (trip, calls) in [(Trip::FailOpen(2), 2), (Trip::FailItem(1), 1)] {
+            let (gov, _held) = governed(1 << 20);
+            let fake = Fake::new(hub(), &gov, trip);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let pulls = Cell::new(0);
+            let mut op = over(&[(Some(0), Some(10))], &pulls, false, &fake, 3);
+            let mut frame = Frame::new(3, 8);
+            let error = op.next(&mut frame, &ctx);
+            assert!(matches!(error, Err(TraverseError::Topology(_))));
+            assert_eq!(fake.calls(), calls);
+            assert_fused(&mut op, &mut frame, &ctx, &pulls);
+        }
+
+        let (gov, _held) = governed(1 << 20);
+        let fake = Fake::new(hub(), &gov, Trip::Panic(3));
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let pulls = Cell::new(0);
+        let mut op = over(&[(Some(0), Some(10))], &pulls, false, &fake, 3);
+        let mut frame = Frame::new(3, 8);
+        let unwound = catch_unwind(AssertUnwindSafe(|| op.next(&mut frame, &ctx)));
+        assert!(unwound.is_err(), "the panic propagates");
+        let after = (gov.in_use_by(MemoryOwner::Query), live_cursors());
+        assert_eq!((after, fake.calls()), ((BASE, 0), 3));
+    }
+
+    #[test]
+    fn endpoint_and_input_errors_fuse() {
+        let (gov, _held) = governed(1 << 20);
+        let fake = Fake::new(vec![vec![(1, 1)], Vec::new()], &gov, Trip::Never);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        for (ends, slot) in [((None, Some(1)), 0), ((Some(0), None), 1)] {
+            let pulls = Cell::new(0);
+            let mut frame = Frame::new(3, 8);
+            let mut op = over(&[ends], &pulls, false, &fake, 3);
+            match op.next(&mut frame, &ctx) {
+                Err(TraverseError::SlotNotNode(at)) => assert_eq!(at, slot),
+                other => panic!("{other:?}"),
+            }
+            assert_fused(&mut op, &mut frame, &ctx, &pulls);
+        }
+
+        // An input error passes through, at once and after an emitted row.
+        let rows: [&[Ends]; 2] = [&[], &[(Some(0), Some(1))]];
+        for rows in rows {
+            let pulls = Cell::new(0);
+            let mut frame = Frame::new(3, 8);
+            let mut op = over(rows, &pulls, true, &fake, 3);
+            for _ in rows {
+                assert!(op.next(&mut frame, &ctx).expect("row"));
+            }
+            let error = op.next(&mut frame, &ctx);
+            assert!(matches!(error, Err(TraverseError::Dangling("input"))));
+            assert_fused(&mut op, &mut frame, &ctx, &pulls);
+        }
+        assert_eq!(fake.calls(), 1, "only the emitted row searched");
+    }
+
+    /// Opens `inner`'s streams, then samples the `Query` charge, so a sample includes the storage
+    /// cursor's own charge. Its streams are counted here and again by the operator.
+    struct Sampled<'a> {
+        inner: &'a Topo,
+        gov: MemoryGovernor,
+        seen: RefCell<Vec<usize>>,
+    }
+
+    impl Topology for Sampled<'_> {
+        type Neighbors<'read>
+            = Counted<<Topo as Topology>::Neighbors<'read>>
+        where
+            Self: 'read;
+
+        fn neighbors(
+            &self,
+            n: NodeId,
+            d: Direction,
+            t: Option<RelTypeId>,
+        ) -> Result<Self::Neighbors<'_>, TopologyError> {
+            let stream = cursor::adjacent(self.inner, n, d, t)?;
+            let sample = self.gov.in_use_by(MemoryOwner::Query);
+            self.seen.borrow_mut().push(sample);
+            Ok(stream)
+        }
+
+        fn degree(
+            &self,
+            _: NodeId,
+            _: Direction,
+            _: Option<RelTypeId>,
+        ) -> Result<u64, TopologyError> {
+            Ok(0)
+        }
+
+        fn edges_between(
+            &self,
+            from: NodeId,
+            into: NodeId,
+            d: Direction,
+            t: Option<RelTypeId>,
+        ) -> Result<Self::Neighbors<'_>, TopologyError> {
+            cursor::connecting(self.inner, from, into, d, t)
+        }
+    }
+
+    #[test]
+    fn governed_backing_charges_the_search_and_its_cursor() {
+        let (db, _, n, _) = graph("shortest-governed", 3, &[(0, 1), (1, 2)]);
+        let snapshot = || db.handle().snapshot_read().expect("snapshot");
+        let ends = [(Some(n[0].0), Some(n[2].0))];
+        {
+            let (gov, _held) = governed(1 << 20);
+            let topo = StoreProductTopology::with_governor(snapshot(), gov.clone());
+            let sampled = Sampled {
+                inner: &topo,
+                gov: gov.clone(),
+                seen: RefCell::default(),
+            };
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            // The storage cursor charges `Query` too; its charge is measured, not restated.
+            let cursor = cursor::adjacent(&topo, n[0], Direction::Outgoing, None).expect("open");
+            let cursor_charge = gov.in_use_by(MemoryOwner::Query) - BASE;
+            drop(cursor);
+            let pulls = Cell::new(0);
+            let mut op = over(&ends, &pulls, false, &sampled, 3);
+            let mut frame = Frame::new(3, 8);
+            assert!(op.next(&mut frame, &ctx).expect("row"));
+            assert_eq!(nodes_at(&frame), [n[0].0, n[1].0, n[2].0]);
+            // Three nodes never double the state, and one stream is open at each sample.
+            let each = BASE + search_bytes(CAP0) + cursor_charge;
+            assert_eq!(*sampled.seen.borrow(), [each, each], "a and b expanded");
+            let after = (gov.in_use_by(MemoryOwner::Query), live_cursors());
+            assert_eq!(after, (BASE, 0));
+        }
+
+        // Room for the search state but not for the storage cursor: refused at the open.
+        let (gov, _held) = governed(search_bytes(CAP0));
+        let topo = StoreProductTopology::with_governor(snapshot(), gov.clone());
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let pulls = Cell::new(0);
+        let mut op = over(&ends, &pulls, false, &topo, 3);
+        let mut frame = Frame::new(3, 8);
+        let error = op.next(&mut frame, &ctx);
+        assert!(
+            matches!(error, Err(TraverseError::Topology(_))),
+            "{error:?}"
+        );
+        assert_fused(&mut op, &mut frame, &ctx, &pulls);
     }
 }

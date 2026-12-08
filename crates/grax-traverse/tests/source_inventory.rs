@@ -1188,3 +1188,125 @@ fn cursor_gate_self_test() {
         ]
     );
 }
+
+// ---- Preflight pin (V2 division 1-ii, B2) ------------------------------------------------------
+
+/// The closed inventory's check on `preflight.rs` (`assert_slice8h3_preflight`), and the file it
+/// reads.
+const PREFLIGHT_PIN_FN: &str = "assert_slice8h3_preflight";
+const PREFLIGHT_INCLUDE: &str = "\"../../grax-traverse/src/preflight.rs\"";
+
+struct PinParts {
+    strings: Vec<String>,
+    includes: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for PinParts {
+    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+        self.strings.push(lit.value());
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if mac.path.is_ident("include_str") {
+            self.includes.push(mac.tokens.to_string());
+        }
+    }
+}
+
+/// The pinned doc lines, read from the closed inventory rather than retyped, so drift on either
+/// side fails. Panics if the check is missing, reads another file, or pins other than three lines.
+fn preflight_pin_block(inventory: &syn::File) -> Vec<String> {
+    let check = inventory
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Fn(f) if f.sig.ident == PREFLIGHT_PIN_FN => Some(f),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the closed inventory has no `fn {PREFLIGHT_PIN_FN}`"));
+    let mut parts = PinParts {
+        strings: Vec::new(),
+        includes: Vec::new(),
+    };
+    parts.visit_block(&check.block);
+    assert_eq!(
+        parts.includes,
+        [PREFLIGHT_INCLUDE],
+        "the pin reads `preflight.rs`"
+    );
+    let block: Vec<String> = parts
+        .strings
+        .into_iter()
+        .filter(|s| s.starts_with("    ///"))
+        .collect();
+    assert_eq!(
+        block.len(),
+        3,
+        "the pinned block is three doc lines: {block:?}"
+    );
+    block
+}
+
+/// Why `source` fails the pin: a line with an engine spelling, or the block not present exactly
+/// once (the inventory's `assert_block` and `assert_engine_free`).
+fn preflight_pin_violations(source: &str, block: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = source
+        .lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            ENGINE_NEEDLES.iter().any(|needle| lower.contains(needle))
+        })
+        .map(|line| format!("engine spelling: {}", line.trim()))
+        .collect();
+    let count = source.matches(block.join("\n").as_str()).count();
+    if count != 1 {
+        out.push(format!("the pinned block occurs {count} times"));
+    }
+    out
+}
+
+#[test]
+fn preflight_pin_from_the_closed_inventory_holds() {
+    let block = preflight_pin_block(&parsed_inventory());
+    let path = crate_root().join("src/preflight.rs");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()));
+    let violations = preflight_pin_violations(&source, &block);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn preflight_pin_self_test() {
+    let block: Vec<String> = ["    /// One", "    /// two", "    /// three."]
+        .map(str::to_owned)
+        .into();
+    let doc = block.join("\n");
+    let exact = format!("fn a() {{}}\n{doc}\n    #[test]\n    fn t() {{}}\n");
+    assert!(preflight_pin_violations(&exact, &block).is_empty());
+
+    let changed = exact.replace("two", "2");
+    assert_eq!(
+        preflight_pin_violations(&changed, &block),
+        ["the pinned block occurs 0 times"]
+    );
+    let twice = format!("{exact}{doc}\n    fn u() {{}}\n");
+    assert_eq!(
+        preflight_pin_violations(&twice, &block),
+        ["the pinned block occurs 2 times"]
+    );
+    let branded = format!("{exact}// sized like {}\n", concat!("Re", "DB"));
+    assert_eq!(
+        preflight_pin_violations(&branded, &block),
+        [concat!("engine spelling: // sized like Re", "DB")]
+    );
+
+    let inventory = syn::parse_file(&format!(
+        "fn {PREFLIGHT_PIN_FN}() {{ let s = include_str!({PREFLIGHT_INCLUDE}); \
+         check(s, &[\"    /// a\", \"    /// b\", \"    /// c\"]); }}"
+    ))
+    .expect("the planted inventory parses");
+    assert_eq!(
+        preflight_pin_block(&inventory),
+        ["    /// a", "    /// b", "    /// c"]
+    );
+}

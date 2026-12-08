@@ -49,9 +49,8 @@ const V1_ITEMS: [&str; 17] = [
     "SingleRow",
 ];
 
-/// The V2 root names landed so far (V2 division §3.9). Each V2 item story adds exactly the names it
-/// root-exports; all twelve after V2-8.
-const V2_ITEMS: &[&str] = &[
+/// The twelve V2 root names (V2 division §3.9), each added by the item story that root-exports it.
+const V2_ITEMS: [&str; 12] = [
     "AllNodesScan",
     "NodesByIds",
     "LabelScan",
@@ -888,13 +887,14 @@ fn every_root_export_is_mirrored() {
     );
     let expected: BTreeSet<String> = V1_ITEMS
         .iter()
-        .chain(V2_ITEMS)
+        .chain(V2_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2 names landed so far"
+        "the crate root is exactly the §1a surface plus the twelve V2 names"
     );
+    assert_eq!(exports.len(), 29, "V1 and V2 names do not overlap");
 }
 
 #[test]

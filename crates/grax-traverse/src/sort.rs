@@ -38,8 +38,9 @@ struct Entry {
 /// buffered (slots, trail and scope base).
 ///
 /// Each row is charged to `MemoryOwner::Query` before it is buffered and released as it is
-/// emitted; the sort's scratch space is charged, as an upper bound, while the sort runs. Any error releases the input and the buffer, and every later `next` returns
-/// `Ok(false)`.
+/// emitted; the sort's scratch space is charged, as an upper bound, while the sort runs. The drain
+/// checks cancel and deadline before every input pull, the first included. Any error releases the
+/// input and the buffer, and every later `next` returns `Ok(false)`.
 pub struct Sort<'t, P> {
     id: OpId,
     input: Option<Box<dyn Operator<P> + 't>>,
@@ -68,32 +69,26 @@ impl<'t, P> Sort<'t, P> {
 }
 
 impl<P: ProfileSink> Sort<'_, P> {
-    /// Per row: the keys are evaluated, converted (the depth check) and measured with the frame,
-    /// the bytes reserved, and only then the frame snapshotted and buffered.
+    /// Per row: control is checked before the pull; the keys are evaluated, converted (the depth
+    /// check) and measured with the frame, the bytes reserved, and only then the frame snapshotted
+    /// and buffered.
     fn drain(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError> {
         let Some(mut input) = self.input.take() else {
             return Ok(());
         };
         let mut reservation = ctx.governor.try_reserve(MemoryOwner::Query, 0)?;
         let mut buffered = Vec::new();
-        while input.next(frame, ctx)? {
+        loop {
+            ctx.check_control()?;
+            if !input.next(frame, ctx)? {
+                break;
+            }
             let keys = self
                 .columns
                 .iter()
                 .map(|col| order_key(&(col.key)(&*frame)?, self.db))
                 .collect::<Result<Vec<_>, TraverseError>>()?;
-            let key_bytes = RowBatch::accounted_bytes_for(slice::from_ref(&keys))
-                .saturating_sub(size_of::<Vec<ResultCell>>());
-            let bytes = frame
-                .measured_bytes()?
-                .saturating_add(key_bytes)
-                .saturating_add(size_of::<Entry>());
-            reservation.try_grow(bytes)?;
-            buffered.push(Entry {
-                keys,
-                snapshot: frame.snapshot(),
-                bytes,
-            });
+            admit(frame, keys, &mut reservation, &mut buffered)?;
         }
         drop(input);
         // The stable sort's scratch is charged, as an upper bound, for the span of the sort. On the
@@ -131,6 +126,28 @@ impl<P: ProfileSink> Sort<'_, P> {
     }
 }
 
+/// Buffers `frame` with its converted `keys`, reserving the row's bytes before the snapshot is taken.
+fn admit(
+    frame: &Frame,
+    keys: Vec<ResultCell>,
+    reservation: &mut Reservation,
+    buffered: &mut Vec<Entry>,
+) -> Result<(), TraverseError> {
+    let key_bytes = RowBatch::accounted_bytes_for(slice::from_ref(&keys))
+        .saturating_sub(size_of::<Vec<ResultCell>>());
+    let bytes = frame
+        .measured_bytes()?
+        .saturating_add(key_bytes)
+        .saturating_add(size_of::<Entry>());
+    reservation.try_grow(bytes)?;
+    buffered.push(Entry {
+        keys,
+        snapshot: frame.snapshot(),
+        bytes,
+    });
+    Ok(())
+}
+
 /// The first key that differs decides, in its column's direction; equal keys tie, so the stable
 /// sort keeps the arrival order.
 fn compare(columns: &[SortColumn<'_>], a: &Entry, b: &Entry) -> Ordering {
@@ -159,18 +176,29 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::mem::size_of;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::rc::Rc;
 
-    use grax_core::{DatabaseId, EdgeId, MemoryGovernor, MemoryOwner, NodeId, ResultCell, Value};
+    use grax_core::{
+        CancellationToken, DatabaseId, EdgeId, MemoryGovernor, MemoryOwner, NodeId, ResultCell,
+        Value,
+    };
+    use grax_storage::SnapshotRead;
 
-    use super::{Entry, Sort, SortColumn};
+    use super::{admit, Entry, Sort, SortColumn};
     use crate::cell::EvalCell;
+    use crate::cursor::live_cursors;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
     use crate::order::tests::{depth_shapes, is_depth_cap};
     use crate::pipe::ProjectFn;
     use crate::profile::{CollectProfile, ProfileSink};
+    use crate::scan::AllNodesScan;
+    use crate::test_ops::{
+        assert_err, assert_fused, assert_panicked_with, boom, governed, over_nodes, refused,
+        stopped, Probe, Probed, Trip, BASE,
+    };
 
     const SORT: OpId = OpId(1);
     const DB: DatabaseId = DatabaseId(0);
@@ -588,5 +616,262 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn probed(
+        rows: Vec<Vec<EvalCell>>,
+        trip: Trip,
+        columns: Vec<SortColumn<'static>>,
+    ) -> (Sort<'static, CollectProfile>, Rc<Probed>) {
+        let (src, seen) = Probe::new(rows, trip);
+        (Sort::new(SORT, Box::new(src), columns, DB), seen)
+    }
+
+    /// A one-slot row holding `text`, with no key: the entry, the slot and the text.
+    fn bare(text: &str) -> usize {
+        size_of::<Entry>() + size_of::<EvalCell>() + text.len()
+    }
+
+    /// The same row keyed on its slot: the converted key and its text too.
+    fn keyed(text: &str) -> usize {
+        bare(text) + size_of::<ResultCell>() + text.len()
+    }
+
+    const TEXTS: [&str; 3] = ["ccc", "a", "bb"];
+
+    fn texts_rows() -> Vec<Vec<EvalCell>> {
+        TEXTS.iter().map(|t| vec![s(t)]).collect()
+    }
+
+    #[test]
+    fn the_charge_is_exact_mid_drain_and_released_per_row() {
+        // One ascending key emits "a", "bb", "ccc"; no column keeps the arrival order and charges
+        // no key.
+        for (with_key, order) in [(true, [1, 2, 0]), (false, [0, 1, 2])] {
+            let columns = if with_key {
+                vec![by(0, false)]
+            } else {
+                Vec::new()
+            };
+            let row: fn(&str) -> usize = if with_key { keyed } else { bare };
+            let (gov, _held) = governed(1 << 20);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (mut op, seen) = probed(texts_rows(), Trip::Never, columns);
+            let mut frame = Frame::new(1, 0);
+            let mut held = BASE;
+            let mut expected = vec![held];
+            for text in TEXTS {
+                held += row(text);
+                expected.push(held);
+            }
+            let mut out = Vec::new();
+            while op.next(&mut frame, &ctx).expect("row") {
+                if out.is_empty() {
+                    assert_eq!(*seen.charged.borrow(), expected, "sampled at each pull");
+                }
+                held -= row(TEXTS[order[out.len()]]);
+                assert_eq!(gov.in_use(), held, "released as it leaves");
+                out.push(format!("{:?}", frame.get(0)));
+            }
+            assert_eq!(out, picked(&TEXTS.map(s), &order));
+            assert_eq!(gov.in_use(), BASE);
+        }
+    }
+
+    #[test]
+    fn every_error_fuses_and_releases() {
+        let [r0, r1, r2] = TEXTS.map(keyed);
+        let scratch = 48 * size_of::<Entry>();
+        let full = BASE + r0 + r1 + r2 + scratch;
+        let mixed = |second: EvalCell| vec![vec![s("a")], vec![second], vec![s("c")]];
+        let boom_key = || SortColumn {
+            key: boom(0),
+            descending: false,
+        };
+        // (rows, trip, column, cap, pulls, error)
+        let cases = [
+            (
+                texts_rows(),
+                Trip::Fail(3),
+                by(0, false),
+                1 << 20,
+                3,
+                TraverseError::Dangling("test"),
+            ),
+            (
+                mixed(s("boom")),
+                Trip::Never,
+                boom_key(),
+                1 << 20,
+                2,
+                TraverseError::Dangling("boom"),
+            ),
+            (
+                mixed(depth_shapes(65)[0].clone()),
+                Trip::Never,
+                by(0, false),
+                1 << 20,
+                2,
+                TraverseError::Cap("max_result_nesting_depth"),
+            ),
+            (
+                texts_rows(),
+                Trip::Never,
+                by(0, false),
+                BASE + r0 - 1,
+                1,
+                refused(r0, BASE + r0 - 1),
+            ),
+            (
+                texts_rows(),
+                Trip::Never,
+                by(0, false),
+                BASE + r0 + r1 - 1,
+                2,
+                refused(r1, BASE + r0 + r1 - 1),
+            ),
+            (
+                texts_rows(),
+                Trip::Never,
+                by(0, false),
+                full - 1,
+                4,
+                refused(scratch, full - 1),
+            ),
+        ];
+        for (rows, trip, column, cap, pulls, want) in cases {
+            let (gov, _held) = governed(cap);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (mut op, seen) = probed(rows, trip, vec![column]);
+            let mut frame = Frame::new(1, 0);
+            assert_err(&op.next(&mut frame, &ctx), &want);
+            assert_eq!(seen.pulls.get(), pulls, "{want:?}");
+            assert_fused(&mut op, &mut frame, &ctx, &seen);
+            assert_eq!(profile.rows_for(SORT), 0);
+        }
+    }
+
+    #[test]
+    fn a_refused_row_is_not_buffered() {
+        // The R1-3 analogue: the row is reserved before it is snapshotted and buffered.
+        let mut frame = Frame::new(1, 0);
+        frame.set_slot(0, s("a"));
+        let keys = vec![ResultCell::Value(Value::Str("a".into()))];
+        let mut buffered = Vec::new();
+        let gov = MemoryGovernor::new(keyed("a") - 1);
+        let mut refusing = gov.try_reserve(MemoryOwner::Query, 0).expect("reserve");
+        let got = admit(&frame, keys.clone(), &mut refusing, &mut buffered);
+        assert_err(&got, &refused(keyed("a"), keyed("a") - 1));
+        assert!(buffered.is_empty(), "nothing buffered");
+        let gov = MemoryGovernor::new(keyed("a"));
+        let mut admitting = gov.try_reserve(MemoryOwner::Query, 0).expect("reserve");
+        admit(&frame, keys, &mut admitting, &mut buffered).expect("admitted");
+        assert_eq!(buffered.len(), 1);
+        assert_eq!((buffered[0].bytes, gov.in_use()), (keyed("a"), keyed("a")));
+    }
+
+    #[test]
+    fn control_is_checked_before_every_pull() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let mut frame = Frame::new(1, 0);
+        for (ctx, want) in stopped(&profile, &gov) {
+            let (mut op, seen) = probed(texts_rows(), Trip::Never, vec![by(0, false)]);
+            assert_err(&op.next(&mut frame, &ctx), &want);
+            assert_eq!(seen.pulls.get(), 0, "not pulled");
+            assert_fused(&mut op, &mut frame, &ctx, &seen);
+        }
+        let token = CancellationToken::new();
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token.clone());
+        let trip = Trip::Cancel(2, token);
+        let (mut op, seen) = probed(texts_rows(), trip, vec![by(0, false)]);
+        assert_err(&op.next(&mut frame, &ctx), &TraverseError::Cancelled);
+        assert_eq!(seen.pulls.get(), 2, "seen before the third pull");
+        assert_fused(&mut op, &mut frame, &ctx, &seen);
+    }
+
+    #[test]
+    fn an_unwind_or_a_drop_releases_the_charge() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut frame = Frame::new(1, 0);
+
+        let (mut op, seen) = probed(texts_rows(), Trip::Panic(3), vec![by(0, false)]);
+        let unwound = catch_unwind(AssertUnwindSafe(|| op.next(&mut frame, &ctx)));
+        assert!(unwound.is_err(), "the panic propagates");
+        assert!(
+            seen.charged.borrow()[2] > BASE,
+            "two rows held when it unwound"
+        );
+        assert_eq!(gov.in_use(), BASE, "released by the unwind");
+        drop(op);
+        assert_eq!(gov.in_use(), BASE);
+
+        let (mut op, _) = probed(texts_rows(), Trip::Never, vec![by(0, false)]);
+        assert!(op.next(&mut frame, &ctx).expect("first row"));
+        assert!(gov.in_use() > BASE, "two rows are still held");
+        drop(op);
+        assert_eq!(gov.in_use(), BASE, "released on a drop mid-emission");
+    }
+
+    /// Reads slot 0, failing (or panicking) on the second row with the scan's cursor open below.
+    fn second_fails(panics: bool) -> ProjectFn<'static> {
+        let rows = Cell::new(0);
+        Box::new(move |frame| {
+            rows.set(rows.get() + 1);
+            if rows.get() != 2 {
+                return Ok(frame.get(0).clone());
+            }
+            assert_eq!(live_cursors(), 1, "the scan's cursor is open");
+            if panics {
+                panic!("the key panics on the second row");
+            }
+            Err(TraverseError::Dangling("key"))
+        })
+    }
+
+    fn sort_scan<'t>(view: &'t SnapshotRead, key: ProjectFn<'t>) -> Sort<'t, CollectProfile> {
+        let scan = AllNodesScan::new(OpId(0), view, 0);
+        let column = SortColumn {
+            key,
+            descending: true,
+        };
+        Sort::new(SORT, Box::new(scan), vec![column], DB)
+    }
+
+    #[test]
+    fn a_real_scan_releases_its_cursor_on_every_exit() {
+        over_nodes("sort-cursors", 3, |view| {
+            let (gov, _held) = governed(1 << 20);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let mut frame = Frame::new(1, 0);
+            let released = || (live_cursors(), gov.in_use());
+
+            let mut op = sort_scan(view, slot(0));
+            assert!(op.next(&mut frame, &ctx).expect("first row"));
+            assert_eq!(
+                live_cursors(),
+                0,
+                "the scan is dropped before the first row"
+            );
+            drop(op);
+            assert_eq!(released(), (0, BASE));
+
+            let mut op = sort_scan(view, second_fails(false));
+            assert_err(&op.next(&mut frame, &ctx), &TraverseError::Dangling("key"));
+            assert_eq!(released(), (0, BASE));
+            assert!(!op.next(&mut frame, &ctx).expect("fused"));
+
+            let mut op = sort_scan(view, second_fails(true));
+            let unwound = catch_unwind(AssertUnwindSafe(|| op.next(&mut frame, &ctx)));
+            assert_panicked_with(unwound, "the key panics on the second row");
+            assert_eq!(released(), (0, BASE));
+            drop(op);
+            assert_eq!(released(), (0, BASE));
+        });
     }
 }

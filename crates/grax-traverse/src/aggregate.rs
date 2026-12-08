@@ -152,6 +152,26 @@ impl Accumulator {
         Ok(None)
     }
 
+    /// `push`, charged: what the push stores is reserved before it is stored, and the incumbent a
+    /// replacement releases is shrunk after; a refusal leaves the accumulator untouched.
+    fn push_charged(
+        &mut self,
+        cell: EvalCell,
+        db: DatabaseId,
+        reservation: &mut Reservation,
+    ) -> Result<(), TraverseError> {
+        let stores = self.stores(&cell, db)?;
+        let mut released = 0;
+        if stores {
+            let (added, old) = self.store_delta(&cell)?;
+            reservation.try_grow(added)?;
+            released = old;
+        }
+        self.commit(cell, stores)?;
+        reservation.shrink(released);
+        Ok(())
+    }
+
     fn finish(self) -> Result<EvalCell, TraverseError> {
         Ok(match self.state {
             State::Count(n) => EvalCell::Value(Value::Int(n)),
@@ -260,8 +280,9 @@ struct Group {
 /// input left it. With no keys there is exactly one group, even over no rows.
 ///
 /// The buffered groups are charged to `MemoryOwner::Query` before they grow and released after the
-/// last row. Any error (including `Arithmetic` from a group's finalize, raised when that group is
-/// emitted) releases the input and the buffer, and every later `next` returns `Ok(false)`.
+/// last row. The drain checks cancel and deadline before every input pull, the first included. Any
+/// error (including `Arithmetic` from a group's finalize, raised when that group is emitted)
+/// releases the input and the buffer, and every later `next` returns `Ok(false)`.
 pub struct Aggregate<'t, P> {
     id: OpId,
     input: Option<Box<dyn Operator<P> + 't>>,
@@ -303,7 +324,11 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         if self.groups.is_empty() {
             self.open(Vec::new(), &mut index, &mut table, &mut reservation)?;
         }
-        while input.next(frame, ctx)? {
+        loop {
+            ctx.check_control()?;
+            if !input.next(frame, ctx)? {
+                break;
+            }
             let keys = self
                 .groups
                 .iter()
@@ -318,15 +343,7 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                     Some(arg) => arg(&*frame)?,
                     None => EvalCell::Empty,
                 };
-                let stores = acc.stores(&cell, self.db)?;
-                let mut released = 0;
-                if stores {
-                    let (added, old) = acc.store_delta(&cell)?;
-                    reservation.try_grow(added)?;
-                    released = old;
-                }
-                acc.commit(cell, stores)?;
-                reservation.shrink(released);
+                acc.push_charged(cell, self.db, &mut reservation)?;
             }
         }
         self.pending = table.into();
@@ -401,12 +418,15 @@ impl<P: ProfileSink> Operator<P> for Aggregate<'_, P> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::mem::size_of;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::rc::Rc;
 
-    use grax_core::{DatabaseId, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, Value};
-    use grax_storage::Database;
+    use grax_core::{
+        CancellationToken, DatabaseId, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, Value,
+    };
+    use grax_storage::{Database, SnapshotRead};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
@@ -415,6 +435,7 @@ mod tests {
         aggregate_over, Accumulator, AggColumn, AggKind, Aggregate, Group, GroupColumn, State,
     };
     use crate::cell::EvalCell;
+    use crate::cursor::live_cursors;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
@@ -423,6 +444,10 @@ mod tests {
     use crate::pipe::ProjectFn;
     use crate::profile::{CollectProfile, ProfileSink};
     use crate::scan::AllNodesScan;
+    use crate::test_ops::{
+        assert_err, assert_fused, assert_panicked_with, boom, governed, over_nodes, refused,
+        stopped, Probe, Probed, Trip, BASE,
+    };
     use AggKind::*;
 
     const DB: DatabaseId = DatabaseId(0);
@@ -1064,5 +1089,382 @@ mod tests {
         assert!(!op.next(&mut frame, &ctx).expect("end"));
         assert_eq!(gov.in_use(), 0);
         assert_eq!(profile.rows_for(AGG), 3);
+    }
+
+    /// Per group of `aggs` accumulators: the accumulators and the group and index entries.
+    fn entry(aggs: usize) -> usize {
+        aggs * size_of::<Accumulator>() + size_of::<Group>() + size_of::<(GroupKey, usize)>()
+    }
+
+    /// A group under one string key: its entry, the key's `KeyCell` and the stored cell, each with
+    /// the text.
+    fn group_of(k: &str, aggs: usize) -> usize {
+        entry(aggs) + size_of::<KeyCell>() + size_of::<EvalCell>() + 2 * k.len()
+    }
+
+    /// One collected string: the list element and its text.
+    fn item(x: &str) -> usize {
+        size_of::<EvalCell>() + x.len()
+    }
+
+    fn probed<P: ProfileSink>(
+        rows: Vec<Vec<EvalCell>>,
+        trip: Trip,
+        keys: Vec<GroupColumn<'static>>,
+        aggs: Vec<AggColumn<'static>>,
+    ) -> (Aggregate<'static, P>, Rc<Probed>) {
+        let (src, seen) = Probe::new(rows, trip);
+        (Aggregate::new(AGG, Box::new(src), keys, aggs, DB), seen)
+    }
+
+    fn pair(k: &str, v: EvalCell) -> Vec<EvalCell> {
+        vec![s(k), v]
+    }
+
+    /// Rows `(a, "x")`, `(b, "yy")`, `(a, "zzzz")`.
+    fn three() -> Vec<Vec<EvalCell>> {
+        vec![pair("a", s("x")), pair("b", s("yy")), pair("a", s("zzzz"))]
+    }
+
+    #[test]
+    fn the_charge_is_exact_mid_drain_and_released_at_the_end() {
+        let aggs = || vec![agg(CountStar, None, 3), agg(Collect, Some(1), 4)];
+        let pushes = [item("x"), item("yy"), item("zzzz")];
+        // Keyed, a group is charged with its first row; with no keys the sole group is charged
+        // before the first pull (R1-5).
+        let by_key = [
+            0,
+            group_of("a", 2) + pushes[0],
+            group_of("b", 2) + pushes[1],
+            pushes[2],
+        ];
+        let sole = [entry(2), pushes[0], pushes[1], pushes[2]];
+        for (keys, deltas) in [(vec![key(0, 2)], by_key), (Vec::new(), sole)] {
+            let (gov, _held) = governed(1 << 20);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let one_group = keys.is_empty();
+            let (mut op, seen) = probed(three(), Trip::Never, keys, aggs());
+            let mut frame = Frame::new(5, 0);
+            assert!(op.next(&mut frame, &ctx).expect("first row"));
+            let mut held = BASE;
+            let expected: Vec<usize> = deltas.iter().map(|d| (held += d, held).1).collect();
+            assert_eq!(*seen.charged.borrow(), expected, "sampled at each pull");
+            let after = if one_group { BASE } else { held };
+            assert_eq!(gov.in_use(), after, "held until the last row");
+            while op.next(&mut frame, &ctx).expect("row") {}
+            assert_eq!(gov.in_use(), BASE);
+        }
+    }
+
+    #[test]
+    fn every_error_fuses_and_releases() {
+        let deep = || depth_shapes(65)[0].clone();
+        let cap = || TraverseError::Cap("max_result_nesting_depth");
+        let boom_key = || GroupColumn {
+            key: boom(0),
+            out_slot: 2,
+        };
+        let boom_arg = || AggColumn {
+            kind: Collect,
+            arg: Some(boom(1)),
+            out_slot: 3,
+        };
+        let sums = vec![
+            pair("b", int(1)),
+            pair("a", int(MAX)),
+            pair("a", int(MAX)),
+            pair("c", int(1)),
+        ];
+        // (rows, trip, key, aggregate, rows emitted first, pulls, error)
+        let cases = [
+            (
+                three(),
+                Trip::Fail(3),
+                key(0, 2),
+                agg(Collect, Some(1), 3),
+                0,
+                3,
+                TraverseError::Dangling("test"),
+            ),
+            (
+                vec![pair("a", s("x")), pair("boom", s("y")), pair("c", s("z"))],
+                Trip::Never,
+                boom_key(),
+                agg(Collect, Some(1), 3),
+                0,
+                2,
+                TraverseError::Dangling("boom"),
+            ),
+            (
+                vec![pair("a", s("x")), pair("a", s("boom")), pair("c", s("z"))],
+                Trip::Never,
+                key(0, 2),
+                boom_arg(),
+                0,
+                2,
+                TraverseError::Dangling("boom"),
+            ),
+            (
+                vec![pair("a", s("x")), vec![deep(), s("y")]],
+                Trip::Never,
+                key(0, 2),
+                agg(Collect, Some(1), 3),
+                0,
+                2,
+                cap(),
+            ),
+            (
+                vec![pair("a", s("x")), pair("a", deep())],
+                Trip::Never,
+                key(0, 2),
+                agg(Collect, Some(1), 3),
+                0,
+                2,
+                cap(),
+            ),
+            (
+                vec![pair("a", s("x")), pair("a", deep())],
+                Trip::Never,
+                key(0, 2),
+                agg(Min, Some(1), 3),
+                0,
+                2,
+                cap(),
+            ),
+            (
+                sums,
+                Trip::Never,
+                key(0, 2),
+                agg(Sum, Some(1), 3),
+                1,
+                5,
+                TraverseError::Arithmetic("sum"),
+            ),
+        ];
+        for (rows, trip, group, aggregate, before, pulls, want) in cases {
+            let (gov, _held) = governed(1 << 20);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (mut op, seen) = probed(rows, trip, vec![group], vec![aggregate]);
+            let mut frame = Frame::new(4, 0);
+            for _ in 0..before {
+                assert!(op.next(&mut frame, &ctx).expect("a row before the error"));
+            }
+            assert_err(&op.next(&mut frame, &ctx), &want);
+            assert_eq!(seen.pulls.get(), pulls, "{want:?}");
+            assert_fused(&mut op, &mut frame, &ctx, &seen);
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_a_query_resource_error_with_nothing_held() {
+        let text = |k: &str, v: &str| pair(k, s(v));
+        let g = |k: &str| group_of(k, 1);
+        // (rows, keyed, kind, arg, peak charge, its last growth, pulls when that growth is refused)
+        let cases = [
+            (three(), false, CountStar, None, entry(1), entry(1), 0),
+            (
+                vec![text("a", "x"), text("b", "x")],
+                true,
+                CountStar,
+                None,
+                g("a") + g("b"),
+                g("b"),
+                2,
+            ),
+            (
+                vec![text("a", "x"), text("a", "yy")],
+                true,
+                Collect,
+                Some(1),
+                g("a") + item("x") + item("yy"),
+                item("yy"),
+                2,
+            ),
+            (
+                vec![text("a", "x"), text("a", "zzzz")],
+                true,
+                Max,
+                Some(1),
+                g("a") + "x".len() + "zzzz".len(),
+                "zzzz".len(),
+                2,
+            ),
+        ];
+        for (rows, keyed, kind, arg, peak, last, pulls) in cases {
+            for cap in [BASE + peak, BASE + peak - 1] {
+                let (gov, _held) = governed(cap);
+                let profile = CollectProfile::new(2);
+                let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+                let keys = if keyed { vec![key(0, 2)] } else { Vec::new() };
+                let aggs = vec![agg(kind, arg, 3)];
+                let (mut op, seen) = probed(rows.clone(), Trip::Never, keys, aggs);
+                let mut frame = Frame::new(4, 0);
+                let first = op.next(&mut frame, &ctx);
+                if cap == BASE + peak {
+                    assert!(first.expect("the peak fits"), "{kind:?}");
+                    while op.next(&mut frame, &ctx).expect("row") {}
+                    assert_eq!(gov.in_use(), BASE);
+                } else {
+                    assert_err(&first, &refused(last, cap));
+                    assert_eq!(seen.pulls.get(), pulls, "{kind:?}");
+                    assert_fused(&mut op, &mut frame, &ctx, &seen);
+                }
+            }
+        }
+    }
+
+    /// What an extreme or a `collect` holds, as Debug text.
+    fn kept(acc: &Accumulator) -> String {
+        match &acc.state {
+            State::Extreme(cell) => format!("{cell:?}"),
+            State::Collect(items) => format!("{items:?}"),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn a_refused_charge_mutates_nothing() {
+        // R1-3: a refused growth leaves the table, the index and the accumulator as they were.
+        let gov = MemoryGovernor::new(4);
+        let mut refusing = gov.try_reserve(MemoryOwner::Query, 0).expect("reserve");
+        let (op, _) = probed::<CollectProfile>(
+            Vec::new(),
+            Trip::Never,
+            vec![key(0, 1)],
+            vec![agg(Max, Some(0), 2)],
+        );
+        let (mut index, mut table) = (HashMap::new(), Vec::new());
+        let got = op.open(vec![s("a")], &mut index, &mut table, &mut refusing);
+        assert!(matches!(got, Err(TraverseError::Resource(_))), "{got:?}");
+        assert!(table.is_empty() && index.is_empty(), "no group opened");
+
+        let mut collect = Accumulator::new(Collect);
+        let got = collect.push_charged(s("a"), DB, &mut refusing);
+        assert!(matches!(got, Err(TraverseError::Resource(_))), "{got:?}");
+        assert_eq!(kept(&collect), "[]");
+        let mut max = Accumulator {
+            kind: Max,
+            state: State::Extreme(Some(s("a"))),
+        };
+        let got = max.push_charged(s("zzzzz"), DB, &mut refusing);
+        assert!(matches!(got, Err(TraverseError::Resource(_))), "{got:?}");
+        assert_eq!(kept(&max), format!("{:?}", Some(s("a"))));
+        assert_eq!(gov.in_use(), 0);
+
+        let roomy = MemoryGovernor::new(1 << 20);
+        let mut admitting = roomy.try_reserve(MemoryOwner::Query, 0).expect("reserve");
+        collect
+            .push_charged(s("a"), DB, &mut admitting)
+            .expect("stored");
+        max.push_charged(s("zzzzz"), DB, &mut admitting)
+            .expect("replaced");
+        assert_eq!(kept(&collect), format!("{:?}", [s("a")]));
+        assert_eq!(kept(&max), format!("{:?}", Some(s("zzzzz"))));
+        assert_eq!(roomy.in_use(), item("a") + "zzzzz".len() - "a".len());
+    }
+
+    #[test]
+    fn control_is_checked_before_every_pull() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let mut frame = Frame::new(4, 0);
+        let collect = || vec![agg(Collect, Some(1), 3)];
+        // No keys, so the sole group is charged before the first check and released by the error.
+        for (ctx, want) in stopped(&profile, &gov) {
+            let (mut op, seen) = probed(three(), Trip::Never, Vec::new(), collect());
+            assert_err(&op.next(&mut frame, &ctx), &want);
+            assert_eq!(seen.pulls.get(), 0, "not pulled");
+            assert_fused(&mut op, &mut frame, &ctx, &seen);
+        }
+        let token = CancellationToken::new();
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token.clone());
+        let (mut op, seen) = probed(three(), Trip::Cancel(2, token), vec![key(0, 2)], collect());
+        assert_err(&op.next(&mut frame, &ctx), &TraverseError::Cancelled);
+        assert_eq!(seen.pulls.get(), 2, "seen before the third pull");
+        assert_fused(&mut op, &mut frame, &ctx, &seen);
+    }
+
+    #[test]
+    fn an_unwind_or_a_drop_releases_the_charge() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut frame = Frame::new(4, 0);
+        let collect = || vec![agg(Collect, Some(1), 3)];
+
+        let (mut op, seen) = probed(three(), Trip::Panic(3), vec![key(0, 2)], collect());
+        let unwound = catch_unwind(AssertUnwindSafe(|| op.next(&mut frame, &ctx)));
+        assert!(unwound.is_err(), "the panic propagates");
+        assert!(
+            seen.charged.borrow()[2] > BASE,
+            "two rows held when it unwound"
+        );
+        assert_eq!(gov.in_use(), BASE, "released by the unwind");
+        drop(op);
+        assert_eq!(gov.in_use(), BASE);
+
+        let (mut op, _) = probed(three(), Trip::Never, vec![key(0, 2)], collect());
+        assert!(op.next(&mut frame, &ctx).expect("first group"));
+        assert!(gov.in_use() > BASE, "the second group is still held");
+        drop(op);
+        assert_eq!(gov.in_use(), BASE, "released on a drop mid-emission");
+    }
+
+    /// Keys slot 0, failing (or panicking) on the second row with the scan's cursor open below.
+    fn second_fails(panics: bool) -> ProjectFn<'static> {
+        let rows = Cell::new(0);
+        Box::new(move |frame| {
+            rows.set(rows.get() + 1);
+            if rows.get() != 2 {
+                return Ok(frame.get(0).clone());
+            }
+            assert_eq!(live_cursors(), 1, "the scan's cursor is open");
+            if panics {
+                panic!("the key panics on the second row");
+            }
+            Err(TraverseError::Dangling("key"))
+        })
+    }
+
+    fn count_scan<'t>(view: &'t SnapshotRead, key: ProjectFn<'t>) -> Aggregate<'t, CollectProfile> {
+        let scan = AllNodesScan::new(OpId(0), view, 0);
+        let group = GroupColumn { key, out_slot: 1 };
+        let aggs = vec![agg(CountStar, None, 2)];
+        Aggregate::new(AGG, Box::new(scan), vec![group], aggs, DB)
+    }
+
+    #[test]
+    fn a_real_scan_releases_its_cursor_on_every_exit() {
+        over_nodes("aggregate-cursors", 3, |view| {
+            let (gov, _held) = governed(1 << 20);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let mut frame = Frame::new(3, 0);
+            let released = || (live_cursors(), gov.in_use());
+
+            let mut op = count_scan(view, slot(0));
+            assert!(op.next(&mut frame, &ctx).expect("first group"));
+            assert_eq!(
+                live_cursors(),
+                0,
+                "the scan is dropped before the first row"
+            );
+            drop(op);
+            assert_eq!(released(), (0, BASE));
+
+            let mut op = count_scan(view, second_fails(false));
+            assert_err(&op.next(&mut frame, &ctx), &TraverseError::Dangling("key"));
+            assert_eq!(released(), (0, BASE));
+            assert!(!op.next(&mut frame, &ctx).expect("fused"));
+
+            let mut op = count_scan(view, second_fails(true));
+            let unwound = catch_unwind(AssertUnwindSafe(|| op.next(&mut frame, &ctx)));
+            assert_panicked_with(unwound, "the key panics on the second row");
+            assert_eq!(released(), (0, BASE));
+            drop(op);
+            assert_eq!(released(), (0, BASE));
+        });
     }
 }

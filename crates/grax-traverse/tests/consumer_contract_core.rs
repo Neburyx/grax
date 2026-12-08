@@ -95,6 +95,8 @@ const V5B_ITEMS: [&str; 2] = ["ApplyUnwind", "UnwindSource"];
 
 const V6A_ITEMS: [&str; 3] = ["Create", "CreateEdgeSpec", "CreateNodeSpec"];
 
+const V6B_ITEMS: [&str; 2] = ["SetItemSpec", "SetProp"];
+
 /// The root's test-only names, each under `CONTROL_GATE`.
 const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
 
@@ -1006,16 +1008,17 @@ fn every_root_export_is_mirrored() {
         .chain(V5A_ITEMS.iter())
         .chain(V5B_ITEMS.iter())
         .chain(V6A_ITEMS.iter())
+        .chain(V6B_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b and V6a names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a and V6b names"
     );
     assert_eq!(
         exports.len(),
-        50,
-        "V1, V2, V3, V3b, V4, V5a, V5b and V6a do not overlap"
+        52,
+        "V1, V2, V3, V3b, V4, V5a, V5b, V6a and V6b do not overlap"
     );
 }
 

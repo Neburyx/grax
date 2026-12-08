@@ -45,6 +45,7 @@ mod pipe;
 mod preflight;
 mod profile;
 mod scan;
+mod setprop;
 mod shortestpath;
 mod sort;
 #[cfg(test)]
@@ -69,6 +70,7 @@ pub use pipe::{Filter, Limit, Predicate, Project, ProjectFn, ScopeMark, Skip};
 pub use preflight::{hydrate_reserved_rows_product, preflight_rows_extra_bytes_product};
 pub use profile::{CollectProfile, NoProfile, ProfileSink};
 pub use scan::{AllNodesScan, LabelScan, NodesByIds};
+pub use setprop::{SetItemSpec, SetProp};
 pub use shortestpath::ShortestPath;
 pub use sort::{Sort, SortColumn};
 pub use timed::Timed;

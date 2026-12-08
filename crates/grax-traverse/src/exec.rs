@@ -99,6 +99,12 @@ impl<'a, P> ExecCtx<'a, P> {
         self.check_control()
     }
 
+    /// Whether a cancellation token or a deadline is attached, so the run may be stopped between
+    /// rows.
+    pub(crate) fn is_controlled(&self) -> bool {
+        self.cancel.is_some() || self.deadline.is_some()
+    }
+
     /// The caps this statement runs under.
     pub fn caps(&self) -> Caps {
         self.caps

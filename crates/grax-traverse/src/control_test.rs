@@ -1,6 +1,6 @@
-//! The test-only control seam: a mutation hook run at every [`ExecCtx`] checkpoint, and a flag that
-//! makes an attached deadline read as expired. Both are per thread and exist only under `test` or
-//! the `control-test` feature.
+//! The test-only control seam: a mutation hook run at every [`ExecCtx`] checkpoint, a flag that
+//! makes an attached deadline read as expired, and a countdown that makes a `Create` row fail after
+//! it is staged. All are per thread and exist only under `test` or the `control-test` feature.
 //!
 //! [`ExecCtx`]: crate::ExecCtx
 
@@ -15,10 +15,12 @@ thread_local! {
     static GEN: Cell<u64> = const { Cell::new(0) };
     /// Whether an attached deadline reads as expired.
     static FORCED: Cell<bool> = const { Cell::new(false) };
+    /// The `Create` rows left to succeed before each later one fails; `None` when disarmed.
+    static CREATE_FAILURE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// Resets the calling thread's seam to its defaults (no hook, deadline not forced) when dropped,
-/// including during an unwind.
+/// Resets the calling thread's seam to its defaults (no hook, deadline not forced, no create
+/// failure armed) when dropped, including during an unwind.
 #[derive(Debug)]
 pub struct ResetGuard(());
 
@@ -40,6 +42,7 @@ impl Drop for ResetGuard {
     fn drop(&mut self) {
         set_on_mutation(None);
         set_deadline_forced(false);
+        set_create_failure_after_successes(None);
     }
 }
 
@@ -72,4 +75,23 @@ pub fn set_deadline_forced(forced: bool) {
 
 pub(crate) fn forced() -> bool {
     FORCED.with(Cell::get)
+}
+
+/// Arms (`Some(n)`) or disarms (`None`) an injected create failure on the calling thread: the next
+/// `n` rows staged by any `Create` succeed, and every later row is staged and then fails with a
+/// `TypeError` (`NotAPropertyValue`), until disarmed.
+pub fn set_create_failure_after_successes(after: Option<usize>) {
+    CREATE_FAILURE.with(|countdown| countdown.set(after));
+}
+
+/// Counts one staged `Create` row; `true` when that row must fail.
+pub(crate) fn create_failure_due() -> bool {
+    CREATE_FAILURE.with(|countdown| match countdown.get() {
+        None => false,
+        Some(0) => true,
+        Some(left) => {
+            countdown.set(Some(left - 1));
+            false
+        }
+    })
 }

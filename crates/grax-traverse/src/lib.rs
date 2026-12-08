@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod aggregate;
+mod applyseek;
 mod cell;
 mod cursor;
 mod distinct;
@@ -38,6 +39,7 @@ mod timed;
 mod varlen;
 
 pub use aggregate::{aggregate_over, AggColumn, AggKind, Aggregate, GroupColumn};
+pub use applyseek::{AppliedSeekFn, ApplySeek};
 pub use cell::{EvalCell, ResultRow};
 pub use distinct::Distinct;
 pub use eager::Eager;

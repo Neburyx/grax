@@ -89,6 +89,8 @@ const V4_ITEMS: [&str; 7] = [
     "SortColumn",
 ];
 
+const V5A_ITEMS: [&str; 2] = ["ApplySeek", "AppliedSeekFn"];
+
 // ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------
 
 /// The consumer's `ExecError`, cut to the `Traverse` arm and one non-source arm. `thiserror` is a
@@ -603,9 +605,9 @@ fn op_ids_and_result_rows_take_the_consumer_shapes() {
 /// `execute.rs:2657`.
 type BoxedOp<'t, P> = Box<dyn Operator<P> + 't>;
 
-/// `execute.rs:3248-3262`: an applied-seek closure typed over the context, reading `ctx.governor`.
-type AppliedSeekFn<'t, P> =
-    Box<dyn Fn(&Frame, &ExecCtx<'_, P>) -> Result<usize, TraverseError> + 't>;
+/// `execute.rs:3248-3262`: a closure typed over the context, reading `ctx.governor`, as the
+/// applied-seek closures are (the real `AppliedSeekFn` is mirrored in `consumer_contract_seek.rs`).
+type CtxReadFn<'t, P> = Box<dyn Fn(&Frame, &ExecCtx<'_, P>) -> Result<usize, TraverseError> + 't>;
 
 /// The `Compiler` fields the V1 shapes touch (`execute.rs:2660-2880`).
 struct Compiler<'t, P> {
@@ -652,7 +654,7 @@ impl<'t, P: ProfileSink + 't> Compiler<'t, P> {
         id
     }
 
-    fn seek_fn(&self) -> AppliedSeekFn<'t, P> {
+    fn seek_fn(&self) -> CtxReadFn<'t, P> {
         Box::new(move |frame, ctx: &ExecCtx<'_, P>| {
             let bound = usize::from(frame.node_at(0).is_ok());
             Ok(ctx.governor.cap() + bound)
@@ -915,13 +917,18 @@ fn every_root_export_is_mirrored() {
         .chain(V3_ITEMS.iter())
         .chain(V3B_ITEMS.iter())
         .chain(V4_ITEMS.iter())
+        .chain(V5A_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b and V4 names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4 and V5a names"
     );
-    assert_eq!(exports.len(), 43, "V1, V2, V3, V3b and V4 do not overlap");
+    assert_eq!(
+        exports.len(),
+        45,
+        "V1, V2, V3, V3b, V4 and V5a do not overlap"
+    );
 }
 
 #[test]

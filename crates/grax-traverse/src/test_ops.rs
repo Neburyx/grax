@@ -6,11 +6,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use grax_core::{
-    CancellationToken, Deadline, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, Reservation,
-    ResourceLimit, Value,
+    CancellationToken, DatabaseId, Deadline, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap,
+    RelTypeId, Reservation, ResourceLimit, Value,
 };
 use grax_storage::{Database, SnapshotRead};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use grax_topology::StoreProductTopology;
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
@@ -272,4 +273,36 @@ pub(crate) fn over_nodes(name: &str, n: usize, body: impl FnOnce(&SnapshotRead))
         db.create_node(Vec::new(), PropMap::new()).expect("create");
     }
     body(&db.snapshot_read().expect("snapshot"));
+}
+
+/// A persisted graph as a statement reads it: a snapshot, its topology, the database id and the
+/// nodes in creation order.
+pub(crate) struct Graph {
+    pub(crate) view: SnapshotRead,
+    pub(crate) topo: StoreProductTopology<SnapshotRead>,
+    pub(crate) db: DatabaseId,
+    pub(crate) nodes: Vec<NodeId>,
+}
+
+/// Runs `body` over a fresh persisted database holding `n` nodes in a ring: each node has exactly
+/// one outgoing edge, to the next node (the last to the first).
+pub(crate) fn over_graph(name: &str, n: usize, body: impl FnOnce(&Graph)) {
+    let target = TemporaryDatabaseTarget::reserve(name).expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let nodes: Vec<NodeId> = (0..n)
+        .map(|_| db.create_node(Vec::new(), PropMap::new()).expect("node"))
+        .collect();
+    for (i, &from) in nodes.iter().enumerate() {
+        db.create_edge(from, nodes[(i + 1) % n], RelTypeId(0), PropMap::new())
+            .expect("edge");
+    }
+    body(&Graph {
+        view: db.snapshot_read().expect("snapshot"),
+        topo: StoreProductTopology::new(db.snapshot_read().expect("snapshot")),
+        db: db.database_id(),
+        nodes,
+    });
 }

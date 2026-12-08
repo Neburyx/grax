@@ -46,6 +46,9 @@ type Entry = (FrameSnapshot, usize);
 /// at twice the added capacity, so allocator rounding is covered. Each row's bytes are released as
 /// it is emitted; the rest when the buffer is exhausted. Any error releases the input, every
 /// iterator and the charge, and every later `next` returns `Ok(false)`.
+///
+/// Cancel and the deadline are checked before every input pull and every candidate pull, not while
+/// rows are emitted.
 pub struct ApplySeek<'t, P> {
     id: OpId,
     input: Option<Box<dyn Operator<P> + 't>>,
@@ -86,8 +89,17 @@ impl<P: ProfileSink> ApplySeek<'_, P> {
         };
         let mut reservation = ctx.governor.try_reserve(MemoryOwner::EagerFrontier, 0)?;
         let mut buffered = Vec::new();
-        while input.next(frame, ctx)? {
-            for candidate in (self.seek)(frame, ctx)? {
+        loop {
+            ctx.check_control()?;
+            if !input.next(frame, ctx)? {
+                break;
+            }
+            let mut candidates = (self.seek)(frame, ctx)?;
+            loop {
+                ctx.check_control()?;
+                let Some(candidate) = candidates.next() else {
+                    break;
+                };
                 let id = candidate?;
                 ctx.profile().record_work(self.id, 1);
                 frame.set_slot(self.to_slot, EvalCell::NodeRef(id));
@@ -167,15 +179,16 @@ impl<P: ProfileSink> Operator<P> for ApplySeek<'_, P> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, VecDeque};
     use std::mem::size_of;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::rc::Rc;
 
-    use grax_core::{EdgeId, MemoryGovernor, MemoryOwner, NodeId};
+    use grax_core::{CancellationToken, EdgeId, MemoryGovernor, MemoryOwner, NodeId, Value};
     use grax_storage::SnapshotRead;
 
-    use super::{AppliedSeekFn, ApplySeek};
+    use super::{admit, AppliedSeekFn, ApplySeek, Entry};
     use crate::cell::EvalCell;
     use crate::cursor::{self, live_cursors};
     use crate::error::TraverseError;
@@ -184,7 +197,10 @@ mod tests {
     use crate::pipe::Predicate;
     use crate::profile::{CollectProfile, ProfileSink};
     use crate::scan::AllNodesScan;
-    use crate::test_ops::over_nodes;
+    use crate::test_ops::{
+        assert_err, assert_fused, assert_panicked_with, governed, over_nodes, refused_by, stopped,
+        Probe, Probed, Trip, BASE,
+    };
 
     const SRC: OpId = OpId(0);
     const APPLY: OpId = OpId(1);
@@ -453,7 +469,7 @@ mod tests {
         // Row `r` (0-based) was driven by driving row `r / 3`, whose trail holds `r / 3 + 1` edges.
         let row_bytes = |r: usize| 2 * size_of::<EvalCell>() + (r / 3 + 1) * size_of::<EdgeId>();
         // Growths 0 -> 4 -> 8 -> 16, each charged at twice the added capacity of 64-byte entries.
-        assert_eq!(size_of::<super::Entry>(), 64, "D-5 pins the entry size");
+        assert_eq!(size_of::<Entry>(), 64, "D-5 pins the entry size");
         let capacity = 2 * (4 + 4 + 8) * 64;
         let mut frame = Frame::new(2, 4);
         let mut held: usize = capacity + (1..9).map(row_bytes).sum::<usize>();
@@ -477,5 +493,461 @@ mod tests {
         assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), 2 * 4 * 64);
         assert!(!op.next(&mut frame, &ctx).expect("end"));
         assert_eq!(gov.in_use(), 0);
+    }
+
+    /// What the scripted seek does on its closure call `k` or its candidate pull `j` (both 1-based,
+    /// counted across driving rows).
+    #[derive(Clone)]
+    enum Act {
+        Never,
+        CallFails(usize),
+        CallPanics(usize),
+        ItemFails(usize),
+        ItemPanics(usize),
+        /// Cancels the token, then yields the candidate as usual.
+        Cancel(usize, CancellationToken),
+    }
+
+    /// What the scripted seek saw: its calls, its candidate pulls, its pulls that found it exhausted
+    /// and `in_use_by(EagerFrontier)` on entry to each pull that yields a candidate.
+    #[derive(Default)]
+    struct Sought {
+        calls: Cell<usize>,
+        pulls: Cell<usize>,
+        exhausted: Cell<usize>,
+        charged: RefCell<Vec<usize>>,
+    }
+
+    struct Scripted {
+        ids: VecDeque<u64>,
+        act: Act,
+        gov: MemoryGovernor,
+        seen: Rc<Sought>,
+    }
+
+    impl Iterator for Scripted {
+        type Item = Result<NodeId, TraverseError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let Some(id) = self.ids.pop_front() else {
+                self.seen.exhausted.set(self.seen.exhausted.get() + 1);
+                return None;
+            };
+            let j = self.seen.pulls.get() + 1;
+            self.seen.pulls.set(j);
+            let held = self.gov.in_use_by(MemoryOwner::EagerFrontier);
+            self.seen.charged.borrow_mut().push(held);
+            match &self.act {
+                Act::ItemFails(at) if *at == j => {
+                    return Some(Err(TraverseError::Dangling("item")))
+                }
+                Act::ItemPanics(at) if *at == j => panic!("the candidate panics on pull {j}"),
+                Act::Cancel(at, token) if *at == j => token.cancel(),
+                _ => {}
+            }
+            Some(Ok(NodeId(id)))
+        }
+    }
+
+    /// An `ApplySeek` binding slot 1 over a `Probe` of `rows`; every driving row is offered the
+    /// candidates 4, 5 and 6 by a seek acting on `act`.
+    fn probed(
+        rows: Vec<Vec<EvalCell>>,
+        trip: Trip,
+        act: Act,
+        residual: Option<Predicate<'static>>,
+        gov: &MemoryGovernor,
+    ) -> (ApplySeek<'static, CollectProfile>, Rc<Probed>, Rc<Sought>) {
+        let (input, pulled) = Probe::new(rows, trip);
+        let sought = Rc::new(Sought::default());
+        let (seen, gov) = (Rc::clone(&sought), gov.clone());
+        let seek: AppliedSeekFn<'static, CollectProfile> = Box::new(move |_frame, _ctx| {
+            let k = seen.calls.get() + 1;
+            seen.calls.set(k);
+            match &act {
+                Act::CallFails(at) if *at == k => return Err(TraverseError::Dangling("seek")),
+                Act::CallPanics(at) if *at == k => panic!("the seek panics on call {k}"),
+                _ => {}
+            }
+            let iter = Scripted {
+                ids: VecDeque::from([4, 5, 6]),
+                act: act.clone(),
+                gov: gov.clone(),
+                seen: Rc::clone(&seen),
+            };
+            Ok(Box::new(iter) as Box<dyn Iterator<Item = _>>)
+        });
+        let op = ApplySeek::new(APPLY, Box::new(input), 1, seek, residual);
+        (op, pulled, sought)
+    }
+
+    /// Driving rows 1, 2 and 3 in slot 0; row `deep` also holds a 65-deep cell in slot 2.
+    fn driving(deep: Option<u64>) -> Vec<Vec<EvalCell>> {
+        let row = |d| {
+            let mut row = vec![EvalCell::NodeRef(NodeId(d))];
+            if deep == Some(d) {
+                let cell = (0..65).fold(EvalCell::Value(Value::Int(1)), |c, _| {
+                    EvalCell::List(vec![c])
+                });
+                row.extend([EvalCell::Empty, cell]);
+            }
+            row
+        };
+        (1..=3).map(row).collect()
+    }
+
+    /// A residual keeping every pair but failing (or panicking) at driving `d`, candidate `a`.
+    fn trips_at(d: u64, a: u64, panics: bool) -> Predicate<'static> {
+        Box::new(move |frame| {
+            if (frame.node_at(0)?, frame.node_at(1)?) != (NodeId(d), NodeId(a)) {
+                return Ok(true);
+            }
+            if panics {
+                panic!("the residual panics");
+            }
+            Err(TraverseError::Dangling("residual"))
+        })
+    }
+
+    /// Every remaining row, each driven into a fresh frame.
+    fn count(op: &mut dyn Operator<CollectProfile>, ctx: &ExecCtx<'_, CollectProfile>) -> usize {
+        let mut frame = Frame::new(3, 0);
+        let mut rows = 0;
+        while op.next(&mut frame, ctx).expect("row") {
+            rows += 1;
+        }
+        rows
+    }
+
+    /// One kept pair: three slots of node refs or `Empty`, no trail.
+    const R: usize = 3 * size_of::<EvalCell>();
+
+    /// The capacity charge held with `pairs` buffered: growths 0 -> 4 -> 8 -> 16 of 64-byte entries,
+    /// each charged at twice the added capacity.
+    fn growth(pairs: usize) -> usize {
+        let capacity = match pairs {
+            0 => 0,
+            1..=4 => 4,
+            5..=8 => 8,
+            _ => 16,
+        };
+        2 * capacity * 64
+    }
+
+    #[test]
+    fn the_charge_is_exact_mid_drain_and_released() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let (mut op, _, sought) = probed(driving(None), Trip::Never, Act::Never, None, &gov);
+        let mut frame = Frame::new(3, 0);
+        assert!(op.next(&mut frame, &ctx).expect("first row"));
+        let mid: Vec<usize> = (0..9).map(|j| growth(j) + j * R).collect();
+        assert_eq!(
+            *sought.charged.borrow(),
+            mid,
+            "charged as the frontier grows"
+        );
+        let mut held = growth(9) + 8 * R;
+        for r in 2..=9 {
+            assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), held);
+            assert_eq!(gov.in_use(), BASE + held, "all of it is the frontier's");
+            assert!(op.next(&mut frame, &ctx).expect("row"), "row {r}");
+            held -= R;
+        }
+        assert_eq!(
+            held,
+            growth(9),
+            "the capacity is held until the buffer is exhausted"
+        );
+        assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), held);
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), BASE);
+    }
+
+    #[test]
+    fn every_error_is_returned_unchanged_and_fuses() {
+        use TraverseError::{Cap, Dangling};
+        let cases = [
+            (
+                driving(None),
+                Trip::Never,
+                Act::CallFails(2),
+                None,
+                (2, 3),
+                Dangling("seek"),
+            ),
+            (
+                driving(None),
+                Trip::Never,
+                Act::ItemFails(5),
+                None,
+                (2, 4), // the `Err` item is not work
+                Dangling("item"),
+            ),
+            (
+                driving(None),
+                Trip::Never,
+                Act::Never,
+                Some(trips_at(2, 5, false)),
+                (2, 5),
+                Dangling("residual"),
+            ),
+            (
+                driving(None),
+                Trip::Fail(3),
+                Act::Never,
+                None,
+                (3, 6),
+                Dangling("test"),
+            ),
+            (
+                driving(Some(2)),
+                Trip::Never,
+                Act::Never,
+                None,
+                (2, 4),
+                Cap("max_result_nesting_depth"),
+            ),
+        ];
+        for (rows, trip, act, residual, (pulls, work), want) in cases {
+            let (gov, _held) = governed(1 << 20);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (mut op, pulled, sought) = probed(rows, trip, act, residual, &gov);
+            let mut frame = Frame::new(3, 0);
+            assert_err(&op.next(&mut frame, &ctx), &want);
+            let seen = (pulled.pulls.get(), profile.work_for(APPLY));
+            assert_eq!(seen, (pulls, work), "{want:?}");
+            assert_eq!(profile.rows_for(APPLY), 0);
+            let calls = sought.calls.get();
+            assert_fused(&mut op, &mut frame, &ctx, &pulled);
+            assert_eq!(sought.calls.get(), calls, "not sought again");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_an_eager_frontier_resource_error() {
+        // The first growth; the first row's bytes after it; the second growth, at the fifth pair.
+        let cases = [
+            (BASE + 511, 1, 512),
+            (BASE + 512 + R - 1, 1, R),
+            (BASE + 1024 + 4 * R - 1, 2, 512),
+        ];
+        for (cap, pulls, requested) in cases {
+            let (gov, _held) = governed(cap);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (mut op, pulled, _) = probed(driving(None), Trip::Never, Act::Never, None, &gov);
+            let mut frame = Frame::new(3, 0);
+            let want = refused_by(MemoryOwner::EagerFrontier, requested, cap);
+            assert_err(&op.next(&mut frame, &ctx), &want);
+            assert_eq!(pulled.pulls.get(), pulls, "{want:?}");
+            assert_fused(&mut op, &mut frame, &ctx, &pulled);
+        }
+        let (gov, _held) = governed(BASE + growth(9) + 9 * R);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let (mut op, _, _) = probed(driving(None), Trip::Never, Act::Never, None, &gov);
+        assert_eq!(count(&mut op, &ctx), 9, "the whole frontier fits exactly");
+    }
+
+    #[test]
+    fn a_refused_charge_mutates_nothing() {
+        let profile = CollectProfile::new(2);
+        let mut frame = Frame::new(3, 0);
+        frame.set_slot(0, EvalCell::NodeRef(NodeId(1)));
+        // Refused at the capacity charge, then at the row's bytes after the capacity was charged.
+        for (cap, requested) in [(511, 512), (512 + R - 1, R)] {
+            let gov = MemoryGovernor::new(cap);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let mut reservation = gov.try_reserve(MemoryOwner::EagerFrontier, 0).expect("0");
+            let mut buffered: Vec<Entry> = Vec::new();
+            let got = admit(&mut buffered, &mut reservation, &frame, &ctx);
+            assert_err(
+                &got,
+                &refused_by(MemoryOwner::EagerFrontier, requested, cap),
+            );
+            let state = (buffered.len(), buffered.capacity(), reservation.bytes());
+            assert_eq!(state, (0, 0, 0), "nothing pushed, allocated or held");
+        }
+        let gov = MemoryGovernor::new(512 + R);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut reservation = gov.try_reserve(MemoryOwner::EagerFrontier, 0).expect("0");
+        let mut buffered: Vec<Entry> = Vec::new();
+        admit(&mut buffered, &mut reservation, &frame, &ctx).expect("admitted");
+        let state = (buffered.len(), buffered.capacity(), reservation.bytes());
+        assert_eq!(state, (1, 4, 512 + R));
+
+        // The row cap and the measure both come before the first charge (512, refused here).
+        let mut deep = Frame::new(3, 0);
+        for (slot, cell) in driving(Some(1)).swap_remove(0).into_iter().enumerate() {
+            deep.set_slot(slot, cell);
+        }
+        let none = Caps {
+            max_rows: 0,
+            ..Caps::default()
+        };
+        let cases = [
+            (
+                &deep,
+                Caps::default(),
+                TraverseError::Cap("max_result_nesting_depth"),
+            ),
+            (&frame, none, TraverseError::Cap("max_rows")),
+        ];
+        for (row, caps, want) in cases {
+            let gov = MemoryGovernor::new(511);
+            let ctx = ExecCtx::new(&profile, &gov, caps);
+            let mut reservation = gov.try_reserve(MemoryOwner::EagerFrontier, 0).expect("0");
+            let mut buffered: Vec<Entry> = Vec::new();
+            assert_err(&admit(&mut buffered, &mut reservation, row, &ctx), &want);
+            let state = (buffered.len(), buffered.capacity(), reservation.bytes());
+            assert_eq!(state, (0, 0, 0), "{want:?}");
+        }
+    }
+
+    #[test]
+    fn control_is_checked_before_every_pull() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let mut frame = Frame::new(3, 0);
+        for (ctx, want) in stopped(&profile, &gov) {
+            let (mut op, pulled, sought) =
+                probed(driving(None), Trip::Never, Act::Never, None, &gov);
+            assert_err(&op.next(&mut frame, &ctx), &want);
+            let seen = (pulled.pulls.get(), sought.calls.get());
+            assert_eq!(seen, (0, 0), "neither pulled nor sought: {want:?}");
+            assert_fused(&mut op, &mut frame, &ctx, &pulled);
+        }
+
+        // Cancelled by the input's second pull: row 2 is sought, but none of its candidates pulled.
+        let token = CancellationToken::new();
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token.clone());
+        let trip = Trip::Cancel(2, token);
+        let (mut op, pulled, sought) = probed(driving(None), trip, Act::Never, None, &gov);
+        assert_err(&op.next(&mut frame, &ctx), &TraverseError::Cancelled);
+        let seen = (pulled.pulls.get(), sought.calls.get(), sought.pulls.get());
+        assert_eq!(seen, (2, 2, 3));
+        assert_fused(&mut op, &mut frame, &ctx, &pulled);
+
+        // Cancelled by the last candidate of row 1: seen before the pull that would find the
+        // iterator exhausted.
+        let profile = CollectProfile::new(2);
+        let token = CancellationToken::new();
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token.clone());
+        let act = Act::Cancel(3, token);
+        let (mut op, pulled, sought) = probed(driving(None), Trip::Never, act, None, &gov);
+        assert_err(&op.next(&mut frame, &ctx), &TraverseError::Cancelled);
+        let seen = (
+            pulled.pulls.get(),
+            sought.pulls.get(),
+            sought.exhausted.get(),
+            profile.work_for(APPLY),
+        );
+        assert_eq!(seen, (1, 3, 0, 3));
+        assert_fused(&mut op, &mut frame, &ctx, &pulled);
+
+        // Not checked while emitting.
+        let token = CancellationToken::new();
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token.clone());
+        let (mut op, _, _) = probed(driving(None), Trip::Never, Act::Never, None, &gov);
+        assert!(op.next(&mut frame, &ctx).expect("first row"));
+        token.cancel();
+        assert_eq!(count(&mut op, &ctx), 8);
+        assert_eq!(gov.in_use(), BASE);
+    }
+
+    #[test]
+    fn the_row_cap_admits_exactly_max_rows() {
+        let caps = |max_rows| Caps {
+            max_rows,
+            ..Caps::default()
+        };
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, caps(9));
+        let (mut op, _, _) = probed(driving(None), Trip::Never, Act::Never, None, &gov);
+        assert_eq!(count(&mut op, &ctx), 9, "the exact cap is admitted");
+
+        // The seventh pair is refused before it is measured: its frame is too deep.
+        let (gov, _held) = governed(BASE + growth(6) + 6 * R);
+        let ctx = ExecCtx::new(&profile, &gov, caps(6));
+        let (mut op, pulled, _) = probed(driving(Some(3)), Trip::Never, Act::Never, None, &gov);
+        let mut frame = Frame::new(3, 0);
+        assert_err(&op.next(&mut frame, &ctx), &TraverseError::Cap("max_rows"));
+        assert_fused(&mut op, &mut frame, &ctx, &pulled);
+        drop(op);
+
+        // Rejected pairs do not count, and the capped run left nothing behind.
+        let not_six: Predicate<'static> = Box::new(|frame| Ok(frame.node_at(1)? != NodeId(6)));
+        let (mut op, _, _) = probed(driving(None), Trip::Never, Act::Never, Some(not_six), &gov);
+        let mut frame = Frame::new(3, 0);
+        assert!(op.next(&mut frame, &ctx).expect("first row"));
+        let fresh = growth(6) + 5 * R;
+        assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), fresh);
+        assert_eq!(count(&mut op, &ctx), 5);
+        assert_eq!(gov.in_use(), BASE);
+    }
+
+    #[test]
+    fn the_residual_sees_the_binding_and_only_kept_pairs_are_charged() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let saw = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&saw);
+        let fives: Predicate<'static> = Box::new(move |frame| {
+            let pair = (frame.node_at(0)?.0, frame.node_at(1)?.0);
+            seen.borrow_mut().push(pair);
+            Ok(pair.1 == 5)
+        });
+        let (mut op, _, _) = probed(driving(None), Trip::Never, Act::Never, Some(fives), &gov);
+        let mut frame = Frame::new(3, 0);
+        assert!(op.next(&mut frame, &ctx).expect("first row"));
+        let all: Vec<(u64, u64)> = (1..=3).flat_map(|d| [(d, 4), (d, 5), (d, 6)]).collect();
+        assert_eq!(
+            *saw.borrow(),
+            all,
+            "each pair, the driving row and the candidate bound"
+        );
+        let kept = growth(3) + 2 * R;
+        assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), kept);
+        assert_eq!(count(&mut op, &ctx), 2);
+        assert_eq!((profile.rows_for(APPLY), profile.work_for(APPLY)), (3, 9));
+    }
+
+    #[test]
+    fn an_unwind_or_a_drop_releases_the_charge() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut frame = Frame::new(3, 0);
+        let cases = [
+            (Act::CallPanics(2), None, "the seek panics on call 2"),
+            (Act::ItemPanics(5), None, "the candidate panics on pull 5"),
+            (
+                Act::Never,
+                Some(trips_at(2, 5, true)),
+                "the residual panics",
+            ),
+        ];
+        for (act, residual, message) in cases {
+            let (mut op, _, sought) = probed(driving(None), Trip::Never, act, residual, &gov);
+            let unwound = catch_unwind(AssertUnwindSafe(|| op.next(&mut frame, &ctx)));
+            assert_panicked_with(unwound, message);
+            assert!(
+                sought.charged.borrow()[2] > 0,
+                "pairs were held when it unwound"
+            );
+            assert_eq!(gov.in_use(), BASE, "released by the unwind");
+            drop(op);
+            assert_eq!(gov.in_use(), BASE);
+        }
+        let (mut op, _, _) = probed(driving(None), Trip::Never, Act::Never, None, &gov);
+        assert!(op.next(&mut frame, &ctx).expect("first row"));
+        assert!(gov.in_use() > BASE, "eight rows are still held");
+        drop(op);
+        assert_eq!(gov.in_use(), BASE, "released on a drop mid-emission");
     }
 }

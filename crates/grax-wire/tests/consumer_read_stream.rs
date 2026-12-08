@@ -737,10 +737,10 @@ fn malformed_embedded_terminal_maps_as_consume_proto_terminal() {
     );
 }
 
-/// Interim until W5-7 (p4): every unary frame is `UnexpectedRowBatch`, in any position. W5-7 flips
-/// the sole-frame case to the unary fold and records the flip.
+/// A unary frame alongside any read frame, in any position, is `UnexpectedRowBatch`. A sole unary
+/// frame folds (W5-7; `consumer_unary.rs`).
 #[test]
-fn proto_unary_frames_are_unexpected_until_w5_7() {
+fn proto_unary_frames_inside_a_read_stream_are_unexpected() {
     let unary = |body: WireResponseBody| proto::wire_body_to_terminal_row_batch(&body);
     let units = [
         unary(WireResponseBody::Committed),
@@ -761,7 +761,6 @@ fn proto_unary_frames_are_unexpected_until_w5_7() {
     ];
     let unexpected = Err(ConsumerError::UnexpectedRowBatch);
     for u in units {
-        assert_eq!(consume_proto_run(std::slice::from_ref(&u)), unexpected);
         assert_eq!(consume_proto_run(&[header_frame(), u.clone()]), unexpected);
         assert_eq!(
             consume_proto_run(&[header_frame(), clean_frame(0), u.clone()]),

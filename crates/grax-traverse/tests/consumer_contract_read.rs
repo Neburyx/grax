@@ -4,6 +4,7 @@
 //! otherwise). A missing member, bound or signature is a compile error here. Behaviour is proven by
 //! each operator's own tests; the assertions here only keep every shape reached from a test.
 
+use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use grax_core::{
@@ -330,4 +331,55 @@ fn materialize_shapes() {
     let mat = materialize(OpId(1), root, &view, db_id, vec![0], Frame::new(1, 0));
     let err = drive(mat, &ctx).err().expect("past the cap");
     assert!(matches!(err, TraverseError::Cap("max_rows")));
+}
+
+/// `execute.rs:2348`'s `ChunkSink`: an infallible per-batch callback.
+#[derive(Default)]
+struct ChunkSink {
+    batches: Vec<RowBatch>,
+}
+
+impl ChunkSink {
+    fn batch(&mut self, b: RowBatch) {
+        self.batches.push(b);
+    }
+}
+
+/// `execute.rs:2326-2349`: `mat.drive_chunked(&ctx, batch_rows, |b| sink.batch(b))?;`.
+fn drive_chunks<'t, P: ProfileSink + 't, R: QueryReadProduct>(
+    mat: MaterializeResults<'t, P, R>,
+    ctx: ExecCtx<'_, P>,
+    batch_rows: NonZeroUsize,
+    sink: &mut ChunkSink,
+) -> Result<(), TraverseError> {
+    mat.drive_chunked(&ctx, batch_rows, |b| sink.batch(b))?;
+    Ok(())
+}
+
+#[test]
+fn chunked_materialize_shape() {
+    let target = TemporaryDatabaseTarget::reserve("chunked-mirror").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let a = db.create_node(Vec::new(), PropMap::new()).expect("create");
+    let b = db.create_node(Vec::new(), PropMap::new()).expect("create");
+    let view = db.snapshot_read().expect("snapshot");
+    let governor = MemoryGovernor::new(1 << 20);
+
+    let ctx = ExecCtx::new(&NoProfile, &governor, Caps::default());
+    let root = nodes_by_ids::<NoProfile>(OpId(0), vec![a, b], 0);
+    let mat = materialize(
+        OpId(1),
+        root,
+        &view,
+        db.database_id(),
+        vec![0],
+        Frame::new(1, 0),
+    );
+    let mut sink = ChunkSink::default();
+    let batch_rows = NonZeroUsize::new(1).expect("non-zero");
+    drive_chunks(mat, ctx, batch_rows, &mut sink).expect("two chunks");
+    assert_eq!(sink.batches.len(), 2);
 }

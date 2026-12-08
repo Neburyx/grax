@@ -214,6 +214,12 @@ pub(crate) fn check_encoded_size(encoding: &impl Serialize) -> Result<(), WireEr
     }
 }
 
+/// The JSON size check for a cell `validate()` has already passed; unlike `serialize`, it does not
+/// validate again, and unlike `validate_response_size`, it fails as `ValueTooLarge`.
+pub(crate) fn check_validated_cell_size(cell: &WireCell) -> Result<(), WireError> {
+    check_encoded_size(&Canonical(cell))
+}
+
 /// A cell already checked by its top-level [`WireCell`] serialization.
 struct Canonical<'a>(&'a WireCell);
 

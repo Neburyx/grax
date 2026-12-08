@@ -441,3 +441,171 @@ fn distinct_shape() {
         );
     }
 }
+
+// ---- Cross-cutting flows (V2-9): the operators composed as the compiler composes them ----------
+
+/// `execute.rs:2771-2777`, `:2789`, `:3703`, `:3799`, `:2824-2831`: a generic compile of
+/// scan → `Filter` → `Project` → optional `Distinct` → `Skip` → `Limit`, every operator through
+/// `maybe_timed`. `Project` writes each node id's parity into slot 1, the `Distinct` key.
+fn compile<'t, P: ProfileSink + 't, R: QueryReadProduct>(
+    view: &'t R,
+    timed: bool,
+    dropped: NodeId,
+    distinct_on: Option<Vec<usize>>,
+    skip: u64,
+    limit: u64,
+) -> BoxedOp<'t, P> {
+    let scan = maybe_timed(timed, OpId(0), all_nodes_scan(view, OpId(0), 0));
+    let keep: Predicate<'t> = Box::new(move |frame| Ok(frame.node_at(0)? != dropped));
+    let kept = maybe_timed(timed, OpId(1), filter(OpId(1), scan, keep));
+    let parity: ProjectFn<'t> = Box::new(|frame| {
+        Ok(EvalCell::Value(Value::Int(
+            (frame.node_at(0)?.0 % 2) as i64,
+        )))
+    });
+    let projected: BoxedOp<'t, P> = Box::new(Project::new(OpId(2), kept, vec![(1, parity)]));
+    let mut op = maybe_timed(timed, OpId(2), projected);
+    if let Some(slots) = distinct_on {
+        op = distinct(timed, OpId(3), op, slots);
+    }
+    let skipped: BoxedOp<'t, P> = Box::new(Skip::new(OpId(4), op, skip));
+    let skipped = maybe_timed(timed, OpId(4), skipped);
+    let limited: BoxedOp<'t, P> = Box::new(Limit::new(OpId(5), skipped, limit));
+    maybe_timed(timed, OpId(5), limited)
+}
+
+#[test]
+fn compile_flow_runs_for_both_profiles_timed_and_not() {
+    let target = TemporaryDatabaseTarget::reserve("compile-flow").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let ids: Vec<NodeId> = (0..5)
+        .map(|_| db.create_node(Vec::new(), PropMap::new()).expect("create"))
+        .collect();
+    let view = db.snapshot_read().expect("snapshot");
+    // The filter drops a node the scan would otherwise yield in both results below.
+    let dropped = ids[1];
+    let kept: Vec<NodeId> = ids.iter().copied().filter(|id| *id != dropped).collect();
+    // The first node of each parity, in scan order.
+    let firsts = |nodes: &[NodeId]| {
+        let mut out: Vec<NodeId> = Vec::new();
+        for id in nodes {
+            if !out.iter().any(|f| f.0 % 2 == id.0 % 2) {
+                out.push(*id);
+            }
+        }
+        out
+    };
+    let deduped_rows = firsts(&kept);
+    assert_ne!(
+        kept[1..3],
+        ids[1..3],
+        "a no-op filter changes the plain rows"
+    );
+    assert_ne!(
+        deduped_rows,
+        firsts(&ids),
+        "a no-op filter changes the deduped rows"
+    );
+
+    for timed in [false, true] {
+        let plain = compile::<NoProfile, _>(&view, timed, dropped, None, 1, 2);
+        assert_eq!(drain(plain, &NoProfile), kept[1..3]);
+        let deduped = compile::<NoProfile, _>(&view, timed, dropped, Some(vec![1]), 0, 10);
+        assert_eq!(drain(deduped, &NoProfile), deduped_rows);
+
+        let profile = CollectProfile::new(6);
+        let deduped = compile(&view, timed, dropped, Some(vec![1]), 0, 10);
+        assert_eq!(drain(deduped, &profile), deduped_rows);
+        assert_eq!(profile.rows_for(OpId(3)), deduped_rows.len() as u64);
+        assert_eq!(profile.rows_for(OpId(5)), deduped_rows.len() as u64);
+    }
+}
+
+/// `execute.rs:4016-4060`: the write-shaped pair, `Eager(child)` frozen below the write and
+/// `Eager(out)` above it, each through `maybe_timed`. The `Create` between them lands in V6a.
+fn write_shaped<'t, P: ProfileSink + 't>(
+    timed: bool,
+    child: BoxedOp<'t, P>,
+    eager_id: OpId,
+    out_id: OpId,
+) -> BoxedOp<'t, P> {
+    let frozen = eager(timed, eager_id, child);
+    maybe_timed(timed, out_id, Box::new(Eager::new(out_id, frozen)))
+}
+
+#[test]
+fn write_shaped_eager_double_wrap() {
+    for timed in [false, true] {
+        let profile = CollectProfile::new(3);
+        let child = nodes_by_ids::<CollectProfile>(OpId(0), vec![NodeId(2), NodeId(5)], 0);
+        assert_eq!(
+            drain(write_shaped(timed, child, OpId(1), OpId(2)), &profile),
+            [NodeId(2), NodeId(5)]
+        );
+    }
+}
+
+#[test]
+fn materialize_flows_one_shot_chunked_and_across_a_thread() {
+    let target = TemporaryDatabaseTarget::reserve("materialize-flows").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let n = db.create_node(Vec::new(), PropMap::new()).expect("create");
+    let m = db.create_node(Vec::new(), PropMap::new()).expect("create");
+    let view = db.snapshot_read().expect("snapshot");
+    let db_id = db.database_id();
+    let governor = MemoryGovernor::new(1 << 22);
+    let big = "x".repeat(10_000);
+
+    // `phase5_sink.rs:671-695`: `NodesByIds` → `Project<'_, CollectProfile>` →
+    // `MaterializeResults::from_product(.., vec![0, 1], Frame::new(2, 8))`.
+    let build = || {
+        let src = NodesByIds::new(OpId(0), vec![n, m, n], 0);
+        let big_for_closure = big.clone();
+        let project: Project<'_, CollectProfile> = Project::new(
+            OpId(1),
+            Box::new(src),
+            vec![(
+                1,
+                Box::new(move |_f: &Frame| {
+                    Ok(EvalCell::Value(Value::Str(big_for_closure.clone())))
+                }),
+            )],
+        );
+        MaterializeResults::from_product(
+            OpId(2),
+            Box::new(project),
+            &view,
+            db_id,
+            vec![0, 1],
+            Frame::new(2, 8),
+        )
+    };
+
+    let profile = CollectProfile::new(3);
+    let ctx = ExecCtx::new(&profile, &governor, Caps::default());
+    let one_shot = drive(build(), &ctx).expect("one batch");
+    assert_eq!(one_shot.rows().len(), 3);
+
+    let profile = CollectProfile::new(3);
+    let ctx = ExecCtx::new(&profile, &governor, Caps::default());
+    let mut sink = ChunkSink::default();
+    let batch_rows = NonZeroUsize::new(2).expect("non-zero");
+    drive_chunks(build(), ctx, batch_rows, &mut sink).expect("chunks");
+    let sizes: Vec<usize> = sink.batches.iter().map(|b| b.rows().len()).collect();
+    assert_eq!(sizes, [2, 1]);
+    assert_eq!(sizes.iter().sum::<usize>(), one_shot.rows().len());
+    drop(sink);
+
+    // `resultcell.rs:110`: the batch is `Send + 'static`, so it leaves the statement's thread.
+    let rows = std::thread::spawn(move || one_shot.rows().len())
+        .join()
+        .expect("the thread joins");
+    assert_eq!(rows, 3);
+    assert_eq!(governor.in_use(), 0, "every batch released its charge");
+}

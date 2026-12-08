@@ -1,8 +1,9 @@
-//! Criterion 2, top-level leg (story W6b-5, piece 2-i; division §3.6): this file imports every name
-//! the consumers under `crates/{grax-server,grax-cli,grax-testkit}/**` and `bench/**` reference
-//! from `grax_wire` (the `proto` names are piece 2-ii), and a std-only scan of their comment-stripped
-//! text asserts that the referenced set is a subset of this file's own `use` items. Names under the
-//! public modules `cell`, `version` and `fixtures` are keyed by full path (N6).
+//! Criterion 2 (story W6b-5, pieces 2-i and 2-ii; division §3.6): this file imports every name the
+//! consumers under `crates/{grax-server,grax-cli,grax-testkit}/**` and `bench/**` reference from
+//! `grax_wire` and `grax_wire::proto`, and a std-only scan of their comment-stripped text asserts
+//! that the referenced set is a subset of this file's own `use` items. Names under the public
+//! modules `cell`, `version`, `fixtures` and `proto` are keyed by full path (N6). The B1 check does
+//! the same for the variants of `proto::ExecutionMode` and `proto::ServiceState`.
 
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
@@ -11,6 +12,23 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use grax_wire::fixtures::{
     all_cases as fixtures_all_cases, FixtureCase, FixtureEncoding, FixtureFamily,
+};
+use grax_wire::proto::{
+    committed_row_batch_encoded_len, encode_error_detail, message_encoded_len,
+    plan_document_to_wire, proto_effective_deadline_to_wire, proto_error_code_to_wire,
+    proto_execution_mode, proto_health_to_wire, proto_job_state_to_wire,
+    proto_query_handle_to_wire, proto_to_cancel_request, proto_to_cancel_response,
+    proto_to_capability_advertisement, proto_to_terminal_envelope, row_batch,
+    row_batch_encoded_len, row_to_wire_cells, run_request_params, terminal_envelope, value,
+    value_to_wire_cell, wire_body_to_terminal_row_batch, wire_body_to_terminal_row_batch_checked,
+    wire_cancel_request_to_proto, wire_cancel_response_to_proto,
+    wire_capability_advertisement_to_proto, wire_cell_to_checked_value, wire_cell_to_value,
+    wire_effective_deadline_to_proto, wire_error_code_to_proto, wire_health_to_proto,
+    wire_plan_document_to_proto_checked, wire_query_handle_to_proto, wire_schema_to_proto,
+    wire_terminal_envelope_to_proto, AdminRequest, CancelRequest, CancelResponse, ErrorCode,
+    ErrorDetail, ExecutionMode, HealthResponse, IndexJobState, Parameter, QueryHandle,
+    RequestedDeadline, Row, RowBatch, Rows, RunHeader, RunRequest, SchemaResponse, ServiceState,
+    TerminalEnvelope, TerminalStats, Value,
 };
 use grax_wire::{
     all_cases, consume_json_failure, consume_json_ndjson_read, consume_json_response,
@@ -37,7 +55,8 @@ use grax_wire::{
 };
 
 /// Every imported name used (division §3.1 as amended by A5, OQ-2): types through `PhantomData`,
-/// functions and constants as tuples of items, the `proto` module through a path.
+/// functions and constants as tuples of items, modules through a path, the B1 variants as arrays
+/// written through `proto::` so that the variant reader reads them.
 const _: () = {
     let _ = PhantomData::<(WireCell, WireEdge, WireNode, WirePath)>;
     let _ = PhantomData::<(ConsumerError, ConsumerFailure, ConsumerOutcome)>;
@@ -82,6 +101,39 @@ const _: () = {
     let _ = (MAX_CAPABILITY_METADATA_KEY_BYTES,);
     let _ = (MAX_CAPABILITY_METADATA_VALUE_BYTES, MIN_RESPONSE_BYTES);
     let _ = (WIRE_VERSION, fixtures_all_cases);
+    let _ = PhantomData::<(AdminRequest, CancelRequest, CancelResponse)>;
+    let _ = PhantomData::<(ErrorCode, ErrorDetail, ExecutionMode)>;
+    let _ = PhantomData::<(HealthResponse, IndexJobState, Parameter, Row)>;
+    let _ = PhantomData::<(QueryHandle, RequestedDeadline, RowBatch, Rows)>;
+    let _ = PhantomData::<(RunHeader, RunRequest, SchemaResponse, Value)>;
+    let _ = PhantomData::<(ServiceState, TerminalEnvelope, TerminalStats)>;
+    let _ = PhantomData::<(value::Kind, row_batch::Body)>;
+    let _ = PhantomData::<(terminal_envelope::Body,)>;
+    let _ = (committed_row_batch_encoded_len, encode_error_detail);
+    let _ = (message_encoded_len::<RowBatch>, plan_document_to_wire);
+    let _ = (proto_effective_deadline_to_wire, proto_error_code_to_wire);
+    let _ = (proto_execution_mode, proto_health_to_wire);
+    let _ = (proto_job_state_to_wire, proto_query_handle_to_wire);
+    let _ = (proto_to_cancel_request, proto_to_cancel_response);
+    let _ = (proto_to_capability_advertisement,);
+    let _ = (proto_to_terminal_envelope, row_batch_encoded_len);
+    let _ = (row_to_wire_cells, run_request_params, value_to_wire_cell);
+    let _ = (wire_body_to_terminal_row_batch,);
+    let _ = (wire_body_to_terminal_row_batch_checked,);
+    let _ = (wire_cancel_request_to_proto, wire_cancel_response_to_proto);
+    let _ = (wire_capability_advertisement_to_proto,);
+    let _ = (wire_cell_to_checked_value, wire_cell_to_value);
+    let _ = (wire_effective_deadline_to_proto, wire_error_code_to_proto);
+    let _ = (wire_health_to_proto, wire_plan_document_to_proto_checked);
+    let _ = (wire_query_handle_to_proto, wire_schema_to_proto);
+    let _ = (wire_terminal_envelope_to_proto,);
+    let _ = [proto::ExecutionMode::Unspecified];
+    let _ = [proto::ExecutionMode::Auto, proto::ExecutionMode::Read];
+    let _ = [proto::ExecutionMode::Write];
+    let _ = [proto::ServiceState::Unspecified];
+    let _ = [proto::ServiceState::Running, proto::ServiceState::Draining];
+    let _ = [proto::ServiceState::Stopping, proto::ServiceState::Stopped];
+    let _ = [proto::ServiceState::Failed];
 };
 
 /// Criterion 2's roots, relative to the workspace (division §3.6; `bench/**` has no consumer, F5).
@@ -92,8 +144,9 @@ const CONSUMER_ROOTS: [&str; 4] = [
     "bench",
 ];
 
-/// Public modules whose names are keyed by full module path (division §3.6, N6).
-const PATH_MODULES: [&str; 3] = ["cell", "fixtures", "version"];
+/// Public modules whose names are keyed by full module path (division §3.6, N6; `proto` so that a
+/// `proto` name is never met by a top-level name of the same spelling).
+const PATH_MODULES: [&str; 4] = ["cell", "fixtures", "proto", "version"];
 
 /// A fresh directory under the system temp dir, removed on drop (including during a panic).
 /// Adapted from `tests/fixture_loader_rules.rs:157-189` (W6a p5 DV-2 form).
@@ -312,8 +365,41 @@ fn wire_paths(text: &str) -> Vec<Vec<String>> {
     out
 }
 
-/// The criterion-2 name of a `grax_wire` path: `module::item` under a non-`proto` public module
-/// (N6), otherwise the first segment (so every `proto::…` path names the module `proto`).
+/// The `proto::…` paths of a file importing `proto` (division §3.6): each `proto` token not after
+/// `::` read as a use tree, so `use proto::{a, b::C};` expands like a plain path. A `proto` rename
+/// (A5.1) or a `self::`, `super::` or `crate::proto` path (p5 r1) would hide paths: each panics.
+fn proto_paths(text: &str) -> Vec<Vec<String>> {
+    let toks = tokens(text);
+    let mut out = Vec::new();
+    for at in 0..toks.len() {
+        if toks[at] != "proto" {
+            continue;
+        }
+        let next = toks.get(at + 1);
+        assert_ne!(next, Some(&"as"), "a `proto` rename hides its paths");
+        let relative = at > 1 && matches!(toks[at - 2], "self" | "super" | "crate");
+        assert!(
+            !(relative && toks[at - 1] == "::"),
+            "a module-relative `proto` path hides its names"
+        );
+        if next == Some(&"::") && (at == 0 || toks[at - 1] != "::") {
+            use_tree(&toks, at, &[], &mut out);
+        }
+    }
+    out
+}
+
+/// The `grax_wire` paths of `text`, with its `proto::…` paths when it imports `proto`.
+fn consumer_paths(text: &str) -> Vec<Vec<String>> {
+    let mut paths = wire_paths(text);
+    if paths.iter().any(|path| *path == ["proto"]) {
+        paths.extend(proto_paths(text));
+    }
+    paths
+}
+
+/// The criterion-2 name of a `grax_wire` path: `module::item` under a public module (N6), otherwise
+/// the first segment (so `use grax_wire::proto;` names the module `proto`).
 fn top_level_name(path: &[String]) -> String {
     match path {
         [module, item, ..] if PATH_MODULES.contains(&module.as_str()) => {
@@ -344,22 +430,43 @@ fn consumer_texts(roots: &[PathBuf]) -> Vec<(PathBuf, String)> {
 fn top_level_names(texts: &[(PathBuf, String)]) -> BTreeSet<String> {
     texts
         .iter()
-        .flat_map(|(_, text)| wire_paths(text))
+        .flat_map(|(_, text)| consumer_paths(text))
         .filter(|path| !path.is_empty())
         .map(|path| top_level_name(&path))
         .collect()
 }
 
-/// The names a surface text imports, read with literals blanked so that planted self-test text is
-/// not an import (D2).
+/// The names a surface text imports: its `use` items only, not its `proto::` use-sites (p5 D2),
+/// read with literals blanked so that planted self-test text is not an import (p4 D2).
 fn surface_names(text: &str) -> BTreeSet<String> {
-    top_level_names(&[(PathBuf::new(), strip_comments(text, false))])
+    wire_paths(&strip_comments(text, false))
+        .iter()
+        .filter(|path| !path.is_empty())
+        .map(|path| top_level_name(path))
+        .collect()
 }
 
-/// Criterion 2, top-level leg: every top-level name a consumer references is imported here, with
-/// `all_cases` at both of its paths (W6a F1, N6).
-#[test]
-fn consumer_referenced_names_are_imported_by_the_surface() {
+/// The `proto::{ExecutionMode,ServiceState}::V` variants of `texts` (division §3.6, B1), keyed
+/// `Enum::V`. A lower-case `V` (`try_from`) is not a variant; anything else, a glob included, is.
+fn proto_variants(texts: &[(PathBuf, String)]) -> BTreeSet<String> {
+    texts
+        .iter()
+        .flat_map(|(_, text)| consumer_paths(text))
+        .filter_map(|path| match &path[..] {
+            [module, ty, v, ..]
+                if module == "proto"
+                    && matches!(ty.as_str(), "ExecutionMode" | "ServiceState")
+                    && !v.starts_with(char::is_lowercase) =>
+            {
+                Some(format!("{ty}::{v}"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The consumer texts under the four roots, each consumer crate root contributing a file.
+fn workspace_texts() -> Vec<(PathBuf, String)> {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let roots: Vec<PathBuf> = CONSUMER_ROOTS
         .iter()
@@ -370,7 +477,14 @@ fn consumer_referenced_names_are_imported_by_the_surface() {
         let found = texts.iter().any(|(path, _)| path.starts_with(root));
         assert!(found, "no consumer file under `{}`", root.display());
     }
-    let consumer = top_level_names(&texts);
+    texts
+}
+
+/// Criterion 2: every top-level and `proto` name a consumer references is imported here, with
+/// `all_cases` at both of its paths (W6a F1, N6).
+#[test]
+fn consumer_referenced_names_are_imported_by_the_surface() {
+    let consumer = top_level_names(&workspace_texts());
     let surface = surface_names(include_str!("consumer_surface.rs"));
     assert!(!consumer.is_empty(), "no consumer references `grax_wire`");
     for name in ["all_cases", "fixtures::all_cases"] {
@@ -380,6 +494,22 @@ fn consumer_referenced_names_are_imported_by_the_surface() {
     assert!(
         missing.is_empty(),
         "consumers reference names `consumer_surface.rs` does not import: {missing:?}"
+    );
+}
+
+/// B1 (the W4 carry): every `proto::ExecutionMode`/`proto::ServiceState` variant a consumer uses is
+/// named here; the surface names all 10 (`src/proto.rs:53-58`, `:510-517`).
+#[test]
+fn consumer_used_proto_variants_are_named_by_the_surface() {
+    let consumer = proto_variants(&workspace_texts());
+    let text = strip_comments(include_str!("consumer_surface.rs"), false);
+    let surface = proto_variants(&[(PathBuf::new(), text)]);
+    assert!(!consumer.is_empty(), "no consumer uses a `proto` variant");
+    assert_eq!(surface.len(), 10, "{surface:?}");
+    let missing: Vec<_> = consumer.difference(&surface).collect();
+    assert!(
+        missing.is_empty(),
+        "consumers use variants `consumer_surface.rs` does not name: {missing:?}"
     );
 }
 
@@ -428,12 +558,13 @@ fn scanner_reads_use_trees_paths_and_full_module_paths() {
         "fixtures::all_cases",
         "from_json",
         "proto",
+        "proto::RowBatch",
         "version::WireVersion",
     ];
     assert_eq!(names, expected.map(String::from).into());
     let surface = surface_names(
         "use grax_wire::{cell::MAX_VALUE_BYTES, fixtures::{all_cases, FixtureCase}, proto};\n\
-         use grax_wire::{from_json, version::WireVersion, WireCell};\n\
+         use grax_wire::{from_json, proto::RowBatch, version::WireVersion, WireCell};\n\
          const S: &str = \"grax_wire::Literal\";\n",
     );
     let missing: Vec<_> = names.difference(&surface).collect();
@@ -443,15 +574,72 @@ fn scanner_reads_use_trees_paths_and_full_module_paths() {
     assert!(!dir.exists(), "the temp tree is removed on drop");
 }
 
-/// D4 as corrected by review r1: each form that would hide a name panics.
+/// D4 as corrected by review r1, and the `proto` renames (A5.1): each form that would hide a name
+/// panics.
 #[test]
 fn scanner_fails_closed_on_hidden_paths() {
     for text in [
         "use grax_wire as gw;",
         "use grax_wire::{self as gw};",
         "use {grax_wire::{WireCell}, std::fmt};",
+        "use grax_wire::proto as p;",
+        "use grax_wire::{proto as p, WireCell};",
+        "use grax_wire::proto; use proto as p;",
+        "use grax_wire::proto; fn f() { self::proto::A; }",
+        "use grax_wire::proto; fn f() { super::proto::A; }",
+        "use grax_wire::proto; fn f() { crate::proto::A; }",
     ] {
-        let scan = std::panic::catch_unwind(|| wire_paths(text));
+        let scan = std::panic::catch_unwind(|| consumer_paths(text));
         assert!(scan.is_err(), "`{text}` must fail closed");
     }
+}
+
+/// Piece 2-ii: `proto::` paths count only in a file importing `proto` and not after `::`; a
+/// `use proto::{…}` tree expands; variants skip `try_from` and unqualified uses, and keep a glob.
+#[test]
+fn scanner_reads_proto_paths_and_variants() {
+    let tree = TempTree::new("proto");
+    tree.write(
+        "p.rs",
+        "use grax_wire::{proto, WireCell};\nuse proto::{row_batch, Row};\n\
+         use proto::ExecutionMode::*;\nfn f() { proto::RunRequest { mode: proto::ExecutionMode::Auto as i32 };\n\
+         proto::value::Kind::IntValue(1); proto::ServiceState::try_from(1);\n\
+         ServiceState::Running; tonic::proto::Other; }\n",
+    );
+    tree.write(
+        "q.rs",
+        "fn g() { proto::Unimported; grax_wire::proto::ServiceState::Bogus; }\n",
+    );
+    let texts = consumer_texts(std::slice::from_ref(&tree.0));
+    let expected = [
+        "WireCell",
+        "proto",
+        "proto::ExecutionMode",
+        "proto::Row",
+        "proto::RunRequest",
+        "proto::ServiceState",
+        "proto::row_batch",
+        "proto::value",
+    ];
+    let consumer = top_level_names(&texts);
+    assert_eq!(consumer, expected.map(String::from).into());
+    let variants = proto_variants(&texts);
+    let expected = [
+        "ExecutionMode::*",
+        "ExecutionMode::Auto",
+        "ServiceState::Bogus",
+    ];
+    assert_eq!(variants, expected.map(String::from).into());
+    let surface = "use grax_wire::{proto::{self, ExecutionMode, Row, RunRequest}, WireCell};\n\
+                   const _: () = { let _ = [proto::ExecutionMode::Auto]; proto::value::Kind; };\n\
+                   const S: &str = \"grax_wire::proto::ServiceState\";\n";
+    let names = surface_names(surface);
+    let missing: Vec<_> = consumer.difference(&names).collect();
+    assert_eq!(
+        missing,
+        ["proto::ServiceState", "proto::row_batch", "proto::value"]
+    );
+    let named = proto_variants(&[(PathBuf::new(), strip_comments(surface, false))]);
+    let missing: Vec<_> = variants.difference(&named).collect();
+    assert_eq!(missing, ["ExecutionMode::*", "ServiceState::Bogus"]);
 }

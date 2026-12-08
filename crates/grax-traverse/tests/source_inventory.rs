@@ -1103,15 +1103,13 @@ fn type_names(ty: &syn::Type, ident: &str) -> bool {
 }
 
 /// The counted helper set (V2 division §3.3), defined by rule so later openers join it without
-/// editing the pin: `struct Counted`, its `impl`s, `use`s rooted at `grax_core`, `grax_storage` or
-/// `grax_topology`, and any `pub(crate) fn` whose return type names `Counted`.
+/// editing the pin: `struct Counted`, its `impl`s, and any `pub(crate) fn` whose return type names
+/// `Counted`; plus the helpers' own imports ([`is_helper_use`]).
 fn is_helper_item(item: &syn::Item) -> bool {
     match item {
         syn::Item::Struct(s) => s.ident == "Counted",
         syn::Item::Impl(i) => matches!(&*i.self_ty, syn::Type::Path(p)
             if p.path.segments.last().is_some_and(|seg| seg.ident == "Counted")),
-        syn::Item::Use(u) => matches!(&u.tree, syn::UseTree::Path(p)
-            if p.ident == "grax_core" || p.ident == "grax_storage" || p.ident == "grax_topology"),
         syn::Item::Fn(f) => {
             matches!(&f.vis, syn::Visibility::Restricted(r) if r.path.is_ident("crate"))
                 && matches!(&f.sig.output, syn::ReturnType::Type(_, ty) if type_names(ty, "Counted"))
@@ -1120,15 +1118,55 @@ fn is_helper_item(item: &syn::Item) -> bool {
     }
 }
 
+/// Every identifier an item names.
+struct IdentNames(BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for IdentNames {
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        self.0.insert(ident.to_string());
+    }
+}
+
+/// The names a `use` tree brings into scope (a rename's alias; a glob imports `*`, which no item
+/// names).
+fn use_leaves(tree: &syn::UseTree, leaves: &mut Vec<String>) {
+    match tree {
+        syn::UseTree::Path(p) => use_leaves(&p.tree, leaves),
+        syn::UseTree::Name(n) => leaves.push(n.ident.to_string()),
+        syn::UseTree::Rename(r) => leaves.push(r.rename.to_string()),
+        syn::UseTree::Glob(_) => leaves.push("*".to_owned()),
+        syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_leaves(t, leaves)),
+    }
+}
+
+/// A helper's own import (V2 p1 N4): a `use` rooted at `grax_core`, `grax_storage` or
+/// `grax_topology` whose every name is named by a helper item (`helper_names`).
+fn is_helper_use(item: &syn::Item, helper_names: &BTreeSet<String>) -> bool {
+    let syn::Item::Use(u) = item else {
+        return false;
+    };
+    let mut leaves = Vec::new();
+    use_leaves(&u.tree, &mut leaves);
+    matches!(&u.tree, syn::UseTree::Path(p)
+        if p.ident == "grax_core" || p.ident == "grax_storage" || p.ident == "grax_topology")
+        && leaves.iter().all(|leaf| helper_names.contains(leaf))
+}
+
 /// Every item in `file` that would survive a build without `test` or `control-test` and is not a
 /// helper item: it lacks the gate, is not the narrower `#[cfg(test)]` (the unit-test module), and
-/// is outside the counted helper set.
+/// is outside the counted helper set and its imports.
 fn ungated_items(file: &syn::File) -> Vec<String> {
+    let mut names = IdentNames(BTreeSet::new());
+    let helpers = file.items.iter().filter(|item| is_helper_item(item));
+    helpers.for_each(|item| names.visit_item(item));
     file.items
         .iter()
         .filter(|item| {
             let attrs = item_attrs(item);
-            !carries_cursor_gate(attrs) && !cfg_is(attrs, "test") && !is_helper_item(item)
+            !carries_cursor_gate(attrs)
+                && !cfg_is(attrs, "test")
+                && !is_helper_item(item)
+                && !is_helper_use(item, &names.0)
         })
         .map(item_label)
         .collect()
@@ -1221,12 +1259,14 @@ fn cursor_gate_self_test() {
          #[cfg(any(test))]\npub fn test_only() {}\n\
          #[cfg(feature = \"control-test\")]\npub fn feature_only() {}\n\
          #[cfg(test)]\nmod tests {}\n#[cfg(not(test))]\npub fn not_test() {}\n\
-         use grax_storage::StorageError;\nuse grax_topology::Topology;\nuse std::sync::Arc;\n\
+         use grax_storage::StorageError;\nuse grax_core::Ext as X;\nuse grax_topology::Topology;\nuse std::sync::Arc;\n\
          pub(crate) struct Counted<C> { c: C }\nimpl<C: Iterator> Iterator for Counted<C> {}\n\
-         pub(crate) fn label(r: &R) -> Result<Counted<X>, E> {}\n\
+         pub(crate) fn label(r: &R) -> Result<Counted<X>, StorageError> {}\n\
          pub fn public_opener() -> Counted<X> {}\npub(crate) fn helperish() -> u8 {}\n",
     )
     .expect("fixture parses");
+    // `Topology` is rooted at a helper crate but no helper names it, so it is not a helper import;
+    // `Ext as X` is, because `label` names the alias.
     assert_eq!(
         ungated_items(&planted),
         [
@@ -1235,10 +1275,232 @@ fn cursor_gate_self_test() {
             "fn feature_only",
             "fn not_test",
             "use",
+            "use",
             "fn public_opener",
             "fn helperish",
         ]
     );
+}
+
+// ---- Control seam pin (V5b division S-4b) ------------------------------------------------------
+
+/// Every `control_test` path in the walked code (expression and type paths, `use` trees, and
+/// expression-shaped macro bodies), counted as gated when an item, impl item or statement carrying
+/// `CURSOR_GATE` encloses it; `#[cfg(test)]` items are not walked. A macro body that is not a
+/// comma-separated expression list is not read here; the featureless compile is its check.
+#[derive(Default)]
+struct SeamPaths {
+    depth: usize,
+    gated: usize,
+    ungated: Vec<String>,
+}
+
+impl SeamPaths {
+    fn found(&mut self, path: String) {
+        if self.depth > 0 {
+            self.gated += 1;
+        } else {
+            self.ungated.push(path);
+        }
+    }
+
+    fn under(&mut self, attrs: &[syn::Attribute], walk: impl FnOnce(&mut Self)) {
+        if cfg_is(attrs, "test") {
+            return;
+        }
+        let gated = usize::from(carries_cursor_gate(attrs));
+        self.depth += gated;
+        walk(self);
+        self.depth -= gated;
+    }
+}
+
+/// A statement's own attributes (an expression statement's are its expression's). A form not read
+/// here counts as ungated, so the pin fails rather than passes.
+fn stmt_attrs(stmt: &syn::Stmt) -> &[syn::Attribute] {
+    match stmt {
+        syn::Stmt::Local(l) => &l.attrs,
+        syn::Stmt::Macro(m) => &m.attrs,
+        syn::Stmt::Expr(syn::Expr::Call(c), _) => &c.attrs,
+        syn::Stmt::Expr(syn::Expr::MethodCall(m), _) => &m.attrs,
+        _ => &[],
+    }
+}
+
+impl<'ast> Visit<'ast> for SeamPaths {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        self.under(item_attrs(item), |v| syn::visit::visit_item(v, item));
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        let attrs: &[syn::Attribute] = match item {
+            syn::ImplItem::Fn(f) => &f.attrs,
+            syn::ImplItem::Const(c) => &c.attrs,
+            syn::ImplItem::Type(t) => &t.attrs,
+            _ => &[],
+        };
+        self.under(attrs, |v| syn::visit::visit_impl_item(v, item));
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        self.under(stmt_attrs(stmt), |v| syn::visit::visit_stmt(v, stmt));
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if path.segments.iter().any(|seg| seg.ident == "control_test") {
+            let names: Vec<_> = path
+                .segments
+                .iter()
+                .map(|seg| seg.ident.to_string())
+                .collect();
+            self.found(names.join("::"));
+        }
+        syn::visit::visit_path(self, path);
+    }
+
+    fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
+        if path.ident == "control_test" {
+            self.found("use control_test".to_owned());
+        }
+        syn::visit::visit_use_path(self, path);
+    }
+
+    fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+        if name.ident == "control_test" {
+            self.found("use control_test".to_owned());
+        }
+    }
+
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        if rename.ident == "control_test" {
+            self.found(format!("use control_test as {}", rename.rename));
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let parser = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+        if let Ok(exprs) = mac.parse_body_with(parser) {
+            // The parsed body does not live for `'ast`, so a nested walker reads it.
+            let mut inner = SeamPaths {
+                depth: self.depth,
+                ..SeamPaths::default()
+            };
+            exprs.iter().for_each(|expr| inner.visit_expr(expr));
+            self.gated += inner.gated;
+            self.ungated.append(&mut inner.ungated);
+        }
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+/// The files the seam pin skips: `control_test.rs` and the files of `lib.rs`'s `#[cfg(test)]`
+/// modules.
+fn seam_exempt_files(lib: &syn::File) -> BTreeSet<String> {
+    let test_modules = lib.items.iter().filter_map(|item| match item {
+        syn::Item::Mod(m) if cfg_is(&m.attrs, "test") => Some(format!("{}.rs", m.ident)),
+        _ => None,
+    });
+    test_modules.chain(["control_test.rs".to_owned()]).collect()
+}
+
+/// Whether `exec.rs` defines exactly two `deadline_forced` fns: one under the gate, and a `const
+/// fn` under `not` the gate whose body is the literal `false`.
+fn forced_stub_holds(exec: &syn::File) -> bool {
+    let fns: Vec<&syn::ItemFn> = exec
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Fn(f) if f.sig.ident == "deadline_forced" => Some(f),
+            _ => None,
+        })
+        .collect();
+    let not_gate = format!("not({CURSOR_GATE})");
+    let is_stub = |f: &&syn::ItemFn| {
+        cfg_is(&f.attrs, &not_gate)
+            && f.sig.constness.is_some()
+            && matches!(f.block.stmts.as_slice(), [syn::Stmt::Expr(syn::Expr::Lit(l), None)]
+                if matches!(&l.lit, syn::Lit::Bool(b) if !b.value))
+    };
+    fns.len() == 2 && fns.iter().any(|f| carries_cursor_gate(&f.attrs)) && fns.iter().any(is_stub)
+}
+
+#[test]
+fn control_seam_compiles_away_without_the_gate() {
+    let lib = parse_src("lib.rs");
+    let seam = lib
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Mod(m) if m.ident == "control_test" => Some(m),
+            _ => None,
+        })
+        .expect("src/lib.rs declares `control_test`");
+    assert!(matches!(seam.vis, syn::Visibility::Public(_)));
+    assert!(carries_cursor_gate(&seam.attrs));
+
+    let src = crate_root().join("src");
+    let exempt = seam_exempt_files(&lib);
+    let mut paths = SeamPaths::default();
+    for file in collect_rs_files(&src) {
+        let name = relative(&src, &file);
+        if !exempt.contains(&name) {
+            paths.visit_file(&parse_src(&name));
+        }
+    }
+    assert!(
+        paths.ungated.is_empty(),
+        "`control_test` reached outside the gate: {:?}",
+        paths.ungated
+    );
+    assert!(
+        paths.gated >= 2,
+        "expected the hook call and the forced read"
+    );
+    assert!(forced_stub_holds(&parse_src("exec.rs")));
+}
+
+#[test]
+fn control_seam_self_test() {
+    let planted = syn::parse_file(
+        "fn ungated() { crate::control_test::on_mutation(); }\n\
+         fn stmt() {\n#[cfg(any(test, feature = \"control-test\"))]\n\
+         crate::control_test::on_mutation();\n}\n\
+         #[cfg(any(test, feature = \"control-test\"))]\n\
+         fn item() -> bool { control_test::forced() }\n\
+         impl X {\n#[cfg(any(test, feature = \"control-test\"))]\n\
+         fn m() { let _g = control_test::ResetGuard::new(); }\n\
+         fn n() { assert!(crate::control_test::forced()); }\n}\n\
+         #[cfg(test)]\nmod tests { fn t() { crate::control_test::on_mutation(); } }\n\
+         use crate::control_test::forced;\nuse crate::control_test as seam;\n\
+         use crate::{control_test};\n",
+    )
+    .expect("fixture parses");
+    let mut paths = SeamPaths::default();
+    paths.visit_file(&planted);
+    assert_eq!(
+        paths.ungated,
+        [
+            "crate::control_test::on_mutation",
+            "crate::control_test::forced",
+            "use control_test",
+            "use control_test as seam",
+            "use control_test",
+        ]
+    );
+    assert_eq!(paths.gated, 3);
+
+    let stub = |body: &str| {
+        let text = format!(
+            "#[cfg({CURSOR_GATE})]\nfn deadline_forced() -> bool {{ forced() }}\n\
+             #[cfg(not({CURSOR_GATE}))]\nconst fn deadline_forced() -> bool {{ {body} }}\n"
+        );
+        syn::parse_file(&text).expect("stub parses")
+    };
+    assert!(forced_stub_holds(&stub("false")));
+    assert!(!forced_stub_holds(&stub("true")));
+    let mut one = stub("false");
+    one.items.pop();
+    assert!(!forced_stub_holds(&one));
 }
 
 // ---- Preflight pin (V2 division 1-ii, B2) ------------------------------------------------------

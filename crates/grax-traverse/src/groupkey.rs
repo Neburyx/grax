@@ -52,10 +52,16 @@ impl GroupKey {
     /// The key over `slots` in the given order, with its owned byte measure. Nesting past
     /// `MAX_RESULT_NESTING_DEPTH` is refused before the deeper level is visited.
     pub(crate) fn of(frame: &Frame, slots: &[usize]) -> Result<(Self, usize), TraverseError> {
-        let mut bytes = slots.len().saturating_mul(size_of::<KeyCell>());
-        let cells = slots
-            .iter()
-            .map(|&slot| cell(frame.get(slot), 0, &mut bytes))
+        Self::of_cells(slots.iter().map(|&slot| frame.get(slot)))
+    }
+
+    /// The key over `cells` in order, as [`GroupKey::of`] builds it from slots.
+    pub(crate) fn of_cells<'a>(
+        cells: impl ExactSizeIterator<Item = &'a EvalCell>,
+    ) -> Result<(Self, usize), TraverseError> {
+        let mut bytes = cells.len().saturating_mul(size_of::<KeyCell>());
+        let cells = cells
+            .map(|c| cell(c, 0, &mut bytes))
             .collect::<Result<_, _>>()?;
         Ok((Self(cells), bytes))
     }

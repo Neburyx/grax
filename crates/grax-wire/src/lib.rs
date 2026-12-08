@@ -41,6 +41,7 @@ pub use dto::{
     WireTerminalReason, WireTerminalStats,
 };
 pub use error::{WireError, WireErrorCode};
+pub use fixtures::all_cases;
 pub use grax_core::{
     MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
     MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES,

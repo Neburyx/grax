@@ -1,15 +1,22 @@
 //! Synthetic operators for the unit tests.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
-use grax_core::{EdgeId, NodeId};
+use grax_core::{
+    CancellationToken, Deadline, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, Reservation,
+    ResourceLimit, Value,
+};
+use grax_storage::{Database, SnapshotRead};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
-use crate::exec::{ExecCtx, OpId, Operator};
+use crate::exec::{Caps, ExecCtx, OpId, Operator};
 use crate::frame::Frame;
+use crate::pipe::ProjectFn;
 use crate::profile::ProfileSink;
 
 /// What a [`Rows`] source saw, shared with the test after the source is boxed.
@@ -67,4 +74,165 @@ impl<P: ProfileSink> Operator<P> for Failing {
     fn next(&mut self, _frame: &mut Frame, _ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         Err(TraverseError::Dangling("test"))
     }
+}
+
+/// What a [`Probe`] does on its pull numbered `k` (1-based) before yielding its row.
+#[derive(Clone)]
+pub(crate) enum Trip {
+    Never,
+    /// Fails with `Dangling("test")` instead of yielding.
+    Fail(usize),
+    /// Panics instead of yielding.
+    Panic(usize),
+    /// Cancels the token, then yields as usual.
+    Cancel(usize, CancellationToken),
+}
+
+/// What a [`Probe`] saw, shared with the test after the probe is boxed: its pulls, and
+/// `in_use_by(Query)` on entry to each.
+#[derive(Default)]
+pub(crate) struct Probed {
+    pub(crate) pulls: Cell<usize>,
+    pub(crate) charged: RefCell<Vec<usize>>,
+}
+
+/// Writes each row's cells into slots `0..`, then ends; acts on its [`Trip`].
+pub(crate) struct Probe {
+    rows: VecDeque<Vec<EvalCell>>,
+    trip: Trip,
+    seen: Rc<Probed>,
+}
+
+impl Probe {
+    pub(crate) fn new(rows: Vec<Vec<EvalCell>>, trip: Trip) -> (Self, Rc<Probed>) {
+        let seen = Rc::new(Probed::default());
+        let probe = Self {
+            rows: rows.into(),
+            trip,
+            seen: Rc::clone(&seen),
+        };
+        (probe, seen)
+    }
+}
+
+impl<P: ProfileSink> Operator<P> for Probe {
+    fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        let k = self.seen.pulls.get() + 1;
+        self.seen.pulls.set(k);
+        let held = ctx.governor.in_use_by(MemoryOwner::Query);
+        self.seen.charged.borrow_mut().push(held);
+        match &self.trip {
+            Trip::Fail(at) if *at == k => return Err(TraverseError::Dangling("test")),
+            Trip::Panic(at) if *at == k => panic!("the probe panics on pull {k}"),
+            Trip::Cancel(at, token) if *at == k => token.cancel(),
+            _ => {}
+        }
+        let Some(row) = self.rows.pop_front() else {
+            return Ok(false);
+        };
+        for (slot, cell) in row.into_iter().enumerate() {
+            frame.set_slot(slot, cell);
+        }
+        Ok(true)
+    }
+}
+
+/// The `Query` bytes a governed case holds outside the operator, so "released" is checked against
+/// a non-zero baseline.
+pub(crate) const BASE: usize = 100;
+
+/// A governor capped at `cap`, with `BASE` bytes of `Query` already held by the returned
+/// reservation.
+pub(crate) fn governed(cap: usize) -> (MemoryGovernor, Reservation) {
+    let gov = MemoryGovernor::new(cap);
+    let held = gov.try_reserve(MemoryOwner::Query, BASE).expect("baseline");
+    (gov, held)
+}
+
+/// After an error: the charge is back at `BASE`, and the operator is fused: `Ok(false)` without
+/// another pull.
+pub(crate) fn assert_fused<P: ProfileSink>(
+    op: &mut dyn Operator<P>,
+    frame: &mut Frame,
+    ctx: &ExecCtx<'_, P>,
+    seen: &Probed,
+) {
+    assert_eq!(ctx.governor.in_use(), BASE, "released by the error");
+    let pulls = seen.pulls.get();
+    assert!(!op.next(frame, ctx).expect("fused"));
+    assert_eq!(seen.pulls.get(), pulls, "not pulled again");
+    assert_eq!(ctx.governor.in_use(), BASE);
+}
+
+/// Asserts `got` is exactly `Err(want)` (Debug text: `TraverseError` has no `PartialEq`).
+pub(crate) fn assert_err<T: std::fmt::Debug>(got: &Result<T, TraverseError>, want: &TraverseError) {
+    assert_eq!(format!("{got:?}"), format!("Err({want:?})"));
+}
+
+/// Asserts `unwound` is a panic whose message is exactly `want`, so a different panic (a failed
+/// assertion inside the panicking closure) does not satisfy the caller.
+pub(crate) fn assert_panicked_with<T: std::fmt::Debug>(
+    unwound: std::thread::Result<T>,
+    want: &str,
+) {
+    let payload = unwound.expect_err("the panic propagates");
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(message, Some(want), "only the intended panic unwinds");
+}
+
+/// The `Query` refusal of a `requested` growth under `cap` with `cap + 1 - requested` in use, i.e.
+/// one byte short.
+pub(crate) fn refused(requested: usize, cap: usize) -> TraverseError {
+    TraverseError::Resource(ResourceLimit {
+        owner: MemoryOwner::Query,
+        requested,
+        in_use: cap + 1 - requested,
+        cap,
+    })
+}
+
+/// Reads slot `i`, failing with `Dangling("boom")` when it holds the string `"boom"`.
+pub(crate) fn boom(i: usize) -> ProjectFn<'static> {
+    Box::new(move |frame| match frame.get(i) {
+        EvalCell::Value(Value::Str(x)) if x.as_str() == "boom" => {
+            Err(TraverseError::Dangling("boom"))
+        }
+        cell => Ok(cell.clone()),
+    })
+}
+
+/// A pre-cancelled context and an expired-deadline context, each with the error it reports.
+pub(crate) fn stopped<'a, P>(
+    profile: &'a P,
+    gov: &'a MemoryGovernor,
+) -> [(ExecCtx<'a, P>, TraverseError); 2] {
+    let token = CancellationToken::new();
+    token.cancel();
+    let expired = Deadline::after(Duration::ZERO);
+    [
+        (
+            ExecCtx::new(profile, gov, Caps::default()).with_cancel(token),
+            TraverseError::Cancelled,
+        ),
+        (
+            ExecCtx::new(profile, gov, Caps::default()).with_deadline(expired),
+            TraverseError::DeadlineExceeded,
+        ),
+    ]
+}
+
+/// Runs `body` over a snapshot of a fresh persisted database holding `n` nodes.
+pub(crate) fn over_nodes(name: &str, n: usize, body: impl FnOnce(&SnapshotRead)) {
+    let target = TemporaryDatabaseTarget::reserve(name).expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    for _ in 0..n {
+        db.create_node(Vec::new(), PropMap::new()).expect("create");
+    }
+    body(&db.snapshot_read().expect("snapshot"));
 }

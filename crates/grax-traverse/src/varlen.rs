@@ -10,18 +10,26 @@ use crate::cursor::{self, Counted};
 use crate::error::TraverseError;
 use crate::exec::{Caps, ExecCtx, OpId, Operator};
 use crate::frame::Frame;
+use crate::into::BoundSet;
 use crate::profile::ProfileSink;
 
 /// Which path ends a [`VarLengthExpand`] emits.
 pub enum VarTarget {
     /// Every path end.
     Any,
+    /// Only the node bound in this slot, read once per input row.
+    Node(usize),
+    /// Only members of the set.
+    Set(BoundSet),
 }
 
 impl VarTarget {
-    fn accepts(&self, _end: NodeId) -> bool {
+    /// `goal` is the row's node for a `Node` target.
+    fn accepts(&self, end: NodeId, goal: Option<NodeId>) -> bool {
         match self {
             VarTarget::Any => true,
+            VarTarget::Node(_) => goal == Some(end),
+            VarTarget::Set(set) => set.contains(end),
         }
     }
 }
@@ -46,6 +54,7 @@ struct Walk<S> {
     streams: Vec<S>,
     nodes: Vec<NodeId>,
     edges: Vec<EdgeId>,
+    goal: Option<NodeId>,
     _reservation: Reservation,
 }
 
@@ -53,13 +62,14 @@ struct Walk<S> {
 /// one type) starting at the node in `from`, depth-first and in pre-order: a path is emitted before
 /// its extensions. `to` is bound to the path's end and `path_slot` to the path, its edges in walk
 /// order from `from`. A relationship already bound in the current uniqueness scope, or already on
-/// the path, is examined but not walked (ADR-040).
+/// the path, is examined but not walked (ADR-040). Only paths whose end the target accepts are
+/// emitted (the zero-hop row included); every other end is still walked through.
 ///
 /// The cap on `max` is checked on the first poll, before the input is pulled. The walk holds one
 /// stream per expanded path node, and its stack is charged to `MemoryOwner::Query` from the first
 /// poll. Control is checked before every step of the walk (not before a zero-hop row). After the
-/// input ends, or after any error, the operator holds nothing and returns `Ok(false)` (crate rule
-/// R-F).
+/// input ends, or after any error, the operator holds nothing (a set target included) and returns
+/// `Ok(false)` (crate rule R-F).
 pub struct VarLengthExpand<'t, P, T: Topology + ?Sized> {
     id: OpId,
     input: Option<Box<dyn Operator<P> + 't>>,
@@ -71,7 +81,7 @@ pub struct VarLengthExpand<'t, P, T: Topology + ?Sized> {
     rel_type: Option<RelTypeId>,
     min: usize,
     max: usize,
-    target: VarTarget,
+    target: Option<VarTarget>,
     walk: Option<Walk<Counted<T::Neighbors<'t>>>>,
 }
 
@@ -101,7 +111,7 @@ impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
             rel_type,
             min,
             max,
-            target,
+            target: Some(target),
             walk: None,
         }
     }
@@ -127,6 +137,7 @@ impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
             streams: Vec::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            goal: None,
             _reservation: reservation,
         };
         walk.streams.try_reserve_exact(self.max).map_err(refused)?;
@@ -145,6 +156,7 @@ impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
             }
         }
         self.input = None;
+        self.target = None;
     }
 
     fn fuse(&mut self, frame: &mut Frame, error: TraverseError) -> TraverseError {
@@ -159,6 +171,11 @@ fn backtrack<S>(walk: &mut Walk<S>, frame: &mut Frame) {
         frame.pop_edge();
     }
     walk.nodes.pop();
+}
+
+/// A released operator's target accepts nothing (it is never asked: the walk goes with it).
+fn accepts(target: &Option<VarTarget>, end: NodeId, goal: Option<NodeId>) -> bool {
+    target.as_ref().is_some_and(|t| t.accepts(end, goal))
 }
 
 fn bind<S>(walk: &Walk<S>, frame: &mut Frame, to: usize, path_slot: usize, end: NodeId) {
@@ -204,8 +221,15 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for VarLengthExpand<'_, P
                     Ok(root) => root,
                     Err(e) => return Err(self.fuse(frame, e)),
                 };
+                walk.goal = match &self.target {
+                    Some(VarTarget::Node(slot)) => match frame.node_at(*slot) {
+                        Ok(goal) => Some(goal),
+                        Err(e) => return Err(self.fuse(frame, e)),
+                    },
+                    _ => None,
+                };
                 walk.nodes.push(root);
-                if self.min == 0 && self.target.accepts(root) {
+                if self.min == 0 && accepts(&self.target, root, walk.goal) {
                     bind(walk, frame, self.to, self.path_slot, root);
                     ctx.profile().record_row(self.id);
                     return Ok(true);
@@ -237,7 +261,7 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for VarLengthExpand<'_, P
                     frame.push_edge(rel.edge);
                     walk.edges.push(rel.edge);
                     walk.nodes.push(rel.other);
-                    if walk.edges.len() >= self.min && self.target.accepts(rel.other) {
+                    if walk.edges.len() >= self.min && accepts(&self.target, rel.other, walk.goal) {
                         bind(walk, frame, self.to, self.path_slot, rel.other);
                         ctx.profile().record_row(self.id);
                         return Ok(true);

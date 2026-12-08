@@ -7,10 +7,12 @@ use grax_core::ErrorCode;
 
 use crate::cell::check_validated_cell_size;
 use crate::plan::{canonical_time_coarse, NON_CANONICAL_TIME_COARSE};
+use crate::proto::row_batch::Body as Frame;
 use crate::{
-    proto, WireCell, WireError, WireErrorCode, WireErrorResponse, WireIndexJobState,
-    WirePlanDocument, WirePlanNode, WireResponse, WireResponseBody, WireTerminalBody,
-    WireTerminalEnvelope, WireTerminalReason, WireVersion,
+    proto, WireCell, WireEffectiveDeadline, WireError, WireErrorCode, WireErrorResponse,
+    WireIndexJobState, WireNdjsonRecord, WirePlanDocument, WirePlanNode, WireQueryHandle,
+    WireResponse, WireResponseBody, WireTerminalBody, WireTerminalEnvelope, WireTerminalReason,
+    WireVersion,
 };
 
 /// A well-formed success result, whatever the transport.
@@ -258,6 +260,207 @@ pub fn consume_proto_terminal(
     envelope: &proto::TerminalEnvelope,
 ) -> Result<TerminalFoldOutcome, ConsumerError> {
     fold_terminal_envelope(proto::proto_to_terminal_envelope(envelope).map_err(payload)?)
+}
+
+/// How a read stream ended. `handle` and `effective_deadline` come from the terminal envelope on
+/// every arm.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReadOutcome {
+    /// `reason` is `None` for a clean completion and `Some` for an early, non-error one.
+    Outcome {
+        outcome: ConsumerOutcome,
+        reason: Option<WireTerminalReason>,
+        handle: Option<WireQueryHandle>,
+        effective_deadline: Option<WireEffectiveDeadline>,
+    },
+    /// A definitive mid-stream error reported by the terminal.
+    Failure {
+        failure: ConsumerFailure,
+        handle: Option<WireQueryHandle>,
+        effective_deadline: Option<WireEffectiveDeadline>,
+    },
+}
+
+/// Folds an NDJSON read stream: header, rows*, terminal. Each record's position is checked before
+/// its content, and the first fault in stream order is returned.
+pub fn consume_json_ndjson_read(
+    records: Vec<WireNdjsonRecord>,
+) -> Result<ReadOutcome, ConsumerError> {
+    let mut stream = ReadStream::default();
+    for record in records {
+        match record {
+            WireNdjsonRecord::Header(header) => {
+                stream.position(Role::Header)?;
+                check_version(header.format_version)?;
+                stream.accept_header(header.columns);
+            }
+            WireNdjsonRecord::Row(row) => {
+                stream.position(Role::Rows)?;
+                for cell in &row.values {
+                    cell.validate().map_err(payload)?;
+                    check_validated_cell_size(cell).map_err(payload)?;
+                }
+                stream.accept_row(row.values)?;
+            }
+            WireNdjsonRecord::Terminal(envelope) => {
+                stream.position(Role::Terminal)?;
+                stream.accept_terminal(envelope)?;
+            }
+        }
+    }
+    stream.finish()
+}
+
+/// Folds a protobuf `Run` stream. Each frame is checked for a body, then its role and position,
+/// then its version and outer handle, then its content. A unary frame is not yet folded here.
+pub fn consume_proto_run(batches: &[proto::RowBatch]) -> Result<ReadOutcome, ConsumerError> {
+    let mut stream = ReadStream::default();
+    for batch in batches {
+        let body = batch
+            .body
+            .as_ref()
+            .ok_or(ConsumerError::InvalidPayload(WireError::InvalidEnvelope))?;
+        let role = match body {
+            Frame::Header(_) => Role::Header,
+            Frame::Rows(_) => Role::Rows,
+            Frame::Terminal(_) => Role::Terminal,
+            Frame::WriteResult(_) | Frame::DdlResult(_) | Frame::Plan(_) | Frame::Committed(_) => {
+                return Err(ConsumerError::UnexpectedRowBatch);
+            }
+        };
+        stream.position(role)?;
+        check_version(WireVersion(batch.format_version))?;
+        // Validated but unused: a read stream's handle is its terminal envelope's.
+        if let Some(handle) = &batch.handle {
+            proto::proto_query_handle_to_wire(handle).map_err(payload)?;
+        }
+        match body {
+            Frame::Header(header) => stream.accept_header(header.columns.clone()),
+            Frame::Rows(rows) => {
+                for row in &rows.rows {
+                    stream.accept_row(proto::row_to_wire_cells(row).map_err(payload)?)?;
+                }
+            }
+            Frame::Terminal(envelope) => stream
+                .accept_terminal(proto::proto_to_terminal_envelope(envelope).map_err(payload)?)?,
+            Frame::WriteResult(_) | Frame::DdlResult(_) | Frame::Plan(_) | Frame::Committed(_) => {
+                return Err(ConsumerError::UnexpectedRowBatch);
+            }
+        }
+    }
+    stream.finish()
+}
+
+enum Role {
+    Header,
+    Rows,
+    Terminal,
+}
+
+/// The transport-neutral read-stream grammar (division §3.4 G).
+#[derive(Default)]
+struct ReadStream {
+    columns: Vec<String>,
+    rows: Vec<Vec<WireCell>>,
+    state: StreamState,
+}
+
+#[derive(Default)]
+enum StreamState {
+    #[default]
+    Start,
+    InStream,
+    Done(ReadOutcome),
+}
+
+impl ReadStream {
+    fn position(&self, role: Role) -> Result<(), ConsumerError> {
+        let violation = match (&self.state, role) {
+            (StreamState::Start, Role::Header)
+            | (StreamState::InStream, Role::Rows | Role::Terminal) => {
+                return Ok(());
+            }
+            (StreamState::Start, Role::Rows | Role::Terminal) => ReadStreamViolation::MissingHeader,
+            (StreamState::InStream, Role::Header) => ReadStreamViolation::DuplicateHeader,
+            (StreamState::Done(_), _) => ReadStreamViolation::TrailingRecords,
+        };
+        Err(ConsumerError::MalformedReadStream { reason: violation })
+    }
+
+    fn accept_header(&mut self, columns: Vec<String>) {
+        self.columns = columns;
+        self.state = StreamState::InStream;
+    }
+
+    fn accept_row(&mut self, row: Vec<WireCell>) -> Result<(), ConsumerError> {
+        if row.len() != self.columns.len() {
+            return Err(ConsumerError::RowWidthMismatch {
+                row: self.rows.len(),
+                expected: self.columns.len(),
+                actual: row.len(),
+            });
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn accept_terminal(&mut self, envelope: WireTerminalEnvelope) -> Result<(), ConsumerError> {
+        let handle = envelope.handle.clone();
+        let effective_deadline = envelope.effective_deadline;
+        let (reason, rows_returned) = match fold_terminal_envelope(envelope)? {
+            TerminalFoldOutcome::Terminal(ConsumerTerminal::Clean { rows_returned }) => {
+                (None, rows_returned)
+            }
+            TerminalFoldOutcome::Terminal(ConsumerTerminal::Reason {
+                reason,
+                rows_returned,
+            }) => (Some(reason), rows_returned),
+            TerminalFoldOutcome::Failure(failure) => {
+                self.state = StreamState::Done(ReadOutcome::Failure {
+                    failure,
+                    handle,
+                    effective_deadline,
+                });
+                return Ok(());
+            }
+        };
+        self.state = StreamState::Done(ReadOutcome::Outcome {
+            outcome: ConsumerOutcome::Rows {
+                columns: std::mem::take(&mut self.columns),
+                rows: std::mem::take(&mut self.rows),
+                rows_returned,
+            },
+            reason,
+            handle,
+            effective_deadline,
+        });
+        Ok(())
+    }
+
+    fn finish(self) -> Result<ReadOutcome, ConsumerError> {
+        let violation = match self.state {
+            // The declared count is checked only once the stream has ended, so a record after the
+            // terminal is reported as trailing rather than as a count mismatch (`phase6_gate.rs`).
+            StreamState::Done(ReadOutcome::Outcome {
+                outcome:
+                    ConsumerOutcome::Rows {
+                        rows,
+                        rows_returned,
+                        ..
+                    },
+                ..
+            }) if rows_returned != rows.len() as u64 => {
+                return Err(ConsumerError::RowCountMismatch {
+                    declared: rows_returned,
+                    actual: rows.len() as u64,
+                });
+            }
+            StreamState::Done(outcome) => return Ok(outcome),
+            StreamState::Start => ReadStreamViolation::MissingHeader,
+            StreamState::InStream => ReadStreamViolation::MissingTerminal,
+        };
+        Err(ConsumerError::MalformedReadStream { reason: violation })
+    }
 }
 
 fn check_message(code: WireErrorCode, message: &str) -> Result<(), ConsumerError> {

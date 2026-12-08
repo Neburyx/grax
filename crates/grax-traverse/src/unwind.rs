@@ -32,11 +32,18 @@ static NULL: Value = Value::Null;
 ///
 /// Each evaluation runs in stage order: resolve the value (a borrow); refuse an item count (`Null`
 /// 0, a list its length, else 1) above `max_unwind_list_len` with `Cap("max_unwind_list_len")`;
-/// charge `unwind_bytes(value)` to `MemoryOwner::Unwind`; and only then clone the value, once. The
-/// charge is held while the evaluation's rows are emitted, and released, with `slot` cleared, at
-/// the pull that finds them exhausted, before the child is pulled again. One row counter spans
-/// every evaluation: the row after `max_rows` raises `Cap("max_rows")` unbound. Any error releases
-/// the child, the items and the charge, and every later `next` returns `Ok(false)`.
+/// charge the value's bytes to `MemoryOwner::Unwind`; and only then clone the value, once. The
+/// charge is `max(2 × (size_of::<Value>() + heap), size_of::<u64>())`, saturating, where `heap` is
+/// a string's or byte string's length, a list's `len × size_of::<Value>()` plus its items' heaps, a
+/// map's `len × size_of::<Value>()` plus each key's length and its value's heap, and 0 otherwise.
+/// It is held while the evaluation's rows are emitted, and released, with `slot` cleared, at the
+/// pull that finds them exhausted, before the child is pulled again. One row counter spans every
+/// evaluation: the row after `max_rows` raises `Cap("max_rows")` unbound. Any error releases the
+/// child, the items and the charge, and every later `next` returns `Ok(false)`.
+///
+/// Cancel and the deadline are checked before every child pull, before the leading evaluation and
+/// before every item, so a cancel between two items of one evaluation stops the next one. A fused
+/// or finished generator checks nothing.
 pub struct ApplyUnwind<'t, P> {
     id: OpId,
     child: Option<Box<dyn Operator<P> + 't>>,
@@ -164,6 +171,7 @@ impl<P: ProfileSink> ApplyUnwind<'_, P> {
     fn pull(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         loop {
             if let Some(item) = self.items.as_mut().and_then(Iterator::next) {
+                ctx.check_control()?;
                 if self.emitted >= ctx.caps().max_rows {
                     return Err(TraverseError::Cap("max_rows"));
                 }
@@ -174,6 +182,9 @@ impl<P: ProfileSink> ApplyUnwind<'_, P> {
             }
             if self.items.is_some() {
                 self.release(frame);
+            }
+            if self.child.is_some() || self.leading {
+                ctx.check_control()?;
             }
             let more = match self.child.as_mut() {
                 Some(child) => child.next(frame, ctx)?,
@@ -200,18 +211,25 @@ impl<P: ProfileSink> Operator<P> for ApplyUnwind<'_, P> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::{BTreeMap, HashMap};
     use std::mem::size_of;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
-    use grax_core::{MemoryGovernor, MemoryOwner, NodeId, Value};
+    use grax_core::{CancellationToken, Deadline, MemoryGovernor, MemoryOwner, NodeId, Value};
 
     use super::{ApplyUnwind, UnwindSource};
     use crate::cell::EvalCell;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
-    use crate::profile::CollectProfile;
-    use crate::test_ops::{assert_err, Probe, Trip};
+    use crate::profile::{CollectProfile, ProfileSink};
+    use crate::test_ops::{
+        assert_err, assert_fused, assert_panicked_with, governed, refused_by, stopped, Probe,
+        Probed, Trip, Watched, BASE,
+    };
 
     const UNWIND: OpId = OpId(1);
     /// The child writes slots from 0; the generator binds slot 1.
@@ -470,5 +488,269 @@ mod tests {
         assert_eq!(rows.len(), 4);
         assert_eq!(profile.rows_for(UNWIND), 4);
         assert_eq!(profile.work_for(UNWIND), 0);
+    }
+
+    /// The consumer's byte model (`phase6b_slice4d.rs:546-571`), written out independently of
+    /// `unwind_bytes`: each list or map entry costs one `Value` plus its own heap.
+    fn model(value: &Value) -> usize {
+        fn heap(value: &Value) -> usize {
+            let entry = size_of::<Value>();
+            match value {
+                Value::Str(s) => s.len(),
+                Value::Bytes(b) => b.len(),
+                Value::List(items) => items.iter().map(|item| entry + heap(item)).sum(),
+                Value::Map(map) => map.iter().map(|(k, v)| entry + k.len() + heap(v)).sum(),
+                _ => 0,
+            }
+        }
+        (2 * (size_of::<Value>() + heap(value))).max(size_of::<u64>())
+    }
+
+    fn strs(items: &[&str]) -> Value {
+        Value::List(items.iter().map(|s| Value::Str((*s).into())).collect())
+    }
+
+    /// The generator over `$rows`, driven by a child of one empty row.
+    fn once(p: &HashMap<String, Value>) -> (ApplyUnwind<'_, CollectProfile>, Rc<Probed>) {
+        let (child, seen) = Probe::new(vec![vec![]], Trip::Never);
+        let op = ApplyUnwind::new(UNWIND, Some(Box::new(child)), parameter(), p, SLOT);
+        (op, seen)
+    }
+
+    fn outer3() -> Vec<Vec<EvalCell>> {
+        (0..3).map(|k| vec![EvalCell::NodeRef(NodeId(k))]).collect()
+    }
+
+    #[test]
+    fn each_evaluation_charges_the_model_exactly() {
+        let profile = CollectProfile::new(2);
+        let nested = Value::Map(BTreeMap::from([("key".to_string(), strs(&["xy"]))]));
+        // Sizes by hand from `size_of::<Value>() == 32` (T3).
+        let shapes = [
+            (Value::Null, 64, 0),
+            (ints(&[]), 64, 0),
+            (Value::Bytes(vec![0; 5]), 74, 1),
+            (strs(&["ab", "c"]), 198, 2),
+            (nested, 202, 1),
+        ];
+        for (value, bytes, items) in shapes {
+            assert_eq!(model(&value), bytes, "{value:?}");
+            let p = rows_param(value);
+
+            let (gov, _held) = governed(BASE + bytes);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (mut op, _) = once(&p);
+            let mut frame = Frame::new(2, 0);
+            let mut rows = 0;
+            while op.next(&mut frame, &ctx).expect("the exact fit succeeds") {
+                if rows == 0 {
+                    assert_eq!(
+                        gov.in_use_by(MemoryOwner::Unwind),
+                        bytes,
+                        "at the first yield"
+                    );
+                }
+                rows += 1;
+            }
+            assert_eq!((rows, gov.in_use()), (items, BASE));
+
+            let cap = BASE + bytes - 1;
+            let (gov, _held) = governed(cap);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (mut op, seen) = once(&p);
+            let mut frame = Frame::new(2, 0);
+            let want = refused_by(MemoryOwner::Unwind, bytes, cap);
+            assert_err(&op.next(&mut frame, &ctx), &want);
+            assert!(matches!(frame.get(SLOT), EvalCell::Empty), "no row");
+            assert_fused(&mut op, &mut frame, &ctx, &seen);
+        }
+    }
+
+    #[test]
+    fn the_charge_is_released_before_the_next_child_pull() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let p = rows_param(strs(&["ab", "c"]));
+        let (child, watch) = Watched::new(outer3(), Trip::Never, SLOT);
+        let mut op = ApplyUnwind::new(UNWIND, Some(Box::new(child)), parameter(), &p, SLOT);
+        let mut frame = Frame::new(2, 0);
+        for _ in 0..6 {
+            assert!(op.next(&mut frame, &ctx).expect("row"));
+        }
+        assert_eq!(
+            gov.in_use_by(MemoryOwner::Unwind),
+            198,
+            "held to the last row"
+        );
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), BASE, "released while the operator is alive");
+        let watch = watch.borrow();
+        assert_eq!(watch.len(), 4);
+        for (held, cell) in watch.iter() {
+            assert_eq!(*held, 0, "no `Unwind` bytes at a child pull");
+            assert!(
+                matches!(cell, EvalCell::Empty),
+                "the slot is cleared: {cell:?}"
+            );
+        }
+
+        let mut op = leading(&p);
+        let (rows, end) = drive(&mut op, &ctx);
+        assert!(end.is_ok() && rows.len() == 2);
+        assert_eq!(gov.in_use(), BASE, "released while the operator is alive");
+    }
+
+    #[test]
+    fn control_is_checked_before_every_pull_and_item() {
+        let profile = CollectProfile::new(2);
+        let p = rows_param(ints(&[1, 2, 3]));
+        let mut frame = Frame::new(2, 0);
+        // No room for a charge: an evaluation would be refused with `Resource`.
+        let (gov, _held) = governed(BASE);
+        for (ctx, want) in stopped(&profile, &gov) {
+            let (mut op, seen) = once(&p);
+            assert_err(&op.next(&mut frame, &ctx), &want);
+            assert_eq!(seen.pulls.get(), 0, "not pulled: {want:?}");
+            assert_fused(&mut op, &mut frame, &ctx, &seen);
+            let mut op = leading(&p);
+            assert_err(&op.next(&mut frame, &ctx), &want);
+            assert!(!op.next(&mut frame, &ctx).expect("fused"));
+        }
+
+        let (gov, _held) = governed(1 << 20);
+        let cancellable = |caps: Caps| {
+            let token = CancellationToken::new();
+            let ctx = ExecCtx::new(&profile, &gov, caps).with_cancel(token.clone());
+            (ctx, token)
+        };
+        let (ctx, token) = cancellable(Caps::default());
+        let mut op = leading(&p);
+        assert_eq!(drive(&mut op, &ctx).0.len(), 3);
+        token.cancel();
+        assert!(!op
+            .next(&mut frame, &ctx)
+            .expect("a finished generator checks nothing"));
+
+        // Checked before each item, not at the pull that finds the items exhausted.
+        let (ctx, token) = cancellable(Caps::default());
+        let mut op = leading(&p);
+        for _ in 0..3 {
+            assert!(op.next(&mut frame, &ctx).expect("item"));
+        }
+        token.cancel();
+        assert!(!op.next(&mut frame, &ctx).expect("no item left to check"));
+
+        let (ctx, token) = cancellable(Caps::default());
+        let mut op = leading(&p);
+        assert!(op.next(&mut frame, &ctx).expect("item 1"));
+        token.cancel();
+        assert_err(&op.next(&mut frame, &ctx), &TraverseError::Cancelled);
+        assert_eq!(gov.in_use(), BASE);
+        assert!(!op.next(&mut frame, &ctx).expect("fused"));
+
+        // Cancelled by the child's second pull: seen before that row's first item.
+        let (ctx, token) = cancellable(Caps::default());
+        let two = rows_param(ints(&[1, 2]));
+        let (child, seen) = Probe::new(outer3(), Trip::Cancel(2, token));
+        let mut op = ApplyUnwind::new(UNWIND, Some(Box::new(child)), parameter(), &two, SLOT);
+        let (rows, end) = drive(&mut op, &ctx);
+        assert_eq!((rows.len(), seen.pulls.get()), (2, 2));
+        assert_err(&end, &TraverseError::Cancelled);
+        assert_fused(&mut op, &mut frame, &ctx, &seen);
+
+        // With no item to check, only the check before the next pull sees the cancel.
+        let (ctx, token) = cancellable(Caps::default());
+        let null = rows_param(Value::Null);
+        let (child, seen) = Probe::new(outer3(), Trip::Cancel(1, token));
+        let mut op = ApplyUnwind::new(UNWIND, Some(Box::new(child)), parameter(), &null, SLOT);
+        assert_err(&op.next(&mut frame, &ctx), &TraverseError::Cancelled);
+        assert_eq!(seen.pulls.get(), 1);
+        assert_fused(&mut op, &mut frame, &ctx, &seen);
+
+        // `next` takes the context per call: item 1 under no deadline, item 2 under an expired one.
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let expired = ExecCtx::new(&profile, &gov, Caps::default())
+            .with_deadline(Deadline::after(Duration::ZERO));
+        let mut op = leading(&p);
+        assert!(op.next(&mut frame, &ctx).expect("item 1, no deadline"));
+        assert_err(
+            &op.next(&mut frame, &expired),
+            &TraverseError::DeadlineExceeded,
+        );
+        assert_eq!(gov.in_use(), BASE);
+        assert!(!op.next(&mut frame, &expired).expect("fused"));
+
+        let (ctx, token) = cancellable(caps(1, u64::MAX));
+        let mut op = leading(&p);
+        assert!(op.next(&mut frame, &ctx).expect("row 1"));
+        token.cancel();
+        assert_err(&op.next(&mut frame, &ctx), &TraverseError::Cancelled);
+    }
+
+    /// Panics on the second row it records, while the generator holds its charge.
+    struct PanicsOnRow2(Cell<usize>);
+
+    impl ProfileSink for PanicsOnRow2 {
+        fn record_row(&self, _: OpId) {
+            self.0.set(self.0.get() + 1);
+            assert!(self.0.get() < 2, "the sink panics on row 2");
+        }
+        fn record_work(&self, _: OpId, _: u64) {}
+        fn now(&self) -> Option<Instant> {
+            None
+        }
+        fn record_time(&self, _: OpId, _: Option<Instant>) {}
+    }
+
+    #[test]
+    fn every_error_unwind_and_drop_releases_the_charge() {
+        let (gov, _held) = governed(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let two = rows_param(ints(&[1, 2]));
+        let mut frame = Frame::new(2, 0);
+
+        let (child, seen) = Probe::new(outer3(), Trip::Fail(2));
+        let mut op = ApplyUnwind::new(UNWIND, Some(Box::new(child)), parameter(), &two, SLOT);
+        let (rows, end) = drive(&mut op, &ctx);
+        assert_eq!(rows.len(), 2);
+        assert_err(&end, &TraverseError::Dangling("test"));
+        assert_fused(&mut op, &mut frame, &ctx, &seen);
+
+        let (child, _) = Probe::new(outer3(), Trip::Panic(2));
+        let mut op = ApplyUnwind::new(UNWIND, Some(Box::new(child)), parameter(), &two, SLOT);
+        let unwound = catch_unwind(AssertUnwindSafe(|| drive(&mut op, &ctx)));
+        assert_panicked_with(unwound, "the probe panics on pull 2");
+        assert_eq!(gov.in_use(), BASE);
+
+        let capped = ExecCtx::new(&profile, &gov, caps(1, u64::MAX));
+        let mut op = leading(&two);
+        assert!(op.next(&mut frame, &capped).expect("row 1"));
+        assert_eq!(gov.in_use_by(MemoryOwner::Unwind), model(&ints(&[1, 2])));
+        assert_err(
+            &op.next(&mut frame, &capped),
+            &TraverseError::Cap("max_rows"),
+        );
+        assert_eq!(gov.in_use(), BASE);
+        assert!(!op.next(&mut frame, &capped).expect("fused"));
+
+        let mut op = leading(&two);
+        assert!(op.next(&mut frame, &ctx).expect("row 1"));
+        assert!(gov.in_use() > BASE);
+        drop(op);
+        assert_eq!(gov.in_use(), BASE, "released on a drop mid-emission");
+
+        let sink = PanicsOnRow2(Cell::new(0));
+        let ctx = ExecCtx::new(&sink, &gov, Caps::default());
+        let mut op = ApplyUnwind::new(UNWIND, None, parameter(), &two, SLOT);
+        assert!(op.next(&mut frame, &ctx).expect("row 1"));
+        assert!(
+            gov.in_use_by(MemoryOwner::Unwind) > 0,
+            "held when it unwinds"
+        );
+        let unwound = catch_unwind(AssertUnwindSafe(move || op.next(&mut frame, &ctx)));
+        assert_panicked_with(unwound, "the sink panics on row 2");
+        assert_eq!(gov.in_use(), BASE, "released by the unwind");
     }
 }

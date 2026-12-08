@@ -137,6 +137,38 @@ impl<P: ProfileSink> Operator<P> for Probe {
     }
 }
 
+/// On entry to each pull of a [`Watched`] child: `in_use_by(Unwind)` and the watched slot's cell.
+pub(crate) type Watch = RefCell<Vec<(usize, EvalCell)>>;
+
+/// A [`Probe`] that also records a [`Watch`] entry on entry to every pull.
+pub(crate) struct Watched {
+    probe: Probe,
+    slot: usize,
+    watch: Rc<Watch>,
+}
+
+impl Watched {
+    pub(crate) fn new(rows: Vec<Vec<EvalCell>>, trip: Trip, slot: usize) -> (Self, Rc<Watch>) {
+        let (probe, _) = Probe::new(rows, trip);
+        let watch = Rc::new(Watch::default());
+        let watched = Self {
+            probe,
+            slot,
+            watch: Rc::clone(&watch),
+        };
+        (watched, watch)
+    }
+}
+
+impl<P: ProfileSink> Operator<P> for Watched {
+    fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        let held = ctx.governor.in_use_by(MemoryOwner::Unwind);
+        let cell = frame.get(self.slot).clone();
+        self.watch.borrow_mut().push((held, cell));
+        self.probe.next(frame, ctx)
+    }
+}
+
 /// The `Query` bytes a governed case holds outside the operator, so "released" is checked against
 /// a non-zero baseline.
 pub(crate) const BASE: usize = 100;

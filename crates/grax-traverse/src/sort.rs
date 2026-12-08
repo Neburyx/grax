@@ -1,0 +1,592 @@
+//! `ORDER BY`: a breaker that buffers its whole input and emits it in the total order of its keys.
+
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::mem::size_of;
+use std::slice;
+
+use grax_core::{DatabaseId, MemoryOwner, Reservation, ResultCell, RowBatch};
+
+use crate::error::TraverseError;
+use crate::exec::{ExecCtx, OpId, Operator};
+use crate::frame::{Frame, FrameSnapshot};
+use crate::order::order_key;
+use crate::pipe::ProjectFn;
+use crate::profile::ProfileSink;
+
+/// One ordering key: `key`'s value per row, in ascending order unless `descending`. `NULL` is the
+/// global maximum, so it comes last ascending and first descending.
+pub struct SortColumn<'t> {
+    pub key: ProjectFn<'t>,
+    pub descending: bool,
+}
+
+/// One buffered row: its converted keys, its frame and the bytes charged for it.
+struct Entry {
+    keys: Vec<ResultCell>,
+    snapshot: FrameSnapshot,
+    bytes: usize,
+}
+
+/// Emits its input's rows ordered by the `SortColumn` keys.
+///
+/// Keys compare under the total order of `resultcell-semantics.md` §3 (the order `min`/`max` use),
+/// lexicographically across the columns, each in its own direction. The sort is stable: rows with
+/// equal keys keep their arrival order in either direction. The whole input is drained on the first
+/// `next` and then dropped; each key is converted once, as its row is buffered, so a key nested
+/// past `MAX_RESULT_NESTING_DEPTH` fails the drain. Each emitted row is its input row's frame as
+/// buffered (slots, trail and scope base).
+///
+/// Each row is charged to `MemoryOwner::Query` before it is buffered and released as it is
+/// emitted; the sort's scratch space is charged, as an upper bound, while the sort runs. Any error releases the input and the buffer, and every later `next` returns
+/// `Ok(false)`.
+pub struct Sort<'t, P> {
+    id: OpId,
+    input: Option<Box<dyn Operator<P> + 't>>,
+    columns: Vec<SortColumn<'t>>,
+    db: DatabaseId,
+    pending: VecDeque<Entry>,
+    reservation: Option<Reservation>,
+}
+
+impl<'t, P> Sort<'t, P> {
+    pub fn new(
+        id: OpId,
+        input: Box<dyn Operator<P> + 't>,
+        columns: Vec<SortColumn<'t>>,
+        db: DatabaseId,
+    ) -> Self {
+        Self {
+            id,
+            input: Some(input),
+            columns,
+            db,
+            pending: VecDeque::new(),
+            reservation: None,
+        }
+    }
+}
+
+impl<P: ProfileSink> Sort<'_, P> {
+    /// Per row: the keys are evaluated, converted (the depth check) and measured with the frame,
+    /// the bytes reserved, and only then the frame snapshotted and buffered.
+    fn drain(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError> {
+        let Some(mut input) = self.input.take() else {
+            return Ok(());
+        };
+        let mut reservation = ctx.governor.try_reserve(MemoryOwner::Query, 0)?;
+        let mut buffered = Vec::new();
+        while input.next(frame, ctx)? {
+            let keys = self
+                .columns
+                .iter()
+                .map(|col| order_key(&(col.key)(&*frame)?, self.db))
+                .collect::<Result<Vec<_>, TraverseError>>()?;
+            let key_bytes = RowBatch::accounted_bytes_for(slice::from_ref(&keys))
+                .saturating_sub(size_of::<Vec<ResultCell>>());
+            let bytes = frame
+                .measured_bytes()?
+                .saturating_add(key_bytes)
+                .saturating_add(size_of::<Entry>());
+            reservation.try_grow(bytes)?;
+            buffered.push(Entry {
+                keys,
+                snapshot: frame.snapshot(),
+                bytes,
+            });
+        }
+        drop(input);
+        // The stable sort's scratch is charged, as an upper bound, for the span of the sort. On the
+        // pinned 1.90 toolchain driftsort allocates `max(max(n - n / 2, min(n, 8 MB /
+        // size_of::<Entry>())), 48)` entries (`core/src/slice/sort/stable/mod.rs:114-117`; the 48
+        // is `SMALL_SORT_GENERAL_SCRATCH_LEN`, `shared/smallsort.rs:188`), and none for n <= 20.
+        let scratch = buffered.len().max(48).saturating_mul(size_of::<Entry>());
+        reservation.try_grow(scratch)?;
+        buffered.sort_by(|a, b| compare(&self.columns, a, b));
+        reservation.shrink(scratch);
+        self.pending = buffered.into();
+        self.reservation = Some(reservation);
+        Ok(())
+    }
+
+    fn advance(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        self.drain(frame, ctx)?;
+        let Some(entry) = self.pending.pop_front() else {
+            self.reservation = None;
+            return Ok(false);
+        };
+        frame.restore(entry.snapshot);
+        if let Some(reservation) = self.reservation.as_mut() {
+            reservation.shrink(entry.bytes);
+        }
+        ctx.profile().record_row(self.id);
+        Ok(true)
+    }
+
+    /// Releases the input's cursors, the buffer and its charge, and fuses the operator.
+    fn finish(&mut self) {
+        self.input = None;
+        self.pending = VecDeque::new();
+        self.reservation = None;
+    }
+}
+
+/// The first key that differs decides, in its column's direction; equal keys tie, so the stable
+/// sort keeps the arrival order.
+fn compare(columns: &[SortColumn<'_>], a: &Entry, b: &Entry) -> Ordering {
+    for ((col, x), y) in columns.iter().zip(&a.keys).zip(&b.keys) {
+        let ord = x.total_cmp(y);
+        let ord = if col.descending { ord.reverse() } else { ord };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+impl<P: ProfileSink> Operator<P> for Sort<'_, P> {
+    fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        let result = self.advance(frame, ctx);
+        if !matches!(result, Ok(true)) {
+            self.finish();
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::mem::size_of;
+    use std::rc::Rc;
+
+    use grax_core::{DatabaseId, EdgeId, MemoryGovernor, MemoryOwner, NodeId, ResultCell, Value};
+
+    use super::{Entry, Sort, SortColumn};
+    use crate::cell::EvalCell;
+    use crate::error::TraverseError;
+    use crate::exec::{Caps, ExecCtx, OpId, Operator};
+    use crate::frame::Frame;
+    use crate::order::tests::{depth_shapes, is_depth_cap};
+    use crate::pipe::ProjectFn;
+    use crate::profile::{CollectProfile, ProfileSink};
+
+    const SORT: OpId = OpId(1);
+    const DB: DatabaseId = DatabaseId(0);
+
+    fn int(x: i64) -> EvalCell {
+        EvalCell::Value(Value::Int(x))
+    }
+    fn flt(x: f64) -> EvalCell {
+        EvalCell::Value(Value::Float(x))
+    }
+    fn s(x: &str) -> EvalCell {
+        EvalCell::Value(Value::Str(x.into()))
+    }
+    fn null() -> EvalCell {
+        EvalCell::Value(Value::Null)
+    }
+    fn node(id: u64) -> EvalCell {
+        EvalCell::NodeRef(NodeId(id))
+    }
+    fn path(nodes: &[u64], edge: u64) -> EvalCell {
+        EvalCell::PathRef {
+            nodes: nodes.iter().map(|&n| NodeId(n)).collect(),
+            edges: vec![EdgeId(edge)],
+        }
+    }
+    fn stored(xs: &[i64]) -> EvalCell {
+        EvalCell::Value(Value::List(xs.iter().map(|&x| Value::Int(x)).collect()))
+    }
+
+    /// Writes each row's cells into slots `0..`; with `trails`, row `k` also replaces the previous
+    /// row's edges with its own `k + 1` and sets the scope base to `k`. Counts its pulls; `_alive`
+    /// witnesses its drop.
+    struct Scripted {
+        rows: VecDeque<Vec<EvalCell>>,
+        trails: bool,
+        k: usize,
+        pulls: Rc<Cell<usize>>,
+        _alive: Rc<()>,
+    }
+
+    impl<P: ProfileSink> Operator<P> for Scripted {
+        fn next(
+            &mut self,
+            frame: &mut Frame,
+            _ctx: &ExecCtx<'_, P>,
+        ) -> Result<bool, TraverseError> {
+            self.pulls.set(self.pulls.get() + 1);
+            let Some(row) = self.rows.pop_front() else {
+                return Ok(false);
+            };
+            for (slot, cell) in row.into_iter().enumerate() {
+                frame.set_slot(slot, cell);
+            }
+            if self.trails {
+                for _ in 0..self.k {
+                    frame.pop_edge();
+                }
+                for e in 0..=self.k {
+                    frame.push_edge(EdgeId((self.k * 10 + e) as u64));
+                }
+                frame.set_scope_base(self.k);
+            }
+            self.k += 1;
+            Ok(true)
+        }
+    }
+
+    /// The sort, its input's pull count and its input's drop witness (count 1 once dropped).
+    type Sorted = (Sort<'static, CollectProfile>, Rc<Cell<usize>>, Rc<()>);
+
+    fn sort_of(
+        rows: Vec<Vec<EvalCell>>,
+        trails: bool,
+        columns: Vec<SortColumn<'static>>,
+    ) -> Sorted {
+        let pulls = Rc::new(Cell::new(0));
+        let alive = Rc::new(());
+        let src = Scripted {
+            rows: rows.into(),
+            trails,
+            k: 0,
+            pulls: Rc::clone(&pulls),
+            _alive: Rc::clone(&alive),
+        };
+        (Sort::new(SORT, Box::new(src), columns, DB), pulls, alive)
+    }
+
+    fn slot(i: usize) -> ProjectFn<'static> {
+        Box::new(move |frame| Ok(frame.get(i).clone()))
+    }
+
+    fn by(i: usize, descending: bool) -> SortColumn<'static> {
+        SortColumn {
+            key: slot(i),
+            descending,
+        }
+    }
+
+    fn column(cells: &[EvalCell]) -> Vec<Vec<EvalCell>> {
+        cells.iter().map(|c| vec![c.clone()]).collect()
+    }
+
+    /// Slot `out` of each emitted row, as Debug text, until the end.
+    fn emitted(
+        op: &mut Sort<'_, CollectProfile>,
+        ctx: &ExecCtx<'_, CollectProfile>,
+        out: usize,
+    ) -> Vec<String> {
+        let mut frame = Frame::new(4, 16);
+        let mut rows = Vec::new();
+        while op.next(&mut frame, ctx).expect("pull") {
+            rows.push(format!("{:?}", frame.get(out)));
+        }
+        rows
+    }
+
+    fn texts<'a>(cells: impl IntoIterator<Item = &'a EvalCell>) -> Vec<String> {
+        cells.into_iter().map(|c| format!("{c:?}")).collect()
+    }
+
+    fn picked(cells: &[EvalCell], order: &[usize]) -> Vec<String> {
+        texts(order.iter().map(|&i| &cells[i]))
+    }
+
+    fn markers(order: &[i64]) -> Vec<String> {
+        texts(&order.iter().map(|&i| int(i)).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn one_key_follows_the_total_order_both_ways() {
+        let cells = [
+            null(),
+            s("b"),
+            int(3),
+            EvalCell::Empty,
+            flt(f64::NAN),
+            EvalCell::Value(Value::Bool(true)),
+            node(2),
+            int(-1),
+            EvalCell::EdgeRef(EdgeId(1)),
+            stored(&[1]),
+            flt(2.5),
+            s("a"),
+            node(1),
+            path(&[1, 2], 1),
+        ];
+        let ascending = [5, 7, 10, 2, 4, 11, 1, 9, 12, 6, 8, 13, 0, 3];
+        let descending = [0, 3, 13, 8, 6, 12, 9, 1, 11, 4, 2, 10, 7, 5];
+        for (descend, order) in [(false, ascending), (true, descending)] {
+            let gov = MemoryGovernor::new(1 << 20);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (mut op, _, _) = sort_of(column(&cells), false, vec![by(0, descend)]);
+            assert_eq!(emitted(&mut op, &ctx, 0), picked(&cells, &order));
+            assert_eq!(profile.rows_for(SORT), cells.len() as u64);
+            assert_eq!(profile.work_for(SORT), 0);
+            assert_eq!(gov.in_use(), 0);
+        }
+    }
+
+    #[test]
+    fn entities_order_by_id_and_paths_by_structure() {
+        let cells = [
+            node(3),
+            path(&[2], 1),
+            node(1),
+            path(&[1, 3], 1),
+            path(&[1, 2], 9),
+            node(2),
+            path(&[1, 2], 1),
+        ];
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let (mut op, _, _) = sort_of(column(&cells), false, vec![by(0, false)]);
+        let order = [2, 5, 0, 6, 4, 3, 1];
+        assert_eq!(emitted(&mut op, &ctx, 0), picked(&cells, &order));
+    }
+
+    #[test]
+    fn several_keys_order_lexicographically_per_column() {
+        // (a, b, c, marker): ties on (a, b) are r2/r4 and r1/r5, and `c` reverses both.
+        let rows: Vec<Vec<EvalCell>> = [
+            (1, 1, 9),
+            (2, 1, 5),
+            (1, 2, 7),
+            (2, 2, 3),
+            (1, 2, 1),
+            (2, 1, 0),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, &(a, b, c))| vec![int(a), int(b), int(c), int(i as i64)])
+        .collect();
+        let cases: [(Vec<SortColumn<'static>>, [i64; 6]); 3] = [
+            (vec![by(0, false), by(1, true)], [2, 4, 0, 3, 1, 5]),
+            (vec![by(0, true), by(1, false)], [1, 5, 3, 0, 2, 4]),
+            (
+                vec![by(0, false), by(1, true), by(2, false)],
+                [4, 2, 0, 3, 5, 1],
+            ),
+        ];
+        for (columns, order) in cases {
+            let gov = MemoryGovernor::new(1 << 20);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (mut op, _, _) = sort_of(rows.clone(), false, columns);
+            assert_eq!(emitted(&mut op, &ctx, 3), markers(&order));
+        }
+    }
+
+    #[test]
+    fn equal_keys_keep_arrival_order_both_ways() {
+        // 96 numeric keys in three classes (`k` and `k.0` alternate, so `1 ≡ 1.0` ties), then equal
+        // stored and runtime lists, which sort above every number.
+        let class = |i: i64| if i < 96 { i % 3 } else { 3 };
+        let rows: Vec<Vec<EvalCell>> = (0..104)
+            .map(|i| {
+                let key = match (i < 96, i % 2 == 0) {
+                    (true, true) => int(class(i)),
+                    (true, false) => flt(class(i) as f64),
+                    (false, true) => stored(&[7]),
+                    (false, false) => EvalCell::List(vec![int(7)]),
+                };
+                vec![key, int(i)]
+            })
+            .collect();
+        for descend in [false, true] {
+            let gov = MemoryGovernor::new(1 << 20);
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (mut op, _, _) = sort_of(rows.clone(), false, vec![by(0, descend)]);
+            let mut order: Vec<i64> = (0..104).collect();
+            order.sort_by_key(|&i| if descend { -class(i) } else { class(i) });
+            assert_eq!(
+                emitted(&mut op, &ctx, 1),
+                markers(&order),
+                "descending: {descend}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sequence_does_not_depend_on_arrival_order() {
+        let cells = [int(5), s("x"), node(4), flt(-0.5), stored(&[2]), null()];
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut sequences = Vec::new();
+        for order in [[0, 1, 2, 3, 4, 5], [5, 3, 1, 4, 0, 2]] {
+            let rows = order.iter().map(|&i| vec![cells[i].clone()]).collect();
+            let (mut op, _, _) = sort_of(rows, false, vec![by(0, true)]);
+            sequences.push(emitted(&mut op, &ctx, 0));
+        }
+        assert_eq!(sequences[0], picked(&cells, &[5, 2, 4, 1, 0, 3]));
+        assert_eq!(sequences[0], sequences[1]);
+    }
+
+    #[test]
+    fn a_too_deep_key_fails_the_drain_before_any_row() {
+        for levels in [65, 64] {
+            for deep in depth_shapes(levels) {
+                let gov = MemoryGovernor::new(1 << 20);
+                let profile = CollectProfile::new(2);
+                let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+                // The key of the second row is `deep`; the frame itself stays shallow.
+                let key: ProjectFn<'static> = Box::new(move |frame| {
+                    Ok(match frame.get(0) {
+                        EvalCell::Value(Value::Int(1)) => deep.clone(),
+                        other => other.clone(),
+                    })
+                });
+                let columns = vec![SortColumn {
+                    key,
+                    descending: false,
+                }];
+                let (mut op, pulls, _) = sort_of(column(&[int(0), int(1), int(2)]), false, columns);
+                let mut frame = Frame::new(1, 0);
+                let first = op.next(&mut frame, &ctx);
+                if levels == 65 {
+                    assert!(is_depth_cap(&first), "{first:?}");
+                    assert_eq!(pulls.get(), 2, "the drain stops at the deep key");
+                    assert_eq!(profile.rows_for(SORT), 0);
+                } else {
+                    assert!(first.expect("64 levels are ordered"));
+                    assert_eq!(emitted(&mut op, &ctx, 0).len(), 2);
+                }
+                assert_eq!(gov.in_use(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn each_row_replays_its_buffered_frame() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let rows = (0..4).map(|k| vec![int(k), s(&format!("m{k}"))]).collect();
+        let (mut op, pulls, alive) = sort_of(rows, true, vec![by(0, true)]);
+        let mut frame = Frame::new(2, 8);
+        for k in (0..4usize).rev() {
+            assert!(op.next(&mut frame, &ctx).expect("row"));
+            assert_eq!(pulls.get(), 5, "drained before the first row");
+            assert_eq!(
+                Rc::strong_count(&alive),
+                1,
+                "the input is dropped before the first row"
+            );
+            let marker = format!("m{k}");
+            assert_eq!(
+                texts([frame.get(0), frame.get(1)]),
+                texts(&[int(k as i64), s(&marker)])
+            );
+            let trail: Vec<EdgeId> = (0..=k).map(|e| EdgeId((k * 10 + e) as u64)).collect();
+            assert_eq!(frame.trail(), trail.as_slice());
+            assert_eq!(frame.scope_base(), k);
+        }
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+    }
+
+    #[test]
+    fn an_empty_input_emits_nothing() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let (mut op, pulls, alive) = sort_of(Vec::new(), false, vec![by(0, false)]);
+        let mut frame = Frame::new(1, 0);
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(pulls.get(), 1);
+        assert_eq!(Rc::strong_count(&alive), 1, "the input is dropped");
+        assert!(!op.next(&mut frame, &ctx).expect("still the end"));
+        assert_eq!(pulls.get(), 1);
+        assert_eq!(gov.in_use(), 0);
+        assert_eq!(profile.rows_for(SORT), 0);
+    }
+
+    /// Three rows of two slots (a string and an entity key) with trails, sorted by both slots, and
+    /// the bytes each is charged in arrival order: the entry, two slots and two keys, the key text
+    /// twice (slot and key), the path's ids twice, and its `k + 1` trail edges.
+    fn charged_rows() -> (Vec<Vec<EvalCell>>, [usize; 3]) {
+        let rows = vec![
+            vec![s("ccc"), node(1)],
+            vec![s("a"), node(2)],
+            vec![s("bb"), path(&[1, 2], 5)],
+        ];
+        let path_ids = 2 * size_of::<NodeId>() + size_of::<EdgeId>();
+        let row = |k: usize, text: &str, path: usize| {
+            size_of::<Entry>()
+                + 2 * size_of::<EvalCell>()
+                + 2 * size_of::<ResultCell>()
+                + 2 * text.len()
+                + 2 * path
+                + (k + 1) * size_of::<EdgeId>()
+        };
+        (
+            rows,
+            [row(0, "ccc", 0), row(1, "a", 0), row(2, "bb", path_ids)],
+        )
+    }
+
+    #[test]
+    fn the_charge_covers_the_buffer() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let (rows, [r0, _, r2]) = charged_rows();
+        let (mut op, _, _) = sort_of(rows, true, vec![by(0, false), by(1, false)]);
+        let mut frame = Frame::new(2, 8);
+        // Emitted "a" (r1), "bb" (r2), "ccc" (r0); each row's bytes are released as it leaves.
+        for left in [r2 + r0, r0, 0] {
+            assert!(op.next(&mut frame, &ctx).expect("row"));
+            assert_eq!(gov.in_use_by(MemoryOwner::Query), left);
+        }
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0);
+        assert_eq!(profile.rows_for(SORT), 3);
+        assert_eq!(profile.work_for(SORT), 0);
+    }
+
+    #[test]
+    fn the_sort_scratch_is_charged_while_it_sorts() {
+        // At the peak the buffer and the scratch bound (`n.max(48)` entries) are held together: a
+        // cap of exactly that admits the sort, one byte less refuses the scratch after every row
+        // fitted. Three rows pin the 48 floor; 97 one-slot integer rows (no trail) pin the `n` term.
+        let (three, [r0, r1, r2]) = charged_rows();
+        let int_row = size_of::<Entry>() + size_of::<EvalCell>() + size_of::<ResultCell>();
+        let ints: Vec<_> = (0..97).map(|x| vec![int(x)]).collect();
+        let cases = [
+            (three, true, r0 + r1 + r2, 48, r2 + r0),
+            (ints, false, 97 * int_row, 97, 96 * int_row),
+        ];
+        for (rows, trails, held, entries, after_first) in cases {
+            let scratch = entries * size_of::<Entry>();
+            let peak = held + scratch;
+            let (n, width) = (rows.len(), rows[0].len());
+            for cap in [peak, peak - 1] {
+                let gov = MemoryGovernor::new(cap);
+                let profile = CollectProfile::new(2);
+                let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+                let columns = (0..width).map(|i| by(i, false)).collect();
+                let (mut op, pulls, _) = sort_of(rows.clone(), trails, columns);
+                let mut frame = Frame::new(width, 8);
+                match op.next(&mut frame, &ctx) {
+                    Ok(true) if cap == peak => {
+                        let held_after = gov.in_use_by(MemoryOwner::Query);
+                        assert_eq!(held_after, after_first, "scratch released");
+                    }
+                    Err(TraverseError::Resource(limit)) if cap < peak => {
+                        assert_eq!(limit.owner, MemoryOwner::Query);
+                        assert_eq!(limit.requested, scratch);
+                        assert_eq!(pulls.get(), n + 1, "refused after the drain, at the sort");
+                        assert_eq!(gov.in_use(), 0);
+                    }
+                    other => panic!("n {n}, cap {cap} of peak {peak}: {other:?}"),
+                }
+            }
+        }
+    }
+}

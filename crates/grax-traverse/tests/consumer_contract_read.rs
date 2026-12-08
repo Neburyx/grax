@@ -7,15 +7,16 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use grax_core::{
-    EdgeId, LabelId, MemoryGovernor, MemoryOwner, NodeId, PropKeyId, PropMap, RelTypeId, RowBatch,
-    Value,
+    DatabaseId, EdgeId, LabelId, MemoryGovernor, MemoryOwner, NodeId, PropKeyId, PropMap,
+    RelTypeId, RowBatch, Value,
 };
 use grax_storage::{Database, QueryReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
     hydrate_reserved_rows_product, preflight_rows_extra_bytes_product, AllNodesScan, Caps,
-    CollectProfile, EvalCell, ExecCtx, Filter, Frame, LabelScan, Limit, NoProfile, NodesByIds,
-    OpId, Operator, Predicate, ProfileSink, Project, ProjectFn, Skip,
+    CollectProfile, EvalCell, ExecCtx, Filter, Frame, LabelScan, Limit, MaterializeResults,
+    NoProfile, NodesByIds, OpId, Operator, Predicate, ProfileSink, Project, ProjectFn, Skip,
+    TraverseError,
 };
 
 /// `execute.rs:2657`.
@@ -272,4 +273,61 @@ fn preflight_and_hydration_shapes() {
         batch.reserved_bytes(),
         RowBatch::accounted_bytes_for(batch.rows())
     );
+}
+
+/// `execute.rs:2331-2338`: `MaterializeResults::from_product(mat_id, root, read, db, outputs,
+/// frame)`, with `P: ProfileSink + 't` and `R: QueryReadProduct` (`:2108-2110`).
+fn materialize<'t, P: ProfileSink + 't, R: QueryReadProduct>(
+    mat_id: OpId,
+    root: BoxedOp<'t, P>,
+    read: &'t R,
+    db: DatabaseId,
+    outputs: Vec<usize>,
+    frame: Frame,
+) -> MaterializeResults<'t, P, R> {
+    MaterializeResults::from_product(mat_id, root, read, db, outputs, frame)
+}
+
+/// `execute.rs:2102-2116`: `let batch = mat.into_batch(ctx)?;` inside a fallible driver.
+fn drive<'t, P: ProfileSink + 't, R: QueryReadProduct>(
+    mat: MaterializeResults<'t, P, R>,
+    ctx: &ExecCtx<'_, P>,
+) -> Result<RowBatch, TraverseError> {
+    let batch = mat.into_batch(ctx)?;
+    Ok(batch)
+}
+
+#[test]
+fn materialize_shapes() {
+    let target = TemporaryDatabaseTarget::reserve("materialize-mirror").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let a = db.create_node(Vec::new(), PropMap::new()).expect("create");
+    let view = db.snapshot_read().expect("snapshot");
+    let db_id = db.database_id();
+    let governor = MemoryGovernor::new(1 << 20);
+
+    let ctx = ExecCtx::new(&NoProfile, &governor, Caps::default());
+    let root = nodes_by_ids::<NoProfile>(OpId(0), vec![a], 0);
+    let mat = materialize(OpId(1), root, &view, db_id, vec![0], Frame::new(1, 0));
+    assert_eq!(drive(mat, &ctx).expect("one row").rows().len(), 1);
+
+    let profile = CollectProfile::new(2);
+    let ctx = ExecCtx::new(&profile, &governor, Caps::default());
+    let root = all_nodes_scan(&view, OpId(0), 0);
+    let mat = materialize(OpId(1), root, &view, db_id, vec![0], Frame::new(1, 0));
+    assert_eq!(drive(mat, &ctx).expect("one row").rows().len(), 1);
+
+    // `phase4_exec.rs:358-361`.
+    let capped = Caps {
+        max_rows: 0,
+        ..Caps::default()
+    };
+    let ctx = ExecCtx::new(&NoProfile, &governor, capped);
+    let root = nodes_by_ids::<NoProfile>(OpId(0), vec![a], 0);
+    let mat = materialize(OpId(1), root, &view, db_id, vec![0], Frame::new(1, 0));
+    let err = drive(mat, &ctx).err().expect("past the cap");
+    assert!(matches!(err, TraverseError::Cap("max_rows")));
 }

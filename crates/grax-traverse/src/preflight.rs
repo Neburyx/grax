@@ -62,7 +62,7 @@ pub fn preflight_rows_extra_bytes_product<R: QueryReadProduct>(
     Ok(total)
 }
 
-fn cell_extra_bytes<R: QueryReadProduct>(
+pub(crate) fn cell_extra_bytes<R: QueryReadProduct>(
     cell: &EvalCell,
     read: &R,
     db: DatabaseId,
@@ -156,7 +156,7 @@ pub fn hydrate_reserved_rows_product<P: ProfileSink, R: QueryReadProduct>(
     Ok(RowBatch::from_reserved_rows(hydrated, reservation))
 }
 
-fn hydrate_cell<P: ProfileSink, R: QueryReadProduct>(
+pub(crate) fn hydrate_cell<P: ProfileSink, R: QueryReadProduct>(
     cell: EvalCell,
     read: &R,
     db: DatabaseId,

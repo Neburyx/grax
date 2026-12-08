@@ -2,8 +2,11 @@
 //! reported by that same checkpoint. Proven through `Checkpointed`, which checkpoints like a write
 //! operator but writes nothing, and through `ApplyUnwind`'s per-item checkpoint. Then the read-side
 //! terminals and row-cap admission over materialized trees on a persisted graph.
+//!
+//! Write part: `Create`'s batched path against its streaming path, the dispatcher, the chunk's
+//! accounting, and the injected create failure, over persisted databases read back after reopen.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::panic::catch_unwind;
@@ -11,13 +14,19 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use grax_core::{
-    CancellationToken, Deadline, Direction, MemoryGovernor, MemoryOwner, NodeId, Value,
+    CancellationToken, Deadline, Direction, ErrorCode, LabelId, MemoryGovernor, MemoryOwner,
+    NodeId, PropKeyId, PropMap, RelTypeId, Value,
 };
-use grax_storage::SnapshotRead;
+use grax_storage::{Database, SnapshotRead, WriteLimits, WriteTxn};
+use grax_testkit::TemporaryCleanupAuthority;
 
 use crate::applyseek::{AppliedSeekFn, ApplySeek};
 use crate::cell::EvalCell;
-use crate::control_test::{on_mutation, set_deadline_forced, set_on_mutation, ResetGuard};
+use crate::control_test::{
+    create_failure_due, on_mutation, set_create_failure_after_successes, set_deadline_forced,
+    set_on_mutation, ResetGuard,
+};
+use crate::create::{shape_is_batchable, Create, CreateEdgeSpec, CreateNodeSpec, CHUNK_ROWS};
 use crate::cursor::{self, live_cursors};
 use crate::eager::Eager;
 use crate::error::TraverseError;
@@ -28,7 +37,10 @@ use crate::ops::Expand;
 use crate::pipe::{Filter, Project, ProjectFn};
 use crate::profile::{CollectProfile, NoProfile, ProfileSink};
 use crate::scan::AllNodesScan;
-use crate::test_ops::{assert_err, assert_panicked_with, over_graph, stopped, Graph, Rows};
+use crate::test_ops::{
+    assert_err, assert_panicked_with, fresh, node_ids, over_graph, refused_by, reopen, stopped,
+    Graph, Owned, Probe, Probed, Rows, Trip,
+};
 use crate::unwind::{ApplyUnwind, UnwindSource};
 
 /// Passes its input's rows through, passing a checkpoint before each, as a write operator does
@@ -650,4 +662,477 @@ fn eager_refuses_the_row_past_max_rows_before_measuring_it() {
         assert_eq!(got, (0, 0, 0));
         assert_eq!(profile.rows_for(SCAN), 4);
     });
+}
+
+// ---- Write part (V6a-2, V6a-3) -----------------------------------------------------------------
+
+const INJECTED: TraverseError = TraverseError::NotAPropertyValue("an injected create failure");
+
+/// A fresh database holding three nodes to reuse as relationship endpoints.
+fn write_db(tag: &str, limits: WriteLimits) -> (TemporaryCleanupAuthority, Owned, Vec<NodeId>) {
+    let (authority, owned) = fresh(tag, limits);
+    let db = owned.handle();
+    let ends = (0..3)
+        .map(|_| db.create_node(Vec::new(), PropMap::new()).expect("node"))
+        .collect();
+    (authority, owned, ends)
+}
+
+/// Row `i`: `Int(i)` in slot 0, and the endpoints `ends[i % len]`, `ends[(i + 1) % len]` in slots
+/// 1 and 2.
+fn rows(n: usize, ends: &[NodeId]) -> Vec<Vec<EvalCell>> {
+    let end = |i: usize| EvalCell::NodeRef(ends[i % ends.len()]);
+    (0..n)
+        .map(|i| vec![EvalCell::Value(Value::Int(i as i64)), end(i), end(i + 1)])
+        .collect()
+}
+
+fn key(i: usize) -> PropMap {
+    PropMap::from([(PropKeyId(0), Value::Int(i as i64))])
+}
+
+fn key_from(slot: usize) -> Vec<(PropKeyId, ProjectFn<'static>)> {
+    vec![(
+        PropKeyId(0),
+        Box::new(move |frame| Ok(frame.get(slot).clone())),
+    )]
+}
+
+/// `CREATE (:L {k: <slot 0>})`, bound into slot 3.
+fn one_node() -> Vec<CreateNodeSpec<'static>> {
+    vec![CreateNodeSpec {
+        slot: 3,
+        labels: vec![LabelId(1)],
+        props: key_from(0),
+    }]
+}
+
+/// `(<slot 1>)-[:R {k: <slot 0>}]->(<slot 2>)`.
+fn edge(edge_slot: Option<usize>) -> CreateEdgeSpec<'static> {
+    CreateEdgeSpec {
+        from_slot: 1,
+        to_slot: 2,
+        edge_slot,
+        rel_type: RelTypeId(1),
+        props: key_from(0),
+    }
+}
+
+/// The dispatch table's shapes; only 0 and 1 are batchable.
+fn shape(k: usize) -> (Vec<CreateNodeSpec<'static>>, Vec<CreateEdgeSpec<'static>>) {
+    let mut two = one_node();
+    two.push(CreateNodeSpec {
+        slot: 2,
+        labels: Vec::new(),
+        props: Vec::new(),
+    });
+    match k {
+        0 => (one_node(), Vec::new()),
+        1 => (Vec::new(), vec![edge(None), edge(None)]),
+        2 => (two, Vec::new()),
+        3 => (Vec::new(), vec![edge(Some(3))]),
+        4 => (Vec::new(), vec![edge(None), edge(Some(3))]),
+        5 => (one_node(), vec![edge(None)]),
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
+/// A context with a never-fired token and/or a far deadline attached, or neither.
+fn control(gov: &MemoryGovernor, token: bool, deadline: bool) -> ExecCtx<'_, NoProfile> {
+    let mut ctx = ExecCtx::new(&NoProfile, gov, Caps::default());
+    if token {
+        ctx = ctx.with_cancel(CancellationToken::new());
+    }
+    if deadline {
+        ctx = ctx.with_deadline(Deadline::after(Duration::from_secs(3600)));
+    }
+    ctx
+}
+
+type Created = (Vec<Vec<EvalCell>>, Result<(), TraverseError>, Rc<Probed>);
+
+/// Drives a `Create` over `rows`: each yielded row's four slots, the terminal, and the input's
+/// pulls.
+fn create_over<'t>(
+    write: &'t WriteTxn<'t>,
+    rows: Vec<Vec<EvalCell>>,
+    nodes: Vec<CreateNodeSpec<'t>>,
+    edges: Vec<CreateEdgeSpec<'t>>,
+    ctx: &ExecCtx<'_, NoProfile>,
+) -> Created {
+    let (probe, seen) = Probe::new(rows, Trip::Never);
+    let mut op = Create::new(OpId(1), Box::new(probe), nodes, edges, write);
+    let mut frame = Frame::new(4, 0);
+    let mut bound = Vec::new();
+    loop {
+        match op.next(&mut frame, ctx) {
+            Ok(true) => bound.push((0..4).map(|i| frame.get(i).clone()).collect()),
+            Ok(false) => return (bound, Ok(()), seen),
+            Err(error) => return (bound, Err(error), seen),
+        }
+    }
+}
+
+/// Each committed node's labels and properties, in id order.
+fn nodes_state(db: &Database) -> Vec<String> {
+    let node = |id| db.node(id).expect("read").expect("present");
+    node_ids(db)
+        .into_iter()
+        .map(|id| format!("{:?}", (node(id).labels, node(id).props)))
+        .collect()
+}
+
+/// Each committed relationship out of `ends` (endpoints, type, properties), sorted.
+fn edges_state(db: &Database, ends: &[NodeId]) -> Vec<String> {
+    let mut all: Vec<String> = ends
+        .iter()
+        .flat_map(|&n| db.out_neighbors(n).expect("out"))
+        .map(|(id, _, _)| {
+            let e = db.edge(id).expect("read").expect("present");
+            format!("{:?}", (e.src, e.dst, e.ty, e.props))
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn batched_create_matches_streaming_across_chunk_boundaries() {
+    // 4096 + 4096 + 808: two full chunks and a partial one.
+    const N: usize = 9000;
+    let gov = MemoryGovernor::new(1 << 30);
+    let mut runs = Vec::new();
+    for streaming in [false, true] {
+        let (authority, owned, ends) = write_db("create-parity", WriteLimits::default());
+        let write = owned.handle().begin_write().expect("write");
+        let ctx = control(&gov, streaming, false);
+        let (bound, end, seen) = create_over(&write, rows(N, &ends), one_node(), Vec::new(), &ctx);
+        end.expect("drive");
+        assert_eq!(seen.pulls.get(), N + 1);
+        write.commit().expect("commit");
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        let persisted: Vec<EvalCell> = node_ids(db)[ends.len()..]
+            .iter()
+            .map(|&id| EvalCell::NodeRef(id))
+            .collect();
+        let created: Vec<&EvalCell> = bound.iter().map(|row| &row[3]).collect();
+        assert!(
+            format!("{persisted:?}") == format!("{created:?}"),
+            "persisted in yielded order"
+        );
+        runs.push((format!("{bound:?}"), nodes_state(db)));
+    }
+    assert!(runs[0] == runs[1], "the same rows, ids and persisted state");
+    let want: Vec<String> = (0..N)
+        .map(|i| format!("{:?}", (vec![LabelId(1)], key(i))))
+        .collect();
+    assert!(runs[0].1[3..] == want[..], "each key once, in row order");
+}
+
+#[test]
+fn batched_edges_match_streaming() {
+    const N: usize = 9000;
+    let gov = MemoryGovernor::new(1 << 30);
+    let mut yielded = Vec::new();
+    for streaming in [false, true] {
+        let (authority, owned, ends) = write_db("create-edge-parity", WriteLimits::default());
+        let write = owned.handle().begin_write().expect("write");
+        let ctx = control(&gov, streaming, false);
+        let (bound, end, _) =
+            create_over(&write, rows(N, &ends), Vec::new(), vec![edge(None)], &ctx);
+        assert!(end.is_ok() && bound.len() == N, "{end:?}");
+        yielded.push(format!("{bound:?}"));
+        write.commit().expect("commit");
+        let owned = reopen(&authority, owned);
+        let mut want: Vec<String> = (0..N)
+            .map(|i| {
+                format!(
+                    "{:?}",
+                    (ends[i % 3], ends[(i + 1) % 3], RelTypeId(1), key(i))
+                )
+            })
+            .collect();
+        want.sort();
+        assert!(
+            edges_state(owned.handle(), &ends) == want,
+            "each relationship once, with its own row's key (streaming: {streaming})"
+        );
+    }
+    assert!(yielded[0] == yielded[1], "the same rows on both paths");
+}
+
+#[test]
+fn a_controlled_drive_or_an_unbatchable_shape_streams() {
+    assert_eq!(CHUNK_ROWS, 4096);
+    let (_authority, owned, ends) = write_db("create-dispatch", WriteLimits::default());
+    let gov = MemoryGovernor::new(1 << 30);
+    for k in 0..7 {
+        let (nodes, edges) = shape(k);
+        assert_eq!(shape_is_batchable(&nodes, &edges), k < 2, "shape {k}");
+        for (token, deadline) in [(false, false), (true, false), (false, true), (true, true)] {
+            let ctx = control(&gov, token, deadline);
+            // A batched first pull fills a whole chunk, or reaches the end of a shorter input.
+            for (n, batched_pulls) in [(5000, 4096), (10, 11)] {
+                let write = owned.handle().begin_write().expect("write");
+                let (probe, seen) = Probe::new(rows(n, &ends), Trip::Never);
+                let (nodes, edges) = shape(k);
+                let mut op = Create::new(OpId(1), Box::new(probe), nodes, edges, &write);
+                assert!(op.next(&mut Frame::new(4, 0), &ctx).expect("a row"));
+                let batched = k < 2 && !token && !deadline;
+                assert_eq!(
+                    seen.pulls.get(),
+                    if batched { batched_pulls } else { 1 },
+                    "shape {k}, token {token}, deadline {deadline}, {n} rows"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_chunk_is_charged_to_the_eager_frontier() {
+    use MemoryOwner::{EagerFrontier, Query};
+    let (authority, owned, ends) = write_db("create-chunk", WriteLimits::default());
+    // Every row has the same charge: its frame, and one `Int` property entry.
+    let mut frame = Frame::new(4, 0);
+    for (slot, cell) in rows(1, &ends).remove(0).into_iter().enumerate() {
+        frame.set_slot(slot, cell);
+    }
+    let per =
+        frame.measured_bytes().expect("measure") + size_of::<PropKeyId>() + size_of::<Value>();
+
+    let gov = MemoryGovernor::new(1 << 30);
+    let ctx = control(&gov, false, false);
+    let at_eval = Rc::new(RefCell::new(Vec::new()));
+    let (log, g) = (Rc::clone(&at_eval), gov.clone());
+    let logged: ProjectFn<'static> = Box::new(move |frame| {
+        let held = (g.in_use_by(Query), g.in_use_by(EagerFrontier));
+        log.borrow_mut().push(held);
+        Ok(frame.get(0).clone())
+    });
+    let mut nodes = one_node();
+    nodes[0].props = vec![(PropKeyId(0), logged)];
+    let write = owned.handle().begin_write().expect("write");
+    let (probe, seen) = Probe::new(rows(10, &ends), Trip::Never);
+    let mut op = Create::new(OpId(1), Box::new(probe), nodes, Vec::new(), &write);
+    for emitted in 1..=10 {
+        assert!(op.next(&mut frame, &ctx).expect("a row"));
+        let held = (gov.in_use_by(Query), gov.in_use_by(EagerFrontier));
+        assert_eq!(held, (0, per * (10 - emitted)), "released as emitted");
+    }
+    let charged: Vec<_> = (0..10).map(|k| (0, per * k)).collect();
+    assert_eq!(
+        *at_eval.borrow(),
+        charged,
+        "each row charged after it is evaluated"
+    );
+    assert!(seen.charged.borrow().iter().all(|&query| query == 0));
+    assert!(!op.next(&mut frame, &ctx).expect("the end"));
+    assert_eq!(gov.in_use(), 0);
+    drop(op);
+
+    let (probe, _) = Probe::new(rows(10, &ends), Trip::Never);
+    let mut op = Create::new(OpId(1), Box::new(probe), one_node(), Vec::new(), &write);
+    for _ in 0..3 {
+        assert!(op.next(&mut frame, &ctx).expect("a row"));
+    }
+    assert_eq!(gov.in_use_by(EagerFrontier), per * 7);
+    drop(op);
+    assert_eq!(gov.in_use(), 0, "dropped mid-chunk");
+    write.rollback();
+
+    // One byte short of the second row: refused before anything of the chunk is staged.
+    let tight = MemoryGovernor::new(2 * per - 1);
+    let ctx = control(&tight, false, false);
+    let write = owned.handle().begin_write().expect("write");
+    let (probe, seen) = Probe::new(rows(10, &ends), Trip::Never);
+    let mut op = Create::new(OpId(1), Box::new(probe), one_node(), Vec::new(), &write);
+    let refusal = refused_by(EagerFrontier, per, 2 * per - 1);
+    assert_err(&op.next(&mut frame, &ctx), &refusal);
+    assert!(!op.next(&mut frame, &ctx).expect("fused"));
+    assert_eq!((seen.pulls.get(), tight.in_use()), (2, 0));
+    drop(op);
+    write.commit().expect("not poisoned");
+    let owned = reopen(&authority, owned);
+    assert_eq!(
+        node_ids(owned.handle()),
+        ends,
+        "nothing of the chunk staged"
+    );
+}
+
+#[test]
+fn batched_errors_are_mapped_and_raised_before_ingest() {
+    let limits = WriteLimits {
+        max_write_mutations: 2,
+        ..WriteLimits::default()
+    };
+    let (_authority, owned, ends) = write_db("create-batched-too-large", limits);
+    let gov = MemoryGovernor::new(1 << 30);
+    let ctx = control(&gov, false, false);
+    // `Batch::create_node`, then `Batch::create_edge`.
+    for k in [0, 1] {
+        let write = owned.handle().begin_write().expect("write");
+        let (nodes, edges) = shape(k);
+        let (bound, end, _) = create_over(&write, rows(3, &ends), nodes, edges, &ctx);
+        assert!(bound.is_empty());
+        assert!(
+            matches!(&end, Err(TraverseError::WriteTooLarge(r)) if r.contains("mutations ")),
+            "{end:?}"
+        );
+        assert!(write.is_poisoned());
+    }
+    // An input that ends at a chunk boundary (here, at once) stages nothing, so a transaction
+    // poisoned elsewhere is not touched: the end is clean, as on the streaming path.
+    let write = owned.handle().begin_write().expect("write");
+    let labelled = write.create_node(vec![LabelId(1)], PropMap::new());
+    assert!(labelled.is_err() && write.is_poisoned());
+    let (bound, end, seen) = create_over(&write, Vec::new(), one_node(), Vec::new(), &ctx);
+    assert!(
+        bound.is_empty() && end.is_ok() && seen.pulls.get() == 1,
+        "{end:?}"
+    );
+    drop(write);
+
+    let (authority, owned, ends) = write_db("create-batched-refused", WriteLimits::default());
+    // A batched relationship whose endpoint slot holds no node, on row 2 of the chunk.
+    let write = owned.handle().begin_write().expect("write");
+    let mut bad = rows(3, &ends);
+    bad[1][1] = EvalCell::Value(Value::Int(1));
+    let (probe, seen) = Probe::new(bad, Trip::Never);
+    let mut op = Create::new(
+        OpId(1),
+        Box::new(probe),
+        Vec::new(),
+        vec![edge(None)],
+        &write,
+    );
+    let mut frame = Frame::new(4, 0);
+    assert_err(&op.next(&mut frame, &ctx), &TraverseError::SlotNotNode(1));
+    assert!(!op.next(&mut frame, &ctx).expect("fused"));
+    assert_eq!((seen.pulls.get(), gov.in_use()), (2, 0));
+    drop(op);
+    assert!(!write.is_poisoned());
+    write.commit().expect("commit");
+    assert!(
+        edges_state(owned.handle(), &ends).is_empty(),
+        "row 1 was evaluated, never staged"
+    );
+
+    let write = owned.handle().begin_write().expect("write");
+    let evaluated = Rc::new(Cell::new(0));
+    let (count, w) = (Rc::clone(&evaluated), &write);
+    // Row 4100 (the fourth of chunk 2) stores a node. Interning is refused (`BulkIngestActive`)
+    // while an `ingest` is active, so every evaluation happens outside one.
+    let refuse: ProjectFn<'_> = Box::new(move |frame| {
+        w.intern_label("Evaluated").expect("outside ingest");
+        count.set(count.get() + 1);
+        let i = if count.get() == 4100 { 1 } else { 0 };
+        Ok(frame.get(i).clone())
+    });
+    let nodes = vec![CreateNodeSpec {
+        slot: 3,
+        labels: vec![LabelId(1)],
+        props: vec![(PropKeyId(0), refuse)],
+    }];
+    let ctx = control(&gov, false, false);
+    let (bound, end, _) = create_over(&write, rows(4200, &ends), nodes, Vec::new(), &ctx);
+    assert_eq!((bound.len(), evaluated.get()), (4096, 4100));
+    assert_err(&end, &TraverseError::NotAPropertyValue("a node"));
+    assert!(!write.is_poisoned());
+    write.commit().expect("the staged prefix commits");
+    let owned = reopen(&authority, owned);
+    assert_eq!(
+        node_ids(owned.handle()).len(),
+        ends.len() + 4096,
+        "chunk 2 was never ingested"
+    );
+}
+
+/// Arms the countdown at `after` and drives a single-node `Create` over `n` rows twice on one
+/// database, rolled back and then committed: each drive yields `yielded` rows, then fails with a
+/// `TypeError` after staging row `after + 1`, which only the commit makes durable.
+fn injected(tag: &str, streaming: bool, n: usize, after: usize, yielded: usize) {
+    let _reset = ResetGuard::new();
+    let (authority, mut owned, ends) = write_db(tag, WriteLimits::default());
+    let gov = MemoryGovernor::new(1 << 30);
+    let ctx = control(&gov, streaming, false);
+    for commit in [false, true] {
+        set_create_failure_after_successes(Some(after));
+        let write = owned.handle().begin_write().expect("write");
+        let (bound, end, _) = create_over(&write, rows(n, &ends), one_node(), Vec::new(), &ctx);
+        assert_eq!(bound.len(), yielded, "{tag}: after {after}");
+        assert_err(&end, &INJECTED);
+        assert_eq!(end.map_err(|e| e.code()), Err(ErrorCode::TypeError));
+        assert!(!write.is_poisoned());
+        if commit {
+            write.commit().expect("commit");
+        } else {
+            write.rollback();
+        }
+        owned = reopen(&authority, owned);
+        let staged = if commit { after + 1 } else { 0 };
+        assert_eq!(node_ids(owned.handle()).len(), ends.len() + staged, "{tag}");
+    }
+}
+
+#[test]
+fn an_injected_failure_streams_after_staging() {
+    for after in 0..3 {
+        injected(&format!("create-inject-{after}"), true, 3, after, after);
+    }
+    injected("create-inject-batched", false, 3, 1, 0);
+}
+
+#[test]
+fn an_injected_failure_crosses_the_chunk_boundary() {
+    // Row 4096 is the last of chunk 1, so nothing is yielded; row 4097 is the first of chunk 2.
+    injected("create-inject-4096", false, 4100, 4095, 0);
+    injected("create-inject-4097", false, 4100, 4096, 4096);
+}
+
+#[test]
+fn the_failure_countdown_is_per_thread_sticky_and_reset() {
+    let _reset = ResetGuard::new();
+    set_create_failure_after_successes(Some(2));
+    let due: Vec<bool> = (0..4).map(|_| create_failure_due()).collect();
+    assert_eq!(due, [false, false, true, true], "sticky once due");
+    set_create_failure_after_successes(None);
+    assert!(!create_failure_due());
+    {
+        let _guard = ResetGuard::new();
+        set_create_failure_after_successes(Some(0));
+    }
+    assert!(!create_failure_due(), "a dropped guard disarms");
+    let unwound = catch_unwind(|| {
+        let _guard = ResetGuard::new();
+        set_create_failure_after_successes(Some(0));
+        panic!("armed");
+    });
+    assert_panicked_with(unwound, "armed");
+    assert!(!create_failure_due(), "disarmed during the unwind");
+
+    let (authority, owned, ends) = write_db("create-inject-shared", WriteLimits::default());
+    let gov = MemoryGovernor::new(1 << 30);
+    let ctx = control(&gov, true, false);
+    let write = owned.handle().begin_write().expect("write");
+    // Counted across operators: the consumer's statement sequence builds one `Create` per item.
+    set_create_failure_after_successes(Some(1));
+    let (first, end, _) = create_over(&write, rows(1, &ends), one_node(), Vec::new(), &ctx);
+    assert!(first.len() == 1 && end.is_ok(), "{end:?}");
+    let (second, end, _) = create_over(&write, rows(1, &ends), one_node(), Vec::new(), &ctx);
+    assert!(second.is_empty());
+    assert_err(&end, &INJECTED);
+    // A row creating two nodes and a relationship counts once: all three staged, then one failure.
+    set_create_failure_after_successes(Some(0));
+    let (bound, end, seen) =
+        create_over(&write, rows(2, &ends), shape(2).0, vec![edge(None)], &ctx);
+    assert!(bound.is_empty() && seen.pulls.get() == 1);
+    assert_err(&end, &INJECTED);
+    write.commit().expect("commit");
+    let owned = reopen(&authority, owned);
+    let db = owned.handle();
+    assert_eq!(node_ids(db).len(), ends.len() + 2 + 2);
+    assert_eq!(edges_state(db, &ends).len(), 1);
 }

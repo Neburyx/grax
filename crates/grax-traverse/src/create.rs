@@ -1,15 +1,21 @@
 //! `CREATE`: stages each input row's new nodes, then its new relationships, through the statement's
 //! write transaction, and yields the row with the created entities bound.
 
-use grax_core::{LabelId, PropKeyId, PropMap, RelTypeId, Value};
+use std::collections::VecDeque;
+
+use grax_core::resultcell::prop_map_extra_bytes;
+use grax_core::{LabelId, MemoryOwner, NodeId, PropKeyId, PropMap, RelTypeId, Reservation, Value};
 use grax_storage::WriteTxn;
 
 use crate::cell::EvalCell;
 use crate::error::{map_write_error, TraverseError};
 use crate::exec::{ExecCtx, OpId, Operator};
-use crate::frame::Frame;
+use crate::frame::{Frame, FrameSnapshot};
 use crate::pipe::ProjectFn;
 use crate::profile::ProfileSink;
+
+/// The rows the batched path evaluates and then stages in one `WriteTxn::ingest`.
+pub(crate) const CHUNK_ROWS: usize = 4096;
 
 /// One node a `CREATE` pattern introduces. A node the pattern reuses (already bound) has no spec:
 /// it appears only as an edge endpoint slot.
@@ -32,6 +38,37 @@ pub struct CreateEdgeSpec<'t> {
     pub props: Vec<(PropKeyId, ProjectFn<'t>)>,
 }
 
+/// Whether a chunk of rows may be evaluated before any of it is staged: exactly one new node, or
+/// only unnamed relationships between already-bound nodes (the two bulk-loading shapes).
+///
+/// A property expression reaches the store only through point reads keyed by an entity already in
+/// the row's own frame (property access, label tests, `labels`, `keys`, `properties`); it has no
+/// pattern, subquery, scan or adjacency form. With one new node, no earlier row's node is ever
+/// bound into a later row; with unnamed relationships only, no created entity is bound at all, and
+/// a relationship changes no node's labels or properties. So no expression can observe an earlier
+/// row of the same chunk, and the two paths cannot diverge. Every other shape streams: several new
+/// nodes, a named relationship, nodes mixed with relationships, and a pattern that creates nothing.
+/// An expression form that reads the store by pattern would reopen this rule.
+pub(crate) fn shape_is_batchable(
+    nodes: &[CreateNodeSpec<'_>],
+    edges: &[CreateEdgeSpec<'_>],
+) -> bool {
+    (nodes.len() == 1 && edges.is_empty())
+        || (nodes.is_empty() && !edges.is_empty() && edges.iter().all(|e| e.edge_slot.is_none()))
+}
+
+/// One spec's evaluated write: the endpoints (relationships only) and the properties.
+type Write = (Option<(NodeId, NodeId)>, PropMap);
+
+/// One evaluated row of a chunk: its frame, its charge, and its writes; `node` is the node created
+/// for it.
+struct Buffered {
+    snapshot: FrameSnapshot,
+    bytes: usize,
+    writes: Vec<Write>,
+    node: Option<NodeId>,
+}
+
 /// Creates, for each input row, every node spec in written order and then every edge spec in
 /// written order, and yields the row with the input's slots intact.
 ///
@@ -39,8 +76,14 @@ pub struct CreateEdgeSpec<'t> {
 /// spec's expression sees an earlier node. A property cell must be a storable value: an unbound
 /// slot, a node, a relationship or a path (also inside a list or map) is `NotAPropertyValue`,
 /// raised before storage is called, so it does not poison the write transaction; whatever the row
-/// already staged stays staged, and the caller must not commit after an error. Storage errors go
+/// already staged stays staged (on the batched path, the failing chunk is staged not at all), and
+/// the caller must not commit after an error. Storage errors go
 /// through [`map_write_error`]; an edge endpoint slot that holds no node is `SlotNotNode`.
+///
+/// When the shape is one of the two bulk-loading shapes and the context has neither a cancellation
+/// token nor a deadline, rows are taken [`CHUNK_ROWS`] at a time: the whole chunk is evaluated,
+/// held under `EagerFrontier`, staged in one `WriteTxn::ingest`, then yielded row by row. Otherwise
+/// each row is staged as it is pulled.
 ///
 /// After an error, or at the end of its input, the input is dropped and every later `next` is
 /// `Ok(false)` without a pull.
@@ -50,6 +93,11 @@ pub struct Create<'t, P> {
     nodes: Vec<CreateNodeSpec<'t>>,
     edges: Vec<CreateEdgeSpec<'t>>,
     write: &'t WriteTxn<'t>,
+    batchable: bool,
+    /// The path chosen on the first pull; a context lasts one drive.
+    batched: Option<bool>,
+    chunk: VecDeque<Buffered>,
+    reservation: Option<Reservation>,
 }
 
 impl<'t, P> Create<'t, P> {
@@ -64,9 +112,13 @@ impl<'t, P> Create<'t, P> {
         Self {
             id,
             input: Some(input),
+            batchable: shape_is_batchable(&nodes, &edges),
             nodes,
             edges,
             write,
+            batched: None,
+            chunk: VecDeque::new(),
+            reservation: None,
         }
     }
 
@@ -94,6 +146,151 @@ impl<'t, P> Create<'t, P> {
         }
         Ok(())
     }
+
+    /// The writes of one row of a batchable shape, evaluated on its frame.
+    fn evaluate(&self, frame: &Frame) -> Result<Vec<Write>, TraverseError> {
+        if let [node] = self.nodes.as_slice() {
+            return Ok(vec![(None, props(&node.props, frame)?)]);
+        }
+        self.edges
+            .iter()
+            .map(|spec| {
+                let ends = (frame.node_at(spec.from_slot)?, frame.node_at(spec.to_slot)?);
+                Ok((Some(ends), props(&spec.props, frame)?))
+            })
+            .collect()
+    }
+
+    /// Pulls and evaluates up to [`CHUNK_ROWS`] rows, charging each before it is kept. Stops at the
+    /// chunk size without pulling further, so an input with more rows is not pulled past it.
+    fn fill_chunk(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError>
+    where
+        P: ProfileSink,
+    {
+        let mut reservation = ctx.governor.try_reserve(MemoryOwner::EagerFrontier, 0)?;
+        while self.chunk.len() < CHUNK_ROWS {
+            let Some(input) = self.input.as_mut() else {
+                break;
+            };
+            if !input.next(frame, ctx)? {
+                self.input = None;
+                break;
+            }
+            let writes = self.evaluate(frame)?;
+            let bytes = writes
+                .iter()
+                .fold(frame.measured_bytes()?, |total, (_, props)| {
+                    total.saturating_add(prop_map_extra_bytes(props))
+                });
+            reservation.try_grow(bytes)?;
+            self.chunk.push_back(Buffered {
+                snapshot: frame.snapshot(),
+                bytes,
+                writes,
+                node: None,
+            });
+        }
+        self.reservation = Some(reservation);
+        Ok(())
+    }
+
+    /// Stages the whole chunk in one `ingest`. No property is evaluated in here: a read of this
+    /// transaction would be refused while the ingest is active.
+    fn write_chunk(&mut self) -> Result<(), TraverseError> {
+        let (nodes, edges) = (&self.nodes, &self.edges);
+        let chunk = &mut self.chunk;
+        // The closure's error type is `StorageError`, so an injected failure is carried out.
+        let mut carried = None;
+        self.write
+            .ingest(|batch| {
+                for row in chunk.iter_mut() {
+                    for (i, (ends, props)) in row.writes.drain(..).enumerate() {
+                        match ends {
+                            None => {
+                                let labels = nodes[0].labels.clone();
+                                row.node = Some(batch.create_node(labels, props)?);
+                            }
+                            Some((from, to)) => {
+                                batch.create_edge(from, to, edges[i].rel_type, props)?;
+                            }
+                        }
+                    }
+                    if injected_failure() {
+                        carried = Some(INJECTED);
+                        break;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(map_write_error)?;
+        carried.map_or(Ok(()), Err)
+    }
+
+    fn next_streaming(
+        &mut self,
+        frame: &mut Frame,
+        ctx: &ExecCtx<'_, P>,
+    ) -> Result<bool, TraverseError>
+    where
+        P: ProfileSink,
+    {
+        let Some(input) = self.input.as_mut() else {
+            return Ok(false);
+        };
+        if !input.next(frame, ctx)? {
+            return Ok(false);
+        }
+        self.stage_row(frame)?;
+        if injected_failure() {
+            return Err(INJECTED);
+        }
+        Ok(true)
+    }
+
+    fn next_batched(
+        &mut self,
+        frame: &mut Frame,
+        ctx: &ExecCtx<'_, P>,
+    ) -> Result<bool, TraverseError>
+    where
+        P: ProfileSink,
+    {
+        if self.chunk.is_empty() && self.input.is_some() {
+            self.fill_chunk(frame, ctx)?;
+            // An input that ends at a chunk boundary leaves nothing to stage.
+            if !self.chunk.is_empty() {
+                self.write_chunk()?;
+            }
+        }
+        let Some(row) = self.chunk.pop_front() else {
+            return Ok(false);
+        };
+        frame.restore(row.snapshot);
+        if let Some(id) = row.node {
+            frame.set_slot(self.nodes[0].slot, EvalCell::NodeRef(id));
+        }
+        if let Some(reservation) = self.reservation.as_mut() {
+            reservation.shrink(row.bytes);
+        }
+        if self.chunk.is_empty() {
+            self.reservation = None;
+        }
+        Ok(true)
+    }
+}
+
+/// Raised after a row is staged when `control_test` armed a create failure.
+const INJECTED: TraverseError = TraverseError::NotAPropertyValue("an injected create failure");
+
+#[cfg(any(test, feature = "control-test"))]
+fn injected_failure() -> bool {
+    crate::control_test::create_failure_due()
+}
+
+/// Without the seam no create fails by injection.
+#[cfg(not(any(test, feature = "control-test")))]
+const fn injected_failure() -> bool {
+    false
 }
 
 /// Converts a cell to a storable value. `Null` passes through: storage drops null entries.
@@ -126,26 +323,22 @@ fn props(specs: &[(PropKeyId, ProjectFn<'_>)], frame: &Frame) -> Result<PropMap,
 
 impl<P: ProfileSink> Operator<P> for Create<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
-        let Some(input) = self.input.as_mut() else {
-            return Ok(false);
+        let batched = *self
+            .batched
+            .get_or_insert(self.batchable && !ctx.is_controlled());
+        let step = if batched {
+            self.next_batched(frame, ctx)
+        } else {
+            self.next_streaming(frame, ctx)
         };
-        let staged = input
-            .next(frame, ctx)
-            .and_then(|more| more.then(|| self.stage_row(frame)).transpose());
-        match staged {
-            Ok(Some(())) => {
-                ctx.profile().record_row(self.id);
-                Ok(true)
-            }
-            Ok(None) => {
-                self.input = None;
-                Ok(false)
-            }
-            Err(e) => {
-                self.input = None;
-                Err(e)
-            }
+        if let Ok(true) = step {
+            ctx.profile().record_row(self.id);
+        } else {
+            self.input = None;
+            self.chunk.clear();
+            self.reservation = None;
         }
+        step
     }
 }
 
@@ -154,12 +347,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use grax_core::{
-        EdgeId, LabelId, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId, Value,
+        CancellationToken, EdgeId, LabelId, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId,
+        Value,
     };
     use grax_storage::{Database, StorageError, WriteLimits, WriteTxn};
-    use grax_testkit::{
-        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
-    };
 
     use super::{property_value, Create, CreateEdgeSpec, CreateNodeSpec};
     use crate::cell::EvalCell;
@@ -167,29 +358,12 @@ mod tests {
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
     use crate::pipe::ProjectFn;
-    use crate::profile::{CollectProfile, NoProfile};
-    use crate::scan::AllNodesScan;
-    use crate::test_ops::{assert_err, Probe, Trip};
+    use crate::profile::CollectProfile;
+    use crate::test_ops::{assert_err, fresh, node_ids, reopen, Probe, Trip};
 
-    type Owned = OwnedTemporaryDatabase<Database>;
     type Ctx<'a> = ExecCtx<'a, CollectProfile>;
 
     const OP: OpId = OpId(1);
-
-    fn fresh(tag: &str, limits: WriteLimits) -> (TemporaryCleanupAuthority, Owned) {
-        let target = TemporaryDatabaseTarget::reserve(tag).expect("reserve");
-        let authority = TemporaryCleanupAuthority::new(target);
-        let owned =
-            OwnedTemporaryDatabase::create(&authority, |p| Database::create_with_limits(p, limits))
-                .expect("create the database");
-        (authority, owned)
-    }
-
-    /// Closes the handle and opens the same files again, so reads see only what is durable.
-    fn reopen(authority: &TemporaryCleanupAuthority, owned: Owned) -> Owned {
-        drop(owned);
-        OwnedTemporaryDatabase::create(authority, |p| Database::open(p)).expect("reopen")
-    }
 
     /// Every yielded row's first `width` slots, then the terminal (`Ok` at the end of input).
     fn drive(
@@ -259,20 +433,6 @@ mod tests {
     fn edge_of(cell: &EvalCell) -> EdgeId {
         cell.as_edge()
             .unwrap_or_else(|| panic!("not an edge: {cell:?}"))
-    }
-
-    /// Every committed node, through a counted scan over a snapshot.
-    fn node_ids(db: &Database) -> Vec<NodeId> {
-        let snapshot = db.snapshot_read().expect("snapshot");
-        let gov = MemoryGovernor::new(1 << 20);
-        let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
-        let mut scan = AllNodesScan::new(OpId(0), &snapshot, 0);
-        let mut frame = Frame::new(1, 0);
-        let mut ids = Vec::new();
-        while scan.next(&mut frame, &ctx).expect("scan") {
-            ids.push(frame.node_at(0).expect("a node"));
-        }
-        ids
     }
 
     /// A committed node's labels and properties (`Debug`: `Value` has no `PartialEq`).
@@ -534,7 +694,9 @@ mod tests {
         let [n0, n1] = [0, 1].map(|_| db.create_node(Vec::new(), PropMap::new()).expect("node"));
         let gov = MemoryGovernor::new(1 << 20);
         let profile = CollectProfile::new(2);
-        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        // A never-fired token keeps the streaming path (the batched one is `control_tests`').
+        let ctx =
+            ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(CancellationToken::new());
         // A labelled node costs four mutations (`commit_truth.rs:338-405`). The edge's cost is
         // storage's own (`db.rs` `batch_apply_create_edge`) and only the mapping matters here, so
         // its leg matches the reason's prefix.
@@ -606,24 +768,32 @@ mod tests {
         let (authority, owned) = fresh("create-input", WriteLimits::default());
         let gov = MemoryGovernor::new(1 << 20);
         let profile = CollectProfile::new(2);
-        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
-        let write = owned.handle().begin_write().expect("write");
-        let (probe, seen) = Probe::new(vec![Vec::new(), Vec::new()], Trip::Fail(2));
-        let mut op = Create::new(
-            OP,
-            Box::new(probe),
-            vec![node_spec(0, Vec::new())],
-            Vec::new(),
-            &write,
-        );
         let mut frame = Frame::new(1, 0);
-        let (rows, end) = drive(&mut op, &ctx, &mut frame, 1);
-        assert_eq!(rows.len(), 1);
-        assert_err(&end, &TraverseError::Dangling("test"));
-        assert!(!op.next(&mut frame, &ctx).expect("fused"));
-        assert_eq!(seen.pulls.get(), 2, "not pulled again");
-        drop(op);
-        write.rollback();
+        // Batched (no token): the error ends the fill, so row 1 is never yielded. Streaming (a
+        // never-fired token): row 1 is yielded first.
+        for (token, yielded) in [(None, 0), (Some(CancellationToken::new()), 1)] {
+            let mut ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            if let Some(token) = token {
+                ctx = ctx.with_cancel(token);
+            }
+            let write = owned.handle().begin_write().expect("write");
+            let (probe, seen) = Probe::new(vec![Vec::new(), Vec::new()], Trip::Fail(2));
+            let mut op = Create::new(
+                OP,
+                Box::new(probe),
+                vec![node_spec(0, Vec::new())],
+                Vec::new(),
+                &write,
+            );
+            let (rows, end) = drive(&mut op, &ctx, &mut frame, 1);
+            assert_eq!(rows.len(), yielded);
+            assert_err(&end, &TraverseError::Dangling("test"));
+            assert!(!op.next(&mut frame, &ctx).expect("fused"));
+            assert_eq!(seen.pulls.get(), 2, "not pulled again");
+            assert_eq!(gov.in_use(), 0);
+            drop(op);
+            write.rollback();
+        }
 
         let capped = ExecCtx::new(
             &profile,

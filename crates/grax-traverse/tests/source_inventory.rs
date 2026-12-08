@@ -1403,14 +1403,15 @@ fn seam_exempt_files(lib: &syn::File) -> BTreeSet<String> {
     test_modules.chain(["control_test.rs".to_owned()]).collect()
 }
 
-/// Whether `exec.rs` defines exactly two `deadline_forced` fns: one under the gate, and a `const
-/// fn` under `not` the gate whose body is the literal `false`.
-fn forced_stub_holds(exec: &syn::File) -> bool {
-    let fns: Vec<&syn::ItemFn> = exec
+/// Whether `file` defines exactly two `name` fns: one under the gate, and a `const fn` under `not`
+/// the gate whose body is the literal `false` (`exec.rs`'s `deadline_forced`, `create.rs`'s
+/// `injected_failure`).
+fn stub_pair_holds(file: &syn::File, name: &str) -> bool {
+    let fns: Vec<&syn::ItemFn> = file
         .items
         .iter()
         .filter_map(|item| match item {
-            syn::Item::Fn(f) if f.sig.ident == "deadline_forced" => Some(f),
+            syn::Item::Fn(f) if f.sig.ident == name => Some(f),
             _ => None,
         })
         .collect();
@@ -1453,10 +1454,11 @@ fn control_seam_compiles_away_without_the_gate() {
         paths.ungated
     );
     assert!(
-        paths.gated >= 2,
-        "expected the hook call and the forced read"
+        paths.gated >= 3,
+        "expected the hook call, the forced read and the create-failure read"
     );
-    assert!(forced_stub_holds(&parse_src("exec.rs")));
+    assert!(stub_pair_holds(&parse_src("exec.rs"), "deadline_forced"));
+    assert!(stub_pair_holds(&parse_src("create.rs"), "injected_failure"));
 }
 
 #[test]
@@ -1489,18 +1491,24 @@ fn control_seam_self_test() {
     );
     assert_eq!(paths.gated, 3);
 
-    let stub = |body: &str| {
+    let stub = |name: &str, body: &str| {
         let text = format!(
-            "#[cfg({CURSOR_GATE})]\nfn deadline_forced() -> bool {{ forced() }}\n\
-             #[cfg(not({CURSOR_GATE}))]\nconst fn deadline_forced() -> bool {{ {body} }}\n"
+            "#[cfg({CURSOR_GATE})]\nfn {name}() -> bool {{ due() }}\n\
+             #[cfg(not({CURSOR_GATE}))]\nconst fn {name}() -> bool {{ {body} }}\n"
         );
         syn::parse_file(&text).expect("stub parses")
     };
-    assert!(forced_stub_holds(&stub("false")));
-    assert!(!forced_stub_holds(&stub("true")));
-    let mut one = stub("false");
-    one.items.pop();
-    assert!(!forced_stub_holds(&one));
+    for name in ["deadline_forced", "injected_failure"] {
+        assert!(stub_pair_holds(&stub(name, "false"), name));
+        assert!(!stub_pair_holds(&stub(name, "true"), name));
+        let mut one = stub(name, "false");
+        one.items.pop();
+        assert!(!stub_pair_holds(&one, name));
+    }
+    assert!(!stub_pair_holds(
+        &stub("deadline_forced", "false"),
+        "injected_failure"
+    ));
 }
 
 // ---- Preflight pin (V2 division 1-ii, B2) ------------------------------------------------------

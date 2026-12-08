@@ -9,7 +9,7 @@ use grax_core::{
     CancellationToken, DatabaseId, Deadline, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap,
     RelTypeId, Reservation, ResourceLimit, Value,
 };
-use grax_storage::{Database, SnapshotRead};
+use grax_storage::{Database, SnapshotRead, WriteLimits};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::StoreProductTopology;
 
@@ -18,7 +18,8 @@ use crate::error::TraverseError;
 use crate::exec::{Caps, ExecCtx, OpId, Operator};
 use crate::frame::Frame;
 use crate::pipe::ProjectFn;
-use crate::profile::ProfileSink;
+use crate::profile::{NoProfile, ProfileSink};
+use crate::scan::AllNodesScan;
 
 /// What a [`Rows`] source saw, shared with the test after the source is boxed.
 #[derive(Default)]
@@ -305,4 +306,36 @@ pub(crate) fn over_graph(name: &str, n: usize, body: impl FnOnce(&Graph)) {
         db: db.database_id(),
         nodes,
     });
+}
+
+pub(crate) type Owned = OwnedTemporaryDatabase<Database>;
+
+/// A fresh persisted database under `limits`, and the authority that removes it.
+pub(crate) fn fresh(tag: &str, limits: WriteLimits) -> (TemporaryCleanupAuthority, Owned) {
+    let target = TemporaryDatabaseTarget::reserve(tag).expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned =
+        OwnedTemporaryDatabase::create(&authority, |p| Database::create_with_limits(p, limits))
+            .expect("create the database");
+    (authority, owned)
+}
+
+/// Closes the handle and opens the same files again, so reads see only what is durable.
+pub(crate) fn reopen(authority: &TemporaryCleanupAuthority, owned: Owned) -> Owned {
+    drop(owned);
+    OwnedTemporaryDatabase::create(authority, |p| Database::open(p)).expect("reopen")
+}
+
+/// Every committed node, through a counted scan over a snapshot.
+pub(crate) fn node_ids(db: &Database) -> Vec<NodeId> {
+    let snapshot = db.snapshot_read().expect("snapshot");
+    let gov = MemoryGovernor::new(1 << 20);
+    let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+    let mut scan = AllNodesScan::new(OpId(0), &snapshot, 0);
+    let mut frame = Frame::new(1, 0);
+    let mut ids = Vec::new();
+    while scan.next(&mut frame, &ctx).expect("scan") {
+        ids.push(frame.node_at(0).expect("a node"));
+    }
+    ids
 }

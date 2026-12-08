@@ -1,7 +1,10 @@
-//! Criterion 1-i, piece 1-i-a (story W5-8, split E7): every consumer call shape, member use and
-//! implied bound of the buffered and failure surface: `ConsumerOutcome`, `ConsumerFailure`,
-//! `ConsumerError`, `consume_json_response`, `consume_json_failure` and `consume_proto_failure`.
-//! The read and terminal surface (1-i-b) is listed in `PENDING_1_I_B` until it is mirrored.
+//! Criterion 1-i (story W5-8, split E7 into 1-i-a and 1-i-b): every consumer call shape, member
+//! use and implied bound of the §1g items. 1-i-a is the buffered and failure surface
+//! (`ConsumerOutcome`, `ConsumerFailure`, `ConsumerError`, `consume_json_response`,
+//! `consume_json_failure`, `consume_proto_failure`); 1-i-b is the terminal and read-stream surface
+//! (`ConsumerTerminal`, `TerminalFoldOutcome`, `ReadOutcome`, `ReadStreamViolation`,
+//! `fold_terminal_envelope`, `consume_proto_terminal`, `consume_json_ndjson_read`,
+//! `consume_proto_run`).
 //!
 //! Each block cites the grax-cli or grax-server line it mirrors, with `elapsed`, URLs and other
 //! consumer-local types dropped. A missing member, field, variant, derive or signature is a compile
@@ -13,11 +16,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use grax_core::ErrorCode;
-use grax_wire::proto;
+use grax_wire::proto::{self, row_batch::Body as Frame};
 use grax_wire::{
     to_json, WireCell, WireErrorCode, WireErrorResponse, WireExecutionMode, WireIndexJobState,
-    WirePlanDocument, WirePlanNode, WirePlanProfile, WireResponse, WireResponseBody, WireStats,
-    WireVersion, WIRE_VERSION,
+    WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WirePlanDocument, WirePlanNode,
+    WirePlanProfile, WireResponse, WireResponseBody, WireStats, WireTerminalBody,
+    WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion, WIRE_VERSION,
 };
 use prost::bytes::Bytes;
 use prost::Message;
@@ -62,6 +66,64 @@ fn rows_body(rows_returned: u64) -> WireResponseBody {
 
 fn json<T: serde::Serialize>(value: &T) -> Vec<u8> {
     to_json(value).expect("encode").into_bytes()
+}
+
+fn envelope(body: WireTerminalBody) -> WireTerminalEnvelope {
+    WireTerminalEnvelope {
+        format_version: WireVersion::CURRENT,
+        handle: None,
+        effective_deadline: None,
+        body,
+    }
+}
+
+fn clean(rows_returned: u64) -> WireTerminalBody {
+    WireTerminalBody::Clean {
+        stats: WireTerminalStats { rows_returned },
+    }
+}
+
+/// `phase6_gate.rs:3808-3830`.
+fn ndjson_header(columns: &[&str]) -> WireNdjsonRecord {
+    WireNdjsonRecord::Header(WireNdjsonHeader {
+        format_version: WireVersion::CURRENT,
+        columns: columns.iter().map(|s| s.to_string()).collect(),
+    })
+}
+
+fn ndjson_terminal(rows_returned: u64) -> WireNdjsonRecord {
+    WireNdjsonRecord::Terminal(envelope(clean(rows_returned)))
+}
+
+fn ndjson_row(values: Vec<WireCell>) -> WireNdjsonRecord {
+    WireNdjsonRecord::Row(WireNdjsonRow { values })
+}
+
+/// A protobuf read stream for one `Int` column, through encode and decode as `decode_all` yields it.
+fn proto_read(values: &[i64]) -> Vec<proto::RowBatch> {
+    let frame = |body| proto::RowBatch {
+        format_version: WIRE_VERSION.0,
+        handle: None,
+        body: Some(body),
+    };
+    let rows = values
+        .iter()
+        .map(|v| proto::Row {
+            values: vec![proto::wire_cell_to_value(&WireCell::Int(*v))],
+        })
+        .collect();
+    [
+        frame(Frame::Header(proto::RunHeader {
+            columns: vec!["n".to_string()],
+        })),
+        frame(Frame::Rows(proto::Rows { rows })),
+        frame(Frame::Terminal(proto::wire_terminal_envelope_to_proto(
+            &envelope(clean(values.len() as u64)),
+        ))),
+    ]
+    .iter()
+    .map(|batch| proto::RowBatch::decode(batch.encode_to_vec().as_slice()).expect("decode"))
+    .collect()
 }
 
 /// `grpc.rs:197-214`: the `tonic::Status` details payload of `status_for` (as the W4 mirror).
@@ -240,34 +302,115 @@ fn route_failure(failure: grax_wire::ConsumerFailure, a: &Admission) -> FailureR
     }
 }
 
-/// `remote_backend.rs:1780-1798`, without the `TerminalReason`, `StatusBodyMismatch` and
-/// `Redirect` variants (the terminal half is 1-i-b's).
+/// `remote_backend.rs:1780-1803`.
 #[derive(Debug, PartialEq)]
 enum ResponseClassification {
     Success(grax_wire::ConsumerOutcome),
     ServerFailure(grax_wire::ConsumerFailure),
+    TerminalReason(grax_wire::ConsumerTerminal),
+    StatusBodyMismatch { status: u16 },
     Malformed(String),
+    Redirect { status: u16 },
 }
 
-/// `remote_backend.rs:1833-1838` and `:1855-1861`: the buffered arms of `classify_response`; every
-/// fallback is reduced to `Malformed`.
-fn classify_buffered(status: u16, body: &[u8]) -> ResponseClassification {
+/// `remote_backend.rs:1810-1812`.
+fn decode_error_response(body: &[u8]) -> Result<WireErrorResponse, String> {
+    grax_wire::decode_error_response(body).map_err(|error| error.to_string())
+}
+
+/// `remote_backend.rs:1817-1823`.
+fn decode_terminal_response(body: &[u8]) -> Result<grax_wire::TerminalFoldOutcome, String> {
+    grax_wire::decode_terminal_envelope(body)
+        .map_err(|error| error.to_string())
+        .and_then(|terminal| {
+            grax_wire::fold_terminal_envelope(terminal).map_err(|error| error.to_string())
+        })
+}
+
+/// `remote_backend.rs:1826-1883`.
+fn classify_response(status: u16, body: &[u8]) -> ResponseClassification {
+    if (300..400).contains(&status) {
+        return ResponseClassification::Redirect { status };
+    }
     if (200..300).contains(&status) {
         match grax_wire::decode_response(body) {
             Ok(response) => match grax_wire::consume_json_response(response) {
                 Ok(outcome) => ResponseClassification::Success(outcome),
                 Err(error) => ResponseClassification::Malformed(error.to_string()),
             },
-            Err(error) => ResponseClassification::Malformed(error.to_string()),
+            Err(decode_error) => match decode_error_response(body) {
+                Ok(error_response) => match grax_wire::consume_json_failure(error_response) {
+                    Ok(_) => ResponseClassification::StatusBodyMismatch { status },
+                    Err(_) => ResponseClassification::Malformed(decode_error.to_string()),
+                },
+                Err(_) => match decode_terminal_response(body) {
+                    Ok(_) => ResponseClassification::StatusBodyMismatch { status },
+                    Err(_) => ResponseClassification::Malformed(decode_error.to_string()),
+                },
+            },
         }
     } else {
-        match grax_wire::decode_error_response(body) {
+        match decode_error_response(body) {
             Ok(response) => match grax_wire::consume_json_failure(response) {
                 Ok(failure) => ResponseClassification::ServerFailure(failure),
                 Err(error) => ResponseClassification::Malformed(error.to_string()),
             },
-            Err(error) => ResponseClassification::Malformed(error.to_string()),
+            Err(decode_error) => match decode_terminal_response(body) {
+                Ok(grax_wire::TerminalFoldOutcome::Failure(failure)) => {
+                    ResponseClassification::ServerFailure(failure)
+                }
+                Ok(grax_wire::TerminalFoldOutcome::Terminal(terminal)) => {
+                    ResponseClassification::TerminalReason(terminal)
+                }
+                Err(_) => match grax_wire::decode_response(body) {
+                    Ok(alternate) => match grax_wire::consume_json_response(alternate) {
+                        Ok(_) => ResponseClassification::StatusBodyMismatch { status },
+                        Err(_) => ResponseClassification::Malformed(decode_error),
+                    },
+                    Err(_) => ResponseClassification::Malformed(decode_error),
+                },
+            },
         }
+    }
+}
+
+/// `remote_backend.rs:1662-1690`, reduced to the outcome kind or the failure text.
+fn definitive_terminal_reason(
+    mode: WireExecutionMode,
+    reason: WireTerminalReason,
+) -> Result<&'static str, String> {
+    let message = format!("ended with terminal reason {reason:?}");
+    match reason {
+        WireTerminalReason::Deadline
+        | WireTerminalReason::Cancelled
+        | WireTerminalReason::AdministrativeTermination => Err(message),
+        WireTerminalReason::CommitCritical => {
+            if mode == WireExecutionMode::Write {
+                Ok("committed")
+            } else {
+                Err(format!("{message}; a read cannot commit"))
+            }
+        }
+        WireTerminalReason::Disconnect => Err(format!(
+            "{message}; disconnect cannot be delivered to a live client"
+        )),
+    }
+}
+
+/// `remote_backend.rs:1602-1612`: the two terminal arms of the classification match.
+fn route_terminal(
+    classification: ResponseClassification,
+    mode: WireExecutionMode,
+) -> Option<Result<&'static str, String>> {
+    match classification {
+        ResponseClassification::TerminalReason(grax_wire::ConsumerTerminal::Reason {
+            reason,
+            ..
+        }) => Some(definitive_terminal_reason(mode, reason)),
+        ResponseClassification::TerminalReason(grax_wire::ConsumerTerminal::Clean { .. }) => {
+            Some(Err("a terminal-only clean completion".to_string()))
+        }
+        _ => None,
     }
 }
 
@@ -479,22 +622,22 @@ fn cli_buffered_classification_shapes() {
     };
     let consumer_shape_failure_body = response(rows_body(5));
 
-    let success = classify_buffered(200, &json(&response(rows_body(1))));
+    let success = classify_response(200, &json(&response(rows_body(1))));
     assert!(matches!(
         success,
         ResponseClassification::Success(grax_wire::ConsumerOutcome::Rows { .. })
     ));
-    let failure = classify_buffered(500, &json(&well_formed_failure));
+    let failure = classify_response(500, &json(&well_formed_failure));
     assert!(matches!(
         failure,
         ResponseClassification::ServerFailure(ref f) if f.code == WireErrorCode::InvalidQuery
     ));
     assert!(matches!(
-        classify_buffered(500, &json(&mismatched_message_failure)),
+        classify_response(500, &json(&mismatched_message_failure)),
         ResponseClassification::Malformed(_)
     ));
     assert!(matches!(
-        classify_buffered(200, &json(&consumer_shape_failure_body)),
+        classify_response(200, &json(&consumer_shape_failure_body)),
         ResponseClassification::Malformed(_)
     ));
 
@@ -508,7 +651,7 @@ fn cli_buffered_classification_shapes() {
     assert_eq!(folded, expected);
     let error = folded.expect_err("a row-count mismatch");
     assert_eq!(
-        classify_buffered(200, &json(&consumer_shape_failure_body)),
+        classify_response(200, &json(&consumer_shape_failure_body)),
         ResponseClassification::Malformed(error.to_string())
     );
 
@@ -642,25 +785,401 @@ fn phase6_gate_buffered_shapes() {
     assert_eq!(decode_json_block(&block, "RETURN 1"), (columns, rows));
 }
 
+#[test]
+fn cli_terminal_classification_shapes() {
+    // remote_backend.rs:4040-4260: the terminal, mismatch and fallback rows.
+    let terminal_error = envelope(WireTerminalBody::Error {
+        code: WireErrorCode::DeadlineExceeded,
+        message: public(WireErrorCode::DeadlineExceeded),
+    });
+    let terminal_reason = envelope(WireTerminalBody::Reason {
+        reason: WireTerminalReason::AdministrativeTermination,
+        stats: WireTerminalStats { rows_returned: 0 },
+    });
+    let malformed_terminal = envelope(WireTerminalBody::Error {
+        code: WireErrorCode::DeadlineExceeded,
+        message: "not the canonical public message".to_string(),
+    });
+    let failure = WireErrorResponse {
+        format_version: WireVersion::CURRENT,
+        code: WireErrorCode::InvalidQuery,
+        message: public(WireErrorCode::InvalidQuery),
+        partial_plan: None,
+    };
+    let mismatched_message_failure = WireErrorResponse {
+        message: "not the canonical public message".to_string(),
+        ..failure.clone()
+    };
+
+    // As the source table: a predicate per row, so `ConsumerTerminal` is matched with `..` only.
+    type Case = (
+        &'static str,
+        u16,
+        Vec<u8>,
+        fn(&ResponseClassification) -> bool,
+    );
+    let cases: [Case; 13] = [
+        ("admitted error terminal", 504, json(&terminal_error), |c| {
+            matches!(c, ResponseClassification::ServerFailure(f)
+                if f.code == WireErrorCode::DeadlineExceeded)
+        }),
+        (
+            "admitted reason terminal",
+            503,
+            json(&terminal_reason),
+            |c| {
+                matches!(
+                    c,
+                    ResponseClassification::TerminalReason(grax_wire::ConsumerTerminal::Reason {
+                        reason: WireTerminalReason::AdministrativeTermination,
+                        ..
+                    })
+                )
+            },
+        ),
+        (
+            "admitted clean terminal",
+            503,
+            json(&envelope(clean(0))),
+            |c| {
+                matches!(
+                    c,
+                    ResponseClassification::TerminalReason(
+                        grax_wire::ConsumerTerminal::Clean { .. }
+                    )
+                )
+            },
+        ),
+        ("malformed terminal", 504, json(&malformed_terminal), |c| {
+            matches!(c, ResponseClassification::Malformed(_))
+        }),
+        (
+            "success shape on a failure status",
+            500,
+            json(&response(rows_body(1))),
+            |c| {
+                matches!(
+                    c,
+                    ResponseClassification::StatusBodyMismatch { status: 500 }
+                )
+            },
+        ),
+        (
+            "failure shape on a success status",
+            200,
+            json(&failure),
+            |c| {
+                matches!(
+                    c,
+                    ResponseClassification::StatusBodyMismatch { status: 200 }
+                )
+            },
+        ),
+        (
+            "terminal shape on a success status",
+            200,
+            json(&terminal_error),
+            |c| {
+                matches!(
+                    c,
+                    ResponseClassification::StatusBodyMismatch { status: 200 }
+                )
+            },
+        ),
+        (
+            "2xx alternate probe fails consume_json_failure",
+            200,
+            json(&mismatched_message_failure),
+            |c| matches!(c, ResponseClassification::Malformed(_)),
+        ),
+        (
+            "non-2xx alternate probe fails consume_json_response",
+            500,
+            json(&response(rows_body(5))),
+            |c| matches!(c, ResponseClassification::Malformed(_)),
+        ),
+        (
+            "malformed terminal on a success status",
+            200,
+            json(&malformed_terminal),
+            |c| matches!(c, ResponseClassification::Malformed(_)),
+        ),
+        ("not json, 2xx", 200, b"not json".to_vec(), |c| {
+            matches!(c, ResponseClassification::Malformed(_))
+        }),
+        ("not json, non-2xx", 500, b"not json".to_vec(), |c| {
+            matches!(c, ResponseClassification::Malformed(_))
+        }),
+        ("redirect", 302, Vec::new(), |c| {
+            matches!(c, ResponseClassification::Redirect { status: 302 })
+        }),
+    ];
+    for (label, status, body, expected) in cases {
+        let classified = classify_response(status, &body);
+        assert!(expected(&classified), "{label}: {classified:?}");
+    }
+
+    // remote_backend.rs:1602-1612 over the terminal classifications `classify_response` produced.
+    let commit_critical = envelope(WireTerminalBody::Reason {
+        reason: WireTerminalReason::CommitCritical,
+        stats: WireTerminalStats { rows_returned: 0 },
+    });
+    let route = |terminal: &WireTerminalEnvelope, mode| {
+        route_terminal(classify_response(503, &json(terminal)), mode)
+    };
+    assert_eq!(
+        route(&terminal_reason, WireExecutionMode::Read),
+        Some(Err(
+            "ended with terminal reason AdministrativeTermination".to_string()
+        ))
+    );
+    assert_eq!(
+        route(&commit_critical, WireExecutionMode::Write),
+        Some(Ok("committed"))
+    );
+    assert!(matches!(
+        route(&envelope(clean(0)), WireExecutionMode::Read),
+        Some(Err(_))
+    ));
+    assert_eq!(
+        route_terminal(
+            ResponseClassification::Redirect { status: 302 },
+            WireExecutionMode::Read
+        ),
+        None
+    );
+}
+
+#[test]
+fn terminal_fold_shapes() {
+    let envelopes = [
+        envelope(clean(2)),
+        envelope(WireTerminalBody::Reason {
+            reason: WireTerminalReason::Cancelled,
+            stats: WireTerminalStats { rows_returned: 1 },
+        }),
+        envelope(WireTerminalBody::Error {
+            code: WireErrorCode::Busy,
+            message: public(WireErrorCode::Busy),
+        }),
+    ];
+    let mut folds = Vec::new();
+    for wire in envelopes {
+        // §1g: `consume_proto_terminal(&proto::TerminalEnvelope)` (no consumer yet; U-57).
+        let proto_envelope = proto::wire_terminal_envelope_to_proto(&wire);
+        let from_proto = grax_wire::consume_proto_terminal(&proto_envelope);
+        let folded = grax_wire::fold_terminal_envelope(wire);
+        assert_eq!(from_proto, folded);
+        // remote_backend.rs:1863-1866; the terminal is matched with `..`, as its consumers do.
+        folds.push(match folded.expect("a well-formed terminal") {
+            grax_wire::TerminalFoldOutcome::Failure(f) => format!("failure {:?}", f.code),
+            grax_wire::TerminalFoldOutcome::Terminal(t) => match t {
+                grax_wire::ConsumerTerminal::Clean { .. } => "clean".to_string(),
+                grax_wire::ConsumerTerminal::Reason { reason, .. } => format!("reason {reason:?}"),
+            },
+        });
+    }
+    assert_eq!(folds, ["clean", "reason Cancelled", "failure Busy"]);
+}
+
+// ---- grax-server tests: fixture corpus, phase6 gate, bench ----------------------------------
+
+/// `phase5_fixture_corpus.rs:234-244` and `:584-596`.
+fn clean_rows(outcome: grax_wire::ReadOutcome) -> (Vec<String>, Vec<Vec<WireCell>>) {
+    match outcome {
+        grax_wire::ReadOutcome::Outcome {
+            outcome: grax_wire::ConsumerOutcome::Rows { columns, rows, .. },
+            reason: None,
+            ..
+        } => (columns, rows),
+        other => panic!("expected a clean Rows outcome, got {other:?}"),
+    }
+}
+
+/// `phase5_fixture_corpus.rs:525-528` and `:662-665`.
+fn assert_missing_terminal(read: Result<grax_wire::ReadOutcome, grax_wire::ConsumerError>) {
+    match read {
+        Err(grax_wire::ConsumerError::MalformedReadStream {
+            reason: grax_wire::ReadStreamViolation::MissingTerminal,
+        }) => {}
+        other => panic!("expected a malformed, missing-terminal read, got {other:?}"),
+    }
+}
+
+#[test]
+fn fixture_corpus_read_and_failure_shapes() {
+    let expected = (vec!["n".to_string()], vec![vec![WireCell::Int(1)]]);
+    let records = vec![
+        ndjson_header(&["n"]),
+        ndjson_row(vec![WireCell::Int(1)]),
+        ndjson_terminal(1),
+    ];
+    let primed = records[..2].to_vec();
+    let read = grax_wire::consume_json_ndjson_read(records).expect("fold a clean NDJSON stream");
+    assert_eq!(clean_rows(read), expected);
+    assert_missing_terminal(grax_wire::consume_json_ndjson_read(primed));
+
+    let batches = proto_read(&[1]);
+    let primed = batches[..2].to_vec();
+    let read = grax_wire::consume_proto_run(&batches).expect("fold a clean gRPC read");
+    assert_eq!(clean_rows(read), expected);
+    assert_missing_terminal(grax_wire::consume_proto_run(&primed));
+
+    // :263-270: a live failure and the fixture's, each folded, compared whole.
+    let body = json(&WireErrorResponse {
+        format_version: WireVersion::CURRENT,
+        code: WireErrorCode::InvalidQuery,
+        message: public(WireErrorCode::InvalidQuery),
+        partial_plan: None,
+    });
+    let decoded = grax_wire::decode_error_response(&body).expect("decode a sanitized error");
+    let failure = grax_wire::consume_json_failure(decoded).expect("fold a sanitized error");
+    let expected_response = grax_wire::decode_error_response(&body).expect("decode the fixture");
+    let expected_failure =
+        grax_wire::consume_json_failure(expected_response).expect("fold the fixture");
+    assert_eq!(failure, expected_failure);
+
+    // :684-691: the same over protobuf.
+    let details = || status_details(ErrorCode::InvalidArgument, None);
+    let detail = proto::ErrorDetail::decode(details()).expect("decode a real ErrorDetail");
+    let failure = grax_wire::consume_proto_failure(&detail).expect("fold a real ErrorDetail");
+    let expected_detail = proto::ErrorDetail::decode(details()).expect("decode fixture");
+    let expected_failure =
+        grax_wire::consume_proto_failure(&expected_detail).expect("fold the fixture");
+    assert_eq!(failure, expected_failure);
+}
+
+/// `phase6_gate.rs:3463-3486`, with the canonical projection reduced to the rows.
+fn decode_ndjson_block(block: &str, statement: &str) -> (Vec<String>, Vec<Vec<WireCell>>) {
+    let records: Vec<WireNdjsonRecord> = block
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            grax_wire::from_json(line)
+                .unwrap_or_else(|e| panic!("{statement}: every NDJSON line must decode, got {e:?}"))
+        })
+        .collect();
+    match grax_wire::consume_json_ndjson_read(records) {
+        Ok(grax_wire::ReadOutcome::Outcome {
+            outcome:
+                grax_wire::ConsumerOutcome::Rows {
+                    columns,
+                    rows,
+                    rows_returned: _,
+                },
+            reason: None,
+            ..
+        }) => (columns, rows),
+        Ok(other) => panic!("{statement}: only a clean Rows outcome, got {other:?}"),
+        Err(e) => panic!("{statement}: the NDJSON stream must satisfy the grammar, got {e:?}"),
+    }
+}
+
+/// `phase6_gate.rs:3796-3806`.
+fn assert_violation(stream: Vec<WireNdjsonRecord>, expected: grax_wire::ReadStreamViolation) {
+    match grax_wire::consume_json_ndjson_read(stream) {
+        Err(grax_wire::ConsumerError::MalformedReadStream { reason }) => {
+            assert_eq!(reason, expected, "wrong violation reason identified");
+        }
+        other => panic!("expected MalformedReadStream {{ reason: {expected:?} }}, got {other:?}"),
+    }
+}
+
+#[test]
+fn phase6_gate_read_stream_shapes() {
+    let row = vec![WireCell::Int(1), WireCell::Str("x".to_string())];
+    let block: String = [
+        ndjson_header(&["a", "b"]),
+        ndjson_row(row.clone()),
+        ndjson_terminal(1),
+    ]
+    .iter()
+    .map(|record| grax_wire::encode_ndjson_record(record).expect("encode"))
+    .collect();
+    assert_eq!(
+        decode_ndjson_block(&block, "RETURN 1"),
+        (vec!["a".to_string(), "b".to_string()], vec![row])
+    );
+
+    // phase6_gate.rs:3835-3902: every violation, passed by value.
+    let one = || ndjson_row(vec![WireCell::Int(1)]);
+    assert_violation(
+        vec![ndjson_terminal(0)],
+        grax_wire::ReadStreamViolation::MissingHeader,
+    );
+    assert_violation(
+        vec![ndjson_header(&["n"]), ndjson_header(&["n"])],
+        grax_wire::ReadStreamViolation::DuplicateHeader,
+    );
+    assert_violation(
+        vec![ndjson_header(&["n"]), one()],
+        grax_wire::ReadStreamViolation::MissingTerminal,
+    );
+    assert_violation(
+        vec![ndjson_header(&["n"]), ndjson_terminal(1), one()],
+        grax_wire::ReadStreamViolation::TrailingRecords,
+    );
+    assert_violation(
+        vec![
+            ndjson_header(&["n"]),
+            ndjson_terminal(0),
+            ndjson_terminal(0),
+        ],
+        grax_wire::ReadStreamViolation::TrailingRecords,
+    );
+    assert_violation(
+        vec![
+            ndjson_header(&["n"]),
+            ndjson_terminal(0),
+            ndjson_header(&["n"]),
+        ],
+        grax_wire::ReadStreamViolation::TrailingRecords,
+    );
+}
+
+#[test]
+fn bench_protobuf_run_shape() {
+    // benches/phase5_protocol/protobuf.rs:95-122.
+    let batches = proto_read(&[7]);
+    let outcome =
+        grax_wire::consume_proto_run(&batches).expect("the streamed response is well-formed");
+    let (row_count, returned_key) = match outcome {
+        grax_wire::ReadOutcome::Outcome {
+            outcome:
+                grax_wire::ConsumerOutcome::Rows {
+                    rows,
+                    rows_returned,
+                    ..
+                },
+            reason: None,
+            ..
+        } => {
+            assert_eq!(rows.len(), rows_returned as usize);
+            match &rows[0][..] {
+                [WireCell::Int(i)] => (rows.len(), *i),
+                other => panic!("expected a single Int cell, got {other:?}"),
+            }
+        }
+        other => panic!("expected a clean ConsumerOutcome::Rows, got {other:?}"),
+    };
+    assert_eq!((row_count, returned_key), (1, 7));
+}
+
 // ---- coverage guard ---------------------------------------------------------------------------
 
-/// The 1-i-a items. Each must appear here in a value position (a call, a literal, a pattern or a
-/// variant path), not only in an import, a signature or a macro body.
-const ITEMS: [&str; 6] = [
+/// Every §1g item (criterion 1-i). Each must appear here in a value position (a call, a literal, a
+/// pattern or a variant path), not only in an import, a signature or a macro body.
+const ITEMS: [&str; 14] = [
     "consume_json_response",
     "consume_json_failure",
     "consume_proto_failure",
-    "ConsumerOutcome",
-    "ConsumerFailure",
-    "ConsumerError",
-];
-
-/// The 1-i-b items, mirrored by p4c, which moves them into `ITEMS`.
-const PENDING_1_I_B: [&str; 8] = [
     "consume_json_ndjson_read",
     "consume_proto_run",
     "consume_proto_terminal",
     "fold_terminal_envelope",
+    "ConsumerOutcome",
+    "ConsumerFailure",
+    "ConsumerError",
     "ConsumerTerminal",
     "TerminalFoldOutcome",
     "ReadOutcome",
@@ -713,7 +1232,7 @@ fn read_crate_file(rel: &str) -> String {
 }
 
 #[test]
-fn mirror_names_every_1_i_a_item_in_value_position() {
+fn mirror_names_every_consumer_item_in_value_position() {
     let found = ValueNames::of(&read_crate_file("tests/consumer_contract_consumer.rs"));
     for name in ITEMS {
         assert!(found.contains(name), "{name} is not mirrored");
@@ -753,11 +1272,7 @@ fn listed_items_are_exactly_the_consumer_re_exports() {
             }
         }
     }
-    let listed: BTreeSet<String> = ITEMS
-        .iter()
-        .chain(&PENDING_1_I_B)
-        .map(|name| (*name).to_owned())
-        .collect();
+    let listed: BTreeSet<String> = ITEMS.iter().map(|name| (*name).to_owned()).collect();
     assert_eq!(listed, exported);
 }
 

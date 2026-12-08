@@ -924,3 +924,115 @@ fn j7_self_test() {
         ]
     );
 }
+
+/// The test-only gate every live-cursor item carries, tokens without whitespace.
+const CURSOR_GATE: &str = "any(test,feature=\"control-test\")";
+
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(i) => &i.attrs,
+        syn::Item::Enum(i) => &i.attrs,
+        syn::Item::ExternCrate(i) => &i.attrs,
+        syn::Item::Fn(i) => &i.attrs,
+        syn::Item::ForeignMod(i) => &i.attrs,
+        syn::Item::Impl(i) => &i.attrs,
+        syn::Item::Macro(i) => &i.attrs,
+        syn::Item::Mod(i) => &i.attrs,
+        syn::Item::Static(i) => &i.attrs,
+        syn::Item::Struct(i) => &i.attrs,
+        syn::Item::Trait(i) => &i.attrs,
+        syn::Item::TraitAlias(i) => &i.attrs,
+        syn::Item::Type(i) => &i.attrs,
+        syn::Item::Union(i) => &i.attrs,
+        syn::Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn item_label(item: &syn::Item) -> String {
+    match item {
+        syn::Item::Fn(i) => format!("fn {}", i.sig.ident),
+        syn::Item::Struct(i) => format!("struct {}", i.ident),
+        syn::Item::Enum(i) => format!("enum {}", i.ident),
+        syn::Item::Mod(i) => format!("mod {}", i.ident),
+        syn::Item::Static(i) => format!("static {}", i.ident),
+        syn::Item::Const(i) => format!("const {}", i.ident),
+        syn::Item::Impl(_) => "impl".to_owned(),
+        syn::Item::Use(_) => "use".to_owned(),
+        syn::Item::Macro(_) => "macro".to_owned(),
+        _ => "item".to_owned(),
+    }
+}
+
+fn cfg_is(attrs: &[syn::Attribute], wanted: &str) -> bool {
+    attrs.iter().any(|attr| {
+        matches!(&attr.meta, syn::Meta::List(list)
+            if list.path.is_ident("cfg") && list.tokens.to_string().replace(' ', "") == wanted)
+    })
+}
+
+fn carries_cursor_gate(attrs: &[syn::Attribute]) -> bool {
+    cfg_is(attrs, CURSOR_GATE)
+}
+
+/// Every item in `file` that would survive a build without `test` or `control-test`: it lacks the
+/// gate, and is not the narrower `#[cfg(test)]` (the unit-test module).
+fn ungated_items(file: &syn::File) -> Vec<String> {
+    file.items
+        .iter()
+        .filter(|item| {
+            let attrs = item_attrs(item);
+            !carries_cursor_gate(attrs) && !cfg_is(attrs, "test")
+        })
+        .map(item_label)
+        .collect()
+}
+
+fn parse_src(name: &str) -> syn::File {
+    let path = crate_root().join("src").join(name);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()));
+    syn::parse_file(&text).unwrap_or_else(|e| panic!("failed to parse `{}`: {e}", path.display()))
+}
+
+#[test]
+fn cursor_rs_compiles_away_without_the_gate() {
+    let cursor = parse_src(CURSOR_MODULE);
+    assert!(
+        cursor.items.len() >= 8,
+        "expected the gated uses, thread_local!, guard, impls and functions"
+    );
+    assert!(
+        ungated_items(&cursor).is_empty(),
+        "items in src/{CURSOR_MODULE} without the gate: {:?}",
+        ungated_items(&cursor)
+    );
+
+    let lib = parse_src("lib.rs");
+    let liveness = lib
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Mod(m) if m.ident == "cursor_liveness" => Some(m),
+            _ => None,
+        })
+        .expect("src/lib.rs declares `cursor_liveness`");
+    assert!(matches!(liveness.vis, syn::Visibility::Public(_)));
+    assert!(liveness.content.is_some(), "`cursor_liveness` is inline");
+    assert!(carries_cursor_gate(&liveness.attrs));
+}
+
+#[test]
+fn cursor_gate_self_test() {
+    let planted = syn::parse_file(
+        "#[cfg(any(test, feature = \"control-test\"))]\npub fn gated() {}\npub struct S;\n\
+         #[cfg(any(test))]\npub fn test_only() {}\n\
+         #[cfg(feature = \"control-test\")]\npub fn feature_only() {}\n\
+         #[cfg(test)]\nmod tests {}\n#[cfg(not(test))]\npub fn not_test() {}\n",
+    )
+    .expect("fixture parses");
+    assert_eq!(
+        ungated_items(&planted),
+        ["struct S", "fn test_only", "fn feature_only", "fn not_test"]
+    );
+}

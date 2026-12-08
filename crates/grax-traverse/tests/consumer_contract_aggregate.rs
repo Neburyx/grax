@@ -19,15 +19,29 @@
 //!   `maybe_timed` (`execute.rs:4287`).
 //!
 //! A missing member, bound or signature is a compile error here; behaviour is proven by the
-//! `aggregate` module's own tests.
+//! `aggregate` and `sort` modules' own tests.
+//!
+//! The flows at the end compose the operators as `compile_aggregate` (`execute.rs:3808-3856`, with
+//! `maybe_distinct` over the out slots, `:3788-3800`) and both `compile_order_by` branches
+//! (`:4245-4287`: `slot_read_fn` keys after an `Aggregate`, an expression key otherwise) build them,
+//! every operator under `maybe_timed`, over `phase4_agg`'s people: `ORDER BY count(*) DESC` after a
+//! grouped count (`phase4_agg.rs:526-535`), a `collect` made deterministic by an upstream `ORDER BY`
+//! (`:449-471`), and a `Sort` breaker driving a later expansion across a `WITH` (`:893-916`). Each
+//! runs over `StoreProductTopology<SnapshotRead>` and `TopologyImpl<SnapshotRead>` and must yield
+//! the same row sequence (`phase4_gate.rs:577-660`).
 
 use std::cell::Cell;
 
-use grax_core::{DatabaseId, MemoryGovernor, Value};
+use grax_core::{
+    DatabaseId, Direction, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId, ResultCell, Value,
+};
+use grax_storage::{Database, QueryReadProduct, SnapshotRead};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use grax_topology::{StoreProductTopology, Topology, TopologyImpl};
 use grax_traverse::{
-    aggregate_over, AggColumn, AggKind, Aggregate, Caps, CollectProfile, EvalCell, ExecCtx, Frame,
-    GroupColumn, OpId, Operator, ProfileSink, Project, ProjectFn, SingleRow, Sort, SortColumn,
-    Timed, TraverseError,
+    aggregate_over, AggColumn, AggKind, Aggregate, AllNodesScan, Caps, CollectProfile, Distinct,
+    EvalCell, ExecCtx, Expand, Frame, GroupColumn, MaterializeResults, NoProfile, OpId, Operator,
+    ProfileSink, Project, ProjectFn, ScopeMark, SingleRow, Sort, SortColumn, Timed, TraverseError,
 };
 
 type BoxedOp<'t, P> = Box<dyn Operator<P> + 't>;
@@ -196,4 +210,303 @@ fn sort_and_columns_shapes() {
         assert_eq!(got, ["Value(Int(3))", "Value(Int(2))", "Value(Int(1))"]);
         assert_eq!(profile.rows_for(OpId(2)), 3);
     }
+}
+
+// ---- Cross-cutting flows (V4-5): `compile_aggregate` and `compile_order_by` over both backings ---
+
+/// `execute.rs:2771`: every operator optionally under `Timed`.
+fn maybe_timed<'t, P: ProfileSink + 't>(
+    timed: bool,
+    id: OpId,
+    op: BoxedOp<'t, P>,
+) -> BoxedOp<'t, P> {
+    if timed {
+        Box::new(Timed::new(id, op))
+    } else {
+        op
+    }
+}
+
+/// `execute.rs:3788-3800`: a `DISTINCT` breaker over `slots`, itself under `maybe_timed`.
+fn maybe_distinct<'t, P: ProfileSink + 't>(
+    timed: bool,
+    id: OpId,
+    op: BoxedOp<'t, P>,
+    distinct: bool,
+    slots: Vec<usize>,
+) -> BoxedOp<'t, P> {
+    if !distinct {
+        return op;
+    }
+    maybe_timed(timed, id, Box::new(Distinct::new(id, op, slots)))
+}
+
+/// `execute.rs:4421-4425`: an `ORDER BY` key that reads an aggregate's output slot.
+fn slot_read_fn<'a>(slot: usize) -> ProjectFn<'a> {
+    Box::new(move |frame: &Frame| Ok(frame.get(slot).clone()))
+}
+
+/// The node in `slot`'s property `key`, or `NULL`: the stand-in for the consumer's `project_fn`
+/// (`a.city`) and `project_fn_scoped` (`a.age`).
+fn prop<'t, R: QueryReadProduct>(
+    view: &'t R,
+    db: DatabaseId,
+    slot: usize,
+    key: u32,
+) -> ProjectFn<'t> {
+    Box::new(move |frame: &Frame| {
+        let EvalCell::NodeRef(id) = frame.get(slot) else {
+            return Err(TraverseError::SlotNotNode(slot));
+        };
+        let node = view.node(*id, db)?.ok_or(TraverseError::Dangling("node"))?;
+        let value = node.props.get(&PropKeyId(key)).cloned();
+        Ok(EvalCell::Value(value.unwrap_or(Value::Null)))
+    })
+}
+
+const NAME: u32 = 0;
+const CITY: u32 = 1;
+const AGE: u32 = 2;
+
+#[derive(Clone, Copy)]
+enum Flow {
+    /// `MATCH (a)-[:KNOWS]->(b) RETURN a.city AS city, count(*) AS c ORDER BY count(*) DESC`.
+    ByCount { distinct: bool },
+    /// `MATCH (a) WITH a ORDER BY a.age RETURN collect(a.name)`.
+    OrderedCollect { distinct: bool },
+    /// `MATCH (a)-[:KNOWS]->(x) WITH a ORDER BY a.age MATCH (a)-[:KNOWS]->(b) RETURN a.name,
+    /// b.name`; `mark: false` drops the `WITH`'s `ScopeMark` (control arm).
+    BreakerThenExpand { mark: bool },
+}
+
+const SCAN: OpId = OpId(0);
+const HOP: OpId = OpId(1);
+const AGG: OpId = OpId(2);
+const DISTINCT: OpId = OpId(3);
+const SORT: OpId = OpId(4);
+const PROJECT: OpId = OpId(5);
+const MARK: OpId = OpId(6);
+const HOP2: OpId = OpId(7);
+
+/// The flow's operator tree into `MaterializeResults`: scan(a) in slot 0, an outgoing hop to slot
+/// 1 over the edge in slot 2 where the flow has one, then the flow's own tail.
+fn compile<'t, P: ProfileSink + 't, R: QueryReadProduct, T: Topology + ?Sized>(
+    view: &'t R,
+    topology: &'t T,
+    db: DatabaseId,
+    timed: bool,
+    flow: Flow,
+) -> MaterializeResults<'t, P, R> {
+    let out = Direction::Outgoing;
+    let scan = maybe_timed(timed, SCAN, Box::new(AllNodesScan::new(SCAN, view, 0)));
+    let hop = |child| -> BoxedOp<'t, P> {
+        let op = Expand::new(HOP, child, topology, 0, 1, 2, out, Some(RelTypeId(0)));
+        maybe_timed(timed, HOP, Box::new(op))
+    };
+    let (op, outputs): (BoxedOp<'t, P>, Vec<usize>) = match flow {
+        Flow::ByCount { distinct } => {
+            let groups = vec![GroupColumn {
+                key: prop(view, db, 0, CITY),
+                out_slot: 3,
+            }];
+            let aggs = vec![AggColumn {
+                kind: AggKind::CountStar,
+                arg: None,
+                out_slot: 4,
+            }];
+            let agg = Box::new(Aggregate::new(AGG, hop(scan), groups, aggs, db));
+            let agg = maybe_distinct(
+                timed,
+                DISTINCT,
+                maybe_timed(timed, AGG, agg),
+                distinct,
+                vec![3, 4],
+            );
+            let cols = vec![SortColumn {
+                key: slot_read_fn(4),
+                descending: true,
+            }];
+            let sort = maybe_timed(timed, SORT, Box::new(Sort::new(SORT, agg, cols, db)));
+            let named = Project::new(PROJECT, sort, vec![(5, slot_read_fn(3))]);
+            (maybe_timed(timed, PROJECT, Box::new(named)), vec![5, 4])
+        }
+        Flow::OrderedCollect { distinct } => {
+            let cols = vec![SortColumn {
+                key: prop(view, db, 0, AGE),
+                descending: false,
+            }];
+            let sort = maybe_timed(timed, SORT, Box::new(Sort::new(SORT, scan, cols, db)));
+            let aggs = vec![AggColumn {
+                kind: AggKind::Collect,
+                arg: Some(prop(view, db, 0, NAME)),
+                out_slot: 3,
+            }];
+            let agg = Box::new(Aggregate::new(AGG, sort, Vec::new(), aggs, db));
+            let agg = maybe_distinct(
+                timed,
+                DISTINCT,
+                maybe_timed(timed, AGG, agg),
+                distinct,
+                vec![3],
+            );
+            (agg, vec![3])
+        }
+        Flow::BreakerThenExpand { mark } => {
+            let cols = vec![SortColumn {
+                key: prop(view, db, 0, AGE),
+                descending: false,
+            }];
+            let mut op = maybe_timed(timed, SORT, Box::new(Sort::new(SORT, hop(scan), cols, db)));
+            if mark {
+                op = maybe_timed(timed, MARK, Box::new(ScopeMark::new(MARK, op)));
+            }
+            let again = Expand::new(HOP2, op, topology, 0, 3, 4, out, Some(RelTypeId(0)));
+            let again = maybe_timed(timed, HOP2, Box::new(again));
+            let names = vec![(6, prop(view, db, 0, NAME)), (7, prop(view, db, 3, NAME))];
+            let named = Project::new(PROJECT, again, names);
+            (maybe_timed(timed, PROJECT, Box::new(named)), vec![6, 7])
+        }
+    };
+    MaterializeResults::from_product(OpId(8), op, view, db, outputs, Frame::new(8, 8))
+}
+
+/// A cell as a short string (`ResultCell` has no `PartialEq`).
+fn render(cell: &ResultCell) -> String {
+    match cell {
+        ResultCell::Value(Value::Str(s)) => s.clone(),
+        ResultCell::Value(Value::Int(n)) => n.to_string(),
+        ResultCell::List(items) => format!(
+            "[{}]",
+            items.iter().map(render).collect::<Vec<_>>().join(",")
+        ),
+        other => panic!("unexpected cell {other:?}"),
+    }
+}
+
+fn rows(batch: &grax_core::RowBatch) -> Vec<Vec<String>> {
+    batch
+        .rows()
+        .iter()
+        .map(|row| row.iter().map(render).collect())
+        .collect()
+}
+
+/// The batch per timed arm, each checked for its `Aggregate`/`Sort` rows and a full release, then a
+/// `NoProfile` run; every run must equal `expected`.
+fn run_flow<T: Topology + ?Sized>(
+    view: &SnapshotRead,
+    topology: &T,
+    db: DatabaseId,
+    flow: Flow,
+    expected: &[Vec<String>],
+) {
+    let (agg_rows, sort_rows) = match flow {
+        Flow::ByCount { .. } => (Some(2), 2),
+        Flow::OrderedCollect { .. } => (Some(1), 4),
+        Flow::BreakerThenExpand { .. } => (None, 3),
+    };
+    for timed in [false, true] {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(9);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let batch = compile(view, topology, db, timed, flow)
+            .into_batch(&ctx)
+            .expect("drive");
+        assert_eq!(rows(&batch), expected);
+        assert_eq!(profile.rows_for(SORT), sort_rows);
+        if let Some(n) = agg_rows {
+            assert_eq!(profile.rows_for(AGG), n);
+        }
+        if let Flow::ByCount { distinct: true } | Flow::OrderedCollect { distinct: true } = flow {
+            assert_eq!(
+                profile.rows_for(DISTINCT),
+                agg_rows.expect("aggregate flow")
+            );
+        }
+        drop(batch);
+        assert_eq!(gov.in_use(), 0, "every charge released");
+    }
+    let gov = MemoryGovernor::new(1 << 20);
+    let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+    let mat = compile::<NoProfile, _, _>(view, topology, db, false, flow);
+    assert_eq!(rows(&mat.into_batch(&ctx).expect("drive")), expected);
+}
+
+/// `phase4_agg`'s people (name, city, age) and the `KNOWS` chain Alice→Bob→Carol→Dave; `flow` runs
+/// over both snapshot backings.
+fn over_people(label: &str, flow: Flow, expected: &[Vec<String>]) {
+    let target = TemporaryDatabaseTarget::reserve(label).expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let person = |name: &str, city: &str, age: i64| -> NodeId {
+        let mut props = PropMap::new();
+        props.insert(PropKeyId(NAME), Value::Str(name.to_owned()));
+        props.insert(PropKeyId(CITY), Value::Str(city.to_owned()));
+        props.insert(PropKeyId(AGE), Value::Int(age));
+        db.create_node(Vec::new(), props).expect("node")
+    };
+    let alice = person("Alice", "NYC", 30);
+    let bob = person("Bob", "NYC", 20);
+    let carol = person("Carol", "LA", 35);
+    let dave = person("Dave", "LA", 25);
+    for (from, to) in [(alice, bob), (bob, carol), (carol, dave)] {
+        db.create_edge(from, to, RelTypeId(0), PropMap::new())
+            .expect("knows");
+    }
+    let view = db.snapshot_read().expect("snapshot");
+    let db_id = db.database_id();
+    let store: StoreProductTopology<SnapshotRead> =
+        StoreProductTopology::new(db.snapshot_read().expect("snapshot"));
+    let selector: TopologyImpl<SnapshotRead> =
+        TopologyImpl::store(db.snapshot_read().expect("snapshot"));
+    run_flow(&view, &store, db_id, flow, expected);
+    run_flow(&view, &selector, db_id, flow, expected);
+}
+
+fn table(rows: &[&[&str]]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|row| row.iter().map(|c| c.to_string()).collect())
+        .collect()
+}
+
+#[test]
+fn by_count_flow_runs_over_both_backings() {
+    // Out-`KNOWS` per city: NYC (Alice, Bob) 2, LA (Carol) 1, by count descending.
+    let expected = table(&[&["NYC", "2"], &["LA", "1"]]);
+    for distinct in [false, true] {
+        over_people("mirror-agg-by-count", Flow::ByCount { distinct }, &expected);
+    }
+}
+
+#[test]
+fn ordered_collect_flow_runs_over_both_backings() {
+    // Names in age order: Bob 20, Dave 25, Alice 30, Carol 35.
+    let expected = table(&[&["[Bob,Dave,Alice,Carol]"]]);
+    for distinct in [false, true] {
+        over_people(
+            "mirror-agg-collect",
+            Flow::OrderedCollect { distinct },
+            &expected,
+        );
+    }
+}
+
+#[test]
+fn breaker_then_expand_flow_runs_over_both_backings() {
+    // Each `a` with an out-`KNOWS`, in age order (Bob 20, Alice 30, Carol 35), walks the edge it
+    // was bound by again: the `WITH`'s `ScopeMark` opens a fresh uniqueness scope.
+    let marked = table(&[&["Bob", "Carol"], &["Alice", "Bob"], &["Carol", "Dave"]]);
+    over_people(
+        "mirror-sort-expand",
+        Flow::BreakerThenExpand { mark: true },
+        &marked,
+    );
+    // Without it the buffered trail still holds that edge, so the second hop finds nothing.
+    over_people(
+        "mirror-sort-expand-unmarked",
+        Flow::BreakerThenExpand { mark: false },
+        &[],
+    );
 }

@@ -1,6 +1,8 @@
 //! Canonical wire fixture descriptors and their producer.
 
 mod build;
+mod error;
+mod response;
 mod seed;
 
 /// The protocol document family a fixture belongs to.
@@ -36,5 +38,8 @@ pub struct FixtureCase {
 
 /// Every canonical fixture case, sorted strictly by id.
 pub fn all_cases() -> Vec<FixtureCase> {
-    build::sorted(seed::cases())
+    let mut cases = seed::cases();
+    cases.extend(error::cases());
+    cases.extend(response::cases());
+    build::sorted(cases)
 }

@@ -42,13 +42,22 @@ pub(super) fn protobuf_case(
     name: &str,
     message: &impl prost::Message,
 ) -> FixtureCase {
+    protobuf_bytes_case(family, name, message.encode_to_vec())
+}
+
+/// A protobuf twin whose bytes the server encodes through its own helper.
+pub(super) fn protobuf_bytes_case(
+    family: FixtureFamily,
+    name: &str,
+    bytes: Vec<u8>,
+) -> FixtureCase {
     let family_name = family_name(family);
     FixtureCase {
         family,
         encoding: FixtureEncoding::Protobuf,
         id: format!("{family_name}.{name}.protobuf"),
         path: format!("{family_name}/{name}.pb"),
-        bytes: message.encode_to_vec(),
+        bytes,
     }
 }
 

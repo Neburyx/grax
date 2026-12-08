@@ -63,6 +63,7 @@ const V2_ITEMS: &[&str] = &[
     "hydrate_reserved_rows_product",
     "MaterializeResults",
     "Eager",
+    "Distinct",
 ];
 
 // ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------

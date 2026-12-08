@@ -15,10 +15,12 @@
 
 mod cell;
 mod cursor;
+mod distinct;
 mod eager;
 mod error;
 mod exec;
 mod frame;
+mod groupkey;
 mod materialize;
 mod pipe;
 mod preflight;
@@ -29,6 +31,7 @@ mod test_ops;
 mod timed;
 
 pub use cell::{EvalCell, ResultRow};
+pub use distinct::Distinct;
 pub use eager::Eager;
 pub use error::{map_write_error, TraverseError};
 pub use exec::{Caps, ExecCtx, OpId, Operator, SingleRow};

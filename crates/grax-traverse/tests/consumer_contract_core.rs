@@ -66,7 +66,7 @@ const V2_ITEMS: [&str; 12] = [
 ];
 
 /// The V3 names root-exported so far (V3 division §3.4).
-const V3_ITEMS: [&str; 1] = ["Expand"];
+const V3_ITEMS: [&str; 3] = ["Expand", "ExpandInto", "IntoTarget"];
 
 // ---- ExecError replica (`execute.rs:140-184`) ----------------------------------------------
 
@@ -898,7 +898,7 @@ fn every_root_export_is_mirrored() {
         exports, expected,
         "the crate root is exactly the §1a surface plus the V2 and landed V3 names"
     );
-    assert_eq!(exports.len(), 30, "V1, V2 and V3 names do not overlap");
+    assert_eq!(exports.len(), 32, "V1, V2 and V3 names do not overlap");
 }
 
 #[test]

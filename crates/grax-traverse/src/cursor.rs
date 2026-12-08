@@ -129,6 +129,19 @@ pub(crate) fn adjacent<'t, T: Topology + ?Sized>(
         .map(Counted::new)
 }
 
+/// The relationships joining `from` and `into` in `direction`, optionally of one type.
+pub(crate) fn connecting<'t, T: Topology + ?Sized>(
+    topology: &'t T,
+    from: NodeId,
+    into: NodeId,
+    direction: Direction,
+    rel_type: Option<RelTypeId>,
+) -> Result<Counted<T::Neighbors<'t>>, TopologyError> {
+    topology
+        .edges_between(from, into, direction, rel_type)
+        .map(Counted::new)
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
 const ENGINE_NEEDLES: [&str; 3] = [
@@ -669,6 +670,22 @@ impl<'ast> Visit<'ast> for CursorCalls<'_> {
         }
         syn::visit::visit_expr_path(self, path);
     }
+
+    /// A bang-macro body that parses as comma-separated expressions is walked like code (OQ-3); any
+    /// other body (`vec![x; n]`, item-like bodies, non-expression patterns) is not checked.
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let parser = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+        if let Ok(exprs) = mac.parse_body_with(parser) {
+            // The parsed body does not live for `'ast`, so a nested visitor walks it.
+            let mut inner = CursorCalls {
+                methods: self.methods,
+                found: Vec::new(),
+            };
+            exprs.iter().for_each(|expr| inner.visit_expr(expr));
+            self.found.append(&mut inner.found);
+        }
+        syn::visit::visit_macro(self, mac);
+    }
 }
 
 /// `(file, method)` for every method-call or path-form use of a method on `methods` in a `.rs` file
@@ -947,7 +964,12 @@ fn j7_positive_control() {
     calls.visit_file(&parse_src(CURSOR_MODULE));
     assert_eq!(
         calls.found,
-        ["all_nodes_cursor", "label_cursor", "neighbors"]
+        [
+            "all_nodes_cursor",
+            "label_cursor",
+            "neighbors",
+            "edges_between"
+        ]
     );
 }
 
@@ -978,6 +1000,33 @@ fn j7_self_test() {
             ("b_path.rs".to_owned(), "all_nodes_cursor".to_owned()),
             ("ops/c_qself.rs".to_owned(), "prop_index_cursor".to_owned()),
             ("ops/d_value.rs".to_owned(), "neighbors".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn j7_macro_body_self_test() {
+    let in_vec = "pub fn f(t: &T) { let _ = vec![t.neighbors(n, d, None)]; }\n";
+    let in_assert = "pub fn f(r: &R) { assert!(r.label_cursor(1, None).is_ok()); }\n";
+    let nested = "fn t(t: &T) { assert!(matches!(t.edges_between(a, b, d, None), Ok(_))); }\n";
+    let residual = "pub fn f(t: &T) { let _ = vec![t.neighbors(n, d, None); 2]; }\n";
+
+    let tree = TempTree::new("macro-bodies");
+    tree.write(CURSOR_MODULE, &[in_vec, in_assert, nested].concat());
+    tree.write("residual.rs", residual);
+    assert!(
+        uncounted_cursor_calls(&tree.0, &J7_METHODS).is_empty(),
+        "the cursor module is exempt, and a `[x; n]` body is the recorded residual"
+    );
+    tree.write("a_vec.rs", in_vec);
+    tree.write("b_assert.rs", in_assert);
+    tree.write("c_nested.rs", nested);
+    assert_eq!(
+        uncounted_cursor_calls(&tree.0, &J7_METHODS),
+        [
+            ("a_vec.rs".to_owned(), "neighbors".to_owned()),
+            ("b_assert.rs".to_owned(), "label_cursor".to_owned()),
+            ("c_nested.rs".to_owned(), "edges_between".to_owned()),
         ]
     );
 }

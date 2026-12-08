@@ -3,11 +3,14 @@
 
 use std::fmt;
 
+use grax_core::ErrorCode;
+
 use crate::cell::check_validated_cell_size;
 use crate::plan::{canonical_time_coarse, NON_CANONICAL_TIME_COARSE};
 use crate::{
-    WireCell, WireError, WireErrorCode, WireIndexJobState, WirePlanDocument, WirePlanNode,
-    WireResponse, WireResponseBody, WireVersion,
+    proto, WireCell, WireError, WireErrorCode, WireErrorResponse, WireIndexJobState,
+    WirePlanDocument, WirePlanNode, WireResponse, WireResponseBody, WireTerminalBody,
+    WireTerminalEnvelope, WireTerminalReason, WireVersion,
 };
 
 /// A well-formed success result, whatever the transport.
@@ -150,6 +153,118 @@ pub fn consume_json_response(response: WireResponse) -> Result<ConsumerOutcome, 
             Ok(ConsumerOutcome::Plan { plan })
         }
         WireResponseBody::Committed => Ok(ConsumerOutcome::Committed),
+    }
+}
+
+/// The server executed and reported a sanitized error: a definitive result, never a transport loss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsumerFailure {
+    pub code: WireErrorCode,
+    /// Always the code's public message; anything else is rejected.
+    pub message: String,
+    pub partial_plan: Option<WirePlanDocument>,
+}
+
+/// A non-error terminal completion of a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsumerTerminal {
+    Clean {
+        rows_returned: u64,
+    },
+    /// An early, non-error completion; rows delivered before it are still meaningful.
+    Reason {
+        reason: WireTerminalReason,
+        rows_returned: u64,
+    },
+}
+
+/// What a well-formed terminal envelope folds to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TerminalFoldOutcome {
+    Terminal(ConsumerTerminal),
+    Failure(ConsumerFailure),
+}
+
+/// Folds a buffered JSON failure: the version, then the partial plan, then the message.
+pub fn consume_json_failure(response: WireErrorResponse) -> Result<ConsumerFailure, ConsumerError> {
+    check_version(response.format_version)?;
+    if let Some(plan) = &response.partial_plan {
+        check_plan(plan)?;
+    }
+    check_message(response.code, &response.message)?;
+    Ok(ConsumerFailure {
+        code: response.code,
+        message: response.message,
+        partial_plan: response.partial_plan,
+    })
+}
+
+/// Folds a protobuf `ErrorDetail`: the version, the code, the partial plan, then the message. The
+/// plan conversion rejects a non-canonical `time_coarse` before the plan check sees uniformity.
+pub fn consume_proto_failure(
+    detail: &proto::ErrorDetail,
+) -> Result<ConsumerFailure, ConsumerError> {
+    check_version(WireVersion(detail.format_version))?;
+    let code = proto::ErrorCode::try_from(detail.code)
+        .map_err(|_| WireError::UnknownEnum)
+        .and_then(proto::proto_error_code_to_wire)
+        .map_err(payload)?;
+    let partial_plan = match &detail.partial_plan {
+        Some(plan) => {
+            let plan = proto::plan_document_to_wire(plan).map_err(payload)?;
+            check_plan(&plan)?;
+            Some(plan)
+        }
+        None => None,
+    };
+    check_message(code, &detail.message)?;
+    Ok(ConsumerFailure {
+        code,
+        message: detail.message.clone(),
+        partial_plan,
+    })
+}
+
+/// The terminal fold both read-stream consumers share: the version, then the body.
+pub fn fold_terminal_envelope(
+    envelope: WireTerminalEnvelope,
+) -> Result<TerminalFoldOutcome, ConsumerError> {
+    check_version(envelope.format_version)?;
+    Ok(match envelope.body {
+        WireTerminalBody::Clean { stats } => {
+            TerminalFoldOutcome::Terminal(ConsumerTerminal::Clean {
+                rows_returned: stats.rows_returned,
+            })
+        }
+        WireTerminalBody::Reason { reason, stats } => {
+            TerminalFoldOutcome::Terminal(ConsumerTerminal::Reason {
+                reason,
+                rows_returned: stats.rows_returned,
+            })
+        }
+        WireTerminalBody::Error { code, message } => {
+            check_message(code, &message)?;
+            TerminalFoldOutcome::Failure(ConsumerFailure {
+                code,
+                message,
+                partial_plan: None,
+            })
+        }
+    })
+}
+
+/// Exactly `proto_to_terminal_envelope` then [`fold_terminal_envelope`].
+pub fn consume_proto_terminal(
+    envelope: &proto::TerminalEnvelope,
+) -> Result<TerminalFoldOutcome, ConsumerError> {
+    fold_terminal_envelope(proto::proto_to_terminal_envelope(envelope).map_err(payload)?)
+}
+
+fn check_message(code: WireErrorCode, message: &str) -> Result<(), ConsumerError> {
+    if message == ErrorCode::from(code).public_message() {
+        Ok(())
+    } else {
+        Err(ConsumerError::NonCanonicalFailureMessage { code })
     }
 }
 

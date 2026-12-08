@@ -295,6 +295,8 @@ fn cancel_and_control_shapes() {
         handle: handle.clone(),
         control: WireControlMetadata::default(),
     };
+    // grax-cli/src/application.rs:1296 (a CLI session's `.control`; the member scan's form).
+    assert_eq!(cancel.control, WireControlMetadata::default());
     let cancel_body = to_json(&cancel).expect("encode cancel");
     let (registered, ack) = handle_cancel(cancel_body.as_bytes()).expect("a valid cancel");
     assert_eq!(registered.as_wire(), &handle);

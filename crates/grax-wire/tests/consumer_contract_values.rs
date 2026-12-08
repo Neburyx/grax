@@ -42,6 +42,9 @@ fn version_shapes() {
     let next: u32 = WireVersion::CURRENT.0 + 1;
     let proto_field: u32 = WIRE_VERSION.0;
     assert_eq!(next, proto_field + 1);
+    // plan_rendering.rs:120 (`"Segment 0:"`, a literal the member scan keeps): the `0:` form.
+    let WireVersion { 0: two } = WIRE_VERSION;
+    assert_eq!(two, 2);
     // phase5_gate.rs:7207: `.0` inside `json!`.
     let body = serde_json::json!({ "format_version": WIRE_VERSION.0 });
     assert_eq!(body.to_string(), r#"{"format_version":2}"#);
@@ -433,6 +436,8 @@ fn entity_literal_shapes() {
         dst: grax_core::NodeId(2),
         props: std::collections::BTreeMap::new(),
     };
+    // grax-cli/tests/machine_rendering.rs:553-554: the endpoint reads.
+    assert_eq!((edge_a.src, edge_a.dst), (NodeId(1), NodeId(2)));
     // phase6_gate.rs:3132-3175: projection over clones, single-field mutations.
     let project = |node: &WireNode, edge: &WireEdge| {
         from_rows(

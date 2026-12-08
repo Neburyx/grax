@@ -21,7 +21,11 @@ pub use codec::{
     decode_index_job, decode_index_list, decode_request, decode_response, decode_schema_response,
     decode_terminal_envelope, from_json, to_json,
 };
-pub use consumer::{consume_json_response, ConsumerError, ConsumerOutcome, ReadStreamViolation};
+pub use consumer::{
+    consume_json_failure, consume_json_response, consume_proto_failure, consume_proto_terminal,
+    fold_terminal_envelope, ConsumerError, ConsumerFailure, ConsumerOutcome, ConsumerTerminal,
+    ReadStreamViolation, TerminalFoldOutcome,
+};
 pub use convert::{
     convert_failure, convert_outcome, convert_value, convert_wire_params, EntityNameResolver,
 };

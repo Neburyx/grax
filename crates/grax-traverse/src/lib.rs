@@ -29,6 +29,7 @@ mod cell;
 pub mod control_test;
 #[cfg(test)]
 mod control_tests;
+mod create;
 mod cursor;
 mod distinct;
 mod eager;
@@ -55,6 +56,7 @@ mod varlen;
 pub use aggregate::{aggregate_over, AggColumn, AggKind, Aggregate, GroupColumn};
 pub use applyseek::{AppliedSeekFn, ApplySeek};
 pub use cell::{EvalCell, ResultRow};
+pub use create::{Create, CreateEdgeSpec, CreateNodeSpec};
 pub use distinct::Distinct;
 pub use eager::Eager;
 pub use error::{map_write_error, TraverseError};

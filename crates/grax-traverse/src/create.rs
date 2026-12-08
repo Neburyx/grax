@@ -1,0 +1,666 @@
+//! `CREATE`: stages each input row's new nodes, then its new relationships, through the statement's
+//! write transaction, and yields the row with the created entities bound.
+
+use grax_core::{LabelId, PropKeyId, PropMap, RelTypeId, Value};
+use grax_storage::WriteTxn;
+
+use crate::cell::EvalCell;
+use crate::error::{map_write_error, TraverseError};
+use crate::exec::{ExecCtx, OpId, Operator};
+use crate::frame::Frame;
+use crate::pipe::ProjectFn;
+use crate::profile::ProfileSink;
+
+/// One node a `CREATE` pattern introduces. A node the pattern reuses (already bound) has no spec:
+/// it appears only as an edge endpoint slot.
+pub struct CreateNodeSpec<'t> {
+    /// Receives the created node's `NodeRef`.
+    pub slot: usize,
+    pub labels: Vec<LabelId>,
+    /// Evaluated on the row's frame, in order; a repeated key keeps the last value.
+    pub props: Vec<(PropKeyId, ProjectFn<'t>)>,
+}
+
+/// One relationship a `CREATE` pattern introduces, between two slots that hold nodes by the time
+/// the relationships are created. The direction is already resolved: `from_slot` is the source.
+pub struct CreateEdgeSpec<'t> {
+    pub from_slot: usize,
+    pub to_slot: usize,
+    /// Receives the created relationship's `EdgeRef` when the pattern names it.
+    pub edge_slot: Option<usize>,
+    pub rel_type: RelTypeId,
+    pub props: Vec<(PropKeyId, ProjectFn<'t>)>,
+}
+
+/// Creates, for each input row, every node spec in written order and then every edge spec in
+/// written order, and yields the row with the input's slots intact.
+///
+/// Each node is bound into its slot before the next spec's properties are evaluated, so a later
+/// spec's expression sees an earlier node. A property cell must be a storable value: an unbound
+/// slot, a node, a relationship or a path (also inside a list or map) is `NotAPropertyValue`,
+/// raised before storage is called, so it does not poison the write transaction; whatever the row
+/// already staged stays staged, and the caller must not commit after an error. Storage errors go
+/// through [`map_write_error`]; an edge endpoint slot that holds no node is `SlotNotNode`.
+///
+/// After an error, or at the end of its input, the input is dropped and every later `next` is
+/// `Ok(false)` without a pull.
+pub struct Create<'t, P> {
+    id: OpId,
+    input: Option<Box<dyn Operator<P> + 't>>,
+    nodes: Vec<CreateNodeSpec<'t>>,
+    edges: Vec<CreateEdgeSpec<'t>>,
+    write: &'t WriteTxn<'t>,
+}
+
+impl<'t, P> Create<'t, P> {
+    /// Stages through `write` per row of `input`, recording rows under `id`.
+    pub fn new(
+        id: OpId,
+        input: Box<dyn Operator<P> + 't>,
+        nodes: Vec<CreateNodeSpec<'t>>,
+        edges: Vec<CreateEdgeSpec<'t>>,
+        write: &'t WriteTxn<'t>,
+    ) -> Self {
+        Self {
+            id,
+            input: Some(input),
+            nodes,
+            edges,
+            write,
+        }
+    }
+
+    /// Stages one row's nodes, then its relationships, binding each created id as it goes.
+    fn stage_row(&self, frame: &mut Frame) -> Result<(), TraverseError> {
+        for spec in &self.nodes {
+            let props = props(&spec.props, frame)?;
+            let id = self
+                .write
+                .create_node(spec.labels.clone(), props)
+                .map_err(map_write_error)?;
+            frame.set_slot(spec.slot, EvalCell::NodeRef(id));
+        }
+        for spec in &self.edges {
+            let from = frame.node_at(spec.from_slot)?;
+            let to = frame.node_at(spec.to_slot)?;
+            let props = props(&spec.props, frame)?;
+            let id = self
+                .write
+                .create_edge(from, to, spec.rel_type, props)
+                .map_err(map_write_error)?;
+            if let Some(slot) = spec.edge_slot {
+                frame.set_slot(slot, EvalCell::EdgeRef(id));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Converts a cell to a storable value. `Null` passes through: storage drops null entries.
+fn property_value(cell: &EvalCell) -> Result<Value, TraverseError> {
+    match cell {
+        EvalCell::Value(v) => Ok(v.clone()),
+        EvalCell::Empty => Err(TraverseError::NotAPropertyValue("an unbound value")),
+        EvalCell::NodeRef(_) => Err(TraverseError::NotAPropertyValue("a node")),
+        EvalCell::EdgeRef(_) => Err(TraverseError::NotAPropertyValue("an edge")),
+        EvalCell::PathRef { .. } => Err(TraverseError::NotAPropertyValue("a path")),
+        EvalCell::List(cells) => cells
+            .iter()
+            .map(property_value)
+            .collect::<Result<_, _>>()
+            .map(Value::List),
+        EvalCell::Map(cells) => cells
+            .iter()
+            .map(|(k, c)| Ok((k.clone(), property_value(c)?)))
+            .collect::<Result<_, _>>()
+            .map(Value::Map),
+    }
+}
+
+fn props(specs: &[(PropKeyId, ProjectFn<'_>)], frame: &Frame) -> Result<PropMap, TraverseError> {
+    specs
+        .iter()
+        .map(|(key, f)| Ok((*key, property_value(&f(frame)?)?)))
+        .collect()
+}
+
+impl<P: ProfileSink> Operator<P> for Create<'_, P> {
+    fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        let Some(input) = self.input.as_mut() else {
+            return Ok(false);
+        };
+        let staged = input
+            .next(frame, ctx)
+            .and_then(|more| more.then(|| self.stage_row(frame)).transpose());
+        match staged {
+            Ok(Some(())) => {
+                ctx.profile().record_row(self.id);
+                Ok(true)
+            }
+            Ok(None) => {
+                self.input = None;
+                Ok(false)
+            }
+            Err(e) => {
+                self.input = None;
+                Err(e)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use grax_core::{
+        EdgeId, LabelId, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId, Value,
+    };
+    use grax_storage::{Database, StorageError, WriteLimits, WriteTxn};
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+
+    use super::{property_value, Create, CreateEdgeSpec, CreateNodeSpec};
+    use crate::cell::EvalCell;
+    use crate::error::TraverseError;
+    use crate::exec::{Caps, ExecCtx, OpId, Operator};
+    use crate::frame::Frame;
+    use crate::pipe::ProjectFn;
+    use crate::profile::{CollectProfile, NoProfile};
+    use crate::scan::AllNodesScan;
+    use crate::test_ops::{assert_err, Probe, Trip};
+
+    type Owned = OwnedTemporaryDatabase<Database>;
+    type Ctx<'a> = ExecCtx<'a, CollectProfile>;
+
+    const OP: OpId = OpId(1);
+
+    fn fresh(tag: &str, limits: WriteLimits) -> (TemporaryCleanupAuthority, Owned) {
+        let target = TemporaryDatabaseTarget::reserve(tag).expect("reserve");
+        let authority = TemporaryCleanupAuthority::new(target);
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |p| Database::create_with_limits(p, limits))
+                .expect("create the database");
+        (authority, owned)
+    }
+
+    /// Closes the handle and opens the same files again, so reads see only what is durable.
+    fn reopen(authority: &TemporaryCleanupAuthority, owned: Owned) -> Owned {
+        drop(owned);
+        OwnedTemporaryDatabase::create(authority, |p| Database::open(p)).expect("reopen")
+    }
+
+    /// Every yielded row's first `width` slots, then the terminal (`Ok` at the end of input).
+    fn drive(
+        op: &mut dyn Operator<CollectProfile>,
+        ctx: &Ctx<'_>,
+        frame: &mut Frame,
+        width: usize,
+    ) -> (Vec<Vec<EvalCell>>, Result<(), TraverseError>) {
+        let mut rows = Vec::new();
+        loop {
+            match op.next(frame, ctx) {
+                Ok(true) => rows.push((0..width).map(|i| frame.get(i).clone()).collect()),
+                Ok(false) => return (rows, Ok(())),
+                Err(e) => return (rows, Err(e)),
+            }
+        }
+    }
+
+    fn int(i: i64) -> EvalCell {
+        EvalCell::Value(Value::Int(i))
+    }
+
+    fn lit(v: Value) -> ProjectFn<'static> {
+        Box::new(move |_| Ok(EvalCell::Value(v.clone())))
+    }
+
+    fn slot_of(i: usize) -> ProjectFn<'static> {
+        Box::new(move |frame| Ok(frame.get(i).clone()))
+    }
+
+    fn node_spec(
+        slot: usize,
+        props: Vec<(PropKeyId, ProjectFn<'static>)>,
+    ) -> CreateNodeSpec<'static> {
+        CreateNodeSpec {
+            slot,
+            labels: vec![LabelId(1)],
+            props,
+        }
+    }
+
+    fn edge_spec(
+        from_slot: usize,
+        to_slot: usize,
+        edge_slot: Option<usize>,
+    ) -> CreateEdgeSpec<'static> {
+        CreateEdgeSpec {
+            from_slot,
+            to_slot,
+            edge_slot,
+            rel_type: RelTypeId(1),
+            props: Vec::new(),
+        }
+    }
+
+    fn debug<T: std::fmt::Debug>(t: T) -> String {
+        format!("{t:?}")
+    }
+
+    fn node_of(cell: &EvalCell) -> NodeId {
+        match cell {
+            EvalCell::NodeRef(id) => *id,
+            cell => panic!("not a node: {cell:?}"),
+        }
+    }
+
+    fn edge_of(cell: &EvalCell) -> EdgeId {
+        cell.as_edge()
+            .unwrap_or_else(|| panic!("not an edge: {cell:?}"))
+    }
+
+    /// Every committed node, through a counted scan over a snapshot.
+    fn node_ids(db: &Database) -> Vec<NodeId> {
+        let snapshot = db.snapshot_read().expect("snapshot");
+        let gov = MemoryGovernor::new(1 << 20);
+        let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+        let mut scan = AllNodesScan::new(OpId(0), &snapshot, 0);
+        let mut frame = Frame::new(1, 0);
+        let mut ids = Vec::new();
+        while scan.next(&mut frame, &ctx).expect("scan") {
+            ids.push(frame.node_at(0).expect("a node"));
+        }
+        ids
+    }
+
+    /// A committed node's labels and properties (`Debug`: `Value` has no `PartialEq`).
+    fn stored(db: &Database, id: NodeId) -> String {
+        let node = db.node(id).expect("read").expect("present");
+        debug((node.labels, node.props))
+    }
+
+    fn props_of(entries: &[(u32, Value)]) -> PropMap {
+        entries
+            .iter()
+            .map(|(k, v)| (PropKeyId(*k), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn one_node_per_row_in_row_order() {
+        let (authority, owned) = fresh("create-rows", WriteLimits::default());
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let write = owned.handle().begin_write().expect("write");
+        let (probe, _) = Probe::new(
+            vec![vec![int(10)], vec![int(20)], vec![int(30)]],
+            Trip::Never,
+        );
+        let nodes = vec![node_spec(1, vec![(PropKeyId(0), slot_of(0))])];
+        let mut op = Create::new(OP, Box::new(probe), nodes, Vec::new(), &write);
+        let (rows, end) = drive(&mut op, &ctx, &mut Frame::new(2, 0), 2);
+        drop(op);
+        end.expect("drive");
+        write.commit().expect("commit");
+        let ids: Vec<NodeId> = rows.iter().map(|row| node_of(&row[1])).collect();
+        let values: Vec<String> = rows.iter().map(|row| debug(&row[0])).collect();
+        assert_eq!(
+            values,
+            [int(10), int(20), int(30)].map(debug),
+            "input slots intact"
+        );
+        let owned = reopen(&authority, owned);
+        assert_eq!(
+            node_ids(owned.handle()),
+            ids,
+            "one node per row, in row order"
+        );
+        for (id, v) in ids.iter().zip([10, 20, 30]) {
+            let want = (vec![LabelId(1)], props_of(&[(0, Value::Int(v))]));
+            assert_eq!(stored(owned.handle(), *id), debug(want));
+        }
+        assert_eq!((profile.rows_for(OP), profile.work_for(OP)), (3, 0));
+    }
+
+    #[test]
+    fn edges_follow_nodes_in_written_order() {
+        let (authority, owned) = fresh("create-edges", WriteLimits::default());
+        let reused = owned
+            .handle()
+            .create_node(Vec::new(), PropMap::new())
+            .expect("r");
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let write = owned.handle().begin_write().expect("write");
+        let (probe, _) = Probe::new(vec![vec![EvalCell::NodeRef(reused)]], Trip::Never);
+        let nodes = vec![
+            node_spec(1, Vec::new()),
+            node_spec(2, Vec::new()),
+            node_spec(3, Vec::new()),
+        ];
+        let mut named = edge_spec(1, 2, Some(4));
+        named.props = vec![(PropKeyId(0), lit(Value::Int(7)))];
+        // `(c)<-[:R2]-(b)` written as the consumer swaps an `Incoming` step: c is the source.
+        let mut swapped = edge_spec(3, 2, Some(5));
+        swapped.rel_type = RelTypeId(2);
+        let mut unnamed = edge_spec(0, 1, None);
+        unnamed.rel_type = RelTypeId(3);
+        let edges = vec![named, swapped, unnamed];
+        let mut op = Create::new(OP, Box::new(probe), nodes, edges, &write);
+        let (rows, end) = drive(&mut op, &ctx, &mut Frame::new(6, 0), 6);
+        drop(op);
+        end.expect("drive");
+        write.commit().expect("commit");
+        let [row] = rows.as_slice() else {
+            panic!("one row");
+        };
+        assert_eq!(node_of(&row[0]), reused, "the reused endpoint is kept");
+        let [a, b, c] = [1, 2, 3].map(|i| node_of(&row[i]));
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        assert_eq!(
+            node_ids(db),
+            [reused, a, b, c],
+            "no node for the reused endpoint"
+        );
+        let e1 = db.edge(edge_of(&row[4])).expect("read").expect("e1");
+        assert_eq!((e1.src, e1.dst, e1.ty), (a, b, RelTypeId(1)));
+        assert_eq!(debug(e1.props), debug(props_of(&[(0, Value::Int(7))])));
+        let e2 = db.edge(edge_of(&row[5])).expect("read").expect("e2");
+        assert_eq!((e2.src, e2.dst, e2.ty), (c, b, RelTypeId(2)));
+        let out = db.out_neighbors(reused).expect("out");
+        assert_eq!(
+            debug(out.iter().map(|&(_, n, t)| (n, t)).collect::<Vec<_>>()),
+            debug([(a, RelTypeId(3))])
+        );
+    }
+
+    #[test]
+    fn a_later_spec_sees_an_earlier_node() {
+        let (_authority, owned) = fresh("create-sees", WriteLimits::default());
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let write = owned.handle().begin_write().expect("write");
+        let (probe, _) = Probe::new(vec![Vec::new()], Trip::Never);
+        let earlier: ProjectFn<'static> = Box::new(|frame| match frame.get(1) {
+            EvalCell::NodeRef(id) => Ok(int(id.0 as i64)),
+            cell => Ok(cell.clone()),
+        });
+        let nodes = vec![
+            node_spec(1, Vec::new()),
+            node_spec(2, vec![(PropKeyId(0), earlier)]),
+        ];
+        let mut op = Create::new(OP, Box::new(probe), nodes, Vec::new(), &write);
+        let (rows, end) = drive(&mut op, &ctx, &mut Frame::new(3, 0), 3);
+        drop(op);
+        end.expect("drive");
+        write.commit().expect("commit");
+        let [a, b] = [1, 2].map(|i| node_of(&rows[0][i]));
+        let want = (vec![LabelId(1)], props_of(&[(0, Value::Int(a.0 as i64))]));
+        assert_eq!(stored(owned.handle(), b), debug(want));
+    }
+
+    #[test]
+    fn property_values_convert_or_refuse() {
+        let path = EvalCell::PathRef {
+            nodes: vec![NodeId(1)],
+            edges: Vec::new(),
+        };
+        let nested = |inner: EvalCell| EvalCell::Map(BTreeMap::from([("k".to_owned(), inner)]));
+        let refused = [
+            (EvalCell::Empty, "an unbound value"),
+            (EvalCell::NodeRef(NodeId(1)), "a node"),
+            (EvalCell::EdgeRef(EdgeId(1)), "an edge"),
+            (path, "a path"),
+            (
+                EvalCell::List(vec![int(1), EvalCell::NodeRef(NodeId(1))]),
+                "a node",
+            ),
+            (nested(EvalCell::EdgeRef(EdgeId(1))), "an edge"),
+        ];
+        for (cell, payload) in refused {
+            assert_err(
+                &property_value(&cell),
+                &TraverseError::NotAPropertyValue(payload),
+            );
+        }
+        let mixed = EvalCell::List(vec![int(1), nested(EvalCell::Value(Value::Null))]);
+        let want = Value::List(vec![
+            Value::Int(1),
+            Value::Map(BTreeMap::from([("k".to_owned(), Value::Null)])),
+        ]);
+        assert_eq!(
+            debug(property_value(&mixed)),
+            debug(Ok::<_, ()>(want.clone()))
+        );
+
+        let (_authority, owned) = fresh("create-values", WriteLimits::default());
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let write = owned.handle().begin_write().expect("write");
+        let (probe, _) = Probe::new(vec![vec![mixed]], Trip::Never);
+        let props = vec![
+            (PropKeyId(0), lit(Value::Null)),
+            (PropKeyId(1), slot_of(0)),
+            (PropKeyId(2), lit(Value::Int(1))),
+            (PropKeyId(2), lit(Value::Int(2))),
+        ];
+        let mut op = Create::new(
+            OP,
+            Box::new(probe),
+            vec![node_spec(1, props)],
+            Vec::new(),
+            &write,
+        );
+        let (rows, end) = drive(&mut op, &ctx, &mut Frame::new(2, 0), 2);
+        drop(op);
+        end.expect("drive");
+        write.commit().expect("commit");
+        let stored_as = (vec![LabelId(1)], props_of(&[(1, want), (2, Value::Int(2))]));
+        assert_eq!(
+            stored(owned.handle(), node_of(&rows[0][1])),
+            debug(stored_as),
+            "null dropped, last key kept"
+        );
+    }
+
+    /// `CREATE (x {ok: 1}), (y {bad: <a node>})` over one row: `x` is staged, then `y` is refused.
+    /// Returns `x`.
+    fn refused_after_staging(write: &WriteTxn<'_>) -> NodeId {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let (probe, seen) = Probe::new(vec![vec![EvalCell::NodeRef(NodeId(99))]], Trip::Never);
+        let nodes = vec![
+            node_spec(1, vec![(PropKeyId(0), lit(Value::Int(1)))]),
+            node_spec(2, vec![(PropKeyId(1), slot_of(0))]),
+        ];
+        let mut op = Create::new(OP, Box::new(probe), nodes, Vec::new(), write);
+        let mut frame = Frame::new(3, 0);
+        let (rows, end) = drive(&mut op, &ctx, &mut frame, 3);
+        assert!(rows.is_empty());
+        assert_err(&end, &TraverseError::NotAPropertyValue("a node"));
+        assert!(
+            matches!(frame.get(2), EvalCell::Empty),
+            "y was never created"
+        );
+        assert!(!write.is_poisoned(), "refused before storage was called");
+        assert!(!op.next(&mut frame, &ctx).expect("fused"));
+        assert_eq!(seen.pulls.get(), 1, "not pulled again");
+        node_of(frame.get(1))
+    }
+
+    #[test]
+    fn a_refused_property_does_not_poison() {
+        let (authority, owned) = fresh("create-partial", WriteLimits::default());
+        let write = owned.handle().begin_write().expect("write");
+        refused_after_staging(&write);
+        write.rollback();
+        let owned = reopen(&authority, owned);
+        assert!(
+            node_ids(owned.handle()).is_empty(),
+            "rolled back: nothing durable"
+        );
+
+        let write = owned.handle().begin_write().expect("write");
+        let x = refused_after_staging(&write);
+        let later = write
+            .create_node(Vec::new(), PropMap::new())
+            .expect("still writable");
+        write
+            .commit()
+            .expect("not poisoned, so the staged prefix commits");
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        assert_eq!(node_ids(db), [x, later], "x and the later node; no y");
+        let want = (vec![LabelId(1)], props_of(&[(0, Value::Int(1))]));
+        assert_eq!(stored(db, x), debug(want));
+    }
+
+    #[test]
+    fn write_too_large_maps_and_poisons() {
+        let limits = WriteLimits {
+            max_write_mutations: 2,
+            ..WriteLimits::default()
+        };
+        let (_authority, owned) = fresh("create-too-large", limits);
+        let db = owned.handle();
+        let [n0, n1] = [0, 1].map(|_| db.create_node(Vec::new(), PropMap::new()).expect("node"));
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        // A labelled node costs four mutations (`commit_truth.rs:338-405`). The edge's cost is
+        // storage's own (`db.rs` `batch_apply_create_edge`) and only the mapping matters here, so
+        // its leg matches the reason's prefix.
+        let shapes = [
+            (vec![node_spec(0, Vec::new())], Vec::new(), "mutations 4/2"),
+            (Vec::new(), vec![edge_spec(0, 1, None)], "mutations "),
+        ];
+        for (nodes, edges, cost) in shapes {
+            let write = db.begin_write().expect("write");
+            let row = vec![EvalCell::NodeRef(n0), EvalCell::NodeRef(n1)];
+            let (probe, seen) = Probe::new(vec![row.clone(), row], Trip::Never);
+            let mut op = Create::new(OP, Box::new(probe), nodes, edges, &write);
+            let mut frame = Frame::new(2, 0);
+            let (rows, end) = drive(&mut op, &ctx, &mut frame, 2);
+            assert!(rows.is_empty());
+            match end {
+                Err(TraverseError::WriteTooLarge(reason)) => {
+                    assert!(reason.contains(cost), "{reason}")
+                }
+                end => panic!("expected WriteTooLarge, got {end:?}"),
+            }
+            assert!(!op.next(&mut frame, &ctx).expect("fused"));
+            assert_eq!(seen.pulls.get(), 1);
+            drop(op);
+            assert!(write.is_poisoned());
+            assert!(matches!(
+                write.commit(),
+                Err(StorageError::WriteTooLarge { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn edge_endpoints_and_props_are_checked() {
+        let (_authority, owned) = fresh("create-endpoints", WriteLimits::default());
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        // Slot 0 holds a value, slot 1 nothing, slot 2 the row's staged node. The last case has
+        // both a bad endpoint and a bad property: the endpoint is checked first.
+        let cases = [
+            (0, 2, false, TraverseError::SlotNotNode(0)),
+            (2, 1, false, TraverseError::SlotNotNode(1)),
+            (2, 2, true, TraverseError::NotAPropertyValue("a node")),
+            (0, 2, true, TraverseError::SlotNotNode(0)),
+        ];
+        for (from, to, node_prop, want) in cases {
+            let write = owned.handle().begin_write().expect("write");
+            let (probe, seen) = Probe::new(vec![vec![int(1), EvalCell::Empty]], Trip::Never);
+            let mut edge = edge_spec(from, to, None);
+            if node_prop {
+                edge.props = vec![(PropKeyId(0), slot_of(2))];
+            }
+            let nodes = vec![node_spec(2, Vec::new())];
+            let mut op = Create::new(OP, Box::new(probe), nodes, vec![edge], &write);
+            let mut frame = Frame::new(3, 0);
+            let (rows, end) = drive(&mut op, &ctx, &mut frame, 3);
+            assert!(rows.is_empty());
+            assert_err(&end, &want);
+            node_of(frame.get(2));
+            assert!(!write.is_poisoned(), "refused before storage was called");
+            assert!(!op.next(&mut frame, &ctx).expect("fused"));
+            assert_eq!(seen.pulls.get(), 1, "not pulled again");
+        }
+    }
+
+    #[test]
+    fn input_errors_end_and_no_cap() {
+        let (authority, owned) = fresh("create-input", WriteLimits::default());
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let write = owned.handle().begin_write().expect("write");
+        let (probe, seen) = Probe::new(vec![Vec::new(), Vec::new()], Trip::Fail(2));
+        let mut op = Create::new(
+            OP,
+            Box::new(probe),
+            vec![node_spec(0, Vec::new())],
+            Vec::new(),
+            &write,
+        );
+        let mut frame = Frame::new(1, 0);
+        let (rows, end) = drive(&mut op, &ctx, &mut frame, 1);
+        assert_eq!(rows.len(), 1);
+        assert_err(&end, &TraverseError::Dangling("test"));
+        assert!(!op.next(&mut frame, &ctx).expect("fused"));
+        assert_eq!(seen.pulls.get(), 2, "not pulled again");
+        drop(op);
+        write.rollback();
+
+        let capped = ExecCtx::new(
+            &profile,
+            &gov,
+            Caps {
+                max_rows: 0,
+                ..Caps::default()
+            },
+        );
+        let write = owned.handle().begin_write().expect("write");
+        let (empty, seen) = Probe::new(Vec::new(), Trip::Never);
+        let mut op = Create::new(
+            OP,
+            Box::new(empty),
+            vec![node_spec(0, Vec::new())],
+            Vec::new(),
+            &write,
+        );
+        let (rows, end) = drive(&mut op, &capped, &mut frame, 1);
+        assert!(rows.is_empty() && end.is_ok());
+        assert!(!op.next(&mut frame, &capped).expect("ended"));
+        assert_eq!(seen.pulls.get(), 1, "the end drops the input");
+        drop(op);
+        let (two, _) = Probe::new(vec![Vec::new(), Vec::new()], Trip::Never);
+        let mut op = Create::new(
+            OP,
+            Box::new(two),
+            vec![node_spec(0, Vec::new())],
+            Vec::new(),
+            &write,
+        );
+        let (rows, end) = drive(&mut op, &capped, &mut frame, 1);
+        assert_eq!(rows.len(), 2, "Create has no row cap of its own");
+        end.expect("drive");
+        drop(op);
+        write.commit().expect("commit");
+        let owned = reopen(&authority, owned);
+        assert_eq!(node_ids(owned.handle()).len(), 2);
+    }
+}

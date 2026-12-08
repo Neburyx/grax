@@ -4,7 +4,9 @@
 //! terminals and row-cap admission over materialized trees on a persisted graph.
 //!
 //! Write part: `Create`'s batched path against its streaming path, the dispatcher, the chunk's
-//! accounting, and the injected create failure, over persisted databases read back after reopen.
+//! accounting, the injected create failure, and the write-frontier terminals (before, during and
+//! after staging, and across a chunk boundary) with commit, rollback and reopen, over persisted
+//! databases read back after reopen.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -1135,4 +1137,346 @@ fn the_failure_countdown_is_per_thread_sticky_and_reset() {
     let db = owned.handle();
     assert_eq!(node_ids(db).len(), ends.len() + 2 + 2);
     assert_eq!(edges_state(db, &ends).len(), 1);
+}
+
+// ---- Write-frontier terminals, rollback and reopen (V6a-4) -------------------------------------
+
+/// When a write drive is stopped.
+#[derive(Clone, Copy)]
+enum Stop {
+    /// The token is already cancelled and/or the deadline already passed.
+    Pre(Arm),
+    /// The hook trips at checkpoint `k`.
+    At(Arm, usize),
+    /// The last row's own property expression trips while that row is evaluated.
+    Last(Arm),
+    /// No control attached at all, so a batchable shape batches.
+    Free,
+}
+
+/// The error a trip reports: cancel wins over the deadline.
+fn reported(trip: Arm) -> String {
+    let error = match trip {
+        Arm::Cancel | Arm::Both => TraverseError::Cancelled,
+        Arm::Deadline => TraverseError::DeadlineExceeded,
+    };
+    format!("{:?}", Err::<(), _>(error))
+}
+
+fn fire(trip: Arm, token: &CancellationToken) {
+    if matches!(trip, Arm::Cancel | Arm::Both) {
+        token.cancel();
+    }
+    if matches!(trip, Arm::Deadline | Arm::Both) {
+        set_deadline_forced(true);
+    }
+}
+
+/// Except under `Free`, a token and a deadline are attached (so the drive streams, D-5); `Pre`
+/// arms them before the drive.
+fn stop_ctx<'a>(
+    gov: &'a MemoryGovernor,
+    stop: Stop,
+    token: &CancellationToken,
+) -> ExecCtx<'a, NoProfile> {
+    let ctx = ExecCtx::new(&NoProfile, gov, Caps::default());
+    let mut deadline = Deadline::after(Duration::from_secs(3600));
+    match stop {
+        Stop::Free => return ctx,
+        Stop::Pre(trip) => {
+            if matches!(trip, Arm::Cancel | Arm::Both) {
+                token.cancel();
+            }
+            if matches!(trip, Arm::Deadline | Arm::Both) {
+                deadline = Deadline::after(Duration::ZERO);
+            }
+        }
+        Stop::At(..) | Stop::Last(_) => {}
+    }
+    ctx.with_cancel(token.clone()).with_deadline(deadline)
+}
+
+/// `CREATE (:L {k: <slot 0>})` into slot 3; with `wide`, also a node into slot 2 and an unnamed
+/// relationship from slot 1 to it (two nodes and one relationship per row). Under `Last`, the key
+/// of row `n - 1` fires the trip before it is returned.
+fn tripping(
+    n: usize,
+    stop: Stop,
+    token: &CancellationToken,
+    wide: bool,
+) -> (Vec<CreateNodeSpec<'static>>, Vec<CreateEdgeSpec<'static>>) {
+    let token = token.clone();
+    let key: ProjectFn<'static> = Box::new(move |frame| {
+        let cell = frame.get(0).clone();
+        if let (Stop::Last(trip), EvalCell::Value(Value::Int(i))) = (stop, &cell) {
+            if *i as usize == n - 1 {
+                fire(trip, &token);
+            }
+        }
+        Ok(cell)
+    });
+    let mut nodes = one_node();
+    nodes[0].props = vec![(PropKeyId(0), key)];
+    if !wide {
+        return (nodes, Vec::new());
+    }
+    let (wide_nodes, _) = shape(2);
+    nodes.extend(wide_nodes.into_iter().skip(1));
+    (nodes, vec![edge(None)])
+}
+
+/// What one write drive did; both twins must agree on it.
+#[derive(Debug, PartialEq)]
+struct Ended {
+    end: String,
+    /// The caller's own control check after the drive.
+    after: String,
+    calls: usize,
+    /// The input's pulls after the first top-level `next`, and in all.
+    first: usize,
+    pulls: usize,
+    yielded: usize,
+}
+
+/// Drives `n` rows on two fresh databases, the first rolled back and the second committed, and
+/// reopens both. `frontier` puts `Create` between two `Eager`s, as the consumer compiles it; else
+/// it runs bare over the input. After an error the drive is fused (no pull, no hook call) and the
+/// governor is back at 0. Returns what the drive did and the (nodes, relationships) the commit made
+/// durable; the rolled-back twin holds none.
+fn case(tag: &str, frontier: bool, wide: bool, n: usize, stop: Stop) -> (Ended, (usize, usize)) {
+    let mut runs = Vec::new();
+    let mut durable = (0, 0);
+    for commit in [false, true] {
+        let _reset = ResetGuard::new();
+        let (authority, owned, ends) = write_db(&format!("{tag}-{commit}"), WriteLimits::default());
+        let gov = MemoryGovernor::new(1 << 30);
+        let token = CancellationToken::new();
+        let ctx = stop_ctx(&gov, stop, &token);
+        let calls = match stop {
+            Stop::At(trip, k) => arm(Some(trip), k, &token),
+            _ => arm(None, 0, &token),
+        };
+        let write = owned.handle().begin_write().expect("write");
+        let (nodes, edges) = tripping(n, stop, &token, wide);
+        let (probe, seen) = Probe::new(rows(n, &ends), Trip::Never);
+        let mut input: Box<dyn Operator<NoProfile>> = Box::new(probe);
+        if frontier {
+            input = Box::new(Eager::new(OpId(0), input));
+        }
+        let mut op: Box<dyn Operator<NoProfile> + '_> =
+            Box::new(Create::new(OpId(1), input, nodes, edges, &write));
+        if frontier {
+            op = Box::new(Eager::new(OpId(2), op));
+        }
+        let mut frame = Frame::new(4, 0);
+        let (mut yielded, mut first) = (0, None);
+        let end = loop {
+            let step = op.next(&mut frame, &ctx);
+            first.get_or_insert(seen.pulls.get());
+            match step {
+                Ok(true) => yielded += 1,
+                Ok(false) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        if end.is_err() {
+            let (pulls, hooked) = (seen.pulls.get(), calls.get());
+            assert!(!op.next(&mut frame, &ctx).expect("fused"));
+            assert_eq!((seen.pulls.get(), calls.get()), (pulls, hooked), "{tag}");
+        }
+        assert_eq!(gov.in_use(), 0, "{tag}: released");
+        drop(op);
+        runs.push(Ended {
+            end: format!("{end:?}"),
+            after: format!("{:?}", ctx.check_control()),
+            calls: calls.get(),
+            first: first.unwrap_or(0),
+            pulls: seen.pulls.get(),
+            yielded,
+        });
+        if commit {
+            write.commit().expect("the staged prefix commits");
+        } else {
+            write.rollback();
+        }
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        let got = (
+            node_ids(db).len() - ends.len(),
+            edges_state(db, &ends).len(),
+        );
+        if commit {
+            durable = got;
+        } else {
+            assert_eq!(got, (0, 0), "{tag}: the rollback leaves the baseline");
+        }
+    }
+    let committed = runs.pop().expect("two twins");
+    assert_eq!(runs[0], committed, "{tag}: the twins agree");
+    (committed, durable)
+}
+
+/// The (nodes, relationships) `rows` rows create.
+fn entities(rows: usize, wide: bool) -> (usize, usize) {
+    if wide {
+        (2 * rows, rows)
+    } else {
+        (rows, 0)
+    }
+}
+
+const ARMS: [Arm; 3] = [Arm::Cancel, Arm::Deadline, Arm::Both];
+const OK: &str = "Ok(())";
+
+#[test]
+fn pre_armed_write_terminals_stage_nothing() {
+    for trip in ARMS {
+        for frontier in [false, true] {
+            for wide in [false, true] {
+                let tag = format!("create-pre-{frontier}-{wide}");
+                let (ended, durable) = case(&tag, frontier, wide, 5, Stop::Pre(trip));
+                assert_eq!(ended.end, reported(trip), "{tag}");
+                // The input `Eager` checks before its first pull; bare, `Create`'s own checkpoint.
+                let stopped_at = usize::from(!frontier);
+                let got = (ended.calls, ended.pulls, ended.yielded, durable);
+                assert_eq!(got, (stopped_at, stopped_at, 0, (0, 0)), "{tag}");
+            }
+        }
+    }
+    // Positive controls: uncontrolled (batched where batchable) and controlled but never tripped.
+    for stop in [Stop::Free, Stop::At(Arm::Both, usize::MAX)] {
+        for frontier in [false, true] {
+            for wide in [false, true] {
+                let tag = format!("create-free-{frontier}-{wide}");
+                let (ended, durable) = case(&tag, frontier, wide, 5, stop);
+                assert_eq!((ended.end.as_str(), ended.after.as_str()), (OK, OK));
+                let got = (ended.calls, ended.pulls, ended.yielded, durable);
+                assert_eq!(got, (5, 6, 5, entities(5, wide)), "{tag}");
+            }
+        }
+    }
+}
+
+#[test]
+fn armed_write_terminals_stop_before_the_row() {
+    for trip in ARMS {
+        for k in 1..=3 {
+            for frontier in [false, true] {
+                for wide in [false, true] {
+                    let tag = format!("create-at-{k}-{frontier}-{wide}");
+                    let (ended, durable) = case(&tag, frontier, wide, 5, Stop::At(trip, k));
+                    assert_eq!(ended.end, reported(trip), "{tag}");
+                    // Bare, the input is not pulled past the tripped row; the input `Eager` drained
+                    // all of it first.
+                    let pulls = if frontier { 6 } else { k };
+                    let yielded = if frontier { 0 } else { k - 1 };
+                    let got = (ended.calls, ended.pulls, ended.yielded, durable);
+                    assert_eq!(got, (k, pulls, yielded, entities(k - 1, wide)), "{tag}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_trip_raised_by_the_last_row_is_reported_after_staging() {
+    for trip in ARMS {
+        for wide in [false, true] {
+            // The output `Eager` checks before its next pull, with every row staged.
+            let tag = format!("create-last-frontier-{wide}");
+            let (ended, durable) = case(&tag, true, wide, 5, Stop::Last(trip));
+            assert_eq!(ended.end, reported(trip), "{tag}");
+            let got = (ended.calls, ended.pulls, ended.yielded, durable);
+            assert_eq!(got, (5, 6, 0, entities(5, wide)), "{tag}");
+            // Bare, the input ends without another row to check, so the driver's check reports it.
+            let tag = format!("create-last-bare-{wide}");
+            let (ended, durable) = case(&tag, false, wide, 5, Stop::Last(trip));
+            assert_eq!((ended.end.as_str(), &ended.after), (OK, &reported(trip)));
+            let got = (ended.calls, ended.pulls, ended.yielded, durable);
+            assert_eq!(got, (5, 6, 5, entities(5, wide)), "{tag}");
+        }
+    }
+}
+
+#[test]
+fn controlled_terminals_cross_the_chunk_boundary() {
+    // The last row of a would-be first chunk, and the first of the second: a controlled drive
+    // never batches (B3), so its first `next` pulls once and the trip lands on its own row.
+    for trip in ARMS {
+        for k in [CHUNK_ROWS, CHUNK_ROWS + 1] {
+            let tag = format!("create-boundary-{k}");
+            let (ended, durable) = case(&tag, false, false, 4100, Stop::At(trip, k));
+            assert_eq!(ended.end, reported(trip), "{tag}");
+            let got = (ended.first, ended.calls, ended.pulls, ended.yielded);
+            assert_eq!(got, (1, k, k, k - 1), "{tag}");
+            assert_eq!(durable, (k - 1, 0), "{tag}");
+        }
+    }
+}
+
+#[test]
+fn the_hook_runs_once_per_row_on_the_real_write_path() {
+    let (_authority, owned, ends) = write_db("create-hook", WriteLimits::default());
+    let gov = MemoryGovernor::new(1 << 30);
+    // One node, two unnamed relationships (both batchable), and a node with a relationship.
+    for k in [0, 1, 5] {
+        for controlled in [false, true] {
+            let _reset = ResetGuard::new();
+            let token = CancellationToken::new();
+            let calls = arm(None, 0, &token);
+            let at_eval = Rc::new(RefCell::new(Vec::new()));
+            let (log, count) = (Rc::clone(&at_eval), Rc::clone(&calls));
+            let logged: ProjectFn<'static> = Box::new(move |frame| {
+                log.borrow_mut().push(count.get());
+                Ok(frame.get(0).clone())
+            });
+            let (mut nodes, mut edges) = shape(k);
+            match nodes.first_mut() {
+                Some(node) => node.props = vec![(PropKeyId(0), logged)],
+                None => edges[0].props = vec![(PropKeyId(0), logged)],
+            }
+            let ctx = if controlled {
+                far(&gov, &token)
+            } else {
+                ExecCtx::new(&NoProfile, &gov, Caps::default())
+            };
+            let write = owned.handle().begin_write().expect("write");
+            let (bound, end, _) = create_over(&write, rows(4, &ends), nodes, edges, &ctx);
+            assert!(end.is_ok() && bound.len() == 4, "{end:?}");
+            let tag = format!("shape {k}, controlled {controlled}");
+            assert_eq!(calls.get(), 4, "once per row, not per entity: {tag}");
+            assert_eq!(*at_eval.borrow(), [1, 2, 3, 4], "before evaluation: {tag}");
+            write.rollback();
+        }
+    }
+    // As `Checkpointed` predicted: one call per row over the same four rows.
+    let _reset = ResetGuard::new();
+    let token = CancellationToken::new();
+    let calls = arm(None, 0, &token);
+    let input: Box<dyn Operator<NoProfile>> = Box::new(Rows::new(OpId(0), 4));
+    let (rows, end) = drive(&mut Checkpointed { input: Some(input) }, &far(&gov, &token));
+    assert!(end.is_ok() && rows == 4 && calls.get() == 4);
+}
+
+#[test]
+fn a_refused_create_is_sampled_before_it_is_attempted() {
+    // D-9 samples before each create, so a create storage refuses is sampled too: the first
+    // labelled node or relationship is over two mutations, on either path, for either shape.
+    let limits = WriteLimits {
+        max_write_mutations: 2,
+        ..WriteLimits::default()
+    };
+    let (_authority, owned, ends) = write_db("create-refused-sampled", limits);
+    let gov = MemoryGovernor::new(1 << 30);
+    for k in [0, 1] {
+        for controlled in [false, true] {
+            let write = owned.handle().begin_write().expect("write");
+            let ctx = control(&gov, controlled, false);
+            let (nodes, edges) = shape(k);
+            let (bound, end, _) = create_over(&write, rows(5, &ends), nodes, edges, &ctx);
+            assert!(bound.is_empty() && matches!(end, Err(TraverseError::WriteTooLarge(_))));
+            let tag = format!("shape {k}, controlled {controlled}");
+            assert_eq!(cursor::take_mutation_samples(), [0], "{tag}");
+        }
+    }
 }

@@ -85,6 +85,11 @@ struct Buffered {
 /// held under `EagerFrontier`, staged in one `WriteTxn::ingest`, then yielded row by row. Otherwise
 /// each row is staged as it is pulled.
 ///
+/// Each input row passes one control checkpoint after it is pulled and before it is staged or
+/// evaluated into a chunk, so a cancel or a deadline stops the operator between rows with nothing
+/// of the stopped row staged. Under `test` or the `control-test` feature the live-cursor count is
+/// sampled immediately before every node or relationship is staged.
+///
 /// After an error, or at the end of its input, the input is dropped and every later `next` is
 /// `Ok(false)` without a pull.
 pub struct Create<'t, P> {
@@ -126,6 +131,8 @@ impl<'t, P> Create<'t, P> {
     fn stage_row(&self, frame: &mut Frame) -> Result<(), TraverseError> {
         for spec in &self.nodes {
             let props = props(&spec.props, frame)?;
+            #[cfg(any(test, feature = "control-test"))]
+            crate::cursor::sample_at_mutation();
             let id = self
                 .write
                 .create_node(spec.labels.clone(), props)
@@ -136,6 +143,8 @@ impl<'t, P> Create<'t, P> {
             let from = frame.node_at(spec.from_slot)?;
             let to = frame.node_at(spec.to_slot)?;
             let props = props(&spec.props, frame)?;
+            #[cfg(any(test, feature = "control-test"))]
+            crate::cursor::sample_at_mutation();
             let id = self
                 .write
                 .create_edge(from, to, spec.rel_type, props)
@@ -176,6 +185,8 @@ impl<'t, P> Create<'t, P> {
                 self.input = None;
                 break;
             }
+            // No control is attached on this path, so only the hook runs; kept fallible regardless.
+            ctx.checkpoint()?;
             let writes = self.evaluate(frame)?;
             let bytes = writes
                 .iter()
@@ -207,10 +218,14 @@ impl<'t, P> Create<'t, P> {
                     for (i, (ends, props)) in row.writes.drain(..).enumerate() {
                         match ends {
                             None => {
+                                #[cfg(any(test, feature = "control-test"))]
+                                crate::cursor::sample_at_mutation();
                                 let labels = nodes[0].labels.clone();
                                 row.node = Some(batch.create_node(labels, props)?);
                             }
                             Some((from, to)) => {
+                                #[cfg(any(test, feature = "control-test"))]
+                                crate::cursor::sample_at_mutation();
                                 batch.create_edge(from, to, edges[i].rel_type, props)?;
                             }
                         }
@@ -240,6 +255,7 @@ impl<'t, P> Create<'t, P> {
         if !input.next(frame, ctx)? {
             return Ok(false);
         }
+        ctx.checkpoint()?;
         self.stage_row(frame)?;
         if injected_failure() {
             return Err(INJECTED);

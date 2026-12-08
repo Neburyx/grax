@@ -1,8 +1,9 @@
 //! Criteria 1a (story W6a-1; pieces 1a-i and 1a-ii under E1), 1b (W6a-2), 1c (W6a-3), 1d (W6a-4),
 //! 1e (W6a-5) and 1f-i (W6a-6, under E4): the producer invariants over every case `all_cases()`
 //! returns, the Request, Value and Cell families' own coverage, the Error family, the Response and
-//! NDJSON pinned ids, the Health and Admin families, the Control documents and streams, and the
-//! unsupported-version cases.
+//! NDJSON pinned ids, the Health and Admin families, the Control documents and streams, the
+//! unsupported-version cases (1f-i), the non-canonical and bound cases, and the closing coverage
+//! check (1f-ii).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,7 +20,7 @@ use grax_wire::{
     WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireFramingPreference,
     WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequestedDeadline,
     WireResponseBody, WireStats, WireTerminalBody, WireTerminalReason, WireValue, WireVersion,
-    WIRE_VERSION,
+    MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
 };
 use prost::Message;
 
@@ -1404,5 +1405,302 @@ fn unsupported_version_protobuf_cases_are_refused_by_their_strict_decoders() {
         // `format_version` is field 1 of every versioned message, so prost encodes it first.
         let tail = valid.bytes.strip_prefix(b"\x08\x02").expect(&valid.id);
         assert_eq!(rewritten.bytes, [b"\x08\x01", tail].concat(), "{id}");
+    }
+}
+
+// ---- the non-canonical and bound cases (division §3.6; story W6a-6, piece 1f-ii under E4) -------
+
+#[test]
+fn non_canonical_cases_are_refused_with_their_exact_errors() {
+    // (what, text, the canonical spelling of the same value, the refusal); spec :32-59.
+    let node = |db: &str, id: &str| {
+        format!(r#"{{"$grax":"node","v":{{"db":"{db}","id":"{id}","labels":[],"props":{{}}}}}}"#)
+    };
+    let db = "00000000000000000000000000001234";
+    let table = [
+        (
+            "base64_unpadded",
+            r#"{"$grax":"bytes","v":"SGVsbG8"}"#.to_owned(),
+            r#"{"$grax":"bytes","v":"SGVsbG8="}"#.to_owned(),
+            WireError::NonCanonicalBase64,
+        ),
+        (
+            "base64_trailing_bits",
+            r#"{"$grax":"bytes","v":"SGVsbG9="}"#.to_owned(),
+            r#"{"$grax":"bytes","v":"SGVsbG8="}"#.to_owned(),
+            WireError::NonCanonicalBase64,
+        ),
+        (
+            "f64_spelling",
+            r#"{"$grax":"f64","v":"NaN"}"#.to_owned(),
+            r#"{"$grax":"f64","v":"nan"}"#.to_owned(),
+            WireError::InvalidEnvelope,
+        ),
+        (
+            "id_leading_zero",
+            node(db, "042"),
+            node(db, "42"),
+            WireError::InvalidEntity,
+        ),
+        (
+            "int_native_unsafe",
+            "9007199254740992".to_owned(),
+            r#"{"$grax":"int","v":"9007199254740992"}"#.to_owned(),
+            WireError::InvalidTaggedInt,
+        ),
+        (
+            "int_tag_leading_zero",
+            r#"{"$grax":"int","v":"09007199254740992"}"#.to_owned(),
+            r#"{"$grax":"int","v":"9007199254740992"}"#.to_owned(),
+            WireError::InvalidTaggedInt,
+        ),
+        (
+            "int_tag_safe",
+            r#"{"$grax":"int","v":"1"}"#.to_owned(),
+            "1".to_owned(),
+            WireError::InvalidTaggedInt,
+        ),
+        (
+            "map_escape_unreserved",
+            r#"{"$grax":"map","v":{"plain":1}}"#.to_owned(),
+            r#"{"plain":1}"#.to_owned(),
+            WireError::InvalidEnvelope,
+        ),
+        (
+            "uuid_uppercase",
+            node("0000000000000000000000000000ABCD", "42"),
+            node("0000000000000000000000000000abcd", "42"),
+            WireError::InvalidEntity,
+        ),
+    ];
+    let cases = all_cases();
+    let produced: BTreeSet<&str> = family_ids(&cases, FixtureFamily::Control)
+        .into_iter()
+        .filter(|id| id.starts_with("control.non_canonical_"))
+        .collect();
+    let expected: BTreeSet<String> = table
+        .iter()
+        .map(|(what, ..)| format!("control.non_canonical_{what}"))
+        .collect();
+    assert_eq!(produced, expected.iter().map(String::as_str).collect());
+    for (what, spelling, canonical, error) in table {
+        let case = case(&cases, &format!("control.non_canonical_{what}"));
+        assert_eq!(text(&case.bytes), spelling, "{}", case.id);
+        assert_eq!(from_json::<WireCell>(&spelling), Err(error), "{}", case.id);
+        let value = from_json::<WireCell>(&canonical).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(to_json(&value), Ok(canonical), "{}", case.id);
+    }
+}
+
+/// Tier 3's entry list (`cap.fixture.0`, `1`, …, in loop order), rebuilt for the byte anchor.
+fn tier_three_entries(count: usize) -> String {
+    (0..count)
+        .map(|i| format!(r#"{{"id":"cap.fixture.{i}","metadata":{{"reserved":{{}}}}}}"#))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn capability_entry_bounds_hold_at_64_and_65() {
+    // Rebuilt tier-3 files; sha256 equal to the recorded `source_sha256` (pass plan).
+    let tier_three_exact = format!(
+        r#"{{"format_version":2,"entries":[{}]}}"#,
+        tier_three_entries(64)
+    );
+    let tier_three_one_over = format!(
+        r#"{{"entries":[{}],"format_version":2}}"#,
+        tier_three_entries(65)
+    );
+    assert_eq!(tier_three_exact.len(), 3286, "the recorded sentence_end");
+    assert_eq!(tier_three_one_over.len(), 3337, "the recorded sentence_end");
+    let advertisement = |bytes: &[u8]| from_json::<WireCapabilityAdvertisement>(text(bytes));
+
+    let cases = all_cases();
+    let one_over = case(&cases, "control.bound_capability_entries_one_over");
+    assert_eq!(text(&one_over.bytes), tier_three_one_over);
+    assert_eq!(
+        advertisement(&one_over.bytes),
+        Err(WireError::InvalidMetadata)
+    );
+
+    // U-61: tier 3's own `exact` is refused (its ids are not byte-sorted, U-39) ...
+    assert_eq!(
+        advertisement(tier_three_exact.as_bytes()),
+        Err(WireError::InvalidMetadata)
+    );
+    // ... so the produced file is accepted and differs from it in entry order only.
+    let exact = case(&cases, "control.bound_capability_entries_exact");
+    let decoded = advertisement(&exact.bytes).unwrap_or_else(|e| panic!("{e}"));
+    let ids: BTreeSet<String> = decoded
+        .entries()
+        .iter()
+        .map(|entry| to_json(&entry.id).unwrap())
+        .collect();
+    let expected: BTreeSet<String> = (0..64).map(|i| format!("\"cap.fixture.{i}\"")).collect();
+    assert_eq!(ids, expected);
+    for entry in decoded.entries() {
+        assert_eq!(to_json(&entry.metadata).unwrap(), r#"{"reserved":{}}"#);
+    }
+    assert_eq!(exact.bytes.len(), tier_three_exact.len());
+    assert_ne!(text(&exact.bytes), tier_three_exact);
+    let mut sorted = generic_json(tier_three_exact.as_bytes());
+    let entries = sorted["entries"].as_array_mut().unwrap();
+    entries.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    assert_eq!(generic_json(&exact.bytes), sorted);
+}
+
+#[test]
+fn cell_depth_bounds_hold_at_64_and_65() {
+    // spec :37-40: the top-level cell is depth 0, each list level adds one, and past 64 is refused.
+    assert_eq!(MAX_NESTING_DEPTH, 64);
+    let nested = |levels: usize| format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
+    let cases = all_cases();
+    let exact = case(&cases, "control.bound_cell_depth_exact");
+    assert_eq!(text(&exact.bytes), nested(64));
+    let cell = from_json::<WireCell>(text(&exact.bytes)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(to_json(&cell).as_deref(), Ok(nested(64).as_str()));
+    let one_over = case(&cases, "control.bound_cell_depth_one_over");
+    assert_eq!(text(&one_over.bytes), nested(65));
+    assert_eq!(
+        from_json::<WireCell>(text(&one_over.bytes)),
+        Err(WireError::NestingTooDeep)
+    );
+    // JSON only (F5).
+    for id in ["exact", "one_over"].map(|b| format!("control.bound_cell_depth_{b}.protobuf")) {
+        assert!(!cases.iter().any(|c| c.id == id), "{id}");
+    }
+}
+
+#[test]
+fn value_byte_bounds_hold_at_the_limit_and_one_over() {
+    let cases = all_cases();
+    let string = |case: &FixtureCase| match decoded::<proto::Value>(&case.bytes).kind {
+        Some(proto::value::Kind::StringValue(s)) => s,
+        other => panic!("{}: {other:?}", case.id),
+    };
+    let exact = case(&cases, "control.bound_value_bytes_exact.protobuf");
+    assert_eq!(exact.bytes.len(), MAX_VALUE_BYTES);
+    let payload = string(&exact);
+    assert_eq!(payload.len(), MAX_VALUE_BYTES - 4);
+    assert!(payload
+        .bytes()
+        .all(|b| b == payload.as_bytes()[0] && b.is_ascii()));
+    // Accepted by the request-direction decode, and exactly what the checked encoder emits.
+    let cell = proto::value_to_wire_cell(&decoded(&exact.bytes)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(cell, WireCell::Str(payload.clone()));
+    let encoded = proto::wire_cell_to_checked_value(&cell).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(encoded.encode_to_vec(), exact.bytes);
+
+    let one_over = case(&cases, "control.bound_value_bytes_one_over.protobuf");
+    assert_eq!(one_over.bytes.len(), MAX_VALUE_BYTES + 1);
+    let longer = string(&one_over);
+    assert_eq!(longer.strip_prefix(payload.as_str()).map(str::len), Some(1));
+    assert_eq!(
+        proto::value_to_wire_cell(&decoded(&one_over.bytes)),
+        Err(WireError::ValueTooLarge)
+    );
+    // No checked encoder could have produced it.
+    assert_eq!(
+        proto::wire_cell_to_checked_value(&WireCell::Str(longer)),
+        Err(WireError::ResponseBufferOverflow)
+    );
+    // Protobuf only (division §3.6).
+    for id in ["exact", "one_over"].map(|b| format!("control.bound_value_bytes_{b}")) {
+        assert!(!cases.iter().any(|c| c.id == id), "{id}");
+    }
+}
+
+// ---- producer coverage (division §2.2 1f closing check; story W6a-6, piece 1f-ii) --------------
+
+#[test]
+fn producer_covers_every_family_twin_and_pinned_id() {
+    let cases = all_cases();
+    use FixtureFamily::*;
+    for family in [
+        Request, Value, Cell, Control, Response, Ndjson, Error, Health, Admin,
+    ] {
+        assert!(cases.iter().any(|c| c.family == family), "{family:?}");
+    }
+
+    let bound: BTreeSet<&str> = cases
+        .iter()
+        .map(|c| c.id.as_str())
+        .filter(|id| id.starts_with("control.bound_"))
+        .collect();
+    let expected = BTreeSet::from([
+        "control.bound_capability_entries_exact",
+        "control.bound_capability_entries_one_over",
+        "control.bound_cell_depth_exact",
+        "control.bound_cell_depth_one_over",
+        "control.bound_value_bytes_exact.protobuf",
+        "control.bound_value_bytes_one_over.protobuf",
+    ]);
+    assert_eq!(bound, expected);
+
+    // §3.3 rows only: the §3.6 cases are outside the twin rule (N5), and so are the Value refusals
+    // and the `.ndjson` streams. The query handle is twinned (p3b DV-1).
+    let twinless = [
+        "admin.index_ddl_request",
+        "admin.index_job",
+        "admin.index_list",
+        "control.deadline_requested",
+        "response.rows",
+    ];
+    let ids: BTreeSet<&str> = cases.iter().map(|c| c.id.as_str()).collect();
+    let section_three_six = |id: &str| {
+        CONTROL_PREFIXES
+            .iter()
+            .any(|p| id.starts_with(&format!("control.{p}")))
+    };
+    for case in cases.iter().filter(|c| !section_three_six(&c.id)) {
+        match case.id.strip_suffix(".protobuf") {
+            Some(json) => assert!(ids.contains(json), "{} has no JSON sibling", case.id),
+            None if case.path.ends_with(".ndjson")
+                || case.id.starts_with("value.refuse_")
+                || twinless.contains(&case.id.as_str()) =>
+            {
+                let twin = format!("{}.protobuf", case.id);
+                assert!(!ids.contains(twin.as_str()), "{twin} exists");
+            }
+            None => {
+                let twin = format!("{}.protobuf", case.id);
+                assert!(ids.contains(twin.as_str()), "{} has no twin", case.id);
+            }
+        }
+    }
+    for id in twinless {
+        assert!(ids.contains(id), "{id}");
+    }
+
+    // The 12 code-pinned ids (phase5_fixture_corpus.rs), the comment-pinned ids (F6) and the 9
+    // tier-3 ids (F2); 3 of the 9 (`error.unsupported_version` and its twin,
+    // `health.capability_populated`) are already in the first two lists.
+    let required = [
+        "response.rows",
+        "response.committed",
+        "ndjson.header",
+        "ndjson.row",
+        "ndjson.header.protobuf",
+        "ndjson.row.protobuf",
+        "error.syntax_error",
+        "error.unsupported_version",
+        "error.invalid_argument",
+        "error.syntax_error.protobuf",
+        "error.unsupported_version.protobuf",
+        "error.invalid_argument.protobuf",
+        "ndjson.terminal_clean",
+        "control.deadline_clamped",
+        "control.stream_mid_stream_error",
+        "health.capability_default",
+        "health.capability_populated",
+        "error.unsupported_file",
+        "error.unsupported_file.protobuf",
+        "error.unsupported_statement",
+        "error.unsupported_statement.protobuf",
+        "control.bound_capability_entries_exact",
+        "control.bound_capability_entries_one_over",
+    ];
+    for id in required {
+        assert!(ids.contains(id), "{id}");
     }
 }

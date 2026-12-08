@@ -1,9 +1,14 @@
 //! The Control family's boundary and version cases (division §3.6): each versioned document class
-//! rewritten to `format_version` 1, in every encoding a strict in-crate decoder refuses it in.
+//! rewritten to `format_version` 1, in every encoding a strict in-crate decoder refuses it in; the
+//! non-canonical spellings; and the encoded-byte bounds, each at its limit and one over.
 
-use super::build::protobuf_bytes_case;
+use serde_json::json;
+
+use super::build::{json_case, protobuf_bytes_case, protobuf_case};
+use super::health_admin::advertisement;
+use super::seed::checked;
 use super::{FixtureCase, FixtureEncoding, FixtureFamily};
-use crate::proto;
+use crate::{proto, WireCell, MAX_CAPABILITY_ENTRIES, MAX_NESTING_DEPTH, MAX_VALUE_BYTES};
 
 /// `(class, the valid case rewritten)`. `WireCancelResponse` has no strict JSON decoder (its derive
 /// accepts any version), so it has no JSON row.
@@ -75,7 +80,102 @@ pub(super) fn cases(valid: &[FixtureCase]) -> Vec<FixtureCase> {
         let bytes = rewrite(source(valid, id));
         cases.push(protobuf_bytes_case(FixtureFamily::Control, &name, bytes));
     }
+    for (name, text) in NON_CANONICAL {
+        let name = format!("non_canonical_{name}");
+        cases.push(raw_json_case(&name, text.as_bytes().to_vec()));
+    }
+    capability_entry_cases(&mut cases);
+    depth_cases(&mut cases);
+    value_byte_cases(&mut cases);
     cases
+}
+
+/// `(what, text)`: the non-canonical spelling of a value that has a canonical one.
+const NON_CANONICAL: [(&str, &str); 9] = [
+    ("base64_unpadded", r#"{"$grax":"bytes","v":"SGVsbG8"}"#),
+    (
+        "base64_trailing_bits",
+        r#"{"$grax":"bytes","v":"SGVsbG9="}"#,
+    ),
+    ("int_tag_safe", r#"{"$grax":"int","v":"1"}"#),
+    (
+        "int_tag_leading_zero",
+        r#"{"$grax":"int","v":"09007199254740992"}"#,
+    ),
+    ("int_native_unsafe", "9007199254740992"),
+    ("f64_spelling", r#"{"$grax":"f64","v":"NaN"}"#),
+    (
+        "map_escape_unreserved",
+        r#"{"$grax":"map","v":{"plain":1}}"#,
+    ),
+    (
+        "id_leading_zero",
+        r#"{"$grax":"node","v":{"db":"00000000000000000000000000001234","id":"042","labels":[],"props":{}}}"#,
+    ),
+    (
+        "uuid_uppercase",
+        r#"{"$grax":"node","v":{"db":"0000000000000000000000000000ABCD","id":"42","labels":[],"props":{}}}"#,
+    ),
+];
+
+/// `exact` goes through `to_json`, so its ids are byte-sorted (U-39) and it deviates from the
+/// tier-3 file in entry order only (U-61); `one_over` is tier 3's generic document, in loop order.
+fn capability_entry_cases(cases: &mut Vec<FixtureCase>) {
+    let ids: Vec<String> = (0..=MAX_CAPABILITY_ENTRIES)
+        .map(|i| format!("cap.fixture.{i}"))
+        .collect();
+    let exact: Vec<(&str, &[(&str, &str)])> = ids[..MAX_CAPABILITY_ENTRIES]
+        .iter()
+        .map(|id| (id.as_str(), &[][..]))
+        .collect();
+    let exact = advertisement(&exact);
+    cases.push(json_case(
+        FixtureFamily::Control,
+        "bound_capability_entries_exact",
+        &exact,
+    ));
+    let entries: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| json!({"id": id, "metadata": {"reserved": {}}}))
+        .collect();
+    let one_over = json!({"entries": entries, "format_version": 2});
+    let bytes = serde_json::to_vec(&one_over).unwrap_or_else(|error| panic!("{error}"));
+    cases.push(raw_json_case("bound_capability_entries_one_over", bytes));
+}
+
+/// JSON only: no protobuf fixture may nest past the decodable bounds (U-44, F5).
+fn depth_cases(cases: &mut Vec<FixtureCase>) {
+    let exact = (0..MAX_NESTING_DEPTH).fold(WireCell::Int(1), |cell, _| WireCell::List(vec![cell]));
+    cases.push(json_case(
+        FixtureFamily::Control,
+        "bound_cell_depth_exact",
+        &exact,
+    ));
+    let levels = MAX_NESTING_DEPTH + 1;
+    let one_over = format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
+    cases.push(raw_json_case(
+        "bound_cell_depth_one_over",
+        one_over.into_bytes(),
+    ));
+}
+
+/// A string cell (F5), so the decoded cell still fits if re-emitted as JSON (e.g. a W6b twin fold).
+/// `string_value` is field 5 (a one-byte key) and a length in `[2^14, 2^21)` is a three-byte varint,
+/// hence the 4.
+fn value_byte_cases(cases: &mut Vec<FixtureCase>) {
+    let string = |len| WireCell::Str("x".repeat(len));
+    let exact = checked(&string(MAX_VALUE_BYTES - 4), "bound_value_bytes_exact");
+    cases.push(protobuf_case(
+        FixtureFamily::Control,
+        "bound_value_bytes_exact",
+        &exact,
+    ));
+    let one_over = proto::wire_cell_to_value(&string(MAX_VALUE_BYTES - 3));
+    cases.push(protobuf_case(
+        FixtureFamily::Control,
+        "bound_value_bytes_one_over",
+        &one_over,
+    ));
 }
 
 fn source<'a>(valid: &'a [FixtureCase], id: &str) -> &'a [u8] {

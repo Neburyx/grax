@@ -49,6 +49,8 @@ pub enum SetItemSpec<'t> {
 /// already staged stays staged, and the caller must not commit.
 ///
 /// Each row passes one control checkpoint after it is pulled and before its first item is staged.
+/// Under `test` or the `control-test` feature, the live-cursor count is sampled before each staged
+/// property and label.
 ///
 /// After an error, or at the end of its input, the input is dropped and every later `next` is
 /// `Ok(false)` without a pull.
@@ -102,6 +104,8 @@ pub(crate) fn target_at(frame: &Frame, slot: usize) -> Result<Target, TraverseEr
 impl<P, LR: LocalTraversalReadProduct> SetProp<'_, P, LR> {
     /// Stages one property; a null removes the key.
     fn put(&self, target: Target, key: PropKeyId, value: Value) -> Result<(), TraverseError> {
+        #[cfg(any(test, feature = "control-test"))]
+        crate::cursor::sample_at_mutation();
         let staged = match (target, value) {
             (Target::Node(id), Value::Null) => self.write.remove_node_prop(id, key),
             (Target::Node(id), value) => self.write.set_node_prop(id, key, value),
@@ -131,6 +135,8 @@ impl<P, LR: LocalTraversalReadProduct> SetProp<'_, P, LR> {
             SetItemSpec::Label { slot, labels } => {
                 let node = frame.node_at(*slot)?;
                 for label in labels {
+                    #[cfg(any(test, feature = "control-test"))]
+                    crate::cursor::sample_at_mutation();
                     self.write
                         .add_label(node, *label)
                         .map_err(map_write_error)?;

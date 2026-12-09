@@ -210,10 +210,13 @@ impl<P: ProfileSink> Operator<P> for Delete<'_, P> {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
     use std::mem::size_of;
     use std::rc::Rc;
 
-    use grax_core::{EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId, Value};
+    use grax_core::{
+        EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId, ResourceLimit, Value,
+    };
     use grax_storage::{Database, StorageError, WriteLimits, WriteTxn};
 
     use super::Delete;
@@ -300,17 +303,29 @@ mod tests {
         end: Result<(), TraverseError>,
     }
 
-    /// Drives a plain `Delete` to its terminal under `gov`. Checks the fuse, attribution, and that
-    /// nothing stays charged at the terminal.
+    /// Drives a plain `Delete` to its terminal under `gov`, as [`drive`].
     fn delete_over<'t>(
         write: &'t WriteTxn<'t>,
         gov: &MemoryGovernor,
+        input: Input<'t>,
+        items: Vec<ProjectFn<'t>>,
+    ) -> Run {
+        drive(write, gov, Caps::default(), false, input, items)
+    }
+
+    /// Drives a `Delete` to its terminal under `gov` and `caps`. Checks the fuse, attribution, and
+    /// that nothing stays charged at the terminal.
+    fn drive<'t>(
+        write: &'t WriteTxn<'t>,
+        gov: &MemoryGovernor,
+        caps: Caps,
+        detach: bool,
         (input, seen): Input<'t>,
         items: Vec<ProjectFn<'t>>,
     ) -> Run {
         let profile = CollectProfile::new(2);
-        let ctx = ExecCtx::new(&profile, gov, Caps::default());
-        let mut op = Delete::new(OP, input, false, items, write);
+        let ctx = ExecCtx::new(&profile, gov, caps);
+        let mut op = Delete::new(OP, input, detach, items, write);
         let mut frame = Frame::new(WIDTH, 0);
         let mut run = Run {
             rows: Vec::new(),
@@ -327,7 +342,9 @@ mod tests {
             let cells: Vec<EvalCell> = (0..WIDTH).map(|s| frame.get(s).clone()).collect();
             run.rows.push(format!("{cells:?}"));
             run.mutations.push(write.mutation_progress().0);
-            run.frontier.push(gov.in_use_by(MemoryOwner::EagerFrontier));
+            let frontier = gov.in_use_by(MemoryOwner::EagerFrontier);
+            assert_eq!(gov.in_use(), frontier, "only the frontier at a yield");
+            run.frontier.push(frontier);
         };
         let pulls = seen.pulls.get();
         assert!(!op.next(&mut frame, &ctx).expect("fused"));
@@ -632,6 +649,343 @@ mod tests {
             let want = refused_by(MemoryOwner::EagerFrontier, requested, cap);
             assert_err(&run.end, &want);
             assert_eq!(write.mutation_progress().0, 0, "nothing deleted");
+            write.rollback();
+        }
+    }
+
+    // ---- V6b-3b: path, null, list and non-entity targets; `DETACH`; failure sub-clauses ----
+
+    /// Committed: `h -> x` (`out`), `y -> h` (`inn`) and the self-loop `h -> h` (`lp`).
+    struct Hub {
+        h: NodeId,
+        x: NodeId,
+        y: NodeId,
+        out: EdgeId,
+        inn: EdgeId,
+        lp: EdgeId,
+    }
+
+    fn hub(db: &Database) -> Hub {
+        let node = || db.create_node(Vec::new(), PropMap::new()).expect("node");
+        let (h, x, y) = (node(), node(), node());
+        let edge = |from, to| {
+            db.create_edge(from, to, RelTypeId(0), PropMap::new())
+                .expect("edge")
+        };
+        let (out, inn, lp) = (edge(h, x), edge(y, h), edge(h, h));
+        Hub {
+            h,
+            x,
+            y,
+            out,
+            inn,
+            lp,
+        }
+    }
+
+    /// Reads slot `i`, counting each evaluation.
+    fn counted(evaluations: &Cell<usize>, i: usize) -> ProjectFn<'_> {
+        Box::new(move |frame| {
+            evaluations.set(evaluations.get() + 1);
+            Ok(frame.get(i).clone())
+        })
+    }
+
+    #[test]
+    fn a_path_deletes_its_edges_then_its_nodes() {
+        let (authority, owned) = fresh("delete-path", WriteLimits::default());
+        let s = seed(owned.handle());
+        let write = owned.handle().begin_write().expect("write");
+        let path = EvalCell::PathRef {
+            nodes: vec![s.b, s.a, s.c],
+            edges: vec![s.r1, s.r2],
+        };
+        let input = probe(vec![vec![path]], Trip::Never);
+        let run = delete_over(&write, &gov(), input, vec![slot(0)]);
+        run.end.expect("`b` and `a` lose their edges first");
+        assert_eq!(run.rows.len(), 1);
+        write.commit().expect("commit");
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        assert_eq!(node_ids(db), [s.i, s.j]);
+        assert!(edges_left(db, &[s.r1, s.r2]).is_empty());
+    }
+
+    #[test]
+    fn a_path_end_with_another_edge_needs_detach() {
+        let (authority, owned) = fresh("delete-path-end", WriteLimits::default());
+        let s = seed(owned.handle());
+        let path = || EvalCell::PathRef {
+            nodes: vec![s.a, s.b],
+            edges: vec![s.r1],
+        };
+        let write = owned.handle().begin_write().expect("write");
+        let input = probe(vec![vec![path()]], Trip::Never);
+        let run = drive(&write, &gov(), Caps::default(), false, input, vec![slot(0)]);
+        assert!(run.rows.is_empty());
+        assert_err(&run.end, &TraverseError::NodeHasEdges(s.a));
+        write.rollback();
+        let write = owned.handle().begin_write().expect("write");
+        let input = probe(vec![vec![path()]], Trip::Never);
+        let run = drive(&write, &gov(), Caps::default(), true, input, vec![slot(0)]);
+        run.end.expect("detached");
+        assert_eq!(run.rows.len(), 1);
+        write.commit().expect("commit");
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        assert_eq!(node_ids(db), [s.c, s.i, s.j]);
+        assert!(edges_left(db, &[s.r1, s.r2]).is_empty(), "`r2` detached");
+    }
+
+    #[test]
+    fn null_deletes_nothing_and_the_row_is_replayed() {
+        let (_authority, owned) = fresh("delete-null", WriteLimits::default());
+        seed(owned.handle());
+        let write = owned.handle().begin_write().expect("write");
+        let rows = vec![vec![
+            EvalCell::Value(Value::Null),
+            EvalCell::Value(Value::Int(7)),
+        ]];
+        let want: Vec<String> = rows.iter().cloned().map(row).collect();
+        let run = delete_over(&write, &gov(), probe(rows, Trip::Never), vec![slot(0)]);
+        run.end.expect("null is no target");
+        assert_eq!(run.rows, want);
+        assert_eq!(write.mutation_progress().0, 0);
+        write.rollback();
+    }
+
+    #[test]
+    fn a_list_deletes_each_element_and_skips_null() {
+        let (authority, owned) = fresh("delete-list", WriteLimits::default());
+        let s = seed(owned.handle());
+        let write = owned.handle().begin_write().expect("write");
+        let list = EvalCell::List(vec![
+            EvalCell::EdgeRef(s.r1),
+            EvalCell::Value(Value::Null),
+            EvalCell::EdgeRef(s.r2),
+        ]);
+        let input = probe(vec![vec![list]], Trip::Never);
+        let run = delete_over(&write, &gov(), input, vec![slot(0)]);
+        run.end.expect("deleted");
+        write.commit().expect("commit");
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        assert_eq!(node_ids(db), [s.a, s.b, s.c, s.i, s.j]);
+        assert!(edges_left(db, &[s.r1, s.r2]).is_empty(), "both elements");
+    }
+
+    #[test]
+    fn a_non_entity_is_refused_by_kind_before_any_deletion() {
+        let (_authority, owned) = fresh("delete-non-entity", WriteLimits::default());
+        let s = seed(owned.handle());
+        let map = BTreeMap::from([("k".to_owned(), EvalCell::NodeRef(s.j))]);
+        let cases = [
+            (EvalCell::Value(Value::Int(1)), "a value"),
+            (EvalCell::Map(map), "a map"),
+            (EvalCell::Empty, "an unbound value"),
+        ];
+        for (cell, kind) in cases {
+            let write = owned.handle().begin_write().expect("write");
+            let rows = vec![vec![EvalCell::NodeRef(s.i), cell]];
+            let input = probe(rows, Trip::Never);
+            let run = delete_over(&write, &gov(), input, vec![slot(0), slot(1)]);
+            assert!(run.rows.is_empty());
+            assert_err(&run.end, &TraverseError::NotAnEntity(kind));
+            assert_eq!(write.mutation_progress().0, 0, "`i` not deleted");
+            write.rollback();
+        }
+    }
+
+    #[test]
+    fn detach_removes_out_in_and_self_loop_edges_with_the_node() {
+        let (authority, owned) = fresh("delete-detach", WriteLimits::default());
+        let hub = hub(owned.handle());
+        let write = owned.handle().begin_write().expect("write");
+        let input = probe(vec![vec![EvalCell::NodeRef(hub.h)]], Trip::Never);
+        let run = drive(&write, &gov(), Caps::default(), true, input, vec![slot(0)]);
+        run.end.expect("detached");
+        assert_eq!(run.rows.len(), 1);
+        let staging = owned
+            .handle()
+            .governor()
+            .in_use_by(MemoryOwner::DetachStaging);
+        assert_eq!(staging, 0, "storage's staging released at its return");
+        write.commit().expect("commit");
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        assert_eq!(node_ids(db), [hub.x, hub.y]);
+        assert!(edges_left(db, &[hub.out, hub.inn, hub.lp]).is_empty());
+    }
+
+    #[test]
+    fn max_detach_relationships_is_write_too_large_and_the_hub_survives() {
+        let limits = WriteLimits {
+            max_detach_relationships: 2,
+            ..WriteLimits::default()
+        };
+        let (authority, owned) = fresh("delete-detach-cap", limits);
+        let hub = hub(owned.handle());
+        let write = owned.handle().begin_write().expect("write");
+        let input = probe(vec![vec![EvalCell::NodeRef(hub.h)]], Trip::Never);
+        let run = drive(&write, &gov(), Caps::default(), true, input, vec![slot(0)]);
+        assert!(run.rows.is_empty());
+        let reason = format!(
+            "detach_delete on node {}: at least 3 distinct incident relationships exceeds \
+             max_detach_relationships 2",
+            hub.h
+        );
+        assert_err(&run.end, &TraverseError::WriteTooLarge(reason));
+        assert_eq!(write.mutation_progress().0, 0, "refused before staging");
+        assert!(!write.is_poisoned());
+        write.commit().expect("not poisoned");
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        assert_eq!(node_ids(db), [hub.h, hub.x, hub.y]);
+        let all = [hub.out, hub.inn, hub.lp];
+        assert_eq!(edges_left(db, &all), all);
+    }
+
+    #[test]
+    fn detach_staging_is_refused_on_the_database_governor_unpoisoned() {
+        let (authority, owned) = fresh("delete-detach-staging", WriteLimits::default());
+        let hub = hub(owned.handle());
+        let db = owned.handle();
+        let write = db.begin_write().expect("write");
+        let shared = db.governor();
+        let before = shared.in_use();
+        let cap = shared.cap();
+        let filler = shared
+            .try_reserve(MemoryOwner::Query, cap - before - 7)
+            .expect("all but 7 bytes");
+        let input = probe(vec![vec![EvalCell::NodeRef(hub.h)]], Trip::Never);
+        let run = drive(&write, &gov(), Caps::default(), true, input, vec![slot(0)]);
+        assert!(run.rows.is_empty());
+        let limit = ResourceLimit {
+            owner: MemoryOwner::DetachStaging,
+            requested: 8,
+            in_use: cap - 7,
+            cap,
+        };
+        let want = TraverseError::Storage(StorageError::Resource(limit));
+        assert_err(&run.end, &want);
+        assert_eq!(write.mutation_progress().0, 0, "nothing deleted");
+        assert!(!write.is_poisoned());
+        assert_eq!(shared.in_use_by(MemoryOwner::DetachStaging), 0);
+        drop(filler);
+        assert_eq!(shared.in_use(), before, "every owner restored");
+        write.commit().expect("not poisoned");
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        assert_eq!(node_ids(db), [hub.h, hub.x, hub.y]);
+        let all = [hub.out, hub.inn, hub.lp];
+        assert_eq!(edges_left(db, &all), all);
+    }
+
+    #[test]
+    fn a_target_seen_twice_is_deleted_once() {
+        let (authority, owned) = fresh("delete-twice", WriteLimits::default());
+        let s = seed(owned.handle());
+        let write = owned.handle().begin_write().expect("write");
+        let twice = vec![EvalCell::EdgeRef(s.r1), EvalCell::NodeRef(s.i)];
+        let input = probe(vec![twice.clone(), twice], Trip::Never);
+        let run = delete_over(&write, &gov(), input, vec![slot(0), slot(1)]);
+        run.end.expect("no second `delete_edge` (`MissingEdge`)");
+        assert_eq!(run.rows.len(), 2);
+        write.commit().expect("commit");
+        let owned = reopen(&authority, owned);
+        let db = owned.handle();
+        assert_eq!(node_ids(db), [s.a, s.b, s.c, s.j]);
+        assert_eq!(edges_left(db, &[s.r1, s.r2]), [s.r2]);
+    }
+
+    #[test]
+    fn max_rows_caps_the_drain_before_the_row_is_evaluated() {
+        let (_authority, owned) = fresh("delete-cap", WriteLimits::default());
+        let s = seed(owned.handle());
+        // (max_rows, rows, governor cap, refused): exactly at the cap; one past it; one past a cap
+        // of 0 under a zero-byte governor, so any charge before the check is a `Resource` instead.
+        let cases = [
+            (16, 16, 1 << 20, false),
+            (16, 17, 1 << 20, true),
+            (0, 1, 0, true),
+        ];
+        for (max_rows, n, cap, refused) in cases {
+            let evaluations = Cell::new(0);
+            let write = owned.handle().begin_write().expect("write");
+            let caps = Caps {
+                max_rows,
+                ..Caps::default()
+            };
+            let input = probe(vec![vec![EvalCell::NodeRef(s.i)]; n], Trip::Never);
+            let items = vec![counted(&evaluations, 0)];
+            let run = drive(&write, &MemoryGovernor::new(cap), caps, false, input, items);
+            assert_eq!(
+                evaluations.get() as u64,
+                max_rows,
+                "row 17 is not evaluated"
+            );
+            if refused {
+                assert!(run.rows.is_empty());
+                assert_err(&run.end, &TraverseError::Cap("max_rows"));
+                assert_eq!(write.mutation_progress().0, 0, "nothing deleted");
+            } else {
+                run.end.expect("16 rows fit");
+                assert_eq!(run.rows.len(), 16);
+            }
+            write.rollback();
+        }
+    }
+
+    #[test]
+    fn an_empty_input_deletes_nothing_and_ends() {
+        let (_authority, owned) = fresh("delete-empty", WriteLimits::default());
+        seed(owned.handle());
+        let write = owned.handle().begin_write().expect("write");
+        let evaluations = Cell::new(0);
+        let input = probe(Vec::new(), Trip::Never);
+        let run = delete_over(&write, &gov(), input, vec![counted(&evaluations, 0)]);
+        run.end.expect("ends");
+        assert!(run.rows.is_empty());
+        assert_eq!(evaluations.get(), 0);
+        assert_eq!(write.mutation_progress().0, 0);
+        write.rollback();
+    }
+
+    #[test]
+    fn write_too_large_from_either_deletion_is_mapped() {
+        // The cap is exactly one edge deletion, so `r1` deleted first fills it.
+        let cost = {
+            let (_authority, owned) = fresh("delete-cost", WriteLimits::default());
+            let s = seed(owned.handle());
+            let write = owned.handle().begin_write().expect("write");
+            write.delete_edge(s.r1).expect("delete");
+            write.mutation_progress().0
+        };
+        let limits = WriteLimits {
+            max_write_mutations: cost,
+            ..WriteLimits::default()
+        };
+        let (_authority, owned) = fresh("delete-too-large", limits);
+        let s = seed(owned.handle());
+        for target in [EvalCell::EdgeRef(s.r2), EvalCell::NodeRef(s.i)] {
+            let twin = owned.handle().begin_write().expect("twin");
+            twin.delete_edge(s.r1).expect("fills the cap");
+            let refused = match &target {
+                EvalCell::EdgeRef(e) => twin.delete_edge(*e),
+                EvalCell::NodeRef(n) => twin.delete_node(*n),
+                _ => unreachable!("a node or an edge"),
+            };
+            twin.rollback();
+            let Err(StorageError::WriteTooLarge { reason }) = refused else {
+                panic!("storage refuses the twin: {refused:?}");
+            };
+            let write = owned.handle().begin_write().expect("write");
+            write.delete_edge(s.r1).expect("fills the cap");
+            let input = probe(vec![vec![target]], Trip::Never);
+            let run = delete_over(&write, &gov(), input, vec![slot(0)]);
+            assert!(run.rows.is_empty());
+            assert_err(&run.end, &TraverseError::WriteTooLarge(reason));
+            assert!(write.is_poisoned());
             write.rollback();
         }
     }

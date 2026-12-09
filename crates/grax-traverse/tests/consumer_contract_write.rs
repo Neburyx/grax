@@ -18,23 +18,34 @@
 //! A missing member, bound, lifetime or signature is a compile error here; behaviour is proven by
 //! the operators' own tests (`tests/setprop_local.rs`, `src/remove.rs`, `src/delete.rs`).
 //!
-//! The rest mirrors the compile path at the consumer's own text: the `PhysicalPlan::SetProp` and
-//! `Remove` arms (`execute.rs:2845-2854`), `compile_set` (`:4093-4119`), `compile_set_item`
-//! (`:4121-4151`) and `compile_remove` (`:4153-4190`), over stand-ins for the bound clauses and the
-//! compiler (`maybe_timed`, `:2771-2777`; `write_txn`/`local_read`, `:3902-3912`; the resolvers,
-//! `:3926-3987`). Its legs drive every `SET` and `REMOVE` form, timed and untimed, over a real
-//! write transaction, and the refusals when the write or its read view is missing. Not mirrored:
-//! the resolvers' `Known` arms, and the evaluator behind `project_fn` (V1's), cut to a literal.
+//! The rest mirrors the compile path at the consumer's own text: the `PhysicalPlan::SetProp`,
+//! `Remove` and `Delete` arms (`execute.rs:2844-2858`), `compile_set` (`:4093-4119`),
+//! `compile_set_item` (`:4121-4151`), `compile_remove` (`:4153-4190`) and `compile_delete`
+//! (`:4192-4226`), over stand-ins for the bound clauses and the compiler (`maybe_timed`,
+//! `:2771-2777`; `write_txn`/`local_read`, `:3902-3912`; the resolvers, `:3926-3987`). Its legs
+//! drive every `SET` and `REMOVE` form and `DELETE` with and without `DETACH`, timed and untimed,
+//! over a real write transaction, and the refusals when the write or its read view is missing. Not
+//! mirrored: the resolvers' `Known` arms, and the evaluator behind `project_fn` (V1's), here cut to
+//! a literal, a variable read and a node property read through the write's read view.
+//!
+//! The §3.7 flows then run the consumer's `SET`, `REMOVE` and `DELETE` statements through that
+//! compile path over real databases, each committed or rolled back and then reopened (each flow
+//! cites its consumer test). A `MATCH` is the input given compiled (`NodesByIds`); an
+//! `UNWIND … CREATE` prefix is built by hand from the root's `ApplyUnwind` and `Create`.
+
+use std::collections::HashMap;
 
 use grax_core::{
-    DatabaseId, LabelId, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId, Value,
+    DatabaseId, EdgeId, LabelId, MemoryGovernor, NodeId, NodeSnapshot, PropKeyId, PropMap,
+    RelTypeId, Value,
 };
 use grax_storage::{Database, LocalRead, LocalTraversalReadProduct, WriteLimits, WriteTxn};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
-    map_write_error, Caps, CollectProfile, Delete, Eager, EvalCell, ExecCtx, Frame, NodesByIds,
-    OpId, Operator, ProfileSink, ProjectFn, Remove, RemoveItemSpec, SetItemSpec, SetProp,
-    SingleRow, Timed, TraverseError,
+    map_write_error, ApplyUnwind, Caps, CollectProfile, Create, CreateNodeSpec, Delete, Eager,
+    EvalCell, ExecCtx, Frame, Limit, NoProfile, NodesByIds, OpId, Operator, ProfileSink, ProjectFn,
+    Remove, RemoveItemSpec, SetItemSpec, SetProp, SingleRow, Skip, Timed, TraverseError,
+    UnwindSource,
 };
 
 type BoxedOp<'t, P> = Box<dyn Operator<P> + 't>;
@@ -207,12 +218,15 @@ fn delete_value_position() {
     assert!(after.edge(r).expect("read").is_some(), "rolled back");
 }
 
-// ---- the write arms (`execute.rs:2845-2854`, `:4087-4190`) ------------------------------------
+// ---- the write arms (`execute.rs:2844-2858`, `:4087-4226`) ------------------------------------
 
-/// `ast::Expr`, cut to what the legs write: a literal.
+/// `ast::Expr`, cut to what the legs and flows write: a literal, a variable read, and a node's
+/// property.
 #[derive(Clone)]
 enum Expr {
     Int(i64),
+    Slot(usize),
+    Prop(usize, PropKeyId),
 }
 
 /// `bind.rs:319-377`, cut to what the compile steps read: a name stands for an `Unknown` label or
@@ -256,7 +270,12 @@ struct BoundRemoveClause {
     items: Vec<BoundRemoveItem>,
 }
 
-/// The write arms' plans, each input compiled already.
+struct BoundDeleteClause {
+    detach: bool,
+    items: Vec<Expr>,
+}
+
+/// The three write arms' plans, each input compiled already.
 enum PhysicalPlan<'t, P> {
     SetProp {
         input: BoxedOp<'t, P>,
@@ -265,6 +284,10 @@ enum PhysicalPlan<'t, P> {
     Remove {
         input: BoxedOp<'t, P>,
         clause: BoundRemoveClause,
+    },
+    Delete {
+        input: BoxedOp<'t, P>,
+        clause: BoundDeleteClause,
     },
 }
 
@@ -283,8 +306,8 @@ impl From<TraverseError> for ExecError {
 
 const EXECUTE_WRITE: &str = "a write statement must be executed via execute_write";
 
-/// The compiler state the write steps read (`execute.rs:720-760`): the write transaction, its read
-/// view, the database, the id counter with its node groups, and the timing flag.
+/// The compiler state the write steps read (`execute.rs:2665-2733`): the write transaction, its
+/// read view, the database, the id counter with its node groups, and the timing flag.
 struct Compiler<'t, LR> {
     write: Option<&'t WriteTxn<'t>>,
     local_read: Option<&'t LR>,
@@ -366,14 +389,21 @@ impl<'t, LR: LocalTraversalReadProduct> Compiler<'t, LR> {
             .collect()
     }
 
-    /// `execute.rs:3731-3746`, over the cut `Expr`.
+    /// `execute.rs:3731-3746`, over the cut `Expr`; a property is read through the write's read
+    /// view.
     fn project_fn(&self, expr: Expr) -> ProjectFn<'t> {
-        Box::new(move |_: &Frame| match &expr {
+        let (view, db) = (self.local_read, self.db);
+        Box::new(move |frame: &Frame| match &expr {
             Expr::Int(i) => Ok(EvalCell::Value(Value::Int(*i))),
+            Expr::Slot(s) => Ok(frame.get(*s).clone()),
+            Expr::Prop(s, key) => {
+                let node = view.expect("a write").node(frame.node_at(*s)?, db)?;
+                Ok(EvalCell::Value(node.expect("a node").props[key].clone()))
+            }
         })
     }
 
-    /// The `PhysicalPlan::SetProp` and `Remove` arms (`execute.rs:2845-2854`); each
+    /// The `PhysicalPlan::SetProp`, `Remove` and `Delete` arms (`execute.rs:2844-2858`); each
     /// `self.compile_plan(input)?` is the input given compiled.
     fn compile_plan<P: ProfileSink + 't>(
         &mut self,
@@ -387,6 +417,10 @@ impl<'t, LR: LocalTraversalReadProduct> Compiler<'t, LR> {
             PhysicalPlan::Remove { input, clause } => {
                 let group = self.begin_node();
                 self.compile_remove(group, input, &clause)
+            }
+            PhysicalPlan::Delete { input, clause } => {
+                let group = self.begin_node();
+                self.compile_delete(group, input, &clause)
             }
         }
     }
@@ -488,18 +522,40 @@ impl<'t, LR: LocalTraversalReadProduct> Compiler<'t, LR> {
         let out_id = self.fresh_id_for(group);
         Ok(self.maybe_timed(out_id, Box::new(Eager::new(out_id, remove))))
     }
+
+    /// `execute.rs:4192-4226`: no `Eager` on either side.
+    fn compile_delete<P: ProfileSink + 't>(
+        &mut self,
+        group: usize,
+        child: BoxedOp<'t, P>,
+        clause: &BoundDeleteClause,
+    ) -> Result<BoxedOp<'t, P>, ExecError> {
+        let write = self.write_txn()?;
+        let _local_read = self.local_read()?;
+        let items: Vec<ProjectFn<'t>> = clause
+            .items
+            .iter()
+            .map(|expr| self.project_fn(expr.clone()))
+            .collect();
+
+        let id = self.fresh_id_for(group);
+        Ok(self.maybe_timed(
+            id,
+            Box::new(Delete::new(id, child, clause.detach, items, write)),
+        ))
+    }
 }
 
 // ---- the arms' legs ----------------------------------------------------------------------------
 
 type Owned = OwnedTemporaryDatabase<Database>;
 
-/// `a` with `labels` and `props`, committed.
+/// `a` with `labels` and `props`, `b`, and `a -[:R]-> b`, committed. Returns `[a, b]` and the edge.
 fn seeded(
     tag: &str,
     labels: &[&str],
     props: &[(&str, i64)],
-) -> (TemporaryCleanupAuthority, Owned, NodeId) {
+) -> (TemporaryCleanupAuthority, Owned, [NodeId; 2], EdgeId) {
     let target = TemporaryDatabaseTarget::reserve(tag).expect("reserve");
     let authority = TemporaryCleanupAuthority::new(target);
     let owned = OwnedTemporaryDatabase::create(&authority, |p| Database::create(p)).expect("db");
@@ -512,8 +568,11 @@ fn seeded(
     let a = write
         .create_node(labels.collect(), props.collect())
         .expect("a");
+    let b = write.create_node(Vec::new(), PropMap::new()).expect("b");
+    let r = write.intern_reltype("R").expect("type");
+    let r = write.create_edge(a, b, r, PropMap::new()).expect("r");
     write.commit().expect("commit");
-    (authority, owned, a)
+    (authority, owned, [a, b], r)
 }
 
 /// Drives `op` to its end, counting rows.
@@ -543,7 +602,7 @@ fn assert_group(compiler: &Compiler<'_, LocalRead<'_>>, profile: &CollectProfile
 /// `SET a = {k1: 2}, a.k3 = 4, a += {k2: 3}, a:New:Tag` over `a:Old {k0: 9}`.
 #[test]
 fn the_set_arm_compiles_every_form() {
-    let (_authority, owned, a) = seeded("contract-set-arm", &["Old"], &[("k0", 9)]);
+    let (_authority, owned, [a, _], _) = seeded("contract-set-arm", &["Old"], &[("k0", 9)]);
     let db = owned.handle();
     for timed in [false, true] {
         let gov = MemoryGovernor::new(1 << 20);
@@ -597,7 +656,8 @@ fn the_set_arm_compiles_every_form() {
 #[test]
 fn the_remove_arm_compiles_both_forms() {
     let labels = ["Old", "L1", "L2"];
-    let (_authority, owned, a) = seeded("contract-remove-arm", &labels, &[("k0", 9), ("k1", 8)]);
+    let (_authority, owned, [a, _], _) =
+        seeded("contract-remove-arm", &labels, &[("k0", 9), ("k1", 8)]);
     let db = owned.handle();
     for timed in [false, true] {
         let gov = MemoryGovernor::new(1 << 20);
@@ -630,11 +690,51 @@ fn the_remove_arm_compiles_both_forms() {
     }
 }
 
+/// `DELETE a` and `DETACH DELETE a` over `a -[r]-> b`.
+#[test]
+fn the_delete_arm_passes_detach() {
+    let (_authority, owned, [a, b], r) = seeded("contract-delete-arm", &[], &[]);
+    let db = owned.handle();
+    let id = db.database_id();
+    for (timed, detach) in [(false, false), (false, true), (true, true)] {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let write = db.begin_write().expect("write");
+        let local = write.local_read();
+        let mut compiler = Compiler::new(Some(&write), Some(&local), id, timed);
+        let input = Box::new(NodesByIds::new(OpId(0), vec![a], 2));
+        let clause = BoundDeleteClause {
+            detach,
+            items: vec![Expr::Slot(2)],
+        };
+        let op = compiler
+            .compile_plan(PhysicalPlan::Delete { input, clause })
+            .expect("compiles");
+        let result = drive(op, &ctx);
+        if detach {
+            assert_eq!(result.expect("drive"), 1);
+            assert_group(&compiler, &profile, &[1]);
+        } else {
+            let error = result.expect_err("a has an edge");
+            assert!(
+                matches!(error, TraverseError::NodeHasEdges(n) if n == a),
+                "{error:?}"
+            );
+        }
+        assert_eq!(local.node(a, id).expect("read").is_none(), detach);
+        assert_eq!(local.edge(r, id).expect("read").is_none(), detach);
+        assert!(local.node(b, id).expect("read").is_some());
+        drop(local);
+        write.rollback();
+    }
+}
+
 /// `execute.rs:3902-3912`: each arm refuses without the write, and without its read view (`REMOVE`
-/// fetches it and discards it).
+/// and `DELETE` fetch it and discard it).
 #[test]
 fn a_write_arm_needs_the_write_and_its_read_view() {
-    let (_authority, owned, _) = seeded("contract-write-arm-refusal", &[], &[]);
+    let (_authority, owned, _, _) = seeded("contract-write-arm-refusal", &[], &[]);
     let db = owned.handle();
     let write = db.begin_write().expect("write");
     let local = write.local_read();
@@ -645,13 +745,20 @@ fn a_write_arm_needs_the_write_and_its_read_view() {
                 input,
                 clause: BoundSetClause { items: Vec::new() },
             },
-            _ => PhysicalPlan::Remove {
+            1 => PhysicalPlan::Remove {
                 input,
                 clause: BoundRemoveClause { items: Vec::new() },
             },
+            _ => PhysicalPlan::Delete {
+                input,
+                clause: BoundDeleteClause {
+                    detach: false,
+                    items: Vec::new(),
+                },
+            },
         }
     };
-    for arm in 0..2 {
+    for arm in 0..3 {
         for (write, local) in [(None, Some(&local)), (Some(&write), None)] {
             let mut compiler = Compiler::new(write, local, db.database_id(), false);
             let Err(ExecError::Unsupported(reason)) = compiler.compile_plan(plan(arm)) else {
@@ -699,4 +806,336 @@ fn a_resolver_refusal_arrives_through_map_write_error() {
     );
     drop(local);
     write.rollback();
+}
+
+// ---- the §3.7 flows, committed or rolled back, then reopened ---------------------------------
+
+fn reopen(authority: &TemporaryCleanupAuthority, owned: Owned) -> Owned {
+    drop(owned);
+    OwnedTemporaryDatabase::create(authority, |p| Database::open(p)).expect("reopen")
+}
+
+/// `Person`s named `names` under `limits`, committed; returns them and the `name` key.
+fn people(
+    tag: &str,
+    names: &[&str],
+    limits: WriteLimits,
+) -> (TemporaryCleanupAuthority, Owned, Vec<NodeId>, PropKeyId) {
+    let target = TemporaryDatabaseTarget::reserve(tag).expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let create = |p: &_| Database::create_with_limits(p, limits);
+    let owned = OwnedTemporaryDatabase::create(&authority, create).expect("db");
+    let write = owned.handle().begin_write().expect("write");
+    let person = write.intern_label("Person").expect("Person");
+    let name = write.intern_propkey("name").expect("name");
+    let ids = names
+        .iter()
+        .map(|&n| {
+            let props = PropMap::from([(name, Value::Str(n.into()))]);
+            write.create_node(vec![person], props).expect("person")
+        })
+        .collect();
+    write.commit().expect("commit");
+    (authority, owned, ids, name)
+}
+
+/// Each node's property values in key order, `None` once deleted.
+fn values(db: &Database, ids: &[NodeId]) -> String {
+    let node = |&id| db.node(id).expect("read");
+    let values = |n: NodeSnapshot| n.props.into_values().collect::<Vec<_>>();
+    let all: Vec<_> = ids.iter().map(|id| node(id).map(values)).collect();
+    format!("{all:?}")
+}
+
+/// Each name as a node's only value: `[Some(["A"]), …]`.
+fn named(names: &[&str]) -> String {
+    let all: Vec<_> = names
+        .iter()
+        .map(|&n| Some([Value::Str(n.into())]))
+        .collect();
+    format!("{all:?}")
+}
+
+/// Compiles `plan` over `write` and drives it under `ctx` below `above` (a `LIMIT` or `SKIP`
+/// compiled above the write clause), returning the rows out.
+fn run<'t, P: ProfileSink + 't>(
+    write: &'t WriteTxn<'t>,
+    local: &'t LocalRead<'_>,
+    db: DatabaseId,
+    plan: PhysicalPlan<'t, P>,
+    above: fn(BoxedOp<'t, P>) -> BoxedOp<'t, P>,
+    ctx: &ExecCtx<'_, P>,
+) -> String {
+    let mut compiler = Compiler::new(Some(write), Some(local), db, false);
+    let op = compiler.compile_plan(plan).expect("compiles");
+    format!("{:?}", drive(above(op), ctx))
+}
+
+fn id(owned: &Owned) -> DatabaseId {
+    owned.handle().database_id()
+}
+
+fn plain<'t, P>(op: BoxedOp<'t, P>) -> BoxedOp<'t, P> {
+    op
+}
+
+fn limit_1<'t, P: ProfileSink + 't>(op: BoxedOp<'t, P>) -> BoxedOp<'t, P> {
+    Box::new(Limit::new(OpId(9), op, 1))
+}
+
+fn skip_2<'t, P: ProfileSink + 't>(op: BoxedOp<'t, P>) -> BoxedOp<'t, P> {
+    Box::new(Skip::new(OpId(9), op, 2))
+}
+
+fn ctx(gov: &MemoryGovernor) -> ExecCtx<'_, NoProfile> {
+    ExecCtx::new(&NoProfile, gov, Caps::default())
+}
+
+/// `MATCH (a:Person)` over `ids`, `a` in slot 0.
+fn matched<'t, P: ProfileSink + 't>(ids: &[NodeId]) -> BoxedOp<'t, P> {
+    Box::new(NodesByIds::new(OpId(0), ids.to_vec(), 0))
+}
+
+fn delete<'t, P>(input: BoxedOp<'t, P>, detach: bool, items: Vec<Expr>) -> PhysicalPlan<'t, P> {
+    let clause = BoundDeleteClause { detach, items };
+    PhysicalPlan::Delete { input, clause }
+}
+
+/// `phase4_write_set.rs:385-406`: `MATCH (a:Person) SET a.copy = a.name` sets each row's own name.
+#[test]
+fn set_uses_each_rows_own_value() {
+    let names = ["A", "B", "C"];
+    let (authority, owned, ids, name) = people("flow-set-own", &names, WriteLimits::default());
+    let gov = MemoryGovernor::new(1 << 20);
+    let write = owned.handle().begin_write().expect("write");
+    let local = write.local_read();
+    let items = vec![BoundSetItem::Property {
+        slot: 1,
+        key: "copy",
+        value: Expr::Prop(1, name),
+    }];
+    let clause = BoundSetClause { items };
+    let input = Box::new(NodesByIds::new(OpId(0), ids.clone(), 1));
+    let plan = PhysicalPlan::SetProp { input, clause };
+    assert_eq!(
+        run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+        "Ok(3)"
+    );
+    drop(local);
+    write.commit().expect("commit");
+    let owned = reopen(&authority, owned);
+    let copied: Vec<_> = names.iter().map(|&n| Some(strs(&[n, n]))).collect();
+    assert_eq!(values(owned.handle(), &ids), format!("{copied:?}"));
+}
+
+fn strs(values: &[&str]) -> Vec<Value> {
+    values.iter().map(|&v| Value::Str(v.into())).collect()
+}
+
+/// `phase4_write_set.rs:408-484`: `SET a.age = 1 RETURN a LIMIT 1`, then `REMOVE a.age RETURN a
+/// SKIP 2`, then both again with `LIMIT 1`: each returns one row and writes every matched row.
+#[test]
+fn limit_and_skip_above_set_and_remove_write_every_row() {
+    let names = ["A", "B", "C"];
+    let (authority, mut owned, ids, _) = people("flow-limit", &names, WriteLimits::default());
+    let aged: Vec<_> = names
+        .iter()
+        .map(|&n| Some([Value::Str(n.into()), Value::Int(1)]))
+        .collect();
+    let aged = format!("{aged:?}");
+    for (set, limit) in [(true, false), (false, false), (true, true), (false, true)] {
+        let above = if limit { limit_1 } else { skip_2 };
+        let gov = MemoryGovernor::new(1 << 20);
+        let write = owned.handle().begin_write().expect("write");
+        let local = write.local_read();
+        let input = matched(&ids);
+        let plan = if set {
+            let items = vec![BoundSetItem::Property {
+                slot: 0,
+                key: "age",
+                value: Expr::Int(1),
+            }];
+            let clause = BoundSetClause { items };
+            PhysicalPlan::SetProp { input, clause }
+        } else {
+            let items = vec![BoundRemoveItem::Property {
+                slot: 0,
+                key: "age",
+            }];
+            let clause = BoundRemoveClause { items };
+            PhysicalPlan::Remove { input, clause }
+        };
+        assert_eq!(
+            run(&write, &local, id(&owned), plan, above, &ctx(&gov)),
+            "Ok(1)"
+        );
+        drop(local);
+        write.commit().expect("commit");
+        owned = reopen(&authority, owned);
+        let expected = if set { aged.clone() } else { named(&names) };
+        assert_eq!(values(owned.handle(), &ids), expected);
+    }
+}
+
+/// `UNWIND $rows AS r CREATE (n:Person {k: r, …})` with one entry per key, `r` in slot 0 and `n` in
+/// slot 1.
+fn created<'t, P: ProfileSink + 't>(
+    write: &'t WriteTxn<'t>,
+    params: &'t HashMap<String, Value>,
+    keys: &[PropKeyId],
+) -> BoxedOp<'t, P> {
+    let source = UnwindSource::Parameter("rows".into());
+    let unwind = Box::new(ApplyUnwind::new(OpId(0), None, source, params, 0));
+    let r = || -> ProjectFn<'t> { Box::new(|frame| Ok(frame.get(0).clone())) };
+    let node = CreateNodeSpec {
+        slot: 1,
+        labels: vec![write.intern_label("Person").expect("Person")],
+        props: keys.iter().map(|&k| (k, r())).collect(),
+    };
+    Box::new(Create::new(OpId(1), unwind, vec![node], Vec::new(), write))
+}
+
+fn rows(values: Vec<Value>) -> HashMap<String, Value> {
+    HashMap::from([("rows".to_string(), Value::List(values))])
+}
+
+/// `mutation_consumers.rs:117-189`: `UNWIND $rows AS r CREATE (n:Person) SET n.key = r` keys each
+/// node with its own row; `… CREATE (n:Person {key: r, copy: r}) REMOVE n.key` leaves both nodes
+/// unkeyed (`copy` shows each was created keyed).
+#[test]
+fn create_then_set_or_remove_writes_each_generated_row() {
+    let (authority, mut owned, _, _) = people("flow-create-set", &[], WriteLimits::default());
+    let params = rows(strs(&["p", "q"]));
+    for set in [true, false] {
+        let gov = MemoryGovernor::new(1 << 20);
+        let write = owned.handle().begin_write().expect("write");
+        let local = write.local_read();
+        let keys = ["key", "copy"].map(|k| write.intern_propkey(k).expect("key"));
+        let plan = if set {
+            let items = vec![BoundSetItem::Property {
+                slot: 1,
+                key: "key",
+                value: Expr::Slot(0),
+            }];
+            let clause = BoundSetClause { items };
+            let input = created(&write, &params, &[]);
+            PhysicalPlan::SetProp { input, clause }
+        } else {
+            let items = vec![BoundRemoveItem::Property {
+                slot: 1,
+                key: "key",
+            }];
+            let clause = BoundRemoveClause { items };
+            let input = created(&write, &params, &keys);
+            PhysicalPlan::Remove { input, clause }
+        };
+        assert_eq!(
+            run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+            "Ok(2)"
+        );
+        drop(local);
+        write.commit().expect("commit");
+        owned = reopen(&authority, owned);
+    }
+    let all: Vec<NodeId> = (0..4).map(NodeId).collect();
+    let keys = [strs(&["p"]), strs(&["q"]), strs(&["p"]), strs(&["q"])].map(Some);
+    assert_eq!(values(owned.handle(), &all), format!("{keys:?}"));
+}
+
+/// The targets a carried value meets.
+enum Target {
+    Set(BoundSetItem),
+    Remove(BoundRemoveItem),
+    Delete,
+}
+
+/// `mutation_consumers.rs:191-509`, `phase4_write_set.rs:493-525`: with `r` a carried value,
+/// `DELETE r` is `NotAnEntity`; a property, replace or non-empty merge target `SlotNotEntity`; a
+/// label target `SlotNotNode`; an empty merge a no-op. Nothing changes.
+#[test]
+fn a_carried_value_keeps_each_targets_type_error() {
+    let (authority, owned, ids, _) = people("flow-carried", &["keep"], WriteLimits::default());
+    let params = rows(strs(&["x"]));
+    let key = || vec![("key", Expr::Int(1))];
+    let label = || vec!["Person"];
+    let cases = [
+        (Target::Delete, r#"Err(NotAnEntity("a value"))"#),
+        (
+            Target::Remove(BoundRemoveItem::Property {
+                slot: 0,
+                key: "key",
+            }),
+            "Err(SlotNotEntity(0))",
+        ),
+        (
+            Target::Remove(BoundRemoveItem::Label {
+                slot: 0,
+                labels: label(),
+            }),
+            "Err(SlotNotNode(0))",
+        ),
+        (
+            Target::Set(BoundSetItem::Property {
+                slot: 0,
+                key: "key",
+                value: Expr::Int(1),
+            }),
+            "Err(SlotNotEntity(0))",
+        ),
+        (
+            Target::Set(BoundSetItem::Label {
+                slot: 0,
+                labels: label(),
+            }),
+            "Err(SlotNotNode(0))",
+        ),
+        (
+            Target::Set(BoundSetItem::ReplaceProperties {
+                slot: 0,
+                props: key(),
+            }),
+            "Err(SlotNotEntity(0))",
+        ),
+        (
+            Target::Set(BoundSetItem::MergeProperties {
+                slot: 0,
+                props: key(),
+            }),
+            "Err(SlotNotEntity(0))",
+        ),
+        (
+            Target::Set(BoundSetItem::MergeProperties {
+                slot: 0,
+                props: Vec::new(),
+            }),
+            "Ok(1)",
+        ),
+    ];
+    for (target, expected) in cases {
+        let gov = MemoryGovernor::new(1 << 20);
+        let write = owned.handle().begin_write().expect("write");
+        let local = write.local_read();
+        let source = UnwindSource::Parameter("rows".into());
+        let input = Box::new(ApplyUnwind::new(OpId(0), None, source, &params, 0));
+        let plan = match target {
+            Target::Set(item) => PhysicalPlan::SetProp {
+                input,
+                clause: BoundSetClause { items: vec![item] },
+            },
+            Target::Remove(item) => PhysicalPlan::Remove {
+                input,
+                clause: BoundRemoveClause { items: vec![item] },
+            },
+            Target::Delete => delete(input, false, vec![Expr::Slot(0)]),
+        };
+        assert_eq!(
+            run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+            expected
+        );
+        drop(local);
+        write.commit().expect("commit");
+    }
+    let owned = reopen(&authority, owned);
+    assert_eq!(owned.handle().node_count().expect("count"), 1);
+    assert_eq!(values(owned.handle(), &ids), named(&["keep"]));
 }

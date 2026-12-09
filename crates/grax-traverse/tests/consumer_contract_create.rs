@@ -1,13 +1,13 @@
 //! The `CREATE` surface (inventory §1f, the `Create`, `CreateNodeSpec` and `CreateEdgeSpec` rows).
 //!
-//! `execute.rs:43` imports the three names. `compile_create` (`execute.rs:4012-4061`) types the
+//! `execute.rs:43` imports the three names. `compile_create` (`execute.rs:4008-4061`) types the
 //! spec lists `Vec<CreateNodeSpec<'t>>` and `Vec<CreateEdgeSpec<'t>>` (`:4024-4025`), builds both
 //! as struct literals with every field named (`:4045-4051`, `:4079-4083`), and boxes
 //! `Create::new(id, eager, nodes, edges, write)` over an input-side `Eager`, inside an output-side
-//! `Eager` (`:4016-4021`, `:4057-4060`), with `write: &'t WriteTxn<'t>` (`:3902`).
+//! `Eager` (`:4017-4022`, `:4057-4060`), with `write: &'t WriteTxn<'t>` (`:3902`).
 //!
-//! A missing member, bound, lifetime or signature is a compile error here; behaviour is proven by
-//! the operator's own tests.
+//! A missing member, bound, lifetime or signature is a compile error here; `create_value_position`
+//! checks only that the tree runs and rolls back.
 //!
 //! The rest mirrors the compile path at the consumer's own text: the `PhysicalPlan::Create` arm
 //! (`execute.rs:2833-2843`, no input-side `Eager` over an `ApplySeek`), `compile_create`
@@ -57,8 +57,9 @@ fn int<'t>(i: i64) -> ProjectFn<'t> {
     Box::new(move |_| Ok(EvalCell::Value(Value::Int(i))))
 }
 
-/// `compile_create` for `CREATE (a:L {v: 1})-[r:R {w: 2}]->(b:L)`: slots `a` 0, `b` 1, `r` 2.
-fn compile_create<'t, P: ProfileSink + 't>(
+/// The tree `compile_create` builds for `CREATE (a:L {v: 1})-[r:R {w: 2}]->(b:L)`: slots `a` 0,
+/// `b` 1, `r` 2.
+fn value_position_tree<'t, P: ProfileSink + 't>(
     child: BoxedOp<'t, P>,
     write: &'t WriteTxn<'t>,
 ) -> BoxedOp<'t, P> {
@@ -92,7 +93,7 @@ fn create_value_position() {
     let profile = CollectProfile::new(4);
     let ctx = ExecCtx::new(&profile, &gov, Caps::default());
     let write = owned.handle().begin_write().expect("write");
-    let mut op = compile_create(Box::new(SingleRow::new(OpId(0))), &write);
+    let mut op = value_position_tree(Box::new(SingleRow::new(OpId(0))), &write);
     let mut frame = Frame::new(3, 0);
     assert!(op.next(&mut frame, &ctx).expect("row"));
     let a = frame.node_at(0).expect("a");
@@ -114,7 +115,7 @@ fn create_value_position() {
     );
 }
 
-// ---- the `compile_create` arm (`execute.rs:2833-2844`, `:4007-4085`) ---------------------------
+// ---- the `compile_create` arm (`execute.rs:2833-2843`, `:4008-4085`) ---------------------------
 
 /// `bind.rs:275-316`, cut to what `compile_create` reads: a name stands for an `Unknown` label,
 /// type or key (interned when resolved), and a property value is a read of a slot.
@@ -265,7 +266,7 @@ impl<'t, LR> Compiler<'t, LR> {
         self.compile_create(group, child, patterns, already_frozen)
     }
 
-    /// `execute.rs:4007-4061`.
+    /// `execute.rs:4008-4061`.
     fn compile_create<P: ProfileSink + 't>(
         &mut self,
         group: usize,
@@ -779,9 +780,11 @@ fn a_reused_endpoint_is_not_created_again() {
 /// `MATCH (a:Anchor) CREATE (:Anchor) RETURN ..`, plain, `LIMIT 1` or `SKIP 1`, committed: exactly
 /// one node per pre-existing anchor is created (Halloween, `phase4_write.rs:281-314`), and `LIMIT`
 /// and `SKIP` shape the rows returned, never the rows created (`:543-618`). Uncontrolled (the
-/// consumer's path), `Create` batches this single-node shape (`create.rs:344`), whose chunk alone
-/// freezes the match and stages every row first; under a never-fired token it streams, so the
-/// input-side `Eager` freezes the match and the output-side one stages every row before a yield.
+/// consumer's path), `Create` batches this single-node shape (the dispatch in `Create::next`),
+/// whose chunk alone freezes the match and stages every row first; under a never-fired token it
+/// streams, so the input-side `Eager` freezes the match and the output-side one stages every row
+/// before a yield. Without the input-side `Eager`, this store refuses the write under the live scan
+/// rather than re-reading it; `create_local.rs` (V6a-5) proves that order.
 #[test]
 fn the_match_is_frozen_and_limit_or_skip_create_every_row() {
     let tops = [("", 2), ("LIMIT 1", 1), ("SKIP 1", 1)];
@@ -1250,10 +1253,9 @@ fn an_injected_create_failure_rolls_back_both_arms() {
         control_test::set_on_mutation(Some(Box::new(move || seen.set(seen.get() + 1))));
         let (terminal, _, _) = run_arm(owned.handle(), sequence, &ctx);
         assert!(terminal.is_ok(), "disarmed, the same statement commits");
-        // Unwind: a checkpoint per row (`unwind.rs:175`) and per node staged (2 + 2). Sequence: per
-        // item, the node's checkpoint and the `on_mutation()` after its success (2 × (1 + 1)). No
-        // control is attached, so `Create` batches and its checkpoint is the fill's
-        // (`create.rs:189`).
+        // Unwind: a checkpoint per row (`ApplyUnwind::pull`) and per node staged (2 + 2). Sequence:
+        // per item, the node's checkpoint and the `on_mutation()` after its success (2 × (1 + 1)).
+        // No control is attached, so `Create` batches and its checkpoint is `fill_chunk`'s.
         assert_eq!(calls.get(), 4, "hook calls");
         let owned = reopen(&authority, owned);
         committed.push(state(owned.handle()));

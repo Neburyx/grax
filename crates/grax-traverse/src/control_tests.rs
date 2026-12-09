@@ -1458,6 +1458,8 @@ fn the_hook_runs_once_per_row_on_the_real_write_path() {
     assert!(end.is_ok() && rows == 4 && calls.get() == 4);
 }
 
+// ---- The pre-mutation sample (V6a-5) -----------------------------------------------------------
+
 #[test]
 fn a_refused_create_is_sampled_before_it_is_attempted() {
     // D-9 samples before each create, so a create storage refuses is sampled too: the first

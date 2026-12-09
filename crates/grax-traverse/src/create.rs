@@ -77,8 +77,8 @@ struct Buffered {
 /// slot, a node, a relationship or a path (also inside a list or map) is `NotAPropertyValue`,
 /// raised before storage is called, so it does not poison the write transaction; whatever the row
 /// already staged stays staged (on the batched path, the failing chunk is staged not at all), and
-/// the caller must not commit after an error. Storage errors go
-/// through [`map_write_error`]; an edge endpoint slot that holds no node is `SlotNotNode`.
+/// the caller must not commit after an error. Storage errors go through [`map_write_error`]; an
+/// edge endpoint slot that holds no node is `SlotNotNode`.
 ///
 /// When the shape is one of the two bulk-loading shapes and the context has neither a cancellation
 /// token nor a deadline, rows are taken [`CHUNK_ROWS`] at a time: the whole chunk is evaluated,
@@ -811,42 +811,48 @@ mod tests {
             write.rollback();
         }
 
-        let capped = ExecCtx::new(
-            &profile,
-            &gov,
-            Caps {
-                max_rows: 0,
-                ..Caps::default()
-            },
-        );
+        // Under `max_rows: 0`, both paths: batched (no token) and streaming (a never-fired token).
         let write = owned.handle().begin_write().expect("write");
-        let (empty, seen) = Probe::new(Vec::new(), Trip::Never);
-        let mut op = Create::new(
-            OP,
-            Box::new(empty),
-            vec![node_spec(0, Vec::new())],
-            Vec::new(),
-            &write,
-        );
-        let (rows, end) = drive(&mut op, &capped, &mut frame, 1);
-        assert!(rows.is_empty() && end.is_ok());
-        assert!(!op.next(&mut frame, &capped).expect("ended"));
-        assert_eq!(seen.pulls.get(), 1, "the end drops the input");
-        drop(op);
-        let (two, _) = Probe::new(vec![Vec::new(), Vec::new()], Trip::Never);
-        let mut op = Create::new(
-            OP,
-            Box::new(two),
-            vec![node_spec(0, Vec::new())],
-            Vec::new(),
-            &write,
-        );
-        let (rows, end) = drive(&mut op, &capped, &mut frame, 1);
-        assert_eq!(rows.len(), 2, "Create has no row cap of its own");
-        end.expect("drive");
-        drop(op);
+        for token in [None, Some(CancellationToken::new())] {
+            let mut capped = ExecCtx::new(
+                &profile,
+                &gov,
+                Caps {
+                    max_rows: 0,
+                    ..Caps::default()
+                },
+            );
+            if let Some(token) = token {
+                capped = capped.with_cancel(token);
+            }
+            let (empty, seen) = Probe::new(Vec::new(), Trip::Never);
+            let mut op = Create::new(
+                OP,
+                Box::new(empty),
+                vec![node_spec(0, Vec::new())],
+                Vec::new(),
+                &write,
+            );
+            let (rows, end) = drive(&mut op, &capped, &mut frame, 1);
+            assert!(rows.is_empty() && end.is_ok());
+            assert!(!op.next(&mut frame, &capped).expect("ended"));
+            assert_eq!(seen.pulls.get(), 1, "the end drops the input");
+            drop(op);
+            let (two, _) = Probe::new(vec![Vec::new(), Vec::new()], Trip::Never);
+            let mut op = Create::new(
+                OP,
+                Box::new(two),
+                vec![node_spec(0, Vec::new())],
+                Vec::new(),
+                &write,
+            );
+            let (rows, end) = drive(&mut op, &capped, &mut frame, 1);
+            assert_eq!(rows.len(), 2, "Create has no row cap of its own");
+            end.expect("drive");
+            drop(op);
+        }
         write.commit().expect("commit");
         let owned = reopen(&authority, owned);
-        assert_eq!(node_ids(owned.handle()).len(), 2);
+        assert_eq!(node_ids(owned.handle()).len(), 4);
     }
 }

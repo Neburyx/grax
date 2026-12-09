@@ -26,6 +26,8 @@ pub enum RemoveItemSpec {
 /// the row already staged stays staged, and the caller must not commit.
 ///
 /// Each row passes one control checkpoint after it is pulled and before its first item is staged.
+/// Under `test` or the `control-test` feature, the live-cursor count is sampled before each staged
+/// property and label.
 ///
 /// After an error, or at the end of its input, the input is dropped and every later `next` is
 /// `Ok(false)` without a pull.
@@ -55,7 +57,10 @@ impl<'t, P> Remove<'t, P> {
     fn apply(&self, item: &RemoveItemSpec, frame: &Frame) -> Result<(), TraverseError> {
         match item {
             RemoveItemSpec::Property { slot, key } => {
-                let staged = match target_at(frame, *slot)? {
+                let target = target_at(frame, *slot)?;
+                #[cfg(any(test, feature = "control-test"))]
+                crate::cursor::sample_at_mutation();
+                let staged = match target {
                     Target::Node(id) => self.write.remove_node_prop(id, *key),
                     Target::Edge(id) => self.write.remove_edge_prop(id, *key),
                 };
@@ -64,6 +69,8 @@ impl<'t, P> Remove<'t, P> {
             RemoveItemSpec::Label { slot, labels } => {
                 let node = frame.node_at(*slot)?;
                 labels.iter().try_for_each(|label| {
+                    #[cfg(any(test, feature = "control-test"))]
+                    crate::cursor::sample_at_mutation();
                     self.write
                         .remove_label(node, *label)
                         .map_err(map_write_error)

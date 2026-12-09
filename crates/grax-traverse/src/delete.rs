@@ -26,7 +26,8 @@ use crate::profile::ProfileSink;
 /// deleted stays staged, and the caller must not commit.
 ///
 /// Control is checked before each pull of the input and at a checkpoint before each deletion (a
-/// detached node is one deletion).
+/// detached node is one deletion). Under `test` or the `control-test` feature, the live-cursor
+/// count is sampled after that checkpoint, before the deletion is attempted.
 ///
 /// After an error, or at the end of the replay, every later `next` is `Ok(false)` without a pull.
 pub struct Delete<'t, P> {
@@ -64,10 +65,14 @@ impl<'t, P> Delete<'t, P> {
     fn apply(&self, targets: &Targets, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError> {
         for &edge in &targets.edges {
             ctx.checkpoint()?;
+            #[cfg(any(test, feature = "control-test"))]
+            crate::cursor::sample_at_mutation();
             self.write.delete_edge(edge).map_err(delete_error)?;
         }
         for &node in &targets.nodes {
             ctx.checkpoint()?;
+            #[cfg(any(test, feature = "control-test"))]
+            crate::cursor::sample_at_mutation();
             let deleted = if self.detach {
                 self.write.detach_delete(node)
             } else {

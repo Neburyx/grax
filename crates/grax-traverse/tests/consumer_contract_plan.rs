@@ -460,10 +460,11 @@ fn a_failed_drive_delivers_nothing_and_releases_the_output_charge() {
 
     // `fluent` charges the database's own governor (`fluent.rs:132`): a near-full one refuses.
     let rtx = ReadTxn::begin(db);
-    let hold = gov.try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - 1);
+    let free = gov.cap() - gov.in_use() - 1;
+    let hold = gov.try_reserve(MemoryOwner::Query, free).expect("hold");
     let r = rtx.fluent(vec![a], 0, 1, vec![0], vec!["n".into()], |plan| plan);
     let refused = matches!(r, Err(Error::Traverse(TraverseError::Resource(_))));
     assert!(refused, "{r:?}");
-    drop(hold.expect("hold"));
+    drop(hold);
     assert_eq!(output_charge(db) + gov.in_use_by(MemoryOwner::Query), 0);
 }

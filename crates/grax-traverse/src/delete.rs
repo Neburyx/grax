@@ -25,6 +25,9 @@ use crate::profile::ProfileSink;
 /// every other storage error goes through [`map_write_error`]. After an error whatever was already
 /// deleted stays staged, and the caller must not commit.
 ///
+/// Control is checked before each pull of the input and at a checkpoint before each deletion (a
+/// detached node is one deletion).
+///
 /// After an error, or at the end of the replay, every later `next` is `Ok(false)` without a pull.
 pub struct Delete<'t, P> {
     id: OpId,
@@ -57,11 +60,14 @@ impl<'t, P> Delete<'t, P> {
         }
     }
 
-    fn apply(&self, targets: &Targets) -> Result<(), TraverseError> {
+    /// One control checkpoint before each deletion; a detached node is one deletion.
+    fn apply(&self, targets: &Targets, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError> {
         for &edge in &targets.edges {
+            ctx.checkpoint()?;
             self.write.delete_edge(edge).map_err(delete_error)?;
         }
         for &node in &targets.nodes {
+            ctx.checkpoint()?;
             let deleted = if self.detach {
                 self.write.detach_delete(node)
             } else {
@@ -144,9 +150,9 @@ impl Targets {
 }
 
 impl<'t, P: ProfileSink> Delete<'t, P> {
-    /// The cap is checked before the row's items are evaluated or the row is measured, reserved or
-    /// cloned. `input` is owned here, so it is dropped (its cursors released) when the drain
-    /// returns, on success and on every error, before any deletion.
+    /// Control is checked before each pull. The cap is checked before the row's items are evaluated
+    /// or the row is measured, reserved or cloned. `input` is owned here, so it is dropped (its
+    /// cursors released) when the drain returns, on success and on every error, before any deletion.
     fn drain(
         &mut self,
         mut input: Box<dyn Operator<P> + 't>,
@@ -161,7 +167,11 @@ impl<'t, P: ProfileSink> Delete<'t, P> {
             seen_nodes: HashSet::new(),
             reservation: ctx.governor.try_reserve(MemoryOwner::EagerFrontier, 0)?,
         };
-        while input.next(frame, ctx)? {
+        loop {
+            ctx.check_control()?;
+            if !input.next(frame, ctx)? {
+                break;
+            }
             if self.buffered.len() as u64 >= ctx.caps().max_rows {
                 return Err(TraverseError::Cap("max_rows"));
             }
@@ -179,7 +189,7 @@ impl<'t, P: ProfileSink> Delete<'t, P> {
     fn step(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         if let Some(input) = self.input.take() {
             let targets = self.drain(input, frame, ctx)?;
-            self.apply(&targets)?;
+            self.apply(&targets, ctx)?;
         }
         let Some((snapshot, bytes)) = self.buffered.pop_front() else {
             return Ok(false);

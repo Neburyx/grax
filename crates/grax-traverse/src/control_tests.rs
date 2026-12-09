@@ -16,8 +16,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use grax_core::{
-    CancellationToken, Deadline, Direction, ErrorCode, LabelId, MemoryGovernor, MemoryOwner,
-    NodeId, PropKeyId, PropMap, RelTypeId, Value,
+    CancellationToken, Deadline, Direction, EdgeId, ErrorCode, LabelId, MemoryGovernor,
+    MemoryOwner, NodeId, PropKeyId, PropMap, RelTypeId, Value,
 };
 use grax_storage::{Database, SnapshotRead, WriteLimits, WriteTxn};
 use grax_testkit::TemporaryCleanupAuthority;
@@ -30,6 +30,7 @@ use crate::control_test::{
 };
 use crate::create::{shape_is_batchable, Create, CreateEdgeSpec, CreateNodeSpec, CHUNK_ROWS};
 use crate::cursor::{self, live_cursors};
+use crate::delete::Delete;
 use crate::eager::Eager;
 use crate::error::TraverseError;
 use crate::exec::{Caps, ExecCtx, OpId, Operator};
@@ -38,6 +39,7 @@ use crate::materialize::MaterializeResults;
 use crate::ops::Expand;
 use crate::pipe::{Filter, Project, ProjectFn};
 use crate::profile::{CollectProfile, NoProfile, ProfileSink};
+use crate::remove::{Remove, RemoveItemSpec};
 use crate::scan::AllNodesScan;
 use crate::test_ops::{
     assert_err, assert_panicked_with, fresh, node_ids, over_graph, refused_by, reopen, stopped,
@@ -1480,5 +1482,247 @@ fn a_refused_create_is_sampled_before_it_is_attempted() {
             let tag = format!("shape {k}, controlled {controlled}");
             assert_eq!(cursor::take_mutation_samples(), [0], "{tag}");
         }
+    }
+}
+
+// ---- Write-frontier terminals for `Remove` and `Delete` (V6b-4) --------------------------------
+
+/// Committed: `n0`, `n1`, `n2`, each `{0: i}`, and `e0 = n0 -> n1`, `e1 = n1 -> n2`,
+/// `e2 = n2 -> n0`.
+fn triangle(db: &Database) -> ([NodeId; 3], [EdgeId; 3]) {
+    let node = |i: usize| db.create_node(Vec::new(), key(i)).expect("node");
+    let n = [node(0), node(1), node(2)];
+    let edge = |i: usize| {
+        db.create_edge(n[i], n[(i + 1) % 3], RelTypeId(0), PropMap::new())
+            .expect("edge")
+    };
+    (n, [edge(0), edge(1), edge(2)])
+}
+
+/// For each of the triangle's nodes, `+` if it still holds key 0, `-` if not, `x` if gone; then
+/// `+` or `x` for each edge.
+fn triangle_state(db: &Database, (n, e): ([NodeId; 3], [EdgeId; 3])) -> String {
+    let node = |id: NodeId| match db.node(id).expect("read") {
+        Some(node) if node.props.contains_key(&PropKeyId(0)) => '+',
+        Some(_) => '-',
+        None => 'x',
+    };
+    let edge = |id: EdgeId| match db.edge(id).expect("read") {
+        Some(_) => '+',
+        None => 'x',
+    };
+    n.into_iter()
+        .map(node)
+        .chain(e.into_iter().map(edge))
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum Writer {
+    /// `REMOVE n.0` over one row per node.
+    Remove,
+    /// `DELETE r, n` over rows `[e_i, n_i]`: three edges, then three nodes.
+    Delete,
+    /// `DETACH DELETE n0` over one row.
+    Detach,
+}
+
+/// Drives `writer` under `stop` on two fresh triangles, the first rolled back and the second
+/// committed, and reopens both. After an error the drive is fused (no pull, no hook call); the
+/// governor is back at 0 either way. Returns what the drive did and the committed
+/// [`triangle_state`]; the rolled-back twin must read `+++` `+++`.
+fn write_case(tag: &str, writer: Writer, stop: Stop) -> (Ended, String) {
+    let mut runs = Vec::new();
+    let mut durable = String::new();
+    for commit in [false, true] {
+        let _reset = ResetGuard::new();
+        let (authority, owned) = fresh(&format!("{tag}-{commit}"), WriteLimits::default());
+        let fixture = triangle(owned.handle());
+        let (n, e) = fixture;
+        let gov = MemoryGovernor::new(1 << 30);
+        let token = CancellationToken::new();
+        let ctx = stop_ctx(&gov, stop, &token);
+        let calls = match stop {
+            Stop::At(trip, k) => arm(Some(trip), k, &token),
+            _ => arm(None, 0, &token),
+        };
+        let write = owned.handle().begin_write().expect("write");
+        let at = |slot: usize| -> ProjectFn<'static> { Box::new(move |f| Ok(f.get(slot).clone())) };
+        let rows: Vec<Vec<EvalCell>> = match writer {
+            Writer::Remove => n.iter().map(|&id| vec![EvalCell::NodeRef(id)]).collect(),
+            Writer::Delete => (0..3)
+                .map(|i| vec![EvalCell::EdgeRef(e[i]), EvalCell::NodeRef(n[i])])
+                .collect(),
+            Writer::Detach => vec![vec![EvalCell::NodeRef(n[0])]],
+        };
+        let (probe, seen) = Probe::new(rows, Trip::Never);
+        let input: Box<dyn Operator<NoProfile>> = Box::new(probe);
+        let mut op: Box<dyn Operator<NoProfile> + '_> = match writer {
+            Writer::Remove => {
+                // Two items per row, so a checkpoint per item would show up in every count.
+                let key = |k| RemoveItemSpec::Property {
+                    slot: 0,
+                    key: PropKeyId(k),
+                };
+                let items = vec![key(0), key(1)];
+                Box::new(Remove::new(OpId(1), input, items, &write))
+            }
+            Writer::Delete => Box::new(Delete::new(
+                OpId(1),
+                input,
+                false,
+                vec![at(0), at(1)],
+                &write,
+            )),
+            Writer::Detach => Box::new(Delete::new(OpId(1), input, true, vec![at(0)], &write)),
+        };
+        let mut frame = Frame::new(2, 0);
+        let mut yielded = 0;
+        let end = loop {
+            match op.next(&mut frame, &ctx) {
+                Ok(true) => yielded += 1,
+                Ok(false) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        if end.is_err() {
+            let (pulls, hooked) = (seen.pulls.get(), calls.get());
+            assert!(!op.next(&mut frame, &ctx).expect("fused"));
+            assert_eq!((seen.pulls.get(), calls.get()), (pulls, hooked), "{tag}");
+        }
+        drop(op);
+        assert_eq!(gov.in_use(), 0, "{tag}: released");
+        runs.push(Ended {
+            end: format!("{end:?}"),
+            after: format!("{:?}", ctx.check_control()),
+            calls: calls.get(),
+            first: 0,
+            pulls: seen.pulls.get(),
+            yielded,
+        });
+        if commit {
+            write.commit().expect("the staged prefix commits");
+        } else {
+            write.rollback();
+        }
+        let owned = reopen(&authority, owned);
+        let state = triangle_state(owned.handle(), fixture);
+        if commit {
+            durable = state;
+        } else {
+            assert_eq!(state, "++++++", "{tag}: the rollback leaves the baseline");
+        }
+    }
+    let committed = runs.pop().expect("two twins");
+    assert_eq!(runs[0], committed, "{tag}: the twins agree");
+    (committed, durable)
+}
+
+#[test]
+fn remove_stops_at_its_own_row_checkpoint() {
+    for trip in ARMS {
+        // Pre-fired: the first row's checkpoint runs the hook once and reports, before staging.
+        let (ended, durable) = write_case("remove-pre", Writer::Remove, Stop::Pre(trip));
+        assert_eq!(ended.end, reported(trip));
+        let got = (ended.calls, ended.pulls, ended.yielded);
+        assert_eq!((got, durable.as_str()), ((1, 1, 0), "++++++"));
+        for k in 1..=3 {
+            let tag = format!("remove-at-{k}");
+            let (ended, durable) = write_case(&tag, Writer::Remove, Stop::At(trip, k));
+            assert_eq!(ended.end, reported(trip), "{tag}");
+            let got = (ended.calls, ended.pulls, ended.yielded);
+            assert_eq!(
+                got,
+                (k, k, k - 1),
+                "{tag}: the input is not pulled past row k"
+            );
+            let want: String = (0..3).map(|i| if i < k - 1 { '-' } else { '+' }).collect();
+            assert_eq!(durable, want + "+++", "{tag}: rows before k staged");
+        }
+    }
+    // Positive controls: uncontrolled, and controlled but never tripped.
+    for stop in [Stop::Free, Stop::At(Arm::Both, usize::MAX)] {
+        let (ended, durable) = write_case("remove-free", Writer::Remove, stop);
+        assert_eq!((ended.end.as_str(), ended.after.as_str()), (OK, OK));
+        let got = (ended.calls, ended.pulls, ended.yielded);
+        assert_eq!((got, durable.as_str()), ((3, 4, 3), "---+++"));
+    }
+}
+
+#[test]
+fn delete_checks_control_before_each_pull_and_deletion() {
+    for trip in ARMS {
+        // Pre-fired: refused before the first pull, by `check_control` (no hook call).
+        for writer in [Writer::Delete, Writer::Detach] {
+            let (ended, durable) = write_case("delete-pre", writer, Stop::Pre(trip));
+            assert_eq!(ended.end, reported(trip));
+            let got = (ended.calls, ended.pulls, ended.yielded);
+            assert_eq!((got, durable.as_str()), ((0, 0, 0), "++++++"));
+        }
+        // Armed at deletion k of six: `e0`, `e1`, `e2`, then `n0`, `n1`, `n2`, so the first k - 1
+        // are staged, every edge before any node; the whole input was drained first.
+        for k in 1..=6 {
+            let tag = format!("delete-at-{k}");
+            let (ended, durable) = write_case(&tag, Writer::Delete, Stop::At(trip, k));
+            assert_eq!(ended.end, reported(trip), "{tag}");
+            let got = (ended.calls, ended.pulls, ended.yielded);
+            assert_eq!(got, (k, 4, 0), "{tag}");
+            let order = [3, 4, 5, 0, 1, 2];
+            let mut want = *b"++++++";
+            for &gone in &order[..k - 1] {
+                want[gone] = b'x';
+            }
+            assert_eq!(durable.as_bytes(), want, "{tag}");
+        }
+        // A detached node is one deletion, so one checkpoint: armed at 1 it stages nothing.
+        let (ended, durable) = write_case("detach-at-1", Writer::Detach, Stop::At(trip, 1));
+        assert_eq!(ended.end, reported(trip));
+        let got = (ended.calls, ended.pulls, ended.yielded);
+        assert_eq!((got, durable.as_str()), ((1, 2, 0), "++++++"));
+    }
+    for stop in [Stop::Free, Stop::At(Arm::Both, usize::MAX)] {
+        let (ended, durable) = write_case("delete-free", Writer::Delete, stop);
+        assert_eq!((ended.end.as_str(), ended.after.as_str()), (OK, OK));
+        let got = (ended.calls, ended.pulls, ended.yielded);
+        assert_eq!((got, durable.as_str()), ((6, 4, 3), "xxxxxx"));
+        let (ended, durable) = write_case("detach-free", Writer::Detach, stop);
+        assert_eq!((ended.end.as_str(), ended.after.as_str()), (OK, OK));
+        let got = (ended.calls, ended.pulls, ended.yielded);
+        assert_eq!((got, durable.as_str()), ((1, 2, 1), "x++x+x"));
+    }
+}
+
+#[test]
+fn delete_stops_its_drain_at_a_pull() {
+    // A trip raised while the input is drained (the probe cancels on its pull 2) is reported by
+    // the next pull's check, before any deletion; the drive pulled twice. A trip raised by the
+    // pull that ends the drain (pull 4) is reported by the first deletion's checkpoint instead:
+    // nothing checks control between the drain and that checkpoint.
+    let _reset = ResetGuard::new();
+    let (_authority, owned) = fresh("delete-drain-cancel", WriteLimits::default());
+    let (n, e) = triangle(owned.handle());
+    let gov = MemoryGovernor::new(1 << 30);
+    for (trip, hooked) in [(2, 0), (4, 1)] {
+        let token = CancellationToken::new();
+        let ctx = far(&gov, &token);
+        let calls = arm(None, 0, &token);
+        let write = owned.handle().begin_write().expect("write");
+        let rows = (0..3)
+            .map(|i| vec![EvalCell::EdgeRef(e[i]), EvalCell::NodeRef(n[i])])
+            .collect();
+        let (probe, seen) = Probe::new(rows, Trip::Cancel(trip, token.clone()));
+        let at = |slot: usize| -> ProjectFn<'static> { Box::new(move |f| Ok(f.get(slot).clone())) };
+        let mut op = Delete::new(OpId(1), Box::new(probe), false, vec![at(0), at(1)], &write);
+        let (rows, end) = drive(&mut op, &ctx);
+        assert_eq!(rows, 0);
+        assert_err(&end, &TraverseError::Cancelled);
+        assert_eq!(
+            (seen.pulls.get(), calls.get()),
+            (trip, hooked),
+            "trip {trip}"
+        );
+        assert_eq!(write.mutation_progress().0, 0, "nothing deleted");
+        drop(op);
+        write.rollback();
     }
 }

@@ -10,11 +10,14 @@ use grax_topology::{StoreProductTopology, Topology, TopologyImpl};
 
 use crate::exec::{OpId, Operator};
 use crate::frame::Frame;
+use crate::into::{ExpandInto, IntoTarget};
 use crate::materialize::MaterializeResults;
 use crate::ops::Expand;
 use crate::pipe::{Filter, Limit, Predicate};
 use crate::profile::ProfileSink;
 use crate::scan::NodesByIds;
+use crate::shortestpath::ShortestPath;
+use crate::varlen::{VarLengthExpand, VarTarget};
 
 /// A topology a [`Plan`] runs over: one that also names the read product its terminal hydrates
 /// rows through.
@@ -107,6 +110,90 @@ impl<'t, P: ProfileSink + 't, T: PlanTopology + ?Sized> Plan<'t, P, T> {
         self
     }
 
+    /// Binds into `edge` each relationship joining the node in `from` to `target`
+    /// ([`ExpandInto`]).
+    pub fn expand_into(
+        mut self,
+        from: usize,
+        edge: usize,
+        direction: Direction,
+        rel_type: Option<RelTypeId>,
+        target: IntoTarget,
+    ) -> Self {
+        let id = self.next_id();
+        self.root = Box::new(ExpandInto::new(
+            id,
+            self.root,
+            self.topology,
+            from,
+            edge,
+            direction,
+            rel_type,
+            target,
+        ));
+        self
+    }
+
+    /// Binds each path of `min..=max` relationships from the node in `from` whose end `target`
+    /// accepts: the end into `to` and the path into `path` ([`VarLengthExpand`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn var_expand(
+        mut self,
+        from: usize,
+        to: usize,
+        path: usize,
+        direction: Direction,
+        rel_type: Option<RelTypeId>,
+        min: usize,
+        max: usize,
+        target: VarTarget,
+    ) -> Self {
+        let id = self.next_id();
+        self.root = Box::new(VarLengthExpand::new(
+            id,
+            self.root,
+            self.topology,
+            from,
+            to,
+            path,
+            direction,
+            rel_type,
+            min,
+            max,
+            target,
+        ));
+        self
+    }
+
+    /// Binds into `path` one shortest path of at most `max` relationships from the node in `from`
+    /// to the node in `to`; a row with no such path is dropped ([`ShortestPath`]).
+    ///
+    /// No caller predates this method, so its argument order is a new design: that of
+    /// [`Plan::var_expand`] without `min` and the target, which is also [`ShortestPath::new`]'s.
+    pub fn shortest_path(
+        mut self,
+        from: usize,
+        to: usize,
+        path: usize,
+        direction: Direction,
+        rel_type: Option<RelTypeId>,
+        max: usize,
+    ) -> Self {
+        let id = self.next_id();
+        self.root = Box::new(ShortestPath::new(
+            id,
+            self.root,
+            self.topology,
+            from,
+            to,
+            path,
+            direction,
+            rel_type,
+            max,
+        ));
+        self
+    }
+
     /// Keeps the rows `pred` accepts ([`Filter`]).
     pub fn filter(mut self, pred: Predicate<'t>) -> Self {
         let id = self.next_id();
@@ -158,12 +245,15 @@ mod tests {
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
+    use crate::into::{BoundSet, ExpandInto, IntoTarget};
     use crate::materialize::MaterializeResults;
     use crate::ops::Expand;
     use crate::pipe::{Filter, Limit, Predicate};
     use crate::profile::{CollectProfile, ProfileSink};
     use crate::scan::NodesByIds;
+    use crate::shortestpath::ShortestPath;
     use crate::test_ops::{assert_panicked_with, fresh, Owned};
+    use crate::varlen::{VarLengthExpand, VarTarget};
 
     type Boxed<'t> = Box<dyn Operator<CollectProfile> + 't>;
     type Rows = Result<Vec<Vec<ResultCell>>, TraverseError>;
@@ -276,6 +366,47 @@ mod tests {
     /// Keeps the rows whose slot 1 is not `node`.
     fn not_to(node: NodeId) -> Predicate<'static> {
         Box::new(move |frame| Ok(!matches!(frame.get(1), EvalCell::NodeRef(n) if *n == node)))
+    }
+
+    /// The hand-built seed: `ids` into slot 0 as `OpId(0)`.
+    fn seed<'t>(ids: Vec<NodeId>) -> Boxed<'t> {
+        Box::new(NodesByIds::new(OpId(0), ids, 0))
+    }
+
+    /// Each row's path nodes in column `i`.
+    fn paths(rows: &Rows, i: usize) -> Vec<Vec<NodeId>> {
+        let path = |row: &Vec<ResultCell>| match &row[i] {
+            ResultCell::Path(p) => p.nodes.clone(),
+            other => panic!("not a path: {other:?}"),
+        };
+        rows.as_ref().expect("rows").iter().map(path).collect()
+    }
+
+    /// Materializes `plan` and `tree` (the same operators by hand, ids `0..ops`) over every slot
+    /// of a `slots`-slot frame; asserts equal rows, equal per-id profiles and a released governor,
+    /// and returns the plan's rows.
+    fn against<'t, T: PlanTopology + ?Sized>(
+        fx: &Fixture,
+        topo: &'t T,
+        plan: Plan<'t, CollectProfile, T>,
+        tree: Boxed<'t>,
+        (ops, slots): (u16, usize),
+    ) -> Rows {
+        let gov = MemoryGovernor::new(1 << 20);
+        let outputs: Vec<usize> = (0..slots).collect();
+        let n = ops + 1;
+        let plan_profile = CollectProfile::new(n.into());
+        let ctx = ExecCtx::new(&plan_profile, &gov, Caps::default());
+        let frame = Frame::new(slots, 8);
+        let got = run(plan.materialize(fx.db, outputs.clone(), frame), &ctx);
+        let hand_profile = CollectProfile::new(n.into());
+        let ctx = ExecCtx::new(&hand_profile, &gov, Caps::default());
+        let (read, frame) = (topo.query_read(), Frame::new(slots, 8));
+        let tree = MaterializeResults::from_product(OpId(ops), tree, read, fx.db, outputs, frame);
+        same(&got, &run(tree, &ctx));
+        assert_eq!(profiled(&plan_profile, n), profiled(&hand_profile, n));
+        assert_eq!(gov.in_use(), 0);
+        got
     }
 
     #[test]
@@ -439,6 +570,129 @@ mod tests {
         let want = [(1, 0), (2, 2), (2, 2), (2, 0), (2, 6), (0, 0)];
         assert_eq!(profiled(&plan_profile, 6), want);
         assert_eq!(profiled(&hand_profile, 6), want);
+    }
+
+    /// `expand_into` against `ExpandInto` over `topo`, onto the bound seed and onto a set, with
+    /// and without the type filter.
+    fn expand_into_parity<T: PlanTopology + ?Sized>(topo: &T, fx: &Fixture) {
+        let [a, b, c, d] = fx.nodes;
+        let out = Direction::Outgoing;
+        let zero = Some(RelTypeId(0));
+        // From each far end back onto the seed: `c -0-> a`, and `a -1-> c` without the filter.
+        for (rel_type, want) in [(zero, vec![c]), (None, vec![c, a])] {
+            let plan = Plan::from_ids(topo, vec![a, b, c], 0)
+                .expand(0, 1, 2, out, None)
+                .expand_into(1, 3, out, rel_type, IntoTarget::Node(0));
+            let expand = Expand::new(OpId(1), seed(vec![a, b, c]), topo, 0, 1, 2, out, None);
+            let target = IntoTarget::Node(0);
+            let tree =
+                ExpandInto::new(OpId(2), Box::new(expand), topo, 1, 3, out, rel_type, target);
+            let got = against(fx, topo, plan, Box::new(tree), (3, 4));
+            assert_eq!(column(&got, 1), want, "node {rel_type:?}");
+        }
+        let sets = MemoryGovernor::new(1 << 20);
+        let set = || IntoTarget::Set {
+            set: BoundSet::build(vec![a, c], &sets).expect("set"),
+            to_slot: 1,
+        };
+        for (rel_type, want) in [(zero, vec![c, a]), (None, vec![c, c, a, a])] {
+            let seeds = vec![a, b, c, d];
+            let plan =
+                Plan::from_ids(topo, seeds.clone(), 0).expand_into(0, 2, out, rel_type, set());
+            let tree = ExpandInto::new(OpId(1), seed(seeds), topo, 0, 2, out, rel_type, set());
+            let got = against(fx, topo, plan, Box::new(tree), (2, 3));
+            assert_eq!(column(&got, 1), want, "set {rel_type:?}");
+        }
+        assert_eq!(sets.in_use(), 0);
+    }
+
+    #[test]
+    fn expand_into_matches_the_operator_on_node_and_set_targets() {
+        let fx = fixture("plan-expand-into");
+        expand_into_parity(&StoreProductTopology::new(snapshot(&fx)), &fx);
+        expand_into_parity(&TopologyImpl::store(snapshot(&fx)), &fx);
+    }
+
+    /// `var_expand` against `VarLengthExpand` over `topo`, from `a` around the type-0 cycle
+    /// `a → b → c → a`, on each target and bound.
+    fn var_expand_parity<T: PlanTopology + ?Sized>(topo: &T, fx: &Fixture) {
+        let [a, b, c, _] = fx.nodes;
+        let out = Direction::Outgoing;
+        let zero = Some(RelTypeId(0));
+        let sets = MemoryGovernor::new(1 << 20);
+        let any = || VarTarget::Any;
+        let set = || VarTarget::Set(BoundSet::build(vec![a, b], &sets).expect("set"));
+        type Case<'a> = (
+            Option<RelTypeId>,
+            usize,
+            usize,
+            &'a dyn Fn() -> VarTarget,
+            Vec<NodeId>,
+        );
+        let cases: [Case; 6] = [
+            (zero, 1, 3, &any, vec![b, c, a]),
+            (zero, 1, 3, &|| VarTarget::Node(0), vec![a]),
+            (zero, 1, 3, &set, vec![b, a]),
+            (zero, 2, 3, &any, vec![c, a]),
+            (zero, 0, 1, &any, vec![a, b]),
+            (None, 1, 2, &any, vec![b, c, c, a]),
+        ];
+        for (ty, min, max, target, mut want) in cases {
+            let plan = Plan::from_ids(topo, vec![a], 0);
+            let plan = plan.var_expand(0, 1, 2, out, ty, min, max, target());
+            let input = seed(vec![a]);
+            let tree =
+                VarLengthExpand::new(OpId(1), input, topo, 0, 1, 2, out, ty, min, max, target());
+            let got = against(fx, topo, plan, Box::new(tree), (2, 3));
+            let mut ends = column(&got, 1);
+            let last: Vec<NodeId> = paths(&got, 2).iter().map(|p| p[p.len() - 1]).collect();
+            assert_eq!(last, ends, "each path ends at its end node");
+            ends.sort();
+            want.sort();
+            assert_eq!(ends, want, "{ty:?} {min}..={max}");
+        }
+        assert_eq!(sets.in_use(), 0);
+    }
+
+    #[test]
+    fn var_expand_matches_the_operator_on_every_target_and_bound() {
+        let fx = fixture("plan-var-expand");
+        var_expand_parity(&StoreProductTopology::new(snapshot(&fx)), &fx);
+        var_expand_parity(&TopologyImpl::store(snapshot(&fx)), &fx);
+    }
+
+    /// `shortest_path` against `ShortestPath` over `topo`, from each neighbour of `a` back to `a`,
+    /// never along the relationship the row came by.
+    fn shortest_path_parity<T: PlanTopology + ?Sized>(topo: &T, fx: &Fixture) {
+        let [a, b, c, _] = fx.nodes;
+        let (both, out) = (Direction::Both, Direction::Outgoing);
+        let found = vec![vec![b, c, a], vec![c, a]];
+        let cases = [
+            (Some(RelTypeId(0)), 3, found.clone()),
+            (Some(RelTypeId(0)), 1, vec![vec![c, a]]),
+            (Some(RelTypeId(1)), 3, Vec::new()),
+            (None, 3, found),
+        ];
+        for (rel_type, max, mut want) in cases {
+            let plan = Plan::from_ids(topo, vec![a], 0)
+                .expand(0, 1, 2, both, None)
+                .shortest_path(1, 0, 3, out, rel_type, max);
+            let expand = Expand::new(OpId(1), seed(vec![a]), topo, 0, 1, 2, both, None);
+            let input = Box::new(expand);
+            let tree = ShortestPath::new(OpId(2), input, topo, 1, 0, 3, out, rel_type, max);
+            let got = against(fx, topo, plan, Box::new(tree), (3, 4));
+            let mut found = paths(&got, 3);
+            found.sort();
+            want.sort();
+            assert_eq!(found, want, "{rel_type:?} max {max}");
+        }
+    }
+
+    #[test]
+    fn shortest_path_matches_the_operator_found_or_not() {
+        let fx = fixture("plan-shortest-path");
+        shortest_path_parity(&StoreProductTopology::new(snapshot(&fx)), &fx);
+        shortest_path_parity(&TopologyImpl::store(snapshot(&fx)), &fx);
     }
 
     #[test]

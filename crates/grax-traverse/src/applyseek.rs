@@ -120,6 +120,8 @@ impl<P: ProfileSink> ApplySeek<'_, P> {
 /// Buffers `frame` as one kept pair, in stage order: the row cap, the measure (which refuses deep
 /// frames), the charge for any buffer growth and then for the row, and only then the allocation
 /// and the snapshot. A refused charge leaves the buffer, its capacity and `reservation` unchanged.
+/// A failed allocation returns with `reservation` still holding the charge and the row's bytes; the
+/// caller's drain-local reservation releases both when it drops on that return.
 fn admit<P>(
     buffered: &mut Vec<Entry>,
     reservation: &mut Reservation,

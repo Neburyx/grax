@@ -24,6 +24,7 @@
 
 mod aggregate;
 mod applyseek;
+mod builder;
 mod cell;
 #[cfg(any(test, feature = "control-test"))]
 pub mod control_test;
@@ -58,6 +59,7 @@ mod varlen;
 
 pub use aggregate::{aggregate_over, AggColumn, AggKind, Aggregate, GroupColumn};
 pub use applyseek::{AppliedSeekFn, ApplySeek};
+pub use builder::{Plan, PlanTopology};
 pub use cell::{EvalCell, ResultRow};
 pub use create::{Create, CreateEdgeSpec, CreateNodeSpec};
 pub use delete::Delete;

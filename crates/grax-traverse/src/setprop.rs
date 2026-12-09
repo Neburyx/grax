@@ -48,6 +48,8 @@ pub enum SetItemSpec<'t> {
 /// `Dangling`. Storage errors go through [`map_write_error`]. After an error whatever the row
 /// already staged stays staged, and the caller must not commit.
 ///
+/// Each row passes one control checkpoint after it is pulled and before its first item is staged.
+///
 /// After an error, or at the end of its input, the input is dropped and every later `next` is
 /// `Ok(false)` without a pull.
 pub struct SetProp<'t, P, LR> {
@@ -166,6 +168,7 @@ impl<P, LR: LocalTraversalReadProduct> SetProp<'_, P, LR> {
         if !input.next(frame, ctx)? {
             return Ok(false);
         }
+        ctx.checkpoint()?;
         for item in &self.items {
             self.apply(item, frame)?;
         }

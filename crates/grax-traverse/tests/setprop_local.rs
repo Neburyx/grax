@@ -756,3 +756,157 @@ fn storage_refusals_go_through_map_write_error() {
         &[(0, Value::Int(1)), (1, Value::Int(2))],
     );
 }
+
+// Story V6b-4: `SetProp` passes one control checkpoint per row, after the pull and before any item
+// is staged. `control_tests`' helpers are private to `src`, so these legs bring their own.
+
+#[cfg(feature = "control-test")]
+mod control {
+    use std::time::Duration;
+
+    use grax_core::{CancellationToken, Deadline};
+    use grax_traverse::control_test::{set_deadline_forced, set_on_mutation, ResetGuard};
+
+    use super::*;
+
+    /// Counts the hook's calls; at call `at`, cancels `token` or forces the deadline.
+    fn trip_at(at: usize, cancel: bool, token: &CancellationToken) -> Rc<Cell<usize>> {
+        let calls = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&calls);
+        let token = token.clone();
+        set_on_mutation(Some(Box::new(move || {
+            observed.set(observed.get() + 1);
+            if observed.get() == at {
+                if cancel {
+                    token.cancel();
+                } else {
+                    set_deadline_forced(true);
+                }
+            }
+        })));
+        calls
+    }
+
+    /// What a controlled drive did: its terminal, the hook's calls, the rows yielded, and whether
+    /// `a` and `b` hold `0: 9` after the write is committed (or rolled back) and the files reopened.
+    type Controlled = (String, usize, usize, [bool; 2]);
+
+    /// `SET n.0 = 9` over `a`, `b`, under a token and a deadline an hour away, tripped at checkpoint
+    /// `at`.
+    fn controlled(tag: &str, at: usize, cancel: bool, commit: bool) -> Controlled {
+        let _reset = ResetGuard::new();
+        let (authority, owned) = fresh(tag);
+        let (a, b, _) = seed(owned.handle());
+        let db = owned.handle();
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(3);
+        let token = CancellationToken::new();
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default())
+            .with_cancel(token.clone())
+            .with_deadline(Deadline::after(Duration::from_secs(3600)));
+        let calls = trip_at(at, cancel, &token);
+        let write = db.begin_write().expect("write");
+        let local = write.local_read();
+        let items = vec![prop(0, 0, Value::Int(9))];
+        let input = rows(vec![a, b], None);
+        let mut op = SetProp::new(OP, input, items, &write, &local, db.database_id());
+        let mut frame = Frame::new(2, 0);
+        let mut yielded = 0;
+        let end = loop {
+            match op.next(&mut frame, &ctx) {
+                Ok(true) => yielded += 1,
+                Ok(false) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        let hooked = calls.get();
+        assert!(matches!(op.next(&mut frame, &ctx), Ok(false)), "fused");
+        assert_eq!(calls.get(), hooked, "a fused SetProp passes no checkpoint");
+        drop(op);
+        drop(local);
+        if commit {
+            write.commit().expect("the staged prefix commits");
+        } else {
+            write.rollback();
+        }
+        let owned = reopen(&authority, owned);
+        let nine = |id| {
+            let props = node_props(owned.handle(), id);
+            matches!(props.get(&PropKeyId(0)), Some(Value::Int(9)))
+        };
+        (format!("{end:?}"), hooked, yielded, [nine(a), nine(b)])
+    }
+
+    #[test]
+    fn a_forced_deadline_at_row_2_keeps_row_1() {
+        let want = "Err(DeadlineExceeded)".to_owned();
+        let committed = controlled("set-deadline-commit", 2, false, true);
+        assert_eq!(committed, (want.clone(), 2, 1, [true, false]));
+        let rolled_back = controlled("set-deadline-rollback", 2, false, false);
+        assert_eq!(rolled_back, (want, 2, 1, [false, false]));
+    }
+
+    #[test]
+    fn a_cancel_at_row_1_stages_nothing() {
+        let got = controlled("set-cancel", 1, true, true);
+        assert_eq!(got, ("Err(Cancelled)".to_owned(), 1, 0, [false, false]));
+        let never = controlled("set-never", usize::MAX, true, true);
+        assert_eq!(never, ("Ok(())".to_owned(), 2, 2, [true, true]));
+    }
+
+    /// `SET n.0 = 9, n.1 = 9` over `a`, `b`, with the hook tripping a forced deadline at checkpoint
+    /// `at`; `controlled` attaches a deadline an hour away, otherwise the context has no control.
+    /// Returns the hook's calls and, after commit and reopen, whether `a` and `b` hold both keys
+    /// at 9 (`Some(true)`), neither (`Some(false)`) or only one (`None`).
+    fn two_items(tag: &str, at: usize, controlled: bool) -> (usize, [Option<bool>; 2]) {
+        let _reset = ResetGuard::new();
+        let (authority, owned) = fresh(tag);
+        let (a, b, _) = seed(owned.handle());
+        let db = owned.handle();
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(3);
+        let mut ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        if controlled {
+            ctx = ctx.with_deadline(Deadline::after(Duration::from_secs(3600)));
+        }
+        let calls = trip_at(at, false, &CancellationToken::new());
+        let write = db.begin_write().expect("write");
+        let local = write.local_read();
+        let items = vec![prop(0, 0, Value::Int(9)), prop(0, 1, Value::Int(9))];
+        let mut op = SetProp::new(
+            OP,
+            rows(vec![a, b], None),
+            items,
+            &write,
+            &local,
+            db.database_id(),
+        );
+        let mut frame = Frame::new(2, 0);
+        while matches!(op.next(&mut frame, &ctx), Ok(true)) {}
+        drop(op);
+        drop(local);
+        write.commit().expect("the staged prefix commits");
+        let owned = reopen(&authority, owned);
+        let both = |id| {
+            let props = node_props(owned.handle(), id);
+            let nine = |k| matches!(props.get(&PropKeyId(k)), Some(Value::Int(9)));
+            (nine(0) == nine(1)).then_some(nine(0))
+        };
+        (calls.get(), [both(a), both(b)])
+    }
+
+    #[test]
+    fn a_row_of_two_items_passes_one_checkpoint_controlled_or_not() {
+        // Armed at checkpoint 2: row 1 is staged whole, row 2 not at all.
+        let stopped = two_items("set-two-stopped", 2, true);
+        assert_eq!(stopped, (2, [Some(true), Some(false)]));
+        for controlled in [true, false] {
+            let never = two_items(
+                &format!("set-two-never-{controlled}"),
+                usize::MAX,
+                controlled,
+            );
+            assert_eq!(never, (2, [Some(true), Some(true)]), "{controlled}");
+        }
+    }
+}

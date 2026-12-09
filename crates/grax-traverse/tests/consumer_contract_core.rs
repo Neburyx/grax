@@ -75,7 +75,8 @@ const V3_ITEMS: [&str; 6] = [
     "VarTarget",
 ];
 
-/// The V3b name (V3b division §3.4).
+/// The V3b name (V3b division §3.4): the one root name no consumer imports, reached through
+/// `Plan::shortest_path` (the V7 audit).
 const V3B_ITEMS: [&str; 1] = ["ShortestPath"];
 
 /// The V4 names landed so far (V4 division §3.4).

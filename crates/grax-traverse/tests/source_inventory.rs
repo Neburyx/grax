@@ -1632,3 +1632,22 @@ fn preflight_pin_self_test() {
         ["    /// a", "    /// b", "    /// c"]
     );
 }
+
+/// The closed inventory's `builder.rs` pin (`phase_r_slice4b_closed_inventory.rs:10875-10877`):
+/// `Plan`'s default topology parameter, spelled on one line.
+const BUILDER_PIN: &str = "T: PlanTopology + ?Sized = StoreProductTopology<SnapshotRead>";
+
+#[test]
+fn builder_rs_carries_the_plan_default_pin() {
+    assert!(
+        closed_inventory().contains(BUILDER_PIN),
+        "the inventory's own text"
+    );
+    let path = crate_root().join("src/builder.rs");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()));
+    assert!(
+        source.contains(BUILDER_PIN),
+        "`src/builder.rs` lost the pin"
+    );
+}

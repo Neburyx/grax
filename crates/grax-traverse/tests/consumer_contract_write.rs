@@ -30,21 +30,24 @@
 //!
 //! The §3.7 flows then run the consumer's `SET`, `REMOVE` and `DELETE` statements through that
 //! compile path over real databases, each committed or rolled back and then reopened (each flow
-//! cites its consumer test). A `MATCH` is the input given compiled (`NodesByIds`); an
-//! `UNWIND … CREATE` prefix is built by hand from the root's `ApplyUnwind` and `Create`.
+//! cites its consumer test). A `MATCH` is the input given compiled (`NodesByIds`, or an `Expand`
+//! over the write's own read view); an `UNWIND … CREATE` prefix is built by hand from the root's
+//! `ApplyUnwind` and `Create`.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use grax_core::{
-    DatabaseId, EdgeId, LabelId, MemoryGovernor, NodeId, NodeSnapshot, PropKeyId, PropMap,
-    RelTypeId, Value,
+    CancellationToken, DatabaseId, Deadline, Direction, EdgeId, LabelId, MemoryGovernor, NodeId,
+    NodeSnapshot, PropKeyId, PropMap, RelTypeId, Value,
 };
 use grax_storage::{Database, LocalRead, LocalTraversalReadProduct, WriteLimits, WriteTxn};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use grax_topology::StoreProductTopology;
 use grax_traverse::{
     map_write_error, ApplyUnwind, Caps, CollectProfile, Create, CreateNodeSpec, Delete, Eager,
-    EvalCell, ExecCtx, Frame, Limit, NoProfile, NodesByIds, OpId, Operator, ProfileSink, ProjectFn,
-    Remove, RemoveItemSpec, SetItemSpec, SetProp, SingleRow, Skip, Timed, TraverseError,
+    EvalCell, ExecCtx, Expand, Frame, Limit, NoProfile, NodesByIds, OpId, Operator, ProfileSink,
+    ProjectFn, Remove, RemoveItemSpec, SetItemSpec, SetProp, SingleRow, Skip, Timed, TraverseError,
     UnwindSource,
 };
 
@@ -839,6 +842,16 @@ fn people(
     (authority, owned, ids, name)
 }
 
+/// `KNOWS` edges for `pairs`, committed.
+fn knows(db: &Database, pairs: &[(NodeId, NodeId)]) {
+    let write = db.begin_write().expect("write");
+    let ty = write.intern_reltype("KNOWS").expect("KNOWS");
+    for &(a, b) in pairs {
+        write.create_edge(a, b, ty, PropMap::new()).expect("edge");
+    }
+    write.commit().expect("commit");
+}
+
 /// Each node's property values in key order, `None` once deleted.
 fn values(db: &Database, ids: &[NodeId]) -> String {
     let node = |&id| db.node(id).expect("read");
@@ -901,7 +914,9 @@ fn delete<'t, P>(input: BoxedOp<'t, P>, detach: bool, items: Vec<Expr>) -> Physi
     PhysicalPlan::Delete { input, clause }
 }
 
-/// `phase4_write_set.rs:385-406`: `MATCH (a:Person) SET a.copy = a.name` sets each row's own name.
+/// Adapted from `phase4_write_set.rs:385-406`, whose `SET a.name = a.name + '_tag'` needs `+`,
+/// which the cut `Expr` lacks: `MATCH (a:Person) SET a.copy = a.name` sets each row's own name on
+/// a separate key, so no same-key read-modify-write is exercised.
 #[test]
 fn set_uses_each_rows_own_value() {
     let names = ["A", "B", "C"];
@@ -932,7 +947,7 @@ fn strs(values: &[&str]) -> Vec<Value> {
     values.iter().map(|&v| Value::Str(v.into())).collect()
 }
 
-/// `phase4_write_set.rs:408-484`: `SET a.age = 1 RETURN a LIMIT 1`, then `REMOVE a.age RETURN a
+/// `phase4_write_set.rs:408-484`: `SET a.age = 1 RETURN a SKIP 2`, then `REMOVE a.age RETURN a
 /// SKIP 2`, then both again with `LIMIT 1`: each returns one row and writes every matched row.
 #[test]
 fn limit_and_skip_above_set_and_remove_write_every_row() {
@@ -1138,4 +1153,366 @@ fn a_carried_value_keeps_each_targets_type_error() {
     let owned = reopen(&authority, owned);
     assert_eq!(owned.handle().node_count().expect("count"), 1);
     assert_eq!(values(owned.handle(), &ids), named(&["keep"]));
+}
+
+/// `phase4_write_delete.rs:281-301`: `MATCH (a:Person) DELETE a RETURN 1 LIMIT 1` deletes all.
+#[test]
+fn delete_under_limit_deletes_every_row() {
+    let (authority, owned, ids, _) = people(
+        "flow-delete-limit",
+        &["A", "B", "C"],
+        WriteLimits::default(),
+    );
+    let gov = MemoryGovernor::new(1 << 20);
+    let write = owned.handle().begin_write().expect("write");
+    let local = write.local_read();
+    let plan = delete(matched(&ids), false, vec![Expr::Slot(0)]);
+    assert_eq!(
+        run(&write, &local, id(&owned), plan, limit_1, &ctx(&gov)),
+        "Ok(1)"
+    );
+    drop(local);
+    write.commit().expect("commit");
+    let owned = reopen(&authority, owned);
+    assert_eq!(values(owned.handle(), &ids), "[None, None, None]");
+}
+
+/// `MATCH (a)-[r:KNOWS]-(b)` from `from`, slots `a` 0, `b` 1, `r` 2, over `topology`.
+fn expanded<'t>(
+    from: &[NodeId],
+    topology: &'t StoreProductTopology<LocalRead<'_>>,
+    direction: Direction,
+) -> BoxedOp<'t, NoProfile> {
+    Box::new(Expand::new(
+        OpId(0),
+        matched(from),
+        topology,
+        0,
+        1,
+        2,
+        direction,
+        None,
+    ))
+}
+
+/// `phase4_write_delete.rs:201-258`: `MATCH (b)-[r]->(c) DELETE b, r, c` and, over two rows of one
+/// node, `MATCH (a {name: 'A'})-[r]->(_) DELETE r, a`: every edge goes before any node.
+#[test]
+fn delete_takes_every_edge_before_any_node() {
+    let names = ["A", "X", "Y", "B", "C"];
+    let (authority, owned, ids, _) = people("flow-delete-order", &names, WriteLimits::default());
+    let &[a, x, y, b, c] = &ids[..] else {
+        panic!("five people")
+    };
+    knows(owned.handle(), &[(a, x), (a, y), (b, c)]);
+    let gov = MemoryGovernor::new(1 << 20);
+    let write = owned.handle().begin_write().expect("write");
+    let topology = StoreProductTopology::new(write.local_read());
+    let local = write.local_read();
+    let slots = |s: &[usize]| s.iter().map(|&s| Expr::Slot(s)).collect();
+    for (from, items, out) in [
+        (b, slots(&[0, 2, 1]), "Ok(1)"),
+        (a, slots(&[2, 0]), "Ok(2)"),
+    ] {
+        let input = expanded(&[from], &topology, Direction::Outgoing);
+        let plan = delete(input, false, items);
+        assert_eq!(
+            run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+            out
+        );
+    }
+    drop((local, topology));
+    write.commit().expect("commit");
+    let owned = reopen(&authority, owned);
+    let expected = format!(
+        "{:?}",
+        [None, Some(strs(&["X"])), Some(strs(&["Y"])), None, None]
+    );
+    assert_eq!(values(owned.handle(), &ids), expected);
+    assert_eq!(owned.handle().edge_count().expect("count"), 0);
+}
+
+/// `phase4_write_delete.rs:260-275`: `MATCH (a)-[r:KNOWS]-(b) DELETE r` binds `r` on two rows and
+/// deletes it once.
+#[test]
+fn an_undirected_match_deletes_its_edge_once() {
+    let (authority, owned, ids, _) =
+        people("flow-delete-twice", &["A", "B"], WriteLimits::default());
+    knows(owned.handle(), &[(ids[0], ids[1])]);
+    let gov = MemoryGovernor::new(1 << 20);
+    let write = owned.handle().begin_write().expect("write");
+    let topology = StoreProductTopology::new(write.local_read());
+    let local = write.local_read();
+    let input = expanded(&ids, &topology, Direction::Both);
+    let plan = delete(input, false, vec![Expr::Slot(2)]);
+    assert_eq!(
+        run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+        "Ok(2)"
+    );
+    drop((local, topology));
+    write.commit().expect("commit");
+    let owned = reopen(&authority, owned);
+    assert_eq!(owned.handle().edge_count().expect("count"), 0);
+    assert_eq!(values(owned.handle(), &ids), named(&["A", "B"]));
+}
+
+/// `phase4_write_delete.rs:327-363`: `MATCH (a:Person) DELETE a` over `Solo`, then `Linked` (with
+/// an edge) is `NodeHasEdges` after `Solo` is deleted; the rollback restores both.
+#[test]
+fn a_refused_delete_rolls_back_the_whole_statement() {
+    let names = ["Solo", "Linked", "B"];
+    let (authority, owned, ids, _) = people("flow-delete-atomic", &names, WriteLimits::default());
+    knows(owned.handle(), &[(ids[1], ids[2])]);
+    let gov = MemoryGovernor::new(1 << 20);
+    let write = owned.handle().begin_write().expect("write");
+    let local = write.local_read();
+    let plan = delete(matched(&ids), false, vec![Expr::Slot(0)]);
+    let refused = format!("Err(NodeHasEdges({:?}))", ids[1]);
+    assert_eq!(
+        run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+        refused
+    );
+    let db = owned.handle().database_id();
+    assert!(
+        local.node(ids[0], db).expect("read").is_none(),
+        "Solo went first"
+    );
+    drop(local);
+    write.rollback();
+    let owned = reopen(&authority, owned);
+    assert_eq!(values(owned.handle(), &ids), named(&names));
+}
+
+/// `resource_boundaries.rs:628-673`: `MATCH (t) DELETE t` one past `max_rows` refuses before any
+/// deletion and exactly at it deletes every row; `:487-556`: under `UNWIND … CREATE … DELETE` the
+/// generator refuses first, after its third row.
+#[test]
+fn delete_refuses_past_max_rows_and_the_generator_refuses_first() {
+    let names = ["A", "B", "C", "D"];
+    let (authority, owned, ids, _) = people("flow-delete-cap", &names, WriteLimits::default());
+    let db = owned.handle().database_id();
+    for (max_rows, out, deleted) in [(3, r#"Err(Cap("max_rows"))"#, 0), (4, "Ok(4)", 4)] {
+        let gov = MemoryGovernor::new(1 << 20);
+        let ctx = ExecCtx::new(
+            &NoProfile,
+            &gov,
+            Caps {
+                max_rows,
+                ..Caps::default()
+            },
+        );
+        let write = owned.handle().begin_write().expect("write");
+        let local = write.local_read();
+        let plan = delete(matched(&ids), false, vec![Expr::Slot(0)]);
+        assert_eq!(run(&write, &local, id(&owned), plan, plain, &ctx), out);
+        let gone = ids
+            .iter()
+            .filter(|&&id| local.node(id, db).expect("read").is_none());
+        assert_eq!(gone.count(), deleted);
+        drop(local);
+        write.commit().expect("commit");
+    }
+    let params = rows((0..4).map(Value::Int).collect());
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(2);
+    let ctx = ExecCtx::new(
+        &profile,
+        &gov,
+        Caps {
+            max_rows: 3,
+            ..Caps::default()
+        },
+    );
+    let write = owned.handle().begin_write().expect("write");
+    let local = write.local_read();
+    let plan = delete(created(&write, &params, &[]), false, vec![Expr::Slot(1)]);
+    assert_eq!(
+        run(&write, &local, id(&owned), plan, plain, &ctx),
+        r#"Err(Cap("max_rows"))"#
+    );
+    assert_eq!(profile.rows_for(OpId(0)), 3, "the generator's refusal");
+    drop(local);
+    write.rollback();
+    let owned = reopen(&authority, owned);
+    assert_eq!(owned.handle().node_count().expect("count"), 0);
+}
+
+/// `phase4_write_delete.rs:412-455`: `DETACH DELETE` of a node with 3 relationships over
+/// `max_detach_relationships: 2` is `WriteTooLarge` before any detach.
+#[test]
+fn detach_past_max_detach_relationships_is_write_too_large() {
+    let limits = WriteLimits {
+        max_detach_relationships: 2,
+        ..WriteLimits::default()
+    };
+    let names = ["Hub", "B1", "B2", "B3"];
+    let (authority, owned, ids, _) = people("flow-detach-cap", &names, limits);
+    knows(
+        owned.handle(),
+        &[(ids[0], ids[1]), (ids[0], ids[2]), (ids[0], ids[3])],
+    );
+    let gov = MemoryGovernor::new(1 << 20);
+    let write = owned.handle().begin_write().expect("write");
+    let local = write.local_read();
+    let plan = delete(matched(&ids[..1]), true, vec![Expr::Slot(0)]);
+    let out = run(&write, &local, id(&owned), plan, plain, &ctx(&gov));
+    assert!(out.starts_with("Err(WriteTooLarge("), "{out}");
+    drop(local);
+    write.rollback();
+    let owned = reopen(&authority, owned);
+    assert_eq!(values(owned.handle(), &ids), named(&names));
+    assert_eq!(owned.handle().edge_count().expect("count"), 3);
+}
+
+/// `embedded_gate.rs:2729-2860`: a `SET` under an expired deadline, a `DELETE` under a fired token
+/// and a `DETACH DELETE` under an expired deadline each stop with the control's error and roll
+/// back, `Ada`'s relationship kept; with no control, the same `SET`, then the same `DETACH DELETE`
+/// of `Ada`, commit.
+#[test]
+fn controlled_writes_roll_back_and_uncontrolled_ones_commit() {
+    let names = ["Ada", "B", "C"];
+    let (authority, mut owned, ids, _) = people("flow-controlled", &names, WriteLimits::default());
+    knows(owned.handle(), &[(ids[0], ids[1])]);
+    let fired = CancellationToken::new();
+    fired.cancel();
+    let expired = Deadline::after(Duration::ZERO);
+    let unchanged = named(&names);
+    let aged = Some(vec![Value::Str("Ada".into()), Value::Int(999)]);
+    let aged = format!("{:?}", [aged, Some(strs(&["B"])), Some(strs(&["C"]))]);
+    let gone = format!("{:?}", [None, Some(strs(&["B"])), Some(strs(&["C"]))]);
+    let cases = [
+        (0, "set", "Err(DeadlineExceeded)", &unchanged, 1),
+        (1, "delete", "Err(Cancelled)", &unchanged, 1),
+        (0, "detach", "Err(DeadlineExceeded)", &unchanged, 1),
+        (2, "set", "Ok(1)", &aged, 1),
+        (2, "detach", "Ok(1)", &gone, 0),
+    ];
+    for (control, kind, out, state, edges) in cases {
+        let gov = MemoryGovernor::new(1 << 20);
+        let ctx = match control {
+            0 => ctx(&gov).with_deadline(expired),
+            1 => ctx(&gov).with_cancel(fired.clone()),
+            _ => ctx(&gov),
+        };
+        let write = owned.handle().begin_write().expect("write");
+        let local = write.local_read();
+        let plan = if kind == "set" {
+            let items = vec![BoundSetItem::Property {
+                slot: 0,
+                key: "age",
+                value: Expr::Int(999),
+            }];
+            let clause = BoundSetClause { items };
+            PhysicalPlan::SetProp {
+                input: matched(&ids[..1]),
+                clause,
+            }
+        } else {
+            delete(matched(&ids[..1]), kind == "detach", vec![Expr::Slot(0)])
+        };
+        assert_eq!(
+            run(&write, &local, id(&owned), plan, plain, &ctx),
+            out,
+            "{kind}"
+        );
+        drop(local);
+        if control == 2 {
+            write.commit().expect("commit");
+        } else {
+            write.rollback();
+        }
+        owned = reopen(&authority, owned);
+        assert_eq!(&values(owned.handle(), &ids), state, "{kind}");
+        assert_eq!(owned.handle().edge_count().expect("count"), edges, "{kind}");
+    }
+}
+
+/// `phase4_write_set.rs:157-169`, `:274-296`: `MATCH (a)-[r:KNOWS]->(b) SET r.since = 2020`, then
+/// `REMOVE r.since`, each committed and reopened; the node keeps its own property.
+#[test]
+fn set_and_remove_reach_a_relationship_property() {
+    let (authority, mut owned, ids, _) =
+        people("flow-edge-prop", &["A", "B"], WriteLimits::default());
+    let write = owned.handle().begin_write().expect("write");
+    let ty = write.intern_reltype("KNOWS").expect("KNOWS");
+    let r = write
+        .create_edge(ids[0], ids[1], ty, PropMap::new())
+        .expect("edge");
+    write.commit().expect("commit");
+    for set in [true, false] {
+        let gov = MemoryGovernor::new(1 << 20);
+        let write = owned.handle().begin_write().expect("write");
+        let since = write.intern_propkey("since").expect("since");
+        let topology = StoreProductTopology::new(write.local_read());
+        let local = write.local_read();
+        let input = expanded(&ids[..1], &topology, Direction::Outgoing);
+        let plan = if set {
+            let items = vec![BoundSetItem::Property {
+                slot: 2,
+                key: "since",
+                value: Expr::Int(2020),
+            }];
+            let clause = BoundSetClause { items };
+            PhysicalPlan::SetProp { input, clause }
+        } else {
+            let items = vec![BoundRemoveItem::Property {
+                slot: 2,
+                key: "since",
+            }];
+            let clause = BoundRemoveClause { items };
+            PhysicalPlan::Remove { input, clause }
+        };
+        assert_eq!(
+            run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+            "Ok(1)"
+        );
+        drop((local, topology));
+        write.commit().expect("commit");
+        owned = reopen(&authority, owned);
+        let props = owned.handle().edge(r).expect("read").expect("edge").props;
+        let expected = if set {
+            vec![(since, Value::Int(2020))]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            format!("{:?}", props.into_iter().collect::<Vec<_>>()),
+            format!("{expected:?}")
+        );
+        assert_eq!(values(owned.handle(), &ids), named(&["A", "B"]));
+    }
+}
+
+/// `phase4_write_set.rs:171-183`: `MATCH (a:Person) SET a.age = 30 RETURN a.age` returns the
+/// value it wrote, read through the write's own read view before commit.
+#[test]
+fn set_then_return_reads_its_own_write() {
+    let (_authority, owned, ids, _) = people("flow-set-return", &["A"], WriteLimits::default());
+    let gov = MemoryGovernor::new(1 << 20);
+    let write = owned.handle().begin_write().expect("write");
+    let age = write.intern_propkey("age").expect("age");
+    let local = write.local_read();
+    let items = vec![BoundSetItem::Property {
+        slot: 0,
+        key: "age",
+        value: Expr::Int(30),
+    }];
+    let clause = BoundSetClause { items };
+    let plan = PhysicalPlan::SetProp {
+        input: matched(&ids),
+        clause,
+    };
+    let mut compiler = Compiler::new(Some(&write), Some(&local), id(&owned), false);
+    let mut op = compiler.compile_plan(plan).expect("compiles");
+    let ret = compiler.project_fn(Expr::Prop(0, age));
+    let ctx = ctx(&gov);
+    let mut frame = Frame::new(4, 0);
+    let mut returned = Vec::new();
+    while op.next(&mut frame, &ctx).expect("row") {
+        returned.push(format!("{:?}", ret(&frame).expect("a.age")));
+    }
+    assert_eq!(returned, [format!("{:?}", EvalCell::Value(Value::Int(30)))]);
+    drop((op, ret, compiler));
+    drop(local);
+    write.rollback();
 }

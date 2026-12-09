@@ -72,8 +72,8 @@ impl TraverseError {
 /// reason; the 22 other variants are wrapped in [`TraverseError::Storage`] unchanged.
 ///
 /// Every variant is named and there is no wildcard, so a future `StorageError` variant must be
-/// classified here to compile. `NodeHasEdges` is wrapped like the rest, so V6b's `DELETE` must
-/// raise [`TraverseError::NodeHasEdges`] itself before storage is asked.
+/// classified here to compile. `NodeHasEdges` is wrapped like the rest: `Delete` turns storage's
+/// own refusal into [`TraverseError::NodeHasEdges`] before it gets here.
 pub fn map_write_error(e: StorageError) -> TraverseError {
     match e {
         StorageError::WriteTooLarge { reason } => TraverseError::WriteTooLarge(reason),

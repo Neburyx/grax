@@ -783,9 +783,13 @@ response cell — each streamed `Run` row cell AND each terminal tabular `WriteR
 per-cell exactly like the HTTP response path (`wire_cell_to_checked_value`): its structure/path/nesting
 via `WireCell::validate` (`MAX_NESTING_DEPTH` = 64) and its PROTOBUF-encoded size against `MAX_VALUE_BYTES`
 (1 MiB). So a single over-`MAX_VALUE_BYTES` or over-`MAX_NESTING_DEPTH` cell is rejected even when the
-whole-message cap is larger than 1 MiB — an UNCOMMITTED read whose cell over-nests/overflows is a Status
-(`ResourceExhausted`/`InvalidArgument`, never a clean or partial stream), while a COMMITTED write whose
-detailed rows overflow falls back to `Committed` (ADR-037), never a false error. `GrpcConfig` is
+whole-message cap is larger than 1 MiB — an UNCOMMITTED read whose cell reaches the converter
+over-nested or oversized is a Status (`ResourceExhausted`/`InvalidArgument`, never a clean or partial
+stream), while a COMMITTED write whose detailed rows overflow falls back to `Committed` (ADR-037), never a
+false error. A read whose result value nests past the execution cap `max_result_nesting_depth` (64;
+`resultcell-semantics.md` §5, `durability.md`) is stopped when execution materializes the offending row,
+so that row never reaches the converter: the stream ends, after the `header` and any rows already streamed
+in earlier batches, with an in-band `TerminalError` (`ResourceLimit`) under gRPC status 0. `GrpcConfig` is
 validated so the cap can always encode the minimal versioned `committed`
 `RowBatch` (the commit-truthful fallback floor). A `grpc-timeout` deadline uses the standard bounded
 grammar — a POSITIVE integer of 1..=8 digits and one unit `H|M|S|m|u|n`, with checked seconds

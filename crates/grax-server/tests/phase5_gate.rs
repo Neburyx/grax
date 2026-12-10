@@ -7276,11 +7276,15 @@ mod phase5_gate {
         w.commit().expect("commit seed");
     }
 
-    /// 19.3 / A13 / D9: the gRPC RESPONSE path enforces the SAME per-cell logical limits as HTTP — a single
-    /// cell over `MAX_VALUE_BYTES`, or a value nested past `MAX_NESTING_DEPTH`, is rejected EVEN when the
-    /// whole-message byte cap is well ABOVE 1 MiB (so the message cap cannot mask the per-cell check). A
-    /// COMMITTED write whose detailed row overflows still returns `Committed` (ADR-037) and stays durable.
-    /// Each case FAILS against an unchecked response path (which would stream/return the over-limit cell).
+    /// 19.3 / A13 / D9: per-cell response limits hold EVEN when the whole-message byte cap is well ABOVE
+    /// 1 MiB. (i) A read cell over `MAX_VALUE_BYTES` is a `ResourceExhausted` Status. (ii) A read value
+    /// nested past `MAX_NESTING_DEPTH` is stopped during execution by the result-nesting cap
+    /// (`max_result_nesting_depth`, 64); in this single-row read no row exists yet, so the stream is
+    /// the Header and an in-band `ResourceLimit` error terminal under a real status-0 trailer; the
+    /// response converter's own nesting rejection is witnessed by `grpc.rs` `phase5_tests`. (iii) A
+    /// COMMITTED write whose detailed row overflows still returns `Committed` (ADR-037) and stays
+    /// durable. Cases (i) and (iii) FAIL against an unchecked response path (which would
+    /// stream/return the over-limit cell).
     #[tokio::test]
     async fn grpc_response_enforces_per_cell_limits_above_the_message_cap() {
         use grax_wire::proto;
@@ -7343,7 +7347,9 @@ mod phase5_gate {
             drop(svc);
         }
 
-        // (ii) A READ whose value is nested past MAX_NESTING_DEPTH → rejected (InvalidArgument, like HTTP).
+        // (ii) A READ whose value is nested past MAX_NESTING_DEPTH → stopped by the execution result-
+        //      nesting cap before any row: Header, then a ResourceLimit error terminal, no Rows, and a
+        //      real (not synthesized) status-0 trailer.
         {
             let path = tmp_path("grpc-resp-over-deep-read");
             let _g = TempPath(path.clone());
@@ -7360,15 +7366,32 @@ mod phase5_gate {
                 ),
             )
             .await;
-            assert_ne!(
-                out.status,
-                tonic::Code::Ok,
-                "an over-MAX_NESTING_DEPTH read cell is rejected, not streamed"
-            );
             assert_eq!(
-                out.status,
-                tonic::Code::InvalidArgument,
-                "over-nesting maps to InvalidArgument, exactly like the HTTP response path"
+                (out.status, out.status_source),
+                (tonic::Code::Ok, grpc::StatusSource::Trailers),
+                "the error terminal is in-band, under a real status-0 trailer: {:?}",
+                out.grpc_message
+            );
+            let batches = out.decode_all::<proto::RowBatch>();
+            assert_eq!(
+                batches.len(),
+                2,
+                "exactly a Header and one terminal, never Rows"
+            );
+            assert!(
+                matches!(batches[0].body, Some(proto::row_batch::Body::Header(_))),
+                "the Header comes first"
+            );
+            let Some(proto::row_batch::Body::Terminal(terminal)) = &batches[1].body else {
+                panic!("the second message is the terminal: {:?}", batches[1].body);
+            };
+            let Some(proto::terminal_envelope::Body::Error(error)) = &terminal.body else {
+                panic!("the terminal is an error terminal: {:?}", terminal.body);
+            };
+            assert_eq!(
+                error.code,
+                proto::ErrorCode::ResourceLimit as i32,
+                "the result-nesting cap is a ResourceLimit error"
             );
             drop(svc);
         }

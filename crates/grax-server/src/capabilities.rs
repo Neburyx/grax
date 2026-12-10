@@ -724,7 +724,7 @@ mod tests {
             let source = std::fs::read_to_string(path).expect("read production source");
             let references_matrix = needles.iter().any(|needle| source.contains(needle));
             assert!(
-                !(forbid_any_reference && references_matrix) && !authors_status(&source, needles),
+                (!forbid_any_reference || !references_matrix) && !authors_status(&source, needles),
                 "consumer source {} independently authors R14 support facts",
                 path.display()
             );

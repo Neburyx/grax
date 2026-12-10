@@ -29,9 +29,9 @@ use proptest::sample::select;
 use proptest::test_runner::RngSeed;
 use prost::Message;
 
-/// The U-44 carve-out, copied from `tests/proto_values.rs`, where
+/// The U-44 carrier bounds, copied from `tests/proto_values.rs`, where
 /// `protobuf_decodable_depth_is_measured` measures them; `consumer_contract_proto.rs` checks the
-/// copies agree. If the U-44 post-S follow-up sets a protobuf bound, these become that bound.
+/// copies agree. The checked response converter refuses one level more (H1).
 const PROTOBUF_DECODABLE_LIST_DEPTH: usize = 48;
 const PROTOBUF_DECODABLE_MAP_DEPTH: usize = 32;
 /// A list level costs 2 protobuf message levels and a map or entity level 3; both bounds spend the
@@ -746,18 +746,25 @@ fn u44_bound_cells_fold_on_every_pipeline() {
     }
 }
 
-/// The bound cases are exactly at the bound: one level more is still a valid, checked cell, but
-/// its `RowBatch` no longer decodes (the accepted U-44 gap).
+/// The bound cases are exactly at the bound. One level more is still a valid logical cell, but the
+/// checked converter refuses it as `NestingTooDeep` (H1), and its raw (unchecked) `RowBatch` still
+/// does not decode: the U-44 carrier gap the refusal closes.
 #[test]
-fn u44_cells_one_level_past_each_bound_do_not_decode() {
+fn u44_cells_one_level_past_each_bound_are_refused_by_the_checked_converter() {
     for cell in bound_cells(1) {
         let wire = expect_cell(&cell);
+        assert_eq!(wire.validate(), Ok(()), "{wire:?}");
+        assert_eq!(
+            proto::wire_cell_to_checked_value(&wire),
+            Err(WireError::NestingTooDeep),
+            "{wire:?}"
+        );
         let batch = proto::RowBatch {
             format_version: WireVersion::CURRENT.0,
             handle: None,
             body: Some(Frame::Rows(proto::Rows {
                 rows: vec![proto::Row {
-                    values: vec![proto::wire_cell_to_checked_value(&wire).expect("checked")],
+                    values: vec![proto::wire_cell_to_value(&wire)],
                 }],
             })),
         };

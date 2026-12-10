@@ -3,9 +3,9 @@
 // This `.proto` is the CANONICAL source for the on-the-wire tag/field numbers and the RPC surface.
 // The Rust message/enum types are HAND-AUTHORED in `grax-wire`'s `proto.rs` (decision D2), so this
 // file and those `#[prost(...)]` derives DELIBERATELY duplicate the tag declarations. The drift is
-// caught two ways: `grax-server`'s `grpc_surface_is_run_schema_health_only` decodes the compiled
-// `FileDescriptorSet` and asserts the service/method/field/oneof numbers here, and `grax-wire`'s
-// `proto_tag_numbers_match_descriptor_contract` asserts the same numbers from the derived encoders.
+// caught by `grax-server`'s `grpc_surface_is_run_schema_health_only` (compiled `FileDescriptorSet`),
+// by `grax-wire`'s parser leg `proto_tag_numbers_match_descriptor_contract` (this file against the
+// `#[prost]` declarations), and by its independent encode leg `encode_leg_*` (prost-encoded tags).
 //
 // `grax-server/build.rs` compiles this with server generation ON, client OFF, transport-convenience
 // OFF, and `extern_path(".grax.v1", "::grax_wire::proto")` — so the generated tonic service references
@@ -22,7 +22,7 @@ package grax.v1;
 // A statement-execution request (server-streaming `Run`).
 //
 // `query_handle` is mandatory in V2 and must be the canonical unpadded base64url encoding of exactly
-// 16 CSPRNG bytes. `requested_deadline` remains reserved for S3a-c and is rejected when present.
+// 16 CSPRNG bytes. `requested_deadline` is accepted, subject to adapter validation and the clamp.
 message RunRequest {
   uint32 format_version = 1;
   string statement = 2;

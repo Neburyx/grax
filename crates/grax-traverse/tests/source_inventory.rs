@@ -3,7 +3,7 @@
 //! (`crates/grax-storage/tests/phase_r_slice4b_closed_inventory.rs`), which cannot compile inside
 //! Phase RESTORE, plus the manifest, `local_read` and counted-cursor rules.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1650,4 +1650,126 @@ fn builder_rs_carries_the_plan_default_pin() {
         source.contains(BUILDER_PIN),
         "`src/builder.rs` lost the pin"
     );
+}
+
+// ---- Shared-dataset path pin (V8 division 2-b, D-P1) -------------------------------------------
+
+/// The closed inventory's live path check, the one path it pins in this crate, and the token it
+/// counts, spelled in two halves so that this file holds none.
+const GRAXDB_PIN_FN: &str = "assert_slice8i_terminal_path_classification";
+const GRAXDB_PIN_PATH: &str = "crates/grax-traverse/tests/stress_traverse.rs";
+const GRAXDB: &str = concat!(".grax", "db");
+
+/// Every `(path, count)` pair of literals in a block, macro arguments included.
+struct PathCounts(Vec<(String, usize)>);
+
+impl<'ast> Visit<'ast> for PathCounts {
+    fn visit_expr_tuple(&mut self, tuple: &'ast syn::ExprTuple) {
+        let lit = |expr: &syn::Expr| match expr {
+            syn::Expr::Lit(lit) => Some(lit.lit.clone()),
+            _ => None,
+        };
+        let elems: Vec<_> = tuple.elems.iter().map(lit).collect();
+        if let [Some(syn::Lit::Str(path)), Some(syn::Lit::Int(count))] = elems.as_slice() {
+            let count = count.base10_parse().expect("a count");
+            self.0.push((path.value(), count));
+        }
+        syn::visit::visit_expr_tuple(self, tuple);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let args = mac.parse_body_with(Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated);
+        for arg in args.iter().flatten() {
+            self.visit_expr(arg);
+        }
+    }
+}
+
+/// The inventory's count for `GRAXDB_PIN_PATH`, read rather than retyped. Panics unless the check
+/// exists and that path is this crate's only entry, at one occurrence.
+fn graxdb_pin_entry(inventory: &syn::File) -> usize {
+    let check = inventory
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Fn(f) if f.sig.ident == GRAXDB_PIN_FN => Some(f),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the closed inventory has no `fn {GRAXDB_PIN_FN}`"));
+    let mut pairs = PathCounts(Vec::new());
+    pairs.visit_block(&check.block);
+    pairs
+        .0
+        .retain(|(path, _)| path.starts_with("crates/grax-traverse/"));
+    assert_eq!(
+        pairs.0,
+        [(GRAXDB_PIN_PATH.to_owned(), 1)],
+        "the inventory pins one occurrence in this crate"
+    );
+    pairs.0[0].1
+}
+
+/// The inventory's counting rule: an occurrence not followed by an ASCII alphanumeric or `_`.
+fn graxdb_occurrences(text: &str) -> usize {
+    let counted = |&(at, _): &(usize, &str)| {
+        !text[at + GRAXDB.len()..]
+            .starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')
+    };
+    text.match_indices(GRAXDB).filter(counted).count()
+}
+
+/// Every file under `root` with at least one occurrence, by relative path.
+fn graxdb_map(root: &Path) -> BTreeMap<String, usize> {
+    sorted_files(root)
+        .into_iter()
+        .filter_map(|file| {
+            let bytes = std::fs::read(&file)
+                .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", file.display()));
+            let count = graxdb_occurrences(&String::from_utf8_lossy(&bytes));
+            (count > 0).then(|| (relative(root, &file), count))
+        })
+        .collect()
+}
+
+#[test]
+fn graxdb_pin_from_the_closed_inventory_holds() {
+    let count = graxdb_pin_entry(&parsed_inventory());
+    let path = GRAXDB_PIN_PATH.strip_prefix("crates/grax-traverse/");
+    let expected = BTreeMap::from([(path.expect("in this crate").to_owned(), count)]);
+    assert_eq!(graxdb_map(&crate_root()), expected);
+}
+
+#[test]
+fn graxdb_pin_self_test() {
+    let tree = TempTree::new("graxdb");
+    tree.write("clean.rs", "fn f() {}\n");
+    tree.write("longer.rs", &format!("{GRAXDB}_x {GRAXDB}s {GRAXDB}9\n"));
+    assert!(
+        graxdb_map(&tree.0).is_empty(),
+        "followed by `_` or alphanumerics"
+    );
+    tree.write("two.txt", &format!("\"a{GRAXDB}\" b{GRAXDB}.manifest\n"));
+    tree.write("nested/end.rs", &format!("x{GRAXDB}"));
+    assert_eq!(
+        graxdb_map(&tree.0),
+        BTreeMap::from([("nested/end.rs".to_owned(), 1), ("two.txt".to_owned(), 2)])
+    );
+
+    let planted = |entries: &str| {
+        let text =
+            format!("fn {GRAXDB_PIN_FN}() {{ assert_eq!(m, BTreeMap::from([{entries}])); }}");
+        syn::parse_file(&text).expect("the planted inventory parses")
+    };
+    let other = "(\"crates/grax-cli/src/main.rs\", 2)";
+    let pin = format!("(\"{GRAXDB_PIN_PATH}\", 1)");
+    assert_eq!(graxdb_pin_entry(&planted(&format!("{other}, {pin}"))), 1);
+    let wrong = [
+        planted(other),
+        planted(&pin.replace(", 1)", ", 2)")),
+        planted(&format!("{pin}, (\"crates/grax-traverse/src/lib.rs\", 1)")),
+    ];
+    for inventory in wrong {
+        let result = std::panic::catch_unwind(|| graxdb_pin_entry(&inventory));
+        assert!(result.is_err(), "a planted inventory that must be refused");
+    }
 }

@@ -62,7 +62,7 @@ criterion = "0.5"
 proptest = "1"
 insta = "1"
 trybuild = "=1.0.118"
-expectrl = "0.7"
+expectrl = "0.8"
 signal-hook = "0.3"
 syn = { version = "2", features = ["full", "visit"] }
 

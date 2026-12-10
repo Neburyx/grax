@@ -6275,12 +6275,11 @@ fn source_nested_failure_is_attributed_to_the_specific_inner_file() {
     let _ = std::fs::remove_file(&outer_path);
 }
 
-/// Sub-slice 3c (AC-d): a genuine presentation failure -- unreachable through ordinary query
-/// text, since `grax_query::parser::MAX_EXPR_DEPTH` and `grax_wire::cell::MAX_NESTING_DEPTH` are
-/// both 64, so a deep enough list literal trips the parser's own recursion guard first -- is
-/// still attributable and does not abort the sourced file, when reached the only other way: a
-/// value already stored deeper than the wire ceiling, written directly through the storage API
-/// (bypassing the query parser entirely), then rendered back out as JSON.
+/// Sub-slice 3c (AC-d): a value stored deeper than the wire ceiling, written directly through the
+/// storage API (bypassing the query parser), fails attributably without aborting the sourced file.
+/// Phase RESTORE S2 (owner ruling OR-1): the execution-time `max_result_nesting_depth` cap
+/// (`spec/resultcell-semantics.md` §5) now refuses the value during hydration, before the
+/// presentation layer sees it, so the asserted diagnostic is that resource-limit failure.
 #[test]
 fn source_presentation_failure_is_attributable_and_does_not_abort_the_file() {
     let path_authority = TemporaryCleanupAuthority::new(
@@ -6318,24 +6317,29 @@ fn source_presentation_failure_is_attributable_and_does_not_abort_the_file() {
     let input = format!(":source {}\n", script_path.to_str().unwrap());
     let output = run_grax_with_stdin(&["open", path.to_str().unwrap()], input.as_bytes());
 
-    // Sub-slice 3d Story 2 (AC6): a rendering/presentation failure makes the overall run fail,
-    // even though the file itself continues past it.
+    // Sub-slice 3d Story 2 (AC6): a failed statement makes the overall run fail, even though the
+    // file itself continues past it.
     assert!(!output.status.success());
 
     let stderr = String::from_utf8(output.stderr).expect("stderr should be valid UTF-8");
     let announce = format!("in :source {:?}:", script_path.to_str().unwrap());
-    let announce_pos = stderr
-        .find(&announce)
-        .unwrap_or_else(|| panic!("expected the attribution line, got stderr: {stderr:?}"));
-    let diagnostic_pos = stderr
-        .find("nesting exceeds the maximum depth")
-        .unwrap_or_else(|| {
-            panic!("expected the presentation failure to be reported, got stderr: {stderr:?}")
-        });
     assert!(
-        announce_pos < diagnostic_pos,
+        stderr.contains(&announce),
+        "expected the attribution line, got stderr: {stderr:?}"
+    );
+    let diagnostic = "error: statement failed: resource cap exceeded: max_result_nesting_depth";
+    let diagnostic_pos = stderr.find(diagnostic).unwrap_or_else(|| {
+        panic!("expected the nesting resource-limit failure to be reported, got stderr: {stderr:?}")
+    });
+    assert_eq!(
+        stderr.matches(diagnostic).count(),
+        1,
+        "expected exactly one nesting resource-limit failure, got stderr: {stderr:?}"
+    );
+    assert!(
+        stderr[..diagnostic_pos].ends_with(&format!("{announce}\n")),
         "expected the attribution line to identify the specific source file and immediately \
-         precede the presentation-failure diagnostic, got: {stderr:?}"
+         precede the resource-limit diagnostic, got: {stderr:?}"
     );
 
     let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
@@ -6343,7 +6347,7 @@ fn source_presentation_failure_is_attributable_and_does_not_abort_the_file() {
         assert_eq!(
             stdout.matches(marker).count(),
             1,
-            "expected the statements surrounding the presentation failure to still execute, \
+            "expected the statements surrounding the failed statement to still execute, \
              got: {stdout:?}"
         );
     }

@@ -688,7 +688,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
     }
 
     /// Resolves each key via [`Catalog`] and validates each value the same way every other
-    /// embedded expression is (`self.validate_expr`) -- a prop-map value is exactly as much a real
+    /// embedded expression is (`Self::validate_expr`) -- a prop-map value is exactly as much a real
     /// expression as a `WHERE` clause or a `RETURN` item (`{name: b}` embeds a genuine `Variable`
     /// reference), so it needs the same undefined-variable/unknown-function check.
     fn resolve_props(
@@ -699,7 +699,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         props
             .iter()
             .map(|(k, v)| {
-                self.validate_expr(v, scope)?;
+                Self::validate_expr(v, scope)?;
                 Ok((self.resolve_propkey(k)?, v.clone()))
             })
             .collect()
@@ -710,7 +710,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
     // rewrites the tree -- see this module's top doc.
     // ============================================================================================
 
-    fn validate_expr(&self, expr: &Expr, scope: &Scope) -> Result<(), BindError> {
+    fn validate_expr(expr: &Expr, scope: &Scope) -> Result<(), BindError> {
         match &expr.kind {
             ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Wildcard => Ok(()),
             ExprKind::Variable(name) => {
@@ -723,10 +723,10 @@ impl<'c, C: Catalog> Binder<'c, C> {
                     })
                 }
             }
-            ExprKind::PropertyAccess(base, _) => self.validate_expr(base, scope),
-            ExprKind::LabelTest(base, _) => self.validate_expr(base, scope),
+            ExprKind::PropertyAccess(base, _) => Self::validate_expr(base, scope),
+            ExprKind::LabelTest(base, _) => Self::validate_expr(base, scope),
             ExprKind::ListLiteral(items) => {
-                items.iter().try_for_each(|i| self.validate_expr(i, scope))
+                items.iter().try_for_each(|i| Self::validate_expr(i, scope))
             }
             ExprKind::FunctionCall { name, args } => {
                 let is_wildcard_call =
@@ -742,17 +742,17 @@ impl<'c, C: Catalog> Binder<'c, C> {
                         span: expr.span,
                     });
                 }
-                args.iter().try_for_each(|a| self.validate_expr(a, scope))
+                args.iter().try_for_each(|a| Self::validate_expr(a, scope))
             }
-            ExprKind::Unary { expr, .. } => self.validate_expr(expr, scope),
+            ExprKind::Unary { expr, .. } => Self::validate_expr(expr, scope),
             ExprKind::Binary { lhs, rhs, .. } => {
-                self.validate_expr(lhs, scope)?;
-                self.validate_expr(rhs, scope)
+                Self::validate_expr(lhs, scope)?;
+                Self::validate_expr(rhs, scope)
             }
-            ExprKind::IsNull { expr, .. } => self.validate_expr(expr, scope),
+            ExprKind::IsNull { expr, .. } => Self::validate_expr(expr, scope),
             ExprKind::InList { expr, list } => {
-                self.validate_expr(expr, scope)?;
-                self.validate_expr(list, scope)
+                Self::validate_expr(expr, scope)?;
+                Self::validate_expr(list, scope)
             }
         }
     }
@@ -872,7 +872,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             // part, avoiding a forward-reference reading nothing in the doc actually calls for.
             let where_clause = match &m.where_clause {
                 Some(w) => {
-                    self.validate_expr(w, &working)?;
+                    Self::validate_expr(w, &working)?;
                     owned_where_clauses.push((w.clone(), own_slots));
                     Some(w.clone())
                 }
@@ -1155,7 +1155,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 span,
             } => {
                 let slot = self.lookup_bound_variable(variable, scope, *span)?;
-                self.validate_expr(value, scope)?;
+                Self::validate_expr(value, scope)?;
                 BoundSetItem::Property {
                     slot,
                     key: self.resolve_propkey(key)?,
@@ -1265,7 +1265,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         scope: &Scope,
     ) -> Result<BoundDeleteClause, BindError> {
         for item in &d.items {
-            self.validate_expr(item, scope)?;
+            Self::validate_expr(item, scope)?;
         }
         Ok(BoundDeleteClause {
             detach: d.detach,
@@ -1284,7 +1284,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         scope: &Scope,
     ) -> Result<(BoundProjection, Scope), BindError> {
         for item in &w.items {
-            self.validate_expr(&item.expr, scope)?;
+            Self::validate_expr(&item.expr, scope)?;
         }
 
         let mut next = Scope::default();
@@ -1337,17 +1337,17 @@ impl<'c, C: Catalog> Binder<'c, C> {
 
         // ORDER BY/SKIP/LIMIT/WHERE bind against the *new* scope -- see `BoundProjection`'s doc.
         for oi in &w.order_by {
-            self.validate_expr(&oi.expr, &next)?;
+            Self::validate_expr(&oi.expr, &next)?;
         }
         if let Some(skip) = &w.skip {
-            self.validate_expr(skip, &next)?;
+            Self::validate_expr(skip, &next)?;
         }
         if let Some(limit) = &w.limit {
-            self.validate_expr(limit, &next)?;
+            Self::validate_expr(limit, &next)?;
         }
         let where_clause = match &w.where_clause {
             Some(expr) => {
-                self.validate_expr(expr, &next)?;
+                Self::validate_expr(expr, &next)?;
                 Some(expr.clone())
             }
             None => None,
@@ -1374,7 +1374,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         scope: &Scope,
     ) -> Result<BoundProjection, BindError> {
         for item in &r.items {
-            self.validate_expr(&item.expr, scope)?;
+            Self::validate_expr(&item.expr, scope)?;
         }
 
         // RETURN is terminal, so unlike WITH it doesn't need to *hide* anything -- its own aliases
@@ -1416,13 +1416,13 @@ impl<'c, C: Catalog> Binder<'c, C> {
         }
 
         for oi in &r.order_by {
-            self.validate_expr(&oi.expr, &combined)?;
+            Self::validate_expr(&oi.expr, &combined)?;
         }
         if let Some(skip) = &r.skip {
-            self.validate_expr(skip, &combined)?;
+            Self::validate_expr(skip, &combined)?;
         }
         if let Some(limit) = &r.limit {
-            self.validate_expr(limit, &combined)?;
+            Self::validate_expr(limit, &combined)?;
         }
 
         Ok(BoundProjection {

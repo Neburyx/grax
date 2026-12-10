@@ -308,6 +308,22 @@ Limit and validation precedence is fixed:
 4. Response per-cell and per-record limits are enforced during encode. An oversized response cell
    or record is `ResponseBufferOverflow` / 500.
 
+**Buffered JSON terminal (follow-up H, sub-slice H3).** For a plain buffered JSON read, the HTTP
+consumer, not the producer, records the query's terminal outcome. It does so after finalizing the
+buffered response, and only if no earlier winner is recorded. Producer completion only means
+execution finished. `Clean` is recorded only once the complete response, including its suffix, fits
+`max_response_bytes`. A suffix-only overflow records `Error(ResponseBufferOverflow)`, which matches
+the flat 500 `ResponseBufferOverflow` response with zero rows. An earlier winner is projected through
+the existing response path instead:
+
+- A deadline whose timer is ready before the consumer observes producer completion wins, and the
+  response is the 504 `Deadline` terminal.
+- An owner cancellation or administrative termination can win between producer completion and the
+  consumer's claim.
+
+Prefix and row encoding failures still record their error before signalling. NDJSON reads,
+the gRPC `Run` stream, other read paths and writes keep producer-recorded completion.
+
 Serialized-byte accounting is deliberately separate from queued result memory. Core `RowBatch`
 values waiting in the output channel retain their Slice-15 memory-governor charge. Encoded JSON uses
 the independent capped serialization buffers and the non-allocating cell counter described above.
@@ -721,9 +737,12 @@ A non-read result is exactly one terminal `RowBatch` carrying the echoed query h
 `write_result`, `ddl_result`, `plan`, or `committed`, bounded by
 `GrpcConfig.max_response_message_bytes`. A committed mutation (Write/DDL, or a
 write-lane PROFILE) whose detailed result cannot be converted or encoded returns `committed` (ADR-037
-commit-truthfulness), never an error implying rollback; an **uncommitted** EXPLAIN / read-lane PROFILE
-whose plan cannot be converted or encoded is a Status (it did not commit). Any error is a
-`tonic::Status` (see below) — never a clean EOF or a partially populated success message.
+commit-truthfulness), never an error implying rollback. A tabular cell outside the protobuf carrier
+depth budget (see "Versioning and limits (protobuf)") is one such conversion failure. An
+**uncommitted** EXPLAIN / read-lane PROFILE whose plan cannot be converted or encoded is a Status
+(it did not commit). Likewise, a terminal tabular result that committed nothing, so no `committed`
+fallback applies, is the `InvalidArgument` Status when one of its cells is outside that budget. Any
+error is a `tonic::Status` (see below) — never a clean EOF or a partially populated success message.
 
 ### Errors
 
@@ -763,13 +782,17 @@ transient I/O (Unavailable); arithmetic overflow (OutOfRange) not generic Intern
 
 ### Versioning and limits (protobuf)
 
-`format_version` is required on `RunRequest`, `AdminRequest`, `CancelRequest`, every `RowBatch`, every
-unary response, and every `ErrorDetail`; only `WIRE_VERSION` (`2`) is accepted. For `Run`, the adapter validates
-`grpc-timeout` grammar, format version, the mandatory canonical query handle, an explicit-zero
-deadline check, mode and parameters (missing oneof / duplicate key / nesting / value size / entity
-parameter), then shared deadline normalization, all before execution or admission. Positive
-sub-millisecond `grpc-timeout` values round
-up to one canonical millisecond; when metadata and `RunRequest.requested_deadline` are both present,
+`format_version` is required on `RunRequest`, `AdminRequest`, `CancelRequest`, every `RowBatch`,
+every unary response, and every `ErrorDetail`; only `WIRE_VERSION` (`2`) is accepted. For `Run`, the
+adapter validates `grpc-timeout` grammar, format version, the mandatory canonical query handle, an
+explicit-zero deadline check, mode and parameters (missing oneof / duplicate key / nesting / value
+size / entity parameter), then shared deadline normalization, all before execution or admission. The
+handler's logical nesting check (64) applies only to a request the codec could decode. The codec's
+own recursion limit first rejects any parameter nested deeper than stock prost decodes. With a null
+leaf, the deepest parameters it accepts are 48 list levels or 32 map levels, as measured. That
+rejection is a typed `InvalidArgument` (follow-up H, sub-slice H2; see "Request-size preflight and
+correlation"), never an untyped `Internal`. Positive sub-millisecond `grpc-timeout` values round up
+to one canonical millisecond; when metadata and `RunRequest.requested_deadline` are both present,
 their minimum enters the server's 300-second maximum clamp. With neither present, the effective
 default is 30 seconds. The protobuf limits mirror the JSON ones: a logical cell is bounded
 by `MAX_VALUE_BYTES` (1 MiB) and `MAX_NESTING_DEPTH` (64), and the default whole-request cap is 4 MiB
@@ -786,7 +809,32 @@ via `WireCell::validate` (`MAX_NESTING_DEPTH` = 64) and its PROTOBUF-encoded siz
 whole-message cap is larger than 1 MiB — an UNCOMMITTED read whose cell reaches the converter
 over-nested or oversized is a Status (`ResourceExhausted`/`InvalidArgument`, never a clean or partial
 stream), while a COMMITTED write whose detailed rows overflow falls back to `Committed` (ADR-037), never a
-false error. A read whose result value nests past the execution cap `max_result_nesting_depth` (64;
+false error.
+
+**Protobuf carrier depth budget (follow-up H, sub-slice H1).** Stock protobuf decoders, prost among
+them, stop at 100 nested messages. So the same checked conversion also bounds each response cell's
+protobuf message depth, separately from the logical `MAX_NESTING_DEPTH`, which stays 64. A cell's
+`Value` sits below the `Rows` or `WriteResult` message and a `Row`, so it may span at most 98 nested
+messages. A list level costs two messages and a map level three. A node's or edge's properties count
+as one map level. Mixed nesting is counted exactly. For plain lists and maps the budget is 48 list
+levels or 32 map levels with a scalar, null or path leaf (the measured bounds the wire tests pin as
+`PROTOBUF_DECODABLE_LIST_DEPTH` and `PROTOBUF_DECODABLE_MAP_DEPTH`). A cell within 64 but outside
+the budget is valid JSON, and the HTTP paths still deliver it. On gRPC it is `NestingTooDeep`,
+carried as `InvalidArgument`, and no undecodable message is ever emitted:
+
+- an uncommitted read ends with a non-OK `InvalidArgument` Status after the `header` and any rows
+  already emitted, with no wire terminal;
+- a committed write falls back to the correlated, payload-free `committed` acknowledgement with
+  status OK (ADR-037);
+- a terminal tabular result that committed nothing is the `InvalidArgument` Status.
+
+A read can lose this race. If its producer already recorded a clean terminal before the failing row
+was converted, the query registry keeps that clean outcome while the client receives
+`InvalidArgument`. The same holds for the per-cell size overflow above. This mismatch is a known,
+carried disagreement, not a client-visible success. The budget is not the execution cap described
+next.
+
+A read whose result value nests past the execution cap `max_result_nesting_depth` (64;
 `resultcell-semantics.md` §5, `durability.md`) is stopped when execution materializes the offending row,
 so that row never reaches the converter: the stream ends, after the `header` and any rows already streamed
 in earlier batches, with an in-band `TerminalError` (`ResourceLimit`) under gRPC status 0. `GrpcConfig` is
@@ -812,7 +860,8 @@ defaults, logical cell/depth constraints, stable error semantics, and bounded be
 
 The generated `GraxServer<GrpcAdapter>` is wrapped by one outer Tower service, `GrpcService`
 (`GrpcAdapter::into_service()`), which is the exact service both the in-process harness and the
-`serve_grpc` listener drive. Per request, BEFORE any protobuf decode, it:
+`serve_grpc` listener drive. Per request it does the following. Steps 1 and 2 run BEFORE any protobuf
+decode; steps 3 and 4 act on the codec's response:
 
 1. mints one server-owned `x-request-id` (from the shared `ExecutionService`) and injects it into the
    request metadata, REPLACING any client-supplied value, so the handler and the query/writer-outcome
@@ -830,16 +879,34 @@ The generated `GraxServer<GrpcAdapter>` is wrapped by one outer Tower service, `
    the remainder of the original body stream to the codec (a `PrefixedBody` wrapper), which is streamed
    lazily — the codec's own maximum-decoding-message-size (set from the same cap) bounds the actual
    message size as defense-in-depth beneath the preflight;
-3. attaches the `x-request-id` to the initial response metadata even on codec-level failures, and emits
-   exactly one sanitized `grax_server::access` event for a malformed request that never reached a
-   handler (no statement or parameter values, ADR-038). A request that DOES reach a handler is logged by
-   the adapter (or, for a streaming `Run`, by its RAII stream guard on drop), so exactly one access
-   event fires per request across every path.
+3. answers a `Run` request whose protobuf decode hit the stock recursion limit with the typed
+   `InvalidArgument` Status. This is a parameter nested past the decoder's depth, or nested unknown
+   groups past the same limit. The Status carries the versioned `ErrorDetail`, the public message and
+   the minted `x-request-id`, and is trailers-only. It emits exactly one access event. The handler is
+   never reached, so there is no query registration, admission, snapshot or mutation (follow-up H,
+   sub-slice H2). The codec reports this failure as `Internal`. The service tells it apart from other
+   codec failures by matching all four of these:
+   - the RPC is `Run`;
+   - no handler-set request id is present;
+   - the head status is `Internal`;
+   - the message contains prost's recursion-limit text.
+
+   Every other decode failure, framing error and byte-cap rejection keeps its own outcome.
+4. attaches the `x-request-id` to the initial response metadata even on other codec-level failures,
+   and emits exactly one sanitized `grax_server::access` event for a malformed request that never
+   reached a handler (no statement or parameter values, ADR-038). A request that DOES reach a handler is
+   logged by the adapter (or, for a streaming `Run`, by its RAII stream guard on drop), so exactly one
+   access event fires per request across every path.
 
 A malformed request (truncated envelope, a declared length over the available bytes, an invalid
 protobuf body, a missing value oneof, an unknown/unspecified execution mode, duplicate parameters, or an
 unsupported `format_version`) is always a sanitized non-OK `Status`, produces no mutation, and does not
 poison the service — the next valid request on the same service succeeds.
+
+The typed request-depth rejection covers `Run` only. A `Schema`, `Health` or `Cancel` request that
+nests unknown groups past the decoder's recursion limit is undecodable like any other invalid body.
+It keeps the codec's non-OK `Internal` Status, with the request id, one access event and no handler.
+This residual is carried in the H closeout.
 
 ### Listener (`serve_grpc`, Slice 19.3)
 
@@ -892,6 +959,10 @@ as an unqualified bit-for-bit guarantee across transports.
 - serialized byte counts (see "Versioning and byte limits");
 - HTTP status code versus gRPC `Status` code **class** (see "Error responses" and the gRPC
   section above — both map from the same lower error code, but the HTTP/gRPC status taxonomies
-  themselves are not required to be numerically identical); and
+  themselves are not required to be numerically identical);
 - framing (buffered JSON, NDJSON, and the protobuf `Run` stream each frame differently — see
-  "Examples" and the gRPC section above).
+  "Examples" and the gRPC section above); and
+- cells within `MAX_NESTING_DEPTH` but past the protobuf carrier depth budget (deeper than 48 list
+  or 32 map levels; see "Versioning and limits (protobuf)"). Such a cell is a valid JSON result but
+  a gRPC `InvalidArgument`, or `committed` for an already-committed write. The parity generators
+  therefore keep generated nesting within the measured `PROTOBUF_DECODABLE_*` bounds.

@@ -7493,6 +7493,381 @@ mod phase5_gate {
         }
     }
 
+    // ================================================================================================
+    // H1 (R11/U-44): the protobuf response carrier budget inside the logical 64. Owner decision
+    // 2026-12-10: reads refuse with a typed InvalidArgument Status; committed writes fall back to the
+    // correlated Committed acknowledgement. Deep values are seeded through storage, never request
+    // parameters (whose own decodable bound is H2's).
+    // ================================================================================================
+
+    fn core_list(depth: usize, leaf: Value) -> Value {
+        (0..depth).fold(leaf, |value, _| Value::List(vec![value]))
+    }
+
+    fn core_map(depth: usize, leaf: Value) -> Value {
+        (0..depth).fold(leaf, |value, _| {
+            Value::Map(BTreeMap::from([("k".to_owned(), value)]))
+        })
+    }
+
+    /// The wire cell of an int/list/map storage value.
+    fn wire_of(value: &Value) -> WireCell {
+        match value {
+            Value::Int(n) => WireCell::Int(*n),
+            Value::List(items) => WireCell::List(items.iter().map(wire_of).collect()),
+            Value::Map(map) => WireCell::Map(
+                map.iter()
+                    .map(|(key, value)| (key.clone(), wire_of(value)))
+                    .collect(),
+            ),
+            other => panic!("unexpected seeded value {other:?}"),
+        }
+    }
+
+    /// The protobuf `Value` the server would emit for an int/list/map storage value (unchecked).
+    fn proto_of(value: &Value) -> grax_wire::proto::Value {
+        grax_wire::proto::wire_cell_to_value(&wire_of(value))
+    }
+
+    /// One node per `(label, value)`, with the value under property `v`, in one seed commit.
+    fn seed_labelled_values(db: &Database, cases: &[(String, Value)]) {
+        let w = db.storage().begin_write().expect("begin seed write");
+        let v = w.intern_propkey("v").expect("intern propkey");
+        for (label, value) in cases {
+            let label = w.intern_label(label).expect("intern label");
+            let mut props = PropMap::new();
+            props.insert(v, value.clone());
+            w.create_node(vec![label], props).expect("create node");
+        }
+        w.commit().expect("commit seed");
+    }
+
+    /// Only depth can reject: the unchecked would-be message fits the per-cell cap and `cap`.
+    fn assert_fits_by_bytes(batch: &grax_wire::proto::RowBatch, cap: usize, label: &str) {
+        let len = grax_wire::proto::row_batch_encoded_len(batch);
+        assert!(
+            len < MAX_VALUE_BYTES && len <= cap,
+            "{label}: the would-be message ({len} bytes) fits every byte cap"
+        );
+    }
+
+    /// H_READ_DEPTH_TEST. Live gRPC reads at the protobuf carrier boundaries: lists 48/49, maps 32/33,
+    /// both shapes at 64/65, a mixed chain at and just past the budget and the node entity wrapper.
+    /// Every emitted message is decoded with stock prost and the status source is the real trailers.
+    #[tokio::test]
+    async fn grpc_read_response_depth_boundaries() {
+        use grax_wire::proto::{self, row_batch::Body};
+        use support::grpc;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Expect {
+            Fits,
+            Refused,
+            ResourceLimit,
+        }
+        let mixed = |outer_lists: usize| {
+            core_list(
+                outer_lists,
+                core_map(8, core_list(12, core_map(8, Value::Int(1)))),
+            )
+        };
+        let cases: Vec<(&str, Value, bool, Expect)> = vec![
+            ("RL48", core_list(48, Value::Int(1)), false, Expect::Fits),
+            ("RL49", core_list(49, Value::Int(1)), false, Expect::Refused),
+            ("RM32", core_map(32, Value::Int(1)), false, Expect::Fits),
+            ("RM33", core_map(33, Value::Int(1)), false, Expect::Refused),
+            ("RL64", core_list(64, Value::Int(1)), false, Expect::Refused),
+            ("RM64", core_map(64, Value::Int(1)), false, Expect::Refused),
+            (
+                "RL65",
+                core_list(65, Value::Int(1)),
+                false,
+                Expect::ResourceLimit,
+            ),
+            (
+                "RM65",
+                core_map(65, Value::Int(1)),
+                false,
+                Expect::ResourceLimit,
+            ),
+            // 24 list and 16 map levels: 97 nested messages; one more list level is 99.
+            ("RMixAt", mixed(12), false, Expect::Fits),
+            ("RMixPast", mixed(13), false, Expect::Refused),
+            // `RETURN p`: the node's property map is one map level around `v`.
+            ("RNode31", core_map(31, Value::Int(1)), true, Expect::Fits),
+            (
+                "RNode32",
+                core_map(32, Value::Int(1)),
+                true,
+                Expect::Refused,
+            ),
+        ];
+
+        let path = tmp_path("grpc-read-depth-boundaries");
+        let _g = TempPath(path.clone());
+        let db =
+            TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+        let seeds: Vec<(String, Value)> = cases
+            .iter()
+            .map(|(label, value, _, _)| ((*label).to_owned(), value.clone()))
+            .collect();
+        seed_labelled_values(&db, &seeds);
+        let svc = ExecutionService::start(db.clone(), ServerConfig::default()).expect("start");
+
+        for (label, value, entity, expect) in &cases {
+            // The whole emitted cell, a node with the same shape for the entity cases.
+            let cell = if *entity {
+                WireCell::Node(grax_wire::WireNode {
+                    db: DatabaseId(u128::MAX),
+                    id: NodeId(u64::MAX),
+                    labels: vec![(*label).to_owned()],
+                    props: BTreeMap::from([("v".to_owned(), wire_of(value))]),
+                })
+            } else {
+                wire_of(value)
+            };
+            let raw = proto::RowBatch {
+                format_version: WIRE_VERSION.0,
+                handle: None,
+                body: Some(Body::Rows(proto::Rows {
+                    rows: vec![proto::Row {
+                        values: vec![proto::wire_cell_to_value(&cell)],
+                    }],
+                })),
+            };
+            let read_cap = GrpcConfig::default()
+                .max_response_message_bytes
+                .min(svc.max_batch_bytes());
+            assert_fits_by_bytes(&raw, read_cap, label);
+            let statement = if *entity {
+                format!("MATCH (p:{label}) RETURN p AS v")
+            } else {
+                format!("MATCH (p:{label}) RETURN p.v AS v")
+            };
+            let out = grpc::call_message(
+                GrpcAdapter::new(svc.clone(), GrpcConfig::default()),
+                "Run",
+                &grpc_run_request(&statement, proto::ExecutionMode::Read),
+            )
+            .await;
+            assert_eq!(
+                out.status_source,
+                grpc::StatusSource::Trailers,
+                "{label}: a real trailer status after the Header"
+            );
+            // Stock prost decodes every emitted message (panics otherwise).
+            let batches = out.decode_all::<proto::RowBatch>();
+            assert!(
+                matches!(
+                    batches.first().and_then(|b| b.body.as_ref()),
+                    Some(Body::Header(_))
+                ),
+                "{label}: the Header comes first"
+            );
+            match expect {
+                Expect::Fits => {
+                    assert_eq!(
+                        out.status,
+                        tonic::Code::Ok,
+                        "{label}: {:?}",
+                        out.grpc_message
+                    );
+                    assert_eq!(batches.len(), 3, "{label}: Header, Rows, terminal");
+                    let Some(Body::Rows(rows)) = &batches[1].body else {
+                        panic!("{label}: Rows follow the Header: {:?}", batches[1].body);
+                    };
+                    assert_eq!(rows.rows.len(), 1, "{label}");
+                    let emitted = &rows.rows[0].values[0];
+                    if *entity {
+                        let Some(proto::value::Kind::Node(node)) = &emitted.kind else {
+                            panic!("{label}: a node cell");
+                        };
+                        assert_eq!(node.properties.len(), 1, "{label}");
+                        assert_eq!(
+                            node.properties[0].value.as_ref(),
+                            Some(&proto_of(value)),
+                            "{label}"
+                        );
+                    } else {
+                        assert_eq!(emitted, &proto_of(value), "{label}");
+                    }
+                    let Some(Body::Terminal(terminal)) = &batches[2].body else {
+                        panic!("{label}: a terminal ends the stream");
+                    };
+                    assert_eq!(
+                        terminal.body,
+                        Some(proto::terminal_envelope::Body::Clean(
+                            proto::TerminalStats { rows_returned: 1 }
+                        )),
+                        "{label}"
+                    );
+                }
+                Expect::Refused => {
+                    assert_eq!(
+                        out.status,
+                        tonic::Code::InvalidArgument,
+                        "{label}: the typed refusal: {:?}",
+                        out.grpc_message
+                    );
+                    assert_eq!(
+                        batches.len(),
+                        1,
+                        "{label}: only the Header; no Rows, no Clean terminal"
+                    );
+                    let detail = <proto::ErrorDetail as prost::Message>::decode(
+                        out.details.clone().expect("a versioned ErrorDetail"),
+                    )
+                    .expect("decode ErrorDetail");
+                    assert_eq!(
+                        detail.code,
+                        proto::ErrorCode::InvalidArgument as i32,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        detail.message,
+                        ErrorCode::InvalidArgument.public_message(),
+                        "{label}"
+                    );
+                    assert!(out.request_id.is_some(), "{label}: correlated");
+                }
+                Expect::ResourceLimit => {
+                    assert_eq!(
+                        out.status,
+                        tonic::Code::Ok,
+                        "{label}: {:?}",
+                        out.grpc_message
+                    );
+                    assert_eq!(batches.len(), 2, "{label}: Header and terminal, no Rows");
+                    let Some(Body::Terminal(terminal)) = &batches[1].body else {
+                        panic!("{label}: the terminal follows the Header");
+                    };
+                    let Some(proto::terminal_envelope::Body::Error(error)) = &terminal.body else {
+                        panic!("{label}: an error terminal: {:?}", terminal.body);
+                    };
+                    assert_eq!(
+                        error.code,
+                        proto::ErrorCode::ResourceLimit as i32,
+                        "{label}: V2 max_result_nesting_depth"
+                    );
+                }
+            }
+        }
+        drop(svc);
+    }
+
+    /// H_WRITE_DEPTH_TEST. Live committed tabular writes at the protobuf carrier boundaries: lists
+    /// 48/49, maps 32/33 and both shapes at 64. At budget the detailed `WriteResult` decodes; past it
+    /// the correlated payload-free `Committed` is returned under a real OK trailer, though the detail
+    /// would fit every byte cap. Each mutation is durable exactly once, checked independently.
+    #[tokio::test]
+    async fn grpc_committed_write_response_depth_boundaries() {
+        use grax_wire::proto::{self, row_batch::Body};
+        use support::grpc;
+
+        let cases: Vec<(&str, Value, bool)> = vec![
+            ("WL48", core_list(48, Value::Int(1)), true),
+            ("WL49", core_list(49, Value::Int(1)), false),
+            ("WM32", core_map(32, Value::Int(1)), true),
+            ("WM33", core_map(33, Value::Int(1)), false),
+            ("WL64", core_list(64, Value::Int(1)), false),
+            ("WM64", core_map(64, Value::Int(1)), false),
+        ];
+
+        let path = tmp_path("grpc-write-depth-boundaries");
+        let _g = TempPath(path.clone());
+        let db =
+            TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+        let seeds: Vec<(String, Value)> = cases
+            .iter()
+            .map(|(label, value, _)| ((*label).to_owned(), value.clone()))
+            .collect();
+        seed_labelled_values(&db, &seeds);
+        let svc = ExecutionService::start(db.clone(), ServerConfig::default()).expect("start");
+
+        for (label, value, detailed) in &cases {
+            let request = grpc_run_request(
+                &format!("MATCH (s:{label}) CREATE (c:{label}Copy {{v: s.v}}) RETURN c.v AS v"),
+                proto::ExecutionMode::Write,
+            );
+            let handle = request.query_handle.clone();
+            // The batches the server builds, from the wire conversion the production path uses.
+            let terminal = |body: &WireResponseBody| proto::RowBatch {
+                handle: handle.clone(),
+                ..proto::wire_body_to_terminal_row_batch(body)
+            };
+            let detail = terminal(&WireResponseBody::Write {
+                columns: vec!["v".to_owned()],
+                rows: vec![vec![wire_of(value)]],
+                stats: grax_wire::WireStats { rows_returned: 1 },
+            });
+            assert_fits_by_bytes(
+                &detail,
+                GrpcConfig::default().max_response_message_bytes,
+                label,
+            );
+
+            let baseline = db.storage().node_count().unwrap();
+            let out = grpc::call_message(
+                GrpcAdapter::new(svc.clone(), GrpcConfig::default()),
+                "Run",
+                &request,
+            )
+            .await;
+            assert_eq!(
+                (out.status, out.status_source),
+                (tonic::Code::Ok, grpc::StatusSource::Trailers),
+                "{label}: a committed write is OK under a real trailer: {:?}",
+                out.grpc_message
+            );
+            let batches = out.decode_all::<proto::RowBatch>();
+            assert_eq!(batches.len(), 1, "{label}: one terminal batch");
+            assert_eq!(batches[0].handle, handle, "{label}: the echoed handle");
+            if *detailed {
+                assert!(
+                    matches!(batches[0].body, Some(Body::WriteResult(_))),
+                    "{label}: a detailed WriteResult"
+                );
+                assert_eq!(batches[0], detail, "{label}: the detailed WriteResult");
+            } else {
+                assert!(
+                    matches!(batches[0].body, Some(Body::Committed(_))),
+                    "{label}: the payload-free Committed"
+                );
+                assert_eq!(
+                    batches[0],
+                    terminal(&WireResponseBody::Committed),
+                    "{label}: the correlated Committed acknowledgement"
+                );
+            }
+
+            // Durable exactly once, observed independently of the response.
+            assert_eq!(db.storage().node_count().unwrap(), baseline + 1, "{label}");
+            let count = grpc::call_message(
+                GrpcAdapter::new(svc.clone(), GrpcConfig::default()),
+                "Run",
+                &grpc_run_request(
+                    &format!("MATCH (c:{label}Copy) RETURN count(c) AS n"),
+                    proto::ExecutionMode::Read,
+                ),
+            )
+            .await;
+            assert_eq!(count.status, tonic::Code::Ok, "{label}");
+            let counted = count
+                .decode_all::<proto::RowBatch>()
+                .into_iter()
+                .find_map(|batch| match batch.body {
+                    Some(Body::Rows(rows)) => Some(rows.rows[0].values[0].clone()),
+                    _ => None,
+                });
+            assert_eq!(
+                counted.and_then(|value| value.kind),
+                Some(proto::value::Kind::IntValue(1)),
+                "{label}: exactly one copy committed"
+            );
+        }
+        drop(svc);
+    }
+
     /// A streaming request body that yields ONE 5-byte gRPC envelope frame, then RECORDS (and errors) on
     /// ANY further poll — so the preflight test can prove the over-cap envelope is rejected after ONLY the
     /// 5 bytes, without the later frame ever being polled. Deliberately NOT a `Full<Bytes>` (which delivers

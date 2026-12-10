@@ -1389,13 +1389,57 @@ fn wire_plan_node_to_proto(node: &WirePlanNode) -> PlanNode {
 // Checked and bounded helpers (response direction)
 // ---------------------------------------------------------------------------------------------
 
+/// The deepest cell `Value` that stock prost (recursion limit 100) decodes inside a `Rows` or
+/// `WriteResult` batch: the carrier and `Row` spend two of the 100 nested entries above it.
+const PROTOBUF_RESPONSE_VALUE_DEPTH: usize = 98;
+
+/// The longest chain of nested messages starting at `value`, counting `value` itself.
+fn value_message_depth(value: &Value) -> usize {
+    let entries = match &value.kind {
+        Some(value::Kind::ListValue(list)) => {
+            return 2 + list
+                .values
+                .iter()
+                .map(value_message_depth)
+                .max()
+                .unwrap_or(0);
+        }
+        Some(value::Kind::MapValue(MapValue { entries }))
+        | Some(value::Kind::Node(Node {
+            properties: entries,
+            ..
+        }))
+        | Some(value::Kind::Edge(Edge {
+            properties: entries,
+            ..
+        })) => entries,
+        Some(value::Kind::NullValue(_) | value::Kind::Path(_)) => return 2,
+        Some(
+            value::Kind::BoolValue(_)
+            | value::Kind::IntValue(_)
+            | value::Kind::DoubleValue(_)
+            | value::Kind::StringValue(_)
+            | value::Kind::BytesValue(_),
+        )
+        | None => return 1,
+    };
+    2 + entries
+        .iter()
+        .map(|entry| 1 + entry.value.as_ref().map_or(0, value_message_depth))
+        .max()
+        .unwrap_or(0)
+}
+
 /// A response cell: `validate()` (depth 64, path arity; it also bounds the later recursion), then
-/// the conversion, then protobuf size over `MAX_VALUE_BYTES` is `ResponseBufferOverflow` (spec
-/// :789). Raw bytes count unexpanded. Cells past the protobuf decodable depth but within 64 are
-/// accepted (U-44, owner decision "Keep 64, log for later").
+/// the conversion, then the protobuf carrier depth (U-44: a cell within 64 that stock prost cannot
+/// decode in a `Rows` or `WriteResult` batch is `NestingTooDeep`), then protobuf size over
+/// `MAX_VALUE_BYTES` is `ResponseBufferOverflow` (spec :789). Raw bytes count unexpanded.
 pub fn wire_cell_to_checked_value(cell: &WireCell) -> Result<Value, WireError> {
     cell.validate()?;
     let value = wire_cell_to_value(cell);
+    if value_message_depth(&value) > PROTOBUF_RESPONSE_VALUE_DEPTH {
+        return Err(WireError::NestingTooDeep);
+    }
     if prost::Message::encoded_len(&value) > MAX_VALUE_BYTES {
         return Err(WireError::ResponseBufferOverflow);
     }

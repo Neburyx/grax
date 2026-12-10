@@ -2092,11 +2092,11 @@ mod phase5_tests {
         }
     }
 
-    /// The response converter's own nesting check, which the live read path no longer reaches past 64
+    /// The response converter's own nesting checks. Past 64 the live read path no longer reaches it,
     /// because the execution result-nesting cap (`max_result_nesting_depth`) stops such a read first
-    /// (`phase5_gate` case (ii)). `convert_row` accepts a 64-deep cell, so the two limits agree, and
-    /// rejects a 65-deep one as `NestingTooDeep`, which the production Status mapping makes
-    /// `InvalidArgument`.
+    /// (`phase5_gate` case (ii)). Inside 64 it enforces the protobuf carrier budget (H1): a 48-deep list
+    /// converts, while 49 and 64 are refused as `NestingTooDeep`, as is 65. The production Status
+    /// mapping makes each refusal `InvalidArgument`.
     #[test]
     fn convert_row_rejects_over_deep_cells_as_invalid_argument() {
         fn nested(depth: usize) -> grax_core::ResultCell {
@@ -2107,21 +2107,26 @@ mod phase5_tests {
             grax_core::ResultCell::Value(value)
         }
 
-        let at_limit = [nested(grax_wire::MAX_NESTING_DEPTH)];
+        let at_budget = [nested(48)];
         assert!(
-            convert_row(&at_limit, &NoEntityNames, 1).is_ok(),
-            "a cell exactly MAX_NESTING_DEPTH deep converts"
+            convert_row(&at_budget, &NoEntityNames, 1).is_ok(),
+            "a 48-deep list fits the protobuf carrier budget"
         );
 
-        let over_limit = [nested(grax_wire::MAX_NESTING_DEPTH + 1)];
-        let error = convert_row(&over_limit, &NoEntityNames, 1)
-            .expect_err("a cell past MAX_NESTING_DEPTH is rejected");
-        assert_eq!(error, WireError::NestingTooDeep);
-        assert_eq!(
-            status_for(error.code(), "s3-converter-witness", None).code(),
-            Code::InvalidArgument,
-            "a converter nesting rejection is an InvalidArgument Status"
-        );
+        for depth in [
+            49,
+            grax_wire::MAX_NESTING_DEPTH,
+            grax_wire::MAX_NESTING_DEPTH + 1,
+        ] {
+            let error = convert_row(&[nested(depth)], &NoEntityNames, 1)
+                .expect_err("an over-budget cell is rejected");
+            assert_eq!(error, WireError::NestingTooDeep, "depth {depth}");
+            assert_eq!(
+                status_for(error.code(), "s3-converter-witness", None).code(),
+                Code::InvalidArgument,
+                "a converter nesting rejection is an InvalidArgument Status"
+            );
+        }
     }
 
     fn test_query_handle() -> WireQueryHandle {
@@ -2408,6 +2413,116 @@ mod phase5_tests {
             service.query_terminal_for_test(&handle),
             Some(QueryTerminalOutcome::disconnect())
         );
+    }
+
+    /// H_READ_WINNER_TEST (H1, owner decision 2026-12-10, typed reject): a read cell inside the logical
+    /// 64 but past the protobuf carrier budget. The single-row producer claims `Clean` and retires
+    /// before the adapter converts the row (the forced producer-first order); the conversion then fails
+    /// as `InvalidArgument` and `abort_with_error` loses under first-claim-wins. This pins the
+    /// owner-accepted disagreement: the registry keeps `Clean` while the client sees a non-OK Status
+    /// and no Clean terminal. It flips deliberately if the authority-backed remedy is chosen. The
+    /// at-budget leg records the agreeing pair.
+    #[tokio::test(flavor = "current_thread")]
+    async fn grpc_read_response_depth_rejection_retains_producer_clean() {
+        use std::pin::Pin;
+
+        use crate::query_registry::QueryEntryState;
+
+        fn nested_list(depth: usize) -> grax_core::Value {
+            (0..depth).fold(grax_core::Value::Int(1), |value, _| {
+                grax_core::Value::List(vec![value])
+            })
+        }
+        async fn next(stream: &mut RunStream) -> Option<Result<proto::RowBatch, Status>> {
+            std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+        }
+
+        let db = TemporaryDatabase::create("read-depth-winner");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        // Seeded through storage, so the request stays parameter-free and shallow.
+        {
+            let w = db.storage().begin_write().expect("begin seed write");
+            let v = w.intern_propkey("v").expect("intern propkey");
+            for (label, depth) in [("W49", 49), ("W48", 48)] {
+                let label = w.intern_label(label).expect("intern label");
+                let mut props = grax_core::PropMap::new();
+                props.insert(v, nested_list(depth));
+                w.create_node(vec![label], props).expect("create node");
+            }
+            w.commit().expect("commit seed");
+        }
+
+        for (seed, depth, over_budget) in [(61u8, 49usize, true), (62, 48, false)] {
+            let adapter = GrpcAdapter::new(Arc::clone(&service), GrpcConfig::default());
+            let wire_handle = WireQueryHandle::from_bytes([seed; 16]);
+            let handle = QueryHandle::from_wire(wire_handle.clone());
+            let mut stream = adapter
+                .run(Request::new(proto::RunRequest {
+                    format_version: WIRE_VERSION.0,
+                    statement: format!("MATCH (p:W{depth}) RETURN p.v AS v"),
+                    parameters: vec![],
+                    mode: proto::ExecutionMode::Read as i32,
+                    query_handle: Some(proto::wire_query_handle_to_proto(&wire_handle)),
+                    requested_deadline: None,
+                }))
+                .await
+                .expect("valid request returns a deferred stream")
+                .into_inner();
+
+            let header = next(&mut stream).await.expect("a header").expect("ok");
+            assert!(matches!(
+                header.body,
+                Some(proto::row_batch::Body::Header(_))
+            ));
+
+            // Producer first: wait until the registry records Clean and retains the entry before
+            // the adapter is polled for the row.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while service.query_terminal_for_test(&handle) != Some(QueryTerminalOutcome::Clean)
+                    || service.query_state_for_test(&handle) != QueryEntryState::Retained
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the single-row producer claims Clean and retires first");
+
+            if over_budget {
+                let status = next(&mut stream)
+                    .await
+                    .expect("a definitive failure")
+                    .expect_err("the over-budget row is a Status, never Rows");
+                assert_eq!(status.code(), Code::InvalidArgument);
+                assert!(next(&mut stream).await.is_none(), "no Clean wire terminal");
+            } else {
+                let rows = next(&mut stream).await.expect("rows").expect("ok");
+                assert!(matches!(rows.body, Some(proto::row_batch::Body::Rows(_))));
+                let terminal = next(&mut stream).await.expect("terminal").expect("ok");
+                let Some(proto::row_batch::Body::Terminal(terminal)) = terminal.body else {
+                    panic!("a terminal follows the rows");
+                };
+                assert!(matches!(
+                    terminal.body,
+                    Some(proto::terminal_envelope::Body::Clean(_))
+                ));
+                assert!(next(&mut stream).await.is_none());
+            }
+            assert_eq!(
+                service.query_terminal_for_test(&handle),
+                Some(QueryTerminalOutcome::Clean),
+                "the registry retains the producer's Clean (depth {depth})"
+            );
+            assert_eq!(
+                service.query_state_for_test(&handle),
+                QueryEntryState::Retained
+            );
+        }
     }
 
     /// A single-chunk test body yielding one owned `Bytes` frame, then EOF — lets a unit test observe

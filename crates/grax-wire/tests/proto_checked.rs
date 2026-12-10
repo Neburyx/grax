@@ -1,16 +1,17 @@
 //! Criterion 3 (division `plan/restore/stories/W4-division.md` W4-7): the checked and bounded
-//! response-direction helpers of `grax_wire::proto`, including the response side of the accepted
-//! U-44 gap (owner, 2026-12-07: "Keep 64, log for later") and the F4 committed-batch floor.
+//! response-direction helpers of `grax_wire::proto`, including the protobuf carrier depth budget
+//! that closes the response side of U-44 inside the kept logical 64 (H1) and the F4 committed-batch
+//! floor.
 
 use std::collections::BTreeMap;
 
 use grax_core::{DatabaseId, EdgeId, ErrorCode as CoreCode, NodeId};
 use grax_wire::proto::{self, row_batch};
 use grax_wire::{
-    WireCapabilityAdvertisement, WireCell, WireError, WireErrorCode, WireHealthResponse,
-    WireIndexJobState, WirePath, WirePlanArg, WirePlanDocument, WirePlanNode, WirePlanProfile,
-    WireQueryHandle, WireResponseBody, WireSchemaResponse, WireServiceState, WireStats,
-    WireVersion, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
+    WireCapabilityAdvertisement, WireCell, WireEdge, WireError, WireErrorCode, WireHealthResponse,
+    WireIndexJobState, WireNode, WirePath, WirePlanArg, WirePlanDocument, WirePlanNode,
+    WirePlanProfile, WireQueryHandle, WireResponseBody, WireSchemaResponse, WireServiceState,
+    WireStats, WireVersion, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
 };
 use proptest::prelude::*;
 use prost::Message;
@@ -67,18 +68,6 @@ fn plan_chain(depth: usize) -> WirePlanDocument {
     });
     WirePlanDocument {
         segments: vec![root],
-    }
-}
-
-fn rows_batch(cell: WireCell) -> proto::RowBatch {
-    proto::RowBatch {
-        format_version: WIRE_VERSION.0,
-        handle: None,
-        body: Some(row_batch::Body::Rows(proto::Rows {
-            rows: vec![proto::Row {
-                values: vec![proto::wire_cell_to_checked_value(&cell).expect("checked")],
-            }],
-        })),
     }
 }
 
@@ -144,38 +133,138 @@ fn checked_value_enforces_the_protobuf_size_cap() {
     );
 }
 
-/// Characterization of the accepted U-44 gap (owner, 2026-12-07: "Keep 64, log for later"): the
-/// checked converter enforces the spec's 64, so a cell past the protobuf decodable bound is
-/// accepted although no standard client can decode its `RowBatch`. Flips if the U-44 post-S
-/// follow-up sets a protobuf-specific bound.
+/// Both response carriers of a cell value, `Rows` and the terminal `WriteResult`.
+fn carriers(value: proto::Value) -> [proto::RowBatch; 2] {
+    let row = proto::Row {
+        values: vec![value],
+    };
+    [
+        row_batch::Body::Rows(proto::Rows {
+            rows: vec![row.clone()],
+        }),
+        row_batch::Body::WriteResult(proto::WriteResult {
+            columns: vec!["c".to_owned()],
+            rows: vec![row],
+            rows_returned: 1,
+        }),
+    ]
+    .map(|body| proto::RowBatch {
+        format_version: WIRE_VERSION.0,
+        handle: None,
+        body: Some(body),
+    })
+}
+
+/// An entity's property map is one map level, so `inner` map levels inside it make `inner + 1`.
+fn entity_cells(inner: usize) -> [WireCell; 2] {
+    let props = || BTreeMap::from([("p".to_owned(), nested_map(inner, WireCell::Int(1)))]);
+    [
+        WireCell::Node(WireNode {
+            db: DatabaseId(1),
+            id: NodeId(2),
+            labels: vec!["L".to_owned()],
+            props: props(),
+        }),
+        WireCell::Edge(WireEdge {
+            db: DatabaseId(1),
+            id: EdgeId(3),
+            ty: "T".to_owned(),
+            src: NodeId(2),
+            dst: NodeId(4),
+            props: props(),
+        }),
+    ]
+}
+
+/// A list/map chain: `lists` list levels around `maps` map levels around `leaf`, interleaved as two
+/// halves of each.
+fn mixed(lists: usize, maps: usize, leaf: WireCell) -> WireCell {
+    let (outer_lists, outer_maps) = (lists - lists / 2, maps - maps / 2);
+    nested_list(
+        outer_lists,
+        nested_map(
+            outer_maps,
+            nested_list(lists / 2, nested_map(maps / 2, leaf)),
+        ),
+    )
+}
+
+/// U-44 (H1): the checked converter enforces the protobuf carrier budget inside the logical 64. A
+/// list level costs 2 nested messages and a map or entity property level 3, so lists 48 and maps 32
+/// fit with either leaf kind and one level more does not. Every accepted value decodes with stock
+/// prost in both carriers; every refused value fails to decode there, so the budget is exact.
 #[test]
-fn checked_value_accepts_cells_past_the_decodable_bound() {
-    let decodable = [
+fn checked_value_enforces_protobuf_response_depth_budget() {
+    let path_leaf = WireCell::Path(WirePath {
+        db: DatabaseId(1),
+        nodes: vec![NodeId(1)],
+        edges: vec![],
+    });
+    let [node_at, edge_at] = entity_cells(PROTOBUF_DECODABLE_MAP_DEPTH - 1);
+    let accepted = [
         nested_list(PROTOBUF_DECODABLE_LIST_DEPTH, WireCell::Null),
+        nested_list(PROTOBUF_DECODABLE_LIST_DEPTH, WireCell::Int(1)),
+        nested_list(PROTOBUF_DECODABLE_LIST_DEPTH, path_leaf),
+        nested_list(PROTOBUF_DECODABLE_LIST_DEPTH, WireCell::List(vec![])),
         nested_map(PROTOBUF_DECODABLE_MAP_DEPTH, WireCell::Null),
+        nested_map(PROTOBUF_DECODABLE_MAP_DEPTH, WireCell::Int(1)),
+        node_at,
+        edge_at,
+        mixed(24, 16, WireCell::Null),
+        // 97 entries before the leaf: a scalar leaf fits (98) where a null leaf does not (99), so the
+        // budget is exact rather than a conservative 96-level wrapper rule.
+        mixed(23, 17, WireCell::Int(1)),
     ];
-    for cell in &decodable {
-        let bytes = rows_batch(cell.clone()).encode_to_vec();
-        assert!(proto::RowBatch::decode(bytes.as_slice()).is_ok());
+    for cell in &accepted {
+        let value = proto::wire_cell_to_checked_value(cell).expect("within the carrier budget");
+        assert_eq!(value, proto::wire_cell_to_value(cell));
+        for batch in carriers(value) {
+            let bytes = batch.encode_to_vec();
+            assert_eq!(proto::RowBatch::decode(bytes.as_slice()), Ok(batch));
+        }
     }
-    let past_the_bound = [
+
+    let [node_past, edge_past] = entity_cells(PROTOBUF_DECODABLE_MAP_DEPTH);
+    let refused = [
         nested_list(PROTOBUF_DECODABLE_LIST_DEPTH + 1, WireCell::Null),
+        nested_list(PROTOBUF_DECODABLE_LIST_DEPTH + 1, WireCell::Int(1)),
         nested_map(PROTOBUF_DECODABLE_MAP_DEPTH + 1, WireCell::Null),
-    ];
-    for cell in &past_the_bound {
-        assert!(proto::wire_cell_to_checked_value(cell).is_ok());
-        let bytes = rows_batch(cell.clone()).encode_to_vec();
-        assert!(
-            proto::RowBatch::decode(bytes.as_slice()).is_err(),
-            "the accepted gap: valid under 64, undecodable protobuf"
-        );
-    }
-    for cell in [
+        nested_map(PROTOBUF_DECODABLE_MAP_DEPTH + 1, WireCell::Int(1)),
+        node_past,
+        edge_past,
+        mixed(23, 17, WireCell::Null),
         nested_list(MAX_NESTING_DEPTH, WireCell::Null),
         nested_map(MAX_NESTING_DEPTH, WireCell::Null),
-    ] {
-        assert!(proto::wire_cell_to_checked_value(&cell).is_ok());
+    ];
+    for cell in &refused {
+        assert_eq!(cell.validate(), Ok(()), "within the logical 64");
+        assert_eq!(
+            proto::wire_cell_to_checked_value(cell),
+            Err(WireError::NestingTooDeep)
+        );
+        for batch in carriers(proto::wire_cell_to_value(cell)) {
+            let bytes = batch.encode_to_vec();
+            assert!(
+                proto::RowBatch::decode(bytes.as_slice()).is_err(),
+                "a refused cell is one stock prost cannot decode"
+            );
+        }
     }
+    assert_eq!(
+        WireError::NestingTooDeep.code(),
+        CoreCode::InvalidArgument,
+        "no new public code: the carrier refusal is the existing InvalidArgument"
+    );
+
+    // Depth before size: a cell over both budgets is the depth error.
+    let deep_and_big = nested_list(
+        PROTOBUF_DECODABLE_LIST_DEPTH + 2,
+        bytes_encoding_to(MAX_VALUE_BYTES + 1),
+    );
+    assert_eq!(
+        proto::wire_cell_to_checked_value(&deep_and_big),
+        Err(WireError::NestingTooDeep)
+    );
 }
 
 #[test]
@@ -347,6 +436,10 @@ fn checked_body_rejects_bad_cells_and_matches_unchecked_on_valid_input() {
                 nested_list(MAX_NESTING_DEPTH + 1, WireCell::Null),
                 WireError::NestingTooDeep,
             ),
+            (
+                nested_list(MAX_NESTING_DEPTH, WireCell::Null),
+                WireError::NestingTooDeep,
+            ),
             (bad_path(), WireError::InvalidEntity),
             (
                 bytes_encoding_to(MAX_VALUE_BYTES + 1),
@@ -362,7 +455,7 @@ fn checked_body_rejects_bad_cells_and_matches_unchecked_on_valid_input() {
         let valid = tabular(
             write,
             vec![
-                nested_list(MAX_NESTING_DEPTH, WireCell::Int(1)),
+                nested_list(PROTOBUF_DECODABLE_LIST_DEPTH, WireCell::Int(1)),
                 bytes_encoding_to(MAX_VALUE_BYTES),
             ],
         );

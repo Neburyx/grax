@@ -375,6 +375,20 @@ impl ServerReadBatch {
     }
 }
 
+/// Who records a plain streaming read's `Clean` terminal (H3, owner decision HC4).
+///
+/// `Producer` is every caller's default: `publish_terminal` claims `Clean` and retires the query
+/// before sending `Done`. Under `BufferedConsumer` (opted into only by the buffered JSON HTTP read
+/// path) the producer sends `Done` without claiming or retiring, and the consumer claims `Clean` or its
+/// response-encoding error once the complete response is (or cannot be) built, so the registry winner
+/// and the delivered response agree. Error terminals keep the producer claim under both policies.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ReadTerminalAuthority {
+    #[default]
+    Producer,
+    BufferedConsumer,
+}
+
 /// The single terminal outcome of a read, delivered over the per-query oneshot (**crate-private**).
 /// Sent AFTER the permit is released and the row channel is closed, so a consumer that observes it
 /// knows execution capacity is already reclaimed.
@@ -1014,6 +1028,7 @@ impl ServerReadExecutor {
             None,
             registration,
             handoff,
+            ReadTerminalAuthority::Producer,
         )
         .await
     }
@@ -1051,6 +1066,7 @@ impl ServerReadExecutor {
         deadline: Option<Deadline>,
         registration: WorkRegistration,
         handoff: WorkHandoff,
+        terminal_authority: ReadTerminalAuthority,
     ) -> Result<ServerReadHandle, ServerReadError> {
         self.execute_read_parsed_impl(
             src,
@@ -1061,6 +1077,7 @@ impl ServerReadExecutor {
             deadline,
             ReadRegistration::Held(registration),
             ReadSubmissionHandoff::Held(handoff),
+            terminal_authority,
         )
         .await
     }
@@ -1089,6 +1106,7 @@ impl ServerReadExecutor {
             deadline,
             ReadRegistration::UnregisteredHarness,
             ReadSubmissionHandoff::UnregisteredHarness,
+            ReadTerminalAuthority::Producer,
         )
         .await
     }
@@ -1112,6 +1130,7 @@ impl ServerReadExecutor {
         deadline: Option<Deadline>,
         registration: ReadRegistration,
         handoff: ReadSubmissionHandoff,
+        terminal_authority: ReadTerminalAuthority,
     ) -> Result<ServerReadHandle, ServerReadError> {
         // 2. ADMISSION (Slice 10b), BEFORE the execution permit: bound total in-flight + reserve memory.
         //    A rejected read acquires no execution permit, opens no snapshot, and fans the registration
@@ -1177,6 +1196,7 @@ impl ServerReadExecutor {
             cancel: task_cancel,
             slow_client_timeout: self.slow_client_timeout,
             request_id: owned_request_id,
+            terminal_authority,
             registration: producer_registration,
         };
         #[cfg(test)]
@@ -1244,6 +1264,8 @@ impl ServerReadExecutor {
                 cancel,
                 done: false,
                 cancel_on_drop: true,
+                terminal_authority,
+                owes_final_claim: false,
                 registration,
             }),
             // A batch before columns is impossible by the chunked-seam contract.
@@ -1256,8 +1278,17 @@ impl ServerReadExecutor {
             // class registered until the producer itself finishes.
             None => match terminal_rx.await {
                 Ok(Terminal::Err(e)) => Err(e),
-                // `Done` before any columns is impossible.
-                Ok(Terminal::Done) => Err(ServerReadError::Internal),
+                // `Done` before any columns is impossible. A buffered-consumer producer left the
+                // claim to this (never-built) consumer, so settle it before reporting `Internal`.
+                Ok(Terminal::Done) => {
+                    if terminal_authority == ReadTerminalAuthority::BufferedConsumer {
+                        registration.claim_terminal(QueryTerminalOutcome::Error(
+                            ServerReadError::Internal.code(),
+                        ));
+                        registration.retire_query();
+                    }
+                    Err(ServerReadError::Internal)
+                }
                 // The terminal sender dropped without sending — a broken invariant.
                 Err(_) => Err(ServerReadError::Internal),
             },
@@ -1741,6 +1772,8 @@ struct StreamingReadUnwindOwner {
     /// event (and any sanitized panic event) it emits carries the request's raw `request_id`. `None`
     /// when no id was supplied (the direct single-lane entry point); borrowed at the leaf.
     request_id: Option<Arc<str>>,
+    /// Whether this producer or the consumer records a `Done` read's terminal (H3).
+    terminal_authority: ReadTerminalAuthority,
     /// MUST remain the physically last field: no production field may ever be added after it. Rust's
     /// generated field drop must release every other producer-owned resource before this Reader
     /// registration share on every return and unwind.
@@ -1769,6 +1802,23 @@ impl StreamingReadUnwindOwner {
     }
 
     fn publish_terminal(&mut self, terminal: Terminal) {
+        if self.terminal_authority == ReadTerminalAuthority::BufferedConsumer
+            && matches!(terminal, Terminal::Done)
+        {
+            // The consumer owns the claim and retirement once `Done` is delivered. A failed send
+            // means it is already gone (it recorded its own disconnect or a prior winner), so the
+            // undeliverable completion is settled here instead.
+            let delivered = self
+                .terminal_tx
+                .take()
+                .is_some_and(|terminal_tx| terminal_tx.send(Terminal::Done).is_ok());
+            if !delivered {
+                self.registration
+                    .claim_terminal(QueryTerminalOutcome::disconnect());
+                self.registration.retire_query();
+            }
+            return;
+        }
         let outcome = match &terminal {
             Terminal::Done => QueryTerminalOutcome::Clean,
             Terminal::Err(error) => QueryTerminalOutcome::Error(error.code()),
@@ -2718,6 +2768,11 @@ pub struct ServerReadHandle {
     /// False once a deadline observer has handled cancellation explicitly. This prevents the handle's
     /// later drop from signalling after a lost or closed cause claim.
     cancel_on_drop: bool,
+    /// Whether the consumer records this read's `Done` terminal (H3).
+    terminal_authority: ReadTerminalAuthority,
+    /// Set when a `BufferedConsumer` handle observes `Done`: the final claim and retirement are this
+    /// handle's to make, through [`ServerReadHandle::finalize_buffered`] or its `Drop`.
+    owes_final_claim: bool,
     /// This handle's Reader registration share (Phase 5 Slice 20.2 S3f3, §4.5): held purely for its
     /// `Drop`, through `finish()` and beyond. Deliberately NOT cleared by `finish()` — a retained
     /// completed handle stays a live registration owner (D9).
@@ -2810,7 +2865,10 @@ impl ServerReadHandle {
                 // Reached only once the await RESOLVED (a cancelled await never gets here).
                 self.finish();
                 match outcome {
-                    Some(Ok(Terminal::Done)) => Ok(None),
+                    Some(Ok(Terminal::Done)) => {
+                        self.observe_done();
+                        Ok(None)
+                    }
                     Some(Ok(Terminal::Err(e))) => Err(e),
                     // The terminal sender dropped without sending — never a silent Ok(None).
                     Some(Err(_)) => Err(ServerReadError::Internal),
@@ -2858,7 +2916,10 @@ impl ServerReadHandle {
                 // Reached only after the retained terminal resolved (or was already consumed).
                 self.finish();
                 Poll::Ready(match outcome {
-                    Some(Ok(Terminal::Done)) => Ok(None),
+                    Some(Ok(Terminal::Done)) => {
+                        self.observe_done();
+                        Ok(None)
+                    }
                     Some(Ok(Terminal::Err(e))) => Err(e),
                     Some(Err(_)) => Err(ServerReadError::Internal),
                     None => Ok(None),
@@ -2877,6 +2938,27 @@ impl ServerReadHandle {
         self.terminal = None;
         self.lease = None;
     }
+
+    fn observe_done(&mut self) {
+        if self.terminal_authority == ReadTerminalAuthority::BufferedConsumer {
+            self.owes_final_claim = true;
+        }
+    }
+
+    /// H3: record the buffered consumer's final outcome (`Clean` once the complete response fits, or
+    /// its encoding error) after `Done`, then retire the query. A prior winner is preserved
+    /// (first-claim-wins). Returns the registry winner, which the caller projects.
+    pub(crate) fn finalize_buffered(
+        &mut self,
+        outcome: QueryTerminalOutcome,
+    ) -> Option<QueryTerminalOutcome> {
+        self.cancel_on_drop = false;
+        if std::mem::take(&mut self.owes_final_claim) {
+            self.registration.claim_terminal(outcome);
+            self.registration.retire_query();
+        }
+        self.terminal_outcome()
+    }
 }
 
 impl Drop for ServerReadHandle {
@@ -2885,6 +2967,22 @@ impl Drop for ServerReadHandle {
         // other terminal won emits no signal, preserving that winner.
         if self.cancel_on_drop {
             self.registration.cancel_for_disconnect(&self.cancel);
+        }
+        if self.terminal_authority == ReadTerminalAuthority::BufferedConsumer {
+            // `close` then `try_recv` decides the owner of a buffered `Done` race-free: a send that
+            // completed first is returned here (this handle settles it), and a later send fails (the
+            // producer settles it).
+            if let Some(terminal_rx) = self.terminal.as_mut() {
+                terminal_rx.close();
+                if matches!(terminal_rx.try_recv(), Ok(Terminal::Done)) {
+                    self.owes_final_claim = true;
+                }
+            }
+            if self.owes_final_claim {
+                self.registration
+                    .claim_terminal(QueryTerminalOutcome::disconnect());
+                self.registration.retire_query();
+            }
         }
     }
 }

@@ -453,9 +453,10 @@ fn cap_or_overflow(
 /// Convert one engine result row into a protobuf `Row` — each cell resolved through the batch's
 /// snapshot-faithful entity-name resolver into a canonical [`grax_wire::WireCell`] and then, via the
 /// RESPONSE-side per-cell-validated [`proto::wire_cell_to_checked_value`], the native `proto::Value`
-/// (ADR-047/039, A13/D9). Every emitted cell is validated exactly like the HTTP path — nesting/path/
-/// structure plus the protobuf `MAX_VALUE_BYTES` ceiling — so a single over-limit read cell is a typed
-/// [`WireError`] (mapped to a `ResponseBufferOverflow`/`InvalidArgument` Status by the caller), never a
+/// (ADR-047/039, A13/D9). Every emitted cell is validated like the HTTP path — nesting/path/structure
+/// plus the protobuf `MAX_VALUE_BYTES` ceiling — and also against the protobuf carrier depth budget
+/// (H1), so a single over-limit read cell is a typed [`WireError`] (mapped to a
+/// `ResponseBufferOverflow`/`InvalidArgument` Status by the caller), never a
 /// clean/partial stream, EVEN when the whole-message cap is larger than `MAX_VALUE_BYTES`. A missing
 /// entity name is likewise a typed [`WireError`].
 fn convert_row(
@@ -1698,11 +1699,31 @@ fn rpc_name_from_path(path: &str) -> &'static str {
     }
 }
 
+/// prost's description of its recursion-limit decode failure. prost 0.14.6 keeps the error kind
+/// crate-private, so this text (with static message and field names only, never client bytes) is the
+/// one public signal; the tripwire `prost_recursion_failure_carries_the_request_depth_marker` pins it.
+const PROST_RECURSION_LIMIT_TEXT: &str = "recursion limit reached";
+
+/// Whether the inner server's response is the codec's recursion-limit failure on a Run request (H2,
+/// HC3): a request past the decoder's recursion budget that never reached the handler, in practice an
+/// over-deep parameter (nested unknown groups also qualify). All four must hold: the RPC is Run (the
+/// only request whose schema recurses), no handler attached `x-request-id`, the trailers-only head is
+/// `Internal`, and its message carries [`PROST_RECURSION_LIMIT_TEXT`]. Anything else, including any
+/// other decode failure, is left to [`correlate_response`] unchanged.
+fn is_request_depth_rejection(rpc: &str, response: &http::Response<tonic::body::Body>) -> bool {
+    rpc == "Run"
+        && !response.headers().contains_key(&REQUEST_ID_HEADER)
+        && Status::from_header_map(response.headers()).is_some_and(|status| {
+            status.code() == Code::Internal && status.message().contains(PROST_RECURSION_LIMIT_TEXT)
+        })
+}
+
 /// Correlate the inner server's response (Phase 5 Slice 19.3, D12). If the response head already carries
 /// `x-request-id`, the request REACHED a handler — the adapter owns correlation and emitted the single
 /// access event, so this is a no-op. Otherwise a codec-level/malformed request never reached a handler:
 /// inject the server-owned id into the response head AND emit exactly one sanitized `grax_server::access`
 /// event (the gRPC status read from the trailers-only error head; no statement/parameter values, ADR-038).
+/// A Run request-depth failure never gets here: [`GrpcService`] remaps it first.
 fn correlate_response(
     mut response: http::Response<tonic::body::Body>,
     request_id: &str,
@@ -1732,8 +1753,10 @@ fn correlate_response(
 /// returns a rich `RequestTooLarge` Status WITHOUT polling any further frame, so an over-cap body is
 /// never materialized and a later `Pending`/error frame is never observed; the peeked bytes are
 /// REPLAYED to the codec ahead of the streamed remainder (whose actual size is bounded by tonic's own
-/// max-decoding-message-size, defense in depth); (3) attaches the id to the initial response metadata
-/// even on codec-level failures and logs exactly one sanitized access event for a request that never
+/// max-decoding-message-size, defense in depth); (3) answers a Run request past the stock prost decode
+/// recursion budget with a typed, correlated `InvalidArgument`, logged once
+/// ([`is_request_depth_rejection`], H2); (4) attaches the id to the initial response metadata even on
+/// other codec-level failures and logs exactly one sanitized access event for a request that never
 /// reached a handler ([`correlate_response`]). It owns no executor/lane/scheduler/governor/runtime
 /// (D13) — only this thin protocol framing.
 #[derive(Clone)]
@@ -1832,7 +1855,21 @@ where
                 Err(never) => match never {},
             };
 
-            // (3) Correlate the response; a handler-reached request already logged its own event.
+            // (3) A Run parameter past the request decode budget (H2): typed, correlated, logged once.
+            if is_request_depth_rejection(rpc, &response) {
+                let status = status_for(ErrorCode::InvalidArgument, &request_id, None);
+                emit_access_event(
+                    &request_id,
+                    rpc,
+                    "none",
+                    status.code(),
+                    Some(ErrorCode::InvalidArgument),
+                    start,
+                );
+                return Ok(status.into_http());
+            }
+
+            // (4) Correlate the response; a handler-reached request already logged its own event.
             Ok(correlate_response(response, &request_id, rpc, start))
         })
     }
@@ -2127,6 +2164,37 @@ mod phase5_tests {
                 "a converter nesting rejection is an InvalidArgument Status"
             );
         }
+    }
+
+    /// Tripwire for [`PROST_RECURSION_LIMIT_TEXT`] (H2): a `RunRequest` whose null-leaf list parameter is
+    /// 49 deep exceeds stock prost's recursion limit and its decode error carries the marker, while 48
+    /// decodes. If a prost upgrade changes the text, this fails before the live remap silently stops.
+    #[test]
+    fn prost_recursion_failure_carries_the_request_depth_marker() {
+        fn request(depth: usize) -> Vec<u8> {
+            let cell = (0..depth).fold(grax_wire::WireCell::Null, |cell, _| {
+                grax_wire::WireCell::List(vec![cell])
+            });
+            prost::Message::encode_to_vec(&proto::RunRequest {
+                format_version: WIRE_VERSION.0,
+                statement: "RETURN 1 AS n".to_owned(),
+                parameters: vec![proto::Parameter {
+                    name: "p".to_owned(),
+                    value: Some(proto::wire_cell_to_value(&cell)),
+                }],
+                mode: proto::ExecutionMode::Read as i32,
+                query_handle: None,
+                requested_deadline: None,
+            })
+        }
+
+        assert!(<proto::RunRequest as prost::Message>::decode(request(48).as_slice()).is_ok());
+        let error = <proto::RunRequest as prost::Message>::decode(request(49).as_slice())
+            .expect_err("49 null-leaf list levels exceed the decode budget");
+        assert!(
+            error.to_string().contains(PROST_RECURSION_LIMIT_TEXT),
+            "{error}"
+        );
     }
 
     fn test_query_handle() -> WireQueryHandle {

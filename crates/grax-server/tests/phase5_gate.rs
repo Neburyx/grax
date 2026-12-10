@@ -7868,6 +7868,217 @@ mod phase5_gate {
         drop(svc);
     }
 
+    /// H_REQUEST_DEPTH_TEST (H2, HC3; owner decision 2026-12-10: `InvalidArgument`). A Run parameter
+    /// past the stock prost request decode budget (null-leaf list 49, map 33, list 64) never reaches
+    /// the handler; the production `GrpcService` answers with a trailers-only, typed, correlated
+    /// `InvalidArgument` logged once, with no admission, registration or mutation. At budget (list 48,
+    /// map 32) the request reaches the handler and a shallow response succeeds. The decoder budget is
+    /// not the logical 64, and an unrelated decode failure stays an untyped `Internal`.
+    #[tokio::test]
+    async fn grpc_run_request_parameter_depth_boundaries() {
+        use grax_wire::proto::{self, row_batch::Body};
+        use support::grpc;
+
+        fn null_list(depth: usize) -> WireCell {
+            (0..depth).fold(WireCell::Null, |cell, _| WireCell::List(vec![cell]))
+        }
+        fn null_map(depth: usize) -> WireCell {
+            (0..depth).fold(WireCell::Null, |cell, _| {
+                WireCell::Map(BTreeMap::from([("k".to_owned(), cell)]))
+            })
+        }
+        fn run(statement: &str, mode: proto::ExecutionMode, cell: &WireCell) -> proto::RunRequest {
+            proto::RunRequest {
+                parameters: vec![proto::Parameter {
+                    name: "p".to_owned(),
+                    value: Some(proto::wire_cell_to_value(cell)),
+                }],
+                ..grpc_run_request(statement, mode)
+            }
+        }
+        fn access_events(
+            capture: &std::sync::Arc<std::sync::Mutex<Vec<support::CapturedEvent>>>,
+            id: &str,
+        ) -> Vec<support::CapturedEvent> {
+            capture
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.target == support::TARGET_ACCESS && e.field("request_id") == Some(id))
+                .cloned()
+                .collect()
+        }
+        // Accepted: Header, one `false` row, Clean, under a real OK trailer.
+        fn assert_accepted(out: &grpc::GrpcOutcome, label: &str) {
+            assert_eq!(
+                (out.status, out.status_source),
+                (tonic::Code::Ok, grpc::StatusSource::Trailers),
+                "{label}: {:?}",
+                out.grpc_message
+            );
+            let batches = out.decode_all::<proto::RowBatch>();
+            assert_eq!(batches.len(), 3, "{label}: Header, Rows, terminal");
+            assert!(matches!(batches[0].body, Some(Body::Header(_))), "{label}");
+            let Some(Body::Rows(rows)) = &batches[1].body else {
+                panic!("{label}: rows follow the Header");
+            };
+            assert_eq!(
+                rows.rows[0].values[0].kind,
+                Some(proto::value::Kind::BoolValue(false)),
+                "{label}: the shallow response"
+            );
+            let Some(Body::Terminal(terminal)) = &batches[2].body else {
+                panic!("{label}: a terminal ends the stream");
+            };
+            assert!(
+                matches!(
+                    terminal.body,
+                    Some(proto::terminal_envelope::Body::Clean(_))
+                ),
+                "{label}"
+            );
+        }
+
+        let capture = support::install_capture();
+        let path = tmp_path("grpc-request-depth-boundaries");
+        let _g = TempPath(path.clone());
+        let db =
+            TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+        let svc = ExecutionService::start(db.clone(), ServerConfig::default()).expect("start");
+        let adapter = || GrpcAdapter::new(svc.clone(), GrpcConfig::default());
+        const SHALLOW: &str = "RETURN $p IS NULL AS absent";
+
+        for (label, cell) in [("list 48", null_list(48)), ("map 32", null_map(32))] {
+            let out = grpc::call_message(
+                adapter(),
+                "Run",
+                &run(SHALLOW, proto::ExecutionMode::Read, &cell),
+            )
+            .await;
+            assert_accepted(&out, label);
+        }
+
+        let baseline_nodes = db.storage().node_count().unwrap();
+        let rejected = [
+            ("list 49", null_list(49), proto::ExecutionMode::Read),
+            ("map 33", null_map(33), proto::ExecutionMode::Read),
+            (
+                "list 64",
+                null_list(MAX_NESTING_DEPTH),
+                proto::ExecutionMode::Read,
+            ),
+            ("write list 49", null_list(49), proto::ExecutionMode::Write),
+        ];
+        let mut rejected_handle = None;
+        for (label, cell, mode) in rejected {
+            let statement = if mode == proto::ExecutionMode::Write {
+                "CREATE (:H2DepthMarker) RETURN $p IS NULL AS absent"
+            } else {
+                SHALLOW
+            };
+            let request = run(statement, mode, &cell);
+            // The decoder budget, not the logical 64: the cell is valid and the handler's own
+            // parameter conversion would accept the very request.
+            assert_eq!(cell.validate(), Ok(()), "{label}");
+            assert!(proto::run_request_params(&request).is_ok(), "{label}");
+            assert!(
+                proto::message_encoded_len(&request) < 4096,
+                "{label}: far below every byte cap"
+            );
+
+            let out = grpc::call_message(adapter(), "Run", &request).await;
+            assert_eq!(
+                (out.status, out.status_source),
+                (tonic::Code::InvalidArgument, grpc::StatusSource::Headers),
+                "{label}: a trailers-only typed rejection: {:?}",
+                out.grpc_message
+            );
+            assert!(out.messages.is_empty(), "{label}: no message at all");
+            assert_eq!(
+                out.grpc_message.as_deref(),
+                Some(ErrorCode::InvalidArgument.public_message()),
+                "{label}: the sanitized public message, no prost text"
+            );
+            let detail = <proto::ErrorDetail as prost::Message>::decode(
+                out.details.clone().expect("a versioned ErrorDetail"),
+            )
+            .expect("decode ErrorDetail");
+            assert_eq!(
+                detail,
+                proto::ErrorDetail {
+                    format_version: WIRE_VERSION.0,
+                    code: proto::ErrorCode::InvalidArgument as i32,
+                    message: ErrorCode::InvalidArgument.public_message().to_owned(),
+                    partial_plan: None,
+                },
+                "{label}"
+            );
+            let id = out.request_id.clone().expect("correlated");
+            let events = access_events(&capture, &id);
+            assert_eq!(events.len(), 1, "{label}: logged exactly once");
+            assert_eq!(
+                events[0].field("status"),
+                Some((tonic::Code::InvalidArgument as i32).to_string().as_str()),
+                "{label}"
+            );
+            assert_eq!(
+                events[0].field("code"),
+                Some("Some(InvalidArgument)"),
+                "{label}"
+            );
+            rejected_handle = Some(request.query_handle.clone());
+        }
+
+        // No admission, registration or mutation: nothing ran, and the last rejected call's query
+        // handle is still free for an accepted request.
+        assert_eq!(db.storage().node_count().unwrap(), baseline_nodes);
+        assert_eq!(
+            (
+                svc.active_reads(),
+                svc.active_writes(),
+                svc.read_queue_depth()
+            ),
+            (0, 0, 0)
+        );
+        let reuse = proto::RunRequest {
+            query_handle: rejected_handle.expect("a rejected handle"),
+            ..run(SHALLOW, proto::ExecutionMode::Read, &null_list(1))
+        };
+        assert_accepted(
+            &grpc::call_message(adapter(), "Run", &reuse).await,
+            "handle reuse",
+        );
+
+        // Control: an unrelated decode failure (a truncated `parameters` field) stays untyped.
+        let out = grpc::call(adapter(), "Run", grpc::frame(&[0x1a, 0x05, 0x01]))
+            .await
+            .finish()
+            .await;
+        assert_eq!(
+            (out.status, out.status_source),
+            (tonic::Code::Internal, grpc::StatusSource::Headers),
+            "{:?}",
+            out.grpc_message
+        );
+        let message = out.grpc_message.as_deref().unwrap_or_default();
+        assert_ne!(message, ErrorCode::InvalidArgument.public_message());
+        assert!(
+            !message.contains("recursion limit reached"),
+            "only the marker separates this from the depth legs"
+        );
+        assert!(
+            out.details.as_ref().is_none_or(|details| {
+                <proto::ErrorDetail as prost::Message>::decode(details.clone()).is_err()
+            }),
+            "no Grax ErrorDetail on an unrelated decode failure"
+        );
+        let id = out.request_id.clone().expect("correlated");
+        let events = access_events(&capture, &id);
+        assert_eq!(events.len(), 1, "logged exactly once");
+        assert_eq!(events[0].field("code"), Some("None"));
+        drop(svc);
+    }
+
     /// A streaming request body that yields ONE 5-byte gRPC envelope frame, then RECORDS (and errors) on
     /// ANY further poll — so the preflight test can prove the over-cap envelope is rejected after ONLY the
     /// 5 bytes, without the later frame ever being polled. Deliberately NOT a `Full<Bytes>` (which delivers

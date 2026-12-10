@@ -1,7 +1,9 @@
 //! Criterion 2b (division `plan/restore/stories/W4-division.md` W4-4): the protobuf value
 //! conversions under spec :642-679, both `run_request_params` constraints, and the U-44
 //! characterization. U-44 is decided by the owner (2026-12-07, "Keep 64, log for later"): depth 64
-//! is enforced in both directions, and the decodable-depth tests below pin the accepted gap.
+//! is enforced in both directions, and the decodable-depth tests below characterize the raw codec
+//! gap. The checked response converter refuses cells past it (H1), and a gRPC Run request past it
+//! gets a typed `InvalidArgument` at the decode boundary (H2).
 
 use std::collections::BTreeMap;
 
@@ -22,7 +24,8 @@ const SPEC: &str = include_str!("../../../spec/wire-format.md");
 const PROTOBUF_DECODABLE_LIST_DEPTH: usize = 48;
 const PROTOBUF_DECODABLE_MAP_DEPTH: usize = 32;
 /// The same bounds for a `Parameter` value inside a `RunRequest` (one message level shallower,
-/// which does not reach the next cell level).
+/// which does not reach the next cell level). Past them the server's gRPC Run ingress answers
+/// `InvalidArgument` (H2).
 const RUN_REQUEST_DECODABLE_LIST_DEPTH: usize = 48;
 const RUN_REQUEST_DECODABLE_MAP_DEPTH: usize = 32;
 // The row batch is never the looser context, so its bounds are the carve-out.
@@ -738,9 +741,9 @@ fn protobuf_decodable_depth_is_measured() {
     );
 }
 
-/// The accepted U-44 gap: a spec-valid cell one level past the decodable bound is valid JSON,
-/// converts to protobuf both ways in memory, and still cannot be decoded from a `RowBatch`. This
-/// test flips if the U-44 post-S follow-up sets a lower protobuf bound.
+/// The raw U-44 codec gap: a spec-valid cell one level past the decodable bound is valid JSON,
+/// converts to protobuf both ways in memory (unchecked), and still cannot be decoded from a
+/// `RowBatch`. It stays characterization: the checked response converter refuses such a cell (H1).
 #[test]
 fn cells_past_the_decodable_bound_are_valid_json_but_undecodable_protobuf() {
     for cell in [

@@ -672,11 +672,35 @@ mod phase5_gate {
         let error = decode_error(&body);
         assert_eq!(error.message, ErrorCode::RequestTooLarge.public_message());
 
-        let too_deep = format!(
+        // S4 (U-26): every over-limit body carries a valid v2 handle, so decode precedence (handle
+        // before params) no longer masks the limit. The sanitized 400 cannot tell the branches apart,
+        // so each body is also run through the same public `decode_request` the handler applies to
+        // the collected bytes before anything else.
+        let handle_less_too_deep = format!(
             r#"{{"statement":"RETURN $p","params":{{"p":{}0{}}},"mode":"read","framing":"json","format_version":{}}}"#,
             "[".repeat(MAX_NESTING_DEPTH + 1),
             "]".repeat(MAX_NESTING_DEPTH + 1),
             WIRE_VERSION.0
+        );
+        assert_eq!(
+            grax_wire::decode_request(handle_less_too_deep.as_bytes()),
+            Err(WireError::InvalidQueryHandle),
+            "without a handle the depth limit is never reached"
+        );
+        assert_eq!(
+            WireError::InvalidQueryHandle.code(),
+            ErrorCode::InvalidArgument
+        );
+
+        let nested = |depth: usize| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(grax_wire::decode_request(
+            limit_body(&next_query_handle(), &nested(MAX_NESTING_DEPTH)).as_bytes()
+        )
+        .is_ok());
+        let too_deep = limit_body(&next_query_handle(), &nested(MAX_NESTING_DEPTH + 1));
+        assert_eq!(
+            grax_wire::decode_request(too_deep.as_bytes()),
+            Err(WireError::NestingTooDeep)
         );
         let (status, body) = post_raw(app.clone(), too_deep).await;
         assert_eq!(WireError::NestingTooDeep.code(), ErrorCode::InvalidArgument);
@@ -687,12 +711,18 @@ mod phase5_gate {
             ErrorCode::InvalidArgument.public_message()
         );
 
-        let oversized_value = format!(
-            r#"{{"statement":"RETURN $p","params":{{"p":"{}"}},"mode":"read","framing":"json","format_version":{}}}"#,
-            "x".repeat(MAX_VALUE_BYTES + 1),
-            WIRE_VERSION.0
-        );
+        // The raw span includes the quotes, so `MAX_VALUE_BYTES - 2` characters is exactly at the cap.
+        let string_param = |len: usize| format!("\"{}\"", "x".repeat(len));
+        assert!(grax_wire::decode_request(
+            limit_body(&next_query_handle(), &string_param(MAX_VALUE_BYTES - 2)).as_bytes()
+        )
+        .is_ok());
+        let oversized_value = limit_body(&next_query_handle(), &string_param(MAX_VALUE_BYTES + 1));
         assert!(oversized_value.len() < MAX_REQUEST_BYTES);
+        assert_eq!(
+            grax_wire::decode_request(oversized_value.as_bytes()),
+            Err(WireError::ValueTooLarge)
+        );
         let (status, body) = post_raw(app.clone(), oversized_value).await;
         assert_eq!(WireError::ValueTooLarge.code(), ErrorCode::InvalidArgument);
         assert_eq!(status, http_status_for(ErrorCode::InvalidArgument));
@@ -701,6 +731,22 @@ mod phase5_gate {
             decode_error(&body).message,
             ErrorCode::InvalidArgument.public_message()
         );
+
+        // Control: the same template with an in-limit value is admitted and executed.
+        let control_handle = next_query_handle();
+        let (status, body) = post_raw(app.clone(), limit_body(&control_handle, "[[0]]")).await;
+        assert_eq!(status, StatusCode::OK);
+        let control = decode_response(&body);
+        assert_eq!(control.handle, Some(control_handle));
+        match control.body {
+            WireResponseBody::Rows { rows, .. } => assert_eq!(
+                rows,
+                vec![vec![WireCell::List(vec![WireCell::List(vec![
+                    WireCell::Int(0)
+                ])])]]
+            ),
+            other => panic!("control must execute and return rows, got {other:?}"),
+        }
 
         let mut params = BTreeMap::new();
         params.insert("p".to_owned(), WireCell::Str("x".repeat(512)));
@@ -719,6 +765,16 @@ mod phase5_gate {
         );
 
         drop(svc);
+    }
+
+    /// S4 (U-26): a raw `/query` body that differs from its siblings only in `query_handle` and the
+    /// JSON text of parameter `p`.
+    fn limit_body(handle: &grax_wire::WireQueryHandle, param: &str) -> String {
+        format!(
+            r#"{{"query_handle":"{}","statement":"RETURN $p AS value","params":{{"p":{param}}},"mode":"read","framing":"json","format_version":{}}}"#,
+            handle.as_str(),
+            WIRE_VERSION.0
+        )
     }
 
     /// Decode a response body as a `WireErrorResponse`, panicking with the raw bytes on failure.

@@ -4242,6 +4242,111 @@ mod phase5_tests {
         .expect("encoding-failure request releases its read claim");
     }
 
+    /// S4 (U-42): a buffered JSON read whose prefix and row fit `max_response_bytes` but whose
+    /// suffix (`],"stats":{..}}}`, written only by `BufferedRowsWriter::finish`) does not. The client
+    /// gets the flat 500 `ResponseBufferOverflow` with zero rows, and the read and its registry entry
+    /// are reclaimed.
+    ///
+    /// The registry winner is `Clean`, which disagrees with the client: the producer's
+    /// `publish_terminal` claims `Clean` and retires before sending `Done`, the consumer reaches
+    /// `finish()` only after that, and the drop-time disconnect claim loses under first-claim-wins.
+    /// An added `abort_with_error` at the `finish()` site would lose the same way. The arbitration
+    /// change is carried to the post-S server follow-up (owner decision OS-4), which is expected to
+    /// flip this pin.
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_http_rows_suffix_overflow() {
+        const SUFFIX: &str = r#"],"stats":{"rows_returned":1}}}"#;
+        let db = TemporaryDatabase::create("rows-suffix-overflow");
+        let service =
+            ExecutionService::start(db.clone(), ServerConfig::default()).expect("start service");
+        let request = |seed: u8| {
+            let mut params = BTreeMap::new();
+            params.insert("p".to_owned(), grax_wire::WireCell::Str("x".repeat(200)));
+            let request = WireRequest {
+                query_handle: WireQueryHandle::from_bytes([seed; 16]),
+                requested_deadline: None,
+                statement: "RETURN $p AS value".to_owned(),
+                params,
+                mode: WireExecutionMode::Read,
+                framing: WireFramingPreference::Json,
+                format_version: WIRE_VERSION,
+            };
+            json_post("/query", to_json(&request).expect("encode read"))
+        };
+
+        let calibration = router(Arc::clone(&service), 1_000_000)
+            .oneshot(request(231))
+            .await
+            .expect("calibration response");
+        assert_eq!(calibration.status(), StatusCode::OK);
+        let calibration = response_bytes(calibration).await;
+        let text = std::str::from_utf8(&calibration).expect("UTF-8 body");
+        assert!(text.ends_with(SUFFIX), "{text}");
+        match grax_wire::decode_response(&calibration)
+            .expect("rows response")
+            .body
+        {
+            WireResponseBody::Rows { rows, .. } => assert_eq!(rows.len(), 1),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        let full = calibration.len();
+        let prefix_and_row = full - SUFFIX.len();
+        assert!(prefix_and_row >= MIN_RESPONSE_BYTES);
+
+        let exact = router(Arc::clone(&service), full)
+            .oneshot(request(232))
+            .await
+            .expect("exact-fit response");
+        assert_eq!(exact.status(), StatusCode::OK);
+        assert_eq!(response_bytes(exact).await.len(), full);
+
+        for (seed, cap) in [(233, full - 1), (234, prefix_and_row)] {
+            let handle = QueryHandle::from_wire(WireQueryHandle::from_bytes([seed; 16]));
+            let response = router(Arc::clone(&service), cap)
+                .oneshot(request(seed))
+                .await
+                .expect("overflow response");
+            assert_eq!(
+                response.status(),
+                http_status_for(ErrorCode::ResponseBufferOverflow),
+                "cap {cap}"
+            );
+            let body = response_bytes(response).await;
+            assert!(
+                grax_wire::decode_response(&body).is_err(),
+                "no rows envelope is delivered"
+            );
+            let error: WireErrorResponse =
+                from_json(std::str::from_utf8(&body).expect("UTF-8 error")).expect("flat error");
+            assert_eq!(error.code, WireErrorCode::ResponseBufferOverflow);
+            assert_eq!(
+                error.message,
+                ErrorCode::ResponseBufferOverflow.public_message()
+            );
+            assert_eq!(
+                service.query_terminal_for_test(&handle),
+                Some(QueryTerminalOutcome::Clean),
+                "cap {cap}"
+            );
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if service.active_reads() == 0
+                        && service.read_queue_depth() == 0
+                        && service.query_state_for_test(&handle)
+                            == crate::query_registry::QueryEntryState::Retained
+                        && service.query_registry_counts_for_test().0 == 0
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("suffix-overflow read releases its claim and retires its entry");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn administrative_termination_is_internal_and_uses_cancelled_execution_error() {
         let db = TemporaryDatabase::create("administrative-termination");

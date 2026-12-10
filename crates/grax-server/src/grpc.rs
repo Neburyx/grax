@@ -2077,6 +2077,53 @@ pub(crate) async fn spawn_grpc_listener(
 mod phase5_tests {
     use super::*;
 
+    /// Value-only cells never consult entity names, so every lookup is an error.
+    struct NoEntityNames;
+
+    impl EntityNameResolver for NoEntityNames {
+        fn label(&self, _: grax_core::LabelId) -> Result<&str, WireError> {
+            Err(WireError::InvalidEnvelope)
+        }
+        fn reltype(&self, _: grax_core::RelTypeId) -> Result<&str, WireError> {
+            Err(WireError::InvalidEnvelope)
+        }
+        fn propkey(&self, _: grax_core::PropKeyId) -> Result<&str, WireError> {
+            Err(WireError::InvalidEnvelope)
+        }
+    }
+
+    /// The response converter's own nesting check, which the live read path no longer reaches past 64
+    /// because the execution result-nesting cap (`max_result_nesting_depth`) stops such a read first
+    /// (`phase5_gate` case (ii)). `convert_row` accepts a 64-deep cell, so the two limits agree, and
+    /// rejects a 65-deep one as `NestingTooDeep`, which the production Status mapping makes
+    /// `InvalidArgument`.
+    #[test]
+    fn convert_row_rejects_over_deep_cells_as_invalid_argument() {
+        fn nested(depth: usize) -> grax_core::ResultCell {
+            let mut value = grax_core::Value::Int(1);
+            for _ in 0..depth {
+                value = grax_core::Value::List(vec![value]);
+            }
+            grax_core::ResultCell::Value(value)
+        }
+
+        let at_limit = [nested(grax_wire::MAX_NESTING_DEPTH)];
+        assert!(
+            convert_row(&at_limit, &NoEntityNames, 1).is_ok(),
+            "a cell exactly MAX_NESTING_DEPTH deep converts"
+        );
+
+        let over_limit = [nested(grax_wire::MAX_NESTING_DEPTH + 1)];
+        let error = convert_row(&over_limit, &NoEntityNames, 1)
+            .expect_err("a cell past MAX_NESTING_DEPTH is rejected");
+        assert_eq!(error, WireError::NestingTooDeep);
+        assert_eq!(
+            status_for(error.code(), "s3-converter-witness", None).code(),
+            Code::InvalidArgument,
+            "a converter nesting rejection is an InvalidArgument Status"
+        );
+    }
+
     fn test_query_handle() -> WireQueryHandle {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut bytes = [0; 16];

@@ -182,12 +182,16 @@ impl GrpcCall {
         }
         // The gRPC status is in the trailers on a normal stream, or in the trailers-only response head
         // for a pre-first-byte error.
-        let status_source = match &self.trailers {
-            Some(trailers) if trailers.contains_key("grpc-status") => trailers,
-            _ => &self.headers,
+        let (status_headers, from) = match &self.trailers {
+            Some(trailers) if trailers.contains_key("grpc-status") => {
+                (trailers, StatusSource::Trailers)
+            }
+            _ => (&self.headers, StatusSource::Headers),
         };
-        let status =
-            Status::from_header_map(status_source).unwrap_or_else(|| Status::new(Code::Ok, ""));
+        let (status, status_source) = match Status::from_header_map(status_headers) {
+            Some(status) => (status, from),
+            None => (Status::new(Code::Ok, ""), StatusSource::Synthesized),
+        };
         let request_id = header_str(&self.headers, "x-request-id").or_else(|| {
             status
                 .metadata()
@@ -199,6 +203,7 @@ impl GrpcCall {
             http_status: self.http_status,
             messages,
             status: status.code(),
+            status_source,
             grpc_message: (!status.message().is_empty()).then(|| status.message().to_owned()),
             details: (!status.details().is_empty())
                 .then(|| Bytes::copy_from_slice(status.details())),
@@ -214,12 +219,25 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Where [`GrpcOutcome::status`] came from, so a test can tell a real `grpc-status` from the
+/// harness's `Ok` default for a response that carried none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusSource {
+    /// The trailers frame of a normal stream.
+    Trailers,
+    /// The response head (a trailers-only response).
+    Headers,
+    /// No `grpc-status` anywhere: `status` is the synthesized `Ok`.
+    Synthesized,
+}
+
 /// The fully-collected outcome of one in-process gRPC call.
 pub struct GrpcOutcome {
     pub http_status: StatusCode,
     /// The deframed logical protobuf message payloads, in order (decode per method).
     pub messages: Vec<Bytes>,
     pub status: Code,
+    pub status_source: StatusSource,
     pub grpc_message: Option<String>,
     /// The decoded (base64-decoded) `grpc-status-details-bin` payload, if any — a prost-encoded
     /// `proto::ErrorDetail`.

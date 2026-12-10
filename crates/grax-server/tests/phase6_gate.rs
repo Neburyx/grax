@@ -1002,7 +1002,11 @@ impl Phase6Server {
     /// normally, which is what makes the join deterministic rather than racing a cancelled task.
     fn shutdown_and_join(&mut self) -> Result<(), String> {
         drop(self.shutdown.take()); // signal (an explicit send is unnecessary — drop completes it)
-        let outcome = match self.thread.take() {
+
+        // The service is neither owned nor released here: the ordered D7 teardown (AC7b-8) is
+        // performed and observed on the server thread while its runtime is alive, and the join below
+        // is what guarantees it has completed before the caller's temp-path guard runs.
+        match self.thread.take() {
             Some(handle) => match handle.join() {
                 Ok(result) => result,
                 Err(payload) => {
@@ -1023,11 +1027,7 @@ impl Phase6Server {
                 }
             },
             None => Ok(()),
-        };
-        // The service is neither owned nor released here: the ordered D7 teardown (AC7b-8) is
-        // performed and observed on the server thread while its runtime is alive, and the join above
-        // is what guarantees it has completed before the caller's temp-path guard runs.
-        outcome
+        }
     }
 }
 

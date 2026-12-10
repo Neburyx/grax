@@ -1812,6 +1812,11 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
     // receives its own registration clone at construction. AssertUnwindSafe is sound: after the catch
     // we read panic-report inputs immutably, mutate the owner only through narrow non-panicking
     // `Option::take()` phase methods, and run the same infallible resource drops and terminal send.
+    #[expect(
+        clippy::let_and_return,
+        reason = "the closure's named `let result` anchors the comment marking where the borrowing \
+                  sink and drive locals drop; inlining it would be behavior-identical"
+    )]
     let drive_result: std::thread::Result<Result<(), ServerReadError>> =
         catch_unwind(AssertUnwindSafe(|| {
             let _panic_guard = crate::panic_hook::ExecutionUnitPanicGuard::new();

@@ -989,6 +989,12 @@ async fn handle_query_inner(
     let terminal_registration = query_registration.clone();
     let control =
         ExecutionControl::registered(cancellation, normalized_deadline, query_registration);
+    // H3 (HC4): a buffered JSON read records its terminal only after its complete response is
+    // built, so the registry winner agrees with what the client receives.
+    let control = match framing {
+        WireFramingPreference::Json => control.with_buffered_consumer_terminal(),
+        WireFramingPreference::Ndjson => control,
+    };
     let outcome = state
         .service
         .execute_query_controlled(
@@ -1157,8 +1163,39 @@ async fn handle_query_inner(
                                     code_out,
                                 );
                             }
-                            let bytes = writer.finish().map_err(HttpAdapterError::Encode)?;
-                            return Ok(json_response(StatusCode::OK, bytes));
+                            // The consumer's claim is final (H3): `Clean` once the whole
+                            // response, suffix included, fits; otherwise its encoding error. The
+                            // claim result, not an earlier lookup, decides what is sent.
+                            let finished = writer.finish();
+                            let claimed = match &finished {
+                                Ok(_) => QueryTerminalOutcome::Clean,
+                                Err(e) => QueryTerminalOutcome::Error(e.code()),
+                            };
+                            let winner = handle.finalize_buffered(claimed);
+                            if let Some(winner) = winner.filter(|winner| {
+                                *winner != claimed && *winner != QueryTerminalOutcome::Clean
+                            }) {
+                                let effective_deadline = handle.effective_deadline();
+                                drop(handle);
+                                let (code, envelope) = admitted_terminal_envelope(
+                                    query_handle.clone(),
+                                    winner,
+                                    effective_deadline,
+                                    0,
+                                );
+                                return encode_admitted_terminal(
+                                    WireFramingPreference::Json,
+                                    http_status_for(code),
+                                    code,
+                                    envelope,
+                                    state.max_response_bytes,
+                                    code_out,
+                                );
+                            }
+                            return match finished {
+                                Ok(bytes) => Ok(json_response(StatusCode::OK, bytes)),
+                                Err(e) => Err(HttpAdapterError::Encode(e)),
+                            };
                         }
                         Err(e) => {
                             // An admitted read that failed always owes a truthful terminal, even on
@@ -1394,11 +1431,13 @@ async fn next_http_batch(
                 _ = timer => {
                     handle.expire_deadline();
                     // S3a-c Story 15/16, AC10: a fired timer is not a won claim. If the producer
-                    // already published its real terminal while this future was parked,
+                    // already claimed its real terminal while this future was parked,
                     // `expire_deadline`'s claim LOST (and, per claim-before-signal, cancelled
                     // nothing). Reporting `DeadlineExceeded` anyway would hand the projector a
                     // winner it disagrees with — a `Clean` winner would then fall through the
                     // defensive `InternalError` arm. Keep draining to the real winner instead.
+                    // A buffered JSON `Done` carries no producer claim (H3), so there a timer that
+                    // is ready before the consumer observes `Done` claims Deadline.
                     if handle.terminal_outcome()
                         == Some(QueryTerminalOutcome::Reason(WireTerminalReason::Deadline))
                     {
@@ -4247,12 +4286,9 @@ mod phase5_tests {
     /// gets the flat 500 `ResponseBufferOverflow` with zero rows, and the read and its registry entry
     /// are reclaimed.
     ///
-    /// The registry winner is `Clean`, which disagrees with the client: the producer's
-    /// `publish_terminal` claims `Clean` and retires before sending `Done`, the consumer reaches
-    /// `finish()` only after that, and the drop-time disconnect claim loses under first-claim-wins.
-    /// An added `abort_with_error` at the `finish()` site would lose the same way. The arbitration
-    /// change is carried to the post-S server follow-up (owner decision OS-4), which is expected to
-    /// flip this pin.
+    /// H3 (owner decision HC4) flipped the registry winner from `Clean` to
+    /// `Error(ResponseBufferOverflow)`: the buffered consumer, not the producer, claims the terminal
+    /// after `finish()`, so the winner agrees with the client. At exact fit it claims `Clean`.
     #[tokio::test(flavor = "current_thread")]
     async fn restore_http_rows_suffix_overflow() {
         const SUFFIX: &str = r#"],"stats":{"rows_returned":1}}}"#;
@@ -4298,7 +4334,22 @@ mod phase5_tests {
             .await
             .expect("exact-fit response");
         assert_eq!(exact.status(), StatusCode::OK);
-        assert_eq!(response_bytes(exact).await.len(), full);
+        let exact = response_bytes(exact).await;
+        assert_eq!(exact.len(), full);
+        match grax_wire::decode_response(&exact)
+            .expect("exact-fit rows response")
+            .body
+        {
+            WireResponseBody::Rows { rows, .. } => assert_eq!(rows.len(), 1),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        assert_eq!(
+            service.query_terminal_for_test(&QueryHandle::from_wire(WireQueryHandle::from_bytes(
+                [232; 16]
+            ))),
+            Some(QueryTerminalOutcome::Clean),
+            "exact fit records Clean"
+        );
 
         for (seed, cap) in [(233, full - 1), (234, prefix_and_row)] {
             let handle = QueryHandle::from_wire(WireQueryHandle::from_bytes([seed; 16]));
@@ -4325,7 +4376,9 @@ mod phase5_tests {
             );
             assert_eq!(
                 service.query_terminal_for_test(&handle),
-                Some(QueryTerminalOutcome::Clean),
+                Some(QueryTerminalOutcome::Error(
+                    ErrorCode::ResponseBufferOverflow
+                )),
                 "cap {cap}"
             );
 
@@ -4345,6 +4398,369 @@ mod phase5_tests {
             .await
             .expect("suffix-overflow read releases its claim and retires its entry");
         }
+    }
+
+    /// H3 (HC4, `H_BUFFERED_AUTHORITY_TEST`): the buffered JSON consumer's final claim at the
+    /// finalization boundary. The HTTP phases poll the handler by hand and use the producer's hold
+    /// hooks and `completed` signal, so the window between producer `Done` and consumer
+    /// finalization is entered deterministically. The handle-level phases hold a registration
+    /// share, so a `Retained` entry proves an explicit retirement rather than the last-share drop.
+    #[tokio::test(flavor = "current_thread")]
+    async fn buffered_json_final_claim_arbitrates_competing_claims_and_dropped_consumers() {
+        use crate::query_registry::{QueryEntryState, QueryRegistration, QueryTerminalClaimResult};
+        use std::future::Future;
+        use std::task::Poll;
+
+        // Fields drop in declaration order: the service before the database it holds open.
+        struct Phase {
+            service: Arc<ExecutionService>,
+            hold: Arc<CapLatch>,
+            _open_hold: OpenLatchOnDrop,
+            arrived: std::sync::mpsc::Receiver<()>,
+            completed: std::sync::mpsc::Receiver<()>,
+            _db: TemporaryDatabase,
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Hold {
+            None,
+            PreColumns,
+            PreTerminal,
+        }
+
+        fn phase(tag: &str, park: Hold) -> Phase {
+            let db = TemporaryDatabase::create(&format!("buffered-authority-{tag}"));
+            let (arrived_tx, arrived) = std::sync::mpsc::channel();
+            let (completed_tx, completed) = std::sync::mpsc::channel();
+            let hold = Arc::new(CapLatch::new(arrived_tx));
+            let mut read_hook = TestHook::default();
+            match park {
+                Hold::None => {}
+                Hold::PreColumns => read_hook.pre_columns_hold = Some(Arc::clone(&hold)),
+                Hold::PreTerminal => read_hook.pre_terminal_hold = Some(Arc::clone(&hold)),
+            }
+            read_hook.completed = Some(completed_tx);
+            let service = ExecutionService::start_with_test_hooks(
+                db.clone(),
+                ServerConfig::default(),
+                read_hook,
+                WriterHook::default(),
+            )
+            .expect("start service");
+            Phase {
+                _db: db,
+                service,
+                _open_hold: OpenLatchOnDrop(Arc::clone(&hold)),
+                hold,
+                arrived,
+                completed,
+            }
+        }
+
+        async fn is_pending_after_one_poll<F: Future>(future: &mut Pin<Box<F>>) -> bool {
+            std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
+        }
+
+        fn read_request(seed: u8, deadline_ms: Option<u64>) -> Request {
+            let request = WireRequest {
+                query_handle: WireQueryHandle::from_bytes([seed; 16]),
+                requested_deadline: deadline_ms
+                    .map(|timeout_ms| WireRequestedDeadline { timeout_ms }),
+                statement: "RETURN 1 AS n".to_owned(),
+                params: BTreeMap::new(),
+                mode: WireExecutionMode::Read,
+                framing: WireFramingPreference::Json,
+                format_version: WIRE_VERSION,
+            };
+            json_post("/query", to_json(&request).expect("encode read"))
+        }
+
+        /// Start the handler, park it on the first event, then let the producer publish `Done`
+        /// and finish while the handler is not polled. The registry has no winner yet.
+        async fn park_after_done(
+            phase: &Phase,
+            seed: u8,
+        ) -> Pin<Box<impl Future<Output = Result<Response, std::convert::Infallible>>>> {
+            let mut query = Box::pin(
+                router(Arc::clone(&phase.service), 1_000_000).oneshot(read_request(seed, None)),
+            );
+            assert!(
+                is_pending_after_one_poll(&mut query).await,
+                "the handler parks on the held first event"
+            );
+            phase
+                .arrived
+                .recv_timeout(Duration::from_secs(10))
+                .expect("producer parks before columns");
+            phase.hold.open();
+            phase
+                .completed
+                .recv_timeout(Duration::from_secs(10))
+                .expect("producer publishes Done and finishes");
+            let handle = QueryHandle::from_wire(WireQueryHandle::from_bytes([seed; 16]));
+            assert_eq!(
+                phase.service.query_terminal_for_test(&handle),
+                None,
+                "a buffered Done is published without a producer claim"
+            );
+            assert_eq!(
+                phase.service.query_state_for_test(&handle),
+                QueryEntryState::Active,
+                "the entry stays controllable until the consumer claims"
+            );
+            query
+        }
+
+        async fn assert_reclaimed(service: &ExecutionService, handle: &QueryHandle) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if service.active_reads() == 0
+                        && service.read_queue_depth() == 0
+                        && service.query_state_for_test(handle) == QueryEntryState::Retained
+                        && service.query_registry_counts_for_test().0 == 0
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the read and its registry entry are reclaimed");
+        }
+
+        // A: a cause that wins after producer `Done` but before the consumer's claim is projected,
+        // and a later claim loses to it.
+        {
+            let phase = phase("cause", Hold::PreColumns);
+            let handle = QueryHandle::from_wire(WireQueryHandle::from_bytes([243; 16]));
+            let query = park_after_done(&phase, 243).await;
+            assert_eq!(
+                phase
+                    .service
+                    .administratively_terminate_query_for_test(&handle)
+                    .expect("live administrative target"),
+                Some(QueryTerminalClaimResult::Won)
+            );
+            let response = query.await.expect("cause route");
+            assert_eq!(response.status(), http_status_for(ErrorCode::Cancelled));
+            let envelope: WireTerminalEnvelope =
+                from_json(std::str::from_utf8(&response_bytes(response).await).expect("UTF-8"))
+                    .expect("terminal envelope");
+            assert!(matches!(
+                envelope.body,
+                WireTerminalBody::Reason {
+                    reason: WireTerminalReason::AdministrativeTermination,
+                    stats: WireTerminalStats { rows_returned: 0 },
+                }
+            ));
+            let winner =
+                QueryTerminalOutcome::Reason(WireTerminalReason::AdministrativeTermination);
+            assert_eq!(phase.service.query_terminal_for_test(&handle), Some(winner));
+            assert_reclaimed(&phase.service, &handle).await;
+            assert_eq!(
+                phase.service.claim_query_cause_for_test(
+                    &handle,
+                    QueryTerminalOutcome::Reason(WireTerminalReason::Cancelled)
+                ),
+                Some(QueryTerminalClaimResult::Lost(winner))
+            );
+        }
+
+        // B: the consumer is parked on the terminal with its deadline timer armed; the deadline
+        // passes and the producer then publishes `Done`, so both are ready when the consumer next
+        // runs. The biased deadline wait wins (504), where the producer-claimed `Clean` used to make
+        // it lose (200).
+        {
+            let phase = phase("deadline", Hold::PreTerminal);
+            let handle = QueryHandle::from_wire(WireQueryHandle::from_bytes([244; 16]));
+            let mut query = Box::pin(
+                router(Arc::clone(&phase.service), 1_000_000).oneshot(read_request(244, Some(300))),
+            );
+            assert!(
+                is_pending_after_one_poll(&mut query).await,
+                "the handler waits for the first event"
+            );
+            phase
+                .arrived
+                .recv_timeout(Duration::from_secs(10))
+                .expect("producer parks with Done computed, rows sent and the channel closed");
+            assert!(
+                is_pending_after_one_poll(&mut query).await,
+                "the handler writes the row and parks on the terminal"
+            );
+            std::thread::sleep(Duration::from_millis(400));
+            phase.hold.open();
+            phase
+                .completed
+                .recv_timeout(Duration::from_secs(10))
+                .expect("producer publishes Done and finishes");
+            assert_eq!(phase.service.query_terminal_for_test(&handle), None);
+            // Turn the runtime's timer driver without polling the handler, so its expired deadline
+            // timer is fired when the handler is next polled alongside the ready `Done`.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let response = query.await.expect("deadline route");
+            assert_eq!(
+                response.status(),
+                http_status_for(ErrorCode::DeadlineExceeded)
+            );
+            let envelope: WireTerminalEnvelope =
+                from_json(std::str::from_utf8(&response_bytes(response).await).expect("UTF-8"))
+                    .expect("terminal envelope");
+            assert!(matches!(
+                envelope.body,
+                WireTerminalBody::Reason {
+                    reason: WireTerminalReason::Deadline,
+                    ..
+                }
+            ));
+            assert_eq!(
+                phase.service.query_terminal_for_test(&handle),
+                Some(QueryTerminalOutcome::Reason(WireTerminalReason::Deadline))
+            );
+            assert_reclaimed(&phase.service, &handle).await;
+        }
+
+        // C: the consumer drops before any handle exists, with `Done` already published.
+        {
+            let phase = phase("drop-first-event", Hold::PreColumns);
+            let handle = QueryHandle::from_wire(WireQueryHandle::from_bytes([245; 16]));
+            let query = park_after_done(&phase, 245).await;
+            drop(query);
+            assert_eq!(
+                phase.service.query_terminal_for_test(&handle),
+                Some(QueryTerminalOutcome::disconnect())
+            );
+            assert_reclaimed(&phase.service, &handle).await;
+        }
+
+        async fn start_read(
+            service: &Arc<ExecutionService>,
+            seed: u8,
+        ) -> (QueryHandle, QueryRegistration, crate::ServerReadHandle) {
+            let service = Arc::clone(service);
+            {
+                let handle = QueryHandle::from_wire(WireQueryHandle::from_bytes([seed; 16]));
+                let cancellation = CancellationToken::new();
+                let registration = service
+                    .register_query(handle.clone(), cancellation.clone())
+                    .expect("register");
+                let control = ExecutionControl::registered(
+                    cancellation,
+                    service.normalize_query_deadline(None).expect("deadline"),
+                    registration.clone(),
+                )
+                .with_buffered_consumer_terminal();
+                let mut lane = None;
+                let outcome = service
+                    .execute_query_controlled(
+                        QueryMode::Read,
+                        "RETURN 1 AS n".to_owned(),
+                        std::collections::HashMap::new(),
+                        None,
+                        &mut lane,
+                        control,
+                    )
+                    .await;
+                let Ok(ResolvedQueryOutcome::Read(read)) = outcome else {
+                    panic!("expected a live read handle");
+                };
+                (handle, registration, read)
+            }
+        }
+
+        // F: the consumer drops while the producer is parked with `Done` computed and its permit
+        // released, so the later `Done` send fails and the producer itself settles and retires.
+        {
+            let phase = phase("failed-send", Hold::PreTerminal);
+            let (handle, _registration, read) = start_read(&phase.service, 249).await;
+            phase
+                .arrived
+                .recv_timeout(Duration::from_secs(10))
+                .expect("producer parks before publishing Done");
+            assert_eq!(phase.service.active_reads(), 0, "the permit is released");
+            drop(read);
+            assert_eq!(
+                phase.service.query_terminal_for_test(&handle),
+                Some(QueryTerminalOutcome::disconnect())
+            );
+            assert_eq!(
+                phase.service.query_state_for_test(&handle),
+                QueryEntryState::Active,
+                "the dropped handle found no Done, so retirement is the producer's"
+            );
+            phase.hold.open();
+            phase
+                .completed
+                .recv_timeout(Duration::from_secs(10))
+                .expect("producer finishes after the failed send");
+            assert_eq!(
+                phase.service.query_terminal_for_test(&handle),
+                Some(QueryTerminalOutcome::disconnect())
+            );
+            assert_eq!(
+                phase.service.query_state_for_test(&handle),
+                QueryEntryState::Retained
+            );
+        }
+
+        // D and E: handle-level settlement by the consumer.
+        let phase = phase("handle", Hold::None);
+
+        // D1: dropped with `Done` still pending in the handle's terminal receiver.
+        let (handle, _registration, read) = start_read(&phase.service, 246).await;
+        phase
+            .completed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("producer finishes");
+        assert_eq!(phase.service.query_terminal_for_test(&handle), None);
+        drop(read);
+        assert_eq!(
+            phase.service.query_terminal_for_test(&handle),
+            Some(QueryTerminalOutcome::disconnect())
+        );
+        assert_eq!(
+            phase.service.query_state_for_test(&handle),
+            QueryEntryState::Retained
+        );
+
+        // D2: dropped after observing `Done` but before the final claim.
+        let (handle, _registration, mut read) = start_read(&phase.service, 247).await;
+        while read.next_resolved_batch().await.expect("drain").is_some() {}
+        assert_eq!(phase.service.query_terminal_for_test(&handle), None);
+        assert_eq!(
+            phase.service.query_state_for_test(&handle),
+            QueryEntryState::Active
+        );
+        drop(read);
+        assert_eq!(
+            phase.service.query_terminal_for_test(&handle),
+            Some(QueryTerminalOutcome::disconnect())
+        );
+        assert_eq!(
+            phase.service.query_state_for_test(&handle),
+            QueryEntryState::Retained
+        );
+
+        // E: the consumer's claim wins and retires; a later cause loses to it.
+        let (handle, _registration, mut read) = start_read(&phase.service, 248).await;
+        while read.next_resolved_batch().await.expect("drain").is_some() {}
+        assert_eq!(
+            read.finalize_buffered(QueryTerminalOutcome::Clean),
+            Some(QueryTerminalOutcome::Clean)
+        );
+        assert_eq!(
+            phase.service.query_state_for_test(&handle),
+            QueryEntryState::Retained
+        );
+        drop(read);
+        assert_eq!(
+            phase.service.claim_query_cause_for_test(
+                &handle,
+                QueryTerminalOutcome::Reason(WireTerminalReason::Cancelled)
+            ),
+            Some(QueryTerminalClaimResult::Lost(QueryTerminalOutcome::Clean))
+        );
+        assert_reclaimed(&phase.service, &handle).await;
     }
 
     #[tokio::test(flavor = "current_thread")]

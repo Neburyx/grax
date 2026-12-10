@@ -1,6 +1,10 @@
 //! Stress tests for the traversal operators (tier-3 unit `stress_traverse`; V8 division D-ST).
-//! Every test is `#[ignore]`; run them with
-//! `cargo nextest run -p grax-traverse --test stress_traverse --run-ignored only`.
+//! Every test is `#[ignore]`. Run them with
+//! `cargo nextest run --locked -p grax-traverse --test stress_traverse --run-ignored only` as two
+//! ordered invocations, because the shared pair (`stress_load_shared_dataset`, which builds the
+//! fixed-path dataset, and `stress_concurrent_readers_diff_regions`, which reads it) would race in
+//! one: first the loader alone, `-E 'test(=stress_load_shared_dataset)'`, then the rest,
+//! `-E 'not test(=stress_load_shared_dataset)'`.
 //!
 //! The six ordinary tests cover one tier-3 family each: throughput, timing, row cap, peak depth,
 //! dedup governor and frontier governor. Each owns one temporary database through its cleanup

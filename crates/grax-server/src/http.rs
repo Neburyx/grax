@@ -1140,32 +1140,11 @@ async fn handle_query_inner(
                             }
                         }
                         Ok(None) => {
-                            // A cause that won AFTER the drive computed its `Done` leaves the
-                            // registry disagreeing with this otherwise-clean result; the winner is
-                            // authoritative (AC10), so project it instead of a false success.
-                            if let Some(winner) = overriding_winner(&handle) {
-                                let effective_deadline = handle.effective_deadline();
-                                drop(handle);
-                                let (code, envelope) = admitted_terminal_envelope(
-                                    query_handle.clone(),
-                                    winner,
-                                    effective_deadline,
-                                    // Buffered JSON is atomic: the accumulated rows are discarded
-                                    // unsent, so zero rows were delivered.
-                                    0,
-                                );
-                                return encode_admitted_terminal(
-                                    WireFramingPreference::Json,
-                                    http_status_for(code),
-                                    code,
-                                    envelope,
-                                    state.max_response_bytes,
-                                    code_out,
-                                );
-                            }
                             // The consumer's claim is final (H3): `Clean` once the whole
                             // response, suffix included, fits; otherwise its encoding error. The
-                            // claim result, not an earlier lookup, decides what is sent.
+                            // claim result decides what is sent, so a cause or error that won
+                            // first (AC10) is projected with zero rows: buffered JSON is atomic and
+                            // its accumulated rows are discarded unsent.
                             let finished = writer.finish();
                             let claimed = match &finished {
                                 Ok(_) => QueryTerminalOutcome::Clean,

@@ -12,17 +12,18 @@
 //! pass, never compared.
 
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use grax_core::{
-    Direction, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId, ResultCell,
-    RowBatch,
+    Direction, EdgeId, LabelId, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId,
+    ResultCell, RowBatch,
 };
 use grax_storage::{Database, QueryReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::{StoreProductTopology, Topology};
 use grax_traverse::{
-    AllNodesScan, Caps, CollectProfile, Distinct, EvalCell, ExecCtx, Expand, Frame,
+    AllNodesScan, Caps, CollectProfile, Distinct, EvalCell, ExecCtx, Expand, Frame, LabelScan,
     MaterializeResults, NoProfile, NodesByIds, OpId, Operator, ProfileSink, ShortestPath, Timed,
     TraverseError, VarLengthExpand, VarTarget,
 };
@@ -566,4 +567,191 @@ fn stress_shortest_path_frontier_governor() {
     );
     drop((plain, topo, view));
     owned.close().expect("close");
+}
+
+/// The shared dataset's layout version; a manifest from another layout fails the reader's check.
+const SHARED_SEED: u64 = 0x5eed_0008;
+const REGIONS: usize = 8;
+const REGION_NODES: usize = 5_000;
+/// Each region is a ring `i → i + 1` with chords `i → i + CHORD` (mod `REGION_NODES`): out-degree
+/// two, and no edge leaves its region.
+const CHORD: usize = 7;
+
+/// Where the loader leaves the shared dataset for the reader: fixed, so a later process finds it.
+fn shared_dataset_path() -> PathBuf {
+    std::env::temp_dir().join("grax-traverse-shared-stress.graxdb")
+}
+
+/// Where the loader records what it built, beside the dataset.
+fn shared_dataset_manifest_path() -> PathBuf {
+    std::env::temp_dir().join("grax-traverse-shared-stress.manifest")
+}
+
+/// What the loader built. The reader requires it to equal the current layout, then checks its
+/// own counts against it.
+#[derive(Debug, PartialEq, Eq)]
+struct Manifest {
+    seed: u64,
+    regions: u64,
+    nodes_per_region: u64,
+    edges_per_region: u64,
+}
+
+impl Manifest {
+    fn current() -> Self {
+        Manifest {
+            seed: SHARED_SEED,
+            regions: REGIONS as u64,
+            nodes_per_region: REGION_NODES as u64,
+            edges_per_region: 2 * REGION_NODES as u64,
+        }
+    }
+
+    fn write(&self, path: &std::path::Path) {
+        let text = format!(
+            "seed={}\nregions={}\nnodes_per_region={}\nedges_per_region={}\n",
+            self.seed, self.regions, self.nodes_per_region, self.edges_per_region
+        );
+        std::fs::write(path, text).expect("write the manifest");
+    }
+
+    fn read(path: &std::path::Path) -> Self {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+            panic!(
+                "no manifest at `{}` ({e}): run `stress_load_shared_dataset` first",
+                path.display()
+            )
+        });
+        Self::parse(&text).unwrap_or_else(|| panic!("malformed manifest: {text:?}"))
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let mut field = |key: &str| -> Option<u64> {
+            let (name, value) = lines.next()?.split_once('=')?;
+            (name == key).then_some(())?;
+            value.parse().ok()
+        };
+        Some(Manifest {
+            seed: field("seed")?,
+            regions: field("regions")?,
+            nodes_per_region: field("nodes_per_region")?,
+            edges_per_region: field("edges_per_region")?,
+        })
+    }
+}
+
+/// Builds the shared dataset at its fixed path, records its manifest, and leaves both in place
+/// for `stress_concurrent_readers_diff_regions`, which runs as a separate, later invocation. There
+/// is no teardown: the dataset persists by design, and only this loader's pre-clean removes it.
+#[test]
+#[ignore]
+fn stress_load_shared_dataset() {
+    let (path, manifest_path) = (shared_dataset_path(), shared_dataset_manifest_path());
+    for stale in [&path, &manifest_path] {
+        match std::fs::remove_file(stale) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                panic!("pre-clean `{}`: {e}", stale.display())
+            }
+            _ => {}
+        }
+    }
+    let start = Instant::now();
+    let db = Database::create(&path).expect("create the shared dataset");
+    for region in 0..REGIONS {
+        let label = LabelId(region as u32);
+        let w = db.begin_write().expect("begin write");
+        w.ingest(|batch| {
+            let nodes = (0..REGION_NODES)
+                .map(|_| batch.create_node(vec![label], PropMap::new()))
+                .collect::<Result<Vec<_>, _>>()?;
+            for (i, &node) in nodes.iter().enumerate() {
+                for step in [1, CHORD] {
+                    let to = nodes[(i + step) % REGION_NODES];
+                    batch.create_edge(node, to, REL, PropMap::new())?;
+                }
+            }
+            Ok(())
+        })
+        .expect("ingest a region");
+        w.commit().expect("commit a region");
+    }
+    drop(db);
+    let manifest = Manifest::current();
+    manifest.write(&manifest_path);
+    let nodes = manifest.regions * manifest.nodes_per_region;
+    report("shared dataset nodes", nodes, start.elapsed());
+
+    // Reopened only after the first handle is gone: an open path refuses a second open.
+    let db = Database::open(&path).expect("reopen the shared dataset");
+    let read = db.snapshot_read().expect("snapshot");
+    let nodes = read.node_count().expect("nodes");
+    let edges = read.edge_count().expect("edges");
+    assert_eq!(nodes, manifest.regions * manifest.nodes_per_region);
+    assert_eq!(edges, manifest.regions * manifest.edges_per_region);
+    let size = std::fs::metadata(&path).expect("dataset metadata").len();
+    eprintln!("shared dataset: {} ({size} bytes)", path.display());
+}
+
+/// Opens the loader's dataset twice in turn, then reads every region from its own thread over
+/// the one shared handle, each against the loader's manifest. Needs a completed
+/// `stress_load_shared_dataset` run first; leaves the dataset in place.
+#[test]
+#[ignore]
+fn stress_concurrent_readers_diff_regions() {
+    let manifest = Manifest::read(&shared_dataset_manifest_path());
+    assert_eq!(
+        manifest,
+        Manifest::current(),
+        "a dataset from another layout"
+    );
+    let open = || Database::open(shared_dataset_path()).expect("open the shared dataset");
+    let first = open();
+    let total = first.snapshot_read().expect("snapshot").node_count();
+    assert_eq!(
+        total.expect("nodes"),
+        manifest.regions * manifest.nodes_per_region
+    );
+    drop(first);
+
+    let db = open();
+    let start = Instant::now();
+    let counts = std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..REGIONS)
+            .map(|region| {
+                let db = &db;
+                scope.spawn(move || {
+                    let read = db.snapshot_read().expect("snapshot");
+                    let topo = StoreProductTopology::new(db.snapshot_read().expect("snapshot"));
+                    let gov = MemoryGovernor::new(1 << 20);
+                    let profile = CollectProfile::new(3);
+                    let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+                    let label = LabelId(region as u32);
+                    let scan = Box::new(LabelScan::new(OpId(0), &read, label, 0));
+                    let one = Box::new(Expand::new(OpId(1), scan, &topo, 0, 1, 2, OUT, Some(REL)));
+                    let mut two = Expand::new(OpId(2), one, &topo, 1, 3, 4, OUT, Some(REL));
+                    count_rows(&mut two, &mut Frame::new(5, 2), &ctx).expect("drive");
+                    drop(two);
+                    assert_eq!(gov.in_use(), 0, "region {region}: released");
+                    (0..3)
+                        .map(|id| profile.rows_for(OpId(id)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| reader.join().expect("reader"))
+            .collect::<Vec<_>>()
+    });
+    report(
+        "concurrent region reads",
+        counts.iter().map(|c| c[2]).sum(),
+        start.elapsed(),
+    );
+    let (nodes, edges) = (manifest.nodes_per_region, manifest.edges_per_region);
+    for (region, rows) in counts.iter().enumerate() {
+        // Out-degree two everywhere, so twice as many two-hop walks as edges.
+        assert_eq!(*rows, [nodes, edges, 2 * edges], "region {region}");
+    }
 }

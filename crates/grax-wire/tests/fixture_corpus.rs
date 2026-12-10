@@ -3,7 +3,7 @@
 //! test-only regeneration path; and the A1 addition, a checked-in `.pb` that is not UTF-8 (F4).
 //!
 //! Regenerate after any producer change with
-//! `cargo nextest run -p grax-wire --config-file plan/restore/nextest-restore.toml --run-ignored only regenerate_checked_corpus`.
+//! `cargo nextest run -p grax-wire --run-ignored only regenerate_checked_corpus`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use grax_wire::fixtures::{all_cases, FixtureCase, FixtureEncoding, FixtureFamily};
 use serde_json::json;
 
-const REGENERATE: &str = "regenerate with `cargo nextest run -p grax-wire --config-file \
-     plan/restore/nextest-restore.toml --run-ignored only regenerate_checked_corpus`";
+const REGENERATE: &str =
+    "regenerate with `cargo nextest run -p grax-wire --run-ignored only regenerate_checked_corpus`";
 
 /// The directory `grax-testkit/src/fixtures.rs:24-25` pins as `GRAX_WIRE_FIXTURE_DIR`.
 fn corpus_dir() -> PathBuf {

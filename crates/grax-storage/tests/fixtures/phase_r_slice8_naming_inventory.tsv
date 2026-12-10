@@ -235,6 +235,8 @@ crates/grax-storage/tests/space_amp.rs	redb	selected-implementation	3
 crates/grax-testkit/tests/phase_r_slice7_cleanup_inventory.rs	redb	selected-implementation	4
 crates/grax/tests/embedded_gate.rs	redb	selected-implementation	1
 plan/restore/V/V-sub-slices.md	redb	history	2
+plan/restore/V/stories/V1-division.md	redb	history	1
+plan/restore/V/stories/V8-p2-shared-pair-pin-and-harness.md	redb	history	2
 plan/restore/W/inventory.md	classify_slice8_redb_occurrence	history	1
 plan/restore/W/inventory.md	redb	history	1
 plan/restore/W/inventory.md	redb_cache_bytes	history	1

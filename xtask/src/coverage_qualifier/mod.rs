@@ -6,6 +6,7 @@ pub mod a6_policy;
 pub mod args;
 pub mod artifact;
 pub mod command;
+pub mod producer;
 pub mod provenance;
 pub mod report;
 pub mod snapshot;

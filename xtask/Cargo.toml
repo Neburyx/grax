@@ -5,4 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Grax workspace automation: gates, CI mirror, coverage (placeholder stub)."
+description = "Grax workspace automation: feature policy, wire contract and coverage."
+
+[dependencies]
+serde_json.workspace = true

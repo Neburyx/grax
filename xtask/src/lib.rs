@@ -2,5 +2,6 @@
 
 #![forbid(unsafe_code)]
 
+pub mod coverage;
 pub mod feature_policy;
 pub mod wire_contract;

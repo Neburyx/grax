@@ -454,4 +454,28 @@ mod tests {
         let decoded = decode(&bundle).expect("a legacy-keyed bundle decodes");
         assert_eq!(decoded[0].metadata, expected_metadata());
     }
+
+    /// Phase R Slice 8k: a sidecar carrying only the governed legacy cache key with a zero value
+    /// decodes, and the witness-metadata stage then rejects it by the zero-capacity rule.
+    #[test]
+    fn a_legacy_only_zero_cache_size_decodes_and_then_fails_the_zero_capacity_rule() {
+        use crate::perf_gate::args::HardFloor;
+        use crate::perf_gate::witness_metadata::{check, MetadataError, MetadataRule};
+
+        let mut bundle = producer_bundle();
+        let object = bundle[2]["metadata"]
+            .as_object_mut()
+            .expect("metadata is an object");
+        object.remove("store_cache_bytes");
+        object.insert(LEGACY_CACHE_KEY.to_owned(), json!(0));
+        let decoded = decode(&bundle).expect("the legacy key decodes");
+        assert_eq!(decoded[2].metadata.store_cache_bytes, 0);
+        assert_eq!(
+            check(HardFloor::Hf1, &decoded[2].metadata),
+            Err(MetadataError {
+                floor: HardFloor::Hf1,
+                rule: MetadataRule::ZeroCacheBytes,
+            })
+        );
+    }
 }

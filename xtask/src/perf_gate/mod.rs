@@ -3,17 +3,25 @@
 //! This module restores the evidence seam the closed inventory pins (`evidence`), its pin and
 //! mechanism guard, its structural parity with the server's evidence producer, and the pipeline
 //! stages: arguments, sidecar ingress, coherence, the requested index, latency integrity, witness
-//! metadata, provenance agreement and freshness. The command itself never runs a benchmark; it
+//! metadata, provenance agreement, freshness, contract ingress, floor binding and decisions, the
+//! disposition matrix with its policy, and the report. The command itself never runs a benchmark; it
 //! reads evidence that a separate capture produced.
 
 pub mod args;
 pub mod baseline;
 pub mod baseline_freshness;
+pub mod contract_table;
 pub mod evidence;
 pub mod evidence_coherence;
 pub mod evidence_index;
+pub mod floor_binding;
+pub mod floor_decisions;
+pub mod latency_contract_floor;
 pub mod latency_percentile;
+pub mod matrix;
 pub mod provenance_agreement;
+pub mod report;
+pub mod throughput_contract_floor;
 pub mod witness_metadata;
 
 #[cfg(test)]

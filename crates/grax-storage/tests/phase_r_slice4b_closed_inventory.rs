@@ -1833,6 +1833,13 @@ const SLICE8_REVIEWED_SERDE_DECODERS: [&str; 32] = [
 const SLICE8_UNRELATED_ALIAS_TABLES: [&str; 1] =
     ["bench/py/r16_package.py: python table SOURCE_ALIASES"];
 
+/// M9 (owner decision 2026-12-11): the root README's two lines that truthfully name the selected
+/// engine -- three occurrences -- by exact trimmed line; any other README occurrence stays `8h`.
+const README_SELECTED_ENGINE_LINES: [&str; 2] = [
+    "The storage layer runs on [redb](https://github.com/cberner/redb). A move to RocksDB is planned;",
+    "| `crates/grax-storage` | Catalog/storage traits, `ReadView`, `WriteGate`, redb backend |",
+];
+
 fn classify_slice8_redb_occurrence(path: &str, line: &str, spelling: &str) -> &'static str {
     if path.starts_with("plan/")
         || path.starts_with("spikes/")
@@ -1898,6 +1905,10 @@ fn classify_slice8_redb_occurrence(path: &str, line: &str, spelling: &str) -> &'
     }
     if path == "xtask/src/feature_policy.rs" {
         return "dependency";
+    }
+    // M9-5 (owner decision Q2): the README's two engine lines, pinned by exact trimmed text.
+    if path == "README.md" && README_SELECTED_ENGINE_LINES.contains(&line.trim()) {
+        return "selected-implementation";
     }
     if path.starts_with("crates/grax-storage/src/kv/redb/")
         || path == "crates/grax-storage/src/kv/BACKEND_ADDITION.md"
@@ -7772,7 +7783,7 @@ fn assert_slice8h6_durability_specification(tracked: &[(String, String)]) {
         source,
         &[
             "### Open-snapshot admission",
-            "- **`max_open_read_txns`** bounds concurrent storage read snapshots across **embedded and server**",
+            "- **`max_open_read_txns`** bounds concurrent storage read snapshots across **in-process and server**",
             "  callers; each open reserves a measured per-handle governor reservation. Exceeding it returns",
             "  **`Busy`** *before* opening another snapshot. (P5's `max_read_concurrency` cannot exceed it.)",
             "",
@@ -7801,7 +7812,7 @@ fn assert_slice8h6_durability_specification(tracked: &[(String, String)]) {
             "- **Maintenance jobs** (index build/drop) have a **separate bounded-batch contract** (ADR-060), one",
             "  bounded transaction per `WriteGate` acquisition.",
             "",
-            "### Embedded write-handle liveness",
+            "### In-process write-handle liveness",
         ],
     );
     assert_block(
@@ -7970,7 +7981,7 @@ fn assert_slice8h6_performance_specification() {
             "total_ceiling`, and the **concurrency-covering guard** `total_ceiling ≥ store_cache + fixed_floors +",
             "max_read_concurrency × min_per_query_budget`. That concurrency guard — not the cache size — is the",
             "real scalability check (storage validates the cache-fits-ceiling part; P5's `ServerConfig` adds the",
-            "`max_read_concurrency` part). **Never auto-grab a fraction of host RAM** as a default (embeddable",
+            "`max_read_concurrency` part). **Never auto-grab a fraction of host RAM** as a default (good-citizen",
             "etiquette *and*, per the caveat, the performant choice); any future auto-sizing targets",
             "`total_ceiling`, not the store cache, and is opt-in/server-only.",
             "",
@@ -8926,6 +8937,7 @@ fn assert_slice8i_terminal_path_classification(tracked: &[(String, String)]) {
                 1
             ),
             ("crates/grax-testkit/src/temporary.rs", 2),
+            ("crates/grax-topology/tests/support/mod.rs", 2),
             ("crates/grax-traverse/tests/stress_traverse.rs", 1),
         ]),
         "the live `.graxdb` path convention (path -> occurrences)"
@@ -11252,6 +11264,38 @@ fn assert_slice8k_terminal_closure(tracked: &[(String, String)]) {
     );
     assert_slice8k_governed_ingress_pins(tracked);
     assert_slice8_compat_removal_trigger();
+}
+
+/// M9-5: the README's engine occurrences classify by exact line only -- the two pinned lines
+/// are the live README's only lines carrying the spelling, and any other wording stays `8h`.
+#[test]
+fn readme_engine_occurrences_classify_by_exact_line_only() {
+    let spelling = "redb";
+    for line in README_SELECTED_ENGINE_LINES {
+        assert_eq!(
+            classify_slice8_redb_occurrence("README.md", line, spelling),
+            "selected-implementation"
+        );
+    }
+    let changed = README_SELECTED_ENGINE_LINES[0].replacen("runs on", "now runs on", 1);
+    assert_ne!(changed, README_SELECTED_ENGINE_LINES[0]);
+    for line in [changed, format!("Grax keeps its data in {spelling}.")] {
+        assert_eq!(
+            classify_slice8_redb_occurrence("README.md", &line, spelling),
+            "8h"
+        );
+    }
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap();
+    let readme = std::fs::read_to_string(workspace.join("README.md")).unwrap();
+    let live = readme
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.to_ascii_lowercase().contains(spelling))
+        .collect::<Vec<_>>();
+    assert_eq!(live, README_SELECTED_ENGINE_LINES);
 }
 
 /// Phase R Slice 8a: the owning catalog rename and initial cumulative residual-name inventory are

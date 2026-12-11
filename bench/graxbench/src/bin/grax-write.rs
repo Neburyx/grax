@@ -4,9 +4,13 @@
 //! Bolt number only by transport:
 //!
 //! * `autocommit` — one `CREATE` per durable commit, the write latency comparison.
+//! * `batch_txn` — `batch` `CREATE` statements inside one explicit transaction, the insert
+//!   throughput comparison.
+//! * `unwind` — `cap.a4.unwind.subset`'s own bounded row-list convenience `CREATE`, no
+//!   correlated seek, tracked by `cell.write.unwind_embedded`/`unwind_http`.
 #![forbid(unsafe_code)]
 
-use grax::Database;
+use grax::{params, Database, Value};
 use graxbench::{Budget, EmittedTuple, Stats};
 use std::{
     borrow::Borrow,
@@ -18,7 +22,22 @@ use std::{
 
 /// Insert keys start here — above any dataset key, so writes never collide with read probes.
 const KEY_BASE: u64 = 100_000_000;
-const LEGS: [&str; 1] = ["autocommit"];
+/// `cap.a4.unwind.subset`'s own bounded row-list convenience shape (Phase 6b Slice 4, sub-slice
+/// 4h, Story 4): a plain, non-correlated `UNWIND` create, matching `run_writes.py`'s
+/// `bolt_backend`'s own `unwind` closure byte-for-byte so all three transports measure the
+/// identical statement.
+const UNWIND_CREATE_STATEMENT: &str =
+    "UNWIND $rows AS r CREATE (:Bench {key: r.key, name: r.name})";
+const UNWIND_CREATE_ID: &str = "a4.unwind_create.v1";
+/// Disjoint from every other leg's own key range on both this binary and `run_writes.py` (embedded
+/// and HTTP writes target the same persistent `$GRAXDB` file sequentially within one `run-all.sh`
+/// invocation): `autocommit` = `KEY_BASE + i`, `batch_txn` = `KEY_BASE + 50_000_000 + i`,
+/// `run_writes.py`'s own `autocommit`/`batch_txn`/`unwind` = `KEY_BASE +
+/// {200,300,400}_000_000 + i`, R16 = `KEY_BASE + 1_000_000` through `+ 1_001_999`.
+const UNWIND_CREATE_KEY_BASE: u64 = KEY_BASE + 500_000_000;
+const BATCH_TXN_KEY_BASE: u64 = KEY_BASE + 50_000_000;
+const LEGS: [&str; 3] = ["autocommit", "batch_txn", "unwind"];
+const UNWIND_CAPS: (u64, u64) = (1_000_000, 1_000_000);
 const STRUCTURED_OPS: usize = 1000;
 const STRUCTURED_BATCH: usize = 1000;
 const MAX_COMMON_BYTES: u64 = 256 * 1024;
@@ -130,10 +149,87 @@ fn autocommit(db: &Database, ops: usize) -> Result<Stats, String> {
     Ok(Stats::from_samples(samples, t0.elapsed(), ops as u64))
 }
 
+/// `batch` single-row `CREATE` statements in one explicit transaction, one timed sample per
+/// transaction, keys `KEY_BASE + 50_000_000 + i`.
+fn batch_txn(db: &Database, ops: usize, batch: usize) -> Result<Stats, String> {
+    let transactions = (ops / batch).max(1);
+    let mut samples = Vec::with_capacity(transactions);
+    let t0 = Instant::now();
+    for transaction in 0..transactions as u64 {
+        let start = BATCH_TXN_KEY_BASE + transaction * batch as u64;
+        let statements: Vec<String> = (start..start + batch as u64)
+            .map(|key| format!("CREATE (:Bench {{key: {key}, name: 'b{key}'}})"))
+            .collect();
+        let t = Instant::now();
+        let mut tx = db
+            .begin_write()
+            .map_err(|e| format!("batch_txn begin failed: {e}"))?;
+        for statement in &statements {
+            tx.run(statement, HashMap::new())
+                .map_err(|e| format!("batch_txn create failed: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("batch_txn commit failed: {e}"))?;
+        samples.push(t.elapsed());
+    }
+    Ok(Stats::from_samples(
+        samples,
+        t0.elapsed(),
+        (transactions * batch) as u64,
+    ))
+}
+
+/// `cap.a4.unwind.subset`'s own bounded row-list convenience shape (`cell.write.unwind_embedded`,
+/// Phase 6b Slice 4, sub-slice 4h, Story 4). One timed sample per statement, statements =
+/// `(ops / batch).max(1)`, keys `KEY_BASE + 500_000_000 + i`.
+fn unwind_create(
+    db: &Database,
+    ops: usize,
+    batch: usize,
+) -> Result<(Stats, serde_json::Value), String> {
+    let statements = (ops / batch).max(1);
+    let session = db.session();
+    let mut samples = Vec::with_capacity(statements);
+    let t0 = Instant::now();
+    for statement_index in 0..statements as u64 {
+        let start = UNWIND_CREATE_KEY_BASE + statement_index * batch as u64;
+        let rows = (start..start + batch as u64)
+            .map(|key| {
+                Value::Map(BTreeMap::from([
+                    ("key".to_owned(), Value::Int(key as i64)),
+                    ("name".to_owned(), Value::Str(format!("u{key}"))),
+                ]))
+            })
+            .collect();
+        let t = Instant::now();
+        session
+            .run(
+                UNWIND_CREATE_STATEMENT,
+                params! { "rows" => Value::List(rows) },
+            )
+            .map_err(|e| format!("unwind create failed: {e}"))?;
+        samples.push(t.elapsed());
+    }
+    let stats = Stats::from_samples(samples, t0.elapsed(), (statements * batch) as u64);
+    let descriptor = serde_json::json!({
+        "schema_version": 1,
+        "statement_id": UNWIND_CREATE_ID,
+        "rows_per_statement": batch,
+        "statements": statements,
+    });
+    Ok((stats, descriptor))
+}
+
+fn unwind_caps() -> serde_json::Value {
+    serde_json::json!({"max_unwind_list_len": UNWIND_CAPS.0, "max_rows": UNWIND_CAPS.1})
+}
+
 /// The declared embedded write cell for a leg, and the batch size its coordinate carries.
-fn write_cell(leg: &str) -> (&'static str, Option<usize>) {
+fn write_cell(leg: &str, batch: usize) -> (&'static str, Option<usize>) {
     match leg {
         "autocommit" => ("cell.write.autocommit_embedded", None),
+        "batch_txn" => ("cell.write.batch_txn_embedded", Some(batch)),
+        "unwind" => ("cell.write.unwind_embedded", Some(batch)),
         other => unreachable!("leg {other} has no declared embedded write cell"),
     }
 }
@@ -145,7 +241,11 @@ fn structured_admission(cfg: &Config) -> Result<(), String> {
     if cfg.batch != STRUCTURED_BATCH {
         return Err("structured write request must use the canonical batch size".to_owned());
     }
-    if !cfg.legs.iter().all(|leg| matches!(*leg, "autocommit")) {
+    if !cfg
+        .legs
+        .iter()
+        .all(|leg| matches!(*leg, "autocommit" | "batch_txn" | "unwind"))
+    {
         return Err("structured output cannot contain a non-ready report family".to_owned());
     }
     Ok(())
@@ -253,16 +353,35 @@ where
     let mut results = serde_json::Map::new();
     let mut rows = Vec::new();
     for &leg in &cfg.legs {
-        let stats = match leg {
-            "autocommit" => autocommit(db, cfg.ops)?,
+        let (stats, producer) = match leg {
+            "autocommit" => (autocommit(db, cfg.ops)?, None),
+            "batch_txn" => (batch_txn(db, cfg.ops, cfg.batch)?, None),
+            "unwind" => {
+                let (stats, descriptor) = unwind_create(db, cfg.ops, cfg.batch)?;
+                (stats, Some(descriptor))
+            }
             other => unreachable!("leg {other} was validated at parse time"),
         };
         eprintln!(
             "{leg:<12} ops={} {:.3} ms p50 / {:.3} p99 / {:.0} ops/s",
             stats.ops, stats.p50_ms, stats.p99_ms, stats.ops_per_sec
         );
+        let mut measurement = serde_json::to_value(&stats).expect("Stats serialize");
+        if let Some(producer) = producer {
+            measurement["producer"] = producer;
+        }
+        if let Some(base) = base_provenance.as_ref().filter(|_| leg == "unwind") {
+            let mut facts = base.clone();
+            facts["sample_ops"] = serde_json::json!(stats.ops);
+            facts["unwind_caps"] = unwind_caps();
+            measurement["provenance"] = facts;
+        }
         if let Some(base) = &base_provenance {
-            let (cell_id, batch_size) = write_cell(leg);
+            let (cell_id, batch_size) = write_cell(leg, cfg.batch);
+            let mut row_provenance = base.clone();
+            if leg == "unwind" {
+                row_provenance["unwind_caps"] = unwind_caps();
+            }
             rows.extend(stats.emitted_rows(
                 cell_id,
                 EmittedTuple {
@@ -275,13 +394,10 @@ where
                     batch_size,
                 },
                 serde_json::json!({}),
-                base,
+                &row_provenance,
             )?);
         }
-        results.insert(
-            leg.to_owned(),
-            serde_json::to_value(&stats).expect("Stats serialize"),
-        );
+        results.insert(leg.to_owned(), measurement);
     }
 
     let mut report = serde_json::json!({
@@ -332,7 +448,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grax::Value;
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
@@ -446,6 +561,14 @@ mod tests {
         assert!(published.get("rows").is_none());
 
         drop(database);
+        assert_eq!(
+            reopened_bench_rows(&authority),
+            expected_rows(KEY_BASE, 25, 'w')
+        );
+    }
+
+    /// Every `Bench` node's `(key, name)` after closing and reopening the fixture, sorted.
+    fn reopened_bench_rows(authority: &TemporaryCleanupAuthority) -> Vec<(i64, String)> {
         let path = authority.path().expect("fixture path");
         let reopened = graxbench::open_db(path.to_str().unwrap(), BUDGET);
         let found = reopened
@@ -467,14 +590,66 @@ mod tests {
             })
             .collect();
         found.sort();
-        let expected: Vec<(i64, String)> = (0..25)
-            .map(|i| {
-                let key = (KEY_BASE + i) as i64;
-                (key, format!("w{key}"))
+        found
+    }
+
+    fn expected_rows(start: u64, count: u64, prefix: char) -> Vec<(i64, String)> {
+        (start..start + count)
+            .map(|key| (key as i64, format!("{prefix}{key}")))
+            .collect()
+    }
+
+    fn leg_config(leg: &'static str, ops: usize, batch: usize, out: &Path) -> Config {
+        Config {
+            batch,
+            legs: vec![leg],
+            ..config(ops, Some(out.to_path_buf()))
+        }
+    }
+
+    #[test]
+    fn batch_txn_commits_one_sample_per_transaction_and_its_keys_survive_reopen() {
+        let (authority, database) = fixture();
+        let scratch = Scratch::new();
+        let out = scratch.0.join("report.json");
+        run_with(&leg_config("batch_txn", 7, 3, &out), || {
+            Ok(database.handle())
+        })
+        .unwrap();
+        let leg = &report(&out)["legs"]["batch_txn"];
+        assert_eq!(leg["ops"], 2, "one sample per transaction");
+        assert_eq!(leg["rows_total"], 6);
+        drop(database);
+        assert_eq!(
+            reopened_bench_rows(&authority),
+            expected_rows(BATCH_TXN_KEY_BASE, 6, 'b')
+        );
+    }
+
+    #[test]
+    fn unwind_runs_one_sample_per_statement_with_its_descriptor_and_keys() {
+        let (authority, database) = fixture();
+        let scratch = Scratch::new();
+        let out = scratch.0.join("report.json");
+        run_with(&leg_config("unwind", 8, 4, &out), || Ok(database.handle())).unwrap();
+        let leg = &report(&out)["legs"]["unwind"];
+        assert_eq!(leg["ops"], 2, "one sample per statement");
+        assert_eq!(leg["rows_total"], 8);
+        assert_eq!(
+            leg["producer"],
+            serde_json::json!({
+                "schema_version": 1,
+                "statement_id": "a4.unwind_create.v1",
+                "rows_per_statement": 4,
+                "statements": 2,
             })
-            .collect();
-        assert_eq!(found, expected);
-        drop(reopened);
+        );
+        assert!(leg.get("provenance").is_none(), "unstructured run");
+        drop(database);
+        assert_eq!(
+            reopened_bench_rows(&authority),
+            expected_rows(UNWIND_CREATE_KEY_BASE, 8, 'u')
+        );
     }
 
     #[test]
@@ -500,6 +675,10 @@ mod tests {
             .iter()
             .all(|row| row["cell_id"] == "cell.write.autocommit_embedded"));
 
+        assert_live_validator_accepts(&published["rows"]);
+    }
+
+    fn assert_live_validator_accepts(rows: &serde_json::Value) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut child = Command::new("python3")
             .args([
@@ -516,7 +695,7 @@ mod tests {
             .stdin
             .take()
             .unwrap()
-            .write_all(published["rows"].to_string().as_bytes())
+            .write_all(rows.to_string().as_bytes())
             .unwrap();
         let validated = child.wait_with_output().unwrap();
         assert!(
@@ -524,6 +703,46 @@ mod tests {
             "live report validator rejected grax-write rows: {}",
             String::from_utf8_lossy(&validated.stderr)
         );
+    }
+
+    /// `run-all.sh`'s structured embedded write coordinate: three legs, 24 accepted rows.
+    #[test]
+    fn run_all_structured_write_coordinate_publishes_three_cells_of_accepted_rows() {
+        let (_authority, database) = fixture();
+        let scratch = Scratch::new();
+        let (common, os) = write_provenance(&scratch.0);
+        let out = scratch.0.join("report.json");
+        let cfg = Config {
+            ceiling_mib: 11264,
+            cache_mib: 4096,
+            legs: vec!["autocommit", "batch_txn", "unwind"],
+            provenance: Some(common),
+            resource_facts: Some(os),
+            ..config(STRUCTURED_OPS, Some(out.clone()))
+        };
+        run_with(&cfg, || Ok(database.handle())).unwrap();
+        let published = report(&out);
+        let rows = published["rows"].as_array().expect("structured rows");
+        assert_eq!(rows.len(), 24);
+        for (cell, count) in [
+            ("cell.write.autocommit_embedded", 8),
+            ("cell.write.batch_txn_embedded", 8),
+            ("cell.write.unwind_embedded", 8),
+        ] {
+            assert_eq!(
+                rows.iter().filter(|row| row["cell_id"] == cell).count(),
+                count,
+                "{cell}"
+            );
+        }
+        let unwind = &published["legs"]["unwind"];
+        assert_eq!(unwind["provenance"]["sample_ops"], 1);
+        assert_eq!(
+            unwind["provenance"]["unwind_caps"],
+            serde_json::json!({"max_unwind_list_len": 1_000_000, "max_rows": 1_000_000})
+        );
+        assert!(published["legs"]["batch_txn"].get("provenance").is_none());
+        assert_live_validator_accepts(&published["rows"]);
     }
 
     #[test]

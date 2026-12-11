@@ -8,4 +8,5 @@ publish = false
 description = "Grax workspace automation: feature policy, wire contract and coverage."
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true

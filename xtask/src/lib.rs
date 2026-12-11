@@ -3,5 +3,6 @@
 #![forbid(unsafe_code)]
 
 pub mod coverage;
+pub mod coverage_qualifier;
 pub mod feature_policy;
 pub mod wire_contract;

@@ -74,7 +74,8 @@ fn coverage_usage_errors_exit_2_without_running_anything() {
         &["coverage", "--profile"],
         &["coverage", "--profile", "a7"],
         &["coverage", "--profile", "a6", "--min-lines", "1"],
-        &["coverage", "--profile", "a6", "--json-out", "x.json"],
+        &["coverage", "--profile", "a6", "--json-out"],
+        &["coverage", "--profile", "a6", "--json-out", "--min-lines"],
     ] {
         let output = xtask(args);
         assert_eq!(output.status.code(), Some(2), "args {args:?}");

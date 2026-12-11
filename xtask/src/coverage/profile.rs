@@ -48,6 +48,27 @@ pub enum CompileScope {
     AllPackageTargets,
 }
 
+/// One cargo target of one package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetRef {
+    pub package: &'static str,
+    pub target: &'static str,
+}
+
+/// S6 (interim): the census-blocked test targets inside A5's scope. They cannot compile until M9
+/// (the storage inventory inputs) and M11 (query `phase6b_slice3`, deferred) restore their inputs,
+/// so A5 compiles an explicit list without them. Removing an entry is an automation-lane edit.
+pub const A5_INTERIM_EXCLUSIONS: [TargetRef; 2] = [
+    TargetRef {
+        package: "grax-query",
+        target: "phase6b_slice3",
+    },
+    TargetRef {
+        package: "grax-storage",
+        target: "phase_r_slice4b_closed_inventory",
+    },
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Profile {
     pub id: ProfileId,
@@ -59,6 +80,8 @@ pub struct Profile {
     /// The crates whose `src` files are measured; linked dependencies are excluded.
     pub scope_crates: &'static [&'static str],
     pub compile: CompileScope,
+    /// Targets of the intended scope left out until their inputs are restored (S6).
+    pub interim_exclusions: &'static [TargetRef],
     pub instrumentation: Instrumentation,
     pub channel: Channel,
     /// Raw floor, percent of lines.
@@ -87,6 +110,7 @@ pub const A5: Profile = Profile {
     representative_test: "phase5_gate::grpc_surface_is_run_schema_health_only",
     scope_crates: &A5_PACKAGES,
     compile: CompileScope::AllPackageTargets,
+    interim_exclusions: &A5_INTERIM_EXCLUSIONS,
     instrumentation: Instrumentation::Lines,
     channel: Channel::Default,
     min_lines: 80,
@@ -103,6 +127,7 @@ pub const A6: Profile = Profile {
     representative_test: "wire_parity_embedded_json_protobuf",
     scope_crates: &["grax-wire"],
     compile: CompileScope::AllPackageTargets,
+    interim_exclusions: &[],
     instrumentation: Instrumentation::LinesAndBranches,
     channel: Channel::Nightly,
     min_lines: 100,
@@ -116,6 +141,30 @@ pub fn profile(id: ProfileId) -> &'static Profile {
         ProfileId::A5 => &A5,
         ProfileId::A6 => &A6,
     }
+}
+
+/// The compiled selection as one stable line, from constants only: what an artifact's `selection`
+/// must equal (S9).
+pub fn selection_identity(profile: &Profile) -> String {
+    let compile = match profile.compile {
+        CompileScope::AllPackageTargets => "all-package-targets",
+    };
+    let excluded = if profile.interim_exclusions.is_empty() {
+        "none".to_owned()
+    } else {
+        profile
+            .interim_exclusions
+            .iter()
+            .map(|t| format!("{}/{}", t.package, t.target))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "profile={} packages={} filter={} compile={compile} features=all exclude={excluded}",
+        profile.id.name(),
+        profile.packages.join(","),
+        profile.filter,
+    )
 }
 
 /// The workspace directory of a profile package (every one lives at `crates/<package>`).
@@ -179,6 +228,40 @@ mod tests {
             assert_eq!(ProfileId::parse(id.name()), Some(id));
         }
         assert_eq!(ProfileId::parse("a7"), None);
+    }
+
+    #[test]
+    fn a5_exclusions_are_pinned() {
+        assert_eq!(
+            A5.interim_exclusions
+                .iter()
+                .map(|t| (t.package, t.target))
+                .collect::<Vec<_>>(),
+            [
+                ("grax-query", "phase6b_slice3"),
+                ("grax-storage", "phase_r_slice4b_closed_inventory")
+            ]
+        );
+        assert!(A5
+            .interim_exclusions
+            .iter()
+            .all(|t| A5.packages.contains(&t.package)));
+        assert!(A6.interim_exclusions.is_empty());
+    }
+
+    #[test]
+    fn selection_identity_is_stable() {
+        assert_eq!(
+            selection_identity(&A5),
+            "profile=a5 packages=grax,grax-index,grax-query,grax-server,grax-storage,grax-traverse \
+             filter=binary(/^phase5_/) compile=all-package-targets features=all \
+             exclude=grax-query/phase6b_slice3,grax-storage/phase_r_slice4b_closed_inventory"
+        );
+        assert_eq!(
+            selection_identity(&A6),
+            "profile=a6 packages=grax-wire filter=all() compile=all-package-targets features=all \
+             exclude=none"
+        );
     }
 
     #[test]

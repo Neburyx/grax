@@ -139,31 +139,121 @@ impl ProfilePaths {
     }
 }
 
-/// The selection arguments shared by `nextest list` and `nextest run`.
-pub fn selection_args(profile: &Profile) -> Vec<String> {
+/// The selection arguments shared by `nextest list` and `nextest run`; `targets` is the explicit
+/// interim target list (S6), empty for the intended scope.
+pub fn selection_args(profile: &Profile, targets: &[String]) -> Vec<String> {
     let mut args: Vec<String> = ["--locked", "--profile", "default", "--all-features"]
         .map(String::from)
         .to_vec();
     for package in profile.packages {
         args.extend(["-p".to_owned(), (*package).to_owned()]);
     }
+    args.extend(targets.iter().cloned());
     args.extend(["-E".to_owned(), profile.filter.to_owned()]);
     args
 }
 
 /// `nextest run` with the selection; reused verbatim by the producers.
-pub fn run_args(profile: &Profile) -> Vec<String> {
+pub fn run_args(profile: &Profile, targets: &[String]) -> Vec<String> {
     let mut args = vec!["nextest".to_owned(), "run".to_owned()];
     args.extend(["--no-fail-fast", "--no-tests=fail"].map(String::from));
-    args.extend(selection_args(profile));
+    args.extend(selection_args(profile, targets));
     args
 }
 
-pub fn list_args(profile: &Profile) -> Vec<String> {
+pub fn list_args(profile: &Profile, targets: &[String]) -> Vec<String> {
     let mut args = vec!["nextest".to_owned(), "list".to_owned()];
     args.extend(["--message-format", "json"].map(String::from));
-    args.extend(selection_args(profile));
+    args.extend(selection_args(profile, targets));
     args
+}
+
+/// `cargo metadata` for the explicit interim target list; no instrumentation is involved.
+pub fn metadata_step(tools: &Tools) -> Step {
+    Step {
+        program: path_text(&tools.sysroot.join("bin").join("cargo")),
+        args: ["metadata", "--locked", "--no-deps", "--format-version", "1"]
+            .map(String::from)
+            .to_vec(),
+        env: Vec::new(),
+    }
+}
+
+/// S6: with interim exclusions, `--lib --bins` plus every test target a default `nextest run`
+/// selects (kind `test`, `test` not `false`), named one by one minus the excluded ones; without
+/// exclusions, nothing (the intended scope). Examples are not compiled: the default run builds them
+/// only as plain binaries, which explicit flags cannot request, and no example is ever measured. A
+/// stale or ambiguous exclusion fails closed.
+pub fn explicit_targets(profile: &Profile, metadata: &Value) -> Result<Vec<String>, String> {
+    if profile.interim_exclusions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let packages = metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or("metadata has no `packages` array")?;
+    let mut tests: Vec<(&str, String)> = Vec::new();
+    for name in profile.packages {
+        let package = packages
+            .iter()
+            .find(|package| package.get("name").and_then(Value::as_str) == Some(name))
+            .ok_or_else(|| format!("package `{name}` is not in the metadata"))?;
+        let targets = package
+            .get("targets")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("package `{name}` has no `targets` array"))?;
+        for target in targets {
+            let kinds = target
+                .get("kind")
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("a `{name}` target has no `kind` array"))?;
+            let tested = target.get("test").and_then(Value::as_bool) != Some(false);
+            if tested && kinds.iter().any(|kind| kind.as_str() == Some("test")) {
+                let target_name = target
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("a `{name}` test target has no name"))?;
+                tests.push((name, target_name.to_owned()));
+            }
+        }
+    }
+    for excluded in profile.interim_exclusions {
+        if !tests
+            .iter()
+            .any(|(package, target)| *package == excluded.package && target == excluded.target)
+        {
+            return Err(format!(
+                "stale exclusion: `{}` has no test target `{}`",
+                excluded.package, excluded.target
+            ));
+        }
+        if let Some((other, _)) = tests
+            .iter()
+            .find(|(package, target)| *package != excluded.package && target == excluded.target)
+        {
+            return Err(format!(
+                "excluded name `{}` is also a test target of `{other}`",
+                excluded.target
+            ));
+        }
+    }
+    let mut names: Vec<String> = tests
+        .into_iter()
+        .map(|(_, target)| target)
+        .filter(|target| {
+            !profile
+                .interim_exclusions
+                .iter()
+                .any(|excluded| excluded.target == target)
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    let mut args = ["--lib", "--bins"].map(String::from).to_vec();
+    for name in names {
+        args.extend(["--test".to_owned(), name]);
+    }
+    Ok(args)
 }
 
 pub fn rustflags(profile: &Profile) -> &'static str {
@@ -220,17 +310,31 @@ fn incomplete(stage: &str, why: impl fmt::Display) -> Incomplete {
 #[derive(Debug, Clone)]
 pub struct Measurement {
     pub tools: Tools,
+    /// [`profile::selection_identity`] of the profile measured.
+    pub selection: String,
+    /// The explicit target arguments (S6); empty for the intended scope.
+    pub targets: Vec<String>,
     pub run: Step,
     pub objects: Vec<PathBuf>,
     pub selected_tests: Vec<String>,
     pub export: Value,
+    /// The exact `llvm-cov export` stdout, as written to the byproduct and `--json-out`.
+    pub export_text: String,
     pub summary: Summary,
     pub verdict: RawVerdict,
 }
 
 fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // A missing parent (or a parent that is a file) means there is nothing to remove.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(())
+        }
         other => other,
     }
 }
@@ -255,15 +359,56 @@ fn profraw_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Preflight, clear, list, run, merge, export, summarize: the first failure is INCOMPLETE.
+/// The explicit interim target arguments (S6), read through `cargo metadata` only when the profile
+/// has exclusions; the producers rebuild the same nextest argv with it.
+pub fn resolve_selection(
+    runner: &mut dyn Runner,
+    tools: &Tools,
+    profile: &Profile,
+) -> Result<Vec<String>, Incomplete> {
+    if profile.interim_exclusions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = runner
+        .capture(&metadata_step(tools))
+        .map_err(|why| incomplete("selection", why))?;
+    let metadata: Value = serde_json::from_str(&text)
+        .map_err(|why| incomplete("selection", format!("metadata is not JSON: {why}")))?;
+    explicit_targets(profile, &metadata).map_err(|why| incomplete("selection", why))
+}
+
+/// A `--json-out` path: relative paths resolve against the workspace root, never the cwd.
+pub fn resolve_output(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+fn write_output(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text)
+}
+
+/// Clear, preflight, select, list, run, merge, export, summarize, then write the byproduct (and
+/// `json_out`): the first failure is INCOMPLETE and leaves no export behind.
 pub fn measure(
     runner: &mut dyn Runner,
     root: &Path,
     profile: &Profile,
+    json_out: Option<&Path>,
 ) -> Result<Measurement, Incomplete> {
     // Clear before anything can fail, so no failed run leaves an earlier export behind.
     let paths = ProfilePaths::new(root, profile.id);
-    remove_file_if_present(&paths.export)
+    let outputs: Vec<PathBuf> = std::iter::once(paths.export.clone())
+        .chain(json_out.map(|path| resolve_output(root, path)))
+        .collect();
+    outputs
+        .iter()
+        .try_for_each(|path| remove_file_if_present(path))
         .and_then(|()| remove_file_if_present(&paths.merged))
         .and_then(|()| reset_dir(&paths.profraw))
         .map_err(|why| incomplete("clear", why))?;
@@ -271,7 +416,9 @@ pub fn measure(
         .tools(profile.channel)
         .map_err(|why| incomplete("toolchain", why))?;
 
-    let list = cargo_step(profile, &tools, &paths, list_args(profile));
+    let targets = resolve_selection(runner, &tools, profile)?;
+
+    let list = cargo_step(profile, &tools, &paths, list_args(profile, &targets));
     let listing = runner
         .capture(&list)
         .map_err(|why| incomplete("list", why))?;
@@ -281,7 +428,7 @@ pub fn measure(
     // Listing runs the instrumented binaries too; only the test run's profile data may count.
     reset_dir(&paths.profraw).map_err(|why| incomplete("clear", why))?;
 
-    let run = cargo_step(profile, &tools, &paths, run_args(profile));
+    let run = cargo_step(profile, &tools, &paths, run_args(profile, &targets));
     runner.run(&run).map_err(|why| incomplete("run", why))?;
     let raw = profraw_files(&paths.profraw).map_err(|why| incomplete("profile data", why))?;
     if raw.is_empty() {
@@ -315,12 +462,31 @@ pub fn measure(
         summary::summarize(&export, root, profile).map_err(|why| incomplete("summary", why))?;
     let verdict =
         summary::raw_verdict(&summary.totals, profile).map_err(|why| incomplete("summary", why))?;
+
+    if let Err(why) = outputs
+        .iter()
+        .try_for_each(|path| write_output(path, &text))
+    {
+        let mut message = why.to_string();
+        for path in &outputs {
+            if let Err(cleanup) = remove_file_if_present(path) {
+                message.push_str(&format!(
+                    "; and cannot remove {}: {cleanup}",
+                    path.display()
+                ));
+            }
+        }
+        return Err(incomplete("write", message));
+    }
     Ok(Measurement {
         tools,
+        selection: profile::selection_identity(profile),
+        targets,
         run,
         selected_tests: nextest_list::selected_tests(&suites),
         objects,
         export,
+        export_text: text,
         summary,
         verdict,
     })
@@ -355,6 +521,31 @@ fn mark(pass: bool) -> &'static str {
     }
 }
 
+fn excluded_text(profile: &Profile) -> String {
+    if profile.interim_exclusions.is_empty() {
+        "none".to_owned()
+    } else {
+        profile
+            .interim_exclusions
+            .iter()
+            .map(|t| format!("{}/{}", t.package, t.target))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+fn compiled_tests(targets: &[String]) -> String {
+    if targets.is_empty() {
+        "all".to_owned()
+    } else {
+        targets
+            .iter()
+            .filter(|arg| *arg == "--test")
+            .count()
+            .to_string()
+    }
+}
+
 /// The report of a completed run, one `coverage <profile>: …` line per fact.
 pub fn report(profile: &Profile, measurement: &Measurement) -> Vec<String> {
     let name = profile.id.name();
@@ -375,6 +566,12 @@ pub fn report(profile: &Profile, measurement: &Measurement) -> Vec<String> {
         format!(
             "toolchain {identity}; llvm {}",
             measurement.tools.llvm_major
+        ),
+        format!("selection {}", measurement.selection),
+        format!(
+            "excluded targets {}; compiled test targets {}",
+            excluded_text(profile),
+            compiled_tests(&measurement.targets)
         ),
         format!("command {}", measurement.run.render()),
         format!(
@@ -426,17 +623,8 @@ pub fn execute(
         Ok(parsed) => parsed,
         Err(error) => return (2, Vec::new(), vec![format!("coverage: {error}")]),
     };
-    if json_out.is_some() {
-        return (
-            2,
-            Vec::new(),
-            vec![
-                "coverage: --json-out is not available until the export byproduct lands".to_owned(),
-            ],
-        );
-    }
     let profile = profile::profile(id);
-    match measure(runner, root, profile) {
+    match measure(runner, root, profile, json_out.as_deref()) {
         Ok(measurement) => {
             let code = if measurement.verdict.pass { 0 } else { 1 };
             (code, report(profile, &measurement), Vec::new())
@@ -510,6 +698,7 @@ mod tests {
     struct Fake {
         fail: Option<&'static str>,
         listing: String,
+        metadata: String,
         export: String,
         steps: Vec<Step>,
         /// At list time: (stale profraw present, stale merged present, stale byproduct present).
@@ -539,6 +728,18 @@ mod tests {
                         &[("unit", "matches", false), ("slow", "matches", true)],
                     ),
                 ]),
+                metadata: metadata(&[
+                    ("grax", &["phase5_gate", "smoke"]),
+                    ("grax-index", &["phase5_index"]),
+                    ("grax-query", &["phase5_query", "phase6b_slice3", "smoke"]),
+                    ("grax-server", &["phase5_gate"]),
+                    (
+                        "grax-storage",
+                        &["phase_r_slice4b_closed_inventory", "phase5_store"],
+                    ),
+                    ("grax-traverse", &["phase5_walk"]),
+                    ("grax-wire", &["phase5_prop"]),
+                ]),
                 export: export_text(root, crate_name, lines, branches),
                 steps: Vec::new(),
                 stale_at_list: None,
@@ -553,6 +754,28 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    /// A `cargo metadata` document: each package with a lib, one example and its test targets.
+    fn metadata(packages: &[(&str, &[&str])]) -> String {
+        let packages: Vec<Value> = packages
+            .iter()
+            .map(|(name, tests)| {
+                let mut targets = vec![
+                    json!({ "name": name.replace('-', "_"), "kind": ["lib"] }),
+                    json!({ "name": "demo", "kind": ["example"] }),
+                ];
+                targets.extend(
+                    tests
+                        .iter()
+                        .map(|test| json!({ "name": test, "kind": ["test"] })),
+                );
+                // Not in the default selection, so never named.
+                targets.push(json!({ "name": "manual", "kind": ["test"], "test": false }));
+                json!({ "name": name, "targets": targets })
+            })
+            .collect();
+        json!({ "packages": packages }).to_string()
     }
 
     fn profraw_dir(step: &Step) -> PathBuf {
@@ -577,6 +800,10 @@ mod tests {
 
         fn capture(&mut self, step: &Step) -> Result<String, String> {
             self.steps.push(step.clone());
+            if step.args[0] == "metadata" {
+                self.failing("selection")?;
+                return Ok(self.metadata.clone());
+            }
             if step.args[..2] == ["nextest", "list"] {
                 let dir = profraw_dir(step);
                 let base = dir.parent().expect("base");
@@ -629,7 +856,7 @@ mod tests {
     fn a6_steps_are_locked_and_instrumented() {
         let root = temp_root("a6");
         let mut fake = Fake::new(&root, &A6, (100, 100), (10, 10));
-        let measured = measure(&mut fake, &root, &A6).expect("completes");
+        let measured = measure(&mut fake, &root, &A6, None).expect("completes");
         let base = root.join("target/xtask-coverage/a6");
         let env = vec![
             ("RUSTC".to_owned(), "/sys/nightly/bin/rustc".to_owned()),
@@ -710,8 +937,9 @@ mod tests {
     fn a5_uses_default_toolchain_lines_only_and_profile_order() {
         let root = temp_root("a5");
         let mut fake = Fake::new(&root, &A5, (80, 100), (0, 0));
-        let measured = measure(&mut fake, &root, &A5).expect("completes");
-        let run = &fake.steps[1];
+        let measured = measure(&mut fake, &root, &A5, None).expect("completes");
+        assert_eq!(fake.steps[0], metadata_step(&tools("default")));
+        let run = &fake.steps[2];
         assert_eq!(run.program, "/sys/default/bin/cargo");
         let packages: Vec<&str> = run
             .args
@@ -747,12 +975,13 @@ mod tests {
         fs::write(&paths.merged, b"old").expect("write");
         fs::write(&paths.export, b"old").expect("write");
         let mut fake = Fake::new(&root, &A6, (100, 100), (10, 10));
-        measure(&mut fake, &root, &A6).expect("completes");
+        measure(&mut fake, &root, &A6, None).expect("completes");
         assert_eq!(fake.stale_at_list, Some((false, false, false)));
         assert!(!paths.profraw.join("stale.profraw").exists());
-        assert!(
-            !paths.export.exists(),
-            "the byproduct is only written from P3 on"
+        assert_eq!(
+            fs::read_to_string(&paths.export).expect("fresh byproduct"),
+            fake.export,
+            "the stale byproduct is replaced by this run's export"
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -821,7 +1050,7 @@ mod tests {
         let root = temp_root("norep");
         let mut fake = Fake::new(&root, &A6, (100, 100), (10, 10));
         fake.listing = listing(&[("pkg", "/b/lib", &[("unit", "matches", false)])]);
-        let error = measure(&mut fake, &root, &A6).expect_err("incomplete");
+        let error = measure(&mut fake, &root, &A6, None).expect_err("incomplete");
         assert!(
             error.0.starts_with("list: ") && error.0.contains("representative"),
             "{error}"
@@ -873,13 +1102,12 @@ mod tests {
     }
 
     #[test]
-    fn usage_errors_and_json_out_exit_2_before_any_step() {
+    fn usage_errors_exit_2_before_any_step() {
         let root = temp_root("usage");
         for args in [
             &[][..],
             &["--profile", "a7"],
             &["--profile", "a5", "--min-lines", "1"],
-            &["--profile", "a6", "--json-out", "x.json"],
         ] {
             let mut fake = Fake::new(&root, &A6, (1, 1), (1, 1));
             let (code, out, err) = execute(&mut fake, &root, &os(args));
@@ -910,7 +1138,7 @@ mod tests {
         };
         let tools = tools("nightly");
         let paths = ProfilePaths::new(Path::new("/work"), ProfileId::A6);
-        let step = cargo_step(&A6, &tools, &paths, run_args(&A6));
+        let step = cargo_step(&A6, &tools, &paths, run_args(&A6, &[]));
         let command = runner.command(&step);
         let envs: Vec<(String, Option<String>)> = command
             .get_envs()
@@ -939,5 +1167,237 @@ mod tests {
             0,
             "llvm tools inherit the env"
         );
+    }
+    #[test]
+    fn explicit_targets_skip_exclusions() {
+        let root = temp_root("targets");
+        let fake = Fake::new(&root, &A5, (1, 1), (0, 0));
+        let metadata: Value = serde_json::from_str(&fake.metadata).expect("json");
+        assert_eq!(
+            explicit_targets(&A5, &metadata).expect("targets"),
+            strings(&[
+                "--lib",
+                "--bins",
+                "--test",
+                "phase5_gate",
+                "--test",
+                "phase5_index",
+                "--test",
+                "phase5_query",
+                "--test",
+                "phase5_store",
+                "--test",
+                "phase5_walk",
+                "--test",
+                "smoke",
+            ])
+        );
+        assert_eq!(
+            explicit_targets(&A6, &metadata).expect("none"),
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_targets_fail_closed() {
+        let a5 = |extra: &[(&str, &[&str])]| {
+            let mut packages: Vec<(&str, &[&str])> = vec![
+                ("grax", &["phase5_gate"]),
+                ("grax-index", &[]),
+                ("grax-query", &["phase6b_slice3"]),
+                ("grax-server", &[]),
+                ("grax-storage", &["phase_r_slice4b_closed_inventory"]),
+                ("grax-traverse", &[]),
+            ];
+            for (name, tests) in extra {
+                packages.retain(|(existing, _)| existing != name);
+                packages.push((name, tests));
+            }
+            serde_json::from_str::<Value>(&metadata(&packages)).expect("json")
+        };
+        assert!(explicit_targets(&A5, &a5(&[])).is_ok());
+        let cases: Vec<(Value, &str)> = vec![
+            (json!({}), "no `packages`"),
+            (json!({ "packages": [] }), "`grax` is not in the metadata"),
+            (json!({ "packages": [{ "name": "grax" }] }), "no `targets`"),
+            (
+                json!({ "packages": [{ "name": "grax", "targets": [{ "name": "x" }] }] }),
+                "no `kind`",
+            ),
+            (
+                a5(&[("grax-query", &["phase5_query"])]),
+                "stale exclusion: `grax-query` has no test target `phase6b_slice3`",
+            ),
+            (
+                a5(&[("grax-index", &["phase6b_slice3"])]),
+                "excluded name `phase6b_slice3` is also a test target of `grax-index`",
+            ),
+        ];
+        for (metadata, message) in cases {
+            let error = explicit_targets(&A5, &metadata).expect_err(message);
+            assert!(error.contains(message), "{error} / {message}");
+        }
+    }
+
+    #[test]
+    fn a5_argv_carries_explicit_targets() {
+        let root = temp_root("a5-targets");
+        let mut fake = Fake::new(&root, &A5, (80, 100), (0, 0));
+        let measured = measure(&mut fake, &root, &A5, None).expect("completes");
+        assert_eq!(fake.steps[0].args[0], "metadata");
+        for step in &fake.steps[1..3] {
+            let at = step
+                .args
+                .iter()
+                .position(|arg| arg == "--lib")
+                .expect("explicit");
+            let filter = step
+                .args
+                .iter()
+                .position(|arg| arg == "-E")
+                .expect("filter");
+            assert_eq!(step.args[at..filter], measured.targets[..]);
+            assert!(!step
+                .args
+                .iter()
+                .any(|arg| arg == "phase6b_slice3" || arg == "phase_r_slice4b_closed_inventory"));
+        }
+        assert_eq!(measured.selection, profile::selection_identity(&A5));
+        let mut again = Fake::new(&root, &A5, (80, 100), (0, 0));
+        let (code, out, _) = execute(&mut again, &root, &os(&["--profile", "a5"]));
+        assert_eq!(code, 0);
+        assert!(out.contains(&format!(
+            "coverage a5: selection {}",
+            profile::selection_identity(&A5)
+        )));
+        assert!(
+            out.contains(
+                &"coverage a5: excluded targets grax-query/phase6b_slice3,\
+                  grax-storage/phase_r_slice4b_closed_inventory; compiled test targets 6"
+                    .to_owned()
+            ),
+            "{out:?}"
+        );
+        let byproduct = ProfilePaths::new(&root, ProfileId::A5).export;
+        for (fail, metadata) in [(Some("selection"), None), (None, Some("not json"))] {
+            fs::write(&byproduct, b"old").expect("stale byproduct");
+            let mut failing = Fake::new(&root, &A5, (80, 100), (0, 0));
+            failing.fail = fail;
+            if let Some(text) = metadata {
+                failing.metadata = text.to_owned();
+            }
+            let error = measure(&mut failing, &root, &A5, None).expect_err("incomplete");
+            assert!(error.0.starts_with("selection: "), "{error}");
+            if metadata.is_some() {
+                assert!(error.0.contains("metadata is not JSON"), "{error}");
+            }
+            assert_eq!(
+                failing.steps.len(),
+                1,
+                "nothing builds after a failed selection"
+            );
+            assert!(!byproduct.exists(), "no export survives a failed selection");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a6_has_no_metadata_step_and_reports_all_targets() {
+        let root = temp_root("a6-targets");
+        let mut fake = Fake::new(&root, &A6, (1, 1), (1, 1));
+        let (code, out, _) = execute(&mut fake, &root, &os(&["--profile", "a6"]));
+        assert_eq!(code, 0);
+        assert!(fake.steps.iter().all(|step| step.args[0] != "metadata"));
+        assert!(
+            out.contains(
+                &"coverage a6: excluded targets none; compiled test targets all".to_owned()
+            ),
+            "{out:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completed_runs_write_the_byproduct_and_json_out() {
+        for (tag, lines, code) in [("pass", (10, 10), 0), ("fail", (9, 10), 1)] {
+            let root = temp_root(&format!("write-{tag}"));
+            let mut fake = Fake::new(&root, &A6, lines, (1, 1));
+            let (exit, _, err) = execute(
+                &mut fake,
+                &root,
+                &os(&["--profile", "a6", "--json-out", "target/llvm-cov/out.json"]),
+            );
+            assert_eq!((exit, err.is_empty()), (code, true), "{tag}: {err:?}");
+            let paths = ProfilePaths::new(&root, ProfileId::A6);
+            for path in [paths.export.clone(), root.join("target/llvm-cov/out.json")] {
+                let text = fs::read_to_string(&path).expect("written");
+                assert_eq!(
+                    text,
+                    fake.export,
+                    "{tag}: exact bytes at {}",
+                    path.display()
+                );
+                let decoded: Value = serde_json::from_str(&text).expect("decodes");
+                assert_eq!(
+                    decoded,
+                    serde_json::from_str::<Value>(&fake.export).expect("json")
+                );
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+        assert_eq!(
+            resolve_output(Path::new("/r"), Path::new("/abs/x.json")),
+            PathBuf::from("/abs/x.json")
+        );
+        assert_eq!(
+            resolve_output(Path::new("/r"), Path::new("a/x.json")),
+            PathBuf::from("/r/a/x.json")
+        );
+    }
+
+    #[test]
+    fn json_out_is_cleared_with_the_byproduct() {
+        let root = temp_root("json-out-clear");
+        let out = root.join("target/llvm-cov/out.json");
+        fs::create_dir_all(out.parent().expect("parent")).expect("dir");
+        fs::write(&out, b"old").expect("write");
+        for stage in ["toolchain", "run"] {
+            fs::write(&out, b"old").expect("write");
+            let mut fake = Fake::new(&root, &A6, (1, 1), (1, 1));
+            fake.fail = Some(stage);
+            let error = measure(
+                &mut fake,
+                &root,
+                &A6,
+                Some(Path::new("target/llvm-cov/out.json")),
+            )
+            .expect_err("incomplete");
+            assert!(error.0.starts_with(&format!("{stage}: ")), "{error}");
+            assert!(
+                !out.exists(),
+                "{stage}: a stale --json-out never survives a failed run"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_failure_is_incomplete_and_leaves_no_export() {
+        let root = temp_root("write-fail");
+        fs::write(root.join("blocker"), b"a file, not a directory").expect("write");
+        let mut fake = Fake::new(&root, &A6, (1, 1), (1, 1));
+        let (code, out, err) = execute(
+            &mut fake,
+            &root,
+            &os(&["--profile", "a6", "--json-out", "blocker/out.json"]),
+        );
+        assert_eq!((code, out.is_empty()), (1, true));
+        assert!(
+            err[0].starts_with("coverage a6: INCOMPLETE: write: "),
+            "{err:?}"
+        );
+        assert!(!ProfilePaths::new(&root, ProfileId::A6).export.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

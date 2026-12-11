@@ -66,3 +66,22 @@ fn a_failing_wire_contract_step_fails_the_stage() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("step `grax-wire clippy` failed"));
 }
+
+#[test]
+fn coverage_usage_errors_exit_2_without_running_anything() {
+    for args in [
+        &["coverage"][..],
+        &["coverage", "--profile"],
+        &["coverage", "--profile", "a7"],
+        &["coverage", "--profile", "a6", "--min-lines", "1"],
+        &["coverage", "--profile", "a6", "--json-out", "x.json"],
+    ] {
+        let output = xtask(args);
+        assert_eq!(output.status.code(), Some(2), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).starts_with("coverage: "),
+            "args {args:?}"
+        );
+    }
+}

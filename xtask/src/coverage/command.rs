@@ -1,0 +1,943 @@
+//! `cargo xtask coverage --profile <a5|a6>`: one locked, isolated, instrumented nextest run over the
+//! profile's compiled selection, merged and exported over exactly the selected test binaries. Any
+//! failure on the way is INCOMPLETE, which is never shown as a measurement.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+use super::args::{self, CoverageArgs};
+use super::nextest_list;
+use super::profile::{self, Channel, Instrumentation, Profile, ProfileId};
+use super::summary::{self, RawVerdict, Summary};
+use super::toolchain::{self, SystemProbe, Tools};
+
+/// An inherited variable that would replace the instrumentation flags; removed from cargo steps.
+/// `RUSTC`, `RUSTDOC` and the wrappers are set explicitly instead (an empty wrapper also overrides
+/// a configured one).
+pub const CLEARED_ENV: [&str; 1] = ["CARGO_ENCODED_RUSTFLAGS"];
+
+/// One external command: program, arguments and the environment it sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+fn quoted(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+%@".contains(c));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+impl Step {
+    /// A shell-like rendering for evidence: `env -u …` for the cleared variables, then assignments.
+    pub fn render(&self) -> String {
+        let mut words: Vec<String> = Vec::new();
+        if !self.env.is_empty() {
+            words.push("env".to_owned());
+            for name in CLEARED_ENV {
+                words.push(format!("-u {name}"));
+            }
+            words.extend(self.env.iter().map(|(k, v)| format!("{k}={}", quoted(v))));
+        }
+        words.push(quoted(&self.program));
+        words.extend(self.args.iter().map(|arg| quoted(arg)));
+        words.join(" ")
+    }
+}
+
+/// External effects of a run; injected in tests.
+pub trait Runner {
+    fn tools(&mut self, channel: Channel) -> Result<Tools, String>;
+    /// Run to completion and return stdout; `Err` when it cannot start or exits non-zero.
+    fn capture(&mut self, step: &Step) -> Result<String, String>;
+    /// Run to completion with inherited output; `Err` when it cannot start or exits non-zero.
+    fn run(&mut self, step: &Step) -> Result<(), String>;
+}
+
+/// The system runner: every step runs at the workspace root.
+pub struct SystemRunner {
+    pub root: PathBuf,
+}
+
+impl SystemRunner {
+    fn command(&self, step: &Step) -> Command {
+        let mut command = Command::new(&step.program);
+        command.args(&step.args).current_dir(&self.root);
+        if !step.env.is_empty() {
+            for name in CLEARED_ENV {
+                command.env_remove(name);
+            }
+            command.envs(step.env.iter().map(|(k, v)| (k, v)));
+        }
+        command
+    }
+}
+
+impl Runner for SystemRunner {
+    fn tools(&mut self, channel: Channel) -> Result<Tools, String> {
+        toolchain::resolve(&mut SystemProbe, channel).map_err(|error| error.to_string())
+    }
+
+    fn capture(&mut self, step: &Step) -> Result<String, String> {
+        let output = self
+            .command(step)
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|error| format!("cannot run `{}`: {error}", step.render()))?;
+        if !output.status.success() {
+            return Err(format!("`{}` failed ({})", step.render(), output.status));
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|_| format!("`{}` printed non-UTF-8", step.render()))
+    }
+
+    fn run(&mut self, step: &Step) -> Result<(), String> {
+        let status = self
+            .command(step)
+            .status()
+            .map_err(|error| format!("cannot run `{}`: {error}", step.render()))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("`{}` failed ({status})", step.render()))
+        }
+    }
+}
+
+/// The per-profile files, all under `<root>/target/xtask-coverage/<profile>/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfilePaths {
+    pub build: PathBuf,
+    pub profraw: PathBuf,
+    pub merged: PathBuf,
+    /// The byproduct export (written from P3 on; cleared here).
+    pub export: PathBuf,
+}
+
+impl ProfilePaths {
+    pub fn new(root: &Path, id: ProfileId) -> Self {
+        let base = root.join("target").join("xtask-coverage").join(id.name());
+        Self {
+            build: base.join("build"),
+            profraw: base.join("profraw"),
+            merged: base.join("merged.profdata"),
+            export: base.join("export.json"),
+        }
+    }
+}
+
+/// The selection arguments shared by `nextest list` and `nextest run`.
+pub fn selection_args(profile: &Profile) -> Vec<String> {
+    let mut args: Vec<String> = ["--locked", "--profile", "default", "--all-features"]
+        .map(String::from)
+        .to_vec();
+    for package in profile.packages {
+        args.extend(["-p".to_owned(), (*package).to_owned()]);
+    }
+    args.extend(["-E".to_owned(), profile.filter.to_owned()]);
+    args
+}
+
+/// `nextest run` with the selection; reused verbatim by the producers.
+pub fn run_args(profile: &Profile) -> Vec<String> {
+    let mut args = vec!["nextest".to_owned(), "run".to_owned()];
+    args.extend(["--no-fail-fast", "--no-tests=fail"].map(String::from));
+    args.extend(selection_args(profile));
+    args
+}
+
+pub fn list_args(profile: &Profile) -> Vec<String> {
+    let mut args = vec!["nextest".to_owned(), "list".to_owned()];
+    args.extend(["--message-format", "json"].map(String::from));
+    args.extend(selection_args(profile));
+    args
+}
+
+pub fn rustflags(profile: &Profile) -> &'static str {
+    match profile.instrumentation {
+        Instrumentation::Lines => "-C instrument-coverage",
+        Instrumentation::LinesAndBranches => "-C instrument-coverage -Z coverage-options=branch",
+    }
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// A cargo step bound to the probed toolchain: its own `cargo`, `rustc` and `rustdoc`.
+pub fn cargo_step(
+    profile: &Profile,
+    tools: &Tools,
+    paths: &ProfilePaths,
+    args: Vec<String>,
+) -> Step {
+    let bin = tools.sysroot.join("bin");
+    Step {
+        program: path_text(&bin.join("cargo")),
+        args,
+        env: vec![
+            ("RUSTC".to_owned(), path_text(&bin.join("rustc"))),
+            ("RUSTDOC".to_owned(), path_text(&bin.join("rustdoc"))),
+            ("RUSTC_WRAPPER".to_owned(), String::new()),
+            ("RUSTC_WORKSPACE_WRAPPER".to_owned(), String::new()),
+            ("RUSTFLAGS".to_owned(), rustflags(profile).to_owned()),
+            ("CARGO_TARGET_DIR".to_owned(), path_text(&paths.build)),
+            (
+                "LLVM_PROFILE_FILE".to_owned(),
+                path_text(&paths.profraw.join("%p-%8m.profraw")),
+            ),
+        ],
+    }
+}
+
+/// Why a run produced no measurement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incomplete(pub String);
+
+impl fmt::Display for Incomplete {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn incomplete(stage: &str, why: impl fmt::Display) -> Incomplete {
+    Incomplete(format!("{stage}: {why}"))
+}
+
+#[derive(Debug, Clone)]
+pub struct Measurement {
+    pub tools: Tools,
+    pub run: Step,
+    pub objects: Vec<PathBuf>,
+    pub selected_tests: Vec<String>,
+    pub export: Value,
+    pub summary: Summary,
+    pub verdict: RawVerdict,
+}
+
+fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn reset_dir(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        other => other?,
+    }
+    fs::create_dir_all(path)
+}
+
+fn profraw_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "profraw") && path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Preflight, clear, list, run, merge, export, summarize: the first failure is INCOMPLETE.
+pub fn measure(
+    runner: &mut dyn Runner,
+    root: &Path,
+    profile: &Profile,
+) -> Result<Measurement, Incomplete> {
+    // Clear before anything can fail, so no failed run leaves an earlier export behind.
+    let paths = ProfilePaths::new(root, profile.id);
+    remove_file_if_present(&paths.export)
+        .and_then(|()| remove_file_if_present(&paths.merged))
+        .and_then(|()| reset_dir(&paths.profraw))
+        .map_err(|why| incomplete("clear", why))?;
+    let tools = runner
+        .tools(profile.channel)
+        .map_err(|why| incomplete("toolchain", why))?;
+
+    let list = cargo_step(profile, &tools, &paths, list_args(profile));
+    let listing = runner
+        .capture(&list)
+        .map_err(|why| incomplete("list", why))?;
+    let suites = nextest_list::parse(&listing).map_err(|why| incomplete("list", why))?;
+    let objects = nextest_list::object_set(&suites, profile.representative_test)
+        .map_err(|why| incomplete("list", why))?;
+    // Listing runs the instrumented binaries too; only the test run's profile data may count.
+    reset_dir(&paths.profraw).map_err(|why| incomplete("clear", why))?;
+
+    let run = cargo_step(profile, &tools, &paths, run_args(profile));
+    runner.run(&run).map_err(|why| incomplete("run", why))?;
+    let raw = profraw_files(&paths.profraw).map_err(|why| incomplete("profile data", why))?;
+    if raw.is_empty() {
+        return Err(incomplete(
+            "profile data",
+            format!("no .profraw file in {}", paths.profraw.display()),
+        ));
+    }
+
+    let mut merge_args = vec!["merge".to_owned(), "-sparse".to_owned()];
+    merge_args.extend(raw.iter().map(|path| path_text(path)));
+    merge_args.extend(["-o".to_owned(), path_text(&paths.merged)]);
+    let merge = Step {
+        program: path_text(&tools.llvm_profdata),
+        args: merge_args,
+        env: Vec::new(),
+    };
+    runner.run(&merge).map_err(|why| incomplete("merge", why))?;
+
+    let export_step = Step {
+        program: path_text(&tools.llvm_cov),
+        args: export_args(&paths.merged, &objects),
+        env: Vec::new(),
+    };
+    let text = runner
+        .capture(&export_step)
+        .map_err(|why| incomplete("export", why))?;
+    let export: Value = serde_json::from_str(&text)
+        .map_err(|why| incomplete("export", format!("not JSON: {why}")))?;
+    let summary =
+        summary::summarize(&export, root, profile).map_err(|why| incomplete("summary", why))?;
+    let verdict =
+        summary::raw_verdict(&summary.totals, profile).map_err(|why| incomplete("summary", why))?;
+    Ok(Measurement {
+        tools,
+        run,
+        selected_tests: nextest_list::selected_tests(&suites),
+        objects,
+        export,
+        summary,
+        verdict,
+    })
+}
+
+/// `llvm-cov export -instr-profile <merged> <first> -object <rest>…`: the full export, whose
+/// per-line segments `coverage-diff` needs and whose per-file summaries the verdict reads.
+pub fn export_args(merged: &Path, objects: &[PathBuf]) -> Vec<String> {
+    let mut args = vec![
+        "export".to_owned(),
+        "-instr-profile".to_owned(),
+        path_text(merged),
+    ];
+    for (index, object) in objects.iter().enumerate() {
+        if index > 0 {
+            args.push("-object".to_owned());
+        }
+        args.push(path_text(object));
+    }
+    args
+}
+
+fn ratio((covered, total): (u64, u64), uncovered: u64) -> String {
+    format!("{covered}/{total} ({uncovered} uncovered)")
+}
+
+fn mark(pass: bool) -> &'static str {
+    if pass {
+        "pass"
+    } else {
+        "miss"
+    }
+}
+
+/// The report of a completed run, one `coverage <profile>: …` line per fact.
+pub fn report(profile: &Profile, measurement: &Measurement) -> Vec<String> {
+    let name = profile.id.name();
+    let totals = &measurement.summary.totals;
+    let identity = measurement
+        .tools
+        .rustc_identity
+        .lines()
+        .next()
+        .unwrap_or_default();
+    let mut lines = vec![
+        format!(
+            "packages {}; filter {}; representative {}",
+            profile.packages.join(","),
+            profile.filter,
+            profile.representative_test
+        ),
+        format!(
+            "toolchain {identity}; llvm {}",
+            measurement.tools.llvm_major
+        ),
+        format!("command {}", measurement.run.render()),
+        format!(
+            "objects {}; selected tests {}; in-scope files {}; excluded files {}",
+            measurement.objects.len(),
+            measurement.selected_tests.len(),
+            measurement.summary.files.len(),
+            measurement.summary.excluded
+        ),
+        format!("lines {}", ratio(totals.lines(), totals.uncovered_lines())),
+        format!(
+            "branches {}",
+            ratio(totals.branches(), totals.uncovered_branches())
+        ),
+    ];
+    let mut floors = vec![format!(
+        "lines >= {}% {}",
+        profile.min_lines,
+        mark(measurement.verdict.lines_pass)
+    )];
+    if let (Some(min), Some(pass)) = (profile.min_branches, measurement.verdict.branches_pass) {
+        floors.push(format!("branches >= {min}% {}", mark(pass)));
+    }
+    lines.push(format!(
+        "raw verdict {} ({})",
+        if measurement.verdict.pass {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        floors.join(", ")
+    ));
+    lines
+        .into_iter()
+        .map(|line| format!("coverage {name}: {line}"))
+        .collect()
+}
+
+/// Exit 0 raw PASS, 1 raw FAIL or INCOMPLETE, 2 usage error.
+pub fn execute(
+    runner: &mut dyn Runner,
+    root: &Path,
+    args: &[OsString],
+) -> (i32, Vec<String>, Vec<String>) {
+    let CoverageArgs {
+        profile: id,
+        json_out,
+    } = match args::parse(args) {
+        Ok(parsed) => parsed,
+        Err(error) => return (2, Vec::new(), vec![format!("coverage: {error}")]),
+    };
+    if json_out.is_some() {
+        return (
+            2,
+            Vec::new(),
+            vec![
+                "coverage: --json-out is not available until the export byproduct lands".to_owned(),
+            ],
+        );
+    }
+    let profile = profile::profile(id);
+    match measure(runner, root, profile) {
+        Ok(measurement) => {
+            let code = if measurement.verdict.pass { 0 } else { 1 };
+            (code, report(profile, &measurement), Vec::new())
+        }
+        Err(why) => (
+            1,
+            Vec::new(),
+            vec![format!("coverage {}: INCOMPLETE: {why}", id.name())],
+        ),
+    }
+}
+
+pub fn run(args: &[OsString]) -> i32 {
+    let root = crate::feature_policy::workspace_root();
+    let (code, out, err) = execute(&mut SystemRunner { root: root.clone() }, &root, args);
+    for line in out {
+        println!("{line}");
+    }
+    for line in err {
+        eprintln!("{line}");
+    }
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coverage::nextest_list::tests::listing;
+    use crate::coverage::profile::{A5, A6};
+    use serde_json::json;
+
+    const STAGES: [&str; 7] = [
+        "toolchain",
+        "list",
+        "run",
+        "profile data",
+        "merge",
+        "export",
+        "summary",
+    ];
+
+    fn tools(channel: &str) -> Tools {
+        let sysroot = PathBuf::from(format!("/sys/{channel}"));
+        let bin = sysroot.join("lib/rustlib/host/bin");
+        Tools {
+            rustc_identity: format!("rustc {channel}\nhost: host"),
+            sysroot,
+            host: "host".to_owned(),
+            llvm_profdata: bin.join("llvm-profdata"),
+            llvm_cov: bin.join("llvm-cov"),
+            llvm_major: 20,
+        }
+    }
+
+    fn export_text(
+        root: &Path,
+        crate_name: &str,
+        lines: (u64, u64),
+        branches: (u64, u64),
+    ) -> String {
+        let file = root.join("crates").join(crate_name).join("src/lib.rs");
+        json!({ "type": "llvm.coverage.json.export", "data": [ { "files": [ {
+            "filename": file.to_string_lossy(),
+            "summary": {
+                "lines": { "count": lines.1, "covered": lines.0 },
+                "branches": { "count": branches.1, "covered": branches.0 } } } ] } ] })
+        .to_string()
+    }
+
+    /// Scripted effects; `fail` names the stage that fails.
+    struct Fake {
+        fail: Option<&'static str>,
+        listing: String,
+        export: String,
+        steps: Vec<Step>,
+        /// At list time: (stale profraw present, stale merged present, stale byproduct present).
+        stale_at_list: Option<(bool, bool, bool)>,
+        preflights: usize,
+    }
+
+    impl Fake {
+        fn new(root: &Path, profile: &Profile, lines: (u64, u64), branches: (u64, u64)) -> Self {
+            let crate_name = profile.scope_crates[0];
+            Self {
+                fail: None,
+                listing: listing(&[
+                    (
+                        "pkg::other",
+                        "/b/other",
+                        &[("unrelated", "mismatch", false)],
+                    ),
+                    (
+                        "pkg::rep",
+                        "/b/rep",
+                        &[(profile.representative_test, "matches", false)],
+                    ),
+                    (
+                        "pkg",
+                        "/b/lib",
+                        &[("unit", "matches", false), ("slow", "matches", true)],
+                    ),
+                ]),
+                export: export_text(root, crate_name, lines, branches),
+                steps: Vec::new(),
+                stale_at_list: None,
+                preflights: 0,
+            }
+        }
+
+        fn failing(&self, stage: &str) -> Result<(), String> {
+            if self.fail == Some(stage) {
+                Err(format!("injected {stage} failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn profraw_dir(step: &Step) -> PathBuf {
+        let pattern = &step
+            .env
+            .iter()
+            .find(|(k, _)| k == "LLVM_PROFILE_FILE")
+            .expect("set")
+            .1;
+        Path::new(pattern).parent().expect("dir").to_path_buf()
+    }
+
+    impl Runner for Fake {
+        fn tools(&mut self, channel: Channel) -> Result<Tools, String> {
+            self.preflights += 1;
+            self.failing("toolchain")?;
+            Ok(tools(match channel {
+                Channel::Default => "default",
+                Channel::Nightly => "nightly",
+            }))
+        }
+
+        fn capture(&mut self, step: &Step) -> Result<String, String> {
+            self.steps.push(step.clone());
+            if step.args[..2] == ["nextest", "list"] {
+                let dir = profraw_dir(step);
+                let base = dir.parent().expect("base");
+                self.stale_at_list = Some((
+                    dir.join("stale.profraw").exists(),
+                    base.join("merged.profdata").exists(),
+                    base.join("export.json").exists(),
+                ));
+                // Listing executes instrumented binaries; its profile data must not count.
+                fs::write(dir.join("list.profraw"), b"list").expect("write");
+                self.failing("list")?;
+                Ok(self.listing.clone())
+            } else {
+                self.failing("export")?;
+                Ok(self.export.clone())
+            }
+        }
+
+        fn run(&mut self, step: &Step) -> Result<(), String> {
+            self.steps.push(step.clone());
+            if step.args.first().map(String::as_str) == Some("nextest") {
+                let dir = profraw_dir(step);
+                assert!(!dir.join("list.profraw").exists(), "listing data cleared");
+                if self.fail != Some("profile data") {
+                    fs::write(dir.join("1-1.profraw"), b"run").expect("write");
+                }
+                self.failing("run")
+            } else {
+                self.failing("merge")
+            }
+        }
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("xtask-cov-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temp root");
+        root
+    }
+
+    fn strings(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    fn os(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a6_steps_are_locked_and_instrumented() {
+        let root = temp_root("a6");
+        let mut fake = Fake::new(&root, &A6, (100, 100), (10, 10));
+        let measured = measure(&mut fake, &root, &A6).expect("completes");
+        let base = root.join("target/xtask-coverage/a6");
+        let env = vec![
+            ("RUSTC".to_owned(), "/sys/nightly/bin/rustc".to_owned()),
+            ("RUSTDOC".to_owned(), "/sys/nightly/bin/rustdoc".to_owned()),
+            ("RUSTC_WRAPPER".to_owned(), String::new()),
+            ("RUSTC_WORKSPACE_WRAPPER".to_owned(), String::new()),
+            (
+                "RUSTFLAGS".to_owned(),
+                "-C instrument-coverage -Z coverage-options=branch".to_owned(),
+            ),
+            (
+                "CARGO_TARGET_DIR".to_owned(),
+                path_text(&base.join("build")),
+            ),
+            (
+                "LLVM_PROFILE_FILE".to_owned(),
+                path_text(&base.join("profraw/%p-%8m.profraw")),
+            ),
+        ];
+        let selection = [
+            "--locked",
+            "--profile",
+            "default",
+            "--all-features",
+            "-p",
+            "grax-wire",
+            "-E",
+            "all()",
+        ];
+        let mut list = strings(&["nextest", "list", "--message-format", "json"]);
+        list.extend(strings(&selection));
+        let mut run = strings(&["nextest", "run", "--no-fail-fast", "--no-tests=fail"]);
+        run.extend(strings(&selection));
+        let merged = path_text(&base.join("merged.profdata"));
+        let expected = vec![
+            Step {
+                program: "/sys/nightly/bin/cargo".to_owned(),
+                args: list,
+                env: env.clone(),
+            },
+            Step {
+                program: "/sys/nightly/bin/cargo".to_owned(),
+                args: run,
+                env,
+            },
+            Step {
+                program: "/sys/nightly/lib/rustlib/host/bin/llvm-profdata".to_owned(),
+                args: vec![
+                    "merge".to_owned(),
+                    "-sparse".to_owned(),
+                    path_text(&base.join("profraw/1-1.profraw")),
+                    "-o".to_owned(),
+                    merged.clone(),
+                ],
+                env: Vec::new(),
+            },
+            Step {
+                program: "/sys/nightly/lib/rustlib/host/bin/llvm-cov".to_owned(),
+                args: strings(&[
+                    "export",
+                    "-instr-profile",
+                    &merged,
+                    "/b/lib",
+                    "-object",
+                    "/b/rep",
+                ]),
+                env: Vec::new(),
+            },
+        ];
+        assert_eq!(fake.steps, expected);
+        assert_eq!(measured.run, expected[1]);
+        assert!(measured.verdict.pass);
+        assert_eq!(measured.selected_tests.len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a5_uses_default_toolchain_lines_only_and_profile_order() {
+        let root = temp_root("a5");
+        let mut fake = Fake::new(&root, &A5, (80, 100), (0, 0));
+        let measured = measure(&mut fake, &root, &A5).expect("completes");
+        let run = &fake.steps[1];
+        assert_eq!(run.program, "/sys/default/bin/cargo");
+        let packages: Vec<&str> = run
+            .args
+            .windows(2)
+            .filter(|pair| pair[0] == "-p")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(packages, A5.packages);
+        assert_eq!(run.args[run.args.len() - 2..], ["-E", "binary(/^phase5_/)"]);
+        assert!(run.args.contains(&"--all-features".to_owned()));
+        assert!(run
+            .env
+            .contains(&("RUSTFLAGS".to_owned(), "-C instrument-coverage".to_owned())));
+        assert!(
+            path_text(&root.join("target/xtask-coverage/a5/build"))
+                == run
+                    .env
+                    .iter()
+                    .find(|(k, _)| k == "CARGO_TARGET_DIR")
+                    .expect("set")
+                    .1
+        );
+        assert!(measured.verdict.pass, "80% meets the A5 floor");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_profraw_profdata_and_byproduct_are_cleared_first() {
+        let root = temp_root("stale");
+        let paths = ProfilePaths::new(&root, ProfileId::A6);
+        fs::create_dir_all(&paths.profraw).expect("dir");
+        fs::write(paths.profraw.join("stale.profraw"), b"old").expect("write");
+        fs::write(&paths.merged, b"old").expect("write");
+        fs::write(&paths.export, b"old").expect("write");
+        let mut fake = Fake::new(&root, &A6, (100, 100), (10, 10));
+        measure(&mut fake, &root, &A6).expect("completes");
+        assert_eq!(fake.stale_at_list, Some((false, false, false)));
+        assert!(!paths.profraw.join("stale.profraw").exists());
+        assert!(
+            !paths.export.exists(),
+            "the byproduct is only written from P3 on"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_argv_has_exactly_the_object_set() {
+        let objects = [
+            PathBuf::from("/b/a"),
+            PathBuf::from("/b/b"),
+            PathBuf::from("/b/c"),
+        ];
+        assert_eq!(
+            export_args(Path::new("/m.profdata"), &objects),
+            strings(&[
+                "export",
+                "-instr-profile",
+                "/m.profdata",
+                "/b/a",
+                "-object",
+                "/b/b",
+                "-object",
+                "/b/c"
+            ])
+        );
+    }
+
+    #[test]
+    fn each_failing_stage_is_incomplete_without_a_measurement() {
+        for stage in STAGES {
+            let root = temp_root(&format!("fail-{}", stage.replace(' ', "-")));
+            let paths = ProfilePaths::new(&root, ProfileId::A6);
+            fs::create_dir_all(&paths.profraw).expect("dir");
+            fs::write(paths.profraw.join("stale.profraw"), b"old").expect("write");
+            fs::write(&paths.merged, b"old").expect("write");
+            fs::write(&paths.export, b"old").expect("write");
+            let mut fake = Fake::new(&root, &A6, (100, 100), (10, 10));
+            if stage == "summary" {
+                fake.export = export_text(&root, "grax-other", (1, 1), (1, 1));
+            } else {
+                fake.fail = Some(stage);
+            }
+            let (code, out, err) = execute(&mut fake, &root, &os(&["--profile", "a6"]));
+            assert_eq!(code, 1, "{stage}");
+            assert!(out.is_empty(), "{stage}: no measurement is shown: {out:?}");
+            assert_eq!(err.len(), 1, "{stage}");
+            assert!(
+                err[0].starts_with(&format!("coverage a6: INCOMPLETE: {stage}: ")),
+                "{stage}: {}",
+                err[0]
+            );
+            assert!(
+                !paths.export.exists(),
+                "{stage}: no earlier export survives"
+            );
+            assert!(!paths.profraw.join("stale.profraw").exists(), "{stage}");
+            assert!(
+                !paths.merged.exists(),
+                "{stage}: cleared, even before the preflight"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn listing_without_the_representative_is_incomplete() {
+        let root = temp_root("norep");
+        let mut fake = Fake::new(&root, &A6, (100, 100), (10, 10));
+        fake.listing = listing(&[("pkg", "/b/lib", &[("unit", "matches", false)])]);
+        let error = measure(&mut fake, &root, &A6).expect_err("incomplete");
+        assert!(
+            error.0.starts_with("list: ") && error.0.contains("representative"),
+            "{error}"
+        );
+        assert_eq!(fake.steps.len(), 1, "nothing runs after a failed list");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completed_below_floor_exits_1_with_totals() {
+        let root = temp_root("below");
+        let mut fake = Fake::new(&root, &A6, (987, 1000), (97, 100));
+        let (code, out, err) = execute(&mut fake, &root, &os(&["--profile", "a6"]));
+        assert_eq!(code, 1);
+        assert!(err.is_empty());
+        assert!(out.iter().all(|line| line.starts_with("coverage a6: ")));
+        assert!(
+            out.contains(&"coverage a6: lines 987/1000 (13 uncovered)".to_owned()),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&"coverage a6: branches 97/100 (3 uncovered)".to_owned()),
+            "{out:?}"
+        );
+        assert_eq!(
+            out.last().expect("verdict"),
+            "coverage a6: raw verdict FAIL (lines >= 100% miss, branches >= 100% miss)"
+        );
+        assert!(out.iter().any(|line| line
+            .starts_with("coverage a6: packages grax-wire; filter all(); representative ")));
+        assert!(out
+            .iter()
+            .any(|line| line.starts_with("coverage a6: command env -u CARGO_ENCODED_RUSTFLAGS")));
+        assert!(!out.iter().any(|line| line.contains("INCOMPLETE")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completed_pass_exits_0() {
+        let root = temp_root("pass");
+        let mut fake = Fake::new(&root, &A6, (1000, 1000), (100, 100));
+        let (code, out, err) = execute(&mut fake, &root, &os(&["--profile", "a6"]));
+        assert_eq!((code, err.is_empty()), (0, true));
+        assert_eq!(
+            out.last().expect("verdict"),
+            "coverage a6: raw verdict PASS (lines >= 100% pass, branches >= 100% pass)"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_errors_and_json_out_exit_2_before_any_step() {
+        let root = temp_root("usage");
+        for args in [
+            &[][..],
+            &["--profile", "a7"],
+            &["--profile", "a5", "--min-lines", "1"],
+            &["--profile", "a6", "--json-out", "x.json"],
+        ] {
+            let mut fake = Fake::new(&root, &A6, (1, 1), (1, 1));
+            let (code, out, err) = execute(&mut fake, &root, &os(args));
+            assert_eq!(code, 2, "{args:?}");
+            assert!(out.is_empty() && err.len() == 1, "{args:?}");
+            assert!(fake.steps.is_empty() && fake.preflights == 0, "{args:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn render_quotes_and_names_cleared_env() {
+        let step = Step {
+            program: "/c/cargo".to_owned(),
+            args: strings(&["-E", "binary(/^phase5_/)"]),
+            env: vec![("RUSTFLAGS".to_owned(), "-C instrument-coverage".to_owned())],
+        };
+        assert_eq!(
+            step.render(),
+            "env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS='-C instrument-coverage' /c/cargo -E 'binary(/^phase5_/)'"
+        );
+    }
+
+    #[test]
+    fn system_commands_remove_overrides_and_set_the_step_env() {
+        let runner = SystemRunner {
+            root: PathBuf::from("/work"),
+        };
+        let tools = tools("nightly");
+        let paths = ProfilePaths::new(Path::new("/work"), ProfileId::A6);
+        let step = cargo_step(&A6, &tools, &paths, run_args(&A6));
+        let command = runner.command(&step);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for name in CLEARED_ENV {
+            assert!(envs.contains(&(name.to_owned(), None)), "{name} removed");
+        }
+        for (k, v) in &step.env {
+            assert!(envs.contains(&(k.clone(), Some(v.clone()))), "{k} set");
+        }
+        assert!(envs.contains(&("RUSTC_WRAPPER".to_owned(), Some(String::new()))));
+        assert_eq!(command.get_current_dir(), Some(Path::new("/work")));
+        let merge = Step {
+            program: "p".to_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+        };
+        assert_eq!(
+            runner.command(&merge).get_envs().count(),
+            0,
+            "llvm tools inherit the env"
+        );
+    }
+}

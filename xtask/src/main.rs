@@ -2,17 +2,26 @@
 
 #![forbid(unsafe_code)]
 
-const USAGE: &str = "usage: cargo xtask <feature-policy|wire-contract>";
+const USAGE: &str = "usage: cargo xtask <feature-policy|wire-contract|coverage --profile <a5|a6>>";
+
+fn exit_code(passed: bool) -> i32 {
+    if passed {
+        0
+    } else {
+        1
+    }
+}
 
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let passed = match args.as_slice() {
-        [stage] if stage == "feature-policy" => xtask::feature_policy::run(),
-        [stage] if stage == "wire-contract" => xtask::wire_contract::run(),
+    let code = match args.as_slice() {
+        [stage] if stage == "feature-policy" => exit_code(xtask::feature_policy::run()),
+        [stage] if stage == "wire-contract" => exit_code(xtask::wire_contract::run()),
+        [stage, rest @ ..] if stage == "coverage" => xtask::coverage::command::run(rest),
         _ => {
             eprintln!("{USAGE}");
-            std::process::exit(2);
+            2
         }
     };
-    std::process::exit(if passed { 0 } else { 1 });
+    std::process::exit(code);
 }

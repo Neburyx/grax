@@ -3,6 +3,8 @@
 //! constant in [`profile`].
 
 pub mod args;
+pub mod command;
+pub mod nextest_list;
 pub mod profile;
 pub mod summary;
 pub mod toolchain;

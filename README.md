@@ -4,9 +4,9 @@ Grax is an embeddable property-graph database written in Rust. It ships as a lib
 HTTP/gRPC server (`grax-server`), and an interactive REPL (`grax`, from `grax-cli`), and it speaks a
 Cypher-style query language.
 
-The storage layer currently runs on [redb](https://github.com/cberner/redb). A move to RocksDB is
-planned in [`rocksdb/`](rocksdb/00-README.md), and [`rocksdb/MIGRATION.md`](rocksdb/MIGRATION.md)
-tracks its status.
+The storage layer runs on [redb](https://github.com/cberner/redb). A move to RocksDB is planned;
+[`spikes/rocksdb-spike`](spikes/rocksdb-spike) holds the throwaway feasibility spike and
+[`spikes/spike-report.md`](spikes/spike-report.md) its findings.
 
 ## Workspace layout
 
@@ -14,26 +14,24 @@ tracks its status.
 |---|---|
 | `crates/grax-core` | IDs, `Value`, recursive `ResultCell`, comparison regimes, memory governor |
 | `crates/grax-storage` | Catalog/storage traits, `ReadView`, `WriteGate`, redb backend |
-| `crates/grax-topology` | Adjacency/topology views over storage *(stub, see below)* |
-| `crates/grax-traverse` | Traversal engine *(stub)* |
+| `crates/grax-topology` | Adjacency/topology views over storage read products |
+| `crates/grax-traverse` | Traversal executor: operator pipeline, row frames, execution context |
 | `crates/grax-index` | Planner-facing index trait: seek, DDL, cardinality |
 | `crates/grax-query` | Lexer, parser, AST, planner, executor |
-| `crates/grax-wire` | Wire-format codec *(stub)* |
+| `crates/grax-wire` | Wire format: DTOs, codecs and canonical fixtures |
 | `crates/grax` | Embedded facade: public API and structured logging |
 | `crates/grax-server` | Writer lane, bounded read executor, HTTP (`axum`) and gRPC (`tonic`) |
 | `crates/grax-cli` | `grax` REPL shell |
 | `crates/grax-testkit` | Dev-only oracle model, generators, fakes, vector loader |
 | `crates/fence-windows` | Windows-only storage shim *(stub)* |
-| `xtask` | Workspace automation: gates, CI mirror, coverage *(stub)* |
+| `xtask` | Workspace automation entry point for `cargo xtask` *(placeholder, see below)* |
 | `bench/` | `graxbench` crate, Python/shell harnesses, Neo4j comparison, results |
 | `spec/` | Normative specs: durability, wire format, value and aggregate semantics, perf contract |
 | `spikes/` | Throwaway architecture spikes, each its own isolated Cargo workspace |
-| `rocksdb/` | redb to RocksDB migration plan, phase specs, and evidence |
 | `scripts/` | Helper scripts for loading data and running queries |
 
-> **Note:** `grax-topology`, `grax-traverse`, `grax-wire`, `fence-windows`, and `xtask` are
-> currently empty placeholders. They let the workspace resolve, but the build will fail until the
-> real crates are restored.
+> **Note:** `fence-windows` and `xtask` are placeholder stubs. They let the workspace resolve, but
+> `cargo xtask` currently exits with an error, so use the plain `cargo` commands below.
 
 ## Requirements
 
@@ -49,9 +47,6 @@ cargo test --workspace                 # or: cargo nextest run --workspace
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo bench -p grax-core
-
-cargo xtask gate <phase>               # fmt + clippy + build + tests
-cargo xtask ci                         # full local CI mirror
 ```
 
 ## Running

@@ -30,13 +30,13 @@ impl fmt::Display for IngressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             IngressError::Missing(path) => {
-                write!(f, "missing evidence: no sidecar at {}", path.display())
+                write!(f, "missing evidence: no sidecar at {path:?}")
             }
             IngressError::Unreadable { path, why } => {
-                write!(f, "unreadable sidecar {}: {why}", path.display())
+                write!(f, "unreadable sidecar {path:?}: {why:?}")
             }
             IngressError::Malformed { path, why } => {
-                write!(f, "malformed sidecar {}: {why}", path.display())
+                write!(f, "malformed sidecar {path:?}: {why:?}")
             }
         }
     }

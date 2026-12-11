@@ -178,3 +178,63 @@ fn coverage_diff_without_an_export_exits_1_with_an_error() {
         String::from_utf8_lossy(&output.stderr).starts_with("coverage-diff: ERROR: cannot read")
     );
 }
+
+#[test]
+fn perf_gate_usage_errors_exit_2_before_any_io() {
+    for args in [
+        &["perf-gate"][..],
+        &["perf-gate", "--baseline", "p4"],
+        &["perf-gate", "--r10", "--before", "b"],
+        &["perf-gate", "--verbose"],
+    ] {
+        let output = xtask(args);
+        assert_eq!(output.status.code(), Some(2), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).starts_with("perf-gate: "));
+    }
+}
+
+#[test]
+fn perf_gate_without_a_sidecar_is_missing_evidence() {
+    // A fresh repository root with no `target/phase5-evidence/p5.json`.
+    let root =
+        std::env::temp_dir().join(format!("xtask-dispatch-perf-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("root");
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .status()
+        .expect("git init");
+    assert!(init.success());
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args([
+            "perf-gate",
+            "--baseline",
+            "p5",
+            "--contract",
+            "spec/perf-contract.md",
+            "--hard-floors",
+            "HF-1,HF-2,HF-3,HF-4,HF-5,HF-6",
+            "--on-miss",
+            "require-adr-amendment",
+        ])
+        .current_dir(&root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("run the xtask binary");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("perf-gate sidecar: missing evidence: "),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}

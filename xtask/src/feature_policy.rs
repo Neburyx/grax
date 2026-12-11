@@ -721,12 +721,98 @@ pub fn check_tonic_features(facts: &Facts) -> Vec<Violation> {
         .collect()
 }
 
-/// A facts-based rule: its queries, the projection filter, and the check over the projection.
-type FactsRule = (
-    &'static [RootedQuery],
-    fn(&str) -> bool,
-    fn(&Facts) -> Vec<Violation>,
-);
+/// Where the pinned resolution bases live, relative to the workspace root.
+pub const FIXTURE_DIR: &str = "xtask/src/feature_policy/fixtures";
+
+pub const WORKSPACE_FIXTURE: &str = "workspace-normal.txt";
+pub const WORKSPACE_BASE: &str = include_str!("feature_policy/fixtures/workspace-normal.txt");
+pub const SHIM_BASE: &str = include_str!("feature_policy/fixtures/fence-windows.txt");
+pub const CLI_BASE: &str = include_str!("feature_policy/fixtures/cli-reach.txt");
+pub const WIRE_BASE: &str = include_str!("feature_policy/fixtures/wire-direct.txt");
+pub const RUNTIME_BASE: &str = include_str!("feature_policy/fixtures/runtime-reach.txt");
+pub const TOKIO_BASE: &str = include_str!("feature_policy/fixtures/tokio-features.txt");
+pub const TONIC_BASE: &str = include_str!("feature_policy/fixtures/tonic-features.txt");
+
+/// A facts-based rule pinned to its committed base: the base's file name and content, the queries
+/// (arguments and targets) that produce it, the projection filter, and the check.
+pub struct PinnedRule {
+    pub fixture: &'static str,
+    pub base: &'static str,
+    pub queries: &'static [RootedQuery],
+    pub keep: fn(&str) -> bool,
+    pub check: fn(&Facts) -> Vec<Violation>,
+}
+
+fn keep_all(_: &str) -> bool {
+    true
+}
+
+pub const PINNED_RULES: [PinnedRule; 6] = [
+    PinnedRule {
+        fixture: "fence-windows.txt",
+        base: SHIM_BASE,
+        queries: &SHIM_QUERIES,
+        keep: keep_all,
+        check: check_shim_edge,
+    },
+    PinnedRule {
+        fixture: "cli-reach.txt",
+        base: CLI_BASE,
+        queries: std::slice::from_ref(&CLI_QUERY),
+        keep: cli_relevant,
+        check: check_cli_denylist,
+    },
+    PinnedRule {
+        fixture: "wire-direct.txt",
+        base: WIRE_BASE,
+        queries: &WIRE_QUERIES,
+        keep: keep_all,
+        check: check_wire_leaf,
+    },
+    PinnedRule {
+        fixture: "runtime-reach.txt",
+        base: RUNTIME_BASE,
+        queries: &RUNTIME_QUERIES,
+        keep: runtime_relevant,
+        check: check_runtime_confinement,
+    },
+    PinnedRule {
+        fixture: "tokio-features.txt",
+        base: TOKIO_BASE,
+        queries: std::slice::from_ref(&TOKIO_FEATURES_QUERY),
+        keep: keep_all,
+        check: check_no_multi_thread_runtime,
+    },
+    PinnedRule {
+        fixture: "tonic-features.txt",
+        base: TONIC_BASE,
+        queries: std::slice::from_ref(&TONIC_FEATURES_QUERY),
+        keep: keep_all,
+        check: check_tonic_features,
+    },
+];
+
+/// A committed base must equal the live normalized projection, compared as line sets, so that any
+/// lock or feature drift forces a reviewed refresh of the fixture.
+pub fn check_pinned(fixture_path: &str, base: &str, live: &str) -> Option<Violation> {
+    let base: BTreeSet<&str> = base
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let live: BTreeSet<&str> = live
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if base == live {
+        return None;
+    }
+    let missing: Vec<&str> = base.difference(&live).copied().collect();
+    let unexpected: Vec<&str> = live.difference(&base).copied().collect();
+    Some(Violation(format!(
+        "pinned resolution fixture {fixture_path} no longer equals the live locked resolution: \
+         missing {missing:?}; unexpected {unexpected:?}; refresh it in a reviewed change"
+    )))
+}
 
 fn live_facts(
     queries: &[RootedQuery],
@@ -761,38 +847,26 @@ fn evaluate() -> Vec<Violation> {
     match cargo_stdout(&WORKSPACE_NORMAL_ARGS).and_then(|text| parse_depth_tree(&text)) {
         Ok(nodes) => {
             let graph = WorkspaceGraph::from_tree(&nodes);
+            violations.extend(check_pinned(
+                &format!("{FIXTURE_DIR}/{WORKSPACE_FIXTURE}"),
+                WORKSPACE_BASE,
+                &graph.render(),
+            ));
             violations.extend(check_layer_direction(&graph));
             violations.extend(check_non_shipping_boundary(&graph));
         }
         Err(violation) => violations.push(violation),
     }
-    let rules: [FactsRule; 6] = [
-        (&SHIM_QUERIES, |_| true, check_shim_edge),
-        (
-            std::slice::from_ref(&CLI_QUERY),
-            cli_relevant,
-            check_cli_denylist,
-        ),
-        (&WIRE_QUERIES, |_| true, check_wire_leaf),
-        (
-            &RUNTIME_QUERIES,
-            runtime_relevant,
-            check_runtime_confinement,
-        ),
-        (
-            std::slice::from_ref(&TOKIO_FEATURES_QUERY),
-            |_| true,
-            check_no_multi_thread_runtime,
-        ),
-        (
-            std::slice::from_ref(&TONIC_FEATURES_QUERY),
-            |_| true,
-            check_tonic_features,
-        ),
-    ];
-    for (queries, keep, check) in rules {
-        match live_facts(queries, keep) {
-            Ok(facts) => violations.extend(check(&facts)),
+    for rule in &PINNED_RULES {
+        match live_facts(rule.queries, rule.keep) {
+            Ok(facts) => {
+                violations.extend(check_pinned(
+                    &format!("{FIXTURE_DIR}/{}", rule.fixture),
+                    rule.base,
+                    &render_facts(&facts),
+                ));
+                violations.extend((rule.check)(&facts));
+            }
             Err(errors) => violations.extend(errors),
         }
     }
@@ -815,7 +889,7 @@ pub fn run() -> bool {
 mod tests {
     use super::*;
 
-    const BASE: &str = include_str!("feature_policy/fixtures/workspace-normal.txt");
+    const BASE: &str = WORKSPACE_BASE;
 
     fn base() -> WorkspaceGraph {
         WorkspaceGraph::parse(BASE).expect("committed base parses")
@@ -1009,10 +1083,6 @@ mod tests {
         assert_eq!(check_non_shipping_boundary(&graph), Vec::new());
         assert_eq!(check_layer_direction(&graph), Vec::new());
     }
-
-    const SHIM_BASE: &str = include_str!("feature_policy/fixtures/fence-windows.txt");
-    const CLI_BASE: &str = include_str!("feature_policy/fixtures/cli-reach.txt");
-    const WIRE_BASE: &str = include_str!("feature_policy/fixtures/wire-direct.txt");
 
     fn facts(text: &str) -> Facts {
         let facts = parse_facts(text).expect("committed base parses");
@@ -1268,10 +1338,6 @@ mod tests {
         assert_eq!(normal, WIRE_LEAF_NORMAL.to_vec());
     }
 
-    const RUNTIME_BASE: &str = include_str!("feature_policy/fixtures/runtime-reach.txt");
-    const TOKIO_BASE: &str = include_str!("feature_policy/fixtures/tokio-features.txt");
-    const TONIC_BASE: &str = include_str!("feature_policy/fixtures/tonic-features.txt");
-
     #[test]
     fn committed_runtime_base_passes() {
         let facts = facts(RUNTIME_BASE);
@@ -1438,5 +1504,86 @@ mod tests {
                 ))]
             );
         }
+    }
+
+    #[test]
+    fn every_committed_base_is_pinned() {
+        let mut on_disk: Vec<String> = std::fs::read_dir(workspace_root().join(FIXTURE_DIR))
+            .expect("fixtures directory")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        on_disk.sort();
+        let mut pinned: Vec<&str> = PINNED_RULES.iter().map(|rule| rule.fixture).collect();
+        pinned.push(WORKSPACE_FIXTURE);
+        pinned.sort();
+        assert_eq!(on_disk, pinned);
+    }
+
+    #[test]
+    fn pinned_rules_carry_their_own_base() {
+        for rule in &PINNED_RULES {
+            let on_disk =
+                std::fs::read_to_string(workspace_root().join(FIXTURE_DIR).join(rule.fixture))
+                    .expect("read fixture");
+            assert_eq!(rule.base, on_disk, "{}", rule.fixture);
+            assert_eq!(
+                render_facts(&facts(rule.base)),
+                rule.base,
+                "{} is canonical",
+                rule.fixture
+            );
+            assert_eq!(
+                (rule.check)(&facts(rule.base)),
+                Vec::new(),
+                "{} passes its rule",
+                rule.fixture
+            );
+        }
+    }
+
+    #[test]
+    fn equal_base_passes() {
+        assert_eq!(check_pinned("f", CLI_BASE, CLI_BASE), None);
+    }
+
+    #[test]
+    fn pinned_comparison_is_by_line_set() {
+        let reversed: String = CLI_BASE
+            .lines()
+            .rev()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(check_pinned("f", CLI_BASE, &reversed), None);
+        let doubled = format!("{CLI_BASE}{CLI_BASE}");
+        assert_eq!(check_pinned("f", CLI_BASE, &doubled), None);
+    }
+
+    #[test]
+    fn perturbed_base_is_rejected_naming_the_fixture() {
+        let path = format!("{FIXTURE_DIR}/tonic-features.txt");
+        let live = render_facts(&with_fact(TONIC_BASE, "tonic-feature", "transport"));
+        assert_eq!(
+            check_pinned(&path, TONIC_BASE, &live),
+            Some(Violation(format!(
+                "pinned resolution fixture {path} no longer equals the live locked resolution: \
+                 missing []; unexpected [\"tonic-feature transport\"]; refresh it in a reviewed change"
+            )))
+        );
+        let mut graph = WorkspaceGraph::parse(WORKSPACE_BASE).expect("parses");
+        let removed = graph.edges.iter().next().cloned().expect("an edge");
+        graph.edges.remove(&removed);
+        let violation = check_pinned(WORKSPACE_FIXTURE, WORKSPACE_BASE, &graph.render())
+            .expect("drift detected");
+        assert!(violation.0.contains(WORKSPACE_FIXTURE));
+        assert!(violation.0.contains(&format!(
+            "missing [\"edge {} -> {}\"]",
+            removed.0, removed.1
+        )));
     }
 }

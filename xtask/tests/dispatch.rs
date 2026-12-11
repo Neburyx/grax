@@ -33,7 +33,12 @@ fn feature_policy_passes_on_the_live_locked_graph() {
 
 #[test]
 fn unknown_or_missing_command_is_a_usage_error() {
-    for args in [&[][..], &["no-such-stage"], &["feature-policy", "extra"]] {
+    for args in [
+        &[][..],
+        &["no-such-stage"],
+        &["feature-policy", "extra"],
+        &["wire-contract", "extra"],
+    ] {
         assert_eq!(xtask(args).status.code(), Some(2), "args {args:?}");
     }
 }
@@ -48,4 +53,16 @@ fn unavailable_graph_evidence_fails_the_stage() {
         .expect("run the xtask binary");
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("`cargo tree --locked"));
+}
+
+#[test]
+fn a_failing_wire_contract_step_fails_the_stage() {
+    // `false` stands in for a cargo whose steps fail: the stage must exit 1 and name the step.
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("wire-contract")
+        .env("CARGO", "false")
+        .output()
+        .expect("run the xtask binary");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("step `grax-wire clippy` failed"));
 }

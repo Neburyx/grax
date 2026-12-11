@@ -8,6 +8,7 @@ pub const OUTSIDE_PACKAGES: &str = "outside the measured packages";
 pub const OUTSIDE_SRC: &str = "outside src/ (tests, benches, examples, build scripts)";
 pub const NOT_RUST: &str = "not a Rust source";
 pub const DELETED: &str = "deleted";
+pub const TEST_ONLY: &str = "test-only (#[cfg(test)])";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {

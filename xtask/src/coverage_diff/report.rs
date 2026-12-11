@@ -7,7 +7,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::git_changes::{ChangeSet, Exclusion};
-use super::line_coverage::{measure, ChangedLineCoverage, FileLines};
+use super::line_coverage::{measure, AbsentLines, ChangedLineCoverage, FileLines};
 use super::llvm_lines::export_lines;
 use super::path_identity::RepoPath;
 use super::region_free::RegionFree;
@@ -19,6 +19,7 @@ pub struct DiffReport {
     min_lines: u32,
     coverage: ChangedLineCoverage,
     files: Vec<FileLines>,
+    absent: Vec<AbsentLines>,
     region_free: Vec<RegionFree>,
     exclusions: Vec<Exclusion>,
     pass: bool,
@@ -46,6 +47,7 @@ pub fn decide(
         min_lines,
         coverage,
         files: measured.files,
+        absent: measured.absent,
         region_free: measured.region_free,
         exclusions: changes.exclusions.clone(),
         pass,
@@ -112,6 +114,19 @@ impl DiffReport {
                 list(&file.unmapped)
             ));
         }
+        for absent in &self.absent {
+            let file = &absent.lines;
+            lines.push(format!(
+                "absent {}: changed {}, executable {}, covered 0, uncovered lines {}, \
+                 not executable {}; {}",
+                file.path,
+                file.changed,
+                file.mapped,
+                list(&file.uncovered),
+                list(&file.unmapped),
+                absent.reason
+            ));
+        }
         for exempt in &self.region_free {
             lines.push(format!(
                 "region-free {}: changed {}, absent from the export, declaration-only",
@@ -141,6 +156,8 @@ mod tests {
     const LIB: &str = "crates/grax/src/lib.rs";
     const DECL: &str = "crates/grax/src/decl.rs";
     const CODE: &str = "crates/grax/src/code.rs";
+    const BROKEN: &str = "crates/grax/src/broken.rs";
+    const VERBATIM: &str = "crates/grax/src/verbatim.rs";
 
     fn changes(files: &[(&str, &[u32])]) -> ChangeSet {
         ChangeSet {
@@ -179,7 +196,9 @@ mod tests {
     fn source(path: &RepoPath) -> Result<String, String> {
         match path.as_str() {
             DECL => Ok("/// Docs.\n#[derive(Debug)]\npub struct Decl { pub id: u64 }\n".to_owned()),
-            CODE => Ok("pub fn run() -> u8 { 1 }\n".to_owned()),
+            CODE => Ok("pub fn run<T>(t: T) -> T {\n    t\n}\npub struct Plain;\n".to_owned()),
+            BROKEN => Ok("fn {".to_owned()),
+            VERBATIM => Ok("macro m() {}\n".to_owned()),
             other => Err(format!("no committed `{other}`")),
         }
     }
@@ -230,13 +249,29 @@ mod tests {
         );
         assert!(!mixed.pass());
         assert_eq!(mixed.region_free().len(), 1);
-        // An absent file with real code is an error, naming what disproves it.
-        let error = decide_on(&[(LIB, &[1]), (CODE, &[1])], 80).expect_err("code");
-        assert!(
-            error.contains("`crates/grax/src/code.rs` is absent from the export")
-                && error.contains("a function body"),
-            "{error}"
+        // An absent file with real code (D1): its added executable lines are uncovered.
+        let counted = decide_on(&[(LIB, &[1]), (CODE, &[1, 2, 3, 4])], 80).expect("decides");
+        assert_eq!(
+            (counted.coverage().covered(), counted.coverage().total()),
+            (1, 4)
         );
+        assert!(!counted.pass());
+        assert!(counted.render().contains(
+            &"coverage-diff: absent crates/grax/src/code.rs: changed 4, executable 3, covered 0, \
+              uncovered lines 1,2,3, not executable 4; not declaration-only: it has a function body"
+                .to_owned()
+        ));
+        // Absent with code but no counted added line: it joins the file set, so zero is an error.
+        let error = decide_on(&[(CODE, &[4])], 80).expect_err("zero");
+        assert!(error.contains("zero denominator"), "{error}");
+        // Unparsable or unparsed sources stay errors.
+        for (path, why) in [
+            (BROKEN, "does not parse"),
+            (VERBATIM, "unparsed item tokens"),
+        ] {
+            let error = decide_on(&[(LIB, &[1]), (path, &[1])], 80).expect_err(why);
+            assert!(error.contains(why), "{error}");
+        }
         // An absent file whose committed text cannot be read is an error.
         let error = decide_on(&[(LIB, &[1]), ("crates/grax/src/gone.rs", &[1])], 80)
             .expect_err("unreadable");

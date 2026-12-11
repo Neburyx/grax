@@ -7,7 +7,8 @@ use std::path::Path;
 
 use super::git_base::{git_stdout, resolve_commit};
 use super::path_identity::RepoPath;
-use super::scope_policy::{classify, Scope, DELETED};
+use super::scope_policy::{classify, Scope, DELETED, TEST_ONLY};
+use super::test_only::is_test_only;
 use crate::coverage::profile::Profile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,41 @@ const DIFF: [&str; 6] = [
 pub fn read_blob(root: &Path, commit: &str, path: &RepoPath) -> Result<String, String> {
     git_stdout(root, &["cat-file", "blob", &format!("{commit}:{path}")])
         .map_err(|why| format!("cannot read `{path}` at {commit}: {why}"))
+}
+
+/// The committed text of `path` at `commit`: `Ok(None)` only when `ls-tree` lists nothing at that
+/// path; a non-blob entry, an unexpected listing or any git failure is an `Err`, so the test-only
+/// proof can never mistake a failed read for an absent file.
+pub fn read_blob_if_present(
+    root: &Path,
+    commit: &str,
+    path: &RepoPath,
+) -> Result<Option<String>, String> {
+    let spec = literal(path.as_str());
+    let listing = git_stdout(root, &["ls-tree", "-z", commit, "--", &spec])?;
+    if listing.is_empty() {
+        return Ok(None);
+    }
+    let entries: Vec<&str> = listing.split('\0').filter(|e| !e.is_empty()).collect();
+    let [entry] = entries.as_slice() else {
+        return Err(format!(
+            "`ls-tree` listed {} entries for `{path}`",
+            entries.len()
+        ));
+    };
+    let (meta, name) = entry
+        .split_once('\t')
+        .ok_or_else(|| format!("malformed `ls-tree` entry `{entry}`"))?;
+    if name != path.as_str() {
+        return Err(format!("`ls-tree` listed `{name}` for `{path}`"));
+    }
+    match meta.split(' ').nth(1) {
+        Some("blob") => read_blob(root, commit, path).map(Some),
+        other => Err(format!(
+            "`{path}` is a {} at {commit}, not a blob",
+            other.unwrap_or("?")
+        )),
+    }
 }
 
 fn literal(path: &str) -> String {
@@ -88,7 +124,16 @@ pub fn changed_lines(root: &Path, base_rev: &str, profile: &Profile) -> Result<C
             }),
             "A" | "M" => match classify(&repo_path, profile) {
                 Scope::Production => {
-                    added.insert(repo_path, BTreeSet::new());
+                    let mut read = |path: &RepoPath| read_blob_if_present(root, &head, path);
+                    // Any read error leaves the file unproven: it stays production.
+                    if is_test_only(&repo_path, &mut read) {
+                        exclusions.push(Exclusion {
+                            path: path.to_owned(),
+                            reason: TEST_ONLY.to_owned(),
+                        });
+                    } else {
+                        added.insert(repo_path, BTreeSet::new());
+                    }
                 }
                 Scope::Excluded(reason) => exclusions.push(Exclusion {
                     path: path.to_owned(),
@@ -347,6 +392,61 @@ mod tests {
                 ("crates/grax/tests/t.rs", OUTSIDE_SRC),
             ]
         );
+    }
+
+    #[test]
+    fn changed_lines_excludes_test_only_files() {
+        let repo = TempRepo::new("testonly");
+        repo.write("crates/grax/src/lib.rs", "pub mod live;\n");
+        repo.write("crates/grax/src/live.rs", "pub fn f() {}\n");
+        let base = repo.commit("base");
+        repo.write(
+            "crates/grax/src/lib.rs",
+            "pub mod live;\n#[cfg(test)]\nmod checks;\n#[cfg(any(test, feature = \"x\"))]\nmod seam;\n",
+        );
+        repo.write("crates/grax/src/checks.rs", "fn t() {}\n");
+        repo.write("crates/grax/src/seam.rs", "pub fn s() {}\n");
+        repo.write("crates/grax/src/live.rs", "pub fn f() {}\npub fn g() {}\n");
+        repo.commit("head");
+        // The working tree no longer matters once committed: the proof reads HEAD.
+        let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
+        let added: Vec<String> = changes.added.keys().map(ToString::to_string).collect();
+        assert_eq!(
+            added,
+            [
+                "crates/grax/src/lib.rs",
+                "crates/grax/src/live.rs",
+                "crates/grax/src/seam.rs"
+            ]
+        );
+        assert!(changes
+            .exclusions
+            .iter()
+            .any(|e| e.path == "crates/grax/src/checks.rs" && e.reason == TEST_ONLY));
+    }
+
+    #[test]
+    fn blob_reads_distinguish_absent_from_failure() {
+        let repo = TempRepo::new("blobs");
+        repo.write("crates/grax/src/lib.rs", "pub fn f() {}\n");
+        let head = repo.commit("one");
+        let path = |p: &str| RepoPath::parse(p).expect("path");
+        assert_eq!(
+            read_blob_if_present(repo.path(), &head, &path("crates/grax/src/lib.rs")),
+            Ok(Some("pub fn f() {}\n".to_owned()))
+        );
+        assert_eq!(
+            read_blob_if_present(repo.path(), &head, &path("crates/grax/src/none.rs")),
+            Ok(None)
+        );
+        let tree = read_blob_if_present(repo.path(), &head, &path("crates/grax/src"));
+        assert!(tree.expect_err("tree").contains("not a blob"));
+        assert!(read_blob_if_present(
+            repo.path(),
+            &"0".repeat(40),
+            &path("crates/grax/src/lib.rs")
+        )
+        .is_err());
     }
 
     #[cfg(unix)]

@@ -1,0 +1,258 @@
+//! S22 (owner ruling D1): the syntax proof that a changed `src/` file is `#[cfg(test)]`-only, so it
+//! is excluded from the changed set. The proof fails closed: anything not proven (a missing or
+//! ambiguous parent or declaration, a `#[path]` redirect, a declaration inside an inline `mod`, a
+//! parse failure) leaves the file in production scope.
+
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Item, Meta, Token};
+
+use super::path_identity::RepoPath;
+
+/// `test`, or `all(..)` with an operand that itself requires `test`. `not`, `any` and name-value
+/// predicates never qualify.
+pub fn requires_test(predicate: &Meta) -> bool {
+    match predicate {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|operands| operands.iter().any(requires_test)),
+        _ => false,
+    }
+}
+
+/// Some `#[cfg(..)]` among `attrs` requires `test`.
+pub fn cfg_requires_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<Meta>()
+                .is_ok_and(|predicate| requires_test(&predicate))
+    })
+}
+
+/// A `#[path]`, or a `cfg_attr` that may carry one (a malformed `cfg_attr` counts, failing closed).
+fn redirects(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if attr.path().is_ident("path") {
+            return true;
+        }
+        if !attr.path().is_ident("cfg_attr") {
+            return false;
+        }
+        match attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
+            Ok(metas) => metas
+                .iter()
+                .skip(1)
+                .any(|meta| meta.path().is_ident("path")),
+            Err(_) => true,
+        }
+    })
+}
+
+/// The module name a file defines and the candidate files that would declare it; `None` for a
+/// crate root or a path outside `crates/<pkg>/src/`.
+fn parent_candidates(path: &RepoPath) -> Option<(String, Vec<RepoPath>)> {
+    let parts: Vec<&str> = path.as_str().split('/').collect();
+    let ["crates", package, "src", rest @ ..] = parts.as_slice() else {
+        return None;
+    };
+    let (name, dir) = match rest {
+        [] | ["lib.rs"] | ["main.rs"] | ["mod.rs"] => return None,
+        [dir @ .., name, "mod.rs"] => (*name, dir),
+        [dir @ .., file] => (file.strip_suffix(".rs")?, dir),
+    };
+    let src = format!("crates/{package}/src");
+    let candidates = if dir.is_empty() {
+        vec![format!("{src}/lib.rs"), format!("{src}/main.rs")]
+    } else {
+        let dir = dir.join("/");
+        vec![format!("{src}/{dir}.rs"), format!("{src}/{dir}/mod.rs")]
+    };
+    let candidates = candidates
+        .iter()
+        .map(|text| RepoPath::parse(text))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    Some((name.to_owned(), candidates))
+}
+
+/// Whether `path` is proven test-only. `read` returns a file's committed text, `Ok(None)` when
+/// absent; any read error means not proven, so it can never hide a second parent candidate.
+pub fn is_test_only(
+    path: &RepoPath,
+    read: &mut dyn FnMut(&RepoPath) -> Result<Option<String>, String>,
+) -> bool {
+    let Ok(Some(text)) = read(path) else {
+        return false;
+    };
+    let Ok(file) = syn::parse_file(&text) else {
+        return false;
+    };
+    if cfg_requires_test(&file.attrs) {
+        return true;
+    }
+    let Some((name, candidates)) = parent_candidates(path) else {
+        return false;
+    };
+    let mut present: Vec<(RepoPath, String)> = Vec::new();
+    for candidate in candidates {
+        match read(&candidate) {
+            Ok(Some(text)) => present.push((candidate, text)),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    let [(parent, text)] = present.as_slice() else {
+        return false;
+    };
+    let Ok(parent_file) = syn::parse_file(text) else {
+        return false;
+    };
+    let declarations: Vec<&syn::ItemMod> = parent_file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Mod(module)
+                if module.content.is_none()
+                    && module.ident.to_string().trim_start_matches("r#") == name =>
+            {
+                Some(module)
+            }
+            _ => None,
+        })
+        .collect();
+    let [declaration] = declarations.as_slice() else {
+        return false;
+    };
+    if redirects(&declaration.attrs) {
+        return false;
+    }
+    cfg_requires_test(&declaration.attrs) || is_test_only(parent, read)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn requires_test_is_recursive() {
+        let meta = |text: &str| syn::parse_str::<Meta>(text).expect("meta");
+        for yes in ["test", "all(test, unix)", "all(unix, all(test))"] {
+            assert!(requires_test(&meta(yes)), "{yes}");
+        }
+        for no in [
+            "all(not(test))",
+            "any(test, feature = \"x\")",
+            "not(test)",
+            "feature = \"test\"",
+            "unix",
+            "all()",
+            "all(unix)",
+        ] {
+            assert!(!requires_test(&meta(no)), "{no}");
+        }
+    }
+
+    fn proven(tree: &[(&str, &str)], path: &str) -> bool {
+        let files: BTreeMap<String, String> = tree
+            .iter()
+            .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+            .collect();
+        is_test_only(&RepoPath::parse(path).expect("path"), &mut |p| {
+            if p.as_str().ends_with("unreadable.rs") {
+                return Err("read failed".to_owned());
+            }
+            Ok(files.get(p.as_str()).cloned())
+        })
+    }
+
+    const LIB: &str = "crates/k/src/lib.rs";
+
+    #[test]
+    fn test_only_proof() {
+        let leaf = "fn helper() {}";
+        let root = "pub mod a;\n#[cfg(test)]\nmod t;\n#[cfg(all(test, unix))] mod u;\n\
+                    #[cfg(any(test, feature = \"x\"))] mod c;\n#[cfg(all(not(test)))] mod n;\n\
+                    #[cfg(test)] mod d;\n#[cfg(test)] #[path = \"elsewhere.rs\"] mod p;\n\
+                    #[cfg(test)] #[cfg_attr(unix, path = \"x.rs\")] mod q;\n\
+                    mod inline { #[cfg(test)] mod deep; }\n#[cfg(test)] mod twice;\n#[cfg(not(test))] mod twice;";
+        let tree = [
+            (LIB, root),
+            ("crates/k/src/a.rs", "#[cfg(test)] mod inner; mod plain;"),
+            ("crates/k/src/a/inner.rs", leaf),
+            ("crates/k/src/a/plain.rs", leaf),
+            ("crates/k/src/t.rs", "mod grand;"),
+            ("crates/k/src/t/grand.rs", leaf),
+            ("crates/k/src/u.rs", leaf),
+            ("crates/k/src/c.rs", leaf),
+            ("crates/k/src/n.rs", leaf),
+            ("crates/k/src/d/mod.rs", leaf),
+            ("crates/k/src/p.rs", leaf),
+            ("crates/k/src/q.rs", leaf),
+            ("crates/k/src/deep.rs", leaf),
+            ("crates/k/src/twice.rs", leaf),
+            ("crates/k/src/self_gated.rs", "#![cfg(test)]\nfn h() {}"),
+            ("crates/k/src/orphan.rs", leaf),
+        ];
+        for (path, expected) in [
+            ("crates/k/src/t.rs", true),
+            ("crates/k/src/t/grand.rs", true),
+            ("crates/k/src/u.rs", true),
+            ("crates/k/src/d/mod.rs", true),
+            ("crates/k/src/a/inner.rs", true),
+            ("crates/k/src/self_gated.rs", true),
+            ("crates/k/src/a.rs", false),
+            ("crates/k/src/a/plain.rs", false),
+            ("crates/k/src/c.rs", false),
+            ("crates/k/src/n.rs", false),
+            ("crates/k/src/p.rs", false),
+            ("crates/k/src/q.rs", false),
+            ("crates/k/src/deep.rs", false),
+            ("crates/k/src/twice.rs", false),
+            ("crates/k/src/orphan.rs", false),
+            ("crates/k/src/missing.rs", false),
+            (LIB, false),
+        ] {
+            assert_eq!(proven(&tree, path), expected, "{path}");
+        }
+        // Both crate roots present: the parent is ambiguous.
+        let both = [
+            (LIB, "#[cfg(test)] mod t;"),
+            ("crates/k/src/main.rs", "#[cfg(test)] mod t;"),
+            ("crates/k/src/t.rs", leaf),
+        ];
+        assert!(!proven(&both, "crates/k/src/t.rs"));
+        // An unparsable parent, or an unparsable file, proves nothing.
+        let broken = [
+            (LIB, "#[cfg(test)] mod t; fn {"),
+            ("crates/k/src/t.rs", leaf),
+        ];
+        assert!(!proven(&broken, "crates/k/src/t.rs"));
+        let broken_leaf = [(LIB, "#[cfg(test)] mod t;"), ("crates/k/src/t.rs", "fn {")];
+        assert!(!proven(&broken_leaf, "crates/k/src/t.rs"));
+        // A `main.rs`-only crate root declares like `lib.rs`.
+        let bin = [
+            ("crates/k/src/main.rs", "#[cfg(test)] mod t;"),
+            ("crates/k/src/t.rs", leaf),
+        ];
+        assert!(proven(&bin, "crates/k/src/t.rs"));
+        // A read failure on one parent candidate proves nothing, even if the other declares it.
+        let failed = [
+            // The failing candidate is `unreadable.rs`; the readable one declares `x` test-only,
+            // so mapping the error to "absent" would wrongly prove `x.rs`.
+            ("crates/k/src/unreadable.rs", leaf),
+            ("crates/k/src/unreadable/mod.rs", "#[cfg(test)] mod x;"),
+            ("crates/k/src/unreadable/x.rs", leaf),
+        ];
+        assert!(!proven(&failed, "crates/k/src/unreadable/x.rs"));
+        // Both `a.rs` and `a/mod.rs`: ambiguous.
+        let two_parents = [
+            (LIB, "mod a;"),
+            ("crates/k/src/a.rs", "#[cfg(test)] mod x;"),
+            ("crates/k/src/a/mod.rs", "#[cfg(test)] mod x;"),
+            ("crates/k/src/a/x.rs", leaf),
+        ];
+        assert!(!proven(&two_parents, "crates/k/src/a/x.rs"));
+    }
+}

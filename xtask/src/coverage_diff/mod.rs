@@ -1,7 +1,8 @@
 //! `coverage-diff`: the changed-line coverage floor of the A5 export against a base revision.
 //! The changed production lines come from git (S14); their coverage from the export's own line
 //! segments (S15); a changed file absent from the export is exempt only when its syntax proves it
-//! declaration-only (S16).
+//! declaration-only (S16), and otherwise counts its executable added lines as uncovered (S23). A
+//! file proven `#[cfg(test)]`-only is excluded from the changed set (S22).
 
 pub mod args;
 pub mod command;
@@ -13,6 +14,7 @@ pub mod path_identity;
 pub mod region_free;
 pub mod report;
 pub mod scope_policy;
+pub mod test_only;
 
 #[cfg(test)]
 pub(crate) mod test_repo {

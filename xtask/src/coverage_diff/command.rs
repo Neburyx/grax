@@ -96,7 +96,8 @@ mod tests {
         } ] } ] });
         std::fs::create_dir_all(repo.path().join("out")).expect("out");
         std::fs::write(repo.path().join("out/export.json"), export.to_string()).expect("export");
-        // `lib.rs` absent: its changed lines have code. Lines 2-3 unmapped: a zero denominator.
+        // `lib.rs` absent: its changed lines have code (D1: counted as uncovered). Lines 2-3
+        // unmapped: a zero denominator.
         let absent = json!({ "data": [ { "files": [] } ] });
         std::fs::write(repo.path().join("out/code.json"), absent.to_string()).expect("code");
         let comments = json!({ "data": [ { "files": [ {
@@ -151,7 +152,6 @@ mod tests {
             ("out/missing.json", base.as_str(), "cannot read"),
             ("crates/grax/src/lib.rs", base.as_str(), "is not JSON"),
             ("out/export.json", "no-such-rev", "cannot resolve"),
-            ("out/code.json", base.as_str(), "a function body"),
             ("out/comments.json", base.as_str(), "zero denominator"),
         ] {
             let list = ["--input", input, "--base", rev, "--min-lines", "80"];
@@ -163,6 +163,31 @@ mod tests {
             );
             assert!(!err[0].contains('\n'), "one line: {err:?}");
         }
+    }
+
+    #[test]
+    fn absent_code_is_a_decided_fail() {
+        // `lib.rs` absent from the export with code (D1): lines 2-3 counted as uncovered.
+        let (repo, base) = fixture("absent");
+        let list = [
+            "--input",
+            "out/code.json",
+            "--base",
+            &base,
+            "--min-lines",
+            "1",
+        ];
+        let (code, out, err) = execute(repo.path(), &args(&list));
+        assert_eq!((code, err.len()), (1, 0), "{err:?}");
+        assert_eq!(
+            out[1],
+            "coverage-diff: changed lines 0/2 covered (0.00%); floor 1%"
+        );
+        assert!(out.iter().any(|l| l.starts_with(
+            "coverage-diff: absent crates/grax/src/lib.rs: changed 2, executable 2, covered 0, \
+             uncovered lines 2,3"
+        )));
+        assert_eq!(out.last().map(String::as_str), Some("coverage-diff: FAIL"));
     }
 
     #[test]

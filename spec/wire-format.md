@@ -309,20 +309,22 @@ Limit and validation precedence is fixed:
    or record is `ResponseBufferOverflow` / 500.
 
 **Buffered JSON terminal (follow-up H, sub-slice H3).** For a plain buffered JSON read, the HTTP
-consumer, not the producer, records the query's terminal outcome. It does so after finalizing the
-buffered response, and only if no earlier winner is recorded. Producer completion only means
-execution finished. `Clean` is recorded only once the complete response, including its suffix, fits
+consumer, not the producer, records the read's `Clean` or response-encoding outcome. It does so
+after finalizing the buffered response, and only if no earlier winner is recorded. Producer
+completion only means execution finished. An execution error is still recorded by the producer, as
+before. A completion the consumer can no longer receive, because it was dropped, is recorded as a
+disconnect. `Clean` is recorded only once the complete response, including its suffix, fits
 `max_response_bytes`. A suffix-only overflow records `Error(ResponseBufferOverflow)`, which matches
-the flat 500 `ResponseBufferOverflow` response with zero rows. An earlier winner is projected through
-the existing response path instead:
+the flat 500 `ResponseBufferOverflow` response with zero rows. An earlier winner is projected
+through the existing response path instead:
 
 - A deadline whose timer is ready before the consumer observes producer completion wins, and the
   response is the 504 `Deadline` terminal.
 - An owner cancellation or administrative termination can win between producer completion and the
   consumer's claim.
 
-Prefix and row encoding failures still record their error before signalling. NDJSON reads,
-the gRPC `Run` stream, other read paths and writes keep producer-recorded completion.
+Prefix and row encoding failures still record their error before signalling. NDJSON reads, the
+gRPC `Run` stream, other read paths and writes keep producer-recorded completion.
 
 Serialized-byte accounting is deliberately separate from queued result memory. Core `RowBatch`
 values waiting in the output channel retain their Slice-15 memory-governor charge. Encoded JSON uses

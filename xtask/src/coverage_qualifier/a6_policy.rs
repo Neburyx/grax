@@ -4,7 +4,9 @@
 //! artifact without a budget (written before ADR-074) is judged on the literal floor.
 
 use super::artifact::Artifact;
-use super::{fail, thresholds_match, totals, Qualification, Verdict};
+use super::{
+    defect, fail, measured, miss, thresholds_match, totals, Finding, Qualification, Verdict,
+};
 use crate::coverage::profile::A6;
 use crate::coverage::summary::raw_verdict;
 
@@ -88,6 +90,78 @@ pub fn qualify(artifact: &Artifact) -> Qualification {
         }
     };
     Qualification { measured, verdict }
+}
+
+/// S20: every A6 check, each failing one tagged. A raw FAIL outside the budget (or with no budget,
+/// a legacy payload) is a measured miss; everything else is a defect.
+pub fn checks(artifact: &Artifact) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let receipt = match artifact.receipts.as_slice() {
+        [only] if only.command == A6_RECEIPT => Some(only),
+        other => {
+            findings.push(defect(format!(
+                "the receipts {:?} are not exactly [`{A6_RECEIPT}`]",
+                other.iter().map(|r| r.command.as_str()).collect::<Vec<_>>()
+            )));
+            None
+        }
+    };
+    for receipt in artifact.receipts.iter().filter(|r| r.exit_code == -1) {
+        findings.push(defect(format!(
+            "`{}` did not exit normally",
+            receipt.command
+        )));
+    }
+    if let Err(why) = thresholds_match(artifact, &A6) {
+        findings.push(defect(why));
+    }
+    // A budget is compiled whole or absent whole (a legacy payload); half of one is neither.
+    if artifact.thresholds.max_uncovered_lines.is_some()
+        != artifact.thresholds.max_uncovered_branches.is_some()
+    {
+        findings.push(defect(format!(
+            "a partial budget {:?} is neither the compiled nor a legacy one",
+            artifact.thresholds
+        )));
+    }
+    if !artifact.baseline.is_empty() {
+        findings.push(defect(format!(
+            "baseline `{}` must be empty for A6",
+            artifact.baseline
+        )));
+    }
+    match measured(artifact, &A6) {
+        Ok((totals, raw)) => {
+            if let Some(receipt) = receipt.filter(|r| r.exit_code != -1) {
+                let expected_exit = i32::from(!raw.pass);
+                if receipt.exit_code != expected_exit {
+                    findings.push(defect(format!(
+                        "the receipt exited {} but the recomputed raw verdict implies {expected_exit}",
+                        receipt.exit_code
+                    )));
+                }
+            }
+            let thresholds = &artifact.thresholds;
+            let within = match (
+                thresholds.max_uncovered_lines,
+                thresholds.max_uncovered_branches,
+            ) {
+                (Some(lines), Some(branches)) => {
+                    totals.uncovered_lines() <= lines && totals.uncovered_branches() <= branches
+                }
+                _ => false,
+            };
+            if !raw.pass && !within {
+                findings.push(miss(format!(
+                    "{} uncovered lines and {} uncovered branches are outside the budget",
+                    totals.uncovered_lines(),
+                    totals.uncovered_branches()
+                )));
+            }
+        }
+        Err(why) => findings.push(defect(why)),
+    }
+    findings
 }
 
 #[cfg(test)]

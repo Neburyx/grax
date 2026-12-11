@@ -27,8 +27,8 @@ pub enum FailKind {
     /// The artifact is stale or its provenance is invalid.
     Provenance,
     /// The profile's policy rejected a current artifact: a measured miss, or a structural or
-    /// receipt defect. `raw: not measured` marks most defects; telling the two apart for the gate
-    /// is carried to P9.
+    /// receipt defect. The gate tells the two apart with `coverage-produce`'s class (S20), which
+    /// evaluates every check rather than the first one this rung reports.
     Policy,
 }
 

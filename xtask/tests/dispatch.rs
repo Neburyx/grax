@@ -101,6 +101,19 @@ fn coverage_qualify_rejects_any_argument() {
 }
 
 #[test]
+fn coverage_produce_rejects_any_argument() {
+    for args in [
+        &["coverage-produce", "--profile", "a5"][..],
+        &["coverage-produce", "x"],
+    ] {
+        let output = xtask(args);
+        assert_eq!(output.status.code(), Some(2), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).starts_with("coverage-produce: "));
+    }
+}
+
+#[test]
 fn coverage_qualify_reports_both_profiles() {
     let output = xtask(&["coverage-qualify"]);
     let code = output.status.code();

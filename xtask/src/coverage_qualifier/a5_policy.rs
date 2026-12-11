@@ -3,7 +3,9 @@
 //! owner-decided base -- both complete and passing, and the representative test selected.
 
 use super::artifact::Artifact;
-use super::{fail, thresholds_match, totals, Qualification, Verdict};
+use super::{
+    defect, fail, measured, miss, thresholds_match, totals, Finding, Qualification, Verdict,
+};
 use crate::coverage::profile::A5;
 use crate::coverage::summary::raw_verdict;
 
@@ -98,6 +100,88 @@ pub fn qualify(artifact: &Artifact) -> Qualification {
         Verdict::Pass
     };
     Qualification { measured, verdict }
+}
+
+/// S20: every A5 check, each failing one tagged. A line-floor miss and a changed-line receipt that
+/// exited 1 are measured misses; the gate confirms the latter from the retained streams. Everything
+/// else, including any receipt that did not exit normally, is a defect.
+pub fn checks(artifact: &Artifact) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let expected = [A5_COVERAGE_RECEIPT.to_owned(), a5_diff_receipt()];
+    let receipts_ok = artifact.receipts.len() == expected.len()
+        && artifact
+            .receipts
+            .iter()
+            .zip(&expected)
+            .all(|(receipt, text)| receipt.command == *text);
+    if !receipts_ok {
+        findings.push(defect(format!(
+            "the receipts {:?} are not exactly {expected:?}",
+            artifact
+                .receipts
+                .iter()
+                .map(|r| r.command.as_str())
+                .collect::<Vec<_>>()
+        )));
+    }
+    for receipt in artifact.receipts.iter().filter(|r| r.exit_code == -1) {
+        findings.push(defect(format!(
+            "`{}` did not exit normally",
+            receipt.command
+        )));
+    }
+    if artifact.baseline != A5_DIFF_BASE {
+        findings.push(defect(format!(
+            "baseline `{}` is not `{A5_DIFF_BASE}`",
+            artifact.baseline
+        )));
+    }
+    if let Err(why) = thresholds_match(artifact, &A5) {
+        findings.push(defect(why));
+    }
+    let raw = match measured(artifact, &A5) {
+        Ok((totals, raw)) => {
+            if !raw.pass {
+                let (covered, total) = totals.lines();
+                findings.push(miss(format!(
+                    "lines {covered}/{total} are below the {}% floor",
+                    A5.min_lines
+                )));
+            }
+            Some(raw)
+        }
+        Err(why) => {
+            findings.push(defect(why));
+            None
+        }
+    };
+    let representative = artifact
+        .selected_tests
+        .iter()
+        .any(|test| test.split_once(' ').map(|(_, name)| name) == Some(A5.representative_test));
+    if !representative {
+        findings.push(defect(format!(
+            "the representative test `{}` is not selected",
+            A5.representative_test
+        )));
+    }
+    if receipts_ok {
+        let coverage = artifact.receipts[0].exit_code;
+        if let Some(raw) = raw {
+            let expected_exit = i32::from(!raw.pass);
+            if coverage != expected_exit && coverage != -1 {
+                findings.push(defect(format!(
+                    "the coverage receipt exited {coverage} but the recomputed raw verdict implies {expected_exit}"
+                )));
+            }
+        }
+        match artifact.receipts[1].exit_code {
+            0 | -1 => {}
+            1 => findings.push(miss("the changed-line receipt exited 1")),
+            other => findings.push(defect(format!("the changed-line receipt exited {other}"))),
+        }
+    }
+    findings
 }
 
 #[cfg(test)]

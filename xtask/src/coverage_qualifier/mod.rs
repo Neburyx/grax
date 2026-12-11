@@ -6,6 +6,8 @@ pub mod a6_policy;
 pub mod args;
 pub mod artifact;
 pub mod command;
+pub mod produce_args;
+pub mod produce_command;
 pub mod producer;
 pub mod provenance;
 pub mod report;
@@ -77,4 +79,51 @@ fn totals(artifact: &Artifact) -> Result<Totals, String> {
         m.branches_total,
     )
     .map_err(|error| format!("invalid measurements: {error}"))
+}
+
+/// How a failing policy check counts at the M5 gate (division §7): a `Miss` is a completed
+/// measurement below a floor or budget, recorded for the owner; a `Defect` is anything else, and
+/// red. Every check is evaluated, not only the first one the ladder reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tag {
+    Miss,
+    Defect,
+}
+
+impl Tag {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Miss => "miss",
+            Self::Defect => "defect",
+        }
+    }
+}
+
+/// One failing policy check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub tag: Tag,
+    pub why: String,
+}
+
+fn miss(why: impl Into<String>) -> Finding {
+    Finding {
+        tag: Tag::Miss,
+        why: why.into(),
+    }
+}
+
+fn defect(why: impl Into<String>) -> Finding {
+    Finding {
+        tag: Tag::Defect,
+        why: why.into(),
+    }
+}
+
+/// The measurements, when the artifact's totals are valid and the profile can judge them.
+fn measured(artifact: &Artifact, profile: &Profile) -> Result<(Totals, RawVerdict), String> {
+    let totals = totals(artifact)?;
+    let raw = crate::coverage::summary::raw_verdict(&totals, profile)
+        .map_err(|error| format!("invalid measurements: {error}"))?;
+    Ok((totals, raw))
 }

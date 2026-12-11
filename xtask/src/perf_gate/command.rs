@@ -2,6 +2,10 @@
 //!
 //! The arguments are parsed first, before any I/O; a usage error exits 2. The repository root is then
 //! `git rev-parse --show-toplevel` from the current directory, and every path is resolved against it.
+//! Form B (`--r10`) compares two report directories (`r10`): a completed comparison prints its report
+//! on stdout and exits 0 when every metric is within tolerance, 1 on a regression beyond it; an
+//! unavailable baseline, missing evidence or a provenance (workload identity) mismatch is one
+//! `perf-gate r10: …` line on stderr and exit 1.
 //! Form A runs the hard-floor pipeline in the division's order:
 //!
 //! 1. sidecar ingress (`target/phase5-evidence/<name>.json`);
@@ -23,7 +27,7 @@ use super::evidence_index::RequestedEvidence;
 use super::report::{Report, ReportContext};
 use super::{
     baseline, baseline_freshness, contract_table, evidence_coherence, evidence_index,
-    floor_binding, latency_percentile, matrix, provenance_agreement, report, witness_metadata,
+    floor_binding, latency_percentile, matrix, provenance_agreement, r10, report, witness_metadata,
 };
 use crate::coverage_diff::git_base::git_stdout;
 
@@ -141,6 +145,18 @@ fn hard_floors(root: &Path, args: &HardFloorArgs) -> Outcome {
     }
 }
 
+/// Form B: compare the two report directories; exit 0 only when every metric is within tolerance.
+fn r10_comparison(root: &Path, before: &str, after: &str) -> Outcome {
+    match r10::compare(root, before, after) {
+        Ok(comparison) => Outcome {
+            code: if comparison.passed() { 0 } else { 1 },
+            stdout: comparison.render(before, after),
+            stderr: String::new(),
+        },
+        Err(error) => Outcome::failed("r10", error),
+    }
+}
+
 /// Run one invocation from `cwd`.
 pub fn execute(cwd: &Path, args: &[OsString]) -> Outcome {
     let mut strings = Vec::new();
@@ -160,8 +176,7 @@ pub fn execute(cwd: &Path, args: &[OsString]) -> Outcome {
     };
     match invocation {
         Invocation::HardFloors(args) => hard_floors(&root, &args),
-        // The R-10 form is pass P5's (stories S15–S16); until then it fails closed.
-        Invocation::R10(_) => Outcome::failed("r10", "the R-10 comparison is not available yet"),
+        Invocation::R10(args) => r10_comparison(&root, &args.before, &args.after),
     }
 }
 
@@ -409,9 +424,72 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_r10_form_fails_closed_until_it_exists() {
+    fn the_r10_form_covers_its_cases_from_the_repository_root() {
+        use crate::perf_gate::r10::fixtures::{grax_read, imdb_load, write_side};
         let fixture = Fixture::new("r10");
-        let outcome = fixture.run(&["--r10", "--before", "b", "--after", "a"]);
+        let root = &fixture.repo.root;
+        let r10 = [
+            "--r10",
+            "--before",
+            "target/r10/before",
+            "--after",
+            "target/r10/after",
+        ];
+        // No baseline captured: baseline unavailable, never a pass.
+        let outcome = fixture.run(&r10);
         failed_at(&outcome, "r10");
+        assert!(
+            outcome
+                .stderr
+                .starts_with("perf-gate r10: baseline unavailable: "),
+            "{outcome:?}"
+        );
+        // Before captured, after not: missing evidence.
+        write_side(root, "target/r10/before", &imdb_load(), &grax_read());
+        let outcome = fixture.run(&r10);
+        failed_at(&outcome, "r10");
+        assert!(
+            outcome
+                .stderr
+                .starts_with("perf-gate r10: missing evidence: "),
+            "{outcome:?}"
+        );
+        // Within tolerance, run from a subdirectory: the paths resolve against the root.
+        write_side(root, "target/r10/after", &imdb_load(), &grax_read());
+        let args = r10.map(OsString::from);
+        let outcome = execute(&root.join("spec"), &args);
+        assert_eq!(
+            (outcome.code, outcome.stderr.as_str()),
+            (0, ""),
+            "{outcome:?}"
+        );
+        assert!(outcome
+            .stdout
+            .ends_with("perf-gate r10: pass (7/7 within tolerance)\n"));
+        // A threshold miss prints the comparison and exits 1.
+        let mut load = imdb_load();
+        load["title_rate_per_sec"] = json!(400.0);
+        write_side(root, "target/r10/after", &load, &grax_read());
+        let outcome = fixture.run(&r10);
+        assert_eq!(
+            (outcome.code, outcome.stderr.as_str()),
+            (1, ""),
+            "{outcome:?}"
+        );
+        assert!(outcome.stdout.contains(
+            "title_rate_per_sec (higher is better): before 500, after 400: regression beyond 5%"
+        ));
+        // A workload-identity difference is a provenance mismatch.
+        let mut load = imdb_load();
+        load["batch"] = json!(1000);
+        write_side(root, "target/r10/after", &load, &grax_read());
+        let outcome = fixture.run(&r10);
+        failed_at(&outcome, "r10");
+        assert!(
+            outcome
+                .stderr
+                .starts_with("perf-gate r10: provenance mismatch: imdb-load.json:batch"),
+            "{outcome:?}"
+        );
     }
 }

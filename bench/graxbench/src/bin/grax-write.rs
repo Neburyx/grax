@@ -6,12 +6,16 @@
 //! * `autocommit` — one `CREATE` per durable commit, the write latency comparison.
 //! * `batch_txn` — `batch` `CREATE` statements inside one explicit transaction, the insert
 //!   throughput comparison.
+//! * `update` — `MATCH (n:Person {key: K}) SET n.age = V`, auto-committed: an indexed
+//!   read-modify-write against the already-loaded dataset.
 //! * `unwind` — `cap.a4.unwind.subset`'s own bounded row-list convenience `CREATE`, no
 //!   correlated seek, tracked by `cell.write.unwind_embedded`/`unwind_http`.
+//! * `update_unwind` — the R15 bulk update tracked by
+//!   `cap.a4.write.indexed_update_throughput`.
 #![forbid(unsafe_code)]
 
 use grax::{params, Database, Value};
-use graxbench::{Budget, EmittedTuple, Stats};
+use graxbench::{query_keys, Budget, EmittedTuple, Spec, Stats};
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, HashMap},
@@ -22,6 +26,9 @@ use std::{
 
 /// Insert keys start here — above any dataset key, so writes never collide with read probes.
 const KEY_BASE: u64 = 100_000_000;
+const UPDATE_UNWIND_STATEMENT: &str =
+    "UNWIND $rows AS r MATCH (n:Person {key: r.key}) SET n.age = r.age";
+const UPDATE_UNWIND_ID: &str = "r15.update_unwind.v1";
 /// `cap.a4.unwind.subset`'s own bounded row-list convenience shape (Phase 6b Slice 4, sub-slice
 /// 4h, Story 4): a plain, non-correlated `UNWIND` create, matching `run_writes.py`'s
 /// `bolt_backend`'s own `unwind` closure byte-for-byte so all three transports measure the
@@ -36,7 +43,13 @@ const UNWIND_CREATE_ID: &str = "a4.unwind_create.v1";
 /// {200,300,400}_000_000 + i`, R16 = `KEY_BASE + 1_000_000` through `+ 1_001_999`.
 const UNWIND_CREATE_KEY_BASE: u64 = KEY_BASE + 500_000_000;
 const BATCH_TXN_KEY_BASE: u64 = KEY_BASE + 50_000_000;
-const LEGS: [&str; 3] = ["autocommit", "batch_txn", "unwind"];
+const LEGS: [&str; 5] = [
+    "autocommit",
+    "batch_txn",
+    "update",
+    "update_unwind",
+    "unwind",
+];
 const UNWIND_CAPS: (u64, u64) = (1_000_000, 1_000_000);
 const STRUCTURED_OPS: usize = 1000;
 const STRUCTURED_BATCH: usize = 1000;
@@ -46,6 +59,7 @@ const MAX_RESOURCE_BYTES: u64 = 1024;
 #[derive(Debug)]
 struct Config {
     db: PathBuf,
+    nodes: u64,
     ops: usize,
     batch: usize,
     ceiling_mib: usize,
@@ -116,11 +130,14 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
     if ops == 0 {
         return Err("--ops must be positive".to_owned());
     }
-    // Accepted and validated now; the indexed update legs consume it.
-    number("nodes", Some(10_000_000))?;
+    let nodes = number("nodes", Some(10_000_000))?;
+    if nodes == 0 {
+        return Err("--nodes must be positive".to_owned());
+    }
     let path = |name: &str| values.get(name).map(PathBuf::from);
     Ok(Config {
         db: path("db").ok_or("--db is required")?,
+        nodes,
         ops,
         batch,
         ceiling_mib: number("ceiling-mib", None)? as usize,
@@ -220,6 +237,74 @@ fn unwind_create(
     Ok((stats, descriptor))
 }
 
+/// `MATCH (n:Person {key: K}) SET n.age = V`, auto-committed, over `query_keys(spec, 3, ops)` with
+/// `V = 20 + i % 60`; a repeated key keeps its last value.
+fn update(db: &Database, spec: &Spec, ops: usize) -> Result<Stats, String> {
+    let keys = query_keys(spec, 3, ops);
+    let session = db.session();
+    let mut samples = Vec::with_capacity(ops);
+    let t0 = Instant::now();
+    for (i, key) in keys.into_iter().enumerate() {
+        let statement = format!(
+            "MATCH (n:Person {{key: {key}}}) SET n.age = {}",
+            20 + i % 60
+        );
+        let t = Instant::now();
+        session
+            .run(&statement, HashMap::new())
+            .map_err(|e| format!("update failed: {e}"))?;
+        samples.push(t.elapsed());
+    }
+    Ok(Stats::from_samples(samples, t0.elapsed(), ops as u64))
+}
+
+/// R15 parameterized indexed updates (`cap.a4.write.indexed_update_throughput`). One timed sample
+/// per statement, statements = `(ops / batch).max(1)`, rows in `query_keys(spec, 3, n)` order with
+/// `age = 20 + index % 60`.
+fn update_unwind(
+    db: &Database,
+    spec: &Spec,
+    ops: usize,
+    batch: usize,
+) -> Result<(Stats, serde_json::Value), String> {
+    let statements = (ops / batch).max(1);
+    let row_count = statements * batch;
+    let keys = query_keys(spec, 3, row_count);
+    let session = db.session();
+    let mut samples = Vec::with_capacity(statements);
+    let t0 = Instant::now();
+    for statement_index in 0..statements {
+        let start = statement_index * batch;
+        let rows = (start..start + batch)
+            .map(|index| {
+                Value::Map(BTreeMap::from([
+                    ("key".to_owned(), Value::Int(keys[index] as i64)),
+                    ("age".to_owned(), Value::Int((20 + index % 60) as i64)),
+                ]))
+            })
+            .collect();
+        let t = Instant::now();
+        session
+            .run(
+                UPDATE_UNWIND_STATEMENT,
+                params! { "rows" => Value::List(rows) },
+            )
+            .map_err(|e| format!("update_unwind failed: {e}"))?;
+        samples.push(t.elapsed());
+    }
+    let stats = Stats::from_samples(samples, t0.elapsed(), row_count as u64);
+    let descriptor = serde_json::json!({
+        "schema_version": 1,
+        "statement_id": UPDATE_UNWIND_ID,
+        "row_stream": 3,
+        "age_base": 20,
+        "age_modulus": 60,
+        "rows_per_statement": batch,
+        "statements": statements,
+    });
+    Ok((stats, descriptor))
+}
+
 fn unwind_caps() -> serde_json::Value {
     serde_json::json!({"max_unwind_list_len": UNWIND_CAPS.0, "max_rows": UNWIND_CAPS.1})
 }
@@ -229,6 +314,7 @@ fn write_cell(leg: &str, batch: usize) -> (&'static str, Option<usize>) {
     match leg {
         "autocommit" => ("cell.write.autocommit_embedded", None),
         "batch_txn" => ("cell.write.batch_txn_embedded", Some(batch)),
+        "update" => ("cell.write.update_embedded", None),
         "unwind" => ("cell.write.unwind_embedded", Some(batch)),
         other => unreachable!("leg {other} has no declared embedded write cell"),
     }
@@ -241,11 +327,12 @@ fn structured_admission(cfg: &Config) -> Result<(), String> {
     if cfg.batch != STRUCTURED_BATCH {
         return Err("structured write request must use the canonical batch size".to_owned());
     }
-    if !cfg
-        .legs
-        .iter()
-        .all(|leg| matches!(*leg, "autocommit" | "batch_txn" | "unwind"))
-    {
+    if !cfg.legs.iter().all(|leg| {
+        matches!(
+            *leg,
+            "autocommit" | "batch_txn" | "update" | "update_unwind" | "unwind"
+        )
+    }) {
         return Err("structured output cannot contain a non-ready report family".to_owned());
     }
     Ok(())
@@ -350,12 +437,18 @@ where
 
     let database = open()?;
     let db = database.borrow();
+    let spec = Spec::scaled(cfg.nodes);
     let mut results = serde_json::Map::new();
     let mut rows = Vec::new();
     for &leg in &cfg.legs {
         let (stats, producer) = match leg {
             "autocommit" => (autocommit(db, cfg.ops)?, None),
             "batch_txn" => (batch_txn(db, cfg.ops, cfg.batch)?, None),
+            "update" => (update(db, &spec, cfg.ops)?, None),
+            "update_unwind" => {
+                let (stats, descriptor) = update_unwind(db, &spec, cfg.ops, cfg.batch)?;
+                (stats, Some(descriptor))
+            }
             "unwind" => {
                 let (stats, descriptor) = unwind_create(db, cfg.ops, cfg.batch)?;
                 (stats, Some(descriptor))
@@ -370,11 +463,22 @@ where
         if let Some(producer) = producer {
             measurement["producer"] = producer;
         }
-        if let Some(base) = base_provenance.as_ref().filter(|_| leg == "unwind") {
+        if let Some(base) = base_provenance
+            .as_ref()
+            .filter(|_| matches!(leg, "update" | "update_unwind" | "unwind"))
+        {
             let mut facts = base.clone();
             facts["sample_ops"] = serde_json::json!(stats.ops);
-            facts["unwind_caps"] = unwind_caps();
+            if matches!(leg, "update_unwind" | "unwind") {
+                facts["unwind_caps"] = unwind_caps();
+            }
             measurement["provenance"] = facts;
+        }
+        if leg == "update_unwind" {
+            // R15 remains a qualified diagnostic descriptor, not a numeric report row. P8 binds its
+            // accepted evidence separately; emitting an unclaimed row here would be rejected.
+            results.insert(leg.to_owned(), measurement);
+            continue;
         }
         if let Some(base) = &base_provenance {
             let (cell_id, batch_size) = write_cell(leg, cfg.batch);
@@ -451,7 +555,7 @@ mod tests {
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
-    use graxbench::{create_db, intern, load_limits};
+    use graxbench::{build_index, create_db, intern, load_bulk, load_limits, EdgeOrder};
     use std::process::{Command, Stdio};
 
     const BUDGET: Budget = Budget {
@@ -478,6 +582,7 @@ mod tests {
     fn config(ops: usize, out: Option<PathBuf>) -> Config {
         Config {
             db: PathBuf::from("/unused"),
+            nodes: 1000,
             ops,
             batch: 1000,
             ceiling_mib: BUDGET.ceiling_mib,
@@ -486,6 +591,177 @@ mod tests {
             provenance: None,
             resource_facts: None,
             out,
+        }
+    }
+
+    /// A fixture carrying `nodes` indexed `Person` nodes (one edge each), as the update legs need.
+    fn indexed_fixture(
+        nodes: u64,
+    ) -> (TemporaryCleanupAuthority, OwnedTemporaryDatabase<Database>) {
+        let (authority, database) = fixture();
+        let db = database.handle();
+        let dict = intern(db);
+        load_bulk(
+            db,
+            &dict,
+            &Spec::new(nodes, 1),
+            nodes,
+            nodes,
+            false,
+            EdgeOrder::AsWritten,
+        );
+        build_index(db, &dict);
+        (authority, database)
+    }
+
+    /// The age each key must hold after the update stream: the last write wins for a repeated key.
+    fn expected_ages(nodes: u64, count: usize) -> BTreeMap<u64, i64> {
+        query_keys(&Spec::new(nodes, 1), 3, count)
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| (key, (20 + index % 60) as i64))
+            .collect()
+    }
+
+    fn assert_reopened_ages(authority: &TemporaryCleanupAuthority, expected: &BTreeMap<u64, i64>) {
+        let path = authority.path().expect("fixture path");
+        let reopened = graxbench::open_db(path.to_str().unwrap(), BUDGET);
+        let session = reopened.session();
+        for (key, age) in expected {
+            let found = session
+                .run(
+                    &format!("MATCH (n:Person {{key: {key}}}) RETURN n.age AS age"),
+                    HashMap::new(),
+                )
+                .unwrap();
+            assert_eq!(found.rows.len(), 1, "key {key}");
+            assert!(
+                matches!(&found.rows[0][0], grax::ResultCell::Value(Value::Int(a)) if a == age),
+                "key {key}: expected age {age}, found {:?}",
+                found.rows[0][0]
+            );
+        }
+    }
+
+    fn run_python(source: &str, args: &[&Path]) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = Command::new("python3")
+            .arg("-c")
+            .arg(source)
+            .arg(&root)
+            .args(args)
+            .output()
+            .expect("run python3");
+        assert!(
+            output.status.success(),
+            "python consumer rejected the report: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn update_sets_the_streamed_ages_and_the_last_write_wins_after_reopen() {
+        const NODES: u64 = 100;
+        const OPS: usize = 200;
+        let expected = expected_ages(NODES, OPS);
+        assert!(expected.len() < OPS, "the stream must repeat a key");
+        let (authority, database) = indexed_fixture(NODES);
+        let scratch = Scratch::new();
+        let out = scratch.0.join("report.json");
+        let cfg = Config {
+            nodes: NODES,
+            ..leg_config("update", OPS, 1000, &out)
+        };
+        run_with(&cfg, || Ok(database.handle())).unwrap();
+        let leg = &report(&out)["legs"]["update"];
+        assert_eq!(
+            (leg["ops"].as_u64(), leg["rows_total"].as_u64()),
+            (Some(200), Some(200))
+        );
+        assert!(leg.get("provenance").is_none(), "unstructured run");
+        drop(database);
+        assert_reopened_ages(&authority, &expected);
+    }
+
+    #[test]
+    fn update_unwind_runs_one_frozen_statement_that_merges_and_persists() {
+        const NODES: u64 = 2000;
+        let (authority, database) = indexed_fixture(NODES);
+        let scratch = Scratch::new();
+        let canonical = scratch.0.join("canonical.json");
+        let isolated = scratch.0.join("isolated.json");
+        run_with(
+            &config(3, Some(canonical.clone())),
+            || Ok(database.handle()),
+        )
+        .unwrap();
+        let cfg = Config {
+            nodes: NODES,
+            ..leg_config("update_unwind", 1000, 1000, &isolated)
+        };
+        run_with(&cfg, || Ok(database.handle())).unwrap();
+        let published = report(&isolated);
+        let leg = &published["legs"]["update_unwind"];
+        assert_eq!(
+            (leg["ops"].as_u64(), leg["rows_total"].as_u64()),
+            (Some(1), Some(1000))
+        );
+        assert_eq!(
+            leg["producer"],
+            serde_json::json!({
+                "schema_version": 1, "statement_id": "r15.update_unwind.v1", "row_stream": 3,
+                "age_base": 20, "age_modulus": 60, "rows_per_statement": 1000, "statements": 1,
+            })
+        );
+        assert!(published.get("rows").is_none());
+        assert!(!std::fs::read_to_string(&isolated)
+            .unwrap()
+            .contains("UNWIND $rows"));
+        run_python(
+            "import os,sys; sys.path.insert(0, os.path.join(sys.argv[1], 'bench/py')); \
+             import merge_write_report as m; sys.exit(m._main(sys.argv[2:] + ['update_unwind']))",
+            &[&canonical, &isolated],
+        );
+        let merged = report(&canonical);
+        assert_eq!(merged["legs"]["update_unwind"], *leg);
+        assert_eq!(merged["legs"]["autocommit"]["ops"], 3);
+        drop(database);
+        assert_reopened_ages(&authority, &expected_ages(NODES, 1000));
+    }
+
+    /// `run-all.sh`'s two structured R15 embedded runs, consumed by the live R15 cell validator.
+    #[test]
+    fn structured_r15_runs_carry_exact_per_leg_provenance_for_the_r15_validator() {
+        const NODES: u64 = 2000;
+        let (_authority, database) = indexed_fixture(NODES);
+        let scratch = Scratch::new();
+        let (common, os) = write_provenance_for(&scratch.0, "r15-0123456789abcdef0123456789abcdef");
+        for (leg, bulk) in [("update", "False"), ("update_unwind", "True")] {
+            let out = scratch.0.join(format!("{leg}.json"));
+            let cfg = Config {
+                nodes: NODES,
+                ceiling_mib: 11264,
+                cache_mib: 4096,
+                provenance: Some(common.clone()),
+                resource_facts: Some(os.clone()),
+                ..leg_config(leg, 1000, 1000, &out)
+            };
+            run_with(&cfg, || Ok(database.handle())).unwrap();
+            let published = report(&out);
+            let rows = published["rows"].as_array().expect("structured rows");
+            assert_eq!(rows.len(), if leg == "update" { 8 } else { 0 }, "{leg}");
+            if leg == "update" {
+                assert_live_validator_accepts(&published["rows"]);
+            }
+            run_python(
+                &format!(
+                    "import os,sys; sys.path.insert(0, os.path.join(sys.argv[1], 'bench/py')); \
+                     import json, r15_evidence as r; \
+                     r.validate_cell(json.load(open(sys.argv[2])), \
+                     'cell.write.{leg}_embedded', 'embedded', '{leg}', {bulk})"
+                ),
+                &[&out],
+            );
         }
     }
 
@@ -512,8 +788,13 @@ mod tests {
 
     /// The frozen Grax common identity and OS facts that `phase6b_report_producers` binds.
     fn write_provenance(dir: &Path) -> (PathBuf, PathBuf) {
+        write_provenance_for(dir, "rep-0123456789abcdef0123456789abcdef")
+    }
+
+    /// The same identity under another run-id namespace (`r15-...` for the R15 validator).
+    fn write_provenance_for(dir: &Path, run_id: &str) -> (PathBuf, PathBuf) {
         let common = serde_json::json!({
-            "schema_version": 1, "run_id": "rep-0123456789abcdef0123456789abcdef",
+            "schema_version": 1, "run_id": run_id,
             "commit_id": "0123456789abcdef0123456789abcdef01234567", "hostname": "bench-host",
             "cpu_ram_spec": {"architecture": "x86_64", "cpu_model": "fixture_cpu",
                              "logical_cpus": 16, "ram_bytes": 68_719_476_736u64},

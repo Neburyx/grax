@@ -1,5 +1,6 @@
-//! S15: the changed-line decision. A `DiffReport` exists only through `decide`, so every report
-//! carries a real, non-vacuous ratio and the floor it was judged against.
+//! S15/S16: the changed-line decision. A `DiffReport` exists only through `decide`, so every report
+//! carries either a real ratio or the justified vacuous 0 of 0 with its exemptions, and the floor
+//! it was judged against.
 
 use std::path::Path;
 
@@ -8,6 +9,8 @@ use serde_json::Value;
 use super::git_changes::{ChangeSet, Exclusion};
 use super::line_coverage::{measure, ChangedLineCoverage, FileLines};
 use super::llvm_lines::export_lines;
+use super::path_identity::RepoPath;
+use super::region_free::RegionFree;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffReport {
@@ -16,76 +19,37 @@ pub struct DiffReport {
     min_lines: u32,
     coverage: ChangedLineCoverage,
     files: Vec<FileLines>,
+    region_free: Vec<RegionFree>,
     exclusions: Vec<Exclusion>,
     pass: bool,
 }
 
 /// Judge the changed production lines of `changes` against `export` at `min_lines` percent.
+/// `source` reads a changed file's committed text, for the region-free proof of absent files.
 pub fn decide(
     changes: &ChangeSet,
     export: &Value,
     root: &Path,
     min_lines: u32,
+    source: &mut dyn FnMut(&RepoPath) -> Result<String, String>,
 ) -> Result<DiffReport, String> {
     if min_lines > 100 {
         return Err(format!("--min-lines {min_lines} is not a percentage"));
     }
     let lines = export_lines(export, root)?;
-    let (covered, total, files) = measure(changes, &lines)?;
-    let coverage = ChangedLineCoverage::new(covered, total)?;
+    let measured = measure(changes, &lines, source)?;
+    let coverage = measured.coverage()?;
     let pass = coverage.meets(min_lines)?;
     Ok(DiffReport {
         base: changes.base.clone(),
         head: changes.head.clone(),
         min_lines,
         coverage,
-        files,
+        files: measured.files,
+        region_free: measured.region_free,
         exclusions: changes.exclusions.clone(),
         pass,
     })
-}
-
-impl DiffReport {
-    pub fn pass(&self) -> bool {
-        self.pass
-    }
-
-    pub fn coverage(&self) -> ChangedLineCoverage {
-        self.coverage
-    }
-
-    pub fn render(&self) -> Vec<String> {
-        let covered = self.coverage.covered();
-        let total = self.coverage.total();
-        let percent = covered as f64 * 100.0 / total as f64;
-        let mut lines = vec![
-            format!("base {}; head {}", self.base, self.head),
-            format!(
-                "changed lines {covered}/{total} covered ({percent:.2}%); floor {}%",
-                self.min_lines
-            ),
-        ];
-        for file in &self.files {
-            lines.push(format!(
-                "file {}: changed {}, executable {}, covered {}, uncovered lines {}, \
-                 not executable {}",
-                file.path,
-                file.changed,
-                file.mapped,
-                file.covered,
-                list(&file.uncovered),
-                list(&file.unmapped)
-            ));
-        }
-        for exclusion in &self.exclusions {
-            lines.push(format!("excluded {}: {}", exclusion.path, exclusion.reason));
-        }
-        lines.push(if self.pass { "PASS" } else { "FAIL" }.to_owned());
-        lines
-            .into_iter()
-            .map(|line| format!("coverage-diff: {line}"))
-            .collect()
-    }
 }
 
 fn list(lines: &[u32]) -> String {
@@ -100,15 +64,83 @@ fn list(lines: &[u32]) -> String {
     }
 }
 
+impl DiffReport {
+    pub fn pass(&self) -> bool {
+        self.pass
+    }
+
+    pub fn coverage(&self) -> ChangedLineCoverage {
+        self.coverage
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// The commit the changed lines were taken from; a producer binds it to the measured commit.
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+
+    pub fn region_free(&self) -> &[RegionFree] {
+        &self.region_free
+    }
+
+    pub fn render(&self) -> Vec<String> {
+        let covered = self.coverage.covered();
+        let total = self.coverage.total();
+        let ratio = if self.coverage.is_vacuous() {
+            "changed lines 0/0 covered (vacuous: every changed line is in a region-free file)"
+                .to_owned()
+        } else {
+            let percent = covered as f64 * 100.0 / total as f64;
+            format!("changed lines {covered}/{total} covered ({percent:.2}%)")
+        };
+        let mut lines = vec![
+            format!("base {}; head {}", self.base, self.head),
+            format!("{ratio}; floor {}%", self.min_lines),
+        ];
+        for file in &self.files {
+            lines.push(format!(
+                "file {}: changed {}, executable {}, covered {}, uncovered lines {}, \
+                 not executable {}",
+                file.path,
+                file.changed,
+                file.mapped,
+                file.covered,
+                list(&file.uncovered),
+                list(&file.unmapped)
+            ));
+        }
+        for exempt in &self.region_free {
+            lines.push(format!(
+                "region-free {}: changed {}, absent from the export, declaration-only",
+                exempt.path(),
+                exempt.changed()
+            ));
+        }
+        for exclusion in &self.exclusions {
+            lines.push(format!("excluded {}: {}", exclusion.path, exclusion.reason));
+        }
+        lines.push(if self.pass { "PASS" } else { "FAIL" }.to_owned());
+        lines
+            .into_iter()
+            .map(|line| format!("coverage-diff: {line}"))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::coverage_diff::llvm_lines::tests::{seg, END, ENTRY};
-    use crate::coverage_diff::path_identity::RepoPath;
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
 
     const ROOT: &str = "/work/repo";
+    const LIB: &str = "crates/grax/src/lib.rs";
+    const DECL: &str = "crates/grax/src/decl.rs";
+    const CODE: &str = "crates/grax/src/code.rs";
 
     fn changes(files: &[(&str, &[u32])]) -> ChangeSet {
         ChangeSet {
@@ -133,7 +165,7 @@ mod tests {
     /// `crates/grax/src/lib.rs`: lines 1-10 mapped, 1-8 executed and 9-10 not; 11 is a comment.
     fn export() -> Value {
         json!({ "data": [ { "files": [ {
-            "filename": format!("{ROOT}/crates/grax/src/lib.rs"),
+            "filename": format!("{ROOT}/{LIB}"),
             "segments": [
                 seg(1, 1, 3, ENTRY),
                 seg(8, 20, 0, END),
@@ -143,44 +175,103 @@ mod tests {
         } ] } ] })
     }
 
+    /// Committed sources of the files absent from the export.
+    fn source(path: &RepoPath) -> Result<String, String> {
+        match path.as_str() {
+            DECL => Ok("/// Docs.\n#[derive(Debug)]\npub struct Decl { pub id: u64 }\n".to_owned()),
+            CODE => Ok("pub fn run() -> u8 { 1 }\n".to_owned()),
+            other => Err(format!("no committed `{other}`")),
+        }
+    }
+
     fn decide_on(files: &[(&str, &[u32])], min: u32) -> Result<DiffReport, String> {
-        decide(&changes(files), &export(), Path::new(ROOT), min)
+        decide(
+            &changes(files),
+            &export(),
+            Path::new(ROOT),
+            min,
+            &mut source,
+        )
     }
 
     #[test]
     fn changed_line_floor() {
-        let lib = "crates/grax/src/lib.rs";
         // 8 of 10 executable changed lines covered: exactly 80%; line 11 is not executable.
-        let exact = decide_on(&[(lib, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])], 80).expect("decides");
+        let exact = decide_on(&[(LIB, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])], 80).expect("decides");
         assert!(exact.pass());
         assert_eq!(
             (exact.coverage().covered(), exact.coverage().total()),
             (8, 10)
         );
-        let below = decide_on(&[(lib, &[1, 2, 3, 4, 5, 6, 7, 9, 10])], 80).expect("decides");
+        let below = decide_on(&[(LIB, &[1, 2, 3, 4, 5, 6, 7, 9, 10])], 80).expect("decides");
         assert!(!below.pass(), "7/9 is below 80%");
-        let error =
-            decide_on(&[(lib, &[1]), ("crates/grax/src/absent.rs", &[1])], 80).expect_err("absent");
-        assert!(
-            error.contains("`crates/grax/src/absent.rs` is absent from the export"),
-            "{error}"
-        );
-        let comments_only = decide_on(&[(lib, &[11, 12])], 80).expect_err("zero");
-        assert!(comments_only.contains("zero denominator"));
-        assert!(decide_on(&[(lib, &[1])], 101)
+        assert!(decide_on(&[(LIB, &[1])], 101)
             .expect_err("percent")
             .contains("not a percentage"));
         // A file with no added lines is not looked up at all.
         assert!(decide_on(
-            &[(lib, &[1]), ("crates/grax/src/deleted_lines.rs", &[])],
+            &[(LIB, &[1]), ("crates/grax/src/deleted_lines.rs", &[])],
             80
         )
         .is_ok());
+        assert_eq!(
+            (exact.base(), exact.head()),
+            ("b".repeat(40).as_str(), "h".repeat(40).as_str())
+        );
+    }
+
+    #[test]
+    fn absent_files_need_the_syntax_proof() {
+        // An absent declaration-only file is exempt and listed; the ratio comes from the rest.
+        let mixed = decide_on(&[(LIB, &[9]), (DECL, &[1, 2, 3])], 80).expect("decides");
+        assert_eq!(
+            (mixed.coverage().covered(), mixed.coverage().total()),
+            (0, 1)
+        );
+        assert!(!mixed.pass());
+        assert_eq!(mixed.region_free().len(), 1);
+        // An absent file with real code is an error, naming what disproves it.
+        let error = decide_on(&[(LIB, &[1]), (CODE, &[1])], 80).expect_err("code");
+        assert!(
+            error.contains("`crates/grax/src/code.rs` is absent from the export")
+                && error.contains("a function body"),
+            "{error}"
+        );
+        // An absent file whose committed text cannot be read is an error.
+        let error = decide_on(&[(LIB, &[1]), ("crates/grax/src/gone.rs", &[1])], 80)
+            .expect_err("unreadable");
+        assert!(error.contains("no committed"), "{error}");
+    }
+
+    #[test]
+    fn vacuous_pass_only_from_region_free_files() {
+        let vacuous = decide_on(&[(DECL, &[1, 2, 3])], 100).expect("justified");
+        assert!(vacuous.pass() && vacuous.coverage().is_vacuous());
+        assert_eq!(
+            vacuous.render()[1..3],
+            [
+                "coverage-diff: changed lines 0/0 covered (vacuous: every changed line is in a \
+                 region-free file); floor 100%"
+                    .to_owned(),
+                "coverage-diff: region-free crates/grax/src/decl.rs: changed 3, absent from the \
+                 export, declaration-only"
+                    .to_owned(),
+            ]
+        );
+        // A comment-only change to a measured file is a zero denominator, never a vacuous PASS,
+        // even beside a region-free file.
+        for files in [&[(LIB, &[11, 12][..])][..], &[(LIB, &[11]), (DECL, &[1])]] {
+            let error = decide_on(files, 80).expect_err("comment-only");
+            assert!(error.contains("zero denominator"), "{files:?}: {error}");
+        }
+        // No changed production line at all: nothing is proven, so nothing passes.
+        let error = decide_on(&[], 80).expect_err("nothing changed");
+        assert!(error.contains("nothing is proven region-free"), "{error}");
     }
 
     #[test]
     fn report_has_a_private_constructor_and_renders_every_part() {
-        let report = decide_on(&[("crates/grax/src/lib.rs", &[2, 9, 11])], 80).expect("decides");
+        let report = decide_on(&[(LIB, &[2, 9, 11]), (DECL, &[2])], 80).expect("decides");
         assert_eq!(
             report.render(),
             [
@@ -192,6 +283,9 @@ mod tests {
                 "coverage-diff: changed lines 1/2 covered (50.00%); floor 80%".to_owned(),
                 "coverage-diff: file crates/grax/src/lib.rs: changed 3, executable 2, covered 1, \
                  uncovered lines 9, not executable 11"
+                    .to_owned(),
+                "coverage-diff: region-free crates/grax/src/decl.rs: changed 1, absent from the \
+                 export, declaration-only"
                     .to_owned(),
                 "coverage-diff: excluded crates/grax/tests/t.rs: outside src/ (tests, benches, \
                  examples, build scripts)"

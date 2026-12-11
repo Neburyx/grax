@@ -44,7 +44,9 @@ impl RepoPath {
     }
 
     /// An llvm-cov export filename (absolute, or relative to the root) as a repository path;
-    /// `None` when it lies outside the root.
+    /// `None` when it lies outside the root. Both sides are canonicalized when they exist, so a
+    /// symlinked spelling of the root (macOS `/tmp` and `/private/tmp`) still matches; otherwise
+    /// they are normalized lexically.
     pub fn from_export(filename: &str, root: &Path) -> Option<Self> {
         let path = Path::new(filename);
         let joined = if path.is_absolute() {
@@ -52,9 +54,15 @@ impl RepoPath {
         } else {
             root.join(path)
         };
-        let normal = lexical(&joined)?;
-        let root = lexical(root)?;
-        let relative = normal.strip_prefix(&root).ok()?;
+        // Canonical against canonical first; a name that no longer exists stays lexical, so it
+        // is also tried against the lexical root.
+        let normal = resolved(&joined)?;
+        let lexical_root = lexical(root)?;
+        let canonical_root = resolved(root)?;
+        let relative = normal
+            .strip_prefix(&canonical_root)
+            .or_else(|_| normal.strip_prefix(&lexical_root))
+            .ok()?;
         let text = relative
             .components()
             .map(|component| component.as_os_str().to_str())
@@ -62,6 +70,10 @@ impl RepoPath {
             .join("/");
         Self::parse(&text).ok()
     }
+}
+
+fn resolved(path: &Path) -> Option<std::path::PathBuf> {
+    std::fs::canonicalize(path).ok().or_else(|| lexical(path))
 }
 
 /// Resolve `.` and `..` without touching the file system; `None` when `..` escapes the top.
@@ -133,5 +145,55 @@ mod tests {
         assert_eq!(path("/home/u/.cargo/registry/src/x/lib.rs"), None);
         assert_eq!(path("/work/repo-other/crates/lib.rs"), None);
         assert_eq!(path("/work/repo/../outside.rs"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_roots_match_their_canonical_spelling() {
+        let base = std::env::temp_dir().join(format!("xtask-canon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("crates/grax/src")).expect("dirs");
+        std::fs::write(real.join("crates/grax/src/lib.rs"), "").expect("file");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let canonical = std::fs::canonicalize(&real).expect("canonical");
+        let name = |root: &Path, file: &str| {
+            root.join("crates/grax/src")
+                .join(file)
+                .display()
+                .to_string()
+        };
+        for (filename, root, expected) in [
+            (
+                name(&canonical, "lib.rs"),
+                link.as_path(),
+                "crates/grax/src/lib.rs",
+            ),
+            (
+                name(&link, "lib.rs"),
+                canonical.as_path(),
+                "crates/grax/src/lib.rs",
+            ),
+            (
+                name(&link, "lib.rs"),
+                link.as_path(),
+                "crates/grax/src/lib.rs",
+            ),
+            // A name that no longer exists, under the symlinked spelling of the root.
+            (
+                name(&link, "gone.rs"),
+                link.as_path(),
+                "crates/grax/src/gone.rs",
+            ),
+        ] {
+            assert_eq!(
+                RepoPath::from_export(&filename, root).map(|p| p.to_string()),
+                Some(expected.to_owned()),
+                "{filename} under {}",
+                root.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

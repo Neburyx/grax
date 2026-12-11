@@ -115,3 +115,53 @@ fn coverage_qualify_reports_both_profiles() {
         );
     }
 }
+
+#[test]
+fn coverage_diff_usage_errors_exit_2() {
+    for args in [
+        &["coverage-diff"][..],
+        &["coverage-diff", "--input", "x.json"],
+        &[
+            "coverage-diff",
+            "--input",
+            "x.json",
+            "--base",
+            "HEAD",
+            "--min-lines",
+            "101",
+        ],
+        &[
+            "coverage-diff",
+            "--input",
+            "x.json",
+            "--base",
+            "HEAD",
+            "--min-lines",
+            "80",
+            "y",
+        ],
+    ] {
+        let output = xtask(args);
+        assert_eq!(output.status.code(), Some(2), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).starts_with("coverage-diff: "));
+    }
+}
+
+#[test]
+fn coverage_diff_without_an_export_exits_1_with_an_error() {
+    let output = xtask(&[
+        "coverage-diff",
+        "--input",
+        "target/xtask-coverage/no-such-export.json",
+        "--base",
+        "HEAD",
+        "--min-lines",
+        "80",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).starts_with("coverage-diff: ERROR: cannot read")
+    );
+}

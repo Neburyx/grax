@@ -10,3 +10,4 @@ description = "Grax workspace automation: feature policy, wire contract and cove
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+syn.workspace = true

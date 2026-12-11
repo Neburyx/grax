@@ -34,6 +34,12 @@ const DIFF: [&str; 6] = [
     "--diff-algorithm=myers",
 ];
 
+/// The committed text of `path` at `commit` (the measured `HEAD`), never the working tree.
+pub fn read_blob(root: &Path, commit: &str, path: &RepoPath) -> Result<String, String> {
+    git_stdout(root, &["cat-file", "blob", &format!("{commit}:{path}")])
+        .map_err(|why| format!("cannot read `{path}` at {commit}: {why}"))
+}
+
 fn literal(path: &str) -> String {
     format!(":(literal){path}")
 }

@@ -1,14 +1,16 @@
-//! S15: the changed-line ratio. Each changed production line the export maps is in the
+//! S15/S16: the changed-line ratio. Each changed production line the export maps is in the
 //! denominator, and covered when it executed. A changed production file absent from the export is
-//! an error here; P7 adds the syntax-proven region-free exemption.
+//! an error unless its own syntax tree proves it declaration-only (`RegionFree`); then it is listed
+//! as an exemption instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::git_changes::ChangeSet;
 use super::path_identity::RepoPath;
+use super::region_free::RegionFree;
 
 /// Covered changed lines over all mapped changed lines. The plain constructor never yields a
-/// vacuous ratio.
+/// vacuous ratio; only `vacuous`, given at least one proven exemption, yields 0 of 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangedLineCoverage {
     covered: u64,
@@ -24,6 +26,25 @@ impl ChangedLineCoverage {
             return Err(format!("{covered} covered of {total} changed lines"));
         }
         Ok(Self { covered, total })
+    }
+
+    /// The justified 0 of 0: every changed production line is in a proven region-free file.
+    /// An empty exemption list is rejected.
+    pub fn vacuous(exemptions: &[RegionFree]) -> Result<Self, String> {
+        if exemptions.is_empty() {
+            return Err(
+                "no changed production line is executable and nothing is proven region-free"
+                    .to_owned(),
+            );
+        }
+        Ok(Self {
+            covered: 0,
+            total: 0,
+        })
+    }
+
+    pub fn is_vacuous(&self) -> bool {
+        self.total == 0
     }
 
     pub fn covered(&self) -> u64 {
@@ -59,28 +80,61 @@ pub struct FileLines {
     pub uncovered: Vec<u32>,
 }
 
-/// Per-file results and the totals; `Err` when a changed production file is absent.
+/// What the export says about the changed production lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Measured {
+    pub covered: u64,
+    pub total: u64,
+    /// Changed files present in the export, with at least one added line.
+    pub files: Vec<FileLines>,
+    /// Changed files absent from the export and proven declaration-only.
+    pub region_free: Vec<RegionFree>,
+}
+
+impl Measured {
+    /// The ratio: real when anything is executable; the justified vacuous 0 of 0 only when every
+    /// changed line lies in a proven region-free file (no present file has added lines).
+    pub fn coverage(&self) -> Result<ChangedLineCoverage, String> {
+        if self.total == 0 && self.files.is_empty() {
+            ChangedLineCoverage::vacuous(&self.region_free)
+        } else {
+            ChangedLineCoverage::new(self.covered, self.total)
+        }
+    }
+}
+
+/// Measure every changed production file with added lines. `source` reads a file's committed
+/// text; it is consulted only for files absent from the export.
 pub fn measure(
     changes: &ChangeSet,
     lines: &BTreeMap<RepoPath, BTreeMap<u32, u64>>,
-) -> Result<(u64, u64, Vec<FileLines>), String> {
-    let mut covered_total = 0u64;
-    let mut mapped_total = 0u64;
-    let mut files = Vec::new();
+    source: &mut dyn FnMut(&RepoPath) -> Result<String, String>,
+) -> Result<Measured, String> {
+    let mut measured = Measured {
+        covered: 0,
+        total: 0,
+        files: Vec::new(),
+        region_free: Vec::new(),
+    };
     for (path, added) in &changes.added {
         if added.is_empty() {
             continue;
         }
-        let counts = lines
-            .get(path)
-            .ok_or_else(|| format!("changed production file `{path}` is absent from the export"))?;
+        let Some(counts) = lines.get(path) else {
+            let text = source(path)?;
+            let proven = RegionFree::prove(path, &text, added.len()).map_err(|why| {
+                format!("changed production file `{path}` is absent from the export and {why}")
+            })?;
+            measured.region_free.push(proven);
+            continue;
+        };
         let (mapped, unmapped): (BTreeSet<u32>, BTreeSet<u32>) =
             added.iter().copied().partition(|l| counts.contains_key(l));
         let uncovered: Vec<u32> = mapped.iter().copied().filter(|l| counts[l] == 0).collect();
         let covered = mapped.len() - uncovered.len();
-        covered_total += covered as u64;
-        mapped_total += mapped.len() as u64;
-        files.push(FileLines {
+        measured.covered += covered as u64;
+        measured.total += mapped.len() as u64;
+        measured.files.push(FileLines {
             path: path.clone(),
             changed: added.len(),
             mapped: mapped.len(),
@@ -89,7 +143,7 @@ pub fn measure(
             uncovered,
         });
     }
-    Ok((covered_total, mapped_total, files))
+    Ok(measured)
 }
 
 #[cfg(test)]
@@ -106,6 +160,20 @@ mod tests {
             ChangedLineCoverage::new(0, 1).map(|c| (c.covered(), c.total())),
             Ok((0, 1))
         );
+    }
+
+    #[test]
+    fn vacuous_needs_an_exemption() {
+        assert!(ChangedLineCoverage::vacuous(&[])
+            .expect_err("empty")
+            .contains("nothing is proven region-free"));
+        let path = RepoPath::parse("crates/grax/src/decl.rs").expect("path");
+        let proven = RegionFree::prove(&path, "pub struct S;", 1).expect("proven");
+        let vacuous = ChangedLineCoverage::vacuous(&[proven]).expect("justified");
+        assert!(vacuous.is_vacuous());
+        assert_eq!((vacuous.covered(), vacuous.total()), (0, 0));
+        assert_eq!(vacuous.meets(100), Ok(true));
+        assert!(!ChangedLineCoverage::new(0, 1).expect("real").is_vacuous());
     }
 
     #[test]

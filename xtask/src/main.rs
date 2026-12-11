@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 const USAGE: &str =
-    "usage: cargo xtask <feature-policy|wire-contract|coverage --profile <a5|a6>|coverage-qualify>";
+    "usage: cargo xtask <feature-policy|wire-contract|coverage --profile <a5|a6>|coverage-qualify|\
+     coverage-diff --input <export> --base <rev> --min-lines <0-100>>";
 
 fn exit_code(passed: bool) -> i32 {
     if passed {
@@ -19,6 +20,7 @@ fn main() {
         [stage] if stage == "feature-policy" => exit_code(xtask::feature_policy::run()),
         [stage] if stage == "wire-contract" => exit_code(xtask::wire_contract::run()),
         [stage, rest @ ..] if stage == "coverage" => xtask::coverage::command::run(rest),
+        [stage, rest @ ..] if stage == "coverage-diff" => xtask::coverage_diff::command::run(rest),
         [stage, rest @ ..] if stage == "coverage-qualify" => {
             xtask::coverage_qualifier::command::run(rest)
         }

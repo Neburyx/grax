@@ -1,12 +1,16 @@
 //! `coverage-diff`: the changed-line coverage floor of the A5 export against a base revision.
 //! The changed production lines come from git (S14); their coverage from the export's own line
-//! segments (S15).
+//! segments (S15); a changed file absent from the export is exempt only when its syntax proves it
+//! declaration-only (S16).
 
+pub mod args;
+pub mod command;
 pub mod git_base;
 pub mod git_changes;
 pub mod line_coverage;
 pub mod llvm_lines;
 pub mod path_identity;
+pub mod region_free;
 pub mod report;
 pub mod scope_policy;
 

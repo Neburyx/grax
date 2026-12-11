@@ -41,6 +41,16 @@ pub enum Instrumentation {
     LinesAndBranches,
 }
 
+impl Instrumentation {
+    /// The artifact spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lines => "lines",
+            Self::LinesAndBranches => "lines+branches",
+        }
+    }
+}
+
 /// Which targets of the profile's packages the instrumented run compiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompileScope {
@@ -228,6 +238,14 @@ mod tests {
             assert_eq!(ProfileId::parse(id.name()), Some(id));
         }
         assert_eq!(ProfileId::parse("a7"), None);
+    }
+
+    #[test]
+    fn instrumentation_names_are_pinned() {
+        assert_eq!(
+            (A5.instrumentation.name(), A6.instrumentation.name()),
+            ("lines", "lines+branches")
+        );
     }
 
     #[test]

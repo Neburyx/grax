@@ -11,7 +11,7 @@ construction) and the target datasets/workloads. Cross-refs ADR-020/055/058.
 > a **documented design decision** (swap storage engine per ADR-002, change adjacency layout, pull the
 > topology cache forward, or renegotiate the floor via a **written ADR amendment**) — **never** a
 > silent lowering. Reference hardware for the floors below: one modern x86-64 machine, local **NVMe
-> SSD**, warm/hot store cache, embedded (in-process) unless stated.
+> SSD**, warm/hot store cache, in-process unless stated.
 
 ---
 
@@ -19,7 +19,7 @@ construction) and the target datasets/workloads. Cross-refs ADR-020/055/058.
 
 | # | Workload / property | Hard floor (provisional) | Notes |
 |---|---------------------|--------------------------|-------|
-| HF-1 | Point lookup by index, hot | **p99 < 1 ms** (embedded, single query) | the "seek changes a scan to a seek" success criterion must be *fast* |
+| HF-1 | Point lookup by index, hot | **p99 < 1 ms** (in-process, single query) | the "seek changes a scan to a seek" success criterion must be *fast* |
 | HF-2 | 1-hop expansion, hot, moderate degree (≤ ~100) | **p99 < 2 ms** | one ordered adjacency scan, no per-neighbor edge fetch |
 | HF-3 | Sustained single-writer ingest, hot, batched commits | **≥ 50,000 edges/sec** | Coordinator + `Immediate`; batch size documented with the number. **P1 stress (dev laptop, release, 5k/commit): 59.2k edges/sec — MET (indicative).** Bottleneck was measured to be **alloc/CPU, not fsync** (~200 commits ⇒ fsync ≈ 1 s of 17 s), dominated by **~112 allocs/edge** (each `create_edge` re-opens ~10 tables). So **cache table handles per-`WriteTxn` before the ingest bench / Neo4j ingest comparison** — that is the real lever here; NVMe barely moves this number at batch scale (fsync is already amortized). |
 | HF-4 | Single small commit latency (`Immediate` fsync) | **p99 < 5 ms** | device-sensitive. **P0B (dev laptop, macOS `F_FULLFSYNC`): p99 8.09 ms — AT RISK, bench-host-to-confirm.** **CONFIRMED MISSED on the Slice 21 designated dedicated host (arm64, macOS, Apple Fabric SSD): p99 5.092834 ms — MISS, ~1.86% over the floor** (pure fsync latency, not a layout defect). Accepted as an open, non-waived gap per ADR-071 — no threshold change; group-commit ingest mode and a genuine x86-64 dedicated-host re-measurement are the two recorded forward paths, neither scheduled yet. recovery-mode = full-repair (`durability.md` §2) |
@@ -98,7 +98,7 @@ Two configurable numbers (`MemoryConfig`, set at open alongside `WriteLimits`), 
 total_ceiling`, and the **concurrency-covering guard** `total_ceiling ≥ store_cache + fixed_floors +
 max_read_concurrency × min_per_query_budget`. That concurrency guard — not the cache size — is the
 real scalability check (storage validates the cache-fits-ceiling part; P5's `ServerConfig` adds the
-`max_read_concurrency` part). **Never auto-grab a fraction of host RAM** as a default (embeddable
+`max_read_concurrency` part). **Never auto-grab a fraction of host RAM** as a default (good-citizen
 etiquette *and*, per the caveat, the performant choice); any future auto-sizing targets
 `total_ceiling`, not the store cache, and is opt-in/server-only.
 
@@ -122,7 +122,7 @@ storage amplification**, each tagged hard-floor or aspirational per §1–§2.
 
 ## 6. Benchmark methodology (targets here; method in `04-testing-and-evaluation.md`)
 
-Separate **embedded vs server vs protocol** overhead; **warm vs cold** cache; pinned
+Separate **in-process vs server vs protocol** overhead; **warm vs cold** cache; pinned
 Neo4j/JVM/heap/GC/config; pinned dataset **seed**; index definitions; batch sizes; client concurrency;
 hardware/storage medium. Micro-benches (`criterion`) carry saved baselines with a regression gate on
 the bench host; the macro **vs-Neo4j** report is published per release — **win or lose**.

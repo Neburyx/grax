@@ -69,7 +69,7 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
 ## 5. Transaction admission & bounded writes
 
 ### Open-snapshot admission
-- **`max_open_read_txns`** bounds concurrent storage read snapshots across **embedded and server**
+- **`max_open_read_txns`** bounds concurrent storage read snapshots across **in-process and server**
   callers; each open reserves a measured per-handle governor reservation. Exceeding it returns
   **`Busy`** *before* opening another snapshot. (P5's `max_read_concurrency` cannot exceed it.)
 
@@ -112,8 +112,8 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
 - **Maintenance jobs** (index build/drop) have a **separate bounded-batch contract** (ADR-060), one
   bounded transaction per `WriteGate` acquisition.
 
-### Embedded write-handle liveness
-- An explicit embedded `WriteTxn` holds the **sole writer** until commit/rollback/drop. Rust cannot
+### In-process write-handle liveness
+- An explicit in-process `WriteTxn` holds the **sole writer** until commit/rollback/drop. Rust cannot
   safely revoke an abandoned caller-owned handle, so Grax defines **age telemetry/warnings** and
   documents this as a host responsibility. Network users never receive such a handle (per-request
   auto-commit, P5).
@@ -170,7 +170,7 @@ reports its age, matured into metrics in P7).
 | `max_write_mutations` | `1_000_000` | per explicit `WriteTxn`, cumulative |
 | `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative |
 | `max_detach_relationships` | `100_000` | preflighted; `WriteTooLarge` above |
-| `max_open_read_txns` | `1_024` | embedded + server; `Busy` above |
+| `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |
 | `max_write_batch_size` | `32` | server plain-write coalescing; `1` disables (ADR-087) |
 | `maintenance_drain_timeout` | `30s` | `Busy` on timeout |

@@ -1091,6 +1091,14 @@ Person\tnm004\tProfession\tactress\tHAS_PROFESSION
         let args = fixture.args(&["--batch", "1000"]);
         drop(load_all(&args));
         let reopened = graxbench::open_db(&args.db, budget());
+        for (label, expected) in FIXTURE_LABEL_COUNTS {
+            let statement = format!("MATCH (n:{label}) RETURN count(*)");
+            assert_eq!(count(&reopened, &statement), expected, "{label}");
+        }
+        for (reltype, expected) in FIXTURE_TYPE_COUNTS {
+            let statement = format!("MATCH ()-[r:{reltype}]->() RETURN count(*)");
+            assert_eq!(count(&reopened, &statement), expected, "{reltype}");
+        }
         assert_eq!(digest(&reopened), FIXTURE_DIGEST);
         drop(reopened);
         fixture.finish();

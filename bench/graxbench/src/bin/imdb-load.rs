@@ -327,7 +327,8 @@ fn load_persons(db: &Database, d: &Dict, path: &Path, batch: usize) -> HashMap<S
 }
 
 /// Register the `(Title, tconst)` and `(Person, nconst)` indexes and wait until both are online,
-/// for at most two hours (the Neo4j counterpart's `awaitIndexes(7200)`).
+/// for at most two hours (the Neo4j counterpart's `awaitIndexes(7200)`). A target that leaves the
+/// building state other than by coming online fails the load.
 /// The edge phase does not need them (it resolves endpoints from the node phase's ids); every
 /// later reader of this database does, so they are built, and timed, as part of the load.
 fn build_indexes(db: &Database, d: &Dict) {
@@ -347,10 +348,12 @@ fn build_indexes(db: &Database, d: &Dict) {
         if targets.iter().all(|s| *s == Some(IndexState::Online)) {
             return;
         }
-        assert!(
-            !targets.contains(&Some(IndexState::Failed)),
-            "index build failed"
-        );
+        for target in targets {
+            assert!(
+                matches!(target, Some(IndexState::Building | IndexState::Online)),
+                "index build failed: {target:?}"
+            );
+        }
         assert!(Instant::now() < deadline, "indexes not online after 7200 s");
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -593,8 +596,8 @@ mod tests {
     use grax::ResultCell;
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-    /// The shared IMDB fixture, to be copied verbatim into the statement-path IMDB loader's tests
-    /// (M2 p3). It covers empty optional numeric fields, a doubled backslash and a `\\N` as
+    /// The shared IMDB fixture, identical in both IMDB loaders' tests (`imdb-load.rs` and the
+    /// statement-path loader). It covers empty optional numeric fields, a doubled backslash and a `\\N` as
     /// `imdb_prepare.py` writes them, fields with commas and quotes, CRLF line endings (the Python
     /// `csv` default) in the titles file, a person with no credits, and four relationship types, at a
     /// batch size that leaves a remainder in every phase.

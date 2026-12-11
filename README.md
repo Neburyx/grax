@@ -1,8 +1,8 @@
 # Grax
 
-Grax is an embeddable property-graph database written in Rust. It ships as a library (`grax`), an
-HTTP/gRPC server (`grax-server`), and an interactive REPL (`grax`, from `grax-cli`), and it speaks a
-Cypher-style query language.
+Grax is a property-graph database written in Rust. It is run as a server (`grax-server`, speaking
+HTTP and gRPC), with an interactive REPL (`grax`, from `grax-cli`), and it speaks a Cypher-style
+query language.
 
 The storage layer runs on [redb](https://github.com/cberner/redb). A move to RocksDB is planned;
 [`spikes/rocksdb-spike`](spikes/rocksdb-spike) holds the throwaway feasibility spike and
@@ -19,7 +19,7 @@ The storage layer runs on [redb](https://github.com/cberner/redb). A move to Roc
 | `crates/grax-index` | Planner-facing index trait: seek, DDL, cardinality |
 | `crates/grax-query` | Lexer, parser, AST, planner, executor |
 | `crates/grax-wire` | Wire format: DTOs, codecs and canonical fixtures |
-| `crates/grax` | Embedded facade: public API and structured logging |
+| `crates/grax` | Core database API (`Database`, sessions, transactions) the server and CLI build on, plus structured logging |
 | `crates/grax-server` | Writer lane, bounded read executor, HTTP (`axum`) and gRPC (`tonic`) |
 | `crates/grax-cli` | `grax` REPL shell |
 | `crates/grax-testkit` | Dev-only oracle model, generators, fakes, vector loader |

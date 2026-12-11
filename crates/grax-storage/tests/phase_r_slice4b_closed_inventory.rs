@@ -311,6 +311,69 @@ fn syn_based_matching_impls() -> Vec<MatchingImpl> {
     matches
 }
 
+/// M9 (O1): the structural fingerprint that replaced the derived `PartialEq` keeps every
+/// distinction the whole-impl comparison relies on -- formatting-only changes compare equal; each
+/// evasion rounds 12-14 named, plus mutability, receiver, shorthand and visibility flips, does
+/// not; and syntax it does not render fails closed.
+#[test]
+fn syn_shape_equates_formatting_only_variants_and_rejects_each_evasion() {
+    let shape = |source: &str| {
+        let parsed: syn::ItemImpl = syn::parse_str(source)
+            .unwrap_or_else(|error| panic!("variant must parse: {error}\n{source}"));
+        impl_items_shape(&parsed.items)
+    };
+    let variant = |from: &str, to: &str| {
+        assert_eq!(
+            EXPECTED_IMPL_ITEMS_SRC.matches(from).count(),
+            1,
+            "variant anchor `{from}` must occur exactly once"
+        );
+        EXPECTED_IMPL_ITEMS_SRC.replacen(from, to, 1)
+    };
+    let base = shape(EXPECTED_IMPL_ITEMS_SRC).expect("the expected impl is fingerprinted");
+
+    let reflowed = EXPECTED_IMPL_ITEMS_SRC
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replacen("{ Self", "{ // a comment\n Self", 1);
+    assert_eq!(
+        shape(&reflowed),
+        Ok(base.clone()),
+        "whitespace and comments are cosmetic"
+    );
+    let no_trailing_comma = variant("generation: u32,\n    )", "generation: u32\n    )");
+    assert_eq!(
+        shape(&no_trailing_comma),
+        Ok(base.clone()),
+        "separators are cosmetic"
+    );
+
+    for (label, from, to) in [
+        ("an extra call in new", "Self { inner }", "audit(); Self { inner }"),
+        ("a swapped call argument", "CfId::IndexJobs", "CfId::Degree"),
+        (
+            "an item-kind change",
+            "pub(crate) fn index_job(&self, job_id: u32) -> Result<Option<JobRecord>, StorageError> {\n        read_record(&self.inner, CfId::IndexJobs, LogicalValue::U32(job_id))\n    }",
+            "pub(crate) const index_job: u32 = 0;",
+        ),
+        ("a signature change", "job_id: u32", "job_id: u64"),
+        ("a &mut self receiver", "fn index_job(&self", "fn index_job(&mut self"),
+        ("a by-value receiver", "fn index_job(&self", "fn index_job(self"),
+        ("a non-shorthand field", "Self { inner }", "Self { inner: inner }"),
+        ("a widened visibility", "pub(crate) fn new", "pub fn new"),
+        ("a mutable binding", "job_id: u32", "mut job_id: u32"),
+    ] {
+        let changed = shape(&variant(from, to)).expect("variant is fingerprinted");
+        assert_ne!(changed, base, "{label} must not compare equal");
+    }
+
+    assert!(
+        shape(&variant("Self { inner }", "async {}; Self { inner }")).is_err(),
+        "unrendered syntax must fail closed"
+    );
+}
+
 /// Macro names this crate is already confirmed (by manual audit) to invoke at item *or statement*
 /// level today, none of which define (or could define, for the generic ones) an `impl` block
 /// attached to `IndexJobRead` specifically: `proptest!` (from the `proptest` crate) expands to
@@ -427,6 +490,510 @@ fn unraw(name: &str) -> String {
     name.strip_prefix("r#").unwrap_or(name).to_string()
 }
 
+/// M9 (O1): a structural fingerprint of `syn` syntax under the workspace's `["full", "visit"]`
+/// features, standing in for the `extra-traits` `PartialEq` the audit no longer has. It renders a
+/// bracketed pre-order serialization (`Tag(` ... `)`) of every tagged node; identifiers, literal
+/// and macro token text, and tuple indices are length-prefixed so free text cannot alias
+/// structure; and the token facts `syn::visit` never walks (`&`, `mut`, `ref`, a trailing `;`, a
+/// field shorthand's missing `:`, a struct pattern's `..`, qualifiers, delimiters) are read from
+/// their node fields. Separators (so trailing commas) and other presence-only punctuation with no
+/// semantic effect (a leading `|`, an empty `<>` or `where`, a bound's parentheses) are not
+/// rendered. Any syntax kind outside the rendered subset is reported through `unsupported`, and
+/// every caller fails closed on it.
+struct SynShape {
+    out: String,
+    unsupported: Option<String>,
+}
+
+impl SynShape {
+    fn open(&mut self, tag: &str) {
+        self.out.push_str(tag);
+        self.out.push('(');
+    }
+
+    fn close(&mut self) {
+        self.out.push(')');
+    }
+
+    fn text(&mut self, text: &str) {
+        self.out.push_str(&format!("#{}:{text};", text.len()));
+    }
+
+    fn flag(&mut self, name: &str, set: bool) {
+        if set {
+            self.out.push_str(name);
+            self.out.push(';');
+        }
+    }
+
+    fn unsupported(&mut self, kind: &str) {
+        self.unsupported.get_or_insert_with(|| kind.to_owned());
+    }
+
+    fn delimiter(&mut self, delimiter: &syn::MacroDelimiter) {
+        self.out.push_str(match delimiter {
+            syn::MacroDelimiter::Paren(_) => "()",
+            syn::MacroDelimiter::Brace(_) => "{}",
+            syn::MacroDelimiter::Bracket(_) => "[]",
+        });
+    }
+
+    fn render(walk: impl FnOnce(&mut SynShape)) -> Result<String, String> {
+        let mut shape = SynShape {
+            out: String::new(),
+            unsupported: None,
+        };
+        walk(&mut shape);
+        match shape.unsupported {
+            None => Ok(shape.out),
+            Some(kind) => Err(kind),
+        }
+    }
+}
+
+fn impl_items_shape(items: &[syn::ImplItem]) -> Result<String, String> {
+    SynShape::render(|shape| {
+        for item in items {
+            syn::visit::Visit::visit_impl_item(shape, item);
+        }
+    })
+}
+
+fn expr_shape(expr: &syn::Expr) -> Result<String, String> {
+    SynShape::render(|shape| syn::visit::Visit::visit_expr(shape, expr))
+}
+
+impl<'ast> syn::visit::Visit<'ast> for SynShape {
+    fn visit_item(&mut self, _: &'ast syn::Item) {
+        self.unsupported("a nested item");
+    }
+
+    fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
+        let (tag, default) = match node {
+            syn::ImplItem::Const(item) => ("ImplConst", item.defaultness.is_some()),
+            syn::ImplItem::Fn(item) => ("ImplFn", item.defaultness.is_some()),
+            syn::ImplItem::Type(item) => ("ImplType", item.defaultness.is_some()),
+            syn::ImplItem::Macro(item) => ("ImplMacro", item.semi_token.is_some()),
+            _ => return self.unsupported("an impl item outside const/fn/type/macro"),
+        };
+        self.open(tag);
+        self.flag("default-or-semi", default);
+        syn::visit::visit_impl_item(self, node);
+        self.close();
+    }
+
+    fn visit_signature(&mut self, node: &'ast syn::Signature) {
+        if node.abi.is_some() || node.variadic.is_some() {
+            return self.unsupported("a signature with an ABI or variadic");
+        }
+        self.open("Sig");
+        self.flag("const", node.constness.is_some());
+        self.flag("async", node.asyncness.is_some());
+        self.flag("unsafe", node.unsafety.is_some());
+        syn::visit::visit_signature(self, node);
+        self.close();
+    }
+
+    fn visit_fn_arg(&mut self, node: &'ast syn::FnArg) {
+        self.open(match node {
+            syn::FnArg::Receiver(_) => "Receiver",
+            syn::FnArg::Typed(_) => "Typed",
+        });
+        syn::visit::visit_fn_arg(self, node);
+        self.close();
+    }
+
+    fn visit_receiver(&mut self, node: &'ast syn::Receiver) {
+        self.flag("&", node.reference.is_some());
+        self.flag("mut", node.mutability.is_some());
+        self.flag(":", node.colon_token.is_some());
+        syn::visit::visit_receiver(self, node);
+    }
+
+    fn visit_return_type(&mut self, node: &'ast syn::ReturnType) {
+        self.open(match node {
+            syn::ReturnType::Default => "NoReturn",
+            syn::ReturnType::Type(..) => "Return",
+        });
+        syn::visit::visit_return_type(self, node);
+        self.close();
+    }
+
+    fn visit_visibility(&mut self, node: &'ast syn::Visibility) {
+        match node {
+            syn::Visibility::Public(_) => self.open("Pub"),
+            syn::Visibility::Restricted(restricted) => {
+                self.open("PubIn");
+                self.flag("in", restricted.in_token.is_some());
+            }
+            syn::Visibility::Inherited => self.open("Private"),
+        }
+        syn::visit::visit_visibility(self, node);
+        self.close();
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        self.open("Block");
+        syn::visit::visit_block(self, node);
+        self.close();
+    }
+
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        match node {
+            syn::Stmt::Local(_) => self.open("Let"),
+            syn::Stmt::Item(_) => self.open("ItemStmt"),
+            syn::Stmt::Expr(_, semi) => {
+                self.open("ExprStmt");
+                self.flag(";", semi.is_some());
+            }
+            syn::Stmt::Macro(stmt) => {
+                self.open("MacroStmt");
+                self.flag(";", stmt.semi_token.is_some());
+            }
+        }
+        syn::visit::visit_stmt(self, node);
+        self.close();
+    }
+
+    fn visit_local_init(&mut self, node: &'ast syn::LocalInit) {
+        self.open("Init");
+        syn::visit::visit_local_init(self, node);
+        self.close();
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        let tag = match node {
+            syn::Expr::Array(_) => "Array",
+            syn::Expr::Assign(_) => "Assign",
+            syn::Expr::Await(_) => "Await",
+            syn::Expr::Binary(_) => "Binary",
+            syn::Expr::Block(_) => "BlockExpr",
+            syn::Expr::Break(_) => "Break",
+            syn::Expr::Call(_) => "Call",
+            syn::Expr::Cast(_) => "Cast",
+            syn::Expr::Closure(_) => "Closure",
+            syn::Expr::Continue(_) => "Continue",
+            syn::Expr::Field(_) => "Field",
+            syn::Expr::ForLoop(_) => "For",
+            syn::Expr::Group(_) => "Group",
+            syn::Expr::If(_) => "If",
+            syn::Expr::Index(_) => "Index",
+            syn::Expr::Let(_) => "LetExpr",
+            syn::Expr::Lit(_) => "Lit",
+            syn::Expr::Loop(_) => "Loop",
+            syn::Expr::Macro(_) => "MacroExpr",
+            syn::Expr::Match(_) => "Match",
+            syn::Expr::MethodCall(_) => "MethodCall",
+            syn::Expr::Paren(_) => "Paren",
+            syn::Expr::Path(_) => "PathExpr",
+            syn::Expr::Range(_) => "Range",
+            syn::Expr::Reference(_) => "Ref",
+            syn::Expr::Repeat(_) => "Repeat",
+            syn::Expr::Return(_) => "Return",
+            syn::Expr::Struct(_) => "Struct",
+            syn::Expr::Try(_) => "Try",
+            syn::Expr::Tuple(_) => "Tuple",
+            syn::Expr::Unary(_) => "Unary",
+            syn::Expr::Unsafe(_) => "Unsafe",
+            syn::Expr::While(_) => "While",
+            _ => return self.unsupported("an expression outside the fingerprinted subset"),
+        };
+        self.open(tag);
+        match node {
+            syn::Expr::Reference(reference) => self.flag("mut", reference.mutability.is_some()),
+            syn::Expr::Closure(closure) => {
+                self.flag("const", closure.constness.is_some());
+                self.flag("static", closure.movability.is_some());
+                self.flag("async", closure.asyncness.is_some());
+                self.flag("move", closure.capture.is_some());
+            }
+            syn::Expr::Struct(structure) => self.flag("..", structure.dot2_token.is_some()),
+            syn::Expr::MethodCall(call) => self.flag("turbofish", call.turbofish.is_some()),
+            _ => {}
+        }
+        syn::visit::visit_expr(self, node);
+        self.close();
+    }
+
+    fn visit_field_value(&mut self, node: &'ast syn::FieldValue) {
+        self.open("FieldValue");
+        self.flag(":", node.colon_token.is_some());
+        syn::visit::visit_field_value(self, node);
+        self.close();
+    }
+
+    fn visit_member(&mut self, node: &'ast syn::Member) {
+        match node {
+            syn::Member::Named(name) => self.visit_ident(name),
+            syn::Member::Unnamed(index) => self.text(&index.index.to_string()),
+        }
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        self.open("Arm");
+        syn::visit::visit_arm(self, node);
+        self.close();
+    }
+
+    fn visit_pat(&mut self, node: &'ast syn::Pat) {
+        let tag = match node {
+            syn::Pat::Ident(_) => "PatIdent",
+            syn::Pat::Lit(_) => "PatLit",
+            syn::Pat::Macro(_) => "PatMacro",
+            syn::Pat::Or(_) => "PatOr",
+            syn::Pat::Paren(_) => "PatParen",
+            syn::Pat::Path(_) => "PatPath",
+            syn::Pat::Range(_) => "PatRange",
+            syn::Pat::Reference(_) => "PatRef",
+            syn::Pat::Rest(_) => "PatRest",
+            syn::Pat::Slice(_) => "PatSlice",
+            syn::Pat::Struct(_) => "PatStruct",
+            syn::Pat::Tuple(_) => "PatTuple",
+            syn::Pat::TupleStruct(_) => "PatTupleStruct",
+            syn::Pat::Type(_) => "PatType",
+            syn::Pat::Wild(_) => "PatWild",
+            _ => return self.unsupported("a pattern outside the fingerprinted subset"),
+        };
+        self.open(tag);
+        match node {
+            syn::Pat::Ident(ident) => {
+                self.flag("ref", ident.by_ref.is_some());
+                self.flag("mut", ident.mutability.is_some());
+            }
+            syn::Pat::Reference(reference) => self.flag("mut", reference.mutability.is_some()),
+            syn::Pat::Struct(structure) => self.flag("..", structure.rest.is_some()),
+            _ => {}
+        }
+        syn::visit::visit_pat(self, node);
+        self.close();
+    }
+
+    fn visit_field_pat(&mut self, node: &'ast syn::FieldPat) {
+        self.open("FieldPat");
+        self.flag(":", node.colon_token.is_some());
+        syn::visit::visit_field_pat(self, node);
+        self.close();
+    }
+
+    fn visit_type(&mut self, node: &'ast syn::Type) {
+        let tag = match node {
+            syn::Type::Array(_) => "TyArray",
+            syn::Type::Group(_) => "TyGroup",
+            syn::Type::ImplTrait(_) => "TyImpl",
+            syn::Type::Infer(_) => "TyInfer",
+            syn::Type::Macro(_) => "TyMacro",
+            syn::Type::Never(_) => "TyNever",
+            syn::Type::Paren(_) => "TyParen",
+            syn::Type::Path(_) => "TyPath",
+            syn::Type::Ptr(_) => "TyPtr",
+            syn::Type::Reference(_) => "TyRef",
+            syn::Type::Slice(_) => "TySlice",
+            syn::Type::TraitObject(_) => "TyDyn",
+            syn::Type::Tuple(_) => "TyTuple",
+            _ => return self.unsupported("a type outside the fingerprinted subset"),
+        };
+        self.open(tag);
+        match node {
+            syn::Type::Ptr(pointer) => {
+                self.flag("const", pointer.const_token.is_some());
+                self.flag("mut", pointer.mutability.is_some());
+            }
+            syn::Type::Reference(reference) => self.flag("mut", reference.mutability.is_some()),
+            syn::Type::TraitObject(object) => self.flag("dyn", object.dyn_token.is_some()),
+            _ => {}
+        }
+        syn::visit::visit_type(self, node);
+        self.close();
+    }
+
+    fn visit_path(&mut self, node: &'ast syn::Path) {
+        self.open("Path");
+        self.flag("::", node.leading_colon.is_some());
+        syn::visit::visit_path(self, node);
+        self.close();
+    }
+
+    fn visit_qself(&mut self, node: &'ast syn::QSelf) {
+        self.open("QSelf");
+        self.text(&node.position.to_string());
+        self.flag("as", node.as_token.is_some());
+        syn::visit::visit_qself(self, node);
+        self.close();
+    }
+
+    fn visit_angle_bracketed_generic_arguments(
+        &mut self,
+        node: &'ast syn::AngleBracketedGenericArguments,
+    ) {
+        self.open("Generics");
+        self.flag("::", node.colon2_token.is_some());
+        syn::visit::visit_angle_bracketed_generic_arguments(self, node);
+        self.close();
+    }
+
+    fn visit_parenthesized_generic_arguments(
+        &mut self,
+        node: &'ast syn::ParenthesizedGenericArguments,
+    ) {
+        self.open("FnGenerics");
+        syn::visit::visit_parenthesized_generic_arguments(self, node);
+        self.close();
+    }
+
+    fn visit_generic_argument(&mut self, node: &'ast syn::GenericArgument) {
+        self.open(match node {
+            syn::GenericArgument::Lifetime(_) => "ArgLifetime",
+            syn::GenericArgument::Type(_) => "ArgType",
+            syn::GenericArgument::Const(_) => "ArgConst",
+            syn::GenericArgument::AssocType(_) => "ArgAssocType",
+            syn::GenericArgument::AssocConst(_) => "ArgAssocConst",
+            syn::GenericArgument::Constraint(_) => "ArgConstraint",
+            _ => return self.unsupported("a generic argument outside the fingerprinted subset"),
+        });
+        syn::visit::visit_generic_argument(self, node);
+        self.close();
+    }
+
+    fn visit_generic_param(&mut self, node: &'ast syn::GenericParam) {
+        self.open(match node {
+            syn::GenericParam::Lifetime(_) => "ParamLifetime",
+            syn::GenericParam::Type(_) => "ParamType",
+            syn::GenericParam::Const(_) => "ParamConst",
+        });
+        syn::visit::visit_generic_param(self, node);
+        self.close();
+    }
+
+    fn visit_type_param_bound(&mut self, node: &'ast syn::TypeParamBound) {
+        self.open(match node {
+            syn::TypeParamBound::Trait(bound) => {
+                if matches!(bound.modifier, syn::TraitBoundModifier::Maybe(_)) {
+                    "BoundMaybe"
+                } else {
+                    "Bound"
+                }
+            }
+            syn::TypeParamBound::Lifetime(_) => "BoundLifetime",
+            _ => return self.unsupported("a bound outside the fingerprinted subset"),
+        });
+        syn::visit::visit_type_param_bound(self, node);
+        self.close();
+    }
+
+    fn visit_where_predicate(&mut self, node: &'ast syn::WherePredicate) {
+        self.open(match node {
+            syn::WherePredicate::Lifetime(_) => "WhereLifetime",
+            syn::WherePredicate::Type(_) => "WhereType",
+            _ => return self.unsupported("a where predicate outside the fingerprinted subset"),
+        });
+        syn::visit::visit_where_predicate(self, node);
+        self.close();
+    }
+
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        self.open(match node.style {
+            syn::AttrStyle::Outer => "Attr",
+            syn::AttrStyle::Inner(_) => "InnerAttr",
+        });
+        match &node.meta {
+            syn::Meta::Path(path) => self.visit_path(path),
+            syn::Meta::List(list) => {
+                self.visit_path(&list.path);
+                self.delimiter(&list.delimiter);
+                self.text(&list.tokens.to_string());
+            }
+            syn::Meta::NameValue(name_value) => {
+                self.visit_path(&name_value.path);
+                self.visit_expr(&name_value.value);
+            }
+        }
+        self.close();
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        self.open("Macro");
+        self.visit_path(&node.path);
+        self.delimiter(&node.delimiter);
+        self.text(&node.tokens.to_string());
+        self.close();
+    }
+
+    fn visit_lit(&mut self, node: &'ast syn::Lit) {
+        let token = match node {
+            syn::Lit::Str(lit) => lit.token().to_string(),
+            syn::Lit::ByteStr(lit) => lit.token().to_string(),
+            syn::Lit::CStr(lit) => lit.token().to_string(),
+            syn::Lit::Byte(lit) => lit.token().to_string(),
+            syn::Lit::Char(lit) => lit.token().to_string(),
+            syn::Lit::Int(lit) => lit.token().to_string(),
+            syn::Lit::Float(lit) => lit.token().to_string(),
+            syn::Lit::Bool(lit) => lit.value.to_string(),
+            _ => return self.unsupported("a literal outside the fingerprinted subset"),
+        };
+        self.text(&token);
+    }
+
+    fn visit_lifetime(&mut self, node: &'ast syn::Lifetime) {
+        self.text(&format!("'{}", node.ident));
+    }
+
+    fn visit_ident(&mut self, node: &'ast syn::Ident) {
+        self.text(&node.to_string());
+    }
+
+    fn visit_bin_op(&mut self, node: &'ast syn::BinOp) {
+        let operator = match node {
+            syn::BinOp::Add(_) => "+",
+            syn::BinOp::Sub(_) => "-",
+            syn::BinOp::Mul(_) => "*",
+            syn::BinOp::Div(_) => "/",
+            syn::BinOp::Rem(_) => "%",
+            syn::BinOp::And(_) => "&&",
+            syn::BinOp::Or(_) => "||",
+            syn::BinOp::BitXor(_) => "^",
+            syn::BinOp::BitAnd(_) => "&",
+            syn::BinOp::BitOr(_) => "|",
+            syn::BinOp::Shl(_) => "<<",
+            syn::BinOp::Shr(_) => ">>",
+            syn::BinOp::Eq(_) => "==",
+            syn::BinOp::Lt(_) => "<",
+            syn::BinOp::Le(_) => "<=",
+            syn::BinOp::Ne(_) => "!=",
+            syn::BinOp::Ge(_) => ">=",
+            syn::BinOp::Gt(_) => ">",
+            syn::BinOp::AddAssign(_) => "+=",
+            syn::BinOp::SubAssign(_) => "-=",
+            syn::BinOp::MulAssign(_) => "*=",
+            syn::BinOp::DivAssign(_) => "/=",
+            syn::BinOp::RemAssign(_) => "%=",
+            syn::BinOp::BitXorAssign(_) => "^=",
+            syn::BinOp::BitAndAssign(_) => "&=",
+            syn::BinOp::BitOrAssign(_) => "|=",
+            syn::BinOp::ShlAssign(_) => "<<=",
+            syn::BinOp::ShrAssign(_) => ">>=",
+            _ => return self.unsupported("an operator outside the fingerprinted subset"),
+        };
+        self.text(operator);
+    }
+
+    fn visit_un_op(&mut self, node: &'ast syn::UnOp) {
+        let operator = match node {
+            syn::UnOp::Deref(_) => "deref",
+            syn::UnOp::Not(_) => "!",
+            syn::UnOp::Neg(_) => "neg",
+            _ => return self.unsupported("a unary operator outside the fingerprinted subset"),
+        };
+        self.text(operator);
+    }
+
+    fn visit_range_limits(&mut self, node: &'ast syn::RangeLimits) {
+        self.text(match node {
+            syn::RangeLimits::HalfOpen(_) => "..",
+            syn::RangeLimits::Closed(_) => "..=",
+        });
+    }
+}
+
 struct ImplVisitor<'a> {
     file: std::path::PathBuf,
     scope: Vec<String>,
@@ -441,10 +1008,10 @@ struct ImplVisitor<'a> {
     /// round 12's example added an extra call; round 13's example swapped a same-named call's
     /// *argument* (`CfId::IndexJobs` -> `CfId::Degree`), which a call-target-*name*-only check
     /// cannot see at all, since the call-name set is identical either way. Records one whole-block
-    /// violation when the complete `Vec<syn::ImplItem>` (`syn`'s derived `PartialEq`, via its
-    /// `extra-traits` feature) found for `IndexJobRead`'s actual impl block does not structurally
-    /// equal the one parsed from `EXPECTED_IMPL_ITEMS_SRC` -- covering item count, item kind,
-    /// signature, and body all at once, not a per-method comparison.
+    /// violation when the structural fingerprint (`impl_items_shape`) of the complete item list
+    /// found for `IndexJobRead`'s actual impl block does not equal the one parsed from
+    /// `EXPECTED_IMPL_ITEMS_SRC`, or uses syntax the fingerprint does not render -- covering item
+    /// count, item kind, signature, and body all at once, not a per-method comparison.
     body_violations: &'a mut Vec<String>,
     /// Holistic review round 12: a `pub`/`pub(crate)` `inner` field would let any caller reach
     /// the wrapped `SelectedLocalRead` directly (`some_index_job_read.inner`), bypassing every
@@ -458,8 +1025,10 @@ struct ImplVisitor<'a> {
 /// be evaded piecemeal: an extra call hidden in a body a per-method check skipped, an argument
 /// swap invisible to a call-name-only comparison, an associated `const` masquerading as a
 /// same-named function a `Fn`-only body audit never even inspected) against the real impl
-/// block's `items`, via `Vec<syn::ImplItem>`'s derived `PartialEq` (`syn`'s `extra-traits`
-/// feature) -- this is the reviewer's own suggested "cleanest bounded implementation": one
+/// block's `items`, via their `SynShape` structural fingerprints (M9: under O1 the workspace's
+/// `syn` has no `extra-traits`, so the derived `PartialEq` this once used is unavailable; the
+/// fingerprint renders the same distinctions, failing closed on syntax it does not render) --
+/// this is the reviewer's own suggested "cleanest bounded implementation": one
 /// exact-shape comparison inherently enforces the right *count*, the right *kind* (only `Fn`,
 /// never a same-named `const`/`type`), the right *signature*, and the right *body* for every
 /// item at once, closing the whole category rather than one instance of it at a time. Wrapped in
@@ -506,7 +1075,17 @@ impl<'ast> syn::visit::Visit<'ast> for ImplVisitor<'_> {
                 });
                 let expected: syn::ItemImpl = syn::parse_str(EXPECTED_IMPL_ITEMS_SRC)
                     .unwrap_or_else(|e| panic!("failed to parse EXPECTED_IMPL_ITEMS_SRC: {e}"));
-                if node.items != expected.items {
+                let expected = impl_items_shape(&expected.items).unwrap_or_else(|kind| {
+                    panic!("EXPECTED_IMPL_ITEMS_SRC must use only fingerprinted syntax: {kind}")
+                });
+                let actual = impl_items_shape(&node.items);
+                if let Err(kind) = &actual {
+                    self.body_violations.push(format!(
+                        "IndexJobRead's impl block in {} uses syntax the structural fingerprint \
+                         does not render ({kind}), so it cannot match its exact expected shape",
+                        self.file.display()
+                    ));
+                } else if actual.as_ref() != Ok(&expected) {
                     self.body_violations.push(
                         "IndexJobRead's impl block does not structurally match its exact \
                          expected shape (wrong item count, wrong item kind, wrong signature, or \
@@ -8586,8 +9165,8 @@ fn assert_slice8j_terminal_schema_classification(tracked: &[(String, String)]) {
                 .match_indices(name)
                 .filter(|(at, _)| {
                     let end = at + name.len();
-                    !(*at > 0 && is_ident(bytes[at - 1]))
-                        && !(end < bytes.len() && is_ident(bytes[end]))
+                    !((*at > 0 && is_ident(bytes[at - 1]))
+                        || (end < bytes.len() && is_ident(bytes[end])))
                 })
                 .count();
             if count > 0 {
@@ -9565,7 +10144,8 @@ fn slice8_engine_identity_hits<'a>(
         for token in ["storage_engine", "storage.grax.engine"] {
             let bounded = text.match_indices(token).any(|(at, _)| {
                 let end = at + token.len();
-                !(at > 0 && is_ident(bytes[at - 1])) && !(end < bytes.len() && is_ident(bytes[end]))
+                !((at > 0 && is_ident(bytes[at - 1]))
+                    || (end < bytes.len() && is_ident(bytes[end])))
             });
             if bounded {
                 hits.push(format!("{path}: {token}"));
@@ -10476,7 +11056,7 @@ fn assert_slice8k_terminal_closure(tracked: &[(String, String)]) {
     for package in cargo_metadata_packages() {
         for dependency in package["dependencies"].as_array().into_iter().flatten() {
             assert!(
-                !(dependency["name"] == "serde" && !dependency["rename"].is_null()),
+                dependency["name"] != "serde" || dependency["rename"].is_null(),
                 "{} renames serde, which the Deserialize-import resolution does not follow",
                 package["name"]
             );
@@ -12002,6 +12582,7 @@ fn slice7c_measurement_consumers_and_metadata_exemptions_are_closed() {
         enclosing: Vec<String>,
         metadata_sites: std::collections::BTreeMap<String, usize>,
         symlink_metadata_sites: std::collections::BTreeMap<String, usize>,
+        file: String,
     }
 
     fn count_token_ident(tokens: &str, wanted: &str) -> usize {
@@ -12120,7 +12701,7 @@ fn slice7c_measurement_consumers_and_metadata_exemptions_are_closed() {
         sites
     }
 
-    fn simple_expr(expr: &syn::Expr) -> String {
+    fn simple_expr(expr: &syn::Expr, at: &str) -> String {
         match expr {
             syn::Expr::Path(path) => path
                 .path
@@ -12134,15 +12715,28 @@ fn slice7c_measurement_consumers_and_metadata_exemptions_are_closed() {
                     syn::Member::Named(identifier) => unraw(&identifier.to_string()),
                     syn::Member::Unnamed(index) => index.index.to_string(),
                 };
-                format!("{}.{member}", simple_expr(&field.base))
+                format!("{}.{member}", simple_expr(&field.base, at))
             }
-            syn::Expr::Reference(reference) => format!("&{}", simple_expr(&reference.expr)),
-            syn::Expr::Paren(paren) => format!("({})", simple_expr(&paren.expr)),
-            other => format!("{other:?}"),
+            syn::Expr::Reference(reference) => format!("&{}", simple_expr(&reference.expr, at)),
+            syn::Expr::Paren(paren) => format!("({})", simple_expr(&paren.expr, at)),
+            other => expr_shape(other).unwrap_or_else(|kind| {
+                panic!("{at}: call-site argument uses unfingerprinted syntax `{kind}`")
+            }),
         }
     }
 
     impl Calls {
+        fn at(&self) -> String {
+            format!(
+                "{}:{}",
+                self.file,
+                self.enclosing
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("<module>")
+            )
+        }
+
         fn site(&self, call: String) -> String {
             format!(
                 "{}:{call}",
@@ -12198,7 +12792,7 @@ fn slice7c_measurement_consumers_and_metadata_exemptions_are_closed() {
                             let arguments = node
                                 .args
                                 .iter()
-                                .map(simple_expr)
+                                .map(|argument| simple_expr(argument, &self.at()))
                                 .collect::<Vec<_>>()
                                 .join(",");
                             let site = self.site(format!("metadata({arguments})"));
@@ -12208,7 +12802,7 @@ fn slice7c_measurement_consumers_and_metadata_exemptions_are_closed() {
                             let arguments = node
                                 .args
                                 .iter()
-                                .map(simple_expr)
+                                .map(|argument| simple_expr(argument, &self.at()))
                                 .collect::<Vec<_>>()
                                 .join(",");
                             let site = self.site(format!("symlink_metadata({arguments})"));
@@ -12225,13 +12819,16 @@ fn slice7c_measurement_consumers_and_metadata_exemptions_are_closed() {
             match unraw(&node.method.to_string()).as_str() {
                 "lifecycle_measurements" => self.lifecycle += 1,
                 "metadata" => {
-                    let site = self.site(format!("{}.metadata()", simple_expr(&node.receiver)));
+                    let site = self.site(format!(
+                        "{}.metadata()",
+                        simple_expr(&node.receiver, &self.at())
+                    ));
                     self.record_metadata(site);
                 }
                 "symlink_metadata" => {
                     let site = self.site(format!(
                         "{}.symlink_metadata()",
-                        simple_expr(&node.receiver)
+                        simple_expr(&node.receiver, &self.at())
                     ));
                     self.record_symlink_metadata(site);
                 }
@@ -12277,13 +12874,16 @@ fn slice7c_measurement_consumers_and_metadata_exemptions_are_closed() {
         let source = std::fs::read_to_string(&file).unwrap();
         let parsed = syn::parse_file(&source)
             .unwrap_or_else(|error| panic!("parse {}: {error}", file.display()));
-        let mut calls = Calls::default();
-        syn::visit::Visit::visit_file(&mut calls, &parsed);
         let relative = file
             .strip_prefix(workspace)
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
+        let mut calls = Calls {
+            file: relative.clone(),
+            ..Calls::default()
+        };
+        syn::visit::Visit::visit_file(&mut calls, &parsed);
         by_file.insert(relative, calls);
     }
 
@@ -12479,7 +13079,18 @@ fn slice7c_measurement_consumers_and_metadata_exemptions_are_closed() {
             syn::GenericArgument::Type(syn::Type::Path(path)) => {
                 path.path.segments.last().unwrap().ident.to_string()
             }
-            other => panic!("unexpected database_physical_bytes result argument: {other:?}"),
+            other => panic!(
+                "unexpected database_physical_bytes result argument: {}",
+                match other {
+                    syn::GenericArgument::Lifetime(_) => "a lifetime",
+                    syn::GenericArgument::Type(_) => "a non-path type",
+                    syn::GenericArgument::Const(_) => "a const",
+                    syn::GenericArgument::AssocType(_) => "an associated type",
+                    syn::GenericArgument::AssocConst(_) => "an associated const",
+                    syn::GenericArgument::Constraint(_) => "a constraint",
+                    _ => "an unknown generic argument",
+                }
+            ),
         })
         .collect::<Vec<_>>();
     assert_eq!(output_types, ["u64", "StorageError"]);

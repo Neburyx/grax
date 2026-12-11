@@ -1189,6 +1189,8 @@ mod tests {
                 "--test",
                 "phase5_walk",
                 "--test",
+                "phase_r_slice4b_closed_inventory",
+                "--test",
                 "smoke",
             ])
         );
@@ -1258,10 +1260,11 @@ mod tests {
                 .position(|arg| arg == "-E")
                 .expect("filter");
             assert_eq!(step.args[at..filter], measured.targets[..]);
-            assert!(!step
+            assert!(!step.args.iter().any(|arg| arg == "phase6b_slice3"));
+            assert!(step
                 .args
                 .iter()
-                .any(|arg| arg == "phase6b_slice3" || arg == "phase_r_slice4b_closed_inventory"));
+                .any(|arg| arg == "phase_r_slice4b_closed_inventory"));
         }
         assert_eq!(measured.selection, profile::selection_identity(&A5));
         let mut again = Fake::new(&root, &A5, (80, 100), (0, 0));
@@ -1273,8 +1276,7 @@ mod tests {
         )));
         assert!(
             out.contains(
-                &"coverage a5: excluded targets grax-query/phase6b_slice3,\
-                  grax-storage/phase_r_slice4b_closed_inventory; compiled test targets 6"
+                &"coverage a5: excluded targets grax-query/phase6b_slice3; compiled test targets 7"
                     .to_owned()
             ),
             "{out:?}"

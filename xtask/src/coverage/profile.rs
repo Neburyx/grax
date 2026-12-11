@@ -65,19 +65,14 @@ pub struct TargetRef {
     pub target: &'static str,
 }
 
-/// S6 (interim): the census-blocked test targets inside A5's scope. They cannot compile until M9
-/// (the storage inventory inputs) and M11 (query `phase6b_slice3`, deferred) restore their inputs,
-/// so A5 compiles an explicit list without them. Removing an entry is an automation-lane edit.
-pub const A5_INTERIM_EXCLUSIONS: [TargetRef; 2] = [
-    TargetRef {
-        package: "grax-query",
-        target: "phase6b_slice3",
-    },
-    TargetRef {
-        package: "grax-storage",
-        target: "phase_r_slice4b_closed_inventory",
-    },
-];
+/// S6 (interim): the census-blocked test targets inside A5's scope. M9 lifted the storage
+/// inventory entry once that target compiled; query `phase6b_slice3` stays until M11 (deferred)
+/// restores its inputs, so A5 compiles an explicit list without it. Removing an entry is an
+/// automation-lane edit.
+pub const A5_INTERIM_EXCLUSIONS: [TargetRef; 1] = [TargetRef {
+    package: "grax-query",
+    target: "phase6b_slice3",
+}];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -255,10 +250,7 @@ mod tests {
                 .iter()
                 .map(|t| (t.package, t.target))
                 .collect::<Vec<_>>(),
-            [
-                ("grax-query", "phase6b_slice3"),
-                ("grax-storage", "phase_r_slice4b_closed_inventory")
-            ]
+            [("grax-query", "phase6b_slice3")]
         );
         assert!(A5
             .interim_exclusions
@@ -273,7 +265,7 @@ mod tests {
             selection_identity(&A5),
             "profile=a5 packages=grax,grax-index,grax-query,grax-server,grax-storage,grax-traverse \
              filter=binary(/^phase5_/) compile=all-package-targets features=all \
-             exclude=grax-query/phase6b_slice3,grax-storage/phase_r_slice4b_closed_inventory"
+             exclude=grax-query/phase6b_slice3"
         );
         assert_eq!(
             selection_identity(&A6),

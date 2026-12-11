@@ -908,7 +908,7 @@ poison the service — the next valid request on the same service succeeds.
 The typed request-depth rejection covers `Run` only. A `Schema`, `Health` or `Cancel` request that
 nests unknown groups past the decoder's recursion limit is undecodable like any other invalid body.
 It keeps the codec's non-OK `Internal` Status, with the request id, one access event and no handler.
-This residual is carried in the H closeout.
+This is an accepted limitation, recorded in the H closeout.
 
 ### Listener (`serve_grpc`, Slice 19.3)
 

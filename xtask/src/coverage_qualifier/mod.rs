@@ -1,10 +1,14 @@
-//! Coverage qualification: the published per-profile artifact, its provenance binding and the
-//! A5/A6 policies; the qualification ladder and the `coverage-qualify` command follow.
+//! Coverage qualification: the published per-profile artifact, its provenance binding, the A5/A6
+//! policies, the qualification ladder and the `coverage-qualify` command.
 
 pub mod a5_policy;
 pub mod a6_policy;
+pub mod args;
 pub mod artifact;
+pub mod command;
 pub mod provenance;
+pub mod report;
+pub mod snapshot;
 
 use artifact::{Artifact, Thresholds};
 

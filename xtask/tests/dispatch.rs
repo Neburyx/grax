@@ -86,3 +86,32 @@ fn coverage_usage_errors_exit_2_without_running_anything() {
         );
     }
 }
+
+#[test]
+fn coverage_qualify_rejects_any_argument() {
+    for args in [
+        &["coverage-qualify", "--profile", "a5"][..],
+        &["coverage-qualify", "x"],
+    ] {
+        let output = xtask(args);
+        assert_eq!(output.status.code(), Some(2), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).starts_with("coverage-qualify: "));
+    }
+}
+
+#[test]
+fn coverage_qualify_reports_both_profiles() {
+    let output = xtask(&["coverage-qualify"]);
+    let code = output.status.code();
+    assert!(matches!(code, Some(0 | 1)), "{code:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for profile in ["a5", "a6"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.starts_with(&format!("coverage-qualify {profile}: qualified: "))),
+            "{stdout}"
+        );
+    }
+}

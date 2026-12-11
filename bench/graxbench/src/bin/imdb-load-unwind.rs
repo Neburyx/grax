@@ -524,8 +524,8 @@ mod tests {
     /// The shared IMDB fixture, identical in both IMDB loaders' tests (`imdb-load.rs` and the
     /// statement-path loader). It covers empty optional numeric fields, a doubled backslash and a `\\N` as
     /// `imdb_prepare.py` writes them, fields with commas and quotes, CRLF line endings (the Python
-    /// `csv` default) in the titles file, a person with no credits, and four relationship types, at a
-    /// batch size that leaves a remainder in every phase.
+    /// `csv` default) in the titles file, a person with no credits, and four relationship types. At
+    /// the tests' batch size of 2, the odd-sized phases (titles, edges) end on a partial batch.
     const FIXTURE_TITLES: &str = "tconst\tprimaryTitle\ttitleType\tstartYear\truntimeMinutes\tgenres\tnumVotes\taverageRating\r
 tt001\tThe First\tmovie\t1994\t142\tDrama\t2900000\t9.3\r
 tt002\tTom\\\\Jerry\ttvSeries\t\t\tAnimation,Comedy\t1200\t7.5\r

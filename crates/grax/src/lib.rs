@@ -1,4 +1,4 @@
-//! `grax` — the embedded facade. Re-exports the public `grax-core` types, unifies per-crate errors
+//! `grax` — the in-process facade. Re-exports the public `grax-core` types, unifies per-crate errors
 //! into [`Error`], and provides the structured [`log`] setup, plus the
 //! `Database`/`Session`/`WriteTxn`/`ReadTxn`/`ResultSet` API: read queries, auto-commit writes,
 //! explicit multi-statement write transactions, and explicit multi-statement read transactions over
@@ -16,14 +16,14 @@ mod producer;
 mod result_set;
 mod unwind_rows;
 
-/// Governed, reservation-owning embedded administration projections (Phase 6 Slice 4a/4b): the
+/// Governed, reservation-owning in-process administration projections (Phase 6 Slice 4a/4b): the
 /// interned-dictionary snapshot returned by [`Database::schema`], the current logical index-catalog
 /// listing returned by [`Database::indexes`], and one durable index job's full observed state
 /// returned by [`Database::index_job`].
 pub use admin::{AdminRead, IndexDescriptorView, IndexJobView, SchemaView};
 /// The single shared auto-commit write drive (Phase 5 Slice 11a): run one already-parsed write
 /// statement to completion against an ALREADY-OPEN storage [`grax_storage::WriteTxn`], consuming and
-/// committing it, with opt-in cooperative cancellation/deadline. The embedded auto-commit write path
+/// committing it, with opt-in cooperative cancellation/deadline. The in-process auto-commit write path
 /// (`Session::run`) AND the future `grax-server` writer lane both funnel through this one function, so
 /// there is a single below-server write execution/commit path (never a divergent second one). It never
 /// opens or reacquires the write gate — the caller owns the transaction. Parse once and open the write
@@ -36,11 +36,11 @@ pub use db::{Database, DatabaseCapacity, ReadTxn, Session, WriteTxn};
 /// The public lifecycle state of one durable index-DDL job (Phase 6 Slice 4b) — 6 variants
 /// (`Building`/`Online`/`Failed`/`Cancelled`/`Dropping`/`Removed`), core-owned (not
 /// `grax_storage`-owned like `IndexState`) and produced only through
-/// `grax_query::job_state_to_public`. Re-exported so embedded callers of [`Database::index_job`]
+/// `grax_query::job_state_to_public`. Re-exported so in-process callers of [`Database::index_job`]
 /// never need a direct `grax_core` dependency just to match on [`IndexJobView::state`] — `grax-cli`
 /// itself deliberately takes the direct `grax_core` dependency instead (see its own `Cargo.toml`),
 /// per the sub-slice's own approved text, but that is a `grax-cli`-specific choice, not a
-/// requirement this re-export imposes on other embedded consumers.
+/// requirement this re-export imposes on other in-process consumers.
 pub use grax_core::IndexJobState;
 /// The **collected** (eager) tabular result of a query: one column name per `RETURN` item, plus
 /// owned, snapshot-free [`ResultCell`] rows. Returned by the eager paths ([`Session::run`],
@@ -57,7 +57,7 @@ pub use grax_storage::IndexState;
 /// 4b). Re-exported for the same reason as `IndexState`/`IndexJobState`.
 pub use grax_storage::JobKind;
 /// Scheduler configuration and lifecycle state, plus the bounded-write caps ([`WriteLimits`])
-/// applied to every explicit [`WriteTxn`], for the embedded database facade.
+/// applied to every explicit [`WriteTxn`], for the in-process database facade.
 pub use grax_storage::{
     SchedulerConfig, SchedulerState, WriteGateTurns, WriteGateWaiters, WriteLimits,
 };
@@ -74,7 +74,7 @@ pub use grax_traverse::ResultRow;
 pub use grax_traverse::{Frame, IntoTarget, NoProfile, Plan, Predicate, VarTarget};
 /// The single canonical chunked-read drive (Phase 5 Slice 10a): run one already-parsed read
 /// statement against an already-open [`ReadTxn`] snapshot, delivering the result as a bounded,
-/// cancellable, multi-batch stream through a [`grax_query::ChunkSink`]. The embedded streaming
+/// cancellable, multi-batch stream through a [`grax_query::ChunkSink`]. The in-process streaming
 /// producer AND grax-server's semaphore-bounded `spawn_blocking` read executor both funnel through
 /// this one function, so there is a single execution/hydration engine (never a divergent second
 /// path). Parse once and open the snapshot beforehand; this borrows both and owns neither.

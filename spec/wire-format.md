@@ -77,7 +77,7 @@ or map payload. An over-limit cell is a typed error.
 `grax-wire` is the shared, runtime-free leaf both [`grax-server`](../crates/grax-server/README.md)
 and `grax-cli` consume — no `grax-query`, `grax-server`, or async-runtime dependency
 (`leaf_crate_has_no_query_facade_server_or_runtime_dependency` is the executable guard). See
-[`grax`](../crates/grax/README.md) for the embedded facade this wire contract lets a network
+[`grax`](../crates/grax/README.md) for the in-process core library this wire contract lets a network
 caller reach the same engine as. Its `consumer` module is the **inward** boundary: it turns an
 already-decoded wire representation into one owned, transport-neutral client result, over entry
 points including `consume_json_response`, `consume_json_ndjson_read`, `consume_proto_terminal`,

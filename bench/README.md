@@ -52,8 +52,8 @@ load comparison remain evidence, not a current status authority.
 | `graxbench/src/load.rs` | the loader logic shared by `grax-load` and `tests/end_to_end.rs` |
 | `graxbench/src/bin/gen-csv.rs` | dataset → Neo4j bulk-import CSVs |
 | `graxbench/src/bin/grax-load.rs` | Grax loader — `--node-mode {stmt,batch}`, `--phases {all,nodes}` |
-| `graxbench/src/bin/grax-read.rs` | embedded (in-process) read workloads |
-| `graxbench/src/bin/grax-write.rs` | embedded write workloads |
+| `graxbench/src/bin/grax-read.rs` | in-process read workloads |
+| `graxbench/src/bin/grax-write.rs` | in-process write workloads |
 | `graxbench/src/bin/grax-serve.rs` | Grax HTTP listener over a loaded database |
 | `graxbench/examples/probe-edge-creation.rs` | historical edge-creation probe; interpret through `cap.a1.relationship_create.two_anchor` and `cap.a2.create.fresh_slot_semantics` |
 | `graxbench/tests/spec_parity.rs` | Rust↔Python dataset-generator parity (run with `cargo test`) |

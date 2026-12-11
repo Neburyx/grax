@@ -1,6 +1,6 @@
 # grax
 
-`grax` is the embedded facade: a from-scratch, single-node, in-process Labeled Property Graph
+`grax` is the core database library: a from-scratch, single-node, in-process Labeled Property Graph
 database. It provides `Database`/`Session`/`ReadTxn`/`WriteTxn`/`ResultSet` over one storage
 backend and exactly one shared index scheduler.
 
@@ -68,9 +68,9 @@ held snapshot keeps its own point-in-time view for its whole life, regardless of
 A subsequent **read** through `Session::run` or a new `Database::begin_read` call made **after**
 a commit opens a fresh snapshot and does observe it.
 
-## Embedded versus remote
+## In-process versus remote
 
-Embedded callers get real, explicit, multi-statement transactions (`ReadTxn`/`WriteTxn` above).
+In-process callers get real, explicit, multi-statement transactions (`ReadTxn`/`WriteTxn` above).
 HTTP and gRPC requests are each **independently auto-committed** — a network request has no
 continuation of a prior request's transaction, and the server exposes no remote transaction
 handle. This is consistent with the server's own commit-truth guarantee: the terminal
@@ -110,6 +110,6 @@ rs.close(); // or let it drop
 a second one. The returned handle is fully owned and `Send + 'static`, so it can move across
 threads and outlive the scope that created it.
 
-**No server shutdown or external caller forcibly invalidates an embedded snapshot owned by the
+**No server shutdown or external caller forcibly invalidates an in-process snapshot owned by the
 host** — an idle `ResultSet` remains valid, holding its point-in-time view, until the host itself
 calls `close()` or drops it.

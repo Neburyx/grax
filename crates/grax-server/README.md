@@ -1,6 +1,6 @@
 # grax-server
 
-`grax-server` runs the P5 HTTP and gRPC surfaces over the embedded [`grax`](../grax/README.md)
+`grax-server` runs the P5 HTTP and gRPC surfaces over the in-process [`grax`](../grax/README.md)
 facade. One `Arc<ExecutionService>` is shared by both transports; every read runs on a
 semaphore-bounded `spawn_blocking` executor, and every write runs on one dedicated writer thread
 (a single writer lane over a bounded FIFO submission queue). `grax-server` owns no runtime of its

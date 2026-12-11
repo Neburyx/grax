@@ -1,4 +1,4 @@
-//! The embedded facade's `Database`/`Session`/`WriteTxn`/`ResultSet` surface
+//! The in-process facade's `Database`/`Session`/`WriteTxn`/`ResultSet` surface
 //! (`plan/5/phase-5-slices.md` slices 5.1 + 5.2a). [`Session::run`] runs one statement in auto-commit:
 //! a read query drives the read pipeline against a single fresh snapshot (binding, planning, and
 //! execution all read one point-in-time — no plan/execute skew); a write query
@@ -95,7 +95,7 @@ pub struct DatabaseCapacity {
     pub max_open_read_txns: u64,
 }
 
-/// An open Grax database — the cloneable embedded entry point. Every clone shares one storage core,
+/// An open Grax database — the cloneable in-process entry point. Every clone shares one storage core,
 /// one index scheduler, and one engine-wide [`MemoryGovernor`].
 #[derive(Clone)]
 pub struct Database {
@@ -259,7 +259,7 @@ impl Database {
     /// The underlying storage handle. This is the seam the server (`grax-server`, P5 §2) wraps for
     /// its writer lane and read executor, and a direct escape hatch for advanced use and compact
     /// test-fixture setup (interning a schema + laying down a base graph in one commit). Ordinary
-    /// embedded use goes through [`Session`] and [`WriteTxn`].
+    /// in-process use goes through [`Session`] and [`WriteTxn`].
     pub fn storage(&self) -> &StorageDatabase {
         &self.inner.storage
     }
@@ -307,7 +307,7 @@ impl Database {
     /// `grax-server`'s `ExecutionService::start` calls this exactly once, only after every fallible
     /// startup step has already succeeded. Idempotent and monotonic — once true, always true,
     /// regardless of later shutdowns or claim releases. `#[doc(hidden)]`: a `grax-server`-internal
-    /// seam, not part of the stable embedded API.
+    /// seam, not part of the stable in-process API.
     #[doc(hidden)]
     pub fn mark_service_started(&self) {
         self.inner.service_claim.mark_service_started();
@@ -318,7 +318,7 @@ impl Database {
     /// caller's remaining startup work then succeeds — this is what lets `ExecutionService::start`
     /// distinguish "a real prior service ran here and later stopped" from "an earlier claim attempt
     /// won, then failed to fully start, before this one." `#[doc(hidden)]`: a `grax-server`-internal
-    /// seam, not part of the stable embedded API.
+    /// seam, not part of the stable in-process API.
     #[doc(hidden)]
     pub fn has_ever_started_service(&self) -> bool {
         self.inner.service_claim.has_ever_started_service()
@@ -1279,14 +1279,14 @@ fn assemble_write_plan<R: QueryReadProduct>(
 }
 
 /// Drive one **auto-commit write** statement to completion against an ALREADY-OPEN storage
-/// [`grax_storage::WriteTxn`], consuming and committing it — the single shared write drive the embedded
+/// [`grax_storage::WriteTxn`], consuming and committing it — the single shared write drive the in-process
 /// auto-commit path and (later) the Phase 5 server writer lane both flow through (Phase 5 Slice 11a).
 ///
 /// Runs the shared [`assemble_write_plan`] bind→plan assembly against `write`'s own view (so binding
 /// reads the transaction's own uncommitted writes, ADR-065), then hands the already-open `write` to
 /// [`execute_write_and_commit_logged`], which commits on `Ok`, rolls back on any `Err` (never
 /// persisting a partial mutation), and emits exactly one query-log event. Returns the same collected
-/// [`CollectedResultSet`] the embedded auto-commit path returns.
+/// [`CollectedResultSet`] the in-process auto-commit path returns.
 ///
 /// **Single transaction owner.** `write` must already be open — the caller holds the sole write-gate
 /// permit — and this function takes it **by value**: it NEVER opens or reacquires the write gate (a
@@ -1297,7 +1297,7 @@ fn assemble_write_plan<R: QueryReadProduct>(
 /// execute+commit drive and observed per-row by the write breakers (cancel takes precedence over
 /// deadline). A cancelled/deadline-aborted drive returns `Err`, so the transaction rolls back and
 /// nothing durable lands (Halloween-safe). When both are `None` the drive is byte-identical to the
-/// pre-11a embedded auto-commit write.
+/// pre-11a in-process auto-commit write.
 #[allow(clippy::too_many_arguments)]
 pub fn drive_write_autocommit(
     db: &Database,
@@ -1495,7 +1495,7 @@ pub fn drive_write_batch_member(
 /// parse and execution can no longer make binding classify a name as unknown while the execution
 /// snapshot already has it. Converged onto [`drive_write_autocommit`] (Phase 5 Slice 11a): it opens
 /// the write gate here and hands the open transaction to the one shared drive, attaching neither a
-/// cancel token nor a deadline (opt-in — embedded `Session::run` never interrupts a write).
+/// cancel token nor a deadline (opt-in — in-process `Session::run` never interrupts a write).
 fn run_write_autocommit(
     db: &Database,
     src: &str,

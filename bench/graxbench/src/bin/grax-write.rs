@@ -12,10 +12,15 @@
 //!   correlated seek, tracked by `cell.write.unwind_embedded`/`unwind_http`.
 //! * `update_unwind` — the R15 bulk update tracked by
 //!   `cap.a4.write.indexed_update_throughput`.
+//! * `relationship_create` — R16's frozen 1,000-row, two-correlated-anchor relationship create,
+//!   tracked by `cap.a1.relationship_create.two_anchor`.
 #![forbid(unsafe_code)]
 
-use grax::{params, Database, Value};
-use graxbench::{query_keys, Budget, EmittedTuple, Spec, Stats};
+use grax::{params, CancellationToken, Database, Value};
+use graxbench::{
+    query_keys, r16_anchors, r16_relationship_rows, Budget, EmittedTuple, Spec, Stats,
+    R16_DESTINATION_START, R16_ROWS, R16_SEED, R16_SOURCE_START,
+};
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, HashMap},
@@ -29,10 +34,16 @@ const KEY_BASE: u64 = 100_000_000;
 const UPDATE_UNWIND_STATEMENT: &str =
     "UNWIND $rows AS r MATCH (n:Person {key: r.key}) SET n.age = r.age";
 const UPDATE_UNWIND_ID: &str = "r15.update_unwind.v1";
+const R16_ANCHOR_STATEMENT: &str =
+    "UNWIND $rows AS r CREATE (:Person {key: r.key, name: r.name, age: r.age, country: r.country})";
+const R16_STATEMENT: &str = "UNWIND $rows AS r MATCH (a:Person {key: r.s}) MATCH (b:Person {key: r.d}) CREATE (a)-[:KNOWS {weight: r.w}]->(b)";
+const R16_STATEMENT_ID: &str = "r16.relationship_create.v1";
 /// `cap.a4.unwind.subset`'s own bounded row-list convenience shape (Phase 6b Slice 4, sub-slice
 /// 4h, Story 4): a plain, non-correlated `UNWIND` create, matching `run_writes.py`'s
 /// `bolt_backend`'s own `unwind` closure byte-for-byte so all three transports measure the
-/// identical statement.
+/// identical statement. Distinct from R15's parameterized indexed update and R16's
+/// two-correlated-anchor relationship create, neither of which this leg's own capability
+/// requirement (`UNWIND_CAPABILITIES` alone, no correlated seek) needs.
 const UNWIND_CREATE_STATEMENT: &str =
     "UNWIND $rows AS r CREATE (:Bench {key: r.key, name: r.name})";
 const UNWIND_CREATE_ID: &str = "a4.unwind_create.v1";
@@ -43,13 +54,15 @@ const UNWIND_CREATE_ID: &str = "a4.unwind_create.v1";
 /// {200,300,400}_000_000 + i`, R16 = `KEY_BASE + 1_000_000` through `+ 1_001_999`.
 const UNWIND_CREATE_KEY_BASE: u64 = KEY_BASE + 500_000_000;
 const BATCH_TXN_KEY_BASE: u64 = KEY_BASE + 50_000_000;
-const LEGS: [&str; 5] = [
+const LEGS: [&str; 6] = [
     "autocommit",
     "batch_txn",
     "update",
     "update_unwind",
+    "relationship_create",
     "unwind",
 ];
+const MAX_RUN_ID_BYTES: usize = 128;
 const UNWIND_CAPS: (u64, u64) = (1_000_000, 1_000_000);
 const STRUCTURED_OPS: usize = 1000;
 const STRUCTURED_BATCH: usize = 1000;
@@ -68,10 +81,15 @@ struct Config {
     provenance: Option<PathBuf>,
     resource_facts: Option<PathBuf>,
     out: Option<PathBuf>,
+    r16_setup_only: bool,
+    r16_measure_only: bool,
+    r16_plan_out: Option<PathBuf>,
+    r16_run_id: Option<String>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Config, String> {
-    const FLAGS: [&str; 10] = [
+    const SWITCHES: [&str; 2] = ["r16-setup-only", "r16-measure-only"];
+    const FLAGS: [&str; 12] = [
         "db",
         "nodes",
         "ops",
@@ -82,13 +100,23 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         "out",
         "provenance",
         "resource-facts",
+        "r16-plan-out",
+        "r16-run-id",
     ];
     let mut values: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut switches: Vec<&str> = Vec::new();
     let mut it = argv.iter();
     while let Some(flag) = it.next() {
         let name = flag
             .strip_prefix("--")
             .ok_or_else(|| format!("unexpected argument {flag:?}"))?;
+        if let Some(switch) = SWITCHES.into_iter().find(|known| *known == name) {
+            if switches.contains(&switch) {
+                return Err(format!("--{switch} given twice"));
+            }
+            switches.push(switch);
+            continue;
+        }
         let name = FLAGS
             .into_iter()
             .find(|known| *known == name)
@@ -146,7 +174,48 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         provenance: path("provenance"),
         resource_facts: path("resource-facts"),
         out: path("out"),
+        r16_setup_only: switches.contains(&"r16-setup-only"),
+        r16_measure_only: switches.contains(&"r16-measure-only"),
+        r16_plan_out: path("r16-plan-out"),
+        r16_run_id: values.get("r16-run-id").map(|id| id.to_string()),
     })
+}
+
+/// R16 runs only as its own leg at its frozen 1,000-row coordinate, and its split modes, plan
+/// output and run identity belong to that leg alone. Checked before the database opens.
+fn r16_admission(cfg: &Config) -> Result<(), String> {
+    let has_r16 = cfg.legs.contains(&"relationship_create");
+    if !has_r16 {
+        if cfg.r16_setup_only
+            || cfg.r16_measure_only
+            || cfg.r16_plan_out.is_some()
+            || cfg.r16_run_id.is_some()
+        {
+            return Err("R16 mode requires its leg".to_owned());
+        }
+        return Ok(());
+    }
+    if cfg.legs != ["relationship_create"] {
+        return Err("R16 must run as its own leg".to_owned());
+    }
+    if cfg.ops != R16_ROWS || cfg.batch != R16_ROWS {
+        return Err("R16 requires --ops 1000 --batch 1000".to_owned());
+    }
+    if cfg.r16_setup_only && cfg.r16_measure_only {
+        return Err("R16 modes conflict".to_owned());
+    }
+    match (&cfg.r16_plan_out, &cfg.r16_run_id) {
+        (None, None) => Ok(()),
+        (Some(_), Some(run_id)) if cfg.r16_setup_only => {
+            if run_id.is_empty() || run_id.len() > MAX_RUN_ID_BYTES {
+                Err("invalid R16 run identity".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+        (Some(_), Some(_)) => Err("the R16 plan is captured only by --r16-setup-only".to_owned()),
+        _ => Err("--r16-plan-out and --r16-run-id must be supplied together".to_owned()),
+    }
 }
 
 /// One single-row `CREATE` per durable commit, keys `KEY_BASE + i`.
@@ -197,8 +266,10 @@ fn batch_txn(db: &Database, ops: usize, batch: usize) -> Result<Stats, String> {
 }
 
 /// `cap.a4.unwind.subset`'s own bounded row-list convenience shape (`cell.write.unwind_embedded`,
-/// Phase 6b Slice 4, sub-slice 4h, Story 4). One timed sample per statement, statements =
-/// `(ops / batch).max(1)`, keys `KEY_BASE + 500_000_000 + i`.
+/// Phase 6b Slice 4, sub-slice 4h, Story 4). Structurally mirrors [`update_unwind`] (statements =
+/// `(ops / batch).max(1)`, one timed sample per statement) but the statement itself has no
+/// correlated seek -- a plain `CREATE`, requiring only `UNWIND_CAPABILITIES`, never R15's indexed
+/// `MATCH`/`SET` or R16's two-anchor `MATCH`/`CREATE`.
 fn unwind_create(
     db: &Database,
     ops: usize,
@@ -305,6 +376,119 @@ fn update_unwind(
     Ok((stats, descriptor))
 }
 
+/// R16's 2,000 untimed anchors, in one statement.
+fn create_r16_anchors(db: &Database) -> Result<(), String> {
+    let anchors = r16_anchors()
+        .into_iter()
+        .map(|anchor| {
+            Value::Map(BTreeMap::from([
+                ("key".to_owned(), Value::Int(anchor.key as i64)),
+                ("name".to_owned(), Value::Str(anchor.name)),
+                ("age".to_owned(), Value::Int(anchor.age)),
+                ("country".to_owned(), Value::Str(anchor.country.to_owned())),
+            ]))
+        })
+        .collect();
+    db.session()
+        .run(
+            R16_ANCHOR_STATEMENT,
+            params! { "rows" => Value::List(anchors) },
+        )
+        .map(|_| ())
+        .map_err(|e| format!("R16 anchor creation failed: {e}"))
+}
+
+fn r16_rows() -> Value {
+    Value::List(
+        r16_relationship_rows(R16_ROWS)
+            .into_iter()
+            .map(|row| {
+                Value::Map(BTreeMap::from([
+                    ("s".to_owned(), Value::Int(row.source as i64)),
+                    ("d".to_owned(), Value::Int(row.destination as i64)),
+                    ("w".to_owned(), Value::Int(row.weight)),
+                ]))
+            })
+            .collect(),
+    )
+}
+
+/// Create R16's anchors outside timing, then time the one frozen relationship-create statement.
+/// With `create_anchors` false (`--r16-measure-only`) the anchors already exist from setup.
+fn relationship_create(
+    db: &Database,
+    create_anchors: bool,
+) -> Result<(Stats, serde_json::Value), String> {
+    if create_anchors {
+        create_r16_anchors(db)?;
+    }
+    let rows = r16_rows();
+    let session = db.session();
+    let t = Instant::now();
+    session
+        .run(R16_STATEMENT, params! { "rows" => rows })
+        .map_err(|e| format!("R16 relationship create failed: {e}"))?;
+    let elapsed = t.elapsed();
+    let stats = Stats::from_samples(vec![elapsed], elapsed, R16_ROWS as u64);
+    let descriptor = serde_json::json!({
+        "schema_version": 1,
+        "statement_id": R16_STATEMENT_ID,
+        "seed": format!("0x{R16_SEED:016X}"),
+        "source_start": R16_SOURCE_START,
+        "destination_start": R16_DESTINATION_START,
+        "anchors": 2 * R16_ROWS,
+        "rows_per_statement": R16_ROWS,
+        "statements": 1,
+    });
+    Ok((stats, descriptor))
+}
+
+/// One plan operator in the HTTP plan JSON shape (`grax-wire`'s `WirePlanNode`): `profile` is
+/// omitted for an unprofiled `EXPLAIN` node.
+fn plan_node(node: &grax_core::PublicPlanNode) -> Result<serde_json::Value, String> {
+    if node.profile.is_some() {
+        return Err("R16 EXPLAIN returned a profiled plan".to_owned());
+    }
+    Ok(serde_json::json!({
+        "id": node.id,
+        "name": node.name,
+        "args": node
+            .args
+            .iter()
+            .map(|arg| serde_json::json!({"name": arg.name, "value": arg.value}))
+            .collect::<Vec<_>>(),
+        "children": node.children.iter().map(plan_node).collect::<Result<Vec<_>, _>>()?,
+    }))
+}
+
+/// The embedded R16 `EXPLAIN` document, in the shape `r16_plan_http.py` captures over HTTP.
+fn r16_plan_document(db: &Database, run_id: &str) -> Result<serde_json::Value, String> {
+    let outcome = db
+        .session()
+        .run_statement_controlled(
+            &format!("EXPLAIN {R16_STATEMENT}"),
+            params! { "rows" => r16_rows() },
+            &CancellationToken::new(),
+            None,
+        )
+        .map_err(|e| format!("R16 EXPLAIN failed: {e}"))?;
+    let grax_core::StatementOutcome::Plan { plan } = outcome else {
+        return Err("R16 EXPLAIN did not return a plan".to_owned());
+    };
+    let segments = plan
+        .segments
+        .iter()
+        .map(plan_node)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(serde_json::json!({
+        "schema_version": 1,
+        "run_id": run_id,
+        "cell": "embedded",
+        "transport": "embedded",
+        "plan": {"segments": segments},
+    }))
+}
+
 fn unwind_caps() -> serde_json::Value {
     serde_json::json!({"max_unwind_list_len": UNWIND_CAPS.0, "max_rows": UNWIND_CAPS.1})
 }
@@ -365,7 +549,7 @@ fn bounded_json(path: &Path, limit: u64) -> Result<serde_json::Value, String> {
 /// request that fails validation still cannot leave an earlier report looking current.
 fn named_outputs(argv: &[String]) -> Vec<PathBuf> {
     argv.windows(2)
-        .filter(|pair| pair[0] == "--out")
+        .filter(|pair| pair[0] == "--out" || pair[0] == "--r16-plan-out")
         .map(|pair| PathBuf::from(&pair[1]))
         .collect()
 }
@@ -419,10 +603,19 @@ where
     if let Some(out) = &cfg.out {
         remove_stale_output(out)?;
     }
+    if let Some(plan) = &cfg.r16_plan_out {
+        remove_stale_output(plan)?;
+    }
+    r16_admission(cfg)?;
+    // R16's evidence report has its own validated schema; it is not a report-row producer, so its
+    // provenance feeds only the per-leg record.
+    let has_r16 = cfg.legs.contains(&"relationship_create");
     let base_provenance = match (&cfg.provenance, &cfg.resource_facts) {
         (None, None) => None,
         (Some(common), Some(resource)) => {
-            structured_admission(cfg)?;
+            if !has_r16 {
+                structured_admission(cfg)?;
+            }
             Some(serde_json::json!({
                 "common": bounded_json(common, MAX_COMMON_BYTES)?,
                 "resource_envelope": {
@@ -437,6 +630,17 @@ where
 
     let database = open()?;
     let db = database.borrow();
+    if cfg.r16_setup_only {
+        create_r16_anchors(db)?;
+        if let (Some(path), Some(run_id)) = (&cfg.r16_plan_out, &cfg.r16_run_id) {
+            let document = r16_plan_document(db, run_id)?;
+            atomic_write(
+                path,
+                &serde_json::to_string(&document).expect("plan serializes"),
+            )?;
+        }
+        return Ok(());
+    }
     let spec = Spec::scaled(cfg.nodes);
     let mut results = serde_json::Map::new();
     let mut rows = Vec::new();
@@ -447,6 +651,10 @@ where
             "update" => (update(db, &spec, cfg.ops)?, None),
             "update_unwind" => {
                 let (stats, descriptor) = update_unwind(db, &spec, cfg.ops, cfg.batch)?;
+                (stats, Some(descriptor))
+            }
+            "relationship_create" => {
+                let (stats, descriptor) = relationship_create(db, !cfg.r16_measure_only)?;
                 (stats, Some(descriptor))
             }
             "unwind" => {
@@ -463,18 +671,21 @@ where
         if let Some(producer) = producer {
             measurement["producer"] = producer;
         }
-        if let Some(base) = base_provenance
-            .as_ref()
-            .filter(|_| matches!(leg, "update" | "update_unwind" | "unwind"))
-        {
+        if let Some(base) = base_provenance.as_ref().filter(|_| {
+            matches!(
+                leg,
+                "update" | "update_unwind" | "relationship_create" | "unwind"
+            )
+        }) {
             let mut facts = base.clone();
             facts["sample_ops"] = serde_json::json!(stats.ops);
-            if matches!(leg, "update_unwind" | "unwind") {
+            if matches!(leg, "update_unwind" | "relationship_create" | "unwind") {
                 facts["unwind_caps"] = unwind_caps();
             }
             measurement["provenance"] = facts;
         }
-        if leg == "update_unwind" {
+        if has_r16 || leg == "update_unwind" {
+            // R16 publishes only its own evidence report (above).
             // R15 remains a qualified diagnostic descriptor, not a numeric report row. P8 binds its
             // accepted evidence separately; emitting an unclaimed row here would be rejected.
             results.insert(leg.to_owned(), measurement);
@@ -511,7 +722,7 @@ where
         "batch": cfg.batch,
         "legs": results,
     });
-    if base_provenance.is_some() {
+    if base_provenance.is_some() && !has_r16 {
         report["rows"] = serde_json::to_value(&rows).expect("rows serialize");
     }
     let text = serde_json::to_string_pretty(&report).expect("report serializes");
@@ -591,6 +802,10 @@ mod tests {
             provenance: None,
             resource_facts: None,
             out,
+            r16_setup_only: false,
+            r16_measure_only: false,
+            r16_plan_out: None,
+            r16_run_id: None,
         }
     }
 
@@ -763,6 +978,282 @@ mod tests {
                 &[&out],
             );
         }
+    }
+
+    /// An empty database with the `Person` key index, as R16's anchors need.
+    fn r16_fixture() -> (TemporaryCleanupAuthority, OwnedTemporaryDatabase<Database>) {
+        let (authority, database) = fixture();
+        let dict = intern(database.handle());
+        build_index(database.handle(), &dict);
+        (authority, database)
+    }
+
+    fn r16_config(out: &Path) -> Config {
+        Config {
+            ..leg_config("relationship_create", R16_ROWS, R16_ROWS, out)
+        }
+    }
+
+    fn int(cell: &grax::ResultCell) -> i64 {
+        match cell {
+            grax::ResultCell::Value(Value::Int(value)) => *value,
+            other => panic!("expected an integer, got {other:?}"),
+        }
+    }
+
+    fn text(cell: &grax::ResultCell) -> String {
+        match cell {
+            grax::ResultCell::Value(Value::Str(value)) => value.clone(),
+            other => panic!("expected a string, got {other:?}"),
+        }
+    }
+
+    fn assert_r16_sample(published: &serde_json::Value) {
+        let leg = &published["legs"]["relationship_create"];
+        assert_eq!(
+            (leg["ops"].as_u64(), leg["rows_total"].as_u64()),
+            (Some(1), Some(1000))
+        );
+        let (throughput, wall) = (
+            leg["ops_per_sec"].as_f64().unwrap(),
+            leg["wall_secs"].as_f64().unwrap(),
+        );
+        assert!(
+            (throughput - 1.0 / wall).abs() <= 1e-9 * throughput,
+            "{throughput} vs 1/{wall}"
+        );
+        assert_eq!(
+            leg["producer"],
+            serde_json::json!({
+                "schema_version": 1, "statement_id": "r16.relationship_create.v1",
+                "seed": "0x5EED000000000016", "source_start": 101_000_000u64,
+                "destination_start": 101_001_000u64, "anchors": 2000, "rows_per_statement": 1000,
+                "statements": 1,
+            })
+        );
+        assert!(
+            published.get("rows").is_none(),
+            "R16 is not a report-row producer"
+        );
+    }
+
+    /// Every relationship's endpoints and weight, and every anchor's properties, after reopen.
+    fn assert_r16_durable(authority: &TemporaryCleanupAuthority) {
+        let path = authority.path().expect("fixture path");
+        let reopened = graxbench::open_db(path.to_str().unwrap(), BUDGET);
+        let session = reopened.session();
+        let edges = session
+            .run(
+                "MATCH (a:Person)-[e:KNOWS]->(b:Person) RETURN a.key AS s, b.key AS d, e.weight AS w",
+                HashMap::new(),
+            )
+            .unwrap();
+        let mut found: Vec<(i64, i64, i64)> = edges
+            .rows
+            .iter()
+            .map(|row| (int(&row[0]), int(&row[1]), int(&row[2])))
+            .collect();
+        found.sort();
+        let expected: Vec<(i64, i64, i64)> = r16_relationship_rows(R16_ROWS)
+            .into_iter()
+            .map(|row| (row.source as i64, row.destination as i64, row.weight))
+            .collect();
+        assert_eq!(found, expected);
+        let anchors = session
+            .run(
+                "MATCH (n:Person) RETURN n.key AS key, n.name AS name, n.age AS age, n.country AS country",
+                HashMap::new(),
+            )
+            .unwrap();
+        let mut found: Vec<(i64, String, i64, String)> = anchors
+            .rows
+            .iter()
+            .map(|row| (int(&row[0]), text(&row[1]), int(&row[2]), text(&row[3])))
+            .collect();
+        found.sort();
+        let expected: Vec<(i64, String, i64, String)> = r16_anchors()
+            .into_iter()
+            .map(|a| (a.key as i64, a.name, a.age, a.country.to_owned()))
+            .collect();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn relationship_create_times_one_frozen_statement_and_persists_every_pair_and_anchor() {
+        let (authority, database) = r16_fixture();
+        let scratch = Scratch::new();
+        let out = scratch.0.join("report.json");
+        run_with(&r16_config(&out), || Ok(database.handle())).unwrap();
+        let published = report(&out);
+        assert_r16_sample(&published);
+        assert!(!std::fs::read_to_string(&out)
+            .unwrap()
+            .contains("UNWIND $rows"));
+        drop(database);
+        assert_r16_durable(&authority);
+    }
+
+    #[test]
+    fn r16_split_setup_writes_a_valid_plan_and_measurement_reuses_its_anchors() {
+        let (authority, database) = r16_fixture();
+        let scratch = Scratch::new();
+        let out = scratch.0.join("report.json");
+        let plan = scratch.0.join("plan.json");
+        std::fs::write(&out, "stale").unwrap();
+        let setup = Config {
+            r16_setup_only: true,
+            r16_plan_out: Some(plan.clone()),
+            r16_run_id: Some("unit-plan-test".to_owned()),
+            ..r16_config(&out)
+        };
+        run_with(&setup, || Ok(database.handle())).unwrap();
+        assert!(!out.exists(), "setup published a sample");
+        let document = report(&plan);
+        assert_eq!(document["cell"], "embedded");
+        assert_eq!(document["run_id"], "unit-plan-test");
+        run_python(
+            "import json,os,sys; sys.path.insert(0, os.path.join(sys.argv[1], 'bench/py')); \
+             import r16_parity as p; \
+             p.plan(json.load(open(sys.argv[2])), 'unit-plan-test', 'embedded', 'embedded')",
+            &[&plan],
+        );
+        let measure = Config {
+            r16_measure_only: true,
+            ..r16_config(&out)
+        };
+        run_with(&measure, || Ok(database.handle())).unwrap();
+        assert_r16_sample(&report(&out));
+        drop(database);
+        assert_r16_durable(&authority);
+    }
+
+    #[test]
+    fn r16_requests_are_admitted_only_at_the_frozen_coordinate_and_clear_stale_outputs() {
+        let scratch = Scratch::new();
+        let out = scratch.0.join("report.json");
+        let plan = scratch.0.join("plan.json");
+        let (out_arg, plan_arg) = (out.to_str().unwrap(), plan.to_str().unwrap());
+        let missing = scratch.0.join("missing.db");
+        let db = missing.to_str().unwrap();
+        let base = [
+            "--db",
+            db,
+            "--ceiling-mib",
+            "2048",
+            "--cache-mib",
+            "512",
+            "--out",
+            out_arg,
+        ];
+        let cases: [(&str, &[&str]); 7] = [
+            (
+                "non-frozen ops",
+                &["--legs", "relationship_create", "--ops", "999"],
+            ),
+            (
+                "non-frozen batch",
+                &["--legs", "relationship_create", "--batch", "999"],
+            ),
+            (
+                "combined legs",
+                &["--legs", "relationship_create,autocommit"],
+            ),
+            (
+                "conflicting modes",
+                &[
+                    "--legs",
+                    "relationship_create",
+                    "--r16-setup-only",
+                    "--r16-measure-only",
+                ],
+            ),
+            (
+                "mode without leg",
+                &["--legs", "autocommit", "--r16-measure-only"],
+            ),
+            (
+                "plan outside setup",
+                &[
+                    "--legs",
+                    "relationship_create",
+                    "--r16-plan-out",
+                    plan_arg,
+                    "--r16-run-id",
+                    "x",
+                ],
+            ),
+            (
+                "failed setup",
+                &[
+                    "--legs",
+                    "relationship_create",
+                    "--r16-setup-only",
+                    "--r16-plan-out",
+                    plan_arg,
+                    "--r16-run-id",
+                    "x",
+                ],
+            ),
+        ];
+        for (case, extra) in cases {
+            std::fs::write(&out, "stale").unwrap();
+            std::fs::write(&plan, "stale").unwrap();
+            let argv: Vec<String> = base
+                .iter()
+                .chain(extra.iter())
+                .map(|arg| (*arg).to_owned())
+                .collect();
+            let error = run(&argv).expect_err(case);
+            assert_eq!(
+                error.contains("database does not exist"),
+                case == "failed setup",
+                "{case}: {error}"
+            );
+            assert!(!out.exists(), "{case} left a stale report");
+            let names_plan = extra.contains(&"--r16-plan-out");
+            assert_eq!(
+                !plan.exists(),
+                names_plan,
+                "{case}: a named plan must be cleared"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_r16_measurement_carries_exact_per_leg_provenance_and_no_rows() {
+        let (_authority, database) = r16_fixture();
+        let scratch = Scratch::new();
+        let (common, os) = write_provenance(&scratch.0);
+        let out = scratch.0.join("report.json");
+        let cfg = Config {
+            ceiling_mib: 11264,
+            cache_mib: 4096,
+            provenance: Some(common),
+            resource_facts: Some(os),
+            ..r16_config(&out)
+        };
+        run_with(&cfg, || Ok(database.handle())).unwrap();
+        let published = report(&out);
+        assert_r16_sample(&published);
+        let provenance = &published["legs"]["relationship_create"]["provenance"];
+        let keys: Vec<&str> = provenance
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "common",
+                "resource_envelope",
+                "sample_ops",
+                "unwind_caps",
+                "write_caps"
+            ]
+        );
+        assert_eq!(provenance["sample_ops"], 1);
+        assert_eq!(provenance["unwind_caps"], unwind_caps());
     }
 
     struct Scratch(PathBuf);

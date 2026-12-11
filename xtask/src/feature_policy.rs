@@ -57,16 +57,28 @@ impl fmt::Display for Violation {
     }
 }
 
-/// One package line of `cargo tree --prefix depth` output.
+/// One line of `cargo tree --prefix depth` output: a package, or (in `-e features` trees only) one
+/// of a package's features.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeNode {
     pub depth: usize,
     pub name: String,
+    pub feature: Option<String>,
 }
 
-/// Parse `cargo tree --prefix depth` output. Blank lines separate root sections; every other line
-/// must be `<depth><name> v<version>...`, and depth may grow by at most one per line.
+/// Parse `cargo tree --prefix depth` package output. Blank lines separate root sections; every
+/// other line must be `<depth><name> v<version>...`, and depth may grow by at most one per line.
 pub fn parse_depth_tree(text: &str) -> Result<Vec<TreeNode>, Violation> {
+    parse_tree(text, false)
+}
+
+/// Parse `cargo tree -e features --prefix depth` output, which also has
+/// `<depth><name> feature "<feature>"` lines.
+pub fn parse_feature_tree(text: &str) -> Result<Vec<TreeNode>, Violation> {
+    parse_tree(text, true)
+}
+
+fn parse_tree(text: &str, features: bool) -> Result<Vec<TreeNode>, Violation> {
     let mut nodes = Vec::new();
     let mut previous_depth: Option<usize> = None;
     for (index, line) in text.lines().enumerate() {
@@ -80,16 +92,32 @@ pub fn parse_depth_tree(text: &str) -> Result<Vec<TreeNode>, Violation> {
             return Err(malformed());
         }
         let depth: usize = line[..digits].parse().map_err(|_| malformed())?;
-        let mut fields = line[digits..].split(' ');
-        let name = fields.next().unwrap_or_default();
-        let version = fields.next().unwrap_or_default();
+        let rest = &line[digits..];
+        let (name, after) = rest.split_once(' ').ok_or_else(malformed)?;
         let name_ok = !name.is_empty()
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !name_ok || !version.starts_with('v') || version.len() < 2 {
+        if !name_ok {
             return Err(malformed());
         }
+        let feature = match after.strip_prefix("feature \"") {
+            Some(quoted) if features => {
+                let (feature, _) = quoted.split_once('"').ok_or_else(malformed)?;
+                if feature.is_empty() {
+                    return Err(malformed());
+                }
+                Some(feature.to_owned())
+            }
+            Some(_) => return Err(malformed()),
+            None => {
+                let version = after.split(' ').next().unwrap_or_default();
+                if !version.starts_with('v') || version.len() < 2 {
+                    return Err(malformed());
+                }
+                None
+            }
+        };
         let allowed = previous_depth.map_or(0, |d| d + 1);
         if depth > allowed {
             return Err(Violation(format!(
@@ -101,6 +129,7 @@ pub fn parse_depth_tree(text: &str) -> Result<Vec<TreeNode>, Violation> {
         nodes.push(TreeNode {
             depth,
             name: name.to_owned(),
+            feature,
         });
     }
     if nodes.is_empty() {
@@ -332,15 +361,25 @@ pub fn cargo_stdout(args: &[&str]) -> Result<String, Violation> {
 pub const TREE_PREFIX_ARGS: [&str; 6] =
     ["tree", "--locked", "--prefix", "depth", "--color", "never"];
 
+/// What a [`RootedQuery`] reads from its tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Read {
+    /// The root's depth-1 neighbours.
+    Direct,
+    /// Every package below the root.
+    All,
+    /// Every `<root> feature` line of a `-e features` tree, at any depth. Each enabled feature also
+    /// appears at depth 1, possibly marked `(*)`, so scanning all depths is a fail-safe superset.
+    RootFeatures,
+}
+
 /// One `cargo tree` query over a single root, identified by a stable label (several queries may
 /// share a label when their facts mean the same thing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RootedQuery {
     pub label: &'static str,
     pub root: &'static str,
-    /// Whether only the root's direct (depth-1) neighbours are read; otherwise every package below
-    /// the root is.
-    pub direct: bool,
+    pub read: Read,
     /// The arguments after [`TREE_PREFIX_ARGS`].
     pub args: &'static [&'static str],
 }
@@ -361,15 +400,15 @@ pub const NON_WINDOWS_TRIPLES: [&str; 2] = ["x86_64-unknown-linux-gnu", "aarch64
 /// `grax-storage` edge exists on Windows and is absent elsewhere.
 #[rustfmt::skip]
 pub const SHIM_QUERIES: [RootedQuery; 5] = [
-    RootedQuery { label: "any-normal", root: SHIM, direct: true,
+    RootedQuery { label: "any-normal", root: SHIM, read: Read::Direct,
         args: &["--workspace", "-e", "normal", "--target", "all", "-i", SHIM, "--depth", "1"] },
-    RootedQuery { label: "windows-normal", root: SHIM, direct: true,
+    RootedQuery { label: "windows-normal", root: SHIM, read: Read::Direct,
         args: &["--workspace", "-e", "normal", "--target", WINDOWS_TRIPLE, "-i", SHIM, "--depth", "1"] },
-    RootedQuery { label: "non-windows-normal", root: SHIM, direct: true,
+    RootedQuery { label: "non-windows-normal", root: SHIM, read: Read::Direct,
         args: &["--workspace", "-e", "normal", "--target", NON_WINDOWS_TRIPLES[0], "-i", SHIM, "--depth", "1"] },
-    RootedQuery { label: "non-windows-normal", root: SHIM, direct: true,
+    RootedQuery { label: "non-windows-normal", root: SHIM, read: Read::Direct,
         args: &["--workspace", "-e", "normal", "--target", NON_WINDOWS_TRIPLES[1], "-i", SHIM, "--depth", "1"] },
-    RootedQuery { label: "build-dev", root: SHIM, direct: true,
+    RootedQuery { label: "build-dev", root: SHIM, read: Read::Direct,
         args: &["--workspace", "-e", "build,dev", "--target", "all", "-i", SHIM, "--depth", "1"] },
 ];
 
@@ -390,7 +429,7 @@ pub const CLI_DENYLIST: [&str; 8] = [
 pub const CLI_QUERY: RootedQuery = RootedQuery {
     label: "reach",
     root: "grax-cli",
-    direct: false,
+    read: Read::All,
     args: &["-p", "grax-cli", "-e", "normal", "--target", "all"],
 };
 
@@ -413,36 +452,53 @@ pub const WIRE_FORBIDDEN: [&str; 10] = [
 
 #[rustfmt::skip]
 pub const WIRE_QUERIES: [RootedQuery; 3] = [
-    RootedQuery { label: "normal", root: "grax-wire", direct: true,
+    RootedQuery { label: "normal", root: "grax-wire", read: Read::Direct,
         args: &["-p", "grax-wire", "-e", "normal", "--target", "all", "--depth", "1"] },
-    RootedQuery { label: "build", root: "grax-wire", direct: true,
+    RootedQuery { label: "build", root: "grax-wire", read: Read::Direct,
         args: &["-p", "grax-wire", "-e", "build", "--target", "all", "--depth", "1"] },
-    RootedQuery { label: "dev", root: "grax-wire", direct: true,
+    RootedQuery { label: "dev", root: "grax-wire", read: Read::Direct,
         args: &["-p", "grax-wire", "-e", "dev", "--target", "all", "--depth", "1"] },
 ];
 
-/// The package names below a query's single expected root. A tree with no root, another root or
-/// several roots is incomplete evidence; a lone root line is an empty set.
+/// What a query reads below its single expected root (see [`Read`]). A tree with no root, another
+/// root or several roots is incomplete evidence; a lone root line is an empty set.
 pub fn names_below_root(
     nodes: &[TreeNode],
     query: &RootedQuery,
 ) -> Result<BTreeSet<String>, Violation> {
     let roots: Vec<&str> = nodes
         .iter()
-        .filter(|node| node.depth == 0)
+        .filter(|node| node.depth == 0 && node.feature.is_none())
         .map(|node| node.name.as_str())
         .collect();
+    if nodes
+        .iter()
+        .any(|node| node.depth == 0 && node.feature.is_some())
+    {
+        return Err(Violation(format!(
+            "incomplete graph evidence: `{}` query found a feature line at depth 0",
+            query.label
+        )));
+    }
     if roots != [query.root] {
         return Err(Violation(format!(
             "incomplete graph evidence: `{}` query expected the single root `{}`, found {roots:?}",
             query.label, query.root
         )));
     }
-    Ok(nodes
-        .iter()
-        .filter(|node| node.depth == 1 || (!query.direct && node.depth > 1))
-        .map(|node| node.name.clone())
-        .collect())
+    Ok(match query.read {
+        Read::Direct | Read::All => nodes
+            .iter()
+            .filter(|node| node.feature.is_none())
+            .filter(|node| node.depth == 1 || (query.read == Read::All && node.depth > 1))
+            .map(|node| node.name.clone())
+            .collect(),
+        Read::RootFeatures => nodes
+            .iter()
+            .filter(|node| node.name == query.root)
+            .filter_map(|node| node.feature.clone())
+            .collect(),
+    })
 }
 
 /// A rule's projection: sorted `<label> <name>` facts, the committed fixture form.
@@ -563,6 +619,108 @@ pub fn check_wire_leaf(facts: &Facts) -> Vec<Violation> {
     violations
 }
 
+#[rustfmt::skip]
+pub const RUNTIME_QUERIES: [RootedQuery; 2] = [
+    RootedQuery { label: "reaches-tokio", root: "tokio", read: Read::All,
+        args: &["--workspace", "-e", "normal,build", "--target", "all", "-i", "tokio"] },
+    RootedQuery { label: "facade-reach", root: "grax", read: Read::All,
+        args: &["-p", "grax", "-e", "normal,build", "--target", "all"] },
+];
+
+/// Runtime and transport packages the in-process facade must never reach.
+pub const FACADE_FORBIDDEN: [&str; 3] = ["tokio", "tonic", "axum"];
+
+/// The runtime projection keeps product and non-shipping packages and the facade-forbidden names.
+/// `fence-windows` is dropped: if it ever reached tokio, `grax-storage` would too, and is flagged.
+pub fn runtime_relevant(name: &str) -> bool {
+    layer_of().contains_key(name)
+        || NON_SHIPPING_PACKAGES.contains(&name)
+        || FACADE_FORBIDDEN.contains(&name)
+}
+
+/// Only `grax-server` among shipping packages reaches tokio, and the facade reaches no runtime.
+pub fn check_runtime_confinement(facts: &Facts) -> Vec<Violation> {
+    let layers = layer_of();
+    names_with_label(facts, "reaches-tokio")
+        .filter(|name| layers.contains_key(name) && *name != "grax-server")
+        .map(|name| {
+            Violation(format!(
+                "shipping package {name} reaches tokio (only grax-server may)"
+            ))
+        })
+        .chain(
+            names_with_label(facts, "facade-reach")
+                .filter(|name| FACADE_FORBIDDEN.contains(name))
+                .map(|name| Violation(format!("the grax facade reaches runtime package {name}"))),
+        )
+        .collect()
+}
+
+pub const TOKIO_FEATURES_QUERY: RootedQuery = RootedQuery {
+    label: "tokio-feature",
+    root: "tokio",
+    read: Read::RootFeatures,
+    args: &[
+        "--workspace",
+        "-e",
+        "features",
+        "--target",
+        "all",
+        "-i",
+        "tokio",
+    ],
+};
+
+/// `rt-multi-thread` is forbidden everywhere.
+pub fn check_no_multi_thread_runtime(facts: &Facts) -> Vec<Violation> {
+    let features: BTreeSet<&str> = names_with_label(facts, TOKIO_FEATURES_QUERY.label).collect();
+    if features.is_empty() {
+        return vec![Violation(
+            "incomplete graph evidence: no resolved tokio feature".to_owned(),
+        )];
+    }
+    if features.contains("rt-multi-thread") {
+        vec![Violation(
+            "tokio feature rt-multi-thread is enabled".to_owned(),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+pub const TONIC_FEATURES_QUERY: RootedQuery = RootedQuery {
+    label: "tonic-feature",
+    root: "tonic",
+    read: Read::RootFeatures,
+    args: &[
+        "--workspace",
+        "-e",
+        "features",
+        "--target",
+        "all",
+        "-i",
+        "tonic",
+    ],
+};
+
+/// The resolved tonic features: `codegen` and `server` as requested by `grax-server`, plus the `h2`
+/// that tonic's own `server` feature enables; never `default`, `transport`, `router` or `channel`.
+pub const TONIC_FEATURES: [&str; 3] = ["codegen", "h2", "server"];
+
+pub fn check_tonic_features(facts: &Facts) -> Vec<Violation> {
+    let actual: BTreeSet<&str> = names_with_label(facts, TONIC_FEATURES_QUERY.label).collect();
+    let expected: BTreeSet<&str> = TONIC_FEATURES.into_iter().collect();
+    expected
+        .difference(&actual)
+        .map(|feature| Violation(format!("tonic feature {feature} is not enabled")))
+        .chain(actual.difference(&expected).map(|feature| {
+            Violation(format!(
+                "tonic feature {feature} is enabled but not allowed"
+            ))
+        }))
+        .collect()
+}
+
 /// A facts-based rule: its queries, the projection filter, and the check over the projection.
 type FactsRule = (
     &'static [RootedQuery],
@@ -578,7 +736,10 @@ fn live_facts(
     let mut errors = Vec::new();
     for query in queries {
         let result = cargo_stdout(&query.command_args())
-            .and_then(|text| parse_depth_tree(&text))
+            .and_then(|text| match query.read {
+                Read::RootFeatures => parse_feature_tree(&text),
+                Read::Direct | Read::All => parse_depth_tree(&text),
+            })
             .and_then(|nodes| query_facts(&nodes, query, &keep));
         match result {
             Ok(found) => facts.extend(found),
@@ -605,7 +766,7 @@ fn evaluate() -> Vec<Violation> {
         }
         Err(violation) => violations.push(violation),
     }
-    let rules: [FactsRule; 3] = [
+    let rules: [FactsRule; 6] = [
         (&SHIM_QUERIES, |_| true, check_shim_edge),
         (
             std::slice::from_ref(&CLI_QUERY),
@@ -613,6 +774,21 @@ fn evaluate() -> Vec<Violation> {
             check_cli_denylist,
         ),
         (&WIRE_QUERIES, |_| true, check_wire_leaf),
+        (
+            &RUNTIME_QUERIES,
+            runtime_relevant,
+            check_runtime_confinement,
+        ),
+        (
+            std::slice::from_ref(&TOKIO_FEATURES_QUERY),
+            |_| true,
+            check_no_multi_thread_runtime,
+        ),
+        (
+            std::slice::from_ref(&TONIC_FEATURES_QUERY),
+            |_| true,
+            check_tonic_features,
+        ),
     ];
     for (queries, keep, check) in rules {
         match live_facts(queries, keep) {
@@ -924,6 +1100,22 @@ mod tests {
             joined(&CLI_QUERY),
             "tree --locked --prefix depth --color never -p grax-cli -e normal --target all"
         );
+        let prefix = "tree --locked --prefix depth --color never";
+        assert_eq!(
+            [
+                &RUNTIME_QUERIES[0],
+                &RUNTIME_QUERIES[1],
+                &TOKIO_FEATURES_QUERY,
+                &TONIC_FEATURES_QUERY,
+            ]
+            .map(joined),
+            [
+                format!("{prefix} --workspace -e normal,build --target all -i tokio"),
+                format!("{prefix} -p grax -e normal,build --target all"),
+                format!("{prefix} --workspace -e features --target all -i tokio"),
+                format!("{prefix} --workspace -e features --target all -i tonic"),
+            ]
+        );
         for (query, kind) in WIRE_QUERIES.iter().zip(["normal", "build", "dev"]) {
             assert_eq!(
                 joined(query),
@@ -1074,5 +1266,177 @@ mod tests {
             .map(|name| name.trim().trim_matches('"'))
             .collect();
         assert_eq!(normal, WIRE_LEAF_NORMAL.to_vec());
+    }
+
+    const RUNTIME_BASE: &str = include_str!("feature_policy/fixtures/runtime-reach.txt");
+    const TOKIO_BASE: &str = include_str!("feature_policy/fixtures/tokio-features.txt");
+    const TONIC_BASE: &str = include_str!("feature_policy/fixtures/tonic-features.txt");
+
+    #[test]
+    fn committed_runtime_base_passes() {
+        let facts = facts(RUNTIME_BASE);
+        assert!(facts.contains(&("reaches-tokio".to_owned(), "graxbench".to_owned())));
+        assert_eq!(check_runtime_confinement(&facts), Vec::new());
+    }
+
+    #[test]
+    fn second_shipping_root_reaching_tokio_is_rejected() {
+        assert_eq!(
+            check_runtime_confinement(&with_fact(RUNTIME_BASE, "reaches-tokio", "grax-cli")),
+            vec![Violation(
+                "shipping package grax-cli reaches tokio (only grax-server may)".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn non_shipping_reach_is_legal() {
+        let facts = with_fact(RUNTIME_BASE, "reaches-tokio", "grax-testkit");
+        assert_eq!(check_runtime_confinement(&facts), Vec::new());
+    }
+
+    #[test]
+    fn facade_reaching_a_runtime_package_is_rejected() {
+        for name in FACADE_FORBIDDEN {
+            assert_eq!(
+                check_runtime_confinement(&with_fact(RUNTIME_BASE, "facade-reach", name)),
+                vec![Violation(format!(
+                    "the grax facade reaches runtime package {name}"
+                ))]
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_projection_from_a_raw_inverse_tree() {
+        let raw =
+            "0tokio v1.54.1\n1h2 v0.4.21\n2hyper v1.13.0\n3hyper-util v0.1.21\n4tonic v0.14.9\n\
+                   5tonic-prost v0.14.9\n6grax-server v0.1.0 (/w)\n1grax-cli v0.1.0 (/w)\n";
+        let nodes = parse_depth_tree(raw).expect("parses");
+        let facts = query_facts(&nodes, &RUNTIME_QUERIES[0], runtime_relevant).expect("rooted");
+        assert_eq!(
+            render_facts(&facts),
+            "reaches-tokio grax-cli\nreaches-tokio grax-server\nreaches-tokio tonic\n"
+        );
+        assert_eq!(
+            check_runtime_confinement(&facts),
+            vec![Violation(
+                "shipping package grax-cli reaches tokio (only grax-server may)".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn committed_tokio_feature_base_passes() {
+        assert_eq!(
+            check_no_multi_thread_runtime(&facts(TOKIO_BASE)),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn planted_rt_multi_thread_is_rejected() {
+        assert_eq!(
+            check_no_multi_thread_runtime(&with_fact(
+                TOKIO_BASE,
+                "tokio-feature",
+                "rt-multi-thread"
+            )),
+            vec![Violation(
+                "tokio feature rt-multi-thread is enabled".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn empty_feature_evidence_is_incomplete() {
+        assert_eq!(
+            check_no_multi_thread_runtime(&Facts::new()),
+            vec![Violation(
+                "incomplete graph evidence: no resolved tokio feature".to_owned()
+            )]
+        );
+        let bare = parse_feature_tree("0tokio v1.54.1\n").expect("parses");
+        let facts = query_facts(&bare, &TOKIO_FEATURES_QUERY, |_| true).expect("rooted");
+        assert_eq!(check_no_multi_thread_runtime(&facts).len(), 1);
+    }
+
+    #[test]
+    fn feature_lines_parse_with_star_and_command_line_suffixes() {
+        let raw = "0tokio v1.54.1\n1tokio feature \"rt\"\n2grax-server feature \"default\" (command-line)\n\
+                   1tokio feature \"sync\" (*)\n";
+        let nodes = parse_feature_tree(raw).expect("parses");
+        assert_eq!(
+            names_below_root(&nodes, &TOKIO_FEATURES_QUERY).expect("rooted"),
+            ["rt", "sync"].map(str::to_owned).into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn features_enabled_only_through_another_feature_are_seen() {
+        let raw = "0tokio v1.54.1\n1hyper-util v0.1.21\n2tokio feature \"rt\"\n\
+                   3tokio feature \"rt-multi-thread\"\n4grax-cli v0.1.0 (/w)\n";
+        let nodes = parse_feature_tree(raw).expect("parses");
+        let facts = query_facts(&nodes, &TOKIO_FEATURES_QUERY, |_| true).expect("rooted");
+        assert_eq!(
+            check_no_multi_thread_runtime(&facts),
+            vec![Violation(
+                "tokio feature rt-multi-thread is enabled".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn feature_tree_without_the_root_is_incomplete_evidence() {
+        let wrong_root =
+            parse_feature_tree("0tonic v0.14.9\n1tonic feature \"server\"\n").expect("parses");
+        let feature_root =
+            parse_feature_tree("0tokio v1.54.1\n1tokio feature \"rt\"\n\n0tokio feature \"rt\"\n")
+                .expect("parses");
+        for nodes in [wrong_root, feature_root] {
+            let error = query_facts(&nodes, &TOKIO_FEATURES_QUERY, |_| true).expect_err("rootless");
+            assert!(
+                error
+                    .0
+                    .starts_with("incomplete graph evidence: `tokio-feature` query"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_parser_rejects_feature_lines() {
+        assert!(parse_depth_tree("0tokio v1.54.1\n1tokio feature \"rt\"\n").is_err());
+        assert!(parse_feature_tree("0tokio v1.54.1\n1tokio feature \"\"\n").is_err());
+        assert!(parse_feature_tree("0tokio v1.54.1\n1tokio feature \"rt\n").is_err());
+    }
+
+    #[test]
+    fn committed_tonic_feature_base_passes() {
+        assert_eq!(check_tonic_features(&facts(TONIC_BASE)), Vec::new());
+    }
+
+    #[test]
+    fn missing_server_or_codegen_is_rejected() {
+        for feature in ["server", "codegen"] {
+            let mut facts = facts(TONIC_BASE);
+            facts.remove(&("tonic-feature".to_owned(), feature.to_owned()));
+            assert_eq!(
+                check_tonic_features(&facts),
+                vec![Violation(format!("tonic feature {feature} is not enabled"))]
+            );
+        }
+    }
+
+    #[test]
+    fn added_default_or_transport_is_rejected() {
+        for feature in ["default", "transport"] {
+            assert_eq!(
+                check_tonic_features(&with_fact(TONIC_BASE, "tonic-feature", feature)),
+                vec![Violation(format!(
+                    "tonic feature {feature} is enabled but not allowed"
+                ))]
+            );
+        }
     }
 }

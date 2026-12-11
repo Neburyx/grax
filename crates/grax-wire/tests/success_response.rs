@@ -575,6 +575,8 @@ fn array_form_and_duplicates_are_rejected_at_every_level() {
         r#"{"format_version":2,"body":{"kind":"rows","columns":[],"rows":[],"stats":{"rows_returned":0,"rows_returned":0}}}"#,
         r#"{"format_version":2,"effective_deadline":{"timeout_ms":1,"timeout_ms":1,"clamped":true},"body":{"kind":"committed"}}"#,
         r#"{"format_version":2,"body":{"kind":"rows","columns":["m"],"rows":[[{"a":1,"a":2}]],"stats":{"rows_returned":1}}}"#,
+        // The body's `kind` is read level by level too, so a repeated key inside it is caught there.
+        r#"{"format_version":2,"body":{"kind":{"a":1,"a":2}}}"#,
     ] {
         assert_eq!(decode(text), Err(WireError::DuplicateKey), "{text}");
     }
@@ -652,6 +654,89 @@ fn error_and_terminal_envelopes_never_decode_as_success() {
                 Err(WireError::Codec(_))
             ),
             "{golden}"
+        );
+    }
+}
+
+/// The handle's own `Deserialize` refuses every JSON shape but a canonical string, whatever
+/// deserializer drives it, and names what it expected.
+#[test]
+fn query_handle_refuses_every_non_string_shape() {
+    use serde::de::value::{BytesDeserializer, Error as ValueError};
+    use serde::de::{Deserialize, Deserializer, Visitor};
+
+    for text in ["-1", "1.5", "true", "[]", "{}", "null"] {
+        assert_eq!(
+            from_json::<WireQueryHandle>(text),
+            Err(WireError::InvalidQueryHandle),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        from_json::<WireQueryHandle>(&format!("\"{HANDLE}\"")).map(|h| h.as_str().to_owned()),
+        Ok(HANDLE.to_owned())
+    );
+
+    // A shape serde_json never produces reaches serde's default refusal, which names the
+    // expectation.
+    let bytes = WireQueryHandle::deserialize(BytesDeserializer::<ValueError>::new(b"handle"))
+        .expect_err("bytes are refused");
+    assert!(
+        bytes.to_string().contains("a canonical query handle"),
+        "{bytes}"
+    );
+
+    // A present value that is unit: `visit_some` re-enters with `deserialize_any`.
+    struct UnitInsideSome;
+    impl<'de> Deserializer<'de> for UnitInsideSome {
+        type Error = ValueError;
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ValueError> {
+            visitor.visit_unit()
+        }
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ValueError> {
+            visitor.visit_some(self)
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier
+            ignored_any
+        }
+    }
+    let unit = WireQueryHandle::deserialize(UnitInsideSome).expect_err("unit is refused");
+    assert!(unit.to_string().contains("invalid query handle"), "{unit}");
+}
+
+/// Only the canonical spelling of 16 bytes is a handle: 22 base64url characters whose last one
+/// leaves its 4 trailing bits zero, with no padding and no character from the standard alphabet.
+#[test]
+fn query_handle_is_canonical_base64url_only() {
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let stem = &HANDLE[..21];
+    for (value, last) in ALPHABET.chars().enumerate() {
+        let text = format!("\"{stem}{last}\"");
+        let decoded = from_json::<WireQueryHandle>(&text);
+        if value % 16 == 0 {
+            assert_eq!(
+                decoded.map(|h| h.as_str().to_owned()),
+                Ok(format!("{stem}{last}")),
+                "{text}"
+            );
+        } else {
+            assert_eq!(decoded, Err(WireError::InvalidQueryHandle), "{text}");
+        }
+    }
+    for text in [
+        format!("\"{stem}+\""),
+        format!("\"{stem}/\""),
+        format!("\"{}==\"", &HANDLE[..20]),
+        format!("\"{}=A\"", &HANDLE[..20]),
+        format!("\"{HANDLE}==\""),
+        format!("\"{HANDLE}A\""),
+    ] {
+        assert_eq!(
+            from_json::<WireQueryHandle>(&text),
+            Err(WireError::InvalidQueryHandle),
+            "{text}"
         );
     }
 }

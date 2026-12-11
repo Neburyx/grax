@@ -38,8 +38,10 @@ impl WireQueryHandle {
         &self.0
     }
 
-    /// Accepts only the canonical form: re-encoding must reproduce `text`, which rejects padding,
-    /// non-base64url characters and non-zero trailing bits whatever the engine tolerates.
+    /// Accepts only the canonical form. The engine's canonical decoding is what rejects the rest:
+    /// `URL_SAFE_NO_PAD` refuses padding (`RequireNone`), characters outside base64url and non-zero
+    /// trailing bits (`decode_allow_trailing_bits` is false), so 22 accepted characters always
+    /// re-encode to themselves (pinned by the `query_handle_is_canonical_base64url_only` test).
     pub(crate) fn parse(text: &str) -> Result<Self, WireError> {
         if text.len() != HANDLE_CHARS {
             return Err(WireError::InvalidQueryHandle);
@@ -48,12 +50,7 @@ impl WireQueryHandle {
             .decode(text)
             .map_err(|_| WireError::InvalidQueryHandle)?;
         let bytes = <[u8; 16]>::try_from(bytes).map_err(|_| WireError::InvalidQueryHandle)?;
-        let handle = Self::from_bytes(bytes);
-        if handle.0 == text {
-            Ok(handle)
-        } else {
-            Err(WireError::InvalidQueryHandle)
-        }
+        Ok(Self::from_bytes(bytes))
     }
 }
 

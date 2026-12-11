@@ -25,7 +25,7 @@ pub(super) fn json_case(family: FixtureFamily, name: &str, value: &impl Serializ
     let family_name = family_name(family);
     let id = format!("{family_name}.{name}");
     let bytes = to_json(value)
-        .unwrap_or_else(|error| panic!("fixture {id} does not encode: {error}"))
+        .expect("a fixture document encodes")
         .into_bytes();
     FixtureCase {
         family,
@@ -72,10 +72,7 @@ pub(super) fn ndjson_stream_case(
     let id = format!("{family_name}.{name}");
     let bytes = records
         .iter()
-        .map(|record| {
-            encode_ndjson_record(record)
-                .unwrap_or_else(|error| panic!("fixture {id} does not encode: {error}"))
-        })
+        .map(|record| encode_ndjson_record(record).expect("a fixture record encodes"))
         .collect::<String>()
         .into_bytes();
     FixtureCase {

@@ -83,7 +83,7 @@ fn response_cases(cases: &mut Vec<FixtureCase>) {
     for (name, handle, body, twinned) in bodies {
         if twinned {
             let batch = proto::wire_body_to_terminal_row_batch_checked(&body)
-                .unwrap_or_else(|error| panic!("{name} does not convert: {error}"));
+                .expect("every twinned response body converts");
             cases.push(protobuf_case(FixtureFamily::Response, name, &batch));
         }
         let response = WireResponse {
@@ -102,10 +102,7 @@ fn ndjson_cases(cases: &mut Vec<FixtureCase>) {
     let columns = vec!["n".to_owned()];
     let values = vec![WireCell::Int(1)];
     let row = proto::Row {
-        values: values
-            .iter()
-            .map(|cell| checked(cell, "ndjson.row"))
-            .collect(),
+        values: values.iter().map(checked).collect(),
     };
     let terminal = WireTerminalEnvelope {
         format_version: WireVersion::CURRENT,

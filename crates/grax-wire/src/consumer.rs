@@ -325,19 +325,10 @@ pub fn consume_proto_run(batches: &[proto::RowBatch]) -> Result<ReadOutcome, Con
             Frame::Header(header) => ReadFrame::Header(header),
             Frame::Rows(rows) => ReadFrame::Rows(rows),
             Frame::Terminal(envelope) => ReadFrame::Terminal(envelope),
-            // A unary result is a whole response, so it must be the only frame.
-            Frame::WriteResult(_) | Frame::DdlResult(_) | Frame::Plan(_) | Frame::Committed(_) => {
-                let [sole] = batches else {
-                    return Err(ConsumerError::UnexpectedRowBatch);
-                };
-                let handle = frame_handle(sole)?;
-                return Ok(ReadOutcome::Outcome {
-                    outcome: fold_unary(sole)?,
-                    reason: None,
-                    handle,
-                    effective_deadline: None,
-                });
-            }
+            Frame::WriteResult(write) => return lone_unary(batches, UnaryFrame::Write(write)),
+            Frame::DdlResult(ddl) => return lone_unary(batches, UnaryFrame::Ddl(ddl)),
+            Frame::Plan(plan) => return lone_unary(batches, UnaryFrame::Plan(plan)),
+            Frame::Committed(_) => return lone_unary(batches, UnaryFrame::Committed),
         };
         stream.position(frame.role())?;
         // Validated but unused: a read stream's handle is its terminal envelope's.
@@ -367,12 +358,38 @@ fn frame_handle(batch: &proto::RowBatch) -> Result<Option<WireQueryHandle>, Cons
         .map_err(payload)
 }
 
+/// A unary result is a whole response, so it must be the only frame: then its version and outer
+/// handle, then its content.
+fn lone_unary(
+    batches: &[proto::RowBatch],
+    frame: UnaryFrame<'_>,
+) -> Result<ReadOutcome, ConsumerError> {
+    let [sole] = batches else {
+        return Err(ConsumerError::UnexpectedRowBatch);
+    };
+    let handle = frame_handle(sole)?;
+    Ok(ReadOutcome::Outcome {
+        outcome: fold_unary(frame)?,
+        reason: None,
+        handle,
+        effective_deadline: None,
+    })
+}
+
+/// A protobuf unary frame's content: the lone frame's body, already known to be unary.
+enum UnaryFrame<'a> {
+    Write(&'a proto::WriteResult),
+    Ddl(&'a proto::DdlResult),
+    Plan(&'a proto::PlanDocument),
+    Committed,
+}
+
 /// The unary fold (division ruling Q1): a lone `WriteResult`, `DdlResult`, `Plan` or `Committed`
 /// frame, whose version and handle the caller has already checked. Protobuf has no unary `Rows`, so
 /// a read's buffered rows arrive as `Write` (U-46).
-fn fold_unary(batch: &proto::RowBatch) -> Result<ConsumerOutcome, ConsumerError> {
-    match &batch.body {
-        Some(Frame::WriteResult(write)) => {
+fn fold_unary(frame: UnaryFrame<'_>) -> Result<ConsumerOutcome, ConsumerError> {
+    match frame {
+        UnaryFrame::Write(write) => {
             let rows = write
                 .rows
                 .iter()
@@ -386,7 +403,7 @@ fn fold_unary(batch: &proto::RowBatch) -> Result<ConsumerOutcome, ConsumerError>
                 rows_returned: write.rows_returned,
             })
         }
-        Some(Frame::DdlResult(ddl)) => {
+        UnaryFrame::Ddl(ddl) => {
             let state = proto::IndexJobState::try_from(ddl.state)
                 .map_err(|_| WireError::UnknownEnum)
                 .and_then(proto::proto_job_state_to_wire)
@@ -398,16 +415,13 @@ fn fold_unary(batch: &proto::RowBatch) -> Result<ConsumerOutcome, ConsumerError>
                 state,
             })
         }
-        Some(Frame::Plan(plan)) => {
+        UnaryFrame::Plan(plan) => {
             // The conversion rejects depth and a non-canonical `time_coarse` before uniformity.
             let plan = proto::plan_document_to_wire(plan).map_err(payload)?;
             check_plan(&plan)?;
             Ok(ConsumerOutcome::Plan { plan })
         }
-        Some(Frame::Committed(_)) => Ok(ConsumerOutcome::Committed),
-        Some(Frame::Header(_) | Frame::Rows(_) | Frame::Terminal(_)) | None => {
-            Err(ConsumerError::UnexpectedRowBatch)
-        }
+        UnaryFrame::Committed => Ok(ConsumerOutcome::Committed),
     }
 }
 

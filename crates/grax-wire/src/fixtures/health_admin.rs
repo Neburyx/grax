@@ -30,15 +30,14 @@ pub(super) fn advertisement(entries: &[(&str, &[(&str, &str)])]) -> WireCapabili
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect();
             WireCapabilityEntry {
-                id: WireCapabilityId::parse(id)
-                    .unwrap_or_else(|error| panic!("capability id {id}: {error}")),
+                id: WireCapabilityId::parse(id).expect("every fixture capability id is valid"),
                 metadata: WireCapabilityMetadata::new(reserved)
-                    .unwrap_or_else(|error| panic!("capability {id} metadata: {error}")),
+                    .expect("every fixture capability metadata is valid"),
             }
         })
         .collect();
     WireCapabilityAdvertisement::new(entries)
-        .unwrap_or_else(|error| panic!("capability advertisement: {error}"))
+        .expect("the fixture capability advertisement is valid")
 }
 
 /// Both documents carry the counters of the tier-3 `capability_populated` file, so `default`

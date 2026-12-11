@@ -186,3 +186,21 @@ fn float_equality_is_bitwise() {
     assert_eq!(WireValue::Float(f64::NAN), WireValue::Float(f64::NAN));
     assert_ne!(WireValue::Float(0.0), WireValue::Float(-0.0));
 }
+
+#[test]
+fn values_of_different_kinds_are_never_equal() {
+    let kinds = [
+        WireValue::Null,
+        WireValue::Bool(false),
+        WireValue::Int(0),
+        WireValue::Float(0.0),
+        WireValue::Str(String::new()),
+        WireValue::List(Vec::new()),
+        WireValue::Map(BTreeMap::new()),
+    ];
+    for (i, left) in kinds.iter().enumerate() {
+        for (j, right) in kinds.iter().enumerate() {
+            assert_eq!(left == right, i == j, "{left:?} == {right:?}");
+        }
+    }
+}

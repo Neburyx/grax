@@ -139,7 +139,7 @@ fn capability_entry_cases(cases: &mut Vec<FixtureCase>) {
         .map(|id| json!({"id": id, "metadata": {"reserved": {}}}))
         .collect();
     let one_over = json!({"entries": entries, "format_version": 2});
-    let bytes = serde_json::to_vec(&one_over).unwrap_or_else(|error| panic!("{error}"));
+    let bytes = serde_json::to_vec(&one_over).expect("the one-over document encodes");
     cases.push(raw_json_case("bound_capability_entries_one_over", bytes));
 }
 
@@ -164,7 +164,7 @@ fn depth_cases(cases: &mut Vec<FixtureCase>) {
 /// hence the 4.
 fn value_byte_cases(cases: &mut Vec<FixtureCase>) {
     let string = |len| WireCell::Str("x".repeat(len));
-    let exact = checked(&string(MAX_VALUE_BYTES - 4), "bound_value_bytes_exact");
+    let exact = checked(&string(MAX_VALUE_BYTES - 4));
     cases.push(protobuf_case(
         FixtureFamily::Control,
         "bound_value_bytes_exact",
@@ -183,7 +183,7 @@ fn source<'a>(valid: &'a [FixtureCase], id: &str) -> &'a [u8] {
         .iter()
         .find(|case| case.id == id)
         .map(|case| case.bytes.as_slice())
-        .unwrap_or_else(|| panic!("no valid case {id} to rewrite"))
+        .expect("the valid case to rewrite exists")
 }
 
 /// A Control JSON case whose bytes no checked encoder would produce.
@@ -199,15 +199,14 @@ fn raw_json_case(name: &str, bytes: Vec<u8>) -> FixtureCase {
 
 /// Tier 3's rewrite: generic, so the keys come out alphabetically.
 fn json_reversioned(bytes: &[u8]) -> Vec<u8> {
-    let mut document: serde_json::Value = serde_json::from_slice(bytes)
-        .unwrap_or_else(|error| panic!("a valid case is not JSON: {error}"));
+    let mut document: serde_json::Value =
+        serde_json::from_slice(bytes).expect("a valid case is JSON");
     document["format_version"] = serde_json::Value::from(1);
-    serde_json::to_vec(&document).unwrap_or_else(|error| panic!("{error}"))
+    serde_json::to_vec(&document).expect("a reversioned document encodes")
 }
 
 fn reversioned<M: prost::Message + Default>(bytes: &[u8], set: fn(&mut M)) -> Vec<u8> {
-    let mut message =
-        M::decode(bytes).unwrap_or_else(|error| panic!("a valid twin does not decode: {error}"));
+    let mut message = M::decode(bytes).expect("a valid twin decodes");
     set(&mut message);
     message.encode_to_vec()
 }

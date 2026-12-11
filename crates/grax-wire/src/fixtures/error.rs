@@ -92,7 +92,7 @@ pub(super) fn cases() -> Vec<FixtureCase> {
 /// The wire spelling (`"SYNTAX_ERROR"`), unquoted and lower-cased.
 fn snake_case(code: WireErrorCode) -> String {
     to_json(&code)
-        .unwrap_or_else(|error| panic!("{code:?} does not encode: {error}"))
+        .expect("every error code encodes")
         .trim_matches('"')
         .to_ascii_lowercase()
 }

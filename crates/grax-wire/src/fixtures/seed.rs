@@ -102,7 +102,7 @@ fn run_request(request: &WireRequest) -> RunRequest {
             .iter()
             .map(|(name, cell)| Parameter {
                 name: name.clone(),
-                value: Some(checked(cell, name)),
+                value: Some(checked(cell)),
             })
             .collect(),
         mode: mode as i32,
@@ -116,9 +116,8 @@ fn run_request(request: &WireRequest) -> RunRequest {
 }
 
 /// A twin's value; a refusal here is a producer bug.
-pub(super) fn checked(cell: &WireCell, what: &str) -> proto::Value {
-    proto::wire_cell_to_checked_value(cell)
-        .unwrap_or_else(|error| panic!("{what} does not encode: {error}"))
+pub(super) fn checked(cell: &WireCell) -> proto::Value {
+    proto::wire_cell_to_checked_value(cell).expect("a fixture twin value encodes")
 }
 
 fn value_cases(cases: &mut Vec<FixtureCase>) {
@@ -146,7 +145,7 @@ fn value_cases(cases: &mut Vec<FixtureCase>) {
     ];
     for (name, value) in values {
         cases.push(json_case(FixtureFamily::Value, name, &value));
-        let twin = checked(&native_cell(&value), name);
+        let twin = checked(&native_cell(&value));
         cases.push(protobuf_case(FixtureFamily::Value, name, &twin));
     }
     // Well-formed cells outside the native model, encoded as cells; JSON only (division §3.6).
@@ -274,10 +273,6 @@ fn cell_cases(cases: &mut Vec<FixtureCase>) {
     ];
     for (name, cell) in cells {
         cases.push(json_case(FixtureFamily::Cell, name, &cell));
-        cases.push(protobuf_case(
-            FixtureFamily::Cell,
-            name,
-            &checked(&cell, name),
-        ));
+        cases.push(protobuf_case(FixtureFamily::Cell, name, &checked(&cell)));
     }
 }

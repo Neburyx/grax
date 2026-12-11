@@ -640,3 +640,29 @@ fn decode_props(span: &RawValue, depth: usize) -> Result<BTreeMap<String, WireCe
         _ => Err(WireError::InvalidEntity),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use serde::de::Expected;
+
+    use super::{ByteBudget, RawJsonVisitor};
+
+    #[test]
+    fn byte_budget_counts_writes_and_flushes_as_a_no_op() {
+        let mut budget = ByteBudget { used: 0, limit: 3 };
+        assert_eq!(budget.write(b"abc").ok(), Some(3));
+        assert!(budget.flush().is_ok());
+        assert!(budget.write(b"d").is_err());
+        assert!(budget.flush().is_ok());
+    }
+
+    #[test]
+    fn raw_json_visitor_names_its_expectation() {
+        assert_eq!(
+            (&RawJsonVisitor as &dyn Expected).to_string(),
+            "a JSON value"
+        );
+    }
+}

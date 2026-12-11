@@ -198,3 +198,19 @@ impl BufferedRowsWriter {
         Ok(self.out.buf)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::CappedWriter;
+
+    #[test]
+    fn capped_writer_holds_what_fits_and_flushes_as_a_no_op() {
+        let mut writer = CappedWriter::new(2);
+        assert_eq!(writer.write(b"ab").ok(), Some(2));
+        assert!(writer.flush().is_ok());
+        assert!(writer.write(b"c").is_err());
+        assert_eq!(writer.buf, b"ab".to_vec());
+    }
+}

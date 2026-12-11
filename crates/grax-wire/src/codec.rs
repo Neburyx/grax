@@ -205,9 +205,7 @@ fn utf8(bytes: &[u8]) -> Result<&str, WireError> {
 pub fn decode_request(bytes: &[u8]) -> Result<WireRequest, WireError> {
     let text = utf8(bytes)?;
     check_version(text)?;
-    let RawJson::Object(members) = parse_level(text)? else {
-        return Err(WireError::Codec("expected a JSON object".to_owned()));
-    };
+    let members = object_level(text, "expected a JSON object")?;
     let query_handle = handle_member(&members, "query_handle")?;
     let requested_deadline = match members.get("requested_deadline") {
         None => None,
@@ -249,9 +247,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<WireRequest, WireError> {
 pub fn decode_cancel_request(bytes: &[u8]) -> Result<WireCancelRequest, WireError> {
     let text = utf8(bytes)?;
     check_version(text)?;
-    let RawJson::Object(members) = parse_level(text)? else {
-        return Err(WireError::Codec("expected a JSON object".to_owned()));
-    };
+    let members = object_level(text, "expected a JSON object")?;
     let handle = handle_member(&members, "handle")?;
     let control = match members.get("control") {
         Some(span) => {
@@ -273,9 +269,7 @@ pub fn decode_cancel_request(bytes: &[u8]) -> Result<WireCancelRequest, WireErro
 pub fn decode_error_response(bytes: &[u8]) -> Result<WireErrorResponse, WireError> {
     let text = utf8(bytes)?;
     check_version(text)?;
-    let RawJson::Object(members) = parse_level(text)? else {
-        return Err(WireError::Codec("expected a JSON object".to_owned()));
-    };
+    let members = object_level(text, "expected a JSON object")?;
     only_members(&members, &ERROR_MEMBERS, "unknown error response member")?;
     let code = enum_member(&members, "code")?;
     let message = string_member(&members, "message")?;
@@ -780,6 +774,21 @@ mod tests {
 
     fn through_serde(message: &str) -> WireError {
         wire_error(serde_json::Error::custom(message))
+    }
+
+    #[test]
+    fn an_error_without_a_marker_keeps_its_display_text() {
+        for error in [
+            WireError::UnknownEnum,
+            WireError::ResponseBufferOverflow,
+            WireError::UnresolvedName {
+                kind: "label",
+                id: 7,
+            },
+        ] {
+            assert_eq!(serde_message(error.clone()), error.to_string());
+        }
+        assert_eq!(serde_message(WireError::Codec("plain".to_owned())), "plain");
     }
 
     #[test]

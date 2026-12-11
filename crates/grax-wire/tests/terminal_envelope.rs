@@ -255,6 +255,8 @@ fn array_form_and_duplicates_are_rejected_at_every_level() {
         r#"{"format_version":2,"body":{"kind":"clean","kind":"clean","stats":{"rows_returned":1}}}"#,
         r#"{"format_version":2,"body":{"kind":"clean","stats":{"rows_returned":1,"rows_returned":1}}}"#,
         r#"{"format_version":2,"effective_deadline":{"timeout_ms":1,"timeout_ms":1,"clamped":true},"body":{"kind":"clean","stats":{"rows_returned":1}}}"#,
+        // The body's `kind` is read level by level too, so a repeated key inside it is caught there.
+        r#"{"format_version":2,"body":{"kind":{"a":1,"a":2},"stats":{"rows_returned":1}}}"#,
     ] {
         assert_eq!(decode(text), Err(WireError::DuplicateKey), "{text}");
     }

@@ -1,0 +1,58 @@
+root fence-windows
+root grax
+root grax-cli
+root grax-core
+root grax-index
+root grax-query
+root grax-server
+root grax-storage
+root grax-testkit
+root grax-topology
+root grax-traverse
+root grax-wire
+root graxbench
+root xtask
+edge grax -> grax-core
+edge grax -> grax-index
+edge grax -> grax-query
+edge grax -> grax-storage
+edge grax -> grax-topology
+edge grax -> grax-traverse
+edge grax-cli -> grax
+edge grax-cli -> grax-core
+edge grax-cli -> grax-query
+edge grax-cli -> grax-storage
+edge grax-cli -> grax-wire
+edge grax-index -> grax-core
+edge grax-index -> grax-storage
+edge grax-index -> grax-topology
+edge grax-query -> grax-core
+edge grax-query -> grax-index
+edge grax-query -> grax-storage
+edge grax-query -> grax-topology
+edge grax-query -> grax-traverse
+edge grax-server -> grax
+edge grax-server -> grax-core
+edge grax-server -> grax-query
+edge grax-server -> grax-storage
+edge grax-server -> grax-wire
+edge grax-storage -> fence-windows
+edge grax-storage -> grax-core
+edge grax-testkit -> grax-core
+edge grax-testkit -> grax-index
+edge grax-testkit -> grax-storage
+edge grax-testkit -> grax-topology
+edge grax-testkit -> grax-wire
+edge grax-topology -> grax-core
+edge grax-topology -> grax-storage
+edge grax-traverse -> grax-core
+edge grax-traverse -> grax-storage
+edge grax-traverse -> grax-topology
+edge grax-wire -> grax-core
+edge graxbench -> grax
+edge graxbench -> grax-core
+edge graxbench -> grax-index
+edge graxbench -> grax-query
+edge graxbench -> grax-server
+edge graxbench -> grax-storage
+edge graxbench -> grax-traverse

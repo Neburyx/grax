@@ -1,0 +1,51 @@
+//! The executable's dispatch contract, exercised through the built binary.
+
+use std::process::Command;
+
+fn xtask(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(args)
+        .output()
+        .expect("run the xtask binary")
+}
+
+#[test]
+fn feature_policy_passes_on_the_live_locked_graph() {
+    // Forced terminal colour must not leak escape codes into the parsed evidence.
+    for color in ["auto", "always"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg("feature-policy")
+            .env("CARGO_TERM_COLOR", color)
+            .output()
+            .expect("run the xtask binary");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "CARGO_TERM_COLOR={color}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "feature-policy: ok\n"
+        );
+    }
+}
+
+#[test]
+fn unknown_or_missing_command_is_a_usage_error() {
+    for args in [&[][..], &["no-such-stage"], &["feature-policy", "extra"]] {
+        assert_eq!(xtask(args).status.code(), Some(2), "args {args:?}");
+    }
+}
+
+#[test]
+fn unavailable_graph_evidence_fails_the_stage() {
+    // `false` stands in for a cargo that cannot produce the tree: the stage must fail closed.
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("feature-policy")
+        .env("CARGO", "false")
+        .output()
+        .expect("run the xtask binary");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("`cargo tree --locked"));
+}

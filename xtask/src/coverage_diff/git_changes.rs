@@ -1,0 +1,380 @@
+//! S14: the added lines of the measured production sources between the base and `HEAD`, with
+//! every other changed file recorded as an exclusion with its reason. Anything git reports that
+//! this cannot interpret fails closed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use super::git_base::{git_stdout, resolve_commit};
+use super::path_identity::RepoPath;
+use super::scope_policy::{classify, Scope, DELETED};
+use crate::coverage::profile::Profile;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exclusion {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSet {
+    pub base: String,
+    pub head: String,
+    /// Every changed production file and its added (new-side) line numbers; possibly empty.
+    pub added: BTreeMap<RepoPath, BTreeSet<u32>>,
+    pub exclusions: Vec<Exclusion>,
+}
+
+const DIFF: [&str; 6] = [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--no-color",
+    "--diff-algorithm=myers",
+];
+
+fn literal(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
+pub fn changed_lines(root: &Path, base_rev: &str, profile: &Profile) -> Result<ChangeSet, String> {
+    let base = resolve_commit(root, base_rev)?;
+    let head = resolve_commit(root, "HEAD")?;
+
+    // The export measures the working tree; its line numbers match `HEAD` only when clean.
+    let mut status = vec![
+        "status".to_owned(),
+        "--porcelain=v1".to_owned(),
+        "-z".to_owned(),
+        "--untracked-files=all".to_owned(),
+        "--".to_owned(),
+    ];
+    status.extend(
+        profile
+            .scope_crates
+            .iter()
+            .map(|package| literal(&format!("crates/{package}/src"))),
+    );
+    let dirty = git_stdout(root, &status.iter().map(String::as_str).collect::<Vec<_>>())?;
+    if !dirty.is_empty() {
+        let first = dirty.split('\0').next().unwrap_or_default();
+        return Err(format!(
+            "uncommitted or untracked production sources (first: `{first}`); the export would not match HEAD"
+        ));
+    }
+
+    let mut args: Vec<&str> = DIFF.to_vec();
+    args.extend(["--name-status", "-z", &base, &head]);
+    let names = git_stdout(root, &args)?;
+    let mut added = BTreeMap::new();
+    let mut exclusions = Vec::new();
+    let mut fields = names.split('\0').filter(|field| !field.is_empty());
+    while let Some(status) = fields.next() {
+        let path = fields
+            .next()
+            .ok_or_else(|| format!("`git diff --name-status` ended after status `{status}`"))?;
+        let repo_path = RepoPath::parse(path)?;
+        match status {
+            "D" => exclusions.push(Exclusion {
+                path: path.to_owned(),
+                reason: DELETED.to_owned(),
+            }),
+            "A" | "M" => match classify(&repo_path, profile) {
+                Scope::Production => {
+                    added.insert(repo_path, BTreeSet::new());
+                }
+                Scope::Excluded(reason) => exclusions.push(Exclusion {
+                    path: path.to_owned(),
+                    reason: reason.to_owned(),
+                }),
+            },
+            other => return Err(format!("unsupported diff status `{other}` for `{path}`")),
+        }
+    }
+
+    if !added.is_empty() {
+        let mut args: Vec<String> = DIFF.iter().map(|arg| (*arg).to_owned()).collect();
+        args.extend(["--unified=0", "--src-prefix=a/", "--dst-prefix=b/"].map(String::from));
+        args.extend([base.clone(), head.clone(), "--".to_owned()]);
+        args.extend(added.keys().map(|path| literal(path.as_str())));
+        let patch = git_stdout(root, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let requested: BTreeSet<RepoPath> = added.keys().cloned().collect();
+        for (path, lines) in parse_patch(&patch, &requested)? {
+            added.insert(path, lines);
+        }
+    }
+    Ok(ChangeSet {
+        base,
+        head,
+        added,
+        exclusions,
+    })
+}
+
+/// An open hunk: the next new-side line, and the `+` and `-` lines its header still promises.
+struct Hunk {
+    next: u32,
+    plus: u32,
+    minus: u32,
+}
+
+fn range(text: &str, malformed: &dyn Fn() -> String) -> Result<(u32, u32), String> {
+    let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+    let start: u32 = start.parse().map_err(|_| malformed())?;
+    let count: u32 = count.parse().map_err(|_| malformed())?;
+    Ok((start, count))
+}
+
+fn hunk_header(header: &str) -> Result<Hunk, String> {
+    let malformed = || format!("malformed hunk header `{header}`");
+    let rest = header.strip_prefix("@@ -").ok_or_else(malformed)?;
+    let (old, rest) = rest.split_once(" +").ok_or_else(malformed)?;
+    let (new, _) = rest.split_once(" @@").ok_or_else(malformed)?;
+    let (_, minus) = range(old, &malformed)?;
+    let (start, plus) = range(new, &malformed)?;
+    start.checked_add(plus).ok_or_else(malformed)?;
+    Ok(Hunk {
+        next: start,
+        plus,
+        minus,
+    })
+}
+
+/// The added lines per file of a `--unified=0` patch with `a/` and `b/` prefixes. A section for
+/// a path outside `requested` fails closed. Hunk bodies are consumed by their header's counts,
+/// so an added line whose text looks like a header is still an added line.
+pub fn parse_patch(
+    patch: &str,
+    requested: &BTreeSet<RepoPath>,
+) -> Result<BTreeMap<RepoPath, BTreeSet<u32>>, String> {
+    let mut files: BTreeMap<RepoPath, BTreeSet<u32>> = BTreeMap::new();
+    let mut current: Option<RepoPath> = None;
+    let mut hunk: Option<Hunk> = None;
+    for line in patch.lines() {
+        if let Some(open) = hunk.as_mut().filter(|h| h.plus > 0 || h.minus > 0) {
+            match line.as_bytes().first() {
+                Some(b'+') if open.plus > 0 => {
+                    let path = current.as_ref().expect("a hunk has a file");
+                    files.get_mut(path).expect("inserted").insert(open.next);
+                    open.next += 1;
+                    open.plus -= 1;
+                }
+                Some(b'-') if open.minus > 0 => open.minus -= 1,
+                Some(b'\\') => {}
+                _ => {
+                    return Err(format!(
+                        "a hunk is missing {} added and {} removed line(s) at `{line}`",
+                        open.plus, open.minus
+                    ))
+                }
+            }
+            continue;
+        }
+        if line.starts_with("diff --git ") {
+            hunk = None;
+            current = None;
+        } else if line.starts_with("@@ ") {
+            if current.is_none() {
+                return Err(format!("a hunk outside a file section: `{line}`"));
+            }
+            hunk = Some(hunk_header(line)?);
+        } else if hunk.is_some() {
+            if !line.starts_with('\\') {
+                return Err(format!("a hunk has more lines than its header: `{line}`"));
+            }
+        } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            return Err(format!("binary change to a production source: `{line}`"));
+        } else if let Some(name) = line.strip_prefix("+++ ") {
+            let name = name.strip_suffix('\t').unwrap_or(name);
+            let path = name
+                .strip_prefix("b/")
+                .ok_or_else(|| format!("unexpected new-file header `{line}`"))?;
+            let path = RepoPath::parse(path)?;
+            if !requested.contains(&path) {
+                return Err(format!("the patch has a section for unrequested `{path}`"));
+            }
+            if files.insert(path.clone(), BTreeSet::new()).is_some() {
+                return Err(format!("two patch sections for `{path}`"));
+            }
+            current = Some(path);
+        }
+    }
+    if let Some(open) = hunk.filter(|h| h.plus > 0 || h.minus > 0) {
+        return Err(format!(
+            "a hunk is missing {} added and {} removed line(s) at the end",
+            open.plus, open.minus
+        ));
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coverage::profile::A5;
+    use crate::coverage_diff::scope_policy::{NOT_RUST, OUTSIDE_PACKAGES, OUTSIDE_SRC};
+    use crate::coverage_diff::test_repo::TempRepo;
+
+    fn lines(set: &BTreeSet<u32>) -> Vec<u32> {
+        set.iter().copied().collect()
+    }
+
+    fn requested(paths: &[&str]) -> BTreeSet<RepoPath> {
+        paths
+            .iter()
+            .map(|p| RepoPath::parse(p).expect("path"))
+            .collect()
+    }
+
+    #[test]
+    fn patch_parser() {
+        let patch = "diff --git a/crates/grax/src/a.rs b/crates/grax/src/a.rs\n\
+                     index 1..2 100644\n--- a/crates/grax/src/a.rs\n+++ b/crates/grax/src/a.rs\n\
+                     @@ -2,0 +3,3 @@ fn f() {\n+x\n+++ looks like a header\n+--- so does this\n\
+                     @@ -9 +11 @@\n--- old text\n+new\n\
+                     @@ -20,3 +21,0 @@\n-a\n-b\n-c\n\\ No newline at end of file\n\
+                     diff --git a/crates/grax/src/b c.rs b/crates/grax/src/b c.rs\n\
+                     new file mode 100644\n--- /dev/null\n+++ b/crates/grax/src/b c.rs\t\n@@ -0,0 +1 @@\n+z\n";
+        let both = requested(&["crates/grax/src/a.rs", "crates/grax/src/b c.rs"]);
+        let files = parse_patch(patch, &both).expect("parses");
+        let get = |p: &str| lines(&files[&RepoPath::parse(p).expect("path")]);
+        assert_eq!(get("crates/grax/src/a.rs"), [3, 4, 5, 11]);
+        assert_eq!(get("crates/grax/src/b c.rs"), [1]);
+        let error = parse_patch(patch, &requested(&["crates/grax/src/a.rs"])).expect_err("extra");
+        assert!(
+            error.contains("unrequested `crates/grax/src/b c.rs`"),
+            "{error}"
+        );
+        let x = requested(&["x.rs"]);
+        for (bad, why) in [
+            ("+++ b/x.rs\n@@ -1 +1,2 @@\n-a\n+a\n", "missing 1 added"),
+            (
+                "+++ b/x.rs\n@@ -1,2 +1 @@\n-a\n+a\n",
+                "missing 0 added and 1 removed",
+            ),
+            (
+                "+++ b/x.rs\n@@ -1 +1 @@\n-a\n+a\n+b\n",
+                "more lines than its header",
+            ),
+            ("+++ b/x.rs\n@@ -1 +1 @@ \n-a\n+a\n", ""),
+            ("+++ b/x.rs\n@@ bogus @@\n", "malformed hunk header"),
+            (
+                "+++ b/x.rs\n@@ -1 +4294967295,2 @@\n",
+                "malformed hunk header",
+            ),
+            ("@@ -1 +1 @@\n+a\n", "outside a file section"),
+            (
+                "diff --git a/x.rs b/x.rs\nBinary files a/x.rs and b/x.rs differ\n",
+                "binary",
+            ),
+            ("+++ \"b/odd\\303.rs\"\n", "unexpected new-file header"),
+            ("+++ b/a\\b.rs\n", "backslash"),
+            (
+                "+++ b/x.rs\n@@ -1 +1 @@\n context\n",
+                "missing 1 added and 1 removed",
+            ),
+        ] {
+            match parse_patch(bad, &x) {
+                Err(error) => assert!(error.contains(why), "{bad:?}: {error}"),
+                Ok(files) => assert!(why.is_empty(), "{bad:?} parsed to {files:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn changed_lines_of_a_temp_repo() {
+        let repo = TempRepo::new("changes");
+        repo.write(
+            "crates/grax/src/lib.rs",
+            "fn a() {}\nfn b() {}\nfn c() {}\n",
+        );
+        repo.write("crates/grax/src/gone.rs", "fn gone() {}\n");
+        repo.write(
+            "crates/grax-query/src/trim.rs",
+            "fn keep() {}\nfn drop_me() {}\n",
+        );
+        let base = repo.commit("base");
+        repo.write(
+            "crates/grax/src/lib.rs",
+            "fn a() {}\nfn b2() {}\nfn c() {}\nfn d() {}\n",
+        );
+        repo.write("crates/grax-index/src/new.rs", "fn n() {}\n");
+        repo.write("crates/grax-index/src/empty.rs", "");
+        repo.write("crates/grax-query/src/trim.rs", "fn keep() {}\n");
+        repo.write("crates/grax/tests/t.rs", "fn t() {}\n");
+        repo.write("crates/grax/src/notes.md", "notes\n");
+        repo.write("crates/grax-wire/src/lib.rs", "fn w() {}\n");
+        std::fs::remove_file(repo.path().join("crates/grax/src/gone.rs")).expect("rm");
+        let head = repo.commit("head");
+
+        let changes = changed_lines(repo.path(), &base[..10], &A5).expect("changes");
+        assert_eq!(
+            (changes.base.as_str(), changes.head.as_str()),
+            (base.as_str(), head.as_str())
+        );
+        let added: Vec<(String, Vec<u32>)> = changes
+            .added
+            .iter()
+            .map(|(path, set)| (path.to_string(), lines(set)))
+            .collect();
+        assert_eq!(
+            added,
+            [
+                ("crates/grax-index/src/empty.rs".to_owned(), vec![]),
+                ("crates/grax-index/src/new.rs".to_owned(), vec![1]),
+                ("crates/grax-query/src/trim.rs".to_owned(), vec![]),
+                ("crates/grax/src/lib.rs".to_owned(), vec![2, 4]),
+            ]
+        );
+        let exclusions: Vec<(&str, &str)> = changes
+            .exclusions
+            .iter()
+            .map(|e| (e.path.as_str(), e.reason.as_str()))
+            .collect();
+        assert_eq!(
+            exclusions,
+            [
+                ("crates/grax-wire/src/lib.rs", OUTSIDE_PACKAGES),
+                ("crates/grax/src/gone.rs", DELETED),
+                ("crates/grax/src/notes.md", NOT_RUST),
+                ("crates/grax/tests/t.rs", OUTSIDE_SRC),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typechange_status_fails_closed() {
+        let repo = TempRepo::new("typechange");
+        repo.write("crates/grax/src/lib.rs", "fn a() {}\n");
+        repo.write("crates/grax/src/target.rs", "fn t() {}\n");
+        let base = repo.commit("base");
+        std::fs::remove_file(repo.path().join("crates/grax/src/lib.rs")).expect("rm");
+        std::os::unix::fs::symlink("target.rs", repo.path().join("crates/grax/src/lib.rs"))
+            .expect("symlink");
+        repo.commit("typechange");
+        let error = changed_lines(repo.path(), &base, &A5).expect_err("T status");
+        assert!(error.contains("unsupported diff status `T`"), "{error}");
+    }
+
+    #[test]
+    fn dirty_production_tree_fails_closed() {
+        let repo = TempRepo::new("dirty");
+        repo.write("crates/grax/src/lib.rs", "fn a() {}\n");
+        let base = repo.commit("base");
+        repo.write("crates/grax/src/lib.rs", "fn a() {}\nfn b() {}\n");
+        let error = changed_lines(repo.path(), &base, &A5).expect_err("modified");
+        assert!(error.contains("uncommitted or untracked"), "{error}");
+        repo.git(&["checkout", "--", "."]);
+        repo.write("crates/grax/src/new.rs", "fn n() {}\n");
+        assert!(changed_lines(repo.path(), &base, &A5).is_err(), "untracked");
+        std::fs::remove_file(repo.path().join("crates/grax/src/new.rs")).expect("rm");
+        repo.write("crates/grax/tests/scratch.rs", "fn s() {}\n");
+        assert!(
+            changed_lines(repo.path(), &base, &A5).is_ok(),
+            "outside src/ is not checked"
+        );
+        assert!(changed_lines(repo.path(), "no-such-base", &A5).is_err());
+    }
+}

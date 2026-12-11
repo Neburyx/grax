@@ -1,0 +1,7 @@
+dev proptest
+dev syn
+normal base64
+normal grax-core
+normal prost
+normal serde
+normal serde_json

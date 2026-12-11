@@ -1,0 +1,2 @@
+any-normal grax-storage
+windows-normal grax-storage

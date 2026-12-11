@@ -328,6 +328,270 @@ pub fn cargo_stdout(args: &[&str]) -> Result<String, Violation> {
         .map_err(|_| Violation(format!("`cargo {}` printed non-UTF-8", args.join(" "))))
 }
 
+/// The arguments every rooted `cargo tree` query shares.
+pub const TREE_PREFIX_ARGS: [&str; 6] =
+    ["tree", "--locked", "--prefix", "depth", "--color", "never"];
+
+/// One `cargo tree` query over a single root, identified by a stable label (several queries may
+/// share a label when their facts mean the same thing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootedQuery {
+    pub label: &'static str,
+    pub root: &'static str,
+    /// Whether only the root's direct (depth-1) neighbours are read; otherwise every package below
+    /// the root is.
+    pub direct: bool,
+    /// The arguments after [`TREE_PREFIX_ARGS`].
+    pub args: &'static [&'static str],
+}
+
+impl RootedQuery {
+    pub fn command_args(&self) -> Vec<&'static str> {
+        TREE_PREFIX_ARGS.iter().chain(self.args).copied().collect()
+    }
+}
+
+pub const SHIM: &str = "fence-windows";
+pub const WINDOWS_TRIPLE: &str = "x86_64-pc-windows-msvc";
+/// Non-Windows triples the shim edge must be absent from: the Linux and macOS hosts.
+pub const NON_WINDOWS_TRIPLES: [&str; 2] = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"];
+
+/// The inverse queries for the Windows shim: its direct dependents per target and edge kind.
+/// `any-normal` (`--target all`) sees an owner gated on any target; the per-triple queries prove the
+/// `grax-storage` edge exists on Windows and is absent elsewhere.
+#[rustfmt::skip]
+pub const SHIM_QUERIES: [RootedQuery; 5] = [
+    RootedQuery { label: "any-normal", root: SHIM, direct: true,
+        args: &["--workspace", "-e", "normal", "--target", "all", "-i", SHIM, "--depth", "1"] },
+    RootedQuery { label: "windows-normal", root: SHIM, direct: true,
+        args: &["--workspace", "-e", "normal", "--target", WINDOWS_TRIPLE, "-i", SHIM, "--depth", "1"] },
+    RootedQuery { label: "non-windows-normal", root: SHIM, direct: true,
+        args: &["--workspace", "-e", "normal", "--target", NON_WINDOWS_TRIPLES[0], "-i", SHIM, "--depth", "1"] },
+    RootedQuery { label: "non-windows-normal", root: SHIM, direct: true,
+        args: &["--workspace", "-e", "normal", "--target", NON_WINDOWS_TRIPLES[1], "-i", SHIM, "--depth", "1"] },
+    RootedQuery { label: "build-dev", root: SHIM, direct: true,
+        args: &["--workspace", "-e", "build,dev", "--target", "all", "-i", SHIM, "--depth", "1"] },
+];
+
+/// Packages the CLI's shipping tree must never reach: the server, its async runtime and its
+/// HTTP/gRPC stack. Reconstructed (no surviving source enumerates the historical list); matched by
+/// exact package name.
+pub const CLI_DENYLIST: [&str; 8] = [
+    "grax-server",
+    "tokio",
+    "tokio-stream",
+    "tonic",
+    "tonic-prost",
+    "axum",
+    "hyper",
+    "hyper-util",
+];
+
+pub const CLI_QUERY: RootedQuery = RootedQuery {
+    label: "reach",
+    root: "grax-cli",
+    direct: false,
+    args: &["-p", "grax-cli", "-e", "normal", "--target", "all"],
+};
+
+/// `grax-wire`'s exact direct normal dependency set (`crates/grax-wire/tests/leaf.rs` `NORMAL`).
+pub const WIRE_LEAF_NORMAL: [&str; 5] = ["base64", "grax-core", "prost", "serde", "serde_json"];
+
+/// Crates `grax-wire` must not depend on directly, in any edge kind (`leaf.rs` `FORBIDDEN`).
+pub const WIRE_FORBIDDEN: [&str; 10] = [
+    "grax-query",
+    "grax",
+    "grax-server",
+    "grax-storage",
+    "grax-traverse",
+    "grax-index",
+    "tokio",
+    "tonic",
+    "thiserror",
+    concat!("re", "db"),
+];
+
+#[rustfmt::skip]
+pub const WIRE_QUERIES: [RootedQuery; 3] = [
+    RootedQuery { label: "normal", root: "grax-wire", direct: true,
+        args: &["-p", "grax-wire", "-e", "normal", "--target", "all", "--depth", "1"] },
+    RootedQuery { label: "build", root: "grax-wire", direct: true,
+        args: &["-p", "grax-wire", "-e", "build", "--target", "all", "--depth", "1"] },
+    RootedQuery { label: "dev", root: "grax-wire", direct: true,
+        args: &["-p", "grax-wire", "-e", "dev", "--target", "all", "--depth", "1"] },
+];
+
+/// The package names below a query's single expected root. A tree with no root, another root or
+/// several roots is incomplete evidence; a lone root line is an empty set.
+pub fn names_below_root(
+    nodes: &[TreeNode],
+    query: &RootedQuery,
+) -> Result<BTreeSet<String>, Violation> {
+    let roots: Vec<&str> = nodes
+        .iter()
+        .filter(|node| node.depth == 0)
+        .map(|node| node.name.as_str())
+        .collect();
+    if roots != [query.root] {
+        return Err(Violation(format!(
+            "incomplete graph evidence: `{}` query expected the single root `{}`, found {roots:?}",
+            query.label, query.root
+        )));
+    }
+    Ok(nodes
+        .iter()
+        .filter(|node| node.depth == 1 || (!query.direct && node.depth > 1))
+        .map(|node| node.name.clone())
+        .collect())
+}
+
+/// A rule's projection: sorted `<label> <name>` facts, the committed fixture form.
+pub type Facts = BTreeSet<(String, String)>;
+
+pub fn render_facts(facts: &Facts) -> String {
+    facts
+        .iter()
+        .map(|(label, name)| format!("{label} {name}\n"))
+        .collect()
+}
+
+pub fn parse_facts(text: &str) -> Result<Facts, Violation> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.split_once(' ')
+                .filter(|(label, name)| {
+                    !label.is_empty() && !name.is_empty() && !name.contains(' ')
+                })
+                .map(|(label, name)| (label.to_owned(), name.to_owned()))
+                .ok_or_else(|| Violation(format!("malformed projection line `{line}`")))
+        })
+        .collect()
+}
+
+fn names_with_label<'a>(facts: &'a Facts, label: &'a str) -> impl Iterator<Item = &'a str> {
+    facts
+        .iter()
+        .filter(move |(l, _)| l == label)
+        .map(|(_, name)| name.as_str())
+}
+
+/// Facts for one query, keeping only the names `keep` accepts.
+pub fn query_facts(
+    nodes: &[TreeNode],
+    query: &RootedQuery,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Facts, Violation> {
+    Ok(names_below_root(nodes, query)?
+        .into_iter()
+        .filter(|name| keep(name))
+        .map(|name| (query.label.to_owned(), name))
+        .collect())
+}
+
+/// `fence-windows` is a normal dependency of `grax-storage` alone, and only on Windows.
+pub fn check_shim_edge(facts: &Facts) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    if !names_with_label(facts, "windows-normal").any(|name| name == "grax-storage") {
+        violations.push(Violation(format!(
+            "{SHIM} is not a normal dependency of grax-storage on {WINDOWS_TRIPLE}"
+        )));
+    }
+    let others: BTreeSet<&str> = names_with_label(facts, "any-normal")
+        .chain(names_with_label(facts, "windows-normal"))
+        .filter(|name| *name != "grax-storage")
+        .collect();
+    for name in others {
+        violations.push(Violation(format!(
+            "{SHIM} has a second normal owner {name}"
+        )));
+    }
+    for name in names_with_label(facts, "non-windows-normal") {
+        violations.push(Violation(format!(
+            "normal edge {name} -> {SHIM} is not scoped to Windows"
+        )));
+    }
+    for name in names_with_label(facts, "build-dev") {
+        violations.push(Violation(format!("build/dev edge {name} -> {SHIM}")));
+    }
+    violations
+}
+
+/// The CLI projection keeps workspace packages and denylisted names, nothing else.
+pub fn cli_relevant(name: &str) -> bool {
+    layer_of().contains_key(name)
+        || NON_SHIPPING_PACKAGES.contains(&name)
+        || CLI_DENYLIST.contains(&name)
+}
+
+/// The CLI's normal tree reaches no denylisted package.
+pub fn check_cli_denylist(facts: &Facts) -> Vec<Violation> {
+    names_with_label(facts, CLI_QUERY.label)
+        .filter(|name| CLI_DENYLIST.contains(name))
+        .map(|name| {
+            Violation(format!(
+                "grax-cli's normal tree reaches denylisted package {name}"
+            ))
+        })
+        .collect()
+}
+
+/// `grax-wire` stays a leaf: exactly its pinned direct normal set, and no forbidden direct
+/// dependency of any kind.
+pub fn check_wire_leaf(facts: &Facts) -> Vec<Violation> {
+    let normal: BTreeSet<&str> = names_with_label(facts, "normal").collect();
+    let expected: BTreeSet<&str> = WIRE_LEAF_NORMAL.into_iter().collect();
+    let mut violations: Vec<Violation> =
+        normal
+            .difference(&expected)
+            .map(|name| {
+                Violation(format!(
+                    "grax-wire has an unexpected normal dependency {name}"
+                ))
+            })
+            .chain(expected.difference(&normal).map(|name| {
+                Violation(format!("grax-wire is missing its normal dependency {name}"))
+            }))
+            .collect();
+    for (kind, name) in facts {
+        if WIRE_FORBIDDEN.contains(&name.as_str()) {
+            violations.push(Violation(format!(
+                "grax-wire has a forbidden {kind} dependency {name}"
+            )));
+        }
+    }
+    violations
+}
+
+/// A facts-based rule: its queries, the projection filter, and the check over the projection.
+type FactsRule = (
+    &'static [RootedQuery],
+    fn(&str) -> bool,
+    fn(&Facts) -> Vec<Violation>,
+);
+
+fn live_facts(
+    queries: &[RootedQuery],
+    keep: impl Fn(&str) -> bool,
+) -> Result<Facts, Vec<Violation>> {
+    let mut facts = Facts::new();
+    let mut errors = Vec::new();
+    for query in queries {
+        let result = cargo_stdout(&query.command_args())
+            .and_then(|text| parse_depth_tree(&text))
+            .and_then(|nodes| query_facts(&nodes, query, &keep));
+        match result {
+            Ok(found) => facts.extend(found),
+            Err(error) => errors.push(error),
+        }
+    }
+    if errors.is_empty() {
+        Ok(facts)
+    } else {
+        Err(errors)
+    }
+}
+
 fn evaluate() -> Vec<Violation> {
     let mut violations = match std::fs::read_to_string(workspace_root().join(INVENTORY_PATH)) {
         Ok(source) => check_inventory_mirror(&source),
@@ -340,6 +604,21 @@ fn evaluate() -> Vec<Violation> {
             violations.extend(check_non_shipping_boundary(&graph));
         }
         Err(violation) => violations.push(violation),
+    }
+    let rules: [FactsRule; 3] = [
+        (&SHIM_QUERIES, |_| true, check_shim_edge),
+        (
+            std::slice::from_ref(&CLI_QUERY),
+            cli_relevant,
+            check_cli_denylist,
+        ),
+        (&WIRE_QUERIES, |_| true, check_wire_leaf),
+    ];
+    for (queries, keep, check) in rules {
+        match live_facts(queries, keep) {
+            Ok(facts) => violations.extend(check(&facts)),
+            Err(errors) => violations.extend(errors),
+        }
     }
     violations
 }
@@ -553,5 +832,247 @@ mod tests {
         let graph = with_edge("grax-testkit", "grax-server");
         assert_eq!(check_non_shipping_boundary(&graph), Vec::new());
         assert_eq!(check_layer_direction(&graph), Vec::new());
+    }
+
+    const SHIM_BASE: &str = include_str!("feature_policy/fixtures/fence-windows.txt");
+    const CLI_BASE: &str = include_str!("feature_policy/fixtures/cli-reach.txt");
+    const WIRE_BASE: &str = include_str!("feature_policy/fixtures/wire-direct.txt");
+
+    fn facts(text: &str) -> Facts {
+        let facts = parse_facts(text).expect("committed base parses");
+        assert_eq!(render_facts(&facts), text, "the base is in canonical form");
+        facts
+    }
+
+    fn with_fact(text: &str, label: &str, name: &str) -> Facts {
+        let mut facts = facts(text);
+        facts.insert((label.to_owned(), name.to_owned()));
+        facts
+    }
+
+    #[test]
+    fn committed_fence_windows_base_passes() {
+        assert_eq!(check_shim_edge(&facts(SHIM_BASE)), Vec::new());
+    }
+
+    #[test]
+    fn missing_windows_edge_is_rejected() {
+        assert_eq!(
+            check_shim_edge(&Facts::new()),
+            vec![Violation(
+                "fence-windows is not a normal dependency of grax-storage on x86_64-pc-windows-msvc"
+                    .to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn unconditional_edge_is_rejected() {
+        assert_eq!(
+            check_shim_edge(&with_fact(SHIM_BASE, "non-windows-normal", "grax-storage")),
+            vec![Violation(
+                "normal edge grax-storage -> fence-windows is not scoped to Windows".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn second_owner_is_rejected() {
+        assert_eq!(
+            check_shim_edge(&with_fact(SHIM_BASE, "windows-normal", "grax-index")),
+            vec![Violation(
+                "fence-windows has a second normal owner grax-index".to_owned()
+            )]
+        );
+    }
+
+    fn shim_query(label: &str) -> RootedQuery {
+        *SHIM_QUERIES
+            .iter()
+            .find(|query| query.label == label)
+            .expect("labelled shim query")
+    }
+
+    #[test]
+    fn second_owner_on_another_target_is_rejected() {
+        assert_eq!(
+            check_shim_edge(&with_fact(SHIM_BASE, "any-normal", "grax-index")),
+            vec![Violation(
+                "fence-windows has a second normal owner grax-index".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn rooted_queries_pin_their_targets_kinds_and_depth() {
+        let joined = |query: &RootedQuery| query.command_args().join(" ");
+        let shim: Vec<String> = SHIM_QUERIES.iter().map(joined).collect();
+        assert_eq!(
+            shim,
+            [
+                ("normal", "all"),
+                ("normal", "x86_64-pc-windows-msvc"),
+                ("normal", "x86_64-unknown-linux-gnu"),
+                ("normal", "aarch64-apple-darwin"),
+                ("build,dev", "all"),
+            ]
+            .map(|(kind, target)| format!(
+                "tree --locked --prefix depth --color never --workspace -e {kind} --target {target} -i fence-windows --depth 1"
+            ))
+        );
+        assert_eq!(
+            joined(&CLI_QUERY),
+            "tree --locked --prefix depth --color never -p grax-cli -e normal --target all"
+        );
+        for (query, kind) in WIRE_QUERIES.iter().zip(["normal", "build", "dev"]) {
+            assert_eq!(
+                joined(query),
+                format!("tree --locked --prefix depth --color never -p grax-wire -e {kind} --target all --depth 1")
+            );
+        }
+    }
+
+    #[test]
+    fn build_or_dev_edge_to_the_shim_is_rejected() {
+        assert_eq!(
+            check_shim_edge(&with_fact(SHIM_BASE, "build-dev", "grax-testkit")),
+            vec![Violation(
+                "build/dev edge grax-testkit -> fence-windows".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn bare_inverse_root_means_no_dependents() {
+        let nodes =
+            parse_depth_tree("0fence-windows v0.1.0 (/w/crates/fence-windows)\n").expect("parses");
+        assert_eq!(
+            names_below_root(&nodes, &shim_query("non-windows-normal")),
+            Ok(BTreeSet::new())
+        );
+    }
+
+    #[test]
+    fn wrong_or_missing_root_is_incomplete_evidence() {
+        let other = parse_depth_tree("0grax-storage v0.1.0\n1grax-core v0.1.0\n").expect("parses");
+        let doubled =
+            parse_depth_tree("0fence-windows v0.1.0\n\n0fence-windows v0.1.0\n").expect("parses");
+        for nodes in [other, doubled] {
+            let error =
+                names_below_root(&nodes, &shim_query("windows-normal")).expect_err("rejected");
+            assert!(error
+                .0
+                .starts_with("incomplete graph evidence: `windows-normal` query"));
+        }
+    }
+
+    #[test]
+    fn committed_cli_base_passes() {
+        assert_eq!(check_cli_denylist(&facts(CLI_BASE)), Vec::new());
+    }
+
+    #[test]
+    fn planted_transitive_denylisted_package_is_rejected() {
+        let raw =
+            "0grax-cli v0.1.0 (/w)\n1grax v0.1.0 (/w)\n2grax-query v0.1.0 (/w)\n3tokio v1.0.0\n";
+        let nodes = parse_depth_tree(raw).expect("parses");
+        let facts = query_facts(&nodes, &CLI_QUERY, cli_relevant).expect("rooted");
+        assert_eq!(
+            check_cli_denylist(&facts),
+            vec![Violation(
+                "grax-cli's normal tree reaches denylisted package tokio".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn denylist_matching_is_exact() {
+        let raw = "0grax-cli v0.1.0 (/w)\n1tokio-util v0.7.0\n1hyper-rustls v0.27.0\n";
+        let nodes = parse_depth_tree(raw).expect("parses");
+        let facts = query_facts(&nodes, &CLI_QUERY, cli_relevant).expect("rooted");
+        assert_eq!(facts, Facts::new());
+        assert_eq!(check_cli_denylist(&facts), Vec::new());
+    }
+
+    #[test]
+    fn cli_projection_drops_unrelated_third_party_packages() {
+        let raw = "0grax-cli v0.1.0 (/w)\n1grax v0.1.0 (/w)\n2serde v1.0.0\n1rustyline v17.0.0\n";
+        let nodes = parse_depth_tree(raw).expect("parses");
+        let facts = query_facts(&nodes, &CLI_QUERY, cli_relevant).expect("rooted");
+        assert_eq!(render_facts(&facts), "reach grax\n");
+    }
+
+    #[test]
+    fn committed_wire_base_passes() {
+        assert_eq!(check_wire_leaf(&facts(WIRE_BASE)), Vec::new());
+    }
+
+    #[test]
+    fn extra_normal_dependency_is_rejected() {
+        assert_eq!(
+            check_wire_leaf(&with_fact(WIRE_BASE, "normal", "bytes")),
+            vec![Violation(
+                "grax-wire has an unexpected normal dependency bytes".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn missing_normal_dependency_is_rejected() {
+        let mut facts = facts(WIRE_BASE);
+        facts.remove(&("normal".to_owned(), "prost".to_owned()));
+        assert_eq!(
+            check_wire_leaf(&facts),
+            vec![Violation(
+                "grax-wire is missing its normal dependency prost".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn forbidden_dev_dependency_is_rejected() {
+        assert_eq!(
+            check_wire_leaf(&with_fact(WIRE_BASE, "dev", "grax-storage")),
+            vec![Violation(
+                "grax-wire has a forbidden dev dependency grax-storage".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn forbidden_list_matches_leaf_rs() {
+        let source =
+            std::fs::read_to_string(workspace_root().join("crates/grax-wire/tests/leaf.rs"))
+                .expect("leaf.rs readable");
+        let start = source.find("const FORBIDDEN").expect("FORBIDDEN declared");
+        let body = &source[start..];
+        let body = &body[body.find("= [").expect("initializer") + 3..body.find("];").expect("end")];
+        let names: Vec<String> = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let line = line.strip_suffix(',').expect("one entry per line");
+                match line
+                    .strip_prefix("concat!(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                {
+                    Some(parts) => parts
+                        .split(',')
+                        .map(|part| part.trim().trim_matches('"'))
+                        .collect(),
+                    None => line.trim_matches('"').to_owned(),
+                }
+            })
+            .collect();
+        assert_eq!(names, WIRE_FORBIDDEN.map(str::to_owned).to_vec());
+        let normal_start = source.find("const NORMAL").expect("NORMAL declared");
+        let normal_line = source[normal_start..].lines().next().expect("one line");
+        let normal: Vec<&str> = normal_line[normal_line.find("= [").expect("initializer") + 3..]
+            .trim_end_matches("];")
+            .split(',')
+            .map(|name| name.trim().trim_matches('"'))
+            .collect();
+        assert_eq!(normal, WIRE_LEAF_NORMAL.to_vec());
     }
 }

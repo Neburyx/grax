@@ -10168,9 +10168,10 @@ fn slice8_engine_identity_hits<'a>(
 }
 
 /// Phase R Slice 8k-C1: the compatibility removal trigger, checked against the real workspace
-/// version by equality rather than semver ordering. While the version is `0.0.0` nothing has been
-/// released; a moved version must be recorded as the first release, and a version past it requires
-/// every governed compatibility set to be empty.
+/// version by equality rather than semver ordering. While the version is `0.1.0` -- the owner's
+/// deliberate unreleased version (M9, 2026-12-11) -- nothing has been released; a moved version
+/// must be recorded as the first release, and a version past it requires every governed
+/// compatibility set to be empty. The decision is [`slice8_compat_trigger_decision`].
 fn assert_slice8_compat_removal_trigger() {
     let version = env!("CARGO_PKG_VERSION");
     let governed = [
@@ -10181,16 +10182,31 @@ fn assert_slice8_compat_removal_trigger() {
     ]
     .iter()
     .sum::<usize>();
-    match SLICE8_COMPAT_FIRST_RELEASE {
-        None => assert_eq!(
-            version, "0.0.0",
-            "a released version exists: record it as SLICE8_COMPAT_FIRST_RELEASE"
-        ),
-        Some(first_release) => assert!(
-            version == first_release || governed == 0,
-            "version {version} differs from the recorded first release {first_release}: remove the complete \
-             governed compatibility inventory"
-        ),
+    if let Err(message) =
+        slice8_compat_trigger_decision(version, SLICE8_COMPAT_FIRST_RELEASE, governed)
+    {
+        panic!("{message}");
+    }
+}
+
+/// M9-7: the removal trigger's pure decision. With no recorded first release, only the unreleased
+/// version `0.1.0` passes; with one recorded, the version must equal it unless every governed
+/// compatibility set is already empty.
+fn slice8_compat_trigger_decision(
+    version: &str,
+    first_release: Option<&str>,
+    governed: usize,
+) -> Result<(), String> {
+    match first_release {
+        None if version == "0.1.0" => Ok(()),
+        None => Err(format!(
+            "a released version exists: record it as SLICE8_COMPAT_FIRST_RELEASE (version {version})"
+        )),
+        Some(first_release) if version == first_release || governed == 0 => Ok(()),
+        Some(first_release) => Err(format!(
+            "version {version} differs from the recorded first release {first_release}: remove the \
+             complete governed compatibility inventory"
+        )),
     }
 }
 
@@ -11186,16 +11202,33 @@ fn assert_slice8k_terminal_closure(tracked: &[(String, String)]) {
             "    ]",
             "    .iter()",
             "    .sum::<usize>();",
-            "    match SLICE8_COMPAT_FIRST_RELEASE {",
-            "        None => assert_eq!(",
-            "            version, \"0.0.0\",",
-            "            \"a released version exists: record it as SLICE8_COMPAT_FIRST_RELEASE\"",
-            "        ),",
-            "        Some(first_release) => assert!(",
-            "            version == first_release || governed == 0,",
-            "            \"version {version} differs from the recorded first release {first_release}: remove the complete \\",
-            "             governed compatibility inventory\"",
-            "        ),",
+            "    if let Err(message) =",
+            "        slice8_compat_trigger_decision(version, SLICE8_COMPAT_FIRST_RELEASE, governed)",
+            "    {",
+            "        panic!(\"{message}\");",
+            "    }",
+            "}",
+        ],
+    );
+    assert_block(
+        SLICE8_NAMING_CHECKER_PATH,
+        checker,
+        &[
+            "fn slice8_compat_trigger_decision(",
+            "    version: &str,",
+            "    first_release: Option<&str>,",
+            "    governed: usize,",
+            ") -> Result<(), String> {",
+            "    match first_release {",
+            "        None if version == \"0.1.0\" => Ok(()),",
+            "        None => Err(format!(",
+            "            \"a released version exists: record it as SLICE8_COMPAT_FIRST_RELEASE (version {version})\"",
+            "        )),",
+            "        Some(first_release) if version == first_release || governed == 0 => Ok(()),",
+            "        Some(first_release) => Err(format!(",
+            "            \"version {version} differs from the recorded first release {first_release}: remove the \\",
+            "             complete governed compatibility inventory\"",
+            "        )),",
             "    }",
             "}",
         ],
@@ -11296,6 +11329,33 @@ fn readme_engine_occurrences_classify_by_exact_line_only() {
         .filter(|line| line.to_ascii_lowercase().contains(spelling))
         .collect::<Vec<_>>();
     assert_eq!(live, README_SELECTED_ENGINE_LINES);
+}
+
+/// M9-7: the removal trigger's decision over the branches the live tree cannot reach -- a moved
+/// version with no recorded release, and a version past a recorded release with governed sets left.
+#[test]
+fn slice8_compat_trigger_decision_rejects_each_unreached_branch() {
+    assert_eq!(slice8_compat_trigger_decision("0.1.0", None, 13), Ok(()));
+    for moved in ["0.0.0", "0.1.1", "0.2.0", "1.0.0"] {
+        let error = slice8_compat_trigger_decision(moved, None, 13).unwrap_err();
+        assert!(
+            error.contains("record it as SLICE8_COMPAT_FIRST_RELEASE"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        slice8_compat_trigger_decision("0.1.0", Some("0.1.0"), 13),
+        Ok(())
+    );
+    let error = slice8_compat_trigger_decision("0.2.0", Some("0.1.0"), 1).unwrap_err();
+    assert!(
+        error.contains("differs from the recorded first release"),
+        "{error}"
+    );
+    assert_eq!(
+        slice8_compat_trigger_decision("0.2.0", Some("0.1.0"), 0),
+        Ok(())
+    );
 }
 
 /// Phase R Slice 8a: the owning catalog rename and initial cumulative residual-name inventory are
@@ -13309,6 +13369,11 @@ const PRODUCT_LAYER_ORDER: [&[&str]; 7] = [
     &["grax-server", "grax-cli"],
 ];
 
+/// M9-8: the Windows platform shim, a one-member classification outside both the layer order and
+/// the non-shipping roots. It mirrors `xtask::feature_policy::SHIM`, and its boundary is pinned by
+/// `windows_platform_shim_boundary_is_pinned`; the owner excluded its restoration.
+const WINDOWS_PLATFORM_SHIM: &str = "fence-windows";
+
 /// Recognized non-shipping tooling/test/benchmark roots, outside the layer order entirely.
 const NON_SHIPPING_PACKAGES: [&str; 3] = ["grax-testkit", "xtask", "graxbench"];
 
@@ -13570,9 +13635,9 @@ fn is_product_target_kind(kind: &str) -> bool {
 
 /// The complete workspace membership (Phase R Slice 5 sub-slice 5g Story 1, AC2) must equal exactly
 /// the 10 product packages (across `PRODUCT_LAYER_ORDER`'s 7 layers) plus the 3 recognized
-/// non-shipping roots -- an added, removed, or renamed workspace member fails until this
-/// classification is reviewed and updated, rather than silently becoming (or ceasing to be) an
-/// audited product package.
+/// non-shipping roots and the Windows platform shim (M9-8) -- an added, removed, or renamed
+/// workspace member fails until this classification is reviewed and updated, rather than silently
+/// becoming (or ceasing to be) an audited product package.
 #[test]
 fn workspace_membership_matches_the_closed_product_and_nonshipping_classification() {
     let packages = cargo_metadata_packages();
@@ -13589,12 +13654,98 @@ fn workspace_membership_matches_the_closed_product_and_nonshipping_classificatio
     let mut expected: std::collections::BTreeSet<String> =
         product_packages().into_iter().map(str::to_owned).collect();
     expected.extend(NON_SHIPPING_PACKAGES.iter().map(|s| s.to_string()));
+    expected.insert(WINDOWS_PLATFORM_SHIM.to_owned());
 
     assert_eq!(
         actual, expected,
         "workspace membership diverged from the closed product/nonshipping classification -- an \
-         added, removed, or renamed crate must be reviewed and reflected in PRODUCT_LAYER_ORDER or \
-         NON_SHIPPING_PACKAGES before this audit can proceed"
+         added, removed, or renamed crate must be reviewed and reflected in PRODUCT_LAYER_ORDER, \
+         NON_SHIPPING_PACKAGES or WINDOWS_PLATFORM_SHIM before this audit can proceed"
+    );
+}
+
+/// M9-8: the Windows platform shim's boundary. Its only inbound workspace edge is `grax-storage`'s
+/// normal dependency under `cfg(windows)`, it has no workspace dependencies of its own, it stays a
+/// single-`lib` placeholder, and its name equals xtask feature-policy's `SHIM` (read as text).
+#[test]
+fn windows_platform_shim_boundary_is_pinned() {
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap();
+    let policy = std::fs::read_to_string(workspace.join("xtask/src/feature_policy.rs")).unwrap();
+    let shim_line = format!("pub const SHIM: &str = \"{WINDOWS_PLATFORM_SHIM}\";");
+    assert_eq!(
+        policy
+            .lines()
+            .filter(|line| line.trim() == shim_line)
+            .count(),
+        1,
+        "xtask feature-policy's SHIM must name the same Windows platform shim"
+    );
+
+    let packages = cargo_metadata_packages();
+    let members: std::collections::BTreeSet<&str> = packages
+        .iter()
+        .map(|p| p["name"].as_str().expect("package.name must be a string"))
+        .collect();
+    let shim = packages
+        .iter()
+        .find(|p| p["name"] == WINDOWS_PLATFORM_SHIM)
+        .expect("`cargo metadata` must report the Windows platform shim");
+    let targets: Vec<(&str, Vec<&str>)> = shim["targets"]
+        .as_array()
+        .expect("package.targets must be an array")
+        .iter()
+        .map(|target| {
+            let kinds = target["kind"]
+                .as_array()
+                .expect("target.kind must be an array")
+                .iter()
+                .map(|kind| kind.as_str().expect("target kind must be a string"))
+                .collect();
+            (
+                target["name"]
+                    .as_str()
+                    .expect("target.name must be a string"),
+                kinds,
+            )
+        })
+        .collect();
+    assert_eq!(targets, [("fence_windows", vec!["lib"])]);
+    let own_workspace_deps: Vec<&str> = shim["dependencies"]
+        .as_array()
+        .expect("package.dependencies must be an array")
+        .iter()
+        .filter_map(|dep| dep["name"].as_str())
+        .filter(|name| members.contains(name))
+        .collect();
+    assert!(own_workspace_deps.is_empty(), "{own_workspace_deps:?}");
+
+    let mut inbound = Vec::new();
+    for package in &packages {
+        for dep in package["dependencies"]
+            .as_array()
+            .expect("package.dependencies must be an array")
+        {
+            if dep["name"] == WINDOWS_PLATFORM_SHIM {
+                inbound.push((
+                    package["name"].as_str().unwrap_or_default().to_owned(),
+                    dep["kind"].clone(),
+                    dep["target"].clone(),
+                    dep["optional"].clone(),
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        inbound,
+        [(
+            "grax-storage".to_owned(),
+            serde_json::Value::Null,
+            serde_json::Value::from("cfg(windows)"),
+            serde_json::Value::from(false),
+        )]
     );
 }
 

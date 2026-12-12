@@ -4,6 +4,8 @@
 //! no form can run a different check. Anything else is a usage error that runs nothing.
 
 pub mod census;
+pub mod inverse;
+pub mod runtime;
 pub mod targets;
 
 use std::ffi::OsString;
@@ -14,6 +16,7 @@ use std::process::Command;
 use crate::coverage_qualifier::provenance::GIT_LOCATION_ENV;
 use crate::feature_policy::workspace_root;
 use crate::wire_contract::CORPUS_DIR;
+use runtime::RuntimeLeg;
 use targets::{Leg, Selection};
 
 pub const USAGE: &str = "usage: cargo xtask gate [0c|6|all]";
@@ -57,6 +60,12 @@ pub enum Action {
     Targets,
     /// One warnings-denied Clippy leg over the validated selection.
     Clippy(Leg),
+    /// One nextest leg, with the exclusions it owns.
+    Runtime(RuntimeLeg),
+    /// Each testkit runtime exclusion runs and fails for its recorded cause.
+    InverseTestkit,
+    /// Every V8 baseline test runs and fails.
+    InverseQuery,
     FeaturePolicy,
     WireContract,
     /// The committed wire corpus has no tracked, untracked or ignored change.
@@ -109,6 +118,26 @@ pub fn stages() -> Vec<Stage> {
             name: "wire-corpus-clean",
             action: Action::WireCorpusClean,
         },
+        Stage {
+            name: "runtime-workspace",
+            action: Action::Runtime(RuntimeLeg::Workspace),
+        },
+        Stage {
+            name: "runtime-bench",
+            action: Action::Runtime(RuntimeLeg::Bench),
+        },
+        Stage {
+            name: "runtime-query",
+            action: Action::Runtime(RuntimeLeg::Query),
+        },
+        Stage {
+            name: "inverse-testkit",
+            action: Action::InverseTestkit,
+        },
+        Stage {
+            name: "inverse-query",
+            action: Action::InverseQuery,
+        },
     ]
 }
 
@@ -150,7 +179,13 @@ pub fn execute(
 }
 
 /// The variables every child, including those of the in-process stages, must see.
-pub const CHILD_ENV: [(&str, &str); 2] = [("INSTA_UPDATE", "no"), ("LC_ALL", "C")];
+/// insta honors either force variable over `INSTA_UPDATE=no`, so both are pinned off.
+pub const CHILD_ENV: [(&str, &str); 4] = [
+    ("INSTA_UPDATE", "no"),
+    ("INSTA_FORCE_UPDATE", "0"),
+    ("INSTA_FORCE_UPDATE_SNAPSHOTS", "0"),
+    ("LC_ALL", "C"),
+];
 
 fn command(program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
     let mut command = Command::new(program);
@@ -159,10 +194,78 @@ fn command(program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
 }
 
 fn cargo() -> Command {
-    command(
+    let mut cargo = command(
         std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
         &workspace_root(),
-    )
+    );
+    // `TRYBUILD=overwrite` would bless drifted UI fixtures into the tree instead of failing.
+    cargo.env_remove("TRYBUILD");
+    cargo
+}
+
+/// Runs `$CARGO <args>` with its output captured; returns its exit code and stdout then stderr.
+fn captured(args: &[String]) -> Result<(Option<i32>, String), String> {
+    let mut cargo = cargo();
+    cargo.args(args).stdin(std::process::Stdio::null());
+    let output = cargo
+        .output()
+        .map_err(|error| format!("cannot run `cargo {}`: {error}", args.join(" ")))?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok((output.status.code(), text))
+}
+
+/// Runs one inverse check; on failure the captured output is shown before the reason.
+fn inverse_check(
+    args: &[String],
+    check: impl FnOnce(Option<i32>, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let (code, output) = captured(args)?;
+    check(code, &output).inspect_err(|_| eprint!("{output}"))
+}
+
+fn inverse_testkit() -> Result<(), String> {
+    for exclusion in &runtime::TESTKIT {
+        inverse_check(&inverse::testkit_args(exclusion), |code, output| {
+            inverse::check_testkit(exclusion, code, output)
+        })?;
+        println!(
+            "gate: inverse: {} {} fails ({})",
+            exclusion.binary, exclusion.test, exclusion.reason
+        );
+    }
+    Ok(())
+}
+
+fn inverse_query() -> Result<(), String> {
+    let selection = selection()?;
+    let v8 = runtime::read_v8(&workspace_root())?;
+    inverse_check(&inverse::v8_args(&selection, &v8), |code, output| {
+        inverse::check_v8(&v8, code, output)
+    })?;
+    println!(
+        "gate: inverse: all {} V8 baseline tests fail",
+        runtime::V8_COUNT
+    );
+    Ok(())
+}
+
+fn runtime_leg(leg: RuntimeLeg) -> bool {
+    let prepared = selection().and_then(|selection| {
+        let v8 = match leg {
+            RuntimeLeg::Query => runtime::read_v8(&workspace_root())?,
+            RuntimeLeg::Workspace | RuntimeLeg::Bench => String::new(),
+        };
+        Ok(runtime::nextest_args(leg, &selection, &v8))
+    });
+    match prepared {
+        Ok(args) => {
+            let mut cargo = cargo();
+            cargo.args(&args);
+            succeeds(cargo, &format!("cargo {}", args.join(" ")))
+        }
+        Err(error) => reported(Err(error)),
+    }
 }
 
 /// Runs `command` to completion with inherited output; a spawn failure is reported and fails.
@@ -296,6 +399,9 @@ impl Runner for SystemRunner {
             Action::FeaturePolicy => crate::feature_policy::run(),
             Action::WireContract => crate::wire_contract::run(),
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
+            Action::Runtime(leg) => runtime_leg(*leg),
+            Action::InverseTestkit => reported(inverse_testkit()),
+            Action::InverseQuery => reported(inverse_query()),
         }
     }
 }
@@ -416,7 +522,12 @@ mod tests {
                 "clippy-bench-unit",
                 "feature-policy",
                 "wire-contract",
-                "wire-corpus-clean"
+                "wire-corpus-clean",
+                "runtime-workspace",
+                "runtime-bench",
+                "runtime-query",
+                "inverse-testkit",
+                "inverse-query"
             ]
         );
         assert_eq!(stages()[0].action, Action::Census);
@@ -452,6 +563,27 @@ mod tests {
             corpus_is_clean(root, "fixtures"),
             Err("fixtures differs from HEAD".to_owned())
         );
+    }
+
+    #[test]
+    fn every_cargo_child_gets_the_snapshot_and_fixture_write_guards() {
+        let cargo = cargo();
+        let envs: Vec<_> = cargo.get_envs().collect();
+        for (key, value) in CHILD_ENV {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(key), Some(std::ffi::OsStr::new(value)))),
+                "{key}"
+            );
+        }
+        assert!(envs.contains(&(std::ffi::OsStr::new("TRYBUILD"), None)));
+        let pinned: Vec<_> = CHILD_ENV.iter().map(|(key, _)| *key).collect();
+        for key in [
+            "INSTA_UPDATE",
+            "INSTA_FORCE_UPDATE",
+            "INSTA_FORCE_UPDATE_SNAPSHOTS",
+        ] {
+            assert!(pinned.contains(&key), "{key}");
+        }
     }
 
     #[test]

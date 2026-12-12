@@ -393,3 +393,130 @@ fn perf_gate_r10_covers_pass_miss_missing_evidence_and_provenance_mismatch() {
         "perf-gate r10: provenance mismatch: imdb-load.json:memory.store_cache_mib ",
     );
 }
+
+/// A stand-in cargo that logs every invocation and fails, so a stage that runs fails and leaves a
+/// record. Returns the gate's exit code, stdout, stderr and the stand-in's invocation log.
+#[cfg(unix)]
+fn gate(args: &[&str]) -> (Option<i32>, String, String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "xtask-gate-stub-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("calls.log");
+    let stub = dir.join("cargo");
+    std::fs::write(
+        &stub,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("gate")
+        .args(args)
+        .env("CARGO", &stub)
+        .output()
+        .expect("run the xtask binary");
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        calls,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_rejects_every_form_outside_the_closed_set_before_running_anything() {
+    for args in [
+        &["6x"][..],
+        &["07"],
+        &["5"],
+        &["ALL"],
+        &[""],
+        &[" 6"],
+        &["0c", "extra"],
+        &["all", "all"],
+    ] {
+        let (code, stdout, stderr, calls) = gate(args);
+        assert_eq!(code, Some(2), "args {args:?}");
+        assert_eq!(calls, "", "nothing ran for {args:?}");
+        assert_eq!(stdout, "", "no heading for {args:?}");
+        assert_eq!(
+            stderr, "usage: cargo xtask gate [0c|6|all]\n",
+            "args {args:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn every_accepted_gate_form_reaches_the_same_live_recipe() {
+    let mut reports = Vec::new();
+    for (args, label) in [
+        (&[][..], "0c"),
+        (&["0c"], "0c"),
+        (&["6"], "6"),
+        (&["all"], "all"),
+    ] {
+        let (code, stdout, _, calls) = gate(args);
+        assert_eq!(code, Some(1), "args {args:?}: {stdout}");
+        // Exactly the first stage launched the stand-in.
+        assert_eq!(calls, "fmt --all --check\n", "args {args:?}");
+        let prefix = format!("gate {label}:");
+        assert!(stdout.starts_with(&format!("{prefix} ")), "{stdout}");
+        let summary: Vec<&str> = stdout
+            .lines()
+            .skip_while(|line| *line != format!("{prefix} summary"))
+            .collect();
+        assert_eq!(summary.last(), Some(&format!("{prefix} FAIL").as_str()));
+        // The first stage ran and failed under the stand-in cargo; nothing after it ran.
+        let statuses: Vec<&str> = summary[1..summary.len() - 1]
+            .iter()
+            .map(|line| line.rsplit(": ").next().unwrap())
+            .collect();
+        assert_eq!(statuses[0], "fail", "{stdout}");
+        assert!(
+            statuses[1..].iter().all(|status| *status == "not run"),
+            "{stdout}"
+        );
+        reports.push(stdout.replace(&prefix, "gate _:"));
+    }
+    assert!(reports.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+#[test]
+fn the_cargo_alias_is_locked_and_dispatches_to_the_gate() {
+    let config = std::fs::read_to_string(workspace_root().join(".cargo/config.toml")).unwrap();
+    assert!(
+        config
+            .lines()
+            .any(|line| line == r#"xtask = "run --locked --package xtask --""#),
+        "{config}"
+    );
+    // The literal alias: Cargo expands `xtask`, builds the binary locked and runs `gate 6x`.
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .args(["xtask", "gate", "6x"])
+        .current_dir(workspace_root())
+        .output()
+        .expect("run cargo");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).ends_with("usage: cargo xtask gate [0c|6|all]\n")
+    );
+}

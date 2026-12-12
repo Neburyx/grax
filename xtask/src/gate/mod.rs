@@ -3,6 +3,9 @@
 //! Every accepted form runs one recipe. The phase is only a label: [`stages`] takes no phase, so
 //! no form can run a different check. Anything else is a usage error that runs nothing.
 
+pub mod census;
+pub mod targets;
+
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
@@ -11,6 +14,7 @@ use std::process::Command;
 use crate::coverage_qualifier::provenance::GIT_LOCATION_ENV;
 use crate::feature_policy::workspace_root;
 use crate::wire_contract::CORPUS_DIR;
+use targets::{Leg, Selection};
 
 pub const USAGE: &str = "usage: cargo xtask gate [0c|6|all]";
 
@@ -45,8 +49,14 @@ pub fn parse(rest: &[OsString]) -> Option<Phase> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// The unfiltered all-targets check; its compile failures equal the census-blocked class.
+    Census,
     /// `$CARGO <args>` at the workspace root, output inherited.
     Cargo(Vec<&'static str>),
+    /// The exclusions match `cargo metadata` and every selection is nonempty.
+    Targets,
+    /// One warnings-denied Clippy leg over the validated selection.
+    Clippy(Leg),
     FeaturePolicy,
     WireContract,
     /// The committed wire corpus has no tracked, untracked or ignored change.
@@ -61,7 +71,15 @@ pub struct Stage {
 
 /// The recipe, in order.
 pub fn stages() -> Vec<Stage> {
+    let clippy = |name, leg| Stage {
+        name,
+        action: Action::Clippy(leg),
+    };
     vec![
+        Stage {
+            name: "census",
+            action: Action::Census,
+        },
         Stage {
             name: "fmt",
             action: Action::Cargo(vec!["fmt", "--all", "--check"]),
@@ -70,6 +88,15 @@ pub fn stages() -> Vec<Stage> {
             name: "build",
             action: Action::Cargo(vec!["build", "--locked", "--workspace"]),
         },
+        Stage {
+            name: "targets",
+            action: Action::Targets,
+        },
+        clippy("clippy-workspace", Leg::Workspace),
+        clippy("clippy-query", Leg::Query),
+        clippy("clippy-query-unit", Leg::QueryUnit),
+        clippy("clippy-bench", Leg::Bench),
+        clippy("clippy-bench-unit", Leg::BenchUnit),
         Stage {
             name: "feature-policy",
             action: Action::FeaturePolicy,
@@ -149,6 +176,59 @@ fn succeeds(mut command: Command, shown: &str) -> bool {
     }
 }
 
+/// Reads `cargo metadata --no-deps` and validates the exclusions against it.
+fn selection() -> Result<Selection, String> {
+    let mut metadata = cargo();
+    metadata.args(["metadata", "--locked", "--format-version", "1", "--no-deps"]);
+    let output = metadata
+        .output()
+        .map_err(|error| format!("cannot run `cargo metadata`: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`cargo metadata` failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("`cargo metadata` output does not parse: {error}"))?;
+    Selection::from_metadata(&value)
+}
+
+/// Runs the census check, capturing stderr, and compares it with the census-blocked class.
+fn census() -> Result<(), String> {
+    let mut check = cargo();
+    check
+        .args(census::ARGS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit());
+    let output = check
+        .output()
+        .map_err(|error| format!("cannot run `cargo check`: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match census::evaluate(output.status.code(), &stderr, &targets::census_blocked()) {
+        Ok(keys) => {
+            for (package, name) in keys {
+                println!("gate: census: {package} test {name} does not compile (census-blocked)");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            eprint!("{stderr}");
+            Err(error)
+        }
+    }
+}
+
+fn reported(result: Result<(), String>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("gate: {error}");
+            false
+        }
+    }
+}
+
 /// `dir` (relative to `root`) equals `HEAD` and has no untracked or ignored file. Untracked files
 /// are requested explicitly so a `status.showUntrackedFiles=no` configuration cannot hide them.
 pub fn corpus_is_clean(root: &Path, dir: &str) -> Result<(), String> {
@@ -202,15 +282,20 @@ impl Runner for SystemRunner {
                 cargo.args(args);
                 succeeds(cargo, &format!("cargo {}", args.join(" ")))
             }
+            Action::Census => reported(census()),
+            Action::Targets => reported(selection().map(|_| ())),
+            Action::Clippy(leg) => match selection() {
+                Ok(selection) => {
+                    let args = targets::clippy_args(*leg, &selection);
+                    let mut cargo = cargo();
+                    cargo.args(&args);
+                    succeeds(cargo, &format!("cargo {}", args.join(" ")))
+                }
+                Err(error) => reported(Err(error)),
+            },
             Action::FeaturePolicy => crate::feature_policy::run(),
             Action::WireContract => crate::wire_contract::run(),
-            Action::WireCorpusClean => match corpus_is_clean(&workspace_root(), CORPUS_DIR) {
-                Ok(()) => true,
-                Err(error) => {
-                    eprintln!("gate: {error}");
-                    false
-                }
-            },
+            Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
         }
     }
 }
@@ -302,7 +387,12 @@ mod tests {
         };
         let mut out = Vec::new();
         assert!(!execute("all", &stages(), &mut fake, &mut out));
-        assert_eq!(fake.ran, ["fmt", "build", "feature-policy"]);
+        let expected: Vec<_> = names()
+            .into_iter()
+            .take_while(|name| *name != "wire-contract")
+            .collect();
+        assert_eq!(fake.ran, expected);
+        assert_eq!(expected.last(), Some(&"feature-policy"));
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("gate all: feature-policy: fail\n"));
         assert!(out.contains("gate all:   wire-contract: not run\n"));
@@ -311,19 +401,27 @@ mod tests {
     }
 
     #[test]
-    fn the_recipe_has_the_policy_stages_after_the_build() {
+    fn the_recipe_runs_the_census_first_and_lints_before_the_policy_stages() {
         assert_eq!(
             names(),
             [
+                "census",
                 "fmt",
                 "build",
+                "targets",
+                "clippy-workspace",
+                "clippy-query",
+                "clippy-query-unit",
+                "clippy-bench",
+                "clippy-bench-unit",
                 "feature-policy",
                 "wire-contract",
                 "wire-corpus-clean"
             ]
         );
+        assert_eq!(stages()[0].action, Action::Census);
         assert_eq!(
-            stages()[1].action,
+            stages()[2].action,
             Action::Cargo(vec!["build", "--locked", "--workspace"])
         );
     }

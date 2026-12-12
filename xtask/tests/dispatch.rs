@@ -468,7 +468,11 @@ fn every_accepted_gate_form_reaches_the_same_live_recipe() {
         let (code, stdout, _, calls) = gate(args);
         assert_eq!(code, Some(1), "args {args:?}: {stdout}");
         // Exactly the first stage launched the stand-in.
-        assert_eq!(calls, "fmt --all --check\n", "args {args:?}");
+        assert_eq!(
+            calls,
+            "check --locked --workspace --all-targets --keep-going --color never --message-format=human\n",
+            "args {args:?}"
+        );
         let prefix = format!("gate {label}:");
         assert!(stdout.starts_with(&format!("{prefix} ")), "{stdout}");
         let summary: Vec<&str> = stdout

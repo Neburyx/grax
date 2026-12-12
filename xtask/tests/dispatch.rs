@@ -398,6 +398,11 @@ fn perf_gate_r10_covers_pass_miss_missing_evidence_and_provenance_mismatch() {
 /// record. Returns the gate's exit code, stdout, stderr and the stand-in's invocation log.
 #[cfg(unix)]
 fn gate(args: &[&str]) -> (Option<i32>, String, String, String) {
+    stubbed("gate", args)
+}
+
+#[cfg(unix)]
+fn stubbed(stage: &str, args: &[&str]) -> (Option<i32>, String, String, String) {
     use std::os::unix::fs::PermissionsExt;
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -416,7 +421,7 @@ fn gate(args: &[&str]) -> (Option<i32>, String, String, String) {
     .unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .arg("gate")
+        .arg(stage)
         .args(args)
         .env("CARGO", &stub)
         .output()
@@ -453,6 +458,33 @@ fn gate_rejects_every_form_outside_the_closed_set_before_running_anything() {
             "args {args:?}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn ci_takes_no_arguments_and_adds_the_release_stage_last() {
+    for args in [&["x"][..], &[""], &["all"], &["x", "y"]] {
+        let (code, stdout, stderr, calls) = stubbed("ci", args);
+        assert_eq!(code, Some(2), "args {args:?}");
+        assert_eq!(calls, "", "nothing ran for {args:?}");
+        assert_eq!(stdout, "", "no heading for {args:?}");
+        assert_eq!(stderr, "usage: cargo xtask ci\n", "args {args:?}");
+    }
+    let (code, stdout, _, calls) = stubbed("ci", &[]);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(
+        calls,
+        "check --locked --workspace --all-targets --keep-going --color never --message-format=human\n"
+    );
+    let summary: Vec<&str> = stdout
+        .lines()
+        .skip_while(|line| *line != "gate ci: summary")
+        .collect();
+    assert_eq!(summary[1], "gate ci:   census: fail", "{stdout}");
+    assert_eq!(summary[summary.len() - 2], "gate ci:   release: not run");
+    assert_eq!(summary.last(), Some(&"gate ci: FAIL"));
+    let (_, gate_stdout, _, _) = gate(&["all"]);
+    assert!(!gate_stdout.contains("release"), "{gate_stdout}");
 }
 
 #[cfg(unix)]

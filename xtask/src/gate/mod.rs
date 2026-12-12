@@ -4,6 +4,8 @@
 //! no form can run a different check. Anything else is a usage error that runs nothing.
 
 pub mod census;
+pub mod coverage;
+pub mod doctest;
 pub mod inverse;
 pub mod runtime;
 pub mod targets;
@@ -20,13 +22,15 @@ use runtime::RuntimeLeg;
 use targets::{Leg, Selection};
 
 pub const USAGE: &str = "usage: cargo xtask gate [0c|6|all]";
+pub const CI_USAGE: &str = "usage: cargo xtask ci";
 
-/// The accepted gate labels. Bare `gate` is `0c`.
+/// The accepted gate labels. Bare `gate` is `0c`; `Ci` is `cargo xtask ci`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     P0c,
     P6,
     All,
+    Ci,
 }
 
 impl Phase {
@@ -35,6 +39,7 @@ impl Phase {
             Phase::P0c => "0c",
             Phase::P6 => "6",
             Phase::All => "all",
+            Phase::Ci => "ci",
         }
     }
 }
@@ -66,6 +71,10 @@ pub enum Action {
     InverseTestkit,
     /// Every V8 baseline test runs and fails.
     InverseQuery,
+    /// `cargo test --doc`, one library package per invocation.
+    Doctests,
+    /// `coverage-produce` in process; A6 `pass`, A5 `pass` or `recorded miss`.
+    Coverage,
     FeaturePolicy,
     WireContract,
     /// The committed wire corpus has no tracked, untracked or ignored change.
@@ -78,13 +87,13 @@ pub struct Stage {
     pub action: Action,
 }
 
-/// The recipe, in order.
-pub fn stages() -> Vec<Stage> {
+/// The recipe, in order; `ci` (`release`) adds a locked release build as its own last stage.
+pub fn stages(release: bool) -> Vec<Stage> {
     let clippy = |name, leg| Stage {
         name,
         action: Action::Clippy(leg),
     };
-    vec![
+    let mut stages = vec![
         Stage {
             name: "census",
             action: Action::Census,
@@ -138,7 +147,22 @@ pub fn stages() -> Vec<Stage> {
             name: "inverse-query",
             action: Action::InverseQuery,
         },
-    ]
+        Stage {
+            name: "doctests",
+            action: Action::Doctests,
+        },
+        Stage {
+            name: "coverage",
+            action: Action::Coverage,
+        },
+    ];
+    if release {
+        stages.push(Stage {
+            name: "release",
+            action: Action::Cargo(vec!["build", "--locked", "--workspace", "--release"]),
+        });
+    }
+    stages
 }
 
 /// Performs one stage; `true` when it passed.
@@ -281,6 +305,11 @@ fn succeeds(mut command: Command, shown: &str) -> bool {
 
 /// Reads `cargo metadata --no-deps` and validates the exclusions against it.
 fn selection() -> Result<Selection, String> {
+    Selection::from_metadata(&metadata()?)
+}
+
+/// `cargo metadata --no-deps` at the workspace root, parsed.
+fn metadata() -> Result<serde_json::Value, String> {
     let mut metadata = cargo();
     metadata.args(["metadata", "--locked", "--format-version", "1", "--no-deps"]);
     let output = metadata
@@ -292,9 +321,49 @@ fn selection() -> Result<Selection, String> {
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    let value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("`cargo metadata` output does not parse: {error}"))?;
-    Selection::from_metadata(&value)
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("`cargo metadata` output does not parse: {error}"))
+}
+
+/// Runs every library package's doctests, then fails if any package failed.
+fn doctests() -> Result<(), String> {
+    let packages = doctest::packages(&metadata()?)?;
+    let mut failed = Vec::new();
+    for package in &packages {
+        let args = doctest::args(package);
+        let mut cargo = cargo();
+        cargo.args(&args);
+        if !succeeds(cargo, &format!("cargo {}", args.join(" "))) {
+            failed.push(package.as_str());
+        }
+    }
+    if failed.is_empty() {
+        println!("gate: doctests: {} packages pass", packages.len());
+        Ok(())
+    } else {
+        Err(format!("doctests failed in {}", failed.join(", ")))
+    }
+}
+
+/// `coverage-produce` with its real legs, echoing its report and class lines.
+fn coverage() -> Result<(), String> {
+    use crate::coverage_qualifier::produce_command::{execute, SystemLegs, SystemRepo};
+    use crate::coverage_qualifier::provenance::SystemResolver;
+    let root = workspace_root();
+    let (code, out, err) = execute(
+        &root,
+        &[],
+        &mut SystemLegs { root: root.clone() },
+        &mut SystemRepo { root: root.clone() },
+        &mut SystemResolver { root: root.clone() },
+    );
+    for line in &out {
+        println!("{line}");
+    }
+    for line in &err {
+        eprintln!("{line}");
+    }
+    coverage::check(code, &out, &err)
 }
 
 /// Runs the census check, capturing stderr, and compares it with the census-blocked class.
@@ -402,6 +471,8 @@ impl Runner for SystemRunner {
             Action::Runtime(leg) => runtime_leg(*leg),
             Action::InverseTestkit => reported(inverse_testkit()),
             Action::InverseQuery => reported(inverse_query()),
+            Action::Doctests => reported(doctests()),
+            Action::Coverage => reported(coverage()),
         }
     }
 }
@@ -411,7 +482,7 @@ impl Runner for SystemRunner {
 pub fn run(phase: Phase) -> i32 {
     let passed = execute(
         phase.label(),
-        &stages(),
+        &stages(phase == Phase::Ci),
         &mut SystemRunner,
         &mut std::io::stdout(),
     );
@@ -465,7 +536,7 @@ mod tests {
     }
 
     fn names() -> Vec<&'static str> {
-        stages().iter().map(|stage| stage.name).collect()
+        stages(false).iter().map(|stage| stage.name).collect()
     }
 
     #[test]
@@ -475,7 +546,7 @@ mod tests {
             ran: Vec::new(),
         };
         let mut out = Vec::new();
-        assert!(execute("6", &stages(), &mut fake, &mut out));
+        assert!(execute("6", &stages(false), &mut fake, &mut out));
         assert_eq!(fake.ran, names());
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with(&format!("gate 6: {} stages\n", names().len())));
@@ -492,7 +563,7 @@ mod tests {
             ran: Vec::new(),
         };
         let mut out = Vec::new();
-        assert!(!execute("all", &stages(), &mut fake, &mut out));
+        assert!(!execute("all", &stages(false), &mut fake, &mut out));
         let expected: Vec<_> = names()
             .into_iter()
             .take_while(|name| *name != "wire-contract")
@@ -527,12 +598,14 @@ mod tests {
                 "runtime-bench",
                 "runtime-query",
                 "inverse-testkit",
-                "inverse-query"
+                "inverse-query",
+                "doctests",
+                "coverage"
             ]
         );
-        assert_eq!(stages()[0].action, Action::Census);
+        assert_eq!(stages(false)[0].action, Action::Census);
         assert_eq!(
-            stages()[2].action,
+            stages(false)[2].action,
             Action::Cargo(vec!["build", "--locked", "--workspace"])
         );
     }
@@ -587,6 +660,21 @@ mod tests {
     }
 
     #[test]
+    fn only_ci_adds_the_release_build_and_it_is_last() {
+        let ci = stages(true);
+        assert_eq!(ci[..ci.len() - 1], stages(false)[..]);
+        let release = ci.last().unwrap();
+        assert_eq!(release.name, "release");
+        assert_eq!(
+            release.action,
+            Action::Cargo(vec!["build", "--locked", "--workspace", "--release"])
+        );
+        assert!(stages(false).iter().all(|stage| stage.name != "release"));
+        assert_eq!(Phase::Ci.label(), "ci");
+        assert_eq!(parse(&args(&["ci"])), None);
+    }
+
+    #[test]
     fn every_phase_gets_the_same_recipe() {
         // `stages` takes no phase, so this holds by construction; the reports differ only in
         // their label.
@@ -596,7 +684,7 @@ mod tests {
                 ran: Vec::new(),
             };
             let mut out = Vec::new();
-            execute(phase.label(), &stages(), &mut fake, &mut out);
+            execute(phase.label(), &stages(false), &mut fake, &mut out);
             String::from_utf8(out)
                 .unwrap()
                 .replace(&format!("gate {}:", phase.label()), "gate _:")

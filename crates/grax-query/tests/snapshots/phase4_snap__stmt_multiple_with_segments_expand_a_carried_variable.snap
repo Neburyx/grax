@@ -1,0 +1,192 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 768
+expression: s
+---
+ParsedStatement {
+    modifier: None,
+    statement: Query(
+        Query {
+            segments: [
+                Segment {
+                    unwind: None,
+                    matches: [
+                        MatchClause {
+                            patterns: [
+                                PatternPath {
+                                    start: NodePattern {
+                                        variable: Some(
+                                            "a",
+                                        ),
+                                        labels: [],
+                                        props: [],
+                                        span: Span {
+                                            start: 6,
+                                            end: 9,
+                                        },
+                                    },
+                                    steps: [],
+                                    span: Span {
+                                        start: 6,
+                                        end: 9,
+                                    },
+                                },
+                            ],
+                            where_clause: None,
+                            span: Span {
+                                start: 0,
+                                end: 9,
+                            },
+                        },
+                    ],
+                    writes: [],
+                    with_clause: WithClause {
+                        distinct: false,
+                        items: [
+                            ReturnItem {
+                                expr: Expr {
+                                    kind: Variable(
+                                        "a",
+                                    ),
+                                    span: Span {
+                                        start: 15,
+                                        end: 16,
+                                    },
+                                },
+                                alias: None,
+                                span: Span {
+                                    start: 15,
+                                    end: 16,
+                                },
+                            },
+                        ],
+                        order_by: [],
+                        skip: None,
+                        limit: None,
+                        where_clause: None,
+                        span: Span {
+                            start: 10,
+                            end: 16,
+                        },
+                    },
+                    span: Span {
+                        start: 0,
+                        end: 16,
+                    },
+                },
+            ],
+            unwind: None,
+            matches: [
+                MatchClause {
+                    patterns: [
+                        PatternPath {
+                            start: NodePattern {
+                                variable: Some(
+                                    "a",
+                                ),
+                                labels: [],
+                                props: [],
+                                span: Span {
+                                    start: 23,
+                                    end: 26,
+                                },
+                            },
+                            steps: [
+                                (
+                                    RelPattern {
+                                        variable: None,
+                                        rel_type: Some(
+                                            "R",
+                                        ),
+                                        direction: Outgoing,
+                                        var_length: None,
+                                        props: [],
+                                        span: Span {
+                                            start: 26,
+                                            end: 33,
+                                        },
+                                    },
+                                    NodePattern {
+                                        variable: Some(
+                                            "b",
+                                        ),
+                                        labels: [],
+                                        props: [],
+                                        span: Span {
+                                            start: 33,
+                                            end: 36,
+                                        },
+                                    },
+                                ),
+                            ],
+                            span: Span {
+                                start: 23,
+                                end: 36,
+                            },
+                        },
+                    ],
+                    where_clause: None,
+                    span: Span {
+                        start: 17,
+                        end: 36,
+                    },
+                },
+            ],
+            writes: [],
+            return_clause: Some(
+                ReturnClause {
+                    distinct: false,
+                    items: [
+                        ReturnItem {
+                            expr: Expr {
+                                kind: Variable(
+                                    "a",
+                                ),
+                                span: Span {
+                                    start: 44,
+                                    end: 45,
+                                },
+                            },
+                            alias: None,
+                            span: Span {
+                                start: 44,
+                                end: 45,
+                            },
+                        },
+                        ReturnItem {
+                            expr: Expr {
+                                kind: Variable(
+                                    "b",
+                                ),
+                                span: Span {
+                                    start: 47,
+                                    end: 48,
+                                },
+                            },
+                            alias: None,
+                            span: Span {
+                                start: 47,
+                                end: 48,
+                            },
+                        },
+                    ],
+                    order_by: [],
+                    skip: None,
+                    limit: None,
+                    span: Span {
+                        start: 37,
+                        end: 48,
+                    },
+                },
+            ),
+            span: Span {
+                start: 0,
+                end: 48,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 48,
+    },
+}

@@ -1,0 +1,97 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 774
+expression: s
+---
+ParsedStatement {
+    modifier: None,
+    statement: Query(
+        Query {
+            segments: [
+                Segment {
+                    unwind: None,
+                    matches: [],
+                    writes: [],
+                    with_clause: WithClause {
+                        distinct: false,
+                        items: [
+                            ReturnItem {
+                                expr: Expr {
+                                    kind: Literal(
+                                        Int(
+                                            1,
+                                        ),
+                                    ),
+                                    span: Span {
+                                        start: 5,
+                                        end: 6,
+                                    },
+                                },
+                                alias: Some(
+                                    "x",
+                                ),
+                                span: Span {
+                                    start: 5,
+                                    end: 11,
+                                },
+                            },
+                        ],
+                        order_by: [],
+                        skip: None,
+                        limit: None,
+                        where_clause: None,
+                        span: Span {
+                            start: 0,
+                            end: 11,
+                        },
+                    },
+                    span: Span {
+                        start: 0,
+                        end: 11,
+                    },
+                },
+            ],
+            unwind: None,
+            matches: [],
+            writes: [],
+            return_clause: Some(
+                ReturnClause {
+                    distinct: false,
+                    items: [
+                        ReturnItem {
+                            expr: Expr {
+                                kind: Variable(
+                                    "x",
+                                ),
+                                span: Span {
+                                    start: 19,
+                                    end: 20,
+                                },
+                            },
+                            alias: None,
+                            span: Span {
+                                start: 19,
+                                end: 20,
+                            },
+                        },
+                    ],
+                    order_by: [],
+                    skip: None,
+                    limit: None,
+                    span: Span {
+                        start: 12,
+                        end: 20,
+                    },
+                },
+            ),
+            span: Span {
+                start: 0,
+                end: 20,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 20,
+    },
+}

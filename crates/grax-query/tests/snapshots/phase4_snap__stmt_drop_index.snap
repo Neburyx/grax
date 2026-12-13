@@ -1,0 +1,22 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 805
+expression: s
+---
+ParsedStatement {
+    modifier: None,
+    statement: DropIndex(
+        DropIndexStatement {
+            label: "Person",
+            prop: "name",
+            span: Span {
+                start: 0,
+                end: 27,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 27,
+    },
+}

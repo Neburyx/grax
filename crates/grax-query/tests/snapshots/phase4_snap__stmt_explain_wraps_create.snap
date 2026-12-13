@@ -1,0 +1,58 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 1002
+expression: s
+---
+ParsedStatement {
+    modifier: Some(
+        Explain,
+    ),
+    statement: Query(
+        Query {
+            segments: [],
+            unwind: None,
+            matches: [],
+            writes: [
+                Create(
+                    CreateClause {
+                        patterns: [
+                            PatternPath {
+                                start: NodePattern {
+                                    variable: Some(
+                                        "a",
+                                    ),
+                                    labels: [
+                                        "Person",
+                                    ],
+                                    props: [],
+                                    span: Span {
+                                        start: 15,
+                                        end: 25,
+                                    },
+                                },
+                                steps: [],
+                                span: Span {
+                                    start: 15,
+                                    end: 25,
+                                },
+                            },
+                        ],
+                        span: Span {
+                            start: 8,
+                            end: 25,
+                        },
+                    },
+                ),
+            ],
+            return_clause: None,
+            span: Span {
+                start: 8,
+                end: 25,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 25,
+    },
+}

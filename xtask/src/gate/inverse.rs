@@ -242,9 +242,7 @@ mod tests {
         assert!(check_v8(&v8, Some(100), &one_missing)
             .unwrap_err()
             .starts_with("stale exclusion"));
-        let shrunk = v8
-            .replacen(" | test(=t0)", "", 1)
-            .replacen("test(=t0) | ", "", 1);
+        let shrunk = v8.replacen("test(=t0)", "", 1);
         assert_eq!(
             check_v8(&shrunk, Some(100), &all).unwrap_err(),
             format!(

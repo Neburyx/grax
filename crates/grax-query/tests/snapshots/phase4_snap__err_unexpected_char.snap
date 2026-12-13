@@ -1,0 +1,12 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 91
+expression: err
+---
+UnexpectedChar {
+    ch: '#',
+    span: Span {
+        start: 20,
+        end: 21,
+    },
+}

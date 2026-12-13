@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 1073
+expression: err.to_string()
+---
+expected LParen but found Return at 7..13

@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 633
+expression: err.to_string()
+---
+expected Eof but found Unwind at 11..17

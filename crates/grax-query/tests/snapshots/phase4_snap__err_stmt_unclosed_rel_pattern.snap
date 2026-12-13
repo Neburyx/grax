@@ -1,0 +1,13 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 675
+expression: err
+---
+UnexpectedToken {
+    expected: "RBracket",
+    found: Minus,
+    span: Span {
+        start: 13,
+        end: 14,
+    },
+}

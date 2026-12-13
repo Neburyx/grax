@@ -1,0 +1,13 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 1072
+expression: err
+---
+UnexpectedToken {
+    expected: "LParen",
+    found: Return,
+    span: Span {
+        start: 7,
+        end: 13,
+    },
+}

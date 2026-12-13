@@ -1,0 +1,13 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 682
+expression: err
+---
+UnexpectedToken {
+    expected: "a single relationship direction, not both '<-' and '->'",
+    found: Gt,
+    span: Span {
+        start: 9,
+        end: 17,
+    },
+}

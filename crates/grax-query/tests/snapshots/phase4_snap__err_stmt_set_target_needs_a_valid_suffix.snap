@@ -1,0 +1,13 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 1038
+expression: err
+---
+UnexpectedToken {
+    expected: "'.', ':', '=', or '+=' after a SET target variable",
+    found: Return,
+    span: Span {
+        start: 16,
+        end: 22,
+    },
+}

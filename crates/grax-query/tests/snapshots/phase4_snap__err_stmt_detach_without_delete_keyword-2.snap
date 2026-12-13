@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 1053
+expression: err.to_string()
+---
+expected Delete but found Return at 17..23

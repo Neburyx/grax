@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 676
+expression: err.to_string()
+---
+expected RBracket but found Minus at 13..14

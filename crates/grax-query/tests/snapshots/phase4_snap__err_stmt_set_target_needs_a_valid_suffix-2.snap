@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 1039
+expression: err.to_string()
+---
+expected '.', ':', '=', or '+=' after a SET target variable but found Return at 16..22

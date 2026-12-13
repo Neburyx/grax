@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 831
+expression: err.to_string()
+---
+expected Colon but found Ident("Person") at 16..22

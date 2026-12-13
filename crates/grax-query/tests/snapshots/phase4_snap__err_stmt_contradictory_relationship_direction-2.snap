@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 683
+expression: err.to_string()
+---
+expected a single relationship direction, not both '<-' and '->' but found Gt at 9..17

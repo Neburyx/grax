@@ -599,9 +599,8 @@ impl grax_cli::OutputSink for RecordingOutput {
 /// That conversion lives in [`require_phase6_bind`], which is where it is directly tested.
 ///
 /// Phase 5's rows once skipped on a denied bind and now fail closed as well (`bind_http_required`,
-/// `bind_grpc_required`). For Phase 6 the sub-slice spec (lines 446-448) states that an unavailable real
-/// remote surface cannot satisfy R22 or the named acceptance row, so a denied bind must fail the row
-/// rather than quietly pass it.
+/// `bind_grpc_required`). For Phase 6 an unavailable real remote surface cannot satisfy the named
+/// acceptance row, so a denied bind must fail the row rather than quietly pass it.
 async fn phase6_bind(cfg: &HttpConfig, test: &str) -> (TcpListener, SocketAddr) {
     require_phase6_bind(bind_listener(cfg).await, test)
 }

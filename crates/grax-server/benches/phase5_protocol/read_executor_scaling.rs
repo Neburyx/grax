@@ -102,8 +102,9 @@
 //! `crates/grax-server/src/read_executor.rs`'s own `ActiveReadCounter`, a `tokio::sync::Notify`-paired
 //! counter) that a caller `.await`s instead of polling — genuinely woken on every transition via the
 //! standard "register interest, re-check, wait" `Notify` idiom (no lost-wakeup race). When this
-//! resolves, `occupier_target` permits WERE observed held at that instant — a real, verifiable
-//! strengthening over the former best-effort poll for spawn order. **What this does NOT guarantee:** it
+//! resolves, `occupier_target` permits WERE held at the same instant, now or at some instant since the
+//! runner reset the counter's high-water mark just before spawning the occupiers (they may already have
+//! finished) — a real, verifiable strengthening over the former best-effort poll for spawn order. **What this does NOT guarantee:** it
 //! does not by itself guarantee the queued batch will still observe active contention once spawned,
 //! since the occupiers' own reads may complete and release their permits before the queued tasks are
 //! first polled. "Genuine queueing is actually observed" therefore remains, as it always has, a

@@ -341,16 +341,35 @@ mod tests {
         }
     }
 
-    /// The repeat count for a full-scale sweep, matching the research spec's own
-    /// `GRAX_STRESS_REPEATS` convention (`plan/5/stories/22h-s11-research-spec.md`, "Repetition
-    /// tier"). Defaults small so the default suite stays quick on a developer
-    /// machine; set `GRAX_STRESS_REPEATS` to the spec's own full count (200 for the writer-queue sweep, 100 for
-    /// the read-admission sweep) for a genuine dedicated-host run.
+    /// The repeat count for a full-scale sweep, taken from `GRAX_STRESS_REPEATS` when set. It defaults
+    /// small so the default suite stays quick on a developer machine; set the variable to the full count
+    /// (200 for the writer-queue sweep, 100 for the read-admission sweep) for a dedicated-host run.
+    /// A value of zero is rejected: it would make a sweep pass without running a single repetition.
     fn stress_repeats(default: u32) -> u32 {
-        std::env::var("GRAX_STRESS_REPEATS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(default)
+        repeats_from(
+            std::env::var("GRAX_STRESS_REPEATS").ok().as_deref(),
+            default,
+        )
+    }
+
+    /// The decision behind [`stress_repeats`], separate so a synthetic value can drive it.
+    fn repeats_from(raw: Option<&str>, default: u32) -> u32 {
+        let repeats = raw.and_then(|s| s.parse().ok()).unwrap_or(default);
+        assert!(
+            repeats > 0,
+            "GRAX_STRESS_REPEATS must be at least 1: zero repetitions would pass without running a sweep"
+        );
+        repeats
+    }
+
+    /// A zero repeat count fails instead of letting a sweep pass vacuously; other values pass through.
+    #[test]
+    fn a_zero_repeat_count_is_rejected() {
+        assert_eq!(repeats_from(None, 3), 3);
+        assert_eq!(repeats_from(Some("7"), 3), 7);
+        assert_eq!(repeats_from(Some("not a number"), 3), 3);
+        assert!(std::panic::catch_unwind(|| repeats_from(Some("0"), 3)).is_err());
+        assert!(std::panic::catch_unwind(|| repeats_from(None, 0)).is_err());
     }
 
     /// Full research-spec parameter sweep for `stress_writer_queue_boundary_concurrent_waves`

@@ -6,6 +6,7 @@
 pub mod census;
 pub mod coverage;
 pub mod doctest;
+pub mod ignores;
 pub mod runtime;
 pub mod targets;
 
@@ -229,6 +230,7 @@ fn runtime_leg(leg: RuntimeLeg) -> bool {
         if leg == RuntimeLeg::ControlTest {
             control_test_selection(&selection)?;
         }
+        ignored_preflight(leg, &selection)?;
         Ok(runtime::nextest_args(leg, &selection))
     });
     match prepared {
@@ -239,6 +241,28 @@ fn runtime_leg(leg: RuntimeLeg) -> bool {
         }
         Err(error) => reported(Err(error)),
     }
+}
+
+/// The leg's preflight: the ignored tests nextest lists with the leg's own selection equal the
+/// recorded set, and (once, with the workspace leg) the workspace-wide skip-marker scan passes.
+fn ignored_preflight(leg: RuntimeLeg, selection: &Selection) -> Result<(), String> {
+    let listing = listing(&ignores::ignored_list_args(leg, selection))?;
+    let name = match leg {
+        RuntimeLeg::ControlTest => "control-test".to_owned(),
+        other => format!("{other:?}").to_lowercase(),
+    };
+    ignores::check_ignored(&name, ignores::expected_ignored(leg), &listing)?;
+    println!(
+        "gate: {name} leg: {} ignored test(s), equal to the recorded set",
+        ignores::expected_ignored(leg).len()
+    );
+    if leg == RuntimeLeg::Workspace {
+        ignores::scan(&workspace_root())?;
+        println!(
+            "gate: no skip marker beyond the one allowed assertion; the conditional pass is pinned"
+        );
+    }
+    Ok(())
 }
 
 /// The `nextest list` output for `args`, from the workspace root.

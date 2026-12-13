@@ -225,33 +225,33 @@ mod tests {
         );
     }
 
-    fn claude() -> &'static RuntimeExclusion {
+    fn entity() -> &'static RuntimeExclusion {
         &TESTKIT[0]
     }
 
-    const CLAUDE_FAIL: &str = "thread 'claude_md_has_commands' panicked at crates/grax-testkit/tests/phase0c_gate.rs:48:76:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: \"No such file or directory\" }";
+    const ENTITY_FAIL: &str = "thread 'entity_semantics_match_vectors' panicked at crates/grax-testkit/tests/phase0c_prop.rs:1:1:\ntestkit/vectors/entity.json: No such file or directory";
 
     #[test]
     fn a_testkit_exclusion_failing_for_its_cause_passes() {
-        let output = out("1 test run: 0 passed, 1 failed, 11 skipped", CLAUDE_FAIL);
-        assert_eq!(check_testkit(claude(), Some(100), &output), Ok(()));
+        let output = out("1 test run: 0 passed, 1 failed, 11 skipped", ENTITY_FAIL);
+        assert_eq!(check_testkit(entity(), Some(100), &output), Ok(()));
         assert_eq!(
-            testkit_args(claude()).join(" "),
+            testkit_args(entity()).join(" "),
             "nextest run --locked --profile default --no-fail-fast --no-tests=fail \
-             --color never --failure-output immediate -p grax-testkit --test phase0c_gate -E test(=claude_md_has_commands)"
+             --color never --failure-output immediate -p grax-testkit --test phase0c_prop -E test(=entity_semantics_match_vectors)"
         );
     }
 
     #[test]
     fn a_passing_missing_or_wrong_cause_testkit_exclusion_is_stale() {
         let passing = out("1 test run: 1 passed, 11 skipped", "");
-        assert!(check_testkit(claude(), Some(0), &passing)
+        assert!(check_testkit(entity(), Some(0), &passing)
             .unwrap_err()
             .contains(
                 "stale exclusion: expected 1 run and 1 failed, got 1 run, 1 passed, 0 failed"
             ));
         let missing = out("0 tests run: 0 passed, 12 skipped", "");
-        assert!(check_testkit(claude(), Some(4), &missing)
+        assert!(check_testkit(entity(), Some(4), &missing)
             .unwrap_err()
             .contains("stale exclusion"));
         let wrong = out(
@@ -259,11 +259,11 @@ mod tests {
             "panicked at crates/grax-testkit/tests/phase0c_gate.rs:52:5:\nassertion failed",
         );
         assert_eq!(
-            check_testkit(claude(), Some(100), &wrong).unwrap_err(),
-            "phase0c_gate claude_md_has_commands: failed without its recorded cause `tests/phase0c_gate.rs:48:`"
+            check_testkit(entity(), Some(100), &wrong).unwrap_err(),
+            "phase0c_prop entity_semantics_match_vectors: failed without its recorded cause `testkit/vectors/entity.json: No such file or directory`"
         );
-        let output = out("1 test run: 0 passed, 1 failed, 11 skipped", CLAUDE_FAIL);
-        assert!(check_testkit(claude(), Some(1), &output)
+        let output = out("1 test run: 0 passed, 1 failed, 11 skipped", ENTITY_FAIL);
+        assert!(check_testkit(entity(), Some(1), &output)
             .unwrap_err()
             .contains("nextest exited Some(1)"));
     }

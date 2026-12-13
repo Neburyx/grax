@@ -27,14 +27,7 @@ pub struct RuntimeExclusion {
 }
 
 /// The testkit runtime exclusions (owner Q2), each scoped to its binary.
-pub const TESTKIT: [RuntimeExclusion; 4] = [
-    RuntimeExclusion {
-        package: "grax-testkit",
-        binary: "phase0c_gate",
-        test: "claude_md_has_commands",
-        causes: &["tests/phase0c_gate.rs:48:", "kind: NotFound"],
-        reason: "root CLAUDE.md absent",
-    },
+pub const TESTKIT: [RuntimeExclusion; 3] = [
     RuntimeExclusion {
         package: "grax-testkit",
         binary: "phase0c_prop",
@@ -157,7 +150,7 @@ mod tests {
     const HEAD: &str = "nextest run --locked --profile default --no-fail-fast --no-tests=fail";
 
     #[test]
-    fn the_workspace_leg_excludes_exactly_the_four_binary_scoped_tests() {
+    fn the_workspace_leg_excludes_exactly_the_three_binary_scoped_tests() {
         let args = nextest_args(RuntimeLeg::Workspace, &selection(), "unused");
         assert_eq!(
             args,
@@ -169,8 +162,7 @@ mod tests {
                     "--exclude",
                     "graxbench",
                     "-E",
-                    "not ((binary_id(grax-testkit::phase0c_gate) & test(=claude_md_has_commands)) \
-                     | (binary_id(grax-testkit::phase0c_prop) & test(=entity_semantics_match_vectors)) \
+                    "not ((binary_id(grax-testkit::phase0c_prop) & test(=entity_semantics_match_vectors)) \
                      | (binary_id(grax-testkit::phase0c_prop) & test(=regimes_match_vectors)) \
                      | (binary_id(grax-testkit::trybuild) & test(=id_type_safety)))",
                 ])

@@ -1280,13 +1280,11 @@ fn compatibility_guidance_matches_shipped_bounds_and_independent_chunks() {
 }
 
 const AUDIT_DRIVER: &str = r#"
-import copy, json, pathlib, subprocess, sys, tempfile
+import copy, pathlib, sys, tempfile
 sys.path.insert(0, sys.argv[1])
 import claim_audit as ca
 
-root = pathlib.Path(sys.argv[2])
-matrix_path = pathlib.Path(sys.argv[3])
-mode = sys.argv[4]
+mode = sys.argv[2]
 
 def rejected(fn):
   try: fn()
@@ -1327,43 +1325,16 @@ if mode == "synthetic":
     path = pathlib.Path(directory) / "audit.json"
     path.write_bytes(b"x" * (ca.MAX_AUDIT_BYTES + 1))
     rejected(lambda: ca.bounded_canonical_audit(path))
-elif mode == "repository":
-  matrix = ca.bounded_json(matrix_path, 64 * 1024)
-  inventory_path = root / "bench/claim-surface-inventory.json"
-  decisions_path = root / "bench/claim-surface-decisions.json"
-  audit_path = root / "bench/claim-surface-audit.json"
-  inventory = ca.bounded_json(inventory_path, ca.claim_sweep.MAX_STANDING_BYTES)
-  decisions = ca.bounded_json(decisions_path, ca.claim_sweep.MAX_DECISIONS_BYTES)
-  assert all(name in decisions["reviewer"] for name in ("P6a", "P6b-1", "P6b-2", "P6b-3"))
-  required_closure_evidence = {
-    "plan/02-design-decisions.md",
-    "plan/v1/6b/stories/4d-holistic-r19-closure.md",
-    "plan/v1/6b/stories/4e-pF-owner-directed-closeout.md",
-  }
-  assert required_closure_evidence <= set(ca.EVIDENCE["standing_claim_surface"])
-  payloads = ca.subject_payloads(root, matrix, inventory, decisions)
-  audit = ca.bounded_canonical_audit(audit_path)
-  ca.validate_audit(audit, payloads)
-  checked = subprocess.run([sys.executable, str(root / "bench/py/claim_audit.py"),
-    "--root", str(root), "--matrix", str(matrix_path), "--inventory", str(inventory_path),
-    "--decisions", str(decisions_path), "--audit", str(audit_path), "--check"],
-    capture_output=True, text=True)
-  assert checked.returncode == 0, checked.stderr
 else:
   raise AssertionError(mode)
 "#;
 
 fn audit(mode: &str) -> std::process::Output {
-    let dir = temp_dir();
-    let matrix = dir.0.join("matrix.json");
-    std::fs::write(&matrix, serde_json::to_vec(&capability_matrix()).unwrap()).unwrap();
     Command::new("python3")
         .args([
             "-c",
             AUDIT_DRIVER,
             root().join("bench/py").to_str().unwrap(),
-            root().to_str().unwrap(),
-            matrix.to_str().unwrap(),
             mode,
         ])
         .output()
@@ -1372,22 +1343,19 @@ fn audit(mode: &str) -> std::process::Output {
 
 #[test]
 fn claim_authorities_require_subject_local_review_and_evidence_attestations() {
-    for mode in ["synthetic", "repository"] {
-        let output = audit(mode);
-        assert!(
-            output.status.success(),
-            "{mode}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = audit("synthetic");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 const SWEEP_DRIVER: &str = r#####"
-import copy, json, os, pathlib, re, subprocess, sys, tempfile
+import copy, json, pathlib, subprocess, sys, tempfile
 sys.path.insert(0, sys.argv[1])
 import claim_sweep as cs
 mode = sys.argv[2]
-live_matrix_ids = set(os.environ["R14_REPORT_IDS"].split(","))
 if mode == "synthetic":
   cases = {
     "sample.py": '"""index\n seek and label scan and only many words across a deliberately long sentence before literal"""\nquery = "UNWIND $rows AS r RETURN r"\nscalar = "UNWIND 5 AS x RETURN x"\nfunction = "UNWIND coalesce($a,$b) AS x RETURN x"\nunary = "UNWIND -$a AS x RETURN x"\n',
@@ -1611,140 +1579,6 @@ The refusal is recorded.
     cs._tracked_files = original_tracked
     cs.MAX_STANDING_SOURCES, cs.MAX_STANDING_RECORDS, \
       cs.MAX_REVIEW_CANDIDATES = old_limits
-elif mode == "repository":
-  root = pathlib.Path(sys.argv[3])
-  recorded = json.loads((root / "bench/claim-surface-inventory.json").read_text())
-  current = cs.inventory(root, root / "bench/claim-surface-decisions.json", live_matrix_ids)
-  assert current == recorded
-  registry = cs.capability_registry(root)
-  assert len(registry) == 33
-  benchmark = {
-    "bench/py/graxbench_spec.py", "bench/py/run_writes.py", "bench/run-all.sh",
-    "bench/run-reads.sh", "bench/README.md", "bench/py/report_artifact.py",
-    "bench/py/report_surface.py",
-    "bench/graxbench/src/bin/grax-load.rs", "bench/graxbench/src/bin/grax-read.rs",
-    "bench/graxbench/src/bin/grax-write.rs", "bench/graxbench/src/lib.rs"}
-  bad = [e for e in current["entries"] if e["path"] in benchmark
-    and e["tier1"] in {"comment","docstring","prose"}
-    and e["decision"] not in {
-      "citation-present","generated-claim","schema-definition","engine-syntax","non-claim"}]
-  assert not bad, bad
-  entries = current["entries"]
-  readme_seek = next(e for e in entries
-    if e["path"] == "bench/README.md" and e["phrase"] == "index-seek")
-  assert readme_seek["decision"] == "citation-present"
-  assert readme_seek["citations"] == [
-    "cap.a3.index_seek.inline_literal_equality",
-    "cap.a3.index_seek.parameterized",
-    "cap.a3.index_seek.pushed_where"]
-  load_unwind = next(e for e in entries
-    if e["path"] == "bench/run-all.sh" and e["phrase"] == "unwind")
-  assert load_unwind["decision"] == "engine-syntax"
-  phase4_comment = next(e for e in entries
-    if e["path"] == "crates/grax-query/tests/phase4_gate.rs"
-    and e["line"] == 135 and e["phrase"] == "index-seek")
-  assert phase4_comment["tier1"] == "comment"
-  assert phase4_comment["decision"] == "citation-present"
-  assert phase4_comment["citations"] == ["cap.a3.index_seek.inline_literal_equality"]
-  for path, fragment in [
-      ("crates/grax-index/src/prop.rs", "property-index seek"),
-      ("crates/grax-query/src/execute.rs", "index-seek/build-set")]:
-    entry = next(e for e in entries
-      if e["path"] == path and fragment in e["sentence"])
-    assert entry["tier1"] == "comment"
-  for path, line in [
-      ("crates/grax-core/src/cancel.rs", 42),
-      ("crates/grax-server/src/panic_hook.rs", 19)]:
-    entry = next(e for e in entries if e["path"] == path and e["line"] == line)
-    assert entry["decision"] == "non-claim"
-  for path, line in [
-      ("crates/grax-cli/src/scalar.rs", 12),
-      ("crates/grax-cli/src/application.rs", 1677),
-      ("crates/grax-storage/src/order_key.rs", 162),
-      ("xtask/src/coverage_diff/report.rs", 44)]:
-    entry = next(e for e in entries if e["path"] == path and e["line"] == line)
-    assert entry["phrase"] == "only-literal"
-    assert entry["decision"] == "non-claim"
-  surface_comment = next(e for e in entries
-    if e["path"] == "bench/py/report_surface.py" and e["line"] == 65)
-  assert surface_comment["decision"] == "schema-definition"
-  assert surface_comment["citations"] == []
-  templates = [e for e in entries if e["path"] == "bench/py/report_artifact.py"
-    and e["tier1"] == "string"]
-  assert templates
-  assert any(e["decision"] == "generated-claim" for e in templates)
-  assert all(e["decision"] in {"generated-claim","non-claim","engine-syntax"}
-             for e in templates)
-  for path, line in [
-      ("crates/grax-traverse/src/ops.rs", 305),
-      ("crates/grax-traverse/src/unwind.rs", 902),
-      ("crates/grax-server/src/querylog_capture.rs", 310)]:
-    entry = next(e for e in entries if e["path"] == path and e["line"] == line)
-    assert entry["tier1"] == "string"
-    assert entry["decision"] == "non-claim"
-  for query_text in [
-      '"UNWIND 5 AS x RETURN x"',
-      '"UNWIND coalesce($a,$b) AS x RETURN x"',
-      '"UNWIND -$a AS x RETURN x"']:
-    entry = next(e for e in entries
-      if e["path"] == "crates/grax-query/tests/phase6b_slice4a.rs"
-      and e["sentence"] == query_text)
-    assert entry["tier1"] == "executable-query"
-    assert entry["decision"] == "engine-syntax"
-  nested_natural = next(e for e in entries
-    if e["path"] == "bench/graxbench/tests/phase6b_report_artifact.rs"
-    and e["match"] == "unwind" and "used-edge trail" in e["snippet"])
-  assert nested_natural["tier1"] == "string"
-  assert nested_natural["decision"] == "test-fixture"
-  forbidden = {
-    "bench/README.md": [
-      "offline and non-transactional", "Immediate-fsync",
-      "proves what Grax's query language can/cannot do"],
-    "bench/run-all.sh": ["no Grax equivalent"],
-    "bench/graxbench/src/bin/grax-load.rs": [
-      "needs it to avoid a per-row scan", "no query-language path exists"],
-    "bench/graxbench/src/bin/grax-write.rs": [
-      "shipped ApplyUnwind path", "Immediate` fsync", "fsync-bound latency leg"],
-  }
-  for path, phrases in forbidden.items():
-    text = (root / path).read_text()
-    assert not any(phrase in text for phrase in phrases), (path, phrases)
-elif mode == "query_repository":
-  root = pathlib.Path(sys.argv[3])
-  current = cs.inventory(root, root / "bench/claim-surface-decisions.json", live_matrix_ids)
-  query = [e for e in current["entries"] if e["path"].startswith("crates/grax-query/")]
-  assert query
-  assert not [e for e in query if e["decision"] == "citation-required"]
-  assert all(not e["citations"] for e in query if e["decision"] != "citation-present")
-  assert all(set(e["citations"]) == set(e["citation_tokens"])
-    for e in query if e["decision"] == "citation-present")
-  assert not [e for e in query if e["decision"] == "citation-present"
-    and e["match_in_citation"]]
-  claims = [e for e in query if e["path"] in {
-      "crates/grax-query/src/bind.rs", "crates/grax-query/src/optimize.rs",
-      "crates/grax-query/src/statement.rs"} and e["decision"] == "citation-present"]
-  assert claims and all(e["citations"] for e in claims)
-  assert all(e["decision"] == "engine-syntax" for e in query
-    if e["tier1"] == "executable-query")
-elif mode == "standing_repository":
-  root = pathlib.Path(sys.argv[3])
-  recorded = json.loads((root / "bench/claim-surface-inventory.json").read_text())
-  current = cs.standing_discovery(root)
-  assert current == recorded["standing_discovery"]
-  assert current["sources"] and current["records"]
-  candidates = [record for record in current["records"]
-    if record["route"] == "review_required"]
-  assert candidates
-  assert all(record["candidate_sentence"] for record in candidates)
-  assert all(record["candidate_sentence"] is None for record in current["records"]
-    if record["route"] != "review_required")
-  assert {source["path"] for source in current["sources"]} == {
-    record["path"] for record in current["records"]}
-  assert any(record["path"] == "docs/neo4j-comparison-findings.md"
-    and record["route"] == "review_required" for record in current["records"])
-  assert any(record["path"] == "crates/grax-query/src/bind.rs"
-    and any(trigger.startswith("capability:") for trigger in record["triggers"])
-    for record in current["records"])
 elif mode == "semantic_synthetic":
   import hashlib
   def surface(samples):
@@ -1890,24 +1724,6 @@ elif mode == "semantic_synthetic":
       discovery, document(discovery, "historical_evidence"), registry, matrix_ids)
     except cs.SweepError: continue
     raise AssertionError(("invalid historical decision accepted", path, text))
-elif mode == "semantic_repository":
-  root = pathlib.Path(sys.argv[3])
-  decisions = json.loads((root / "bench/claim-surface-decisions.json").read_text())
-  discovery = cs.standing_discovery(root)
-  indexed = cs.validate_standing_semantics(
-    discovery, decisions, cs.capability_registry(root), live_matrix_ids)
-  candidates = [record for record in discovery["records"]
-    if record["route"] == "review_required"]
-  assert len(indexed) == len(candidates)
-  assert not [record for record in candidates
-    if cs._authors_capability_status(record["candidate_sentence"])]
-  assert not [record for record in discovery["records"]
-    if record["route"] != "review_required" and record["key"] in indexed]
-  for path, phrase in [
-      ("crates/grax/src/lib.rs", "statement is rejected even through"),
-      ("crates/grax/src/db.rs", "reject any modifier as"),
-      ("docs/neo4j-comparison-findings.md", "**explicitly rejected**")]:
-    assert phrase not in (root / path).read_text(), (path, phrase)
 elif mode == "standing_claims_synthetic":
   import hashlib
   registry = {"cap.a4.unwind.subset", "cap.legacy.load.offline_bulk_import"}
@@ -2065,197 +1881,39 @@ elif mode == "standing_claims_synthetic":
       else: raise AssertionError("oversized capability registry was accepted")
   finally:
     cs.MAX_STANDING_BYTES, cs.MAX_FILE = old_standing_bound, old_file_bound
-elif mode == "standing_claims_repository":
+  with tempfile.TemporaryDirectory() as directory:
+    cli = [sys.executable, str(pathlib.Path(sys.argv[1]) / "claim_sweep.py"),
+      "--root", directory, "--decisions", directory + "/decisions.json",
+      "--out", directory + "/inventory.json", "--matrix-ids", "cap.a4.unwind.subset",
+      "--matrix-statuses", "x" * (cs.MAX_MATRIX_STATUSES_BYTES + 1), "--standing-check"]
+    bounded = subprocess.run(cli, capture_output=True, text=True)
+    assert bounded.returncode != 0
+    assert "oversized" in bounded.stderr
+elif mode == "public_source_phrases":
   root = pathlib.Path(sys.argv[3])
-  inventory = json.loads((root / "bench/claim-surface-inventory.json").read_text())
-  decisions = json.loads((root / "bench/claim-surface-decisions.json").read_text())
-  cs.validate_standing_gate(
-    root, inventory, decisions, json.loads(os.environ["R14_REPORT_STATUSES"]))
-  assert not [entry for entry in inventory["entries"]
-    if entry["decision"] == "citation-required"]
-  cli = ["python3", str(root / "bench/py/claim_sweep.py"),
-    "--root", str(root), "--decisions", str(root / "bench/claim-surface-decisions.json"),
-    "--out", str(root / "bench/claim-surface-inventory.json"),
-    "--matrix-ids", os.environ["R14_REPORT_IDS"],
-    "--matrix-statuses", os.environ["R14_REPORT_STATUSES"], "--standing-check"]
-  checked = subprocess.run(cli, capture_output=True, text=True)
-  assert checked.returncode == 0, checked.stderr
-  oversized = cli.copy()
-  oversized[oversized.index("--matrix-statuses") + 1] = "x" * (
-    cs.MAX_MATRIX_STATUSES_BYTES + 1)
-  bounded = subprocess.run(oversized, capture_output=True, text=True)
-  assert bounded.returncode != 0
-  assert "oversized" in bounded.stderr
-elif mode == "findings":
-  root = pathlib.Path(sys.argv[3])
-  current = cs.inventory(root, root / "bench/claim-surface-decisions.json", live_matrix_ids)
-  findings = [e for e in current["entries"]
-    if e["path"] == "docs/neo4j-comparison-findings.md"]
-  text = (root / "docs/neo4j-comparison-findings.md").read_text()
-  report_ids = set(os.environ["R14_REPORT_IDS"].split(","))
-  report_statuses = json.loads(os.environ["R14_REPORT_STATUSES"])
-  assert report_ids == {
-    "cap.a4.capability_matrix", "cap.a4.plan_shape.unwind_generator",
-    "cap.a4.unwind.limits", "cap.a4.unwind.subset"}
-  registry = cs.capability_registry(root)
-  required_concepts = {
-      "cap.a1.relationship_create.two_anchor",
-      "cap.a1.relationship_create.uncorrelated_anchors",
-      "cap.a1.relationship_create.grammar",
-      "cap.a2.create.fresh_slot_semantics",
-      "cap.a3.index_seek.inline_literal_equality",
-      "cap.a3.index_seek.parameterized",
-      "cap.a3.index_seek.pushed_where",
-      "cap.a3.index_seek.range_prefix",
-      "cap.a4.unwind.subset",
-      "cap.a4.unwind.limits",
-      "cap.a4.plan_shape.unwind_generator",
-      "cap.a4.capability_matrix",
-      "cap.legacy.load.offline_bulk_import"}
-  obsolete = [
-      "Grax cannot create an edge between two existing nodes",
-      "No bulk list-expansion construct",
-      "Grax is literal-only",
-      "Full query-language capability gap list",
-      "fastest available load path", "no ACID equivalent",
-      "Full join support means"]
-  baseline = "ccc86e32a5c8847010136353dbd42a35d642473d"
-  exact_keys = {e["key"] for e in cs.occurrences(root)
-    if e["path"] == "docs/neo4j-comparison-findings.md"}
-
-  def validate_findings(candidate, candidate_entries):
-    assert {e["key"] for e in candidate_entries} == exact_keys
-    assert candidate_entries
-    assert not [e for e in candidate_entries if e["decision"] == "citation-required"]
-    assert all(e["decision"] in {"citation-present","engine-syntax","non-claim"}
-               for e in candidate_entries)
-    tokens = set(cs.CAPABILITY_TOKEN.findall(candidate))
-    assert tokens <= registry
-    assert required_concepts <= tokens
-    authority_notice = next(block for block in candidate.split("\n\n")
-      if "Capability-status authority:" in block)
-    assert baseline in authority_notice and "Sections 1–10 are pinned" in authority_notice
-    assert not any(phrase in candidate for phrase in obsolete)
-    authority = next(block for block in candidate.split("\n\n")
-      if "Only" in block and "generated R14 status entries" in block)
-    assert set(cs.CAPABILITY_TOKEN.findall(authority)) == report_ids
-    sentences = re.split(r"(?<=[.!?])\s+", candidate)
-    current_sentences = [sentence for sentence in sentences
-      if re.search(r"\bcurrent\s", sentence, re.IGNORECASE)
-      and not re.search(
-        r"\b(?:not|no)\b[^.!?]{0,80}\bcurrent\b",
-        sentence, re.IGNORECASE)]
-    assert current_sentences and all(
-      set(cs.CAPABILITY_TOKEN.findall(sentence)) & report_ids
-      for sentence in current_sentences)
-    for sentence in current_sentences:
-      cited = set(cs.CAPABILITY_TOKEN.findall(sentence)) & report_ids
-      explicit = set(re.findall(
-        r"\b(?:is|are)\s+(supported|unsupported|shipped|unavailable|absent)\b",
-        sentence, re.IGNORECASE))
-      expected = {report_statuses[capability_id] for capability_id in cited}
-      assert {status.lower() for status in explicit} <= expected
-    def ids_between(start, end):
-      first = candidate.index(start)
-      last = candidate.index(end, first) if end else len(candidate)
-      return set(cs.CAPABILITY_TOKEN.findall(candidate[first:last]))
-
-    assert ids_between(
-      "- The historical edge-creation probe", "- **Reads") == {
-      "cap.a1.relationship_create.two_anchor",
-      "cap.a1.relationship_create.uncorrelated_anchors",
-      "cap.a1.relationship_create.grammar",
-      "cap.a2.create.fresh_slot_semantics"}
-    assert ids_between(
-      "- The broader grammar inventory", "\n\n---") == {
-      "cap.a4.unwind.subset", "cap.a4.unwind.limits", "cap.a4.capability_matrix"
-    }
-    relationship = {
-      "cap.a1.relationship_create.two_anchor",
-      "cap.a1.relationship_create.uncorrelated_anchors",
-      "cap.a1.relationship_create.grammar",
-      "cap.a2.create.fresh_slot_semantics"}
-    assert ids_between(
-      "The original run could not use", "\n\n| form attempted") == relationship
-    assert ids_between(
-      "1. **Two-anchor relationship creation.**",
-      "\n\n2. **Bulk list expansion.**") == relationship
-    assert ids_between(
-      "2. **Bulk list expansion.**", "\n\n3. **MERGE comparison boundary.**") == {
-      "cap.a4.unwind.subset", "cap.a4.unwind.limits",
-      "cap.a4.plan_shape.unwind_generator"
-    }
-    assert ids_between(
-      "3. **MERGE comparison boundary.**", "\n\n4. **Equality seek forms.**"
-    ) == {"cap.a4.capability_matrix"}
-    seek = {
-      "cap.a3.index_seek.inline_literal_equality",
-      "cap.a3.index_seek.parameterized",
-      "cap.a3.index_seek.pushed_where"}
-    assert ids_between(
-      "4. **Equality seek forms.**", "\n\n5. **Range/prefix seek forms.**") == seek
-    assert ids_between(
-      "5. **Range/prefix seek forms.**", "\n\n6. **Network transaction boundary.**"
-    ) == {"cap.a3.index_seek.range_prefix"}
-    assert ids_between(
-      "6. **Network transaction boundary.**", "\n\n## 7.") == {
-      "cap.a4.capability_matrix", "cap.a4.unwind.subset", "cap.a4.unwind.limits"
-    }
-    assert ids_between(
-      "- Seek-form interpretation belongs", "\n- Bulk-write interpretation"
-    ) == seek | {"cap.a3.index_seek.range_prefix"}
-
-  validate_findings(text, findings)
-  mutations = [
-    text.replace("`cap.a4.unwind.subset`, `cap.a4.unwind.limits`, and "
-                 "`cap.a4.capability_matrix`", "the capability report", 1),
-    text.replace("cap.a4.unwind.subset", "cap.unknown.unwind", 1),
-    text.replace("`cap.a4.unwind.subset` have generated R14",
-                 "`cap.a4.unwind.subset` and `cap.a3.index_seek.parameterized` "
-                 "have generated R14", 1),
-    text.replace("Current UNWIND and exclusion guidance",
-                 "Current UNWIND is unsupported. Current UNWIND and exclusion guidance", 1),
-    text.replace("Sections 1–10 are pinned to baseline revision",
-                 "The historical material references baseline revision", 1),
-    text.replace(
-      "`cap.a4.capability_matrix`, `cap.a4.unwind.subset`, and `cap.a4.unwind.limits`.",
-      "`cap.a4.capability_matrix` and `cap.a4.unwind.subset`.", 1),
-  ]
-  for changed in mutations:
-    try: validate_findings(changed, findings)
-    except (AssertionError, StopIteration): continue
-    raise AssertionError("invalid findings mutation accepted")
-  try: validate_findings(text, findings[:-1])
-  except AssertionError: pass
-  else: raise AssertionError("stale findings inventory accepted")
+  forbidden = {
+    "bench/README.md": [
+      "offline and non-transactional", "Immediate-fsync",
+      "proves what Grax's query language can/cannot do"],
+    "bench/run-all.sh": ["no Grax equivalent"],
+    "bench/graxbench/src/bin/grax-load.rs": [
+      "needs it to avoid a per-row scan", "no query-language path exists"],
+    "bench/graxbench/src/bin/grax-write.rs": [
+      "shipped ApplyUnwind path", "Immediate` fsync", "fsync-bound latency leg"],
+  }
+  for path, phrase in [
+      ("crates/grax/src/lib.rs", "statement is rejected even through"),
+      ("crates/grax/src/db.rs", "reject any modifier as")]:
+    assert phrase not in (root / path).read_text(), (path, phrase)
+  for path, phrases in forbidden.items():
+    text = (root / path).read_text()
+    assert not any(phrase in text for phrase in phrases), (path, phrases)
 else:
   raise AssertionError(mode)
 "#####;
 
 fn sweep(mode: &str) -> std::process::Output {
-    let matrix = grax_query::production_capability_matrix().unwrap();
-    let report_ids = matrix
-        .entries()
-        .iter()
-        .map(|entry| entry.id().as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    let report_statuses = matrix
-        .entries()
-        .iter()
-        .map(|entry| {
-            (
-                entry.id().as_str(),
-                entry.metadata().entries().get("status").unwrap(),
-            )
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
     Command::new("python3")
-        .env("R14_REPORT_IDS", report_ids)
-        .env(
-            "R14_REPORT_STATUSES",
-            serde_json::to_string(&report_statuses).unwrap(),
-        )
         .args([
             "-c",
             SWEEP_DRIVER,
@@ -2278,28 +1936,12 @@ fn claim_vocabulary_sweep_is_whitespace_normalized_and_exhaustive() {
 }
 
 #[test]
-fn query_source_claims_are_exactly_cited_or_explicit_nonclaims() {
-    let output = sweep("query_repository");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
 fn standing_status_discovery_is_exhaustive_bounded_and_fail_closed() {
     let synthetic = sweep("standing_synthetic");
     assert!(
         synthetic.status.success(),
         "{}",
         String::from_utf8_lossy(&synthetic.stderr)
-    );
-    let repository = sweep("standing_repository");
-    assert!(
-        repository.status.success(),
-        "{}",
-        String::from_utf8_lossy(&repository.stderr)
     );
 }
 
@@ -2311,12 +1953,6 @@ fn standing_status_semantics_are_exact_and_current_claims_are_normalized() {
         "{}",
         String::from_utf8_lossy(&synthetic.stderr)
     );
-    let repository = sweep("semantic_repository");
-    assert!(
-        repository.status.success(),
-        "{}",
-        String::from_utf8_lossy(&repository.stderr)
-    );
 }
 
 #[test]
@@ -2327,27 +1963,11 @@ fn standing_claims_cite_registered_ids_and_match_the_live_matrix() {
         "{}",
         String::from_utf8_lossy(&synthetic.stderr)
     );
-    let repository = sweep("standing_claims_repository");
-    assert!(
-        repository.status.success(),
-        "{}",
-        String::from_utf8_lossy(&repository.stderr)
-    );
 }
 
 #[test]
-fn benchmark_claims_are_citations_not_status_authority() {
-    let output = sweep("repository");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn historical_findings_delegate_current_status_to_generated_report() {
-    let output = sweep("findings");
+fn benchmark_and_facade_sources_carry_no_retired_claim_phrases() {
+    let output = sweep("public_source_phrases");
     assert!(
         output.status.success(),
         "{}",

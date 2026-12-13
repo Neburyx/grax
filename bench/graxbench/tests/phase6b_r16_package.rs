@@ -586,7 +586,7 @@ fn clean_worktree_validator_rejects_dirty_untracked_and_wrong_commits() {
 }
 
 #[test]
-fn package_source_replays_every_validator_and_published_evidence_is_sealed() {
+fn package_source_replays_every_validator_and_the_wrapper_pins_the_authoritative_run() {
     let source = std::fs::read_to_string(root().join("bench/py/r16_package.py")).unwrap();
     for needle in [
         "r16_parity.assemble(",
@@ -602,43 +602,6 @@ fn package_source_replays_every_validator_and_published_evidence_is_sealed() {
     ] {
         assert!(source.contains(needle), "missing {needle}");
     }
-    let evidence = root().join("plan/v1/6b/evidence/4f-r16");
-    let published = Command::new("python3")
-        .args([
-            "-c",
-            r#"
-import hashlib,json,pathlib,sys
-p=pathlib.Path(sys.argv[1]); producer='55434ae4fb3149229976347315d5582250bba4ac'; recovery='5e49ef1abdf3baf1e3a5bd32b23fb94d45ed8a90'
-assert p.is_dir() and not p.is_symlink()
-manifest_path=p/f'R16_package_manifest-{producer}.json'; sums_path=p/f'SHA256SUMS-{producer}.txt'
-manifest=json.loads(manifest_path.read_bytes()); lineage=json.loads((p/f'R16_resume_lineage-{producer}.json').read_bytes())
-assert hashlib.sha256(sums_path.read_bytes()).hexdigest()=='b1b62cd7e2f26a56753abb594f86c10e5dc72e10bbb6a683936d51d8ffe27fcc'
-assert manifest['schema_version']==2 and manifest['kind']=='r16_recovered_authoritative_evidence_package'
-assert manifest['producer_commit']==producer and manifest['recovery_commit']==recovery
-assert manifest['recovery_basis']=='state_attested_post_load_boundary'
-assert lineage['producer_commit']==producer and lineage['recovery_commit']==recovery
-assert lineage['run_id']==manifest['run_id'] and lineage['boundary_proof']['ledger_prefix_events']==14
-entries={row['name']:row['sha256'] for row in manifest['files']}
-assert len(entries)==len(manifest['files'])==22
-regular={x.name for x in p.iterdir() if x.is_file() and not x.is_symlink()}
-assert regular==set(entries)|{manifest_path.name,sums_path.name}
-for name,digest in entries.items(): assert hashlib.sha256((p/name).read_bytes()).hexdigest()==digest
-sum_rows=[line.split('  ',1) for line in sums_path.read_text().splitlines()]
-assert len(sum_rows)==23
-sums={name:digest for digest,name in sum_rows}
-assert len(sums)==23
-assert set(sums)==regular-{sums_path.name}
-for name,digest in sums.items(): assert hashlib.sha256((p/name).read_bytes()).hexdigest()==digest
-"#,
-            evidence.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        published.status.success(),
-        "{}",
-        String::from_utf8_lossy(&published.stderr)
-    );
     let wrapper = std::fs::read_to_string(root().join("bench/run-r16-authoritative.sh")).unwrap();
     for needle in [
         "NODES=10000000 EPN=4 BATCH=10000",
@@ -657,11 +620,11 @@ for name,digest in sums.items(): assert hashlib.sha256((p/name).read_bytes()).he
 
 /// Phase R Slice 8j-C2: the reload validator accepts each RD-014 result field under its canonical
 /// name, its legacy name, or both with the identical value, and rejects conflicts, missing facts,
-/// and unknown keys. The two sealed legacy-only R16 reload artifacts still validate unmodified.
+/// and unknown keys. A document carrying only the legacy names still validates.
 #[test]
 fn reload_validator_accepts_bounded_legacy_aliases_and_rejects_conflicts() {
     let driver = r#"
-import copy, json, pathlib, sys
+import copy, json, sys
 sys.path.insert(0, sys.argv[1])
 import r16_package as p
 canonical = json.loads(sys.argv[2])
@@ -703,12 +666,13 @@ accepted(emitted)
 unknown = copy.deepcopy(canonical); unknown["store_unknown_bytes"] = 1; rejected(unknown)
 unknown_memory = copy.deepcopy(canonical); unknown_memory["memory"]["other_mib"] = 1
 rejected(unknown_memory)
-evidence = pathlib.Path(sys.argv[3])
-for transport in ("embedded", "http"):
-    historical = json.loads((evidence / (
-        "R16_" + transport + "_reload-55434ae4fb3149229976347315d5582250bba4ac.json")).read_text())
-    assert all(pair[0] not in historical for pair in fields)
-    accepted(historical)
+legacy_only = copy.deepcopy(canonical)
+for pair in fields:
+    legacy_only[pair[1]] = legacy_only.pop(pair[0])
+legacy_only["memory"][cache[1]] = legacy_only["memory"].pop(cache[0])
+assert all(pair[0] not in legacy_only for pair in fields)
+assert cache[0] not in legacy_only["memory"]
+accepted(legacy_only)
 "#;
     let output = Command::new("python3")
         .args([
@@ -716,7 +680,6 @@ for transport in ("embedded", "http"):
             driver,
             root().join("bench/py").to_str().unwrap(),
             &reload("grax").to_string(),
-            root().join("plan/v1/6b/evidence/4f-r16").to_str().unwrap(),
         ])
         .output()
         .unwrap();

@@ -686,6 +686,11 @@ impl DatabaseCell {
 /// handoff every read already performs.
 struct ActiveReadCounter {
     count: AtomicUsize,
+    /// High-water mark of `count` since construction or the last [`ActiveReadCounter::reset_peak`]. A
+    /// diagnostic observation only: nothing on the read path consults it. It exists so a waiter can
+    /// confirm that a level WAS reached even when every read has finished again by the time the waiter
+    /// is next polled.
+    peak: AtomicUsize,
     /// Live count of tasks inside [`ActiveReadCounter::wait_until_at_least`]. Read on the hot path to
     /// decide whether the `Notify` mutex must be entered at all.
     waiters: AtomicUsize,
@@ -696,6 +701,7 @@ impl ActiveReadCounter {
     fn new() -> Self {
         ActiveReadCounter {
             count: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
             waiters: AtomicUsize::new(0),
             notify: Notify::new(),
         }
@@ -706,8 +712,30 @@ impl ActiveReadCounter {
     }
 
     fn increment(&self) {
-        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let now = self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.peak
+            .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
         self.wake_if_waiting();
+    }
+
+    /// Restarts the high-water mark from the current count. The caller must serialize resets with each
+    /// other AND exclude permit acquisitions (through completion of their `fetch_max`) for the duration
+    /// of the call; the audited runner satisfies both by calling it once, before it spawns anything. With
+    /// that contract the retry loop only guards against the count moving between its two loads. It is not
+    /// a general concurrent-safe reset: overlapping resets can restore a stale peak.
+    fn reset_peak(&self) {
+        loop {
+            let current = self.count.load(std::sync::atomic::Ordering::SeqCst);
+            self.peak
+                .store(current, std::sync::atomic::Ordering::SeqCst);
+            if self.count.load(std::sync::atomic::Ordering::SeqCst) == current {
+                return;
+            }
+        }
+    }
+
+    fn peak(&self) -> usize {
+        self.peak.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn decrement(&self) {
@@ -722,7 +750,10 @@ impl ActiveReadCounter {
         }
     }
 
-    /// Waits until `load() >= target`, woken on every transition rather than polling.
+    /// Waits until `load() >= target` OR the high-water mark since the last [`Self::reset_peak`] has
+    /// reached `target`, woken on every transition rather than polling. The mark is what makes the wait
+    /// reliable on a loaded host: a level check alone misses a read pair that was admitted and finished
+    /// again before the waiter was next polled.
     ///
     /// Registers in `waiters` BEFORE re-checking the condition, and holds that registration through an
     /// RAII [`WaiterRegistration`] so it is released on EVERY exit — including when this future is
@@ -740,18 +771,18 @@ impl ActiveReadCounter {
     /// `notify_one()`, which this type never uses. It is kept because it is the documented idiom and
     /// makes the registration point explicit for a future reader.
     ///
-    /// Deterministic for SPAWN ORDER: when this returns, `target` permits WERE held at that instant,
-    /// so a caller spawning further work only afterward has confirmed admission already happened. It
-    /// does NOT guarantee a later observer still sees contention — an occupier may finish and release
-    /// before newly-spawned work is first polled; that residual concern is a separate, coverage-based
-    /// question (see the bench harness's own module doc).
+    /// Deterministic for SPAWN ORDER: when this returns, `target` permits WERE held at the same instant
+    /// (now, or at some instant since the last reset), so a caller spawning further work only afterward
+    /// has confirmed admission already happened. It does NOT guarantee a later observer still sees
+    /// contention — an occupier may finish and release before newly-spawned work is first polled; that
+    /// residual concern is a separate, coverage-based question (see the bench harness's own module doc).
     async fn wait_until_at_least(&self, target: usize) {
         let _registration = WaiterRegistration::new(&self.waiters);
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.load() >= target {
+            if self.load() >= target || self.peak() >= target {
                 return;
             }
             notified.await;
@@ -891,12 +922,21 @@ impl ServerReadExecutor {
     /// Waits until [`ServerReadExecutor::active_reads`] reaches (or already is at) `target`, waking on
     /// every transition rather than polling (21c-S18's own diagnostic seam — see
     /// [`ActiveReadCounter::wait_until_at_least`]'s own doc for the full rationale, INCLUDING what
-    /// this confirms and does NOT confirm). Lets a caller (this story's own concurrency audit) confirm
-    /// "N reads were observed holding an execution permit at this instant" before spawning further
+    /// this confirms and does NOT confirm). Also returns when the high-water mark since
+    /// [`ServerReadExecutor::reset_active_reads_peak`] reached `target`, so it confirms "N reads held an
+    /// execution permit at the same instant at some point since the reset (they may have finished
+    /// already)". Lets a caller (this story's own concurrency audit) confirm that before spawning further
     /// work, replacing a `yield_now`-polling gate a Codex Architectural review found was not formally
     /// deterministic for spawn ORDER.
     pub(crate) async fn wait_until_active_reads_at_least(&self, target: usize) {
         self.active.wait_until_at_least(target).await;
+    }
+
+    /// Restarts the active-read high-water mark that [`Self::wait_until_active_reads_at_least`] also
+    /// consults, so the wait means "reached `target` since this call". Diagnostic only: no production
+    /// read path reads the mark.
+    pub(crate) fn reset_active_reads_peak(&self) {
+        self.active.reset_peak();
     }
 
     /// The number of reads admitted+reserved but NOT yet holding an execution permit (INCLUDING the FIFO
@@ -3479,6 +3519,66 @@ pub(crate) mod phase5_tests {
         handle.await.expect("the waiter task completes");
         assert_eq!(counter.waiters.load(SeqCst), 0);
         assert_eq!(counter.load(), 2);
+    }
+
+    /// The wait returns although every read has already finished: the peak, not the live level, is what
+    /// it can still see. This is the interleaving a loaded host produces (two reads admitted and
+    /// released before the waiter is next polled), made deterministic by raising and releasing the
+    /// counter before the wait is ever polled.
+    #[tokio::test]
+    async fn wait_sees_a_peak_that_was_raised_and_released_before_it_was_polled() {
+        let counter = ActiveReadCounter::new();
+        counter.reset_peak();
+        counter.increment();
+        counter.increment();
+        counter.decrement();
+        counter.decrement();
+        assert_eq!(counter.load(), 0, "every read has finished again");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            counter.wait_until_at_least(2),
+        )
+        .await
+        .expect("the peak of two must satisfy the wait although the level is back at zero");
+        assert_eq!(counter.waiters.load(SeqCst), 0);
+    }
+
+    /// The mark is exactly "reached since the reset": a peak from before the reset does not satisfy a
+    /// later wait, and a peak below the target does not either.
+    #[tokio::test]
+    async fn reset_discards_an_earlier_peak_and_a_lower_peak_does_not_satisfy() {
+        let counter = ActiveReadCounter::new();
+        counter.increment();
+        counter.increment();
+        counter.decrement();
+        counter.decrement();
+        counter.reset_peak();
+        assert_eq!(counter.peak(), 0, "the reset starts from the current count");
+
+        // Two reads completed one after the other never overlap, so the peak stays one (a cumulative
+        // admission count would reach two and wrongly satisfy the wait).
+        counter.increment();
+        counter.decrement();
+        counter.increment();
+        counter.decrement();
+        assert_eq!(counter.peak(), 1);
+        let pending = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            counter.wait_until_at_least(2),
+        )
+        .await;
+        assert!(
+            pending.is_err(),
+            "a peak of one must not satisfy a wait for two"
+        );
+        assert_eq!(counter.waiters.load(SeqCst), 0);
+
+        // A reset while a read is still active starts from that read, not from zero.
+        counter.increment();
+        counter.reset_peak();
+        assert_eq!(counter.peak(), 1);
+        counter.decrement();
     }
 
     // ---- fixtures ------------------------------------------------------------------------------

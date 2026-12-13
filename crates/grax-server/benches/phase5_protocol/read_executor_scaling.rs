@@ -496,6 +496,10 @@ pub(crate) fn run_audited_concurrency_point(
     // contention once spawned (occupiers may finish first) — genuine queueing observation remains a
     // coverage-based guarantee via the oversubscribed offered count (module doc's own honest
     // accounting).
+    // Restart the high-water mark before any read is spawned, so the wait below means "the cap's worth
+    // of permits were held at the same instant since here", even if every occupier has finished again
+    // by the time the waiter is next polled (a loaded host).
+    service.reset_active_reads_peak();
     let mut requests = requests;
     let queued_batch = requests.split_off(CONFIGURED_READ_CONCURRENCY.min(requests.len()));
     let occupier_batch = requests;

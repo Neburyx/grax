@@ -1500,18 +1500,30 @@ impl ExecutionService {
         self.read_executor.active_reads()
     }
 
-    /// Waits until [`ExecutionService::active_reads`] reaches (or already is at) `target`, waking on
-    /// every transition rather than requiring a caller to poll (Phase 5 Slice 21c-S18's own diagnostic
+    /// Waits until [`ExecutionService::active_reads`] reaches (or already is at) `target`, or, if it
+    /// is later, the high-water mark since [`ExecutionService::reset_active_reads_peak`] has reached it,
+    /// waking on every transition rather than requiring a caller to poll (Phase 5 Slice 21c-S18's own diagnostic
     /// seam — a scoped, authorized production change). Genuinely deterministic FOR SPAWN ORDER:
     /// internally a `tokio::sync::Notify`-based "register interest, re-check, wait" loop, not a
     /// `yield_now` spin — see `read_executor.rs`'s own `ActiveReadCounter::wait_until_at_least` doc for
-    /// the full rationale, INCLUDING what this confirms (occupier admission WAS observed at this
-    /// instant, before a caller spawns further work) and does NOT confirm (that queueing will still be
+    /// the full rationale, INCLUDING what this confirms (occupier admission WAS observed, at this
+    /// instant or at some instant since the peak reset, before a caller spawns further work) and does NOT confirm (that queueing will still be
     /// observable by the time a later sampler runs — a separate, coverage-based concern).
     pub async fn wait_until_active_reads_at_least(&self, target: usize) {
         self.read_executor
             .wait_until_active_reads_at_least(target)
             .await;
+    }
+
+    /// Restarts the high-water mark that [`ExecutionService::wait_until_active_reads_at_least`] also
+    /// consults, so that wait means "`target` reads were held at the same instant, now or at some
+    /// instant since this call; they may have finished already". Call it once, serialized with other
+    /// resets, before spawning the reads to be observed, and only while no permit acquisition is in
+    /// progress: a read that raised the live count but has not yet published its peak can otherwise
+    /// publish a pre-reset value after this returns. Diagnostic only: nothing on the read path consults the mark, and the read path's
+    /// only addition is one atomic maximum per permit acquisition.
+    pub fn reset_active_reads_peak(&self) {
+        self.read_executor.reset_active_reads_peak();
     }
 
     /// Submit one write query against this service's database, returning the core-owned

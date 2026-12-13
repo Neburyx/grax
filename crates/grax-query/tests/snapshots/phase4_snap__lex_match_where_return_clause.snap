@@ -1,0 +1,285 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 15
+expression: tokens
+---
+[
+    Token {
+        kind: Match,
+        span: Span {
+            start: 0,
+            end: 5,
+        },
+    },
+    Token {
+        kind: LParen,
+        span: Span {
+            start: 6,
+            end: 7,
+        },
+    },
+    Token {
+        kind: Ident(
+            "a",
+        ),
+        span: Span {
+            start: 7,
+            end: 8,
+        },
+    },
+    Token {
+        kind: Colon,
+        span: Span {
+            start: 8,
+            end: 9,
+        },
+    },
+    Token {
+        kind: Ident(
+            "Person",
+        ),
+        span: Span {
+            start: 9,
+            end: 15,
+        },
+    },
+    Token {
+        kind: LBrace,
+        span: Span {
+            start: 16,
+            end: 17,
+        },
+    },
+    Token {
+        kind: Ident(
+            "name",
+        ),
+        span: Span {
+            start: 17,
+            end: 21,
+        },
+    },
+    Token {
+        kind: Colon,
+        span: Span {
+            start: 21,
+            end: 22,
+        },
+    },
+    Token {
+        kind: Param(
+            "n",
+        ),
+        span: Span {
+            start: 23,
+            end: 25,
+        },
+    },
+    Token {
+        kind: RBrace,
+        span: Span {
+            start: 25,
+            end: 26,
+        },
+    },
+    Token {
+        kind: RParen,
+        span: Span {
+            start: 26,
+            end: 27,
+        },
+    },
+    Token {
+        kind: Minus,
+        span: Span {
+            start: 27,
+            end: 28,
+        },
+    },
+    Token {
+        kind: LBracket,
+        span: Span {
+            start: 28,
+            end: 29,
+        },
+    },
+    Token {
+        kind: Colon,
+        span: Span {
+            start: 29,
+            end: 30,
+        },
+    },
+    Token {
+        kind: Ident(
+            "KNOWS",
+        ),
+        span: Span {
+            start: 30,
+            end: 35,
+        },
+    },
+    Token {
+        kind: RBracket,
+        span: Span {
+            start: 35,
+            end: 36,
+        },
+    },
+    Token {
+        kind: Minus,
+        span: Span {
+            start: 36,
+            end: 37,
+        },
+    },
+    Token {
+        kind: Gt,
+        span: Span {
+            start: 37,
+            end: 38,
+        },
+    },
+    Token {
+        kind: LParen,
+        span: Span {
+            start: 38,
+            end: 39,
+        },
+    },
+    Token {
+        kind: Ident(
+            "b",
+        ),
+        span: Span {
+            start: 39,
+            end: 40,
+        },
+    },
+    Token {
+        kind: RParen,
+        span: Span {
+            start: 40,
+            end: 41,
+        },
+    },
+    Token {
+        kind: Where,
+        span: Span {
+            start: 42,
+            end: 47,
+        },
+    },
+    Token {
+        kind: Ident(
+            "a",
+        ),
+        span: Span {
+            start: 48,
+            end: 49,
+        },
+    },
+    Token {
+        kind: Dot,
+        span: Span {
+            start: 49,
+            end: 50,
+        },
+    },
+    Token {
+        kind: Ident(
+            "age",
+        ),
+        span: Span {
+            start: 50,
+            end: 53,
+        },
+    },
+    Token {
+        kind: Gte,
+        span: Span {
+            start: 54,
+            end: 56,
+        },
+    },
+    Token {
+        kind: Int(
+            21,
+        ),
+        span: Span {
+            start: 57,
+            end: 59,
+        },
+    },
+    Token {
+        kind: Return,
+        span: Span {
+            start: 60,
+            end: 66,
+        },
+    },
+    Token {
+        kind: Ident(
+            "a",
+        ),
+        span: Span {
+            start: 67,
+            end: 68,
+        },
+    },
+    Token {
+        kind: Comma,
+        span: Span {
+            start: 68,
+            end: 69,
+        },
+    },
+    Token {
+        kind: Ident(
+            "b",
+        ),
+        span: Span {
+            start: 70,
+            end: 71,
+        },
+    },
+    Token {
+        kind: Dot,
+        span: Span {
+            start: 71,
+            end: 72,
+        },
+    },
+    Token {
+        kind: Ident(
+            "name",
+        ),
+        span: Span {
+            start: 72,
+            end: 76,
+        },
+    },
+    Token {
+        kind: As,
+        span: Span {
+            start: 77,
+            end: 79,
+        },
+    },
+    Token {
+        kind: Ident(
+            "n",
+        ),
+        span: Span {
+            start: 80,
+            end: 81,
+        },
+    },
+    Token {
+        kind: Eof,
+        span: Span {
+            start: 81,
+            end: 81,
+        },
+    },
+]

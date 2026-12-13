@@ -1,0 +1,266 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 38
+expression: tokens
+---
+[
+    Token {
+        kind: Match,
+        span: Span {
+            start: 0,
+            end: 5,
+        },
+    },
+    Token {
+        kind: Match,
+        span: Span {
+            start: 6,
+            end: 11,
+        },
+    },
+    Token {
+        kind: Match,
+        span: Span {
+            start: 12,
+            end: 17,
+        },
+    },
+    Token {
+        kind: Where,
+        span: Span {
+            start: 18,
+            end: 23,
+        },
+    },
+    Token {
+        kind: Return,
+        span: Span {
+            start: 24,
+            end: 30,
+        },
+    },
+    Token {
+        kind: As,
+        span: Span {
+            start: 31,
+            end: 33,
+        },
+    },
+    Token {
+        kind: Distinct,
+        span: Span {
+            start: 34,
+            end: 42,
+        },
+    },
+    Token {
+        kind: Order,
+        span: Span {
+            start: 43,
+            end: 48,
+        },
+    },
+    Token {
+        kind: By,
+        span: Span {
+            start: 49,
+            end: 51,
+        },
+    },
+    Token {
+        kind: Asc,
+        span: Span {
+            start: 52,
+            end: 55,
+        },
+    },
+    Token {
+        kind: Desc,
+        span: Span {
+            start: 56,
+            end: 60,
+        },
+    },
+    Token {
+        kind: Skip,
+        span: Span {
+            start: 61,
+            end: 65,
+        },
+    },
+    Token {
+        kind: Limit,
+        span: Span {
+            start: 66,
+            end: 71,
+        },
+    },
+    Token {
+        kind: With,
+        span: Span {
+            start: 72,
+            end: 76,
+        },
+    },
+    Token {
+        kind: Create,
+        span: Span {
+            start: 77,
+            end: 83,
+        },
+    },
+    Token {
+        kind: Set,
+        span: Span {
+            start: 84,
+            end: 87,
+        },
+    },
+    Token {
+        kind: Remove,
+        span: Span {
+            start: 88,
+            end: 94,
+        },
+    },
+    Token {
+        kind: Delete,
+        span: Span {
+            start: 95,
+            end: 101,
+        },
+    },
+    Token {
+        kind: Detach,
+        span: Span {
+            start: 102,
+            end: 108,
+        },
+    },
+    Token {
+        kind: Index,
+        span: Span {
+            start: 109,
+            end: 114,
+        },
+    },
+    Token {
+        kind: On,
+        span: Span {
+            start: 115,
+            end: 117,
+        },
+    },
+    Token {
+        kind: Drop,
+        span: Span {
+            start: 118,
+            end: 122,
+        },
+    },
+    Token {
+        kind: Explain,
+        span: Span {
+            start: 123,
+            end: 130,
+        },
+    },
+    Token {
+        kind: Profile,
+        span: Span {
+            start: 131,
+            end: 138,
+        },
+    },
+    Token {
+        kind: And,
+        span: Span {
+            start: 139,
+            end: 142,
+        },
+    },
+    Token {
+        kind: Or,
+        span: Span {
+            start: 143,
+            end: 145,
+        },
+    },
+    Token {
+        kind: Not,
+        span: Span {
+            start: 146,
+            end: 149,
+        },
+    },
+    Token {
+        kind: Is,
+        span: Span {
+            start: 150,
+            end: 152,
+        },
+    },
+    Token {
+        kind: In,
+        span: Span {
+            start: 153,
+            end: 155,
+        },
+    },
+    Token {
+        kind: Starts,
+        span: Span {
+            start: 156,
+            end: 162,
+        },
+    },
+    Token {
+        kind: Ends,
+        span: Span {
+            start: 163,
+            end: 167,
+        },
+    },
+    Token {
+        kind: Contains,
+        span: Span {
+            start: 168,
+            end: 176,
+        },
+    },
+    Token {
+        kind: Merge,
+        span: Span {
+            start: 177,
+            end: 182,
+        },
+    },
+    Token {
+        kind: Unwind,
+        span: Span {
+            start: 183,
+            end: 189,
+        },
+    },
+    Token {
+        kind: Call,
+        span: Span {
+            start: 190,
+            end: 194,
+        },
+    },
+    Token {
+        kind: Optional,
+        span: Span {
+            start: 195,
+            end: 203,
+        },
+    },
+    Token {
+        kind: Eof,
+        span: Span {
+            start: 203,
+            end: 203,
+        },
+    },
+]

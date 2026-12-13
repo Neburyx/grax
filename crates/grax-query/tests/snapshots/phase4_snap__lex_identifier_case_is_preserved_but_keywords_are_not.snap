@@ -1,0 +1,50 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 51
+expression: tokens
+---
+[
+    Token {
+        kind: Ident(
+            "MyVar",
+        ),
+        span: Span {
+            start: 0,
+            end: 5,
+        },
+    },
+    Token {
+        kind: Ident(
+            "myVar",
+        ),
+        span: Span {
+            start: 6,
+            end: 11,
+        },
+    },
+    Token {
+        kind: Ident(
+            "MY_VAR",
+        ),
+        span: Span {
+            start: 12,
+            end: 18,
+        },
+    },
+    Token {
+        kind: Ident(
+            "_leading",
+        ),
+        span: Span {
+            start: 19,
+            end: 27,
+        },
+    },
+    Token {
+        kind: Eof,
+        span: Span {
+            start: 27,
+            end: 27,
+        },
+    },
+]

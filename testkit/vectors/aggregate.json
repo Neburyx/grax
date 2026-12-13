@@ -16,7 +16,7 @@
    ]
   }
  ],
- "adjudication_note": "The spec-derived expectations and the implementation agreed on every case; the one adjudication above is a wording inconsistency inside the spec, resolved by the owner, not an implementation disagreement.",
+ "adjudication_note": "The spec-derived expectations and the implementation agreed on every case; the one adjudication above is a wording inconsistency inside the spec, resolved by clarifying the spec, not an implementation disagreement.",
  "cases": [
   {
    "fn": "count_star",

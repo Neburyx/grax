@@ -279,21 +279,35 @@ mod tests {
     #[test]
     fn the_v8_inverse_requires_every_recorded_test_to_fail() {
         let v8 = v8();
-        let all = out("118 tests run: 0 passed, 118 failed, 488 skipped", "");
+        let n = V8_COUNT;
+        let all = out(
+            &format!("{n} tests run: 0 passed, {n} failed, 488 skipped"),
+            "",
+        );
         assert_eq!(check_v8(&v8, Some(100), &all), Ok(()));
-        let one_passes = out("118 tests run: 1 passed, 117 failed, 488 skipped", "");
+        let one_passes = out(
+            &format!("{n} tests run: 1 passed, {} failed, 488 skipped", n - 1),
+            "",
+        );
         assert!(check_v8(&v8, Some(100), &one_passes)
             .unwrap_err()
             .starts_with("stale exclusion"));
         let leaky = out(
-            "118 tests run: 0 passed, 118 failed (1 due to being leaky), 488 skipped",
+            &format!("{n} tests run: 0 passed, {n} failed (1 due to being leaky), 488 skipped"),
             "",
         );
         assert_eq!(
             check_v8(&v8, Some(100), &leaky).unwrap_err(),
-            "unexpected annotation in `118 failed (1 due to being leaky)`"
+            format!("unexpected annotation in `{n} failed (1 due to being leaky)`")
         );
-        let one_missing = out("117 tests run: 0 passed, 117 failed, 488 skipped", "");
+        let one_missing = out(
+            &format!(
+                "{} tests run: 0 passed, {} failed, 488 skipped",
+                n - 1,
+                n - 1
+            ),
+            "",
+        );
         assert!(check_v8(&v8, Some(100), &one_missing)
             .unwrap_err()
             .starts_with("stale exclusion"));
@@ -302,7 +316,10 @@ mod tests {
             .replacen("test(=t0) | ", "", 1);
         assert_eq!(
             check_v8(&shrunk, Some(100), &all).unwrap_err(),
-            "the V8 filterset names 117 tests, not the recorded 118"
+            format!(
+                "the V8 filterset names {} tests, not the recorded {n}",
+                n - 1
+            )
         );
         let selection = Selection {
             query_tests: vec!["phase4_agg".to_owned()],

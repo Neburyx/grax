@@ -1,0 +1,3334 @@
+{
+ "format": "grax-vectors/1",
+ "kind": "aggregate",
+ "spec": "spec/aggregate-semantics.md; each case's spec field lists the section numbers it follows",
+ "adjudications": [],
+ "adjudication_note": "The spec-derived expectations and the implementation agreed on every case; no disagreement was adjudicated.",
+ "cases": [
+  {
+   "fn": "count_star",
+   "note": "empty input counts zero rows",
+   "spec": "aggregate-semantics.md §2",
+   "input": [],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "0"
+    }
+   }
+  },
+  {
+   "fn": "count_star",
+   "note": "all-null rows still count as rows",
+   "spec": "aggregate-semantics.md §2, §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "3"
+    }
+   }
+  },
+  {
+   "fn": "count_star",
+   "note": "counts rows regardless of nulls",
+   "spec": "aggregate-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "3"
+    }
+   }
+  },
+  {
+   "fn": "count_star",
+   "note": "duplicate rows are both counted",
+   "spec": "aggregate-semantics.md §3",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "1"
+    },
+    {
+     "t": "node",
+     "db": "A",
+     "id": "1"
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "2"
+    }
+   }
+  },
+  {
+   "fn": "count",
+   "note": "empty input counts zero",
+   "spec": "aggregate-semantics.md §2",
+   "input": [],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "0"
+    }
+   }
+  },
+  {
+   "fn": "count",
+   "note": "all-null input counts zero",
+   "spec": "aggregate-semantics.md §2",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "0"
+    }
+   }
+  },
+  {
+   "fn": "count",
+   "note": "nulls are skipped",
+   "spec": "aggregate-semantics.md §1, §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "2"
+    }
+   }
+  },
+  {
+   "fn": "count",
+   "note": "every non-null value counts, whatever its type",
+   "spec": "aggregate-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": false
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "list",
+      "v": [
+       {
+        "t": "int",
+        "v": "1"
+       }
+      ]
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "4"
+    }
+   }
+  },
+  {
+   "fn": "count",
+   "note": "entities count when non-null",
+   "spec": "aggregate-semantics.md §3",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "1"
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "edge",
+     "db": "A",
+     "id": "5"
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "2"
+    }
+   }
+  },
+  {
+   "fn": "count",
+   "note": "duplicates are counted",
+   "spec": "aggregate-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "3"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "empty sum is Int 0",
+   "spec": "aggregate-semantics.md §2, §4",
+   "input": [],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "0"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "all-null sum is Int 0",
+   "spec": "aggregate-semantics.md §2, §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "0"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "all-Int sum is Int",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "3"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "6"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "nulls are skipped",
+   "spec": "aggregate-semantics.md §1, §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "3"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "negative Int total stays Int",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "-5"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "3"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "-2"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "Int sum at i64 max does not overflow",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "9223372036854775807"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "Int sum reaching exactly i64 max does not overflow",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775806"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "9223372036854775807"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "Int sum at i64 min does not overflow",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "-9223372036854775808"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "-9223372036854775808"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "opposite extremes cancel without overflow in either order",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "-9223372036854775808"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "-1"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "Int sum above i64 max is ArithmeticOverflow",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    }
+   ],
+   "expect": {
+    "error": "ArithmeticOverflow"
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "Int sum below i64 min is ArithmeticOverflow",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "-9223372036854775808"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "-1"
+     }
+    }
+   ],
+   "expect": {
+    "error": "ArithmeticOverflow"
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "two i64 max values overflow",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    }
+   ],
+   "expect": {
+    "error": "ArithmeticOverflow"
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "any Float input promotes the result to Float",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "2.5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "3.5"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "promoted result is Float even when integral",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "2.0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "3.0"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "all-Float sum is Float",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "1.5"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "2.5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "4.0"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "null skipped in a Float sum",
+   "spec": "aggregate-semantics.md §1, §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "1.5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "1.5"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "NaN propagates through sum",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "1.0"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "NaN propagates through a promoted sum",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "+Inf follows IEEE-754",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "inf"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "1.0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "inf"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "-Inf follows IEEE-754",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "-inf"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "1.0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "-inf"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "+Inf plus -Inf is NaN under IEEE-754",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "inf"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "-inf"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "a Float input accumulates in f64 so no ArithmeticOverflow is raised",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "0.5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "9223372036854775808.0"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "non-numeric inputs are skipped like NULL",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "3"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "all-string sum is Int 0",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "b"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "0"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "Bool is non-numeric and skipped",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": true
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "1"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "a stored list is non-numeric and skipped",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "list",
+      "v": [
+       {
+        "t": "int",
+        "v": "5"
+       }
+      ]
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "1"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "an entity is non-numeric and skipped",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "1"
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "2"
+    }
+   }
+  },
+  {
+   "fn": "sum",
+   "note": "non-numeric skipped alongside a Float",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "x"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "1.5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "1.5"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "empty avg is NULL",
+   "spec": "aggregate-semantics.md §2, §4",
+   "input": [],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "null"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "all-null avg is NULL",
+   "spec": "aggregate-semantics.md §2, §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "null"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "avg is Float",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "1.5"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "avg of Ints is Float, not Int",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "4"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "3.0"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "nulls are skipped and not counted",
+   "spec": "aggregate-semantics.md §1, §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "1.5"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "mixed Int and Float avg",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "2.5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "1.75"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "any NaN input gives NaN",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "1.0"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "+Inf follows IEEE-754",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "inf"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "inf"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "avg accumulates in f64 and never raises ArithmeticOverflow",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "9223372036854775808.0"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "a lone non-numeric input leaves nothing to average",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "null"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "non-numeric skipped and not counted",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "4"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "4.0"
+    }
+   }
+  },
+  {
+   "fn": "avg",
+   "note": "single Int avg is Float",
+   "spec": "aggregate-semantics.md §4",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "7"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "7.0"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "empty min is NULL",
+   "spec": "aggregate-semantics.md §2, §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "null"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "all-null min is NULL",
+   "spec": "aggregate-semantics.md §2, §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "null"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "empty max is NULL",
+   "spec": "aggregate-semantics.md §2, §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "null"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "all-null max is NULL",
+   "spec": "aggregate-semantics.md §2, §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "null"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "min of Ints",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "3"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "1"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "max of Ints",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "3"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "3"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "nulls skipped (min)",
+   "spec": "aggregate-semantics.md §1, §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "2"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "nulls skipped (max)",
+   "spec": "aggregate-semantics.md §1, §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "2"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "min over mixed Int and Float is by real value",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "1.5"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "1"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "max over mixed Int and Float is by real value",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "1.5"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "2"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "max over inputs containing NaN is NaN",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "2.0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "min is dominated by non-NaN inputs",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "2.0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "1"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "min over only NaN is NaN",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "max over only NaN is NaN",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "NaN is above +Inf",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "inf"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "+Inf is below NaN",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "inf"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "inf"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "-Inf is the numeric minimum",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "-inf"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "3"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "-inf"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "+Inf is above every Int",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "inf"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "inf"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "Int 2^53+1 is above Float 2^53 by exact value",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9007199254740993"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "9007199254740992.0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "9007199254740993"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "Float 2^53 is below Int 2^53+1 by exact value",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9007199254740993"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "9007199254740992.0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "9007199254740992.0"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "Float 2^63 is above i64 max by exact value",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "9223372036854775808.0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "9223372036854775808.0"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "i64 max is below Float 2^63 by exact value",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "9223372036854775807"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "9223372036854775808.0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "9223372036854775807"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "min of strings",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "b"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "c"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "str",
+     "v": "a"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "max of strings",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "b"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "c"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "str",
+     "v": "c"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "strings compare by UTF-8 bytes: uppercase before lowercase",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "B"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "str",
+     "v": "B"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "strings compare by UTF-8 bytes: multi-byte after ASCII",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "z"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "é"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "str",
+     "v": "é"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "false is below true",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": true
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": false
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "bool",
+     "v": false
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "true is above false",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": true
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": false
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "bool",
+     "v": true
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "a number is below a string",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "5"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "a string is above a number",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "str",
+     "v": "a"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "Bool is the lowest scalar category",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": true
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "bool",
+     "v": true
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "String above Bool and Number",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": true
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "str",
+     "v": "a"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "Bytes are above String",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bytes",
+      "b64": "AA=="
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "bytes",
+     "b64": "AA=="
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "bytes compare bytewise and a proper prefix is the lesser",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "bytes",
+      "b64": "AAE="
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bytes",
+      "b64": "AQ=="
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bytes",
+      "b64": "AA=="
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "bytes",
+     "b64": "AA=="
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "bytes compare bytewise: 0x01 above 0x00 0x01",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "bytes",
+      "b64": "AAE="
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bytes",
+      "b64": "AQ=="
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bytes",
+      "b64": "AA=="
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "bytes",
+     "b64": "AQ=="
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "lists compare element-wise and the shorter is less on a common prefix",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "list",
+      "v": [
+       {
+        "t": "int",
+        "v": "1"
+       },
+       {
+        "t": "int",
+        "v": "2"
+       }
+      ]
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "list",
+      "v": [
+       {
+        "t": "int",
+        "v": "1"
+       }
+      ]
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "list",
+     "v": [
+      {
+       "t": "int",
+       "v": "1"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "longer list is greater on a common prefix",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "list",
+      "v": [
+       {
+        "t": "int",
+        "v": "1"
+       },
+       {
+        "t": "int",
+        "v": "2"
+       }
+      ]
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "list",
+      "v": [
+       {
+        "t": "int",
+        "v": "1"
+       }
+      ]
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "list",
+     "v": [
+      {
+       "t": "int",
+       "v": "1"
+      },
+      {
+       "t": "int",
+       "v": "2"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "lists compare element-wise",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "list",
+      "v": [
+       {
+        "t": "int",
+        "v": "1"
+       },
+       {
+        "t": "int",
+        "v": "2"
+       }
+      ]
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "list",
+      "v": [
+       {
+        "t": "int",
+        "v": "1"
+       },
+       {
+        "t": "int",
+        "v": "3"
+       }
+      ]
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "list",
+     "v": [
+      {
+       "t": "int",
+       "v": "1"
+      },
+      {
+       "t": "int",
+       "v": "3"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "Map is above List",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "list",
+      "v": [
+       {
+        "t": "int",
+        "v": "9"
+       }
+      ]
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "map",
+      "v": {}
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "map",
+     "v": {}
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "maps compare by (key, value) pairs",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "map",
+      "v": {
+       "a": {
+        "t": "int",
+        "v": "1"
+       }
+      }
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "map",
+      "v": {
+       "a": {
+        "t": "int",
+        "v": "2"
+       }
+      }
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "map",
+     "v": {
+      "a": {
+       "t": "int",
+       "v": "1"
+      }
+     }
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "a scalar is less than any entity",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "7"
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "int",
+     "v": "5"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "an entity is above any scalar",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "7"
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "node",
+    "db": "A",
+    "id": "7"
+   }
+  },
+  {
+   "fn": "min",
+   "note": "nodes of one lineage order by id",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "7"
+    },
+    {
+     "t": "node",
+     "db": "A",
+     "id": "2"
+    }
+   ],
+   "expect": {
+    "t": "node",
+    "db": "A",
+    "id": "2"
+   }
+  },
+  {
+   "fn": "max",
+   "note": "nodes of one lineage order by id (max)",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "7"
+    },
+    {
+     "t": "node",
+     "db": "A",
+     "id": "2"
+    }
+   ],
+   "expect": {
+    "t": "node",
+    "db": "A",
+    "id": "7"
+   }
+  },
+  {
+   "fn": "min",
+   "note": "Node category is below Edge regardless of id",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "edge",
+     "db": "A",
+     "id": "9"
+    },
+    {
+     "t": "node",
+     "db": "A",
+     "id": "100"
+    }
+   ],
+   "expect": {
+    "t": "node",
+    "db": "A",
+    "id": "100"
+   }
+  },
+  {
+   "fn": "max",
+   "note": "Path is the highest entity category",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "1"
+    },
+    {
+     "t": "edge",
+     "db": "A",
+     "id": "1"
+    },
+    {
+     "t": "path",
+     "db": "A",
+     "steps": [
+      {
+       "n": "1"
+      },
+      {
+       "e": "5"
+      },
+      {
+       "n": "2"
+      }
+     ]
+    }
+   ],
+   "expect": {
+    "t": "path",
+    "db": "A",
+    "steps": [
+     {
+      "n": "1"
+     },
+     {
+      "e": "5"
+     },
+     {
+      "n": "2"
+     }
+    ]
+   }
+  },
+  {
+   "fn": "min",
+   "note": "Node is the lowest entity category",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "1"
+    },
+    {
+     "t": "edge",
+     "db": "A",
+     "id": "1"
+    },
+    {
+     "t": "path",
+     "db": "A",
+     "steps": [
+      {
+       "n": "1"
+      },
+      {
+       "e": "5"
+      },
+      {
+       "n": "2"
+      }
+     ]
+    }
+   ],
+   "expect": {
+    "t": "node",
+    "db": "A",
+    "id": "1"
+   }
+  },
+  {
+   "fn": "max",
+   "note": "Edge category is above Node regardless of id",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "edge",
+     "db": "A",
+     "id": "9"
+    },
+    {
+     "t": "node",
+     "db": "A",
+     "id": "100"
+    }
+   ],
+   "expect": {
+    "t": "edge",
+    "db": "A",
+    "id": "9"
+   }
+  },
+  {
+   "fn": "max",
+   "note": "NULL is skipped even though it is the order maximum",
+   "spec": "aggregate-semantics.md §1, §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "str",
+     "v": "a"
+    }
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "empty collect is the empty list",
+   "spec": "aggregate-semantics.md §2",
+   "input": [],
+   "expect": {
+    "t": "rlist",
+    "v": []
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "all-null collect is the empty list, not a list of NULLs",
+   "spec": "aggregate-semantics.md §2, §6",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    }
+   ],
+   "expect": {
+    "t": "rlist",
+    "v": []
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "nulls skipped, arrival order kept",
+   "spec": "aggregate-semantics.md §6",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "rlist",
+    "v": [
+     {
+      "t": "value",
+      "v": {
+       "t": "int",
+       "v": "1"
+      }
+     },
+     {
+      "t": "value",
+      "v": {
+       "t": "int",
+       "v": "2"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "duplicates and arrival order preserved",
+   "spec": "aggregate-semantics.md §6",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "2"
+     }
+    }
+   ],
+   "expect": {
+    "t": "rlist",
+    "v": [
+     {
+      "t": "value",
+      "v": {
+       "t": "int",
+       "v": "2"
+      }
+     },
+     {
+      "t": "value",
+      "v": {
+       "t": "int",
+       "v": "1"
+      }
+     },
+     {
+      "t": "value",
+      "v": {
+       "t": "int",
+       "v": "2"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "Int and Float are collected as given",
+   "spec": "aggregate-semantics.md §6",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "1"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "1.0"
+     }
+    }
+   ],
+   "expect": {
+    "t": "rlist",
+    "v": [
+     {
+      "t": "value",
+      "v": {
+       "t": "int",
+       "v": "1"
+      }
+     },
+     {
+      "t": "value",
+      "v": {
+       "t": "float",
+       "v": "1.0"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "non-numeric and NaN values are collected",
+   "spec": "aggregate-semantics.md §6",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "a"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": true
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    }
+   ],
+   "expect": {
+    "t": "rlist",
+    "v": [
+     {
+      "t": "value",
+      "v": {
+       "t": "str",
+       "v": "a"
+      }
+     },
+     {
+      "t": "value",
+      "v": {
+       "t": "bool",
+       "v": true
+      }
+     },
+     {
+      "t": "value",
+      "v": {
+       "t": "float",
+       "v": "nan"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "entities are collected",
+   "spec": "aggregate-semantics.md §6",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "1"
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "null"
+     }
+    },
+    {
+     "t": "node",
+     "db": "A",
+     "id": "2"
+    }
+   ],
+   "expect": {
+    "t": "rlist",
+    "v": [
+     {
+      "t": "node",
+      "db": "A",
+      "id": "1"
+     },
+     {
+      "t": "node",
+      "db": "A",
+      "id": "2"
+     }
+    ]
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "a collected list may mix entities and scalars",
+   "spec": "aggregate-semantics.md §6",
+   "input": [
+    {
+     "t": "node",
+     "db": "A",
+     "id": "1"
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "int",
+      "v": "5"
+     }
+    }
+   ],
+   "expect": {
+    "t": "rlist",
+    "v": [
+     {
+      "t": "node",
+      "db": "A",
+      "id": "1"
+     },
+     {
+      "t": "value",
+      "v": {
+       "t": "int",
+       "v": "5"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "runtime lists collect as list elements",
+   "spec": "aggregate-semantics.md §6",
+   "input": [
+    {
+     "t": "rlist",
+     "v": [
+      {
+       "t": "value",
+       "v": {
+        "t": "int",
+        "v": "1"
+       }
+      }
+     ]
+    },
+    {
+     "t": "rlist",
+     "v": []
+    }
+   ],
+   "expect": {
+    "t": "rlist",
+    "v": [
+     {
+      "t": "rlist",
+      "v": [
+       {
+        "t": "value",
+        "v": {
+         "t": "int",
+         "v": "1"
+        }
+       }
+      ]
+     },
+     {
+      "t": "rlist",
+      "v": []
+     }
+    ]
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "runtime maps collect as list elements",
+   "spec": "aggregate-semantics.md §6",
+   "input": [
+    {
+     "t": "rmap",
+     "v": {
+      "a": {
+       "t": "value",
+       "v": {
+        "t": "int",
+        "v": "1"
+       }
+      }
+     }
+    }
+   ],
+   "expect": {
+    "t": "rlist",
+    "v": [
+     {
+      "t": "rmap",
+      "v": {
+       "a": {
+        "t": "value",
+        "v": {
+         "t": "int",
+         "v": "1"
+        }
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "fn": "collect",
+   "note": "a stored list collects as a single element",
+   "spec": "aggregate-semantics.md §6",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "list",
+      "v": [
+       {
+        "t": "int",
+        "v": "1"
+       },
+       {
+        "t": "int",
+        "v": "2"
+       }
+      ]
+     }
+    }
+   ],
+   "expect": {
+    "t": "rlist",
+    "v": [
+     {
+      "t": "value",
+      "v": {
+       "t": "list",
+       "v": [
+        {
+         "t": "int",
+         "v": "1"
+        },
+        {
+         "t": "int",
+         "v": "2"
+        }
+       ]
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

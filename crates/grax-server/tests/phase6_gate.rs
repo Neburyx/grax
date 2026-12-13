@@ -585,10 +585,10 @@ impl grax_cli::OutputSink for RecordingOutput {
 
 /// Bind a loopback listener for a Phase 6 acceptance row. **Every** bind failure is fatal.
 ///
-/// The contrast with `phase5_gate.rs`'s `bind_or_skip` is the point of this helper, and it is carried
-/// by the **return type**, not by convention: `bind_or_skip` returns `Option<..>`, and its `None` *is*
-/// the skip channel. This returns the pair unconditionally, so "skipped" is not expressible and a
-/// caller cannot mistake a denial for absence.
+/// Fail-closed binding is the point of this helper, and it is carried by the **return type**, not by
+/// convention: a helper that returns `Option<..>` has a `None` that *is* the skip channel (the retired
+/// `bind_or_skip` in `phase5_gate.rs` did). This returns the pair unconditionally, so "skipped" is not
+/// expressible and a caller cannot mistake a denial for absence.
 ///
 /// A type-level guarantee is deliberately preferred here over a source-text scan asserting the absence
 /// of a skip branch. Sub-slice 7a spent four review rounds hardening exactly that kind of text
@@ -598,9 +598,10 @@ impl grax_cli::OutputSink for RecordingOutput {
 /// ordinary skip *channel*; it does not by itself prove a `PermissionDenied` becomes a test failure.
 /// That conversion lives in [`require_phase6_bind`], which is where it is directly tested.
 ///
-/// Phase 5's skip behavior is correct for Phase 5 and is left untouched. It is wrong for Phase 6: the
-/// sub-slice spec (lines 446-448) states that an unavailable real remote surface cannot satisfy R22 or
-/// the named acceptance row, so a denied bind must fail the row rather than quietly pass it.
+/// Phase 5's rows once skipped on a denied bind and now fail closed as well (`bind_http_required`,
+/// `bind_grpc_required`). For Phase 6 the sub-slice spec (lines 446-448) states that an unavailable real
+/// remote surface cannot satisfy R22 or the named acceptance row, so a denied bind must fail the row
+/// rather than quietly pass it.
 async fn phase6_bind(cfg: &HttpConfig, test: &str) -> (TcpListener, SocketAddr) {
     require_phase6_bind(bind_listener(cfg).await, test)
 }
@@ -639,7 +640,7 @@ fn bind_failure_message(test: &str, err: &ListenerError) -> String {
     format!(
         "{test}: HARD ACCEPTANCE FAILURE -- {detail}. A Phase 6 parity row requires a real remote \
          surface, so a bind failure fails the row and is never downgraded to an environmental skip \
-         (unlike phase5_gate.rs's own bind_or_skip, which is correct for Phase 5)."
+         (the same rule phase5_gate.rs's listener rows now follow)."
     )
 }
 
@@ -671,7 +672,7 @@ async fn phase6_bind_succeeds_on_the_loopback_default() {
 }
 
 /// Every [`ListenerError`] variant — including the exact `Io(PermissionDenied)` that
-/// `phase5_gate.rs`'s `bind_or_skip` converts into a skip — is turned into a **test failure** by the
+/// the retired `phase5_gate.rs` `bind_or_skip` converted into a skip — is turned into a **test failure** by the
 /// real decision helper.
 ///
 /// **Round-1 review finding.** An earlier version asserted only on the string

@@ -8564,21 +8564,15 @@ mod phase5_gate {
 
     /// The resolved-feature policy gate at the test layer (mirrors the xtask `feature-policy`): the
     /// resolved `grax-server` feature graph enables tonic `codegen`+`server` but NO `rt-multi-thread`
-    /// anywhere. Skips gracefully if `cargo tree` cannot run (e.g. a network-less sandbox without a cargo).
+    /// anywhere. Fails closed if `cargo tree` cannot run: the gate runs under cargo.
     #[test]
     fn grpc_feature_graph_has_no_rt_multi_thread() {
-        let output = std::process::Command::new(env!("CARGO"))
-            .args(["tree", "-p", "grax-server", "-e", "features"])
-            .output();
-        let output = match output {
-            Ok(o) if o.status.success() => o,
-            _ => {
-                eprintln!(
-                    "SKIP: grpc_feature_graph_has_no_rt_multi_thread: `cargo tree` unavailable"
-                );
-                return;
-            }
-        };
+        let output = require_cargo_tree(
+            std::process::Command::new(env!("CARGO"))
+                .args(["tree", "-p", "grax-server", "-e", "features"])
+                .output(),
+            "grpc_feature_graph_has_no_rt_multi_thread",
+        );
         let tree = String::from_utf8_lossy(&output.stdout);
         assert!(
             !tree.contains("rt-multi-thread"),
@@ -9350,31 +9344,254 @@ mod phase5_gate {
         .expect("the blocking client task joins")
     }
 
-    /// Bind a listener for a socket-binding acceptance test, or gracefully SKIP (return `None`) ONLY when
-    /// the OS denies the bind syscall with `PermissionDenied` (EPERM). This is a deliberately narrow
-    /// restricted-sandbox portability escape: a review harness that blocks ALL socket binds would otherwise
-    /// false-fail these tests, even though they pass wherever a listener can physically be hosted. Every
-    /// environment that CAN bind — a normal dev machine and CI, where loopback binds are near-universally
-    /// allowed — still runs the FULL real-accepted-connection proof; only a pathologically-restricted
-    /// sandbox degrades to a clean skip. This is strictly better than `#[ignore]` (which would drop the
-    /// proof from the gate everywhere, including real CI). ANY other error is a hard `panic!` — a code
-    /// defect is never masked, only the physical inability to open a socket.
-    async fn bind_or_skip(
+    /// Bind an HTTP listener for a socket-binding acceptance test. **Fails closed**: a denied or otherwise
+    /// failed bind fails the named test and is never downgraded to a skip (the rule `phase6_gate.rs` applies
+    /// to its remote-surface rows). The gate host can bind loopback.
+    async fn bind_http_required(
         cfg: &HttpConfig,
         test: &str,
-    ) -> Option<(tokio::net::TcpListener, SocketAddr)> {
-        match bind_listener(cfg).await {
-            Ok(pair) => Some(pair),
+    ) -> (tokio::net::TcpListener, SocketAddr) {
+        require_http_bind(bind_listener(cfg).await, test)
+    }
+
+    /// The decision point for [`bind_http_required`], synchronous and generic so a synthetic error can
+    /// drive it. **Every** `Err` panics with the fatal marker and the test's own name.
+    fn require_http_bind<T>(result: Result<T, ListenerError>, test: &str) -> T {
+        match result {
+            Ok(value) => value,
             Err(ListenerError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!(
-                "SKIP: {test}: the environment denies socket bind ({e}); the real-connection proof \
-                 requires an environment that permits loopback binds"
-            );
-                None
+                panic!("{test}: HARD ACCEPTANCE FAILURE -- the environment denied the HTTP bind ({e}); a denied bind fails the row and is never a skip")
             }
+            Err(e) => panic!("{test}: HARD ACCEPTANCE FAILURE -- bind_listener failed: {e:?}"),
+        }
+    }
+
+    /// Like [`probe_loopback_addr_required`], but the port must differ from `taken` (the HTTP probe's),
+    /// so two live listeners never share a port.
+    fn probe_distinct_loopback_addr_required(test: &str, taken: SocketAddr) -> SocketAddr {
+        loop {
+            let addr = probe_loopback_addr_required(test);
+            if addr.port() != taken.port() {
+                return addr;
+            }
+        }
+    }
+
+    /// The decision point for the `cargo tree` feature-graph probe: a command that cannot be spawned, or
+    /// that exits unsuccessfully, fails the row (with its stderr) instead of skipping it.
+    fn require_cargo_tree(
+        result: std::io::Result<std::process::Output>,
+        test: &str,
+    ) -> std::process::Output {
+        match result {
+            Ok(output) if output.status.success() => output,
+            Ok(output) => panic!(
+                "{test}: HARD ACCEPTANCE FAILURE -- `cargo tree` exited with {} ({}); the gate runs under cargo, so this fails the row and is never a skip",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
             Err(e) => panic!(
-            "{test}: bind_listener failed unexpectedly (not a skippable PermissionDenied): {e:?}"
-        ),
+                "{test}: HARD ACCEPTANCE FAILURE -- `cargo tree` could not be run ({e}); the gate runs under cargo, so this fails the row and is never a skip"
+            ),
+        }
+    }
+
+    /// The non-gRPC rows that used to skip (`cargo tree` and the HTTP listener rows) fail closed: a denied
+    /// bind, an unrunnable `cargo tree` or a failing one, driven through the real decision helpers with each
+    /// row's own name, fails that row with the fatal marker and its name; and each row's own body still
+    /// binds through a fail-closed helper and contains no skip pattern.
+    #[test]
+    fn http_and_tooling_denial_fails_each_row_through_the_real_decision_helpers() {
+        const HTTP_BIND_ROWS: [&str; 3] = [
+            "listener_default_is_loopback",
+            "listener_safe_default",
+            "listener_remote_with_ack_starts_and_warns",
+        ];
+        /// Every direct probe site that used to skip: (row, probe label, helper). The label is the exact
+        /// string the real test passes, so a failure names the tail and protocol that was denied.
+        const PROBE_SITES: [(&str, &str, &str); 6] = [
+            (
+                "serve_http_serves_a_real_connection",
+                "serve_http_serves_a_real_connection",
+                "probe_loopback_addr_required",
+            ),
+            (
+                "lifecycle_shutdown_states_and_join_order",
+                "lifecycle_shutdown_states_and_join_order (real-listener tail, HTTP probe)",
+                "probe_loopback_addr_required",
+            ),
+            (
+                "lifecycle_shutdown_states_and_join_order",
+                "lifecycle_shutdown_states_and_join_order (real-listener tail, gRPC probe)",
+                "probe_distinct_loopback_addr_required",
+            ),
+            (
+                "lifecycle_shutdown_states_and_join_order",
+                "lifecycle_shutdown_states_and_join_order (listener-stop-failure tail, gRPC probe)",
+                "probe_loopback_addr_required",
+            ),
+            (
+                "one_service_writer_scheduler_and_governor_across_live_surfaces",
+                "one_service_writer_scheduler_and_governor_across_live_surfaces (HTTP probe)",
+                "probe_loopback_addr_required",
+            ),
+            (
+                "one_service_writer_scheduler_and_governor_across_live_surfaces",
+                "one_service_writer_scheduler_and_governor_across_live_surfaces (gRPC probe)",
+                "probe_distinct_loopback_addr_required",
+            ),
+        ];
+        const CARGO_ROW: &str = "grpc_feature_graph_has_no_rt_multi_thread";
+
+        fn text_of(payload: Box<dyn std::any::Any + Send>) -> String {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_else(|| "<non-string panic payload>".to_owned())
+        }
+        fn must_fail(label: &str, test: &str, case: impl FnOnce()) {
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(case))
+                .expect_err(&format!("{test}: {label} must fail the row, not skip"));
+            let text = text_of(payload);
+            assert!(
+                text.contains("HARD ACCEPTANCE FAILURE") && text.contains(test),
+                "{test}: {label} must fail with the marker and the row's name, got: {text}"
+            );
+        }
+        fn denied() -> std::io::Error {
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        }
+        /// The code of the named test (line comments removed), from its header to its closing brace.
+        fn code_of(source: &str, test: &str) -> String {
+            let header = [
+                format!("async fn {test}() {{\n"),
+                format!("fn {test}() {{\n"),
+            ]
+            .into_iter()
+            .find_map(|h| source.find(&h).map(|at| at + h.len()))
+            .unwrap_or_else(|| panic!("{test}: the acceptance test is missing"));
+            let body = &source[header..];
+            let end = body
+                .find("\n    }\n")
+                .unwrap_or_else(|| panic!("{test}: cannot find the end of the test body"));
+            body[..end]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        fn assert_free_of(code: &str, test: &str, banned: &[&str]) {
+            for pattern in banned {
+                assert!(
+                    !code.contains(pattern),
+                    "{test} must not contain `{pattern}`: a skip branch, an early exit or a hidden call"
+                );
+            }
+        }
+
+        // The decision helpers, driven with denials.
+        for test in HTTP_BIND_ROWS {
+            must_fail("HTTP PermissionDenied", test, || {
+                require_http_bind::<()>(Err(ListenerError::Io(denied())), test)
+            });
+            must_fail("HTTP InvalidConfiguration", test, || {
+                require_http_bind::<()>(Err(ListenerError::InvalidConfiguration), test)
+            });
+        }
+        for (_, label, _) in PROBE_SITES {
+            must_fail("probe denied", label, || {
+                let _ = require_probe_addr(Err(denied()), label);
+            });
+        }
+        must_fail("`cargo tree` cannot be spawned", CARGO_ROW, || {
+            let _ = require_cargo_tree(Err(denied()), CARGO_ROW);
+        });
+        {
+            let failing = std::process::Command::new(env!("CARGO"))
+                .arg("--this-is-not-a-cargo-flag")
+                .output()
+                .expect("cargo itself must be runnable here");
+            assert!(
+                !failing.status.success(),
+                "the probe command must really exit unsuccessfully"
+            );
+            must_fail("`cargo tree` exits unsuccessfully", CARGO_ROW, || {
+                let _ = require_cargo_tree(Ok(failing), CARGO_ROW);
+            });
+        }
+
+        // Each row's own body still goes through the helper and holds no skip pattern.
+        let source = include_str!("phase5_gate.rs");
+        let strict = [
+            "SKIP",
+            "return;",
+            "=> return",
+            " return ",
+            "PermissionDenied",
+            "/*",
+            "TcpListener::bind",
+            "if let",
+            "let Ok",
+            "let Some",
+            "let Err",
+            ".ok()",
+            "is_ok()",
+        ];
+        for test in HTTP_BIND_ROWS {
+            let code = code_of(source, test);
+            assert!(
+                code.contains(&format!("bind_http_required(&cfg, \"{test}\")")),
+                "{test} no longer binds through bind_http_required"
+            );
+            assert_free_of(&code, test, &strict);
+        }
+        {
+            let code = code_of(source, CARGO_ROW);
+            assert!(
+                code.contains(&format!("\"{CARGO_ROW}\",")) && code.contains("require_cargo_tree("),
+                "{CARGO_ROW} no longer runs `cargo tree` through require_cargo_tree"
+            );
+            assert_free_of(
+                &code,
+                CARGO_ROW,
+                &[
+                    "SKIP",
+                    "unavailable",
+                    "/*",
+                    "return;",
+                    "=> return",
+                    " return ",
+                ],
+            );
+        }
+        // The probe rows are long multi-surface tests with legitimate `if let` elsewhere, so the scan is
+        // narrower: every one of the six probe sites must still be its exact fail-closed call with its
+        // exact label inside its own row, and the rows hold no skip marker, raw probe bind or bare early
+        // return.
+        for (test, label, helper) in PROBE_SITES {
+            let code = code_of(source, test);
+            let compact: String = code.split_whitespace().collect();
+            assert!(
+                compact.contains(
+                    &format!("{helper}(\"{label}\"")
+                        .split_whitespace()
+                        .collect::<String>()
+                ),
+                "{label}: the probe no longer goes through {helper}"
+            );
+            assert_free_of(
+                &code,
+                test,
+                &[
+                    "SKIP",
+                    "PermissionDenied",
+                    "TcpListener::bind",
+                    "/*",
+                    "return;",
+                    "=> return",
+                ],
+            );
         }
     }
 
@@ -9409,17 +9626,14 @@ mod phase5_gate {
 
         // A real bind succeeds and the OS-assigned address is loopback with a real (non-zero) port. The
         // scoped `WarnCounter` proves a LOOPBACK bind emits NO non-loopback warning (a buggy impl that
-        // warned here would fail the `== 0` assertion). Skips gracefully only if the sandbox denies the
-        // bind syscall (see `bind_or_skip`).
+        // warned here would fail the `== 0` assertion). Fails closed if the bind is denied (see
+        // `bind_http_required`).
         let warns = Arc::new(AtomicUsize::new(0));
         let (listener, addr) = {
             let _sub = tracing::subscriber::set_default(WarnCounter {
                 count: warns.clone(),
             });
-            let Some(pair) = bind_or_skip(&cfg, "listener_default_is_loopback").await else {
-                return;
-            };
-            pair
+            bind_http_required(&cfg, "listener_default_is_loopback").await
         };
         assert_eq!(
             warns.load(Ordering::SeqCst),
@@ -9447,17 +9661,14 @@ mod phase5_gate {
             ExecutionService::start(db.clone(), ServerConfig::default()).expect("start service");
 
         let cfg = HttpConfig::default();
-        // Scoped `WarnCounter` proves the LOOPBACK bind emits NO non-loopback warning; skips gracefully
-        // only if the sandbox denies the bind syscall (see `bind_or_skip`).
+        // Scoped `WarnCounter` proves the LOOPBACK bind emits NO non-loopback warning; fails closed
+        // if the bind is denied (see `bind_http_required`).
         let warns = Arc::new(AtomicUsize::new(0));
         let (listener, addr) = {
             let _sub = tracing::subscriber::set_default(WarnCounter {
                 count: warns.clone(),
             });
-            let Some(pair) = bind_or_skip(&cfg, "listener_safe_default").await else {
-                return;
-            };
-            pair
+            bind_http_required(&cfg, "listener_safe_default").await
         };
         assert_eq!(
             warns.load(Ordering::SeqCst),
@@ -9554,18 +9765,14 @@ mod phase5_gate {
             ..HttpConfig::default()
         };
 
-        // Capture the bind-time warning with a thread-local subscriber (see `WarnCounter`). Skips
-        // gracefully only if the sandbox denies the bind syscall (see `bind_or_skip`).
+        // Capture the bind-time warning with a thread-local subscriber (see `WarnCounter`). Fails
+        // closed if the bind is denied (see `bind_http_required`).
         let warns = Arc::new(AtomicUsize::new(0));
         let (listener, addr) = {
             let _sub = tracing::subscriber::set_default(WarnCounter {
                 count: warns.clone(),
             });
-            let Some(pair) = bind_or_skip(&cfg, "listener_remote_with_ack_starts_and_warns").await
-            else {
-                return;
-            };
-            pair
+            bind_http_required(&cfg, "listener_remote_with_ack_starts_and_warns").await
         };
         assert_eq!(
         warns.load(Ordering::SeqCst),
@@ -9748,7 +9955,7 @@ mod phase5_gate {
     /// INTERNALLY, so this is the one test that exercises `serve_http`'s own bind→serve composition over a
     /// real accepted connection (closing the reviewer-flagged gap that `serve_http` was only compile-checked).
     /// A throwaway probe bind both discovers a free loopback port to hand to `serve_http` (which reports no
-    /// address of its own) and detects a socket-denying sandbox, skipping gracefully only on `PermissionDenied`.
+    /// address of its own) and fails the row closed if the bind is denied.
     #[tokio::test]
     async fn serve_http_serves_a_real_connection() {
         let path = tmp_path("serve-http-e2e");
@@ -9761,23 +9968,7 @@ mod phase5_gate {
 
         // Probe for a free loopback port (and detect a socket-denying sandbox) with a throwaway bind, then
         // hand that exact address to `serve_http`, which binds internally and exposes no address itself.
-        let addr = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-            Ok(l) => {
-                let a = l.local_addr().expect("probe local_addr");
-                drop(l);
-                a
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!(
-                "SKIP: serve_http_serves_a_real_connection: the environment denies socket bind ({e}); \
-                 the real-connection proof requires an environment that permits loopback binds"
-            );
-                return;
-            }
-            Err(e) => {
-                panic!("unexpected probe-bind failure (not a skippable PermissionDenied): {e}")
-            }
-        };
+        let addr = probe_loopback_addr_required("serve_http_serves_a_real_connection");
 
         let cfg = HttpConfig {
             bind_addr: addr,
@@ -10987,8 +11178,8 @@ mod phase5_gate {
         );
 
         // A separate, independently scoped fixture: real HTTP and gRPC listeners started through the
-        // public serve_http/serve_grpc entry points must join cleanly after public shutdown. Only this
-        // tail is skippable on a socket-denying sandbox -- every assertion above has already passed.
+        // public serve_http/serve_grpc entry points must join cleanly after public shutdown. This tail
+        // fails closed on a denied bind like every other row.
         {
             let listener_path = tmp_path("lifecycle-shutdown-real-listeners");
             let _listener_guard = TempPath(listener_path.clone());
@@ -11002,45 +11193,13 @@ mod phase5_gate {
             let listener_grpc_adapter =
                 GrpcAdapter::new(listener_svc.clone(), GrpcConfig::default());
 
-            let http_addr = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(l) => {
-                    let a = l.local_addr().expect("probe local_addr");
-                    drop(l);
-                    a
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    eprintln!(
-                    "SKIP: lifecycle_shutdown_states_and_join_order (real-listener tail): the HTTP \
-                     probe bind is denied ({e})"
-                );
-                    return;
-                }
-                Err(e) => {
-                    panic!("unexpected HTTP probe-bind failure (not a skippable PermissionDenied): {e}")
-                }
-            };
-            let grpc_addr = loop {
-                match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                    Ok(l) => {
-                        let a = l.local_addr().expect("probe local_addr");
-                        drop(l);
-                        if a.port() == http_addr.port() {
-                            continue;
-                        }
-                        break a;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                        eprintln!(
-                        "SKIP: lifecycle_shutdown_states_and_join_order (real-listener tail): the \
-                         gRPC probe bind is denied ({e})"
-                    );
-                        return;
-                    }
-                    Err(e) => panic!(
-                    "unexpected gRPC probe-bind failure (not a skippable PermissionDenied): {e}"
-                ),
-                }
-            };
+            let http_addr = probe_loopback_addr_required(
+                "lifecycle_shutdown_states_and_join_order (real-listener tail, HTTP probe)",
+            );
+            let grpc_addr = probe_distinct_loopback_addr_required(
+                "lifecycle_shutdown_states_and_join_order (real-listener tail, gRPC probe)",
+                http_addr,
+            );
 
             let http_cfg = HttpConfig {
                 bind_addr: http_addr,
@@ -11114,23 +11273,9 @@ mod phase5_gate {
             let failed_app = router(failed_svc.clone(), 1_000_000);
             let failed_grpc_adapter = GrpcAdapter::new(failed_svc.clone(), GrpcConfig::default());
 
-            let failed_grpc_addr = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(l) => {
-                    let a = l.local_addr().expect("probe local_addr");
-                    drop(l);
-                    a
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    eprintln!(
-                    "SKIP: lifecycle_shutdown_states_and_join_order (listener-stop-failure tail): \
-                     the gRPC probe bind is denied ({e})"
-                );
-                    return;
-                }
-                Err(e) => {
-                    panic!("unexpected gRPC probe-bind failure (not a skippable PermissionDenied): {e}")
-                }
-            };
+            let failed_grpc_addr = probe_loopback_addr_required(
+                "lifecycle_shutdown_states_and_join_order (listener-stop-failure tail, gRPC probe)",
+            );
             let failed_grpc_cfg = GrpcConfig {
                 bind_addr: failed_grpc_addr,
                 ..GrpcConfig::default()
@@ -11929,45 +12074,13 @@ mod phase5_gate {
         assert!(db.is_serving(), "the claim is held once the service starts");
 
         // ---- Real, simultaneously live HTTP + gRPC listeners (not in-process adapters) --------------
-        let http_addr = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-            Ok(l) => {
-                let a = l.local_addr().expect("probe local_addr");
-                drop(l);
-                a
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!(
-                    "SKIP: one_service_writer_scheduler_and_governor_across_live_surfaces: the HTTP \
-                     probe bind is denied ({e})"
-                );
-                return;
-            }
-            Err(e) => {
-                panic!("unexpected HTTP probe-bind failure (not a skippable PermissionDenied): {e}")
-            }
-        };
-        let grpc_addr = loop {
-            match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(l) => {
-                    let a = l.local_addr().expect("probe local_addr");
-                    drop(l);
-                    if a.port() == http_addr.port() {
-                        continue;
-                    }
-                    break a;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    eprintln!(
-                        "SKIP: one_service_writer_scheduler_and_governor_across_live_surfaces: the \
-                         gRPC probe bind is denied ({e})"
-                    );
-                    return;
-                }
-                Err(e) => panic!(
-                    "unexpected gRPC probe-bind failure (not a skippable PermissionDenied): {e}"
-                ),
-            }
-        };
+        let http_addr = probe_loopback_addr_required(
+            "one_service_writer_scheduler_and_governor_across_live_surfaces (HTTP probe)",
+        );
+        let grpc_addr = probe_distinct_loopback_addr_required(
+            "one_service_writer_scheduler_and_governor_across_live_surfaces (gRPC probe)",
+            http_addr,
+        );
         let http_cfg = HttpConfig {
             bind_addr: http_addr,
             ..HttpConfig::default()

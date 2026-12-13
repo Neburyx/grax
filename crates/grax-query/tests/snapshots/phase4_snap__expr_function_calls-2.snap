@@ -1,0 +1,23 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 228
+expression: e
+---
+Expr {
+    kind: FunctionCall {
+        name: "count",
+        args: [
+            Expr {
+                kind: Wildcard,
+                span: Span {
+                    start: 6,
+                    end: 7,
+                },
+            },
+        ],
+    },
+    span: Span {
+        start: 0,
+        end: 8,
+    },
+}

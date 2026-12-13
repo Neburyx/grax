@@ -1,0 +1,45 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 166
+expression: e
+---
+Expr {
+    kind: Binary {
+        op: Mul,
+        lhs: Expr {
+            kind: Unary {
+                op: Neg,
+                expr: Expr {
+                    kind: Literal(
+                        Int(
+                            2,
+                        ),
+                    ),
+                    span: Span {
+                        start: 1,
+                        end: 2,
+                    },
+                },
+            },
+            span: Span {
+                start: 0,
+                end: 2,
+            },
+        },
+        rhs: Expr {
+            kind: Literal(
+                Int(
+                    3,
+                ),
+            ),
+            span: Span {
+                start: 5,
+                end: 6,
+            },
+        },
+    },
+    span: Span {
+        start: 0,
+        end: 6,
+    },
+}

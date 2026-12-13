@@ -1,0 +1,52 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 226
+expression: e
+---
+Expr {
+    kind: FunctionCall {
+        name: "coalesce",
+        args: [
+            Expr {
+                kind: Variable(
+                    "a",
+                ),
+                span: Span {
+                    start: 9,
+                    end: 10,
+                },
+            },
+            Expr {
+                kind: PropertyAccess(
+                    Expr {
+                        kind: Variable(
+                            "b",
+                        ),
+                        span: Span {
+                            start: 12,
+                            end: 13,
+                        },
+                    },
+                    "c",
+                ),
+                span: Span {
+                    start: 12,
+                    end: 15,
+                },
+            },
+            Expr {
+                kind: Parameter(
+                    "p",
+                ),
+                span: Span {
+                    start: 17,
+                    end: 19,
+                },
+            },
+        ],
+    },
+    span: Span {
+        start: 0,
+        end: 20,
+    },
+}

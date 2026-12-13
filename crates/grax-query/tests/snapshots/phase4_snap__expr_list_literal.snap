@@ -1,0 +1,48 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 238
+expression: e
+---
+Expr {
+    kind: ListLiteral(
+        [
+            Expr {
+                kind: Literal(
+                    Int(
+                        1,
+                    ),
+                ),
+                span: Span {
+                    start: 1,
+                    end: 2,
+                },
+            },
+            Expr {
+                kind: Literal(
+                    Int(
+                        2,
+                    ),
+                ),
+                span: Span {
+                    start: 4,
+                    end: 5,
+                },
+            },
+            Expr {
+                kind: Literal(
+                    Int(
+                        3,
+                    ),
+                ),
+                span: Span {
+                    start: 7,
+                    end: 8,
+                },
+            },
+        ],
+    ),
+    span: Span {
+        start: 0,
+        end: 9,
+    },
+}

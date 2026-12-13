@@ -1,0 +1,26 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 140
+expression: e
+---
+Expr {
+    kind: LabelTest(
+        Expr {
+            kind: Variable(
+                "a",
+            ),
+            span: Span {
+                start: 0,
+                end: 1,
+            },
+        },
+        [
+            "Person",
+            "Employee",
+        ],
+    ),
+    span: Span {
+        start: 0,
+        end: 17,
+    },
+}

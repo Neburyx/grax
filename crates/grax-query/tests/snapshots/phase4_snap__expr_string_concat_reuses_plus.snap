@@ -1,0 +1,36 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 220
+expression: e
+---
+Expr {
+    kind: Binary {
+        op: Add,
+        lhs: Expr {
+            kind: Literal(
+                Str(
+                    "a",
+                ),
+            ),
+            span: Span {
+                start: 0,
+                end: 3,
+            },
+        },
+        rhs: Expr {
+            kind: Literal(
+                Str(
+                    "b",
+                ),
+            ),
+            span: Span {
+                start: 6,
+                end: 9,
+            },
+        },
+    },
+    span: Span {
+        start: 0,
+        end: 9,
+    },
+}

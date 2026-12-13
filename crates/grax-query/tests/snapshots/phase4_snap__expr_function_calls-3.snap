@@ -1,0 +1,25 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 230
+expression: e
+---
+Expr {
+    kind: FunctionCall {
+        name: "labels",
+        args: [
+            Expr {
+                kind: Variable(
+                    "n",
+                ),
+                span: Span {
+                    start: 7,
+                    end: 8,
+                },
+            },
+        ],
+    },
+    span: Span {
+        start: 0,
+        end: 9,
+    },
+}

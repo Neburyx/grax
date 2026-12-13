@@ -1,0 +1,24 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 370
+expression: e
+---
+Expr {
+    kind: PropertyAccess(
+        Expr {
+            kind: FunctionCall {
+                name: "foo",
+                args: [],
+            },
+            span: Span {
+                start: 0,
+                end: 5,
+            },
+        },
+        "bar",
+    ),
+    span: Span {
+        start: 0,
+        end: 9,
+    },
+}

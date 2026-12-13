@@ -96,7 +96,7 @@ mod tests {
     fn accepts_the_three_arguments_in_any_order() {
         let expected = Ok(DiffArgs {
             input: PathBuf::from("target/llvm-cov/phase5.json"),
-            base: "52f3449".to_owned(),
+            base: "05e398e".to_owned(),
             min_lines: 80,
         });
         assert_eq!(
@@ -104,7 +104,7 @@ mod tests {
                 "--input",
                 "target/llvm-cov/phase5.json",
                 "--base",
-                "52f3449",
+                "05e398e",
                 "--min-lines",
                 "80"
             ]),
@@ -115,7 +115,7 @@ mod tests {
                 "--min-lines",
                 "80",
                 "--base",
-                "52f3449",
+                "05e398e",
                 "--input",
                 "target/llvm-cov/phase5.json"
             ]),

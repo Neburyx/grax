@@ -13,7 +13,7 @@ use crate::coverage::summary::raw_verdict;
 pub const A5_EXPORT: &str = "target/llvm-cov/phase5.json";
 
 /// Owner decision 2026-12-11 (M5 division Q3): the repository root.
-pub const A5_DIFF_BASE: &str = "52f3449d1d8b814a8ae86942198d26a9ece98947";
+pub const A5_DIFF_BASE: &str = "05e398e6b6482cf2270313f5f7b2444559306a57";
 
 /// The first receipt: the strict command with `--json-out`.
 pub const A5_COVERAGE_RECEIPT: &str =
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(
             a5_diff_receipt(),
             "cargo run -p xtask -- coverage-diff --input target/llvm-cov/phase5.json \
-             --base 52f3449d1d8b814a8ae86942198d26a9ece98947 --min-lines 80"
+             --base 05e398e6b6482cf2270313f5f7b2444559306a57 --min-lines 80"
         );
         assert!(A5_COVERAGE_RECEIPT.ends_with(&format!("--json-out {A5_EXPORT}")));
     }
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn wrong_baseline() {
-        for base in ["", "52f3449", "33b532f"] {
+        for base in ["", "05e398e", "33b532f"] {
             let mut run = a5(90, 100);
             run.baseline = base.to_owned();
             assert!(is_fail(&run, "baseline"), "{base}");

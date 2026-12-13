@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn a6_baseline_must_be_empty() {
         let mut run = a6((100, 100), (10, 10));
-        run.baseline = "52f3449d1d8b814a8ae86942198d26a9ece98947".to_owned();
+        run.baseline = "05e398e6b6482cf2270313f5f7b2444559306a57".to_owned();
         assert!(is_fail(&verdict(&run), "must be empty for A6"));
     }
 

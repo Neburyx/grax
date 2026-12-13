@@ -70,7 +70,7 @@ pub enum Action {
     Runtime(RuntimeLeg),
     /// `cargo test --doc`, one library package per invocation.
     Doctests,
-    /// `coverage-produce` in process; A6 `pass`, A5 `pass` or `recorded miss`.
+    /// `coverage-produce` in process; both A6 and A5 must be `pass`.
     Coverage,
     FeaturePolicy,
     WireContract,

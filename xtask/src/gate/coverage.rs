@@ -1,6 +1,6 @@
 //! The coverage stage: `coverage-produce` in process on the invoking revision, then its class
-//! lines. A6 must be `pass`; A5 `pass` or `recorded miss`. The strict `coverage --profile` exits
-//! stay supplements of the hand-built gate.
+//! lines. Both A6 and A5 must be `pass`. The strict `coverage --profile` exits stay supplements
+//! of the hand-built gate.
 
 /// The value of the one `coverage-produce <profile>: class <value>` line; missing or repeated
 /// fails.
@@ -33,8 +33,8 @@ pub fn check(code: i32, out: &[String], err: &[String]) -> Result<(), String> {
         other => return Err(format!("a6 is `{other}`, not `pass`")),
     }
     match class(out, "a5")? {
-        "pass" | "recorded miss" => Ok(()),
-        other => Err(format!("a5 is `{other}`, not `pass` or `recorded miss`")),
+        "pass" => Ok(()),
+        other => Err(format!("a5 is `{other}`, not `pass`")),
     }
 }
 
@@ -49,14 +49,17 @@ mod tests {
     const MISS: &str = "coverage-produce a5: miss lines 50/100 are below the 80% floor";
 
     #[test]
-    fn a_recorded_a5_miss_with_a6_passing_passes() {
+    fn a_recorded_a5_miss_is_rejected_and_a_passing_a5_is_accepted() {
         let out = lines(&[
             "report text",
             "coverage-produce a5: class recorded miss",
             MISS,
             "coverage-produce a6: class pass",
         ]);
-        assert_eq!(check(0, &out, &[]), Ok(()));
+        assert_eq!(
+            check(0, &out, &[]).unwrap_err(),
+            "a5 is `recorded miss`, not `pass`"
+        );
         let both = lines(&[
             "coverage-produce a5: class pass",
             "coverage-produce a6: class pass",
@@ -74,10 +77,7 @@ mod tests {
             check(1, &red, &[]).unwrap_err(),
             "coverage-produce exited 1"
         );
-        assert_eq!(
-            check(0, &red, &[]).unwrap_err(),
-            "a5 is `red`, not `pass` or `recorded miss`"
-        );
+        assert_eq!(check(0, &red, &[]).unwrap_err(), "a5 is `red`, not `pass`");
         let a6_miss = lines(&[
             "coverage-produce a5: class pass",
             "coverage-produce a6: class recorded miss",
@@ -103,7 +103,7 @@ mod tests {
             "the producer reported: coverage-produce: refused: the tree is dirty at the start: ?? x"
         );
         let passing = lines(&[
-            "coverage-produce a5: class recorded miss",
+            "coverage-produce a5: class pass",
             "coverage-produce a6: class pass",
         ]);
         let leg = lines(&["coverage-produce a6: leg failed: nextest list failed"]);

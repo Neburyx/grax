@@ -57,7 +57,7 @@ pub fn parse(rest: &[OsString]) -> Option<Phase> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// The unfiltered all-targets check; its compile failures equal the census-blocked class.
+    /// The unfiltered all-targets check; every target must compile.
     Census,
     /// `$CARGO <args>` at the workspace root, output inherited.
     Cargo(Vec<&'static str>),
@@ -366,7 +366,7 @@ fn coverage() -> Result<(), String> {
     coverage::check(code, &out, &err)
 }
 
-/// Runs the census check, capturing stderr, and compares it with the census-blocked class.
+/// Runs the census check, capturing stderr; any target that fails to compile fails the stage.
 fn census() -> Result<(), String> {
     let mut check = cargo();
     check
@@ -377,11 +377,9 @@ fn census() -> Result<(), String> {
         .output()
         .map_err(|error| format!("cannot run `cargo check`: {error}"))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    match census::evaluate(output.status.code(), &stderr, &targets::census_blocked()) {
-        Ok(keys) => {
-            for (package, name) in keys {
-                println!("gate: census: {package} test {name} does not compile (census-blocked)");
-            }
+    match census::evaluate(output.status.code(), &stderr) {
+        Ok(()) => {
+            println!("gate: census: every target compiles (0 allowed keys)");
             Ok(())
         }
         Err(error) => {

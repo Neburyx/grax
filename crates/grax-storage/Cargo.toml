@@ -38,15 +38,11 @@ criterion.workspace = true
 # grax-traverse/control-test): unifies `fault-injection` on for this crate's own `tests/*.rs`
 # integration targets under `cargo nextest run --workspace`, with no xtask/CI wiring needed.
 grax-storage = { workspace = true, features = ["fault-injection"] }
-# Test-only: `phase_r_slice4b_closed_inventory.rs`'s manifest-boundary check resolves each audited
-# crate's normal dependencies via `cargo metadata` (authoritative over hand-parsing Cargo.toml --
-# already resolves workspace-inherited renames, inline-table formatting, and target-specific
-# dependency tables) and parses its JSON output.
+# Dev-dependency: no compiled test, bench or source target of this crate uses it at present; the
+# pinned-expectations file `tests/pins/closed_inventory.rs` is data read by other crates and is
+# never compiled here.
 serde_json.workspace = true
-# Test-only: `phase_r_slice4b_closed_inventory.rs`'s `IndexJobRead` associated-surface inventory
-# parses the crate's own source as real Rust syntax (resolving local type aliases, rejecting any
-# associated item) rather than text-scanning, which proved evadable by a type-alias impl block or
-# an associated const fn-pointer.
+# Dev-dependency: as for `serde_json` above, no compiled target of this crate uses it at present.
 syn.workspace = true
 
 [[bench]]

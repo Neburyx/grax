@@ -1633,7 +1633,7 @@ fn preflight_pin_self_test() {
     );
 }
 
-/// The closed inventory's `builder.rs` pin (`phase_r_slice4b_closed_inventory.rs:10875-10877`):
+/// The closed inventory's `builder.rs` pin:
 /// `Plan`'s default topology parameter, spelled on one line.
 const BUILDER_PIN: &str = "T: PlanTopology + ?Sized = StoreProductTopology<SnapshotRead>";
 

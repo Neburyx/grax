@@ -1,16 +1,10 @@
 //! The gate's compile and selection exclusions, checked against `cargo metadata`, and the Clippy
 //! legs they produce.
 
-use std::collections::BTreeSet;
-
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
-    /// Does not compile; the census must observe exactly this class.
-    /// No target is blocked at present; the census then requires every target to compile.
-    #[allow(dead_code)]
-    CensusBlocked,
     /// OS-2: compiles, but the gate neither lints nor runs it.
     Os2,
     /// OS-2 inside the gate; the hand-built M1–M3 clauses lint and run it as a supplement.
@@ -95,15 +89,6 @@ pub const EXCLUSIONS: [Exclusion; 24] = [
         reason: OS2,
     },
 ];
-
-/// The census's allowed set: `(package, test)` of every census-blocked exclusion.
-pub fn census_blocked() -> BTreeSet<(String, String)> {
-    EXCLUSIONS
-        .iter()
-        .filter(|exclusion| exclusion.class == Class::CensusBlocked)
-        .map(|exclusion| (exclusion.package.to_owned(), exclusion.name.to_owned()))
-        .collect()
-}
 
 /// What the selectively linted packages contribute, validated against the metadata.
 #[derive(Debug, PartialEq, Eq)]
@@ -256,6 +241,7 @@ pub fn clippy_args(leg: Leg, selection: &Selection) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::BTreeSet;
 
     fn target(kind: &str, name: &str) -> Value {
         json!({ "kind": [kind], "name": name })
@@ -266,7 +252,7 @@ mod tests {
         let mut query = vec![
             target("lib", "grax_query"),
             target("test", "phase4_agg"),
-            target("test", "phase6b_slice3"),
+            target("test", "phase4_scan"),
             target("test", "phase6b_gate"),
         ];
         let mut bench = vec![target("lib", "graxbench"), target("bin", "grax-read")];
@@ -296,7 +282,6 @@ mod tests {
     #[test]
     fn the_exclusion_classes_have_the_decided_membership() {
         let count = |class| EXCLUSIONS.iter().filter(|e| e.class == class).count();
-        assert_eq!(count(Class::CensusBlocked), 0);
         assert_eq!(count(Class::Os2SupplementVerified), 6);
         assert_eq!(count(Class::Os2), 18);
         let unique: BTreeSet<_> = EXCLUSIONS
@@ -304,7 +289,6 @@ mod tests {
             .map(|e| (e.package, e.kind, e.name))
             .collect();
         assert_eq!(unique.len(), EXCLUSIONS.len());
-        assert!(census_blocked().is_empty());
     }
 
     #[test]
@@ -312,7 +296,7 @@ mod tests {
         let selection = Selection::from_metadata(&fixture()).unwrap();
         assert_eq!(
             selection.query_tests,
-            ["phase4_agg", "phase6b_slice3", "phase6b_gate"]
+            ["phase4_agg", "phase4_scan", "phase6b_gate"]
         );
         let tail = "--no-deps -- -D warnings";
         let expect = |leg, middle: &str| {
@@ -327,7 +311,7 @@ mod tests {
         );
         expect(
             Leg::Query,
-            "-p grax-query --lib --test phase4_agg --test phase6b_slice3 --test phase6b_gate",
+            "-p grax-query --lib --test phase4_agg --test phase4_scan --test phase6b_gate",
         );
         expect(Leg::QueryUnit, "-p grax-query --lib --profile test");
         expect(Leg::Bench, "-p graxbench --lib --bins");

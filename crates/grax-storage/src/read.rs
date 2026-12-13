@@ -113,9 +113,8 @@ impl SnapshotRead {
 /// those original call sites off `IndexJobRead` entirely (Phase R Slice 5 sub-slice 5c, Stories 4
 /// and 6, converting `apply_create_index`/`apply_drop_index`; sub-slice 5e Story 1, eliminating
 /// `apply_reclaim_failed_generation`'s own two sites); the current live count is one call site in
-/// one function (`run_index_job_segment_txn`) -- see `phase_r_slice4b_closed_inventory.rs`'s own
-/// executable count, which is authoritative and updated as each further reduction lands, rather
-/// than this prose.
+/// one function (`run_index_job_segment_txn`); no test counts these call sites now, so this prose
+/// is a hand-maintained statement and the source is authoritative.
 pub struct LocalRead<'txn> {
     inner: SelectedLocalRead<'txn>,
     /// Consulted by every operation below at call time (RDB-R-BR05).
@@ -257,57 +256,23 @@ impl<'txn> LocalRead<'txn> {
 /// `ddl_read_registered_job` instead of constructing this type at all) could, in principle, call
 /// those primitives (or `PointRead`'s own methods) directly, bypassing
 /// `IndexJobRead`/`LocalRead` alike. That gap is architecturally pre-existing (it predates 4a and
-/// 4b) and is tracked as a known limitation in `plan/rocksdb/MIGRATION.md`'s "Known blockers and
-/// risks" rather than closed here: doing so would require relocating `LocalRead`'s guarded trait
-/// impls out of `lib.rs` into this module (Rust's visibility system cannot grant `lib.rs`
+/// 4b) and is a known limitation, not closed here: doing so would require relocating
+/// `LocalRead`'s guarded trait impls out of `lib.rs` into this module (Rust's visibility system cannot grant `lib.rs`
 /// primitive access while denying sibling module `db.rs` the same access any other way) -- a
 /// crate-wide refactor out of proportion to this sub-slice.
 ///
-/// **A second, narrower limitation, also tracked rather than closed:** the executable evidence
-/// that this type's own associated-item surface has not grown
-/// (`phase_r_slice4b_closed_inventory.rs`'s `syn`-based scan) resolves local type aliases and
-/// `use`-renames of `IndexJobRead` -- including ones nested inside a function, method, or block
-/// body at any depth, not just at module level, and normalized against raw-identifier syntax
-/// (`r#IndexJobRead`) -- but cannot expand a `macro_rules!` invoked at either item level
-/// (`syn::Item::Macro`) or statement level inside a block (`syn::Stmt::Macro`, e.g. a bare
-/// `widen!();`): `syn` parses either as an opaque token tree, never its expansion, and no
-/// non-compiler tool can see what an arbitrary macro produces without actually running it. The
-/// scan fails closed on any such invocation not on its own small, manually-audited allowlist
-/// (today: `proptest!` plus the standard library's `assert!`/`assert_eq!`/`assert_ne!`/
-/// `debug_assert!`/`panic!` and three local test-helper macros -- see
-/// `KNOWN_ITEM_MACRO_INVOCATIONS`'s own doc comment for the full, audited list and why each is
-/// safe). Three further facets of this same "requires real compiler-driven name/macro
-/// resolution, not achievable with `syn` alone" boundary, found across several holistic-review
-/// rounds and not closed for the same reason: (a) an impl/alias reached only through a
-/// *crate-qualified path* spanning multiple files (e.g. `impl crate::read::Narrow<'_>` written in
-/// a different file than the one declaring `Narrow`) is not resolved -- the scan's alias map is
-/// scoped per-file, not through a full crate module graph; (b) `use path::*;` glob imports are not
-/// resolved at all, so an alias exported by a glob-imported module is invisible; (c) the macro
-/// allowlist matches by name only, so a *local* `macro_rules!` definition that shadows an
-/// allowlisted name (e.g. redefining `proptest!` locally) would itself be silently trusted; (d) a
-/// qualified `use`-rename whose path crosses into a *named sibling/nested module* (even within
-/// the same file, e.g. `use aliases::Narrow as JobRead;` where `Narrow` is declared inside `mod
-/// aliases { ... }`) loses that qualifying path entirely -- the same per-file-only, no-real-
-/// module-graph limitation as (a), just also reachable without crossing a file boundary; (e) a
-/// generic type alias's actual target depends on substitution at the use site (`type
-/// Identity<T> = T; impl Widen for Identity<IndexJobRead<'_>>`) -- resolving this requires real
-/// generic-parameter substitution, not just name lookup; (f) a qualified associated-type
-/// projection (`<Selector as Resolve<'_>>::Target`) requires knowing which concrete type a trait
-/// implementation binds an associated type to -- genuine trait-resolution semantics, not
-/// available to a syntax-only parser; (g) Unicode identifier normalization (Rust normalizes
-/// identifiers to NFC; `syn` preserves the exact source spelling) means two visually/
-/// semantically identical identifiers with different Unicode representations could evade the
-/// scan's plain string-equality checks -- a deliberate-obfuscation-only concern, not something
-/// ordinary maintenance produces. See `plan/rocksdb/MIGRATION.md`'s "Known blockers and risks"
-/// for the full, currently-tracked enumeration of this boundary's facets.
+/// **A second, narrower limitation:** nothing checks that this type's own associated-item surface
+/// has not grown. A syntax-level scan once did, and it could not see through a `macro_rules!`
+/// expansion, a glob import, a generic alias or an associated-type projection; no such scan runs now,
+/// so the surface is guarded by review alone.
 pub(crate) struct IndexJobRead<'txn> {
     inner: SelectedLocalRead<'txn>,
 }
 
 /// `IndexJobRead`'s own three-item method surface (`new`/`index_catalog`/`index_job`) is a fixed,
 /// independently-audited invariant established by sub-slice 4b's closed production audit, whose
-/// `phase_r_slice4b_closed_inventory.rs` test compares this impl block's *items* structurally
-/// against a hardcoded expected shape. Sub-slice 5e Story 1 removed the earlier `index_definition`
+/// audit compared this impl block's *items* structurally against an expected shape (no test
+/// enforces that shape now). Sub-slice 5e Story 1 removed the earlier `index_definition`
 /// method (narrowing the surface from four items to three, not widening it) once
 /// `apply_reclaim_failed_generation` -- its sole caller -- was converted to read through the
 /// already-neutral free function `crate::read::index_definition` directly instead. `index_catalog`

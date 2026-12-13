@@ -1,13 +1,9 @@
 # Backend addition map
 
-This document is the single, checked map from every backend-neutral obligation the `kv` module
+This document is the single map from every backend-neutral obligation the `kv` module
 declares (a trait, or a `Selected*` type alias) to the concrete `redb`-backed type that currently
-implements or realizes it. It is mechanically checked by
-`crates/grax-storage/tests/pins/closed_inventory.rs`'s
-`backend_addition_map_names_every_neutral_obligation_and_a_real_redb_implementation` test: that test
-parses the table below directly (this document is the single source of truth for both the
-human-readable map and the machine check, not a hand-duplicated summary of it), so this table cannot
-silently drift from the real obligation surface without a test failure.
+implements or realizes it. No test checks the table: it is maintained by hand and must be
+re-read against the `kv` module whenever an obligation or a selected implementation changes.
 
 **This document maps the one selected backend implementation and makes no claim that adding a
 second backend would be simple.** Today, an ordinary *change of the selected backend* (swapping which
@@ -52,32 +48,30 @@ even when an earlier bounded pass performed work.
 | `SelectedLocalRead` | type alias (`kv/mod.rs`) | `RedbLocalRead` |
 | `SelectedLocalTraversal` | type alias (`kv/mod.rs`) | `RedbLocalTraversal` |
 | `SelectedOwnedTraversal` | type alias (`kv/mod.rs`) | `RedbTraversal` |
-| `CfId` | enum (`kv/family.rs`) | 24 persisted column families; see `table_definitions_exist_only_in_the_redb_implementation` for the exact per-family `TableDefinition` mapping (not duplicated here) |
+| `CfId` | enum (`kv/family.rs`) | 24 persisted column families; the exact per-family `TableDefinition` mapping is in the selected implementation (not duplicated here) |
 | `FamilyDescriptor` | struct (`kv/family.rs`) | per-family metadata consumed by the selected implementation |
 | `Codec` | enum (`kv/codec.rs`) | per-family codec selection consumed by the selected implementation |
 | `LogicalValue` | enum (`kv/codec.rs`) | decoded property value shape produced by the selected implementation |
 | `StorageError` | engine-error translation (`kv/redb/mod.rs`) | translated from `redb::DatabaseError`, `redb::TableError`, `CodecError`, and generic I/O failures |
 
 Every name in the "Selected implementation(s)" column above is either a concrete `Redb*` type
-defined in `crates/grax-storage/src/kv/redb/mod.rs` -- the one file this sub-slice's own
-closed-inventory audit (Phase R Slice 5 sub-slice 5g) permits to reference the external `redb`
-crate or `TableDefinition` directly -- or, for `PointRead` specifically, the one reviewed exception
-where `redb::WriteTransaction` (a raw external type, not a `Redb*`-prefixed wrapper) implements the
-trait directly.
+defined in `crates/grax-storage/src/kv/redb/mod.rs`, or, for `PointRead` specifically, the one
+reviewed exception where `redb::WriteTransaction` (a raw external type, not a `Redb*`-prefixed
+wrapper) implements the trait directly.
 
 ## Falsification conditions
 
 The claim above -- that an ordinary backend-selection change is limited to the `Selected*` bindings
-plus a new implementation and dependency -- is falsifiable, not asserted on faith. A reviewer (or the
-mechanical audit) can disprove it by finding any of the following:
+plus a new implementation and dependency -- is falsifiable, not asserted on faith. A reviewer can
+disprove it by finding any of the following:
 
 1. Ordinary graph behavior (anything outside `kv` and its selected implementation) needs an edit to
    accommodate a new backend.
 2. Adapter code (`kv/redb/**`) owns graph, catalog, scheduler, or index *policy* -- as opposed to
    merely implementing the neutral obligations `kv`'s own traits and `Selected*` aliases declare.
 3. Ordinary code needs a raw-engine escape (a direct reference to the external `redb` crate, or to a
-   concrete `kv::redb` implementation type, outside the reviewed exceptions this sub-slice's audit
-   already names).
+   concrete `kv::redb` implementation type, outside the reviewed exceptions named in the table
+   above).
 4. A raw API or persisted definition (`TableDefinition`, `redb::Database`, `redb::ReadableTable`, ...)
    appears anywhere outside the selected implementation.
 

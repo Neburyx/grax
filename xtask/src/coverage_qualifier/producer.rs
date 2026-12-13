@@ -22,9 +22,7 @@ use super::artifact::{
 use super::provenance::{Resolver, GIT_LOCATION_ENV};
 use super::snapshot::artifact_path;
 use crate::coverage::args::{self as coverage_args, CoverageArgs};
-use crate::coverage::command::{
-    cargo_step, list_args, resolve_selection, run_args, ProfilePaths, Runner,
-};
+use crate::coverage::command::{cargo_step, list_args, run_args, ProfilePaths, Runner};
 use crate::coverage::nextest_list;
 use crate::coverage::profile::{selection_identity, Profile, ProfileId, A5, A6};
 use crate::coverage::summary::{self, RawVerdict, Summary};
@@ -285,10 +283,8 @@ fn selected_tests(
     tools: &Tools,
     profile: &Profile,
 ) -> Result<Vec<String>, String> {
-    let targets =
-        resolve_selection(runner, tools, profile).map_err(|why| format!("list: {why}"))?;
-    let list = list_args(profile, &targets);
-    selection_agrees(&list, &run_args(profile, &targets)).map_err(|why| format!("list: {why}"))?;
+    let list = list_args(profile);
+    selection_agrees(&list, &run_args(profile)).map_err(|why| format!("list: {why}"))?;
     let step = cargo_step(profile, tools, &ProfilePaths::new(root, profile.id), list);
     let listing = runner
         .capture(&step)
@@ -581,34 +577,7 @@ mod tests {
         .to_string()
     }
 
-    /// The `cargo metadata` the A5 selection reads: every A5 package with a lib and its tests.
-    fn metadata() -> String {
-        let packages: Vec<serde_json::Value> = [
-            ("grax", &["phase5_gate"][..]),
-            ("grax-index", &["phase5_index"]),
-            ("grax-query", &["phase5_query", "phase6b_slice3"]),
-            ("grax-server", &["phase5_gate"]),
-            (
-                "grax-storage",
-                &["phase_r_slice4b_closed_inventory", "phase5_store"],
-            ),
-            ("grax-traverse", &["phase5_walk"]),
-        ]
-        .iter()
-        .map(|(name, tests)| {
-            let mut targets = vec![json!({ "name": name.replace('-', "_"), "kind": ["lib"] })];
-            targets.extend(
-                tests
-                    .iter()
-                    .map(|test| json!({ "name": test, "kind": ["test"] })),
-            );
-            json!({ "name": name, "targets": targets })
-        })
-        .collect();
-        json!({ "packages": packages }).to_string()
-    }
-
-    /// The toolchain, `cargo metadata` and `nextest list` steps.
+    /// The toolchain and `nextest list` steps.
     struct FakeRunner {
         profile: &'static Profile,
         steps: Vec<Step>,
@@ -621,9 +590,6 @@ mod tests {
 
         fn capture(&mut self, step: &Step) -> Result<String, String> {
             self.steps.push(step.clone());
-            if step.args[0] == "metadata" {
-                return Ok(metadata());
-            }
             assert_eq!(step.args[..2], ["nextest", "list"]);
             Ok(listing(&[(
                 "pkg::rep",
@@ -776,7 +742,7 @@ mod tests {
                 &A6,
                 &tools(Channel::Nightly),
                 &paths,
-                list_args(&A6, &[])
+                list_args(&A6)
             )]
         );
         assert_eq!(
@@ -934,27 +900,12 @@ mod tests {
         // The policy reads it: a measured line-floor miss with every receipt complete.
         let qualification = a5_policy::qualify(&artifact);
         assert!(qualification.measured.is_some());
-        // The A5 selection is the command's own, with the interim exclusions and `--all-features`.
-        let targets = resolve_selection(
-            &mut FakeRunner {
-                profile: &A5,
-                steps: Vec::new(),
-            },
-            &tools(Channel::Default),
-            &A5,
-        )
-        .expect("targets");
-        assert!(!targets.is_empty());
+        // The A5 selection is the command's own, with `--all-features`.
         let paths = ProfilePaths::new(&root, ProfileId::A5);
         let list = runner.steps.last().expect("listed");
         assert_eq!(
             *list,
-            cargo_step(
-                &A5,
-                &tools(Channel::Default),
-                &paths,
-                list_args(&A5, &targets)
-            )
+            cargo_step(&A5, &tools(Channel::Default), &paths, list_args(&A5))
         );
         assert!(list.args.iter().any(|arg| arg == "--all-features"));
     }
@@ -1139,13 +1090,12 @@ mod tests {
 
     #[test]
     fn the_listed_selection_is_the_run_selection() {
-        let targets = vec!["--lib".to_owned()];
         for profile in [&A5, &A6] {
-            selection_agrees(&list_args(profile, &targets), &run_args(profile, &targets))
+            selection_agrees(&list_args(profile), &run_args(profile))
                 .expect("the command's own args agree");
         }
-        let list = list_args(&A5, &targets);
-        let run = run_args(&A5, &targets);
+        let list = list_args(&A5);
+        let run = run_args(&A5);
         let without = |args: &[String], drop: &str| -> Vec<String> {
             args.iter().filter(|arg| *arg != drop).cloned().collect()
         };
@@ -1156,8 +1106,7 @@ mod tests {
         .expect_err("no --all-features")
         .contains("--all-features"));
         assert!(selection_agrees(&list, &without(&run, "--all-features")).is_err());
-        assert!(selection_agrees(&list, &run_args(&A5, &[])).is_err());
-        assert!(selection_agrees(&list, &run_args(&A6, &targets)).is_err());
+        assert!(selection_agrees(&list, &run_args(&A6)).is_err());
         assert!(selection_agrees(&run, &list).is_err());
     }
 

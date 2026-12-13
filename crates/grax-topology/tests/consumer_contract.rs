@@ -424,7 +424,7 @@ fn governor_threads_into_cursor_opens() {
 
 const LIB_SOURCE: &str = include_str!("../src/lib.rs");
 
-/// `crates/grax-storage/tests/phase_r_slice4b_closed_inventory.rs:10769-10863`.
+/// Source literals this crate's `lib.rs` must contain.
 const REQUIRED_LITERALS: &[&str] = &[
     "pub struct StoreCursor<'t, C = grax_storage::AdjCursor>",
     "Store(Box<StoreCursor<'t, C>>)",
@@ -484,9 +484,7 @@ fn source_text_contract() {
 
 // ---- macro allowlist and module graph -----------------------------------------------------------
 
-/// Copy of `KNOWN_MACRO_INVOCATIONS` in
-/// `crates/grax-storage/tests/phase_r_slice4b_closed_inventory.rs` (that test cannot run until
-/// sub-slice W).
+/// The macro invocations this crate's sources are allowed to contain.
 const KNOWN_MACRO_INVOCATIONS: &[&str] = &[
     "all_wire_error_codes_exhaustive",
     "apply",

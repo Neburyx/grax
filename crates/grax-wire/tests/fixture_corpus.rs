@@ -164,7 +164,7 @@ fn corpus_extensions_are_json_ndjson_or_pb_and_protobuf_is_pb() {
     }
 }
 
-/// The closed inventory's `slice8h6_terminal_audit` needs a tracked non-UTF-8 `.pb` (F4). Short
+/// The corpus needs a tracked non-UTF-8 `.pb`, so the byte-level paths are exercised. Short
 /// `ErrorDetail` files are ASCII; `health/capability_populated.pb`, whose `config_fingerprint`
 /// varint starts `EF FD`, is the expected witness.
 #[test]

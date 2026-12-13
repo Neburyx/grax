@@ -549,6 +549,9 @@ pub(crate) fn run_audited_concurrency_point(
                 samples
             });
 
+            // The occupiers are held inside their execution permits until the cap's worth is confirmed
+            // admitted, so the wait below cannot miss them to a read that finishes first under load.
+            let occupier_hold = service.hold_reads_until_dropped();
             let dispatch_started = std::time::Instant::now();
             let mut handles = Vec::with_capacity(offered_concurrency);
             for request in occupier_batch {
@@ -586,6 +589,10 @@ pub(crate) fn run_audited_concurrency_point(
                     service.active_reads()
                 )
             });
+
+            // Every occupier was admitted at one instant; let them run. Reads dispatched from here on
+            // (the queued batch) are not held.
+            drop(occupier_hold);
 
             for request in queued_batch {
                 let service = Arc::clone(&service);

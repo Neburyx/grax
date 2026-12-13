@@ -2964,6 +2964,115 @@ mod phase5_protocol {
     );
     }
 
+    /// Witness for the occupier hold: with the hold armed, a cap's worth of reads are admitted and
+    /// STAY admitted (they cannot finish) until the hold is dropped, so the audited wait observes them
+    /// at one instant by construction rather than by winning a race. Dropping the hold lets them
+    /// finish, and a read dispatched after the drop is not held.
+    #[test]
+    fn the_occupier_hold_keeps_a_cap_of_reads_admitted_until_it_is_dropped() {
+        let fixture = Fixture::with_config(config_with_concurrency(CONFIGURED_READ_CONCURRENCY));
+        let dataset_profile = DatasetProfile {
+            node_count: 32,
+            edges_per_node: 4,
+            seed: 0xD474_5E7C,
+        };
+        build_dataset(fixture.database(), &dataset_profile);
+        let workload = LogicalWorkload::point_lookup(dataset_profile.seed, 0);
+        let service = std::sync::Arc::clone(fixture.service());
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let run_one = |service: std::sync::Arc<grax_server::ExecutionService>,
+                       finished: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+                       request: harness::workload::ServiceRequest| async move {
+            let mut lane: Option<&'static str> = None;
+            let outcome = service
+                .execute_query(
+                    request.mode,
+                    request.statement,
+                    request.parameters,
+                    None,
+                    &mut lane,
+                )
+                .await
+                .expect("the read is accepted");
+            let grax_server::QueryOutcome::Read(mut handle) = outcome else {
+                panic!("a read statement must route to a read handle");
+            };
+            while handle
+                .next_batch()
+                .await
+                .expect("draining the read succeeds")
+                .is_some()
+            {}
+            finished.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        };
+
+        fixture.runtime().block_on(async {
+            service.reset_active_reads_peak();
+            let hold = service.hold_reads_until_dropped();
+            let mut tasks = Vec::new();
+            for _ in 0..CONFIGURED_READ_CONCURRENCY {
+                tasks.push(tokio::spawn(run_one(
+                    std::sync::Arc::clone(&service),
+                    std::sync::Arc::clone(&finished),
+                    workload.to_service_request(),
+                )));
+            }
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                service.wait_until_active_reads_at_least(CONFIGURED_READ_CONCURRENCY),
+            )
+            .await
+            .expect("the held reads are admitted");
+
+            // Every read is confirmed parked on the closed latch (bounded by the 30 s hang guard), so none
+            // can finish while it stays closed; the yields below only give a wrongly-finishing read the
+            // chance to show.
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while hold.parked() < CONFIGURED_READ_CONCURRENCY {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("every held read parks on the latch");
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(hold.parked(), CONFIGURED_READ_CONCURRENCY);
+            assert_eq!(
+                service.active_reads(),
+                CONFIGURED_READ_CONCURRENCY,
+                "the cap's worth of reads is still admitted at one instant"
+            );
+            assert_eq!(finished.load(std::sync::atomic::Ordering::Acquire), 0);
+
+            drop(hold);
+            for task in tasks {
+                task.await.expect("a held read completes once released");
+            }
+            assert_eq!(
+                finished.load(std::sync::atomic::Ordering::Acquire),
+                CONFIGURED_READ_CONCURRENCY
+            );
+
+            // A read dispatched after the drop is not held.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                run_one(
+                    std::sync::Arc::clone(&service),
+                    std::sync::Arc::clone(&finished),
+                    workload.to_service_request(),
+                ),
+            )
+            .await
+            .expect("a read after the release is not held");
+        });
+
+        fixture
+            .teardown()
+            .expect("the fixture's baseline is restored and its resources release cleanly");
+    }
+
     use harness::read_executor_scaling::{
         persist_read_executor_scaling_evidence, ScalingEvidenceError, ScalingPointSamples,
     };

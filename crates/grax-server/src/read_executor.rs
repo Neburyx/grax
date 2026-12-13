@@ -812,6 +812,72 @@ impl Drop for WaiterRegistration<'_> {
     }
 }
 
+/// A closed latch that parks reads on their blocking thread, inside their execution permit, until
+/// opened. It exists so a test can hold a cap's worth of reads at one instant by construction instead
+/// of racing their natural completion. Compiled only with the `occupier-hold` feature.
+#[cfg(feature = "occupier-hold")]
+#[derive(Default)]
+struct OccupierHold {
+    open: Mutex<bool>,
+    opened: std::sync::Condvar,
+    /// Reads currently parked on the closed latch.
+    parked: AtomicUsize,
+}
+
+#[cfg(feature = "occupier-hold")]
+impl OccupierHold {
+    fn open(&self) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.opened.notify_all();
+    }
+
+    fn wait_until_open(&self) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        self.parked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        while !*open {
+            open = self
+                .opened
+                .wait(open)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        self.parked
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Opens its hold on drop, so an unwinding or timed-out test cannot leave reads parked.
+#[cfg(feature = "occupier-hold")]
+pub struct OccupierHoldGuard {
+    hold: Arc<OccupierHold>,
+    slot: Arc<Mutex<Option<Arc<OccupierHold>>>>,
+}
+
+#[cfg(feature = "occupier-hold")]
+impl OccupierHoldGuard {
+    /// The number of reads currently parked on this guard's closed latch.
+    pub fn parked(&self) -> usize {
+        self.hold.parked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "occupier-hold")]
+impl Drop for OccupierHoldGuard {
+    fn drop(&mut self) {
+        // Clear the dispatch slot if it still holds this guard's latch (a newer arm is left alone), so
+        // reads dispatched after the release capture nothing and take no lock-and-wait at all.
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot
+            .as_ref()
+            .is_some_and(|armed| Arc::ptr_eq(armed, &self.hold))
+        {
+            *slot = None;
+        }
+        drop(slot);
+        self.hold.open();
+    }
+}
+
 /// The semaphore-bounded `spawn_blocking` read executor (Phase 5 Slice 10a) fronted by the bounded FIFO
 /// admission gate (Slice 10b). **Crate-private** and owned by
 /// [`ExecutionService`](crate::ExecutionService): reads enter ONLY through
@@ -850,6 +916,11 @@ pub(crate) struct ServerReadExecutor {
     /// build, so no downstream code can reach it.
     #[cfg(test)]
     hook: TestHook,
+    /// The armed occupier hold, if any (see [`OccupierHold`]). Exists only with the `occupier-hold`
+    /// feature, which no production build enables; the default build has neither this field nor the
+    /// check that reads it.
+    #[cfg(feature = "occupier-hold")]
+    occupier_hold: Arc<Mutex<Option<Arc<OccupierHold>>>>,
 }
 
 impl ServerReadExecutor {
@@ -876,6 +947,25 @@ impl ServerReadExecutor {
             gate,
             #[cfg(test)]
             hook: TestHook::default(),
+            #[cfg(feature = "occupier-hold")]
+            occupier_hold: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Arm a hold: every registered streaming read dispatched from now on parks on its blocking thread, inside
+    /// its execution permit, until the returned guard is dropped. Dropping the guard opens that hold
+    /// for good (a read that captured it passes straight through), so reads dispatched after the drop
+    /// are not held either. Arming again replaces the slot; each guard opens only its own hold.
+    #[cfg(feature = "occupier-hold")]
+    pub(crate) fn arm_occupier_hold(&self) -> OccupierHoldGuard {
+        let hold = Arc::new(OccupierHold::default());
+        *self
+            .occupier_hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&hold));
+        OccupierHoldGuard {
+            hold,
+            slot: Arc::clone(&self.occupier_hold),
         }
     }
 
@@ -1256,7 +1346,19 @@ impl ServerReadExecutor {
                 return Err(error);
             }
         };
+        // Captured on the async side, at dispatch, so which reads are held is decided by when they were
+        // dispatched and not by when their blocking thread happens to run.
+        #[cfg(feature = "occupier-hold")]
+        let occupier_hold = self
+            .occupier_hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let _handle = tokio::task::spawn_blocking(move || {
+            #[cfg(feature = "occupier-hold")]
+            if let Some(hold) = occupier_hold {
+                hold.wait_until_open();
+            }
             run_server_read(
                 owner,
                 #[cfg(test)]

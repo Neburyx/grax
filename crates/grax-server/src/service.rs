@@ -1526,6 +1526,16 @@ impl ExecutionService {
         self.read_executor.reset_active_reads_peak();
     }
 
+    /// Hold every read dispatched from now on inside its execution permit until the returned guard
+    /// is dropped, so a caller can observe a cap's worth of reads held at one instant by
+    /// construction. Reads dispatched after the guard drops are not held. Available only with the
+    /// `occupier-hold` feature, which no production build enables; the default build has no such
+    /// method and no check on the read path.
+    #[cfg(feature = "occupier-hold")]
+    pub fn hold_reads_until_dropped(&self) -> crate::OccupierHoldGuard {
+        self.read_executor.arm_occupier_hold()
+    }
+
     /// Submit one write query against this service's database, returning the core-owned
     /// [`grax_core::StatementOutcome::Write`] once it durably commits (Phase 5 Slice 11b). The statement
     /// is parsed and classified BEFORE the queue (a read / index DDL / `EXPLAIN`/`PROFILE` modifier /

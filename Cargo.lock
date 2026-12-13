@@ -688,6 +688,7 @@ dependencies = [
  "grax-cli",
  "grax-core",
  "grax-query",
+ "grax-server",
  "grax-storage",
  "grax-testkit",
  "grax-wire",

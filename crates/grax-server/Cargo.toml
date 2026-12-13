@@ -53,6 +53,13 @@ tokio-stream.workspace = true
 # opening the database target or consulting argument/environment/current-directory configuration.
 rustix.workspace = true
 
+[features]
+# Test seam, off in every production build: `ExecutionService::hold_reads_until_dropped` parks reads
+# inside their execution permit so a test can hold a cap's worth of reads at one instant. It is
+# unified on for this crate's own test and bench targets by the self dev-dependency below, so no
+# gate stage or command line names it.
+occupier-hold = []
+
 [build-dependencies]
 # Deterministic build-time codegen of the server-only Tower service module from `proto/grax.proto`.
 tonic-prost-build.workspace = true
@@ -81,6 +88,9 @@ http-body-util.workspace = true
 # pattern's own precedent in `grax`/`grax-query`'s own Cargo.toml (`grax-traverse`'s `control-test`
 # self-reference, `grax`/`grax-query`'s own `fault-injection` self-reference).
 grax-storage = { workspace = true, features = ["fault-injection"] }
+# Unifies the `occupier-hold` feature on for this crate's own test and bench targets (same
+# self-reference pattern as `grax-traverse`'s `control-test`); a normal build never sees this edge.
+grax-server = { path = ".", features = ["occupier-hold"] }
 # Test-only (Slice 13b): `tower::ServiceExt::oneshot` drives the `axum::Router` in-process, with no
 # socket bind. Never a production dependency (Slice 13b builds only the `Router`, not a served
 # binary).

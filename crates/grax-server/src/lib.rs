@@ -93,6 +93,8 @@ pub use listener::{bind_listener, serve_http, HttpConfig, ListenerError};
 // Only the consumer-facing handle + its typed error are public. `ServerReadExecutor` +
 // `ServerReadMessage` stay crate-private so reads enter ONLY through `ExecutionService::execute_read`
 // (never bypassing the service lifecycle or the Slice 10b admission gate).
+#[cfg(feature = "occupier-hold")]
+pub use read_executor::OccupierHoldGuard;
 pub use read_executor::{ServerReadError, ServerReadHandle};
 pub use resolver::NameTableError;
 pub use service::{ExecutionService, QueryMode, QueryOutcome, ServerQueryError, ServiceState};

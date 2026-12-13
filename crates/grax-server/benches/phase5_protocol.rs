@@ -973,8 +973,10 @@ fn read_executor_scaling(c: &mut Criterion) {
     // tests assert, via the SAME shared helper, OUTSIDE any timed closure. The TIMED sub-benchmarks
     // below (still driven by `run_concurrency_point` over THIS function's own `fixture`) are therefore
     // untouched by the sampler: no timed measurement observes a sampler task (the §1d production seam
-    // does add one uncontended atomic load per permit transition to the measured read path — no mutex;
-    // see `ActiveReadCounter`'s own doc). Wiring the audited variant into the
+    // does add a couple of uncontended atomic operations per permit transition to the measured read path;
+    // see `ActiveReadCounter`'s own doc. With this bench target's `occupier-hold` test seam compiled in,
+    // each streaming read also takes one uncontended mutex to look for an armed hold, which the timed
+    // sub-benchmarks never arm, so it is a small constant cost, not a wait). Wiring the audited variant into the
     // timed measurements themselves remains a LATER story's job — explicitly out of 21c-S23's own
     // scope. EMITTING evidence from the audited points IS 21c-S23's job, done below.
     let mut curve_samples = Vec::with_capacity(CURVE_POINTS.len());

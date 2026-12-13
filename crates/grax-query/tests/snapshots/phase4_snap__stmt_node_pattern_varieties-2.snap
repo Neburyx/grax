@@ -1,0 +1,84 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 402
+expression: s
+---
+ParsedStatement {
+    modifier: None,
+    statement: Query(
+        Query {
+            segments: [],
+            unwind: None,
+            matches: [
+                MatchClause {
+                    patterns: [
+                        PatternPath {
+                            start: NodePattern {
+                                variable: None,
+                                labels: [
+                                    "Label",
+                                ],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 14,
+                                },
+                            },
+                            steps: [],
+                            span: Span {
+                                start: 6,
+                                end: 14,
+                            },
+                        },
+                    ],
+                    where_clause: None,
+                    span: Span {
+                        start: 0,
+                        end: 14,
+                    },
+                },
+            ],
+            writes: [],
+            return_clause: Some(
+                ReturnClause {
+                    distinct: false,
+                    items: [
+                        ReturnItem {
+                            expr: Expr {
+                                kind: Literal(
+                                    Int(
+                                        1,
+                                    ),
+                                ),
+                                span: Span {
+                                    start: 22,
+                                    end: 23,
+                                },
+                            },
+                            alias: None,
+                            span: Span {
+                                start: 22,
+                                end: 23,
+                            },
+                        },
+                    ],
+                    order_by: [],
+                    skip: None,
+                    limit: None,
+                    span: Span {
+                        start: 15,
+                        end: 23,
+                    },
+                },
+            ),
+            span: Span {
+                start: 0,
+                end: 23,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 23,
+    },
+}

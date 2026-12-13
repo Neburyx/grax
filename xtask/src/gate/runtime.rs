@@ -27,22 +27,13 @@ pub struct RuntimeExclusion {
 }
 
 /// The testkit runtime exclusions (owner Q2), each scoped to its binary.
-pub const TESTKIT: [RuntimeExclusion; 2] = [
-    RuntimeExclusion {
-        package: "grax-testkit",
-        binary: "phase0c_prop",
-        test: "entity_semantics_match_vectors",
-        causes: &["testkit/vectors/entity.json: No such file or directory"],
-        reason: "testkit/vectors/entity.json absent",
-    },
-    RuntimeExclusion {
-        package: "grax-testkit",
-        binary: "phase0c_prop",
-        test: "regimes_match_vectors",
-        causes: &["testkit/vectors/eq.json: No such file or directory"],
-        reason: "eq.json absent, the first of its missing inputs",
-    },
-];
+pub const TESTKIT: [RuntimeExclusion; 1] = [RuntimeExclusion {
+    package: "grax-testkit",
+    binary: "phase0c_prop",
+    test: "entity_semantics_match_vectors",
+    causes: &["testkit/vectors/entity.json: No such file or directory"],
+    reason: "testkit/vectors/entity.json absent",
+}];
 
 impl RuntimeExclusion {
     pub fn filter(&self) -> String {
@@ -143,7 +134,7 @@ mod tests {
     const HEAD: &str = "nextest run --locked --profile default --no-fail-fast --no-tests=fail";
 
     #[test]
-    fn the_workspace_leg_excludes_exactly_the_two_binary_scoped_tests() {
+    fn the_workspace_leg_excludes_exactly_the_one_binary_scoped_test() {
         let args = nextest_args(RuntimeLeg::Workspace, &selection(), "unused");
         assert_eq!(
             args,
@@ -155,8 +146,7 @@ mod tests {
                     "--exclude",
                     "graxbench",
                     "-E",
-                    "not ((binary_id(grax-testkit::phase0c_prop) & test(=entity_semantics_match_vectors)) \
-                     | (binary_id(grax-testkit::phase0c_prop) & test(=regimes_match_vectors)))",
+                    "not ((binary_id(grax-testkit::phase0c_prop) & test(=entity_semantics_match_vectors)))",
                 ])
                 .collect::<Vec<_>>()
         );

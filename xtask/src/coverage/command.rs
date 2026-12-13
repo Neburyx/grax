@@ -765,7 +765,7 @@ mod tests {
             .map(|pair| pair[1].as_str())
             .collect();
         assert_eq!(packages, A5.packages);
-        assert_eq!(run.args[run.args.len() - 2..], ["-E", "binary(/^phase5_/)"]);
+        assert_eq!(run.args[run.args.len() - 2..], ["-E", "kind(test)"]);
         assert!(run.args.contains(&"--all-features".to_owned()));
         assert!(run
             .env
@@ -939,12 +939,12 @@ mod tests {
     fn render_quotes_and_names_cleared_env() {
         let step = Step {
             program: "/c/cargo".to_owned(),
-            args: strings(&["-E", "binary(/^phase5_/)"]),
+            args: strings(&["-E", "kind(test)"]),
             env: vec![("RUSTFLAGS".to_owned(), "-C instrument-coverage".to_owned())],
         };
         assert_eq!(
             step.render(),
-            "env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS='-C instrument-coverage' /c/cargo -E 'binary(/^phase5_/)'"
+            "env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS='-C instrument-coverage' /c/cargo -E 'kind(test)'"
         );
     }
 

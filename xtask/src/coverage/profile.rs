@@ -80,7 +80,8 @@ pub struct Profile {
     pub max_uncovered_branches: Option<u64>,
 }
 
-/// Owner decision 2026-12-11 (M5 division Q1): six packages, the Phase 5 test binaries.
+/// Six packages, measured over every integration-test binary of those packages. Lib unit-test binaries are
+/// excluded: they compile `#[cfg(test)]` code into the measured `src` files and would inflate the figure.
 pub const A5_PACKAGES: [&str; 6] = [
     "grax",
     "grax-index",
@@ -93,7 +94,7 @@ pub const A5_PACKAGES: [&str; 6] = [
 pub const A5: Profile = Profile {
     id: ProfileId::A5,
     packages: &A5_PACKAGES,
-    filter: "binary(/^phase5_/)",
+    filter: "kind(test)",
     representative_test: "phase5_gate::grpc_surface_is_run_schema_health_only",
     scope_crates: &A5_PACKAGES,
     compile: CompileScope::AllPackageTargets,
@@ -168,7 +169,7 @@ mod tests {
         assert_eq!(
             (A5.filter, A5.representative_test),
             (
-                "binary(/^phase5_/)",
+                "kind(test)",
                 "phase5_gate::grpc_surface_is_run_schema_health_only"
             )
         );
@@ -218,7 +219,7 @@ mod tests {
         assert_eq!(
             selection_identity(&A5),
             "profile=a5 packages=grax,grax-index,grax-query,grax-server,grax-storage,grax-traverse \
-             filter=binary(/^phase5_/) compile=all-package-targets features=all"
+             filter=kind(test) compile=all-package-targets features=all"
         );
         assert_eq!(
             selection_identity(&A6),

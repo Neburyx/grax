@@ -8184,19 +8184,145 @@ mod phase5_gate {
     // 19.3 listener: the loopback-default gRPC listener + the resolved-feature / no-start policy gates.
     // -------------------------------------------------------------------------------------------------
 
-    /// Bind a gRPC listener for a socket-binding acceptance test, or gracefully SKIP (return `None`) ONLY
-    /// when the OS denies the bind syscall with `PermissionDenied` — mirrors the HTTP `bind_or_skip`.
-    async fn bind_grpc_or_skip(
+    /// Bind a gRPC listener for a socket-binding acceptance test. **Fails closed**: a denied or otherwise
+    /// failed bind fails the named test; it is never downgraded to a skip (the same rule `phase6_gate.rs`
+    /// applies to its remote-surface rows). The gate host can bind loopback.
+    async fn bind_grpc_required(
         cfg: &GrpcConfig,
         test: &str,
-    ) -> Option<(tokio::net::TcpListener, SocketAddr)> {
-        match bind_grpc_listener(cfg).await {
-            Ok(pair) => Some(pair),
+    ) -> (tokio::net::TcpListener, SocketAddr) {
+        require_grpc_bind(bind_grpc_listener(cfg).await, test)
+    }
+
+    /// The decision point for [`bind_grpc_required`], synchronous and generic so a synthetic error can
+    /// drive it (a real `PermissionDenied` cannot be provoked portably). **Every** `Err` panics with the
+    /// fatal marker and the test's own name; there is no branch that yields a skip.
+    fn require_grpc_bind<T>(result: Result<T, GrpcListenerError>, test: &str) -> T {
+        match result {
+            Ok(value) => value,
             Err(GrpcListenerError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("SKIP: {test}: the environment denies socket bind ({e})");
-                None
+                panic!("{test}: HARD ACCEPTANCE FAILURE -- the environment denied the gRPC bind ({e}); a denied bind fails the row and is never a skip")
             }
-            Err(e) => panic!("{test}: bind_grpc_listener failed unexpectedly: {e:?}"),
+            Err(e) => panic!("{test}: HARD ACCEPTANCE FAILURE -- bind_grpc_listener failed: {e:?}"),
+        }
+    }
+
+    /// Probe a free loopback port with a throwaway bind (the address is then handed to `serve_grpc`,
+    /// which binds internally). Fails closed exactly like [`bind_grpc_required`].
+    fn probe_loopback_addr_required(test: &str) -> SocketAddr {
+        require_probe_addr(std::net::TcpListener::bind(("127.0.0.1", 0)), test)
+    }
+
+    /// The decision point for [`probe_loopback_addr_required`]: every `Err` fails the named test.
+    fn require_probe_addr(
+        result: std::io::Result<std::net::TcpListener>,
+        test: &str,
+    ) -> SocketAddr {
+        match result {
+            Ok(listener) => listener.local_addr().expect("probe local_addr"),
+            Err(e) => panic!(
+                "{test}: HARD ACCEPTANCE FAILURE -- the probe bind failed ({e}); a denied bind fails the row and is never a skip"
+            ),
+        }
+    }
+
+    /// The four gRPC listener acceptance tests fail closed: a denied (or failed) bind, driven through the real decision helpers with
+    /// each row's own test name, fails that row with the fatal marker and its name.
+    #[test]
+    fn grpc_bind_denial_fails_each_row_through_the_real_decision_helpers() {
+        const ROWS: [&str; 4] = [
+            "grpc_listener_default_is_loopback",
+            "grpc_listener_remote_with_ack_warns_once",
+            "grpc_listener_runs_on_current_thread",
+            "serve_grpc_does_not_start_a_service",
+        ];
+        type Case = (&'static str, Box<dyn Fn() + std::panic::RefUnwindSafe>);
+        fn denied() -> std::io::Error {
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        }
+        fn message(payload: Box<dyn std::any::Any + Send>) -> String {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_else(|| "<non-string panic payload>".to_owned())
+        }
+        // Tie the four names to the real tests: each test's own function body (comment lines removed)
+        // must still contain its fail-closed bind call, so a row cannot quietly revert to a skip, drop
+        // the bind, or be renamed behind this probe.
+        let source = include_str!("phase5_gate.rs");
+        for test in ROWS {
+            let header = format!("async fn {test}() {{\n");
+            let start = source
+                .find(&header)
+                .unwrap_or_else(|| panic!("{test}: the acceptance test is missing"))
+                + header.len();
+            let body = &source[start..];
+            let end = body
+                .find("\n    }\n")
+                .unwrap_or_else(|| panic!("{test}: cannot find the end of the test body"));
+            let code: String = body[..end]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let required = [
+                format!("bind_grpc_required(&cfg, \"{test}\")"),
+                format!("probe_loopback_addr_required(\"{test}\")"),
+            ];
+            assert!(
+                required.iter().any(|call| code.contains(call.as_str())),
+                "{test} no longer binds through a fail-closed helper"
+            );
+            for banned in [
+                "SKIP",
+                "return",
+                "PermissionDenied",
+                "/*",
+                "TcpListener::bind",
+                "if let",
+                "let Ok",
+                "let Some",
+                "let Err",
+                ".ok()",
+                "is_ok()",
+            ] {
+                assert!(
+                    !code.contains(banned),
+                    "{test} must not contain `{banned}`: a skip branch, an early exit or a hidden call"
+                );
+            }
+        }
+        for test in ROWS {
+            let cases: [Case; 3] = [
+                (
+                    "gRPC PermissionDenied",
+                    Box::new(move || {
+                        require_grpc_bind::<()>(Err(GrpcListenerError::Io(denied())), test)
+                    }),
+                ),
+                (
+                    "gRPC InvalidConfiguration",
+                    Box::new(move || {
+                        require_grpc_bind::<()>(Err(GrpcListenerError::InvalidConfiguration), test)
+                    }),
+                ),
+                (
+                    "probe PermissionDenied",
+                    Box::new(move || {
+                        let _ = require_probe_addr(Err(denied()), test);
+                    }),
+                ),
+            ];
+            for (label, case) in cases {
+                let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(case))
+                    .expect_err(&format!("{test}: {label} must fail the row, not skip"));
+                let text = message(payload);
+                assert!(
+                    text.contains("HARD ACCEPTANCE FAILURE") && text.contains(test),
+                    "{test}: {label} must fail with the marker and the row's name, got: {text}"
+                );
+            }
         }
     }
 
@@ -8223,11 +8349,7 @@ mod phase5_gate {
             let _sub = tracing::subscriber::set_default(WarnCounter {
                 count: warns.clone(),
             });
-            let Some(pair) = bind_grpc_or_skip(&cfg, "grpc_listener_default_is_loopback").await
-            else {
-                return;
-            };
-            pair
+            bind_grpc_required(&cfg, "grpc_listener_default_is_loopback").await
         };
         assert_eq!(
             warns.load(Ordering::SeqCst),
@@ -8303,12 +8425,7 @@ mod phase5_gate {
             let _sub = tracing::subscriber::set_default(WarnCounter {
                 count: warns.clone(),
             });
-            let Some(pair) =
-                bind_grpc_or_skip(&cfg, "grpc_listener_remote_with_ack_warns_once").await
-            else {
-                return;
-            };
-            pair
+            bind_grpc_required(&cfg, "grpc_listener_remote_with_ack_warns_once").await
         };
         assert_eq!(
             warns.load(Ordering::SeqCst),
@@ -8323,7 +8440,7 @@ mod phase5_gate {
     /// CURRENT-THREAD tokio runtime (`#[tokio::test]` default). A raw client completes the HTTP/2 preface +
     /// SETTINGS handshake and reads the server's SETTINGS frame back — proving the accept loop AND the
     /// per-connection protocol task (`tokio::spawn` under `serve_with_incoming`) ran on the current-thread
-    /// runtime with NO `rt-multi-thread`. Then a clean shutdown (abort). Skips only on a bind-denying sandbox.
+    /// runtime with NO `rt-multi-thread`. Then a clean shutdown (abort). Fails closed if the bind is denied.
     #[tokio::test]
     async fn grpc_listener_runs_on_current_thread() {
         let path = tmp_path("grpc-current-thread");
@@ -8336,18 +8453,7 @@ mod phase5_gate {
 
         // Probe a free loopback port (and detect a socket-denying sandbox) with a throwaway bind, then
         // hand that address to `serve_grpc`, which binds internally.
-        let addr = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-            Ok(l) => {
-                let a = l.local_addr().expect("probe local_addr");
-                drop(l);
-                a
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("SKIP: grpc_listener_runs_on_current_thread: bind denied ({e})");
-                return;
-            }
-            Err(e) => panic!("unexpected probe-bind failure: {e}"),
-        };
+        let addr = probe_loopback_addr_required("grpc_listener_runs_on_current_thread");
 
         let cfg = GrpcConfig {
             bind_addr: addr,
@@ -8390,18 +8496,7 @@ mod phase5_gate {
         let svc = ExecutionService::start(db.clone(), ServerConfig::default()).expect("start once");
 
         // Probe a free loopback port for serve_grpc.
-        let addr = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-            Ok(l) => {
-                let a = l.local_addr().expect("probe local_addr");
-                drop(l);
-                a
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("SKIP: serve_grpc_does_not_start_a_service: bind denied ({e})");
-                return;
-            }
-            Err(e) => panic!("unexpected probe-bind failure: {e}"),
-        };
+        let addr = probe_loopback_addr_required("serve_grpc_does_not_start_a_service");
         let cfg = GrpcConfig {
             bind_addr: addr,
             ..GrpcConfig::default()

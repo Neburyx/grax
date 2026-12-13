@@ -343,9 +343,9 @@ mod tests {
 
     /// The repeat count for a full-scale sweep, matching the research spec's own
     /// `GRAX_STRESS_REPEATS` convention (`plan/5/stories/22h-s11-research-spec.md`, "Repetition
-    /// tier"). Defaults small so `cargo test -p grax-server -- --ignored` stays tractable on a
-    /// developer machine in ordinary use; set `GRAX_STRESS_REPEATS=200` (the spec's own full count
-    /// for these two tests) for a genuine dedicated-host run.
+    /// tier"). Defaults small so the default suite stays quick on a developer
+    /// machine; set `GRAX_STRESS_REPEATS` to the spec's own full count (200 for the writer-queue sweep, 100 for
+    /// the read-admission sweep) for a genuine dedicated-host run.
     fn stress_repeats(default: u32) -> u32 {
         std::env::var("GRAX_STRESS_REPEATS")
             .ok()
@@ -383,12 +383,12 @@ mod tests {
     /// regardless of which specific racing offer wins a slot, so — unlike the smaller sibling test —
     /// this does not assert WHICH offer index is accepted, only the totals.
     ///
-    /// `#[ignore]`d: even at the reduced default repeat count this issues thousands of real,
-    /// individually-committed (`Immediate` fsync) writes and is far slower than the default suite.
-    /// Run explicitly: `cargo test -p grax-server --release
-    /// stress_writer_queue_boundary_concurrent_waves_full_scale -- --ignored --nocapture`.
+    /// Runs in the default suite (a few seconds at the default repeat count). For the spec's full
+    /// repeat count set `GRAX_STRESS_REPEATS=200` and run it alone, for example `cargo nextest run
+    /// -p grax-server --release -E
+    /// 'test(=stress_server::tests::stress_writer_queue_boundary_concurrent_waves_full_scale)'
+    /// --no-capture`.
     #[tokio::test]
-    #[ignore]
     async fn stress_writer_queue_boundary_concurrent_waves_full_scale() {
         type WriteResult = Result<crate::StatementOutcome, ServerWriteError>;
         enum Offer<'a> {
@@ -704,11 +704,11 @@ mod tests {
     /// narrow what "accepted" means without saying so; skipping those combinations keeps every
     /// assertion below well-defined and honest about what it actually proves.
     ///
-    /// `#[ignore]`d: slower than the default suite even at the reduced default repeat count. Run
-    /// explicitly: `cargo test -p grax-server --release
-    /// stress_read_admission_cap_matrix_full_scale -- --ignored --nocapture`.
+    /// Runs in the default suite (a few seconds at the default repeat count). For the spec's full
+    /// repeat count set `GRAX_STRESS_REPEATS=100` and run it alone, for example `cargo nextest run
+    /// -p grax-server --release -E
+    /// 'test(=stress_server::tests::stress_read_admission_cap_matrix_full_scale)' --no-capture`.
     #[tokio::test]
-    #[ignore]
     async fn stress_read_admission_cap_matrix_full_scale() {
         let repeats = stress_repeats(3);
         for (concurrency, inflight) in [(1usize, 1usize), (1, 8), (2, 2), (2, 17), (8, 8), (8, 64)]

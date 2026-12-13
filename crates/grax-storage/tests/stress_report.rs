@@ -1,6 +1,6 @@
-//! Ad-hoc **stress / overload** exploration. Two rows run in the default test runner at a reduced
-//! scale (`stress_batched_ingest_throughput`, `stress_supernode_scaling`); `stress_overload_write_cap`
-//! is still `#[ignore]`d until its own pass. For throughput numbers that mean something, run them in
+//! Ad-hoc **stress / overload** exploration. All three rows run in the default test runner
+//! (`stress_batched_ingest_throughput` and `stress_supernode_scaling` at a reduced scale,
+//! `stress_overload_write_cap` at its own small cap). For throughput numbers that mean something, run them in
 //! `--release`: a debug build is ~10–30× slower and CPU-bound on debug codegen (not the engine):
 //!   `cargo test --release -p grax-storage --test stress_report -- --include-ignored --nocapture --test-threads=1`
 //! Throughput and latency are printed, not compared, and the bounded-write guards are confirmed to
@@ -125,7 +125,6 @@ fn stress_supernode_scaling() {
 /// `max_write_mutations` cap trips — the txn must go rollback-only (`WriteTooLarge`), not OOM or
 /// corrupt. Proves the back-pressure contract under a hostile single transaction.
 #[test]
-#[ignore]
 fn stress_overload_write_cap() {
     // a low cap so we trip it fast
     let limits = WriteLimits {

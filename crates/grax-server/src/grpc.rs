@@ -3928,41 +3928,112 @@ mod phase5_tests {
         );
     }
 
-    /// Probe-bind a free loopback port (and detect a socket-denying sandbox), the same
-    /// probe-bind-then-skip convention `listener::tests` uses. Returns `None` only for a skippable
-    /// `PermissionDenied`; every other probe error is a hard test failure.
+    /// Probe-bind a free loopback port for the named acceptance test. **Fails closed**: a denied or
+    /// otherwise failed probe bind fails `test` and is never downgraded to a skip.
     ///
     /// `avoid_port`, when `Some`, is reprobed away from with a small bounded retry loop (no sleep — a
     /// fresh bind just asks the OS for another ephemeral port immediately): the two transports' bound
     /// addresses must be DISTINCT, and a probe-bind-drop-rebind sequence can, in rare cases, have the OS
     /// hand back a just-released port, so a bare two independent probes could coincidentally collide.
-    fn probe_bind_or_skip(label: &str, avoid_port: Option<u16>) -> Option<SocketAddr> {
+    fn probe_bind_required(test: &str, label: &str, avoid_port: Option<u16>) -> SocketAddr {
         const MAX_DISTINCT_ATTEMPTS: usize = 20;
         for _ in 0..MAX_DISTINCT_ATTEMPTS {
-            match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(l) => {
-                    let a = l.local_addr().expect("probe local_addr");
-                    drop(l);
-                    if avoid_port != Some(a.port()) {
-                        return Some(a);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    eprintln!(
-                        "SKIP: transport_listeners_stop_without_transport_lifecycle: the environment \
-                         denies socket bind for {label} ({e})"
-                    );
-                    return None;
-                }
-                Err(e) => panic!(
-                    "unexpected probe-bind failure for {label} (not a skippable PermissionDenied): {e}"
-                ),
+            let addr =
+                require_probe_bind(std::net::TcpListener::bind(("127.0.0.1", 0)), test, label);
+            if avoid_port != Some(addr.port()) {
+                return addr;
             }
         }
         panic!(
-            "{label}'s bounded distinct-port probe exhausted {MAX_DISTINCT_ATTEMPTS} attempts without \
-             finding a port different from the other transport's {avoid_port:?}"
+            "{test}: {label}'s bounded distinct-port probe exhausted {MAX_DISTINCT_ATTEMPTS} attempts \
+             without finding a port different from the other transport's {avoid_port:?}"
         );
+    }
+
+    /// The decision point for [`probe_bind_required`], separate so a synthetic error can drive it (a
+    /// real `PermissionDenied` cannot be provoked portably). **Every** `Err` panics with the fatal marker
+    /// and the test's own name; there is no branch that yields a skip.
+    fn require_probe_bind(
+        result: std::io::Result<std::net::TcpListener>,
+        test: &str,
+        label: &str,
+    ) -> SocketAddr {
+        match result {
+            Ok(listener) => listener.local_addr().expect("probe local_addr"),
+            Err(e) => panic!(
+                "{test}: HARD ACCEPTANCE FAILURE -- the {label} probe bind failed ({e}); a denied bind \
+                 fails the row and is never a skip"
+            ),
+        }
+    }
+
+    /// The two transport-listener rows (stop without lifecycle; retained handles after join) fail closed: a denied or failed probe bind, driven through the real decision helper
+    /// with each row's own name, fails that row with the fatal marker and its name; and each row's own
+    /// body still probes through [`probe_bind_required`] under its own name with no skip pattern.
+    #[test]
+    fn probe_bind_denial_fails_each_row_through_the_real_decision_helper() {
+        // (row, probes per transport): the second row starts two services, so it probes twice per transport.
+        const ROWS: [(&str, usize); 2] = [
+            ("transport_listeners_stop_without_transport_lifecycle", 1),
+            (
+                "retained_native_http_and_grpc_handles_report_stopped_and_failed_after_listener_join",
+                2,
+            ),
+        ];
+        let source = include_str!("grpc.rs");
+        for (test, per_transport) in ROWS {
+            for kind in [
+                std::io::ErrorKind::PermissionDenied,
+                std::io::ErrorKind::AddrInUse,
+            ] {
+                let payload = std::panic::catch_unwind(|| {
+                    let _ = require_probe_bind(Err(std::io::Error::from(kind)), test, "HTTP");
+                })
+                .expect_err("a failed probe bind must fail the row, not skip");
+                let text = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_else(|| "<non-string panic payload>".to_owned());
+                assert!(
+                    text.contains("HARD ACCEPTANCE FAILURE") && text.contains(test),
+                    "{test}: {kind:?} must fail with the marker and the row's name, got: {text}"
+                );
+            }
+            // The row's own body (line comments removed) probes under its own name and never skips.
+            let header = format!("async fn {test}() {{\n");
+            let start = source.find(&header).expect("the acceptance test exists") + header.len();
+            let body = &source[start..];
+            let end = body.find("\n    }\n").expect("the test body ends");
+            let code: String = body[..end]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let compact: String = code.split_whitespace().collect();
+            for label in ["HTTP", "gRPC"] {
+                let needle = format!("probe_bind_required(\"{test}\",\"{label}\",");
+                assert_eq!(
+                    compact.matches(&needle).count(),
+                    per_transport,
+                    "{test}: every {label} probe must go through probe_bind_required under the row's own name"
+                );
+            }
+            for banned in [
+                "SKIP",
+                "PermissionDenied",
+                "TcpListener::bind",
+                "/*",
+                "return;",
+                "None => return",
+                "Err(_) => return",
+                "Err(e) => return",
+            ] {
+                assert!(
+                    !code.contains(banned),
+                    "{test} must not contain `{banned}`: a skip branch, an early exit or a raw probe"
+                );
+            }
+        }
     }
 
     /// 20.2-A8 / S3k-AC1: one `Arc<ExecutionService>`, one real HTTP listener, one real gRPC listener,
@@ -4016,14 +4087,18 @@ mod phase5_tests {
         )
         .expect("service starts");
 
-        let Some(http_addr) = probe_bind_or_skip("HTTP", None) else {
-            return;
-        };
+        let http_addr = probe_bind_required(
+            "transport_listeners_stop_without_transport_lifecycle",
+            "HTTP",
+            None,
+        );
         // Reprobed away from `http_addr`'s port (fix: distinct listener addresses, never a coincidental
         // collision on a just-released ephemeral port).
-        let Some(grpc_addr) = probe_bind_or_skip("gRPC", Some(http_addr.port())) else {
-            return;
-        };
+        let grpc_addr = probe_bind_required(
+            "transport_listeners_stop_without_transport_lifecycle",
+            "gRPC",
+            Some(http_addr.port()),
+        );
 
         let http_cfg = crate::HttpConfig {
             bind_addr: http_addr,
@@ -4611,12 +4686,16 @@ mod phase5_tests {
         .expect("service starts through the production default coordinator");
         let lifecycle = service.shutdown_coordinator().lifecycle();
 
-        let Some(http_addr) = probe_bind_or_skip("HTTP", None) else {
-            return;
-        };
-        let Some(grpc_addr) = probe_bind_or_skip("gRPC", Some(http_addr.port())) else {
-            return;
-        };
+        let http_addr = probe_bind_required(
+            "retained_native_http_and_grpc_handles_report_stopped_and_failed_after_listener_join",
+            "HTTP",
+            None,
+        );
+        let grpc_addr = probe_bind_required(
+            "retained_native_http_and_grpc_handles_report_stopped_and_failed_after_listener_join",
+            "gRPC",
+            Some(http_addr.port()),
+        );
         let http_cfg = crate::HttpConfig {
             bind_addr: http_addr,
             allow_insecure_remote: false,
@@ -4722,12 +4801,16 @@ mod phase5_tests {
         .expect("service starts through the production default coordinator");
         let lifecycle2 = service2.shutdown_coordinator().lifecycle();
 
-        let Some(http_addr2) = probe_bind_or_skip("HTTP", None) else {
-            return;
-        };
-        let Some(grpc_addr2) = probe_bind_or_skip("gRPC", Some(http_addr2.port())) else {
-            return;
-        };
+        let http_addr2 = probe_bind_required(
+            "retained_native_http_and_grpc_handles_report_stopped_and_failed_after_listener_join",
+            "HTTP",
+            None,
+        );
+        let grpc_addr2 = probe_bind_required(
+            "retained_native_http_and_grpc_handles_report_stopped_and_failed_after_listener_join",
+            "gRPC",
+            Some(http_addr2.port()),
+        );
         let http_cfg2 = crate::HttpConfig {
             bind_addr: http_addr2,
             allow_insecure_remote: false,

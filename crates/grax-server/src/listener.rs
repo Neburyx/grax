@@ -504,6 +504,85 @@ mod phase5_tests {
         }
     }
 
+    /// Probe-bind a free loopback port for the named acceptance test. **Fails closed**: a denied or
+    /// otherwise failed probe bind fails `test` and is never downgraded to a skip.
+    fn probe_addr_required(test: &str) -> SocketAddr {
+        require_probe_bind(std::net::TcpListener::bind(("127.0.0.1", 0)), test)
+    }
+
+    /// The decision point for [`probe_addr_required`], separate so a synthetic error can drive it. Every
+    /// `Err` panics with the fatal marker and the test's own name; there is no branch that yields a skip.
+    fn require_probe_bind(
+        result: std::io::Result<std::net::TcpListener>,
+        test: &str,
+    ) -> SocketAddr {
+        match result {
+            Ok(listener) => listener.local_addr().expect("probe local_addr"),
+            Err(e) => panic!(
+                "{test}: HARD ACCEPTANCE FAILURE -- the probe bind failed ({e}); a denied bind fails \
+                 the row and is never a skip"
+            ),
+        }
+    }
+
+    /// The two listener rows fail closed: a denied or failed probe bind, driven through the real decision
+    /// helper with each row's own name, fails that row with the fatal marker and its name; and each row's
+    /// own body still probes through [`probe_addr_required`] under its own name with no skip pattern.
+    #[test]
+    fn probe_bind_denial_fails_each_row_through_the_real_decision_helper() {
+        let source = include_str!("listener.rs");
+        for test in [
+            "http_listener_graceful_stop_drains_then_joins",
+            "http_listener_spawn_subscribes_before_first_poll",
+        ] {
+            for kind in [
+                std::io::ErrorKind::PermissionDenied,
+                std::io::ErrorKind::AddrInUse,
+            ] {
+                let payload = std::panic::catch_unwind(|| {
+                    let _ = require_probe_bind(Err(std::io::Error::from(kind)), test);
+                })
+                .expect_err("a failed probe bind must fail the row, not skip");
+                let text = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_else(|| "<non-string panic payload>".to_owned());
+                assert!(
+                    text.contains("HARD ACCEPTANCE FAILURE") && text.contains(test),
+                    "{test}: {kind:?} must fail with the marker and the row's name, got: {text}"
+                );
+            }
+            let header = format!("async fn {test}() {{\n");
+            let start = source.find(&header).expect("the acceptance test exists") + header.len();
+            let body = &source[start..];
+            let end = body.find("\n    }\n").expect("the test body ends");
+            let code: String = body[..end]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                code.contains(&format!("probe_addr_required(\"{test}\")")),
+                "{test}: the probe no longer goes through probe_addr_required"
+            );
+            for banned in [
+                "SKIP",
+                "PermissionDenied",
+                "TcpListener::bind",
+                "/*",
+                "return;",
+                "None => return",
+                "Err(_) => return",
+                "Err(e) => return",
+            ] {
+                assert!(
+                    !code.contains(banned),
+                    "{test} must not contain `{banned}`: a skip branch, an early exit or a raw probe"
+                );
+            }
+        }
+    }
+
     /// S3j-AC1: starting the real HTTP listener via `spawn_http_listener`'s test-visible observed form
     /// registers the S3i stop receiver and returns a separate [`HttpListenerJoin`]. With one real
     /// request admitted and deterministically parked before columns, `signal_stop()` closes new
@@ -532,26 +611,9 @@ mod phase5_tests {
         )
         .expect("service starts");
 
-        // A throwaway probe bind discovers a free loopback port and detects a socket-denying sandbox —
-        // the same convention as `tests/phase5_gate.rs`'s `serve_http_serves_a_real_connection`, which
-        // skips gracefully only on `PermissionDenied`; any other probe/start error is a hard failure.
-        let addr = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-            Ok(l) => {
-                let a = l.local_addr().expect("probe local_addr");
-                drop(l);
-                a
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!(
-                    "SKIP: http_listener_graceful_stop_drains_then_joins: the environment denies \
-                     socket bind ({e})"
-                );
-                return;
-            }
-            Err(e) => {
-                panic!("unexpected probe-bind failure (not a skippable PermissionDenied): {e}")
-            }
-        };
+        // A throwaway probe bind discovers a free loopback port; a denied or failed probe fails the
+        // row (see `probe_addr_required`), like `tests/phase5_gate.rs`'s `serve_http_serves_a_real_connection`.
+        let addr = probe_addr_required("http_listener_graceful_stop_drains_then_joins");
 
         let cfg = HttpConfig {
             bind_addr: addr,
@@ -718,24 +780,8 @@ mod phase5_tests {
         )
         .expect("service starts");
 
-        // Same probe-bind-then-skip-on-PermissionDenied convention as the sibling drain test.
-        let addr = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-            Ok(l) => {
-                let a = l.local_addr().expect("probe local_addr");
-                drop(l);
-                a
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!(
-                    "SKIP: http_listener_spawn_subscribes_before_first_poll: the environment denies \
-                     socket bind ({e})"
-                );
-                return;
-            }
-            Err(e) => {
-                panic!("unexpected probe-bind failure (not a skippable PermissionDenied): {e}")
-            }
-        };
+        // Same fail-closed probe as the sibling drain test.
+        let addr = probe_addr_required("http_listener_spawn_subscribes_before_first_poll");
 
         let cfg = HttpConfig {
             bind_addr: addr,

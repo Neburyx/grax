@@ -250,32 +250,90 @@ mod phase5_tests {
         .into_bytes()
     }
 
-    /// Probe-bind a free loopback port, skipping (returning `None`) only on a socket-denying sandbox's
-    /// `PermissionDenied`; any other probe-bind error is a hard failure. `avoid_port` re-probes away
-    /// from an already-claimed port so the two transports never collide on a just-released ephemeral
-    /// port (mirrors `grpc::phase5_tests::probe_bind_or_skip`).
-    fn probe_bind_or_skip(label: &str, avoid_port: Option<u16>) -> Option<SocketAddr> {
+    /// Probe-bind a free loopback port for the named acceptance test. **Fails closed**: a denied or
+    /// otherwise failed probe bind fails `test` and is never downgraded to a skip. `avoid_port`
+    /// re-probes away from an already-claimed port so the two transports never collide on a
+    /// just-released ephemeral port (mirrors `grpc::phase5_tests::probe_bind_required`).
+    fn probe_bind_required(test: &str, label: &str, avoid_port: Option<u16>) -> SocketAddr {
         loop {
-            match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(l) => {
-                    let addr = l.local_addr().expect("probe local_addr");
-                    drop(l);
-                    if Some(addr.port()) == avoid_port {
-                        continue;
-                    }
-                    return Some(addr);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    eprintln!(
-                        "SKIP: shutdown_bridge_runs_coordinator_then_joins_both_listeners: the \
-                         {label} probe bind is denied ({e})"
-                    );
-                    return None;
-                }
-                Err(e) => panic!(
-                    "unexpected {label} probe-bind failure (not a skippable PermissionDenied): {e}"
-                ),
+            let addr =
+                require_probe_bind(std::net::TcpListener::bind(("127.0.0.1", 0)), test, label);
+            if Some(addr.port()) != avoid_port {
+                return addr;
             }
+        }
+    }
+
+    /// The decision point for [`probe_bind_required`], separate so a synthetic error can drive it. Every
+    /// `Err` panics with the fatal marker and the test's own name; there is no branch that yields a skip.
+    fn require_probe_bind(
+        result: std::io::Result<std::net::TcpListener>,
+        test: &str,
+        label: &str,
+    ) -> SocketAddr {
+        match result {
+            Ok(listener) => listener.local_addr().expect("probe local_addr"),
+            Err(e) => panic!(
+                "{test}: HARD ACCEPTANCE FAILURE -- the {label} probe bind failed ({e}); a denied bind \
+                 fails the row and is never a skip"
+            ),
+        }
+    }
+
+    /// The shutdown-bridge row fails closed: a denied or failed probe bind, driven through the real decision helper with
+    /// the row's own name, fails the row with the fatal marker and its name; and the row's own body still
+    /// probes through [`probe_bind_required`] under that name with no skip pattern.
+    #[test]
+    fn probe_bind_denial_fails_the_row_through_the_real_decision_helper() {
+        let test = "shutdown_bridge_runs_coordinator_then_joins_both_listeners";
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::AddrInUse,
+        ] {
+            let payload = std::panic::catch_unwind(|| {
+                let _ = require_probe_bind(Err(std::io::Error::from(kind)), test, "HTTP");
+            })
+            .expect_err("a failed probe bind must fail the row, not skip");
+            let text = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_else(|| "<non-string panic payload>".to_owned());
+            assert!(
+                text.contains("HARD ACCEPTANCE FAILURE") && text.contains(test),
+                "{kind:?} must fail with the marker and the row's name, got: {text}"
+            );
+        }
+        let source = include_str!("runtime_bridge.rs");
+        let header = format!("async fn {test}() {{\n");
+        let start = source.find(&header).expect("the acceptance test exists") + header.len();
+        let body = &source[start..];
+        let end = body.find("\n    }\n").expect("the test body ends");
+        let code: String = body[..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact: String = code.split_whitespace().collect();
+        for label in ["HTTP", "gRPC"] {
+            assert!(
+                compact.contains(&format!("probe_bind_required(\"{test}\",\"{label}\",")),
+                "the {label} probe no longer goes through probe_bind_required"
+            );
+        }
+        for banned in [
+            "SKIP",
+            "PermissionDenied",
+            "TcpListener::bind",
+            "/*",
+            "return;",
+            "None => return",
+            "Err(_) => return",
+            "Err(e) => return",
+        ] {
+            assert!(
+                !code.contains(banned),
+                "{test} must not contain `{banned}`: a skip branch, an early exit or a raw probe"
+            );
         }
     }
 
@@ -370,12 +428,16 @@ mod phase5_tests {
         )
         .expect("service starts");
 
-        let Some(http_addr) = probe_bind_or_skip("HTTP", None) else {
-            return;
-        };
-        let Some(grpc_addr) = probe_bind_or_skip("gRPC", Some(http_addr.port())) else {
-            return;
-        };
+        let http_addr = probe_bind_required(
+            "shutdown_bridge_runs_coordinator_then_joins_both_listeners",
+            "HTTP",
+            None,
+        );
+        let grpc_addr = probe_bind_required(
+            "shutdown_bridge_runs_coordinator_then_joins_both_listeners",
+            "gRPC",
+            Some(http_addr.port()),
+        );
 
         let http_cfg = HttpConfig {
             bind_addr: http_addr,

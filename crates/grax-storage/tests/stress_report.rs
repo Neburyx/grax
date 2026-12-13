@@ -1,9 +1,11 @@
-//! Ad-hoc **stress / overload** exploration. **Run in `--release`** — a debug build is ~10–30× slower
-//! and CPU-bound on debug codegen (not the engine), so its throughput numbers are meaningless:
-//!   `cargo test --release -p grax-storage --test stress_report -- --ignored --nocapture --test-threads=1`
-//! Not a gate — prints throughput/latency at scale and confirms the bounded-write guards fire under
-//! overload. Numbers are **indicative** on this dev laptop (macOS `F_FULLFSYNC`); authoritative
-//! wall-clock is the pinned NVMe bench host.
+//! Ad-hoc **stress / overload** exploration. Two rows run in the default test runner at a reduced
+//! scale (`stress_batched_ingest_throughput`, `stress_supernode_scaling`); `stress_overload_write_cap`
+//! is still `#[ignore]`d until its own pass. For throughput numbers that mean something, run them in
+//! `--release`: a debug build is ~10–30× slower and CPU-bound on debug codegen (not the engine):
+//!   `cargo test --release -p grax-storage --test stress_report -- --include-ignored --nocapture --test-threads=1`
+//! Throughput and latency are printed, not compared, and the bounded-write guards are confirmed to
+//! fire under overload. Numbers are **indicative** on this dev laptop (macOS `F_FULLFSYNC`);
+//! authoritative wall-clock is the pinned NVMe bench host.
 //! Temporary targets resolve under `env::temp_dir()`, which is `tmpfs` (RAM-backed) on some hosts
 //! where `fsync` never reaches durable media. Point `TMPDIR` at a real filesystem before collecting
 //! comparable measurements (ADR-077).
@@ -27,9 +29,10 @@ fn mib(bytes: u64) -> f64 {
 /// Sustained **batched** ingest (the HF-3-relevant number — not the per-commit-fsync figure the
 /// micro-bench shows). Batching amortizes the `Immediate` fsync over 5 000 edges/commit.
 #[test]
-#[ignore]
 fn stress_batched_ingest_throughput() {
-    const NODES: u64 = 1_000_000;
+    // Ten commits of 5 000 edges: the batched path is still exercised repeatedly, and the counts are
+    // exact at any size. Throughput is printed, not compared.
+    const NODES: u64 = 50_000;
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("ingest").unwrap());
     let path = authority.path().unwrap();
@@ -60,9 +63,10 @@ fn stress_batched_ingest_throughput() {
 /// A **massive supernode** — the fixture that separates O(1) from O(degree). Times the three access
 /// patterns on the same hot node.
 #[test]
-#[ignore]
 fn stress_supernode_scaling() {
-    const DEGREE: u64 = 1_000_000;
+    // Large enough that the hub's degree dwarfs any per-call overhead (the O(1) degree against the
+    // O(degree) scan still differ by orders of magnitude); the assertions are exact at any size.
+    const DEGREE: u64 = 50_000;
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("supernode").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();

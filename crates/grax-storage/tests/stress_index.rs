@@ -1,14 +1,12 @@
 //! Ad-hoc **stress / overload** exploration for the Phase-3 property-index surface — the indexing
 //! counterpart to `stress_report.rs` (storage) and `grax-traverse`'s `stress_traverse.rs`.
 //!
-//! Four rows run in the default test runner (the two heaviest are in the `cpu-heavy` group, see
-//! `.config/nextest.toml`). The other four are still `#[ignore]`d: three await a scale reduction and
-//! one, `stress_index_concurrent_ddl_races`, fails today. A debug build is ~10–30× slower and
-//! CPU-bound on debug codegen, so throughput numbers are meaningless there; run those four in
-//! release:
+//! Every row runs in the default test runner; the two heaviest are in the `cpu-heavy` group (see
+//! `.config/nextest.toml`) and the throughput rows run at a reduced scale. A debug build is ~10–30×
+//! slower and CPU-bound on debug codegen, so throughput numbers are only meaningful in release:
 //!
 //! ```text
-//! cargo test --release -p grax-storage --test stress_index -- --ignored --nocapture --test-threads=1
+//! cargo test --release -p grax-storage --test stress_index -- --nocapture --test-threads=1
 //! ```
 //!
 //! Throughput and latency are printed, not compared. The file covers the three P3 cost centres a query planner
@@ -62,16 +60,45 @@ fn run_to_completion(db: &Database, job: grax_storage::IndexJobId, batch: u64) {
     }
 }
 
+/// One segment, retrying `StorageError::Busy`, which on this path is the write lane's admission refusal.
+///
+/// `Database::run_index_job_segment` claims the lane's single reserved maintenance slot and has no
+/// retry of its own (`gate.rs`: a second concurrent maintenance waiter is refused with
+/// `StorageError::Busy`, asserted by `bounded_foreground_waiters_reject`). Several threads driving
+/// segments at once, as the DDL race does, therefore see that refusal by design; it is back-pressure
+/// before any transaction begins, so the call can be repeated. Any other error is returned, and so
+/// is the refusal itself once `BUSY_RETRY_LIMIT` attempts have been refused (the test then fails it).
+fn segment_retrying_busy(
+    db: &Database,
+    job: grax_storage::IndexJobId,
+    batch: u64,
+    busy_retries: &AtomicU64,
+) -> Result<SegmentOutcome, StorageError> {
+    const BUSY_RETRY_LIMIT: u32 = 100_000;
+    let mut attempts = 0;
+    loop {
+        match db.run_index_job_segment(job, batch) {
+            Err(StorageError::Busy { .. }) if attempts < BUSY_RETRY_LIMIT => {
+                attempts += 1;
+                busy_retries.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_micros(200));
+            }
+            other => return other,
+        }
+    }
+}
+
 // ============================================================================================
 // 1. Backfill throughput: turn an existing property on a large graph into an `Online` index.
 //    This is the CREATE INDEX cost — a full label scan + per-node encode + one index insertion per entry,
 //    committed segment by segment so it never holds one unbounded write open.
 // ============================================================================================
 #[test]
-#[ignore]
 fn stress_index_backfill_throughput() {
-    const N: u64 = 500_000;
-    const SEGMENT: u64 = 10_000;
+    // Six segments: the backfill still spans several committed segments, which is what the entry and
+    // distinct counts below guard. The throughput line is indicative only and scales with N.
+    const N: u64 = 30_000;
+    const SEGMENT: u64 = 5_000;
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("backfill").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
@@ -205,14 +232,15 @@ fn stress_index_maintenance_write_amplification() {
 }
 
 // ============================================================================================
-// 3. Seek latency at scale: point / range / prefix lookups against a 500k `Online` generation,
+// 3. Seek latency at scale: point / range / prefix lookups against a 30k `Online` generation,
 //    contrasted with the O(label-size) candidate enumeration the index-free planner can't avoid.
 // ============================================================================================
 #[test]
-#[ignore]
 fn stress_index_seek_at_scale() {
-    const N: u64 = 500_000;
-    const SEGMENT: u64 = 10_000;
+    // Still large enough that the `val-1*` range holds thousands of matches and a point seek has a
+    // label scan to be contrasted with; the assertions are exact at any N with a unique middle key.
+    const N: u64 = 30_000;
+    const SEGMENT: u64 = 5_000;
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("seek").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
@@ -239,7 +267,7 @@ fn stress_index_seek_at_scale() {
 
     // (a) point lookup — exactly one node carries "val-{N/2}-0".
     let (t_eq, n_eq) = count(&Predicate::Eq(Value::Str(format!("val-{}-0", N / 2))));
-    // (b) bounded range — every "val-1*" key (val-1, val-10.., val-100.., val-1xxxxx).
+    // (b) bounded range — every "val-1*" key (val-1, val-10.., val-100.., val-1xxxx).
     let (t_range, n_range) = count(&Predicate::Range {
         lo: Bound::Included(Value::Str("val-1".to_string())),
         hi: Bound::Excluded(Value::Str("val-2".to_string())),
@@ -532,17 +560,26 @@ fn stress_index_high_skew_cardinality() {
 }
 
 // ============================================================================================
-// 6. DDL churn: hundreds of create -> backfill -> drop -> cleanup cycles on the SAME (label, prop).
+// 6. DDL churn: many create -> backfill -> drop -> cleanup cycles on the SAME (label, prop).
 //    Nothing here should grow monotonically: `IndexId`/`Generation` counters advance every cycle,
 //    but the physical `prop_index` footprint must return to zero after every cleanup and, with a
 //    small `max_index_job_history` cap forcing `prune_index_job_history` to actually do work every
 //    cycle, the on-disk file must plateau rather than grow linearly with the number of cycles.
 // ============================================================================================
 #[test]
-#[ignore]
 fn stress_index_ddl_churn_no_leak() {
-    const NODES: u64 = 5_000;
-    const CYCLES: u64 = 300;
+    // The leak this guards grows with the cycle count, so the cycles stay high and the graph is
+    // small. `max_index_job_history` is 20 and each cycle adds two jobs, so pruning removes jobs
+    // from about the tenth cycle on: roughly ninety cycles of pruning by the last sample.
+    const NODES: u64 = 1_000;
+    const CYCLES: u64 = 100;
+    const EARLY: u64 = 9;
+    const MID: u64 = CYCLES / 2 - 1;
+    const LATE: u64 = CYCLES - 1;
+    // Below NODES, so every backfill and every cleanup spans several committed segments (a scan
+    // reports `more` only when an entry lies beyond the batch): resumption at a segment boundary is
+    // part of what each cycle exercises.
+    const BATCH: u64 = 200;
     let limits = WriteLimits {
         max_index_job_history: 20,
         ..WriteLimits::default()
@@ -560,7 +597,7 @@ fn stress_index_ddl_churn_no_leak() {
     let t = Instant::now();
     for cycle in 0..CYCLES {
         let job = db.create_index(LabelId(0), PropKeyId(0)).unwrap();
-        run_to_completion(db, job, 1_000);
+        run_to_completion(db, job, BATCH);
         let footprint_online = db.lifecycle_measurements().unwrap().logical.prop_index;
         assert!(
             footprint_online > 0,
@@ -568,7 +605,7 @@ fn stress_index_ddl_churn_no_leak() {
         );
 
         let job = db.drop_index(LabelId(0), PropKeyId(0)).unwrap();
-        run_to_completion(db, job, 1_000);
+        run_to_completion(db, job, BATCH);
         let footprint_after_drop = db.lifecycle_measurements().unwrap().logical.prop_index;
         assert_eq!(
             footprint_after_drop, 0,
@@ -576,24 +613,24 @@ fn stress_index_ddl_churn_no_leak() {
         );
 
         db.prune_index_job_history().unwrap();
-        if cycle == 9 || cycle == 149 || cycle == 299 {
+        if cycle == EARLY || cycle == MID || cycle == LATE {
             db.maintain().unwrap();
             file_at.insert(cycle, db.lifecycle_measurements().unwrap().physical_bytes);
         }
     }
     let elapsed = t.elapsed();
 
-    let early = file_at[&9];
-    let late = file_at[&299];
+    let early = file_at[&EARLY];
+    let late = file_at[&LATE];
     eprintln!(
         "\n=== DDL CHURN, {CYCLES} create/backfill/drop/cleanup cycles ===\n\
          wall = {:.2}s -> {:.1} cycles/sec\n\
-         on-disk file size: cycle 9 = {early}B, cycle 149 = {}B, cycle 299 = {late}B\n\
+         on-disk file size: cycle {EARLY} = {early}B, cycle {MID} = {}B, cycle {LATE} = {late}B\n\
          => late/early = {:.2}x (flat is expected -- job-history pruning + full physical cleanup\n\
             every cycle means nothing here should accumulate with cycle count)",
         elapsed.as_secs_f64(),
         CYCLES as f64 / elapsed.as_secs_f64(),
-        file_at[&149],
+        file_at[&MID],
         late as f64 / early as f64,
     );
     assert!(
@@ -615,7 +652,6 @@ fn stress_index_ddl_churn_no_leak() {
 //    `IndexAlreadyExists`/`IndexNotFound`, never a panic, never `Corrupt`, never a torn catalog row.
 // ============================================================================================
 #[test]
-#[ignore]
 fn stress_index_concurrent_ddl_races() {
     const THREADS: usize = 8;
     const ITERS: usize = 40;
@@ -632,6 +668,7 @@ fn stress_index_concurrent_ddl_races() {
     let ok_drop = Arc::new(AtomicU64::new(0));
     let notfound = Arc::new(AtomicU64::new(0));
     let unexpected = Arc::new(Mutex::new(Vec::<String>::new()));
+    let busy_retries = Arc::new(AtomicU64::new(0));
 
     let t = Instant::now();
     let mut handles = Vec::new();
@@ -642,13 +679,14 @@ fn stress_index_concurrent_ddl_races() {
         let ok_drop = ok_drop.clone();
         let notfound = notfound.clone();
         let unexpected = unexpected.clone();
+        let busy_retries = busy_retries.clone();
         handles.push(thread::spawn(move || {
             for _ in 0..ITERS {
                 match db.create_index(LabelId(0), PropKeyId(0)) {
                     Ok(job) => {
                         ok_create.fetch_add(1, Ordering::Relaxed);
                         loop {
-                            match db.run_index_job_segment(job, 200) {
+                            match segment_retrying_busy(&db, job, 200, &busy_retries) {
                                 Ok(SegmentOutcome::Progressed) => continue,
                                 Ok(_) => break,
                                 Err(e) => {
@@ -670,7 +708,7 @@ fn stress_index_concurrent_ddl_races() {
                     Ok(job) => {
                         ok_drop.fetch_add(1, Ordering::Relaxed);
                         loop {
-                            match db.run_index_job_segment(job, 200) {
+                            match segment_retrying_busy(&db, job, 200, &busy_retries) {
                                 Ok(SegmentOutcome::Progressed) => continue,
                                 Ok(_) => break,
                                 Err(e) => {
@@ -702,6 +740,7 @@ fn stress_index_concurrent_ddl_races() {
          wall = {:.2}s -> {:.0} ddl-attempts/sec\n\
          create: {} ok / {} already-exists (raced)\n\
          drop:   {} ok / {} not-found (raced)\n\
+         segment attempts refused as busy and retried: {}\n\
          unexpected errors: {}",
         elapsed.as_secs_f64(),
         (THREADS * ITERS * 2) as f64 / elapsed.as_secs_f64(),
@@ -709,6 +748,7 @@ fn stress_index_concurrent_ddl_races() {
         already.load(Ordering::Relaxed),
         ok_drop.load(Ordering::Relaxed),
         notfound.load(Ordering::Relaxed),
+        busy_retries.load(Ordering::Relaxed),
         unexpected.len(),
     );
     assert!(

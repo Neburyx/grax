@@ -12,7 +12,7 @@ use std::process::Command;
 
 /// The permitted product-crate layer order: a normal dependency must strictly descend it, so
 /// same-layer and upward edges both fail closed. Mirrored, independently, by
-/// `PRODUCT_LAYER_ORDER` in `crates/grax-storage/tests/phase_r_slice4b_closed_inventory.rs`;
+/// `PRODUCT_LAYER_ORDER` in `crates/grax-storage/tests/pins/closed_inventory.rs`;
 /// [`check_inventory_mirror`] keeps the two equal.
 pub const LAYER_ORDER: [&[&str]; 7] = [
     &["grax-core"],
@@ -28,7 +28,7 @@ pub const LAYER_ORDER: [&[&str]; 7] = [
 /// Same membership as the inventory's `NON_SHIPPING_PACKAGES`.
 pub const NON_SHIPPING_PACKAGES: [&str; 3] = ["grax-testkit", "xtask", "graxbench"];
 
-const INVENTORY_PATH: &str = "crates/grax-storage/tests/phase_r_slice4b_closed_inventory.rs";
+const INVENTORY_PATH: &str = "crates/grax-storage/tests/pins/closed_inventory.rs";
 
 /// Arguments of the workspace normal-graph query. `--target all` makes target-scoped tables
 /// visible regardless of the host; `--color never` keeps a caller's `CARGO_TERM_COLOR=always` from

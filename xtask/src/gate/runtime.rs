@@ -77,7 +77,7 @@ pub fn testkit_filter() -> String {
 }
 
 /// The frozen V8 baseline, relative to the workspace root.
-pub const V8_FILTERSET: &str = "plan/restore/V/V8-baseline.filterset";
+pub const V8_FILTERSET: &str = "xtask/v8-baseline.filterset";
 
 /// The number of tests V8 recorded as failing.
 pub const V8_COUNT: usize = 118;

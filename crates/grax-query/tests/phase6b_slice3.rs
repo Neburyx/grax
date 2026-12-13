@@ -4054,33 +4054,4 @@ mod phase6b_gate {
 
         owned.close().unwrap();
     }
-
-    fn manifest_section_11(text: &str) -> &str {
-        let start = text.find("## 11.").expect("manifest must contain §11");
-        let tail = &text[start..];
-        let end = tail[1..]
-            .find("\n## ")
-            .map_or(tail.len(), |offset| offset + 1);
-        &tail[..end]
-    }
-
-    fn manifest_range_claim_is_included(text: &str) -> bool {
-        let section = manifest_section_11(text);
-        section.contains("R11 publish decision — RESOLVED: INCLUDED")
-            && section.contains("range/prefix index-seek claim **is** published")
-    }
-
-    #[test]
-    fn manifest_range_claim_applicability() {
-        let manifest = include_str!("../../../plan/v1/6b/benchmark-manifest.md");
-        assert!(manifest_range_claim_is_included(manifest));
-        assert!(!manifest_range_claim_is_included(&manifest.replace(
-            "R11 publish decision — RESOLVED: INCLUDED",
-            "R11 publish decision — RESOLVED: EXCLUDED",
-        )));
-        assert!(!manifest_range_claim_is_included(&manifest.replace(
-            "range/prefix index-seek claim **is** published",
-            "range/prefix index-seek claim is not published",
-        )));
-    }
 }

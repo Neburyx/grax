@@ -1,5 +1,5 @@
 //! In-crate equivalents of the closed inventory's obligations on `grax-wire`
-//! (`crates/grax-storage/tests/phase_r_slice4b_closed_inventory.rs`), which cannot compile inside
+//! (`crates/grax-storage/tests/pins/closed_inventory.rs`), which cannot compile inside
 //! Phase RESTORE: I-1 macro allowlist, I-2 module graph, I-3 serde mechanisms, I-4 engine spelling.
 
 use std::collections::BTreeSet;
@@ -52,7 +52,7 @@ fn crate_root() -> PathBuf {
 }
 
 fn closed_inventory() -> String {
-    let path = crate_root().join("../grax-storage/tests/phase_r_slice4b_closed_inventory.rs");
+    let path = crate_root().join("../grax-storage/tests/pins/closed_inventory.rs");
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()))
 }

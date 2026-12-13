@@ -8,6 +8,8 @@ use serde_json::Value;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     /// Does not compile; the census must observe exactly this class.
+    /// No target is blocked at present; the census then requires every target to compile.
+    #[allow(dead_code)]
     CensusBlocked,
     /// OS-2: compiles, but the gate neither lints nor runs it.
     Os2,
@@ -24,7 +26,6 @@ pub struct Exclusion {
     pub reason: &'static str,
 }
 
-const MANIFEST: &str = "absent plan/v1/6b benchmark manifest; M11 deferred (owner Q3)";
 const OS2: &str = "OS-2: graxbench verified as library plus binaries; M8 carry";
 const OS2_SUPPLEMENT: &str = "OS-2: linted and run by the hand-built M1-M3 supplements";
 
@@ -38,14 +39,7 @@ const fn bench_test(name: &'static str, class: Class, reason: &'static str) -> E
     }
 }
 
-pub const EXCLUSIONS: [Exclusion; 25] = [
-    Exclusion {
-        package: "grax-query",
-        kind: "test",
-        name: "phase6b_slice3",
-        class: Class::CensusBlocked,
-        reason: MANIFEST,
-    },
+pub const EXCLUSIONS: [Exclusion; 24] = [
     bench_test(
         "restore_m1_read_smoke",
         Class::Os2SupplementVerified,
@@ -302,7 +296,7 @@ mod tests {
     #[test]
     fn the_exclusion_classes_have_the_decided_membership() {
         let count = |class| EXCLUSIONS.iter().filter(|e| e.class == class).count();
-        assert_eq!(count(Class::CensusBlocked), 1);
+        assert_eq!(count(Class::CensusBlocked), 0);
         assert_eq!(count(Class::Os2SupplementVerified), 6);
         assert_eq!(count(Class::Os2), 18);
         let unique: BTreeSet<_> = EXCLUSIONS
@@ -310,16 +304,16 @@ mod tests {
             .map(|e| (e.package, e.kind, e.name))
             .collect();
         assert_eq!(unique.len(), EXCLUSIONS.len());
-        assert_eq!(
-            census_blocked(),
-            BTreeSet::from([("grax-query".to_owned(), "phase6b_slice3".to_owned())])
-        );
+        assert!(census_blocked().is_empty());
     }
 
     #[test]
     fn a_complete_fixture_selects_and_builds_every_leg() {
         let selection = Selection::from_metadata(&fixture()).unwrap();
-        assert_eq!(selection.query_tests, ["phase4_agg", "phase6b_gate"]);
+        assert_eq!(
+            selection.query_tests,
+            ["phase4_agg", "phase6b_slice3", "phase6b_gate"]
+        );
         let tail = "--no-deps -- -D warnings";
         let expect = |leg, middle: &str| {
             assert_eq!(
@@ -333,7 +327,7 @@ mod tests {
         );
         expect(
             Leg::Query,
-            "-p grax-query --lib --test phase4_agg --test phase6b_gate",
+            "-p grax-query --lib --test phase4_agg --test phase6b_slice3 --test phase6b_gate",
         );
         expect(Leg::QueryUnit, "-p grax-query --lib --profile test");
         expect(Leg::Bench, "-p graxbench --lib --bins");
@@ -348,11 +342,6 @@ mod tests {
             Selection::from_metadata(&metadata).unwrap_err(),
             "stale exclusion: graxbench test spec_parity matches 0 targets"
         );
-        let mut metadata = fixture();
-        targets_of(&mut metadata, "grax-query").retain(|t| t["name"] != "phase6b_slice3");
-        assert!(Selection::from_metadata(&metadata)
-            .unwrap_err()
-            .starts_with("stale exclusion: grax-query test phase6b_slice3"));
     }
 
     #[test]
@@ -378,8 +367,7 @@ mod tests {
     #[test]
     fn an_empty_selection_fails() {
         let mut metadata = fixture();
-        targets_of(&mut metadata, "grax-query")
-            .retain(|t| t["kind"][0] != "test" || t["name"] == "phase6b_slice3");
+        targets_of(&mut metadata, "grax-query").retain(|t| t["kind"][0] != "test");
         assert_eq!(
             Selection::from_metadata(&metadata).unwrap_err(),
             "empty selection: no grax-query test target"
@@ -393,7 +381,7 @@ mod tests {
         let metadata = json!({ "packages": [] });
         assert!(Selection::from_metadata(&metadata)
             .unwrap_err()
-            .starts_with("stale exclusion: grax-query test phase6b_slice3"));
+            .starts_with("stale exclusion:"));
     }
 
     #[test]

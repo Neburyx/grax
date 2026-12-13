@@ -85,7 +85,6 @@ mod tests {
     fn the_recorded_census_matches_the_blocked_class() {
         let stderr = format!("   Compiling grax-query\nwarning: x\n{REAL}\nwarning: build failed, waiting for other jobs\n");
         assert_eq!(evaluate(Some(101), &stderr, &allowed()), Ok(allowed()));
-        assert_eq!(allowed(), crate::gate::targets::census_blocked());
     }
 
     #[test]

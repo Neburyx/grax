@@ -18,3 +18,5 @@ in-process core library (`grax`) they build on. See [README.md](README.md) for t
 `cargo nextest run -p <crate>` for targeted tests; `cargo xtask gate <phase>` for the full gate.
 
 This repo is public. Do not add planning, findings or business documents, or quote them.
+
+Build, test, lint, bench and coverage commands are in the `grax-build-test` skill.

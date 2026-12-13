@@ -3,7 +3,7 @@
 This document is the single, checked map from every backend-neutral obligation the `kv` module
 declares (a trait, or a `Selected*` type alias) to the concrete `redb`-backed type that currently
 implements or realizes it. It is mechanically checked by
-`crates/grax-storage/tests/phase_r_slice4b_closed_inventory.rs`'s
+`crates/grax-storage/tests/pins/closed_inventory.rs`'s
 `backend_addition_map_names_every_neutral_obligation_and_a_real_redb_implementation` test: that test
 parses the table below directly (this document is the single source of truth for both the
 human-readable map and the machine check, not a hand-duplicated summary of it), so this table cannot

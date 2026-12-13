@@ -1,6 +1,6 @@
 //! The pin mirror and mechanism guard for the evidence seam.
 //!
-//! The closed inventory (`crates/grax-storage/tests/phase_r_slice4b_closed_inventory.rs`) pins
+//! The closed inventory (`crates/grax-storage/tests/pins/closed_inventory.rs`) pins
 //! `xtask/src/perf_gate/evidence.rs` and scans every tracked Rust file for serde compatibility
 //! mechanisms. This guard reads those pins, and the inventory's list of decoder shapes, out of the
 //! inventory source with syn as string-literal values, so the expectations here are never a second copy that could drift. It then proves, over
@@ -22,7 +22,7 @@ use syn::visit::Visit;
 
 use crate::feature_policy::workspace_root;
 
-const INVENTORY: &str = "crates/grax-storage/tests/phase_r_slice4b_closed_inventory.rs";
+const INVENTORY: &str = "crates/grax-storage/tests/pins/closed_inventory.rs";
 const EVIDENCE: &str = "xtask/src/perf_gate/evidence.rs";
 
 /// What the inventory pins about `evidence.rs` and about xtask's mechanism population, read as

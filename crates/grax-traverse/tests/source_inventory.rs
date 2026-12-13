@@ -1,6 +1,6 @@
 //! Source invariants J-1..J-7 of `grax-traverse` (V document, crate-wide constraints; V1 division
 //! §3.6): the in-crate equivalents of the closed inventory's obligations
-//! (`crates/grax-storage/tests/phase_r_slice4b_closed_inventory.rs`), which cannot compile inside
+//! (`crates/grax-storage/tests/pins/closed_inventory.rs`), which cannot compile inside
 //! Phase RESTORE, plus the manifest, `local_read` and counted-cursor rules.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,7 +53,7 @@ fn crate_root() -> PathBuf {
 }
 
 fn closed_inventory() -> String {
-    let path = crate_root().join("../grax-storage/tests/phase_r_slice4b_closed_inventory.rs");
+    let path = crate_root().join("../grax-storage/tests/pins/closed_inventory.rs");
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()))
 }

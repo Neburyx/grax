@@ -1,13 +1,17 @@
 //! Ad-hoc **stress / overload** exploration for the Phase-3 property-index surface — the indexing
-//! counterpart to `stress_report.rs` (storage) and `grax-traverse`'s `stress_traverse.rs`. **Run in
-//! `--release`** (a debug build is ~10–30× slower and CPU-bound on debug codegen, so its throughput
-//! numbers are meaningless):
+//! counterpart to `stress_report.rs` (storage) and `grax-traverse`'s `stress_traverse.rs`.
+//!
+//! Four rows run in the default test runner (the two heaviest are in the `cpu-heavy` group, see
+//! `.config/nextest.toml`). The other four are still `#[ignore]`d: three await a scale reduction and
+//! one, `stress_index_concurrent_ddl_races`, fails today. A debug build is ~10–30× slower and
+//! CPU-bound on debug codegen, so throughput numbers are meaningless there; run those four in
+//! release:
 //!
 //! ```text
 //! cargo test --release -p grax-storage --test stress_index -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! Not a gate — it prints throughput/latency at scale for the three P3 cost centres a query planner
+//! Throughput and latency are printed, not compared. The file covers the three P3 cost centres a query planner
 //! actually pays: **backfill** (turning an existing property into an `Online` index), **maintenance
 //! write-amplification** (the per-write cost of keeping `Online` indexes current), and **seek
 //! latency** (the point/range/prefix lookups the future `IndexSeekScan` operator drives). Absolute
@@ -116,7 +120,6 @@ fn stress_index_backfill_throughput() {
 //    props those nodes carry, then compare throughput. The ratio is the write-amplification factor.
 // ============================================================================================
 #[test]
-#[ignore]
 fn stress_index_maintenance_write_amplification() {
     const M: u64 = 200_000;
     const K: u32 = 4; // four Online indexes maintained on every node insert
@@ -285,7 +288,6 @@ fn stress_index_seek_at_scale() {
 //    access rather than the oracle's single-threaded interleaving.
 // ============================================================================================
 #[test]
-#[ignore]
 fn stress_index_concurrent_seeks_during_backfill() {
     const N: u64 = 20_000;
     const SEGMENT: u64 = 250;
@@ -355,8 +357,12 @@ fn stress_index_concurrent_seeks_during_backfill() {
     }
     let backfill = t.elapsed();
 
-    // give readers a little more time to observe the just-completed Online state, then stop.
-    thread::sleep(Duration::from_millis(50));
+    // Wait, bounded, for a reader to complete a seek against the Online generation, then stop. A
+    // fixed sleep would fail the final assertion on a loaded host whose readers were not scheduled.
+    let observe_by = Instant::now() + Duration::from_secs(30);
+    while seeks_online.load(Ordering::Relaxed) == 0 && Instant::now() < observe_by {
+        thread::sleep(Duration::from_millis(5));
+    }
     stop.store(true, Ordering::Relaxed);
     for r in readers {
         r.join().unwrap();
@@ -392,7 +398,6 @@ fn stress_index_concurrent_seeks_during_backfill() {
 //    unique tail, and removing some of them must never disturb their siblings under the same key.
 // ============================================================================================
 #[test]
-#[ignore]
 fn stress_index_high_skew_cardinality() {
     const N: u64 = 100_000;
     const HOT_FRACTION_DENOM: u64 = 100; // 1-in-100 unique, the rest collapse onto one shared value
@@ -738,7 +743,6 @@ fn stress_index_concurrent_ddl_races() {
 //    everything back down to a single thread.
 // ============================================================================================
 #[test]
-#[ignore]
 fn stress_index_scheduler_chaos_under_concurrent_writes() {
     const SEED_NODES: u64 = 2_000;
     const WRITER_OPS: u64 = 2_000;

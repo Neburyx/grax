@@ -1,22 +1,20 @@
 //! Stress tests for the traversal operators (tier-3 unit `stress_traverse`; V8 division D-ST).
-//! Every test is `#[ignore]`. Run them with
-//! `cargo nextest run --locked -p grax-traverse --test stress_traverse --run-ignored only` as two
-//! ordered invocations, because the shared pair (`stress_load_shared_dataset`, which builds the
-//! fixed-path dataset, and `stress_concurrent_readers_diff_regions`, which reads it) would race in
-//! one: first the loader alone, `-E 'test(=stress_load_shared_dataset)'`, then the rest,
-//! `-E 'not test(=stress_load_shared_dataset)'`.
+//! They run in the default test runner, in the `cpu-heavy` group (see `.config/nextest.toml`), and
+//! can be run alone with `cargo nextest run --locked -p grax-traverse --test stress_traverse`.
 //!
 //! The six ordinary tests cover one tier-3 family each: throughput, timing, row cap, peak depth,
 //! dedup governor and frontier governor. Each owns one temporary database through its cleanup
 //! authority, builds its graph before any measurement starts, and releases every operator, frame,
-//! topology, snapshot and reservation before `owned.close()`.
+//! topology, snapshot and reservation before `owned.close()`. The seventh,
+//! `stress_shared_dataset_load_then_concurrent_readers`, builds a multi-region dataset in its own
+//! temporary database, reopens it, and reads every region from its own thread.
 //!
-//! No test asserts a wall-clock time: the tests share the machine, and the repository's nextest
-//! profile ends a test at 180 s. Times and rates are printed with `eprintln!` and recorded with the
-//! pass, never compared.
+//! No test asserts a time or rate threshold: the tests share the machine, and the repository's
+//! nextest profile ends a test at 180 s. Times and rates are printed with `eprintln!` and recorded
+//! with the pass; the one comparison between measured durations is the structural ordering of the
+//! nested operator spans in the profile test.
 
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use grax_core::{
@@ -139,7 +137,6 @@ where
 }
 
 #[test]
-#[ignore]
 fn stress_expand_two_hop_throughput() {
     const N: usize = 20_000;
     const K: usize = 8;
@@ -178,7 +175,6 @@ fn stress_expand_two_hop_throughput() {
 }
 
 #[test]
-#[ignore]
 fn stress_timed_profile_per_operator() {
     const N: usize = 20_000;
     const K: usize = 8;
@@ -233,7 +229,6 @@ fn stress_timed_profile_per_operator() {
 }
 
 #[test]
-#[ignore]
 fn stress_materialize_row_cap_at_scale() {
     const N: usize = 20_000;
     const K: usize = 4;
@@ -345,7 +340,6 @@ fn sampled_walk<T: Topology + ?Sized>(
 }
 
 #[test]
-#[ignore]
 fn stress_varlen_peak_depth() {
     const MAX: usize = 64;
     const N: usize = 200_000;
@@ -403,7 +397,6 @@ fn stress_varlen_peak_depth() {
 }
 
 #[test]
-#[ignore]
 fn stress_distinct_dedup_governor() {
     const N: usize = 50_000;
     const D: usize = 8;
@@ -491,7 +484,6 @@ fn shortest<T: Topology + ?Sized>(
 }
 
 #[test]
-#[ignore]
 fn stress_shortest_path_frontier_governor() {
     const WIDTH: usize = 10_000;
     const LAYERS: usize = 6;
@@ -581,17 +573,7 @@ const REGION_NODES: usize = 5_000;
 /// two, and no edge leaves its region.
 const CHORD: usize = 7;
 
-/// Where the loader leaves the shared dataset for the reader: fixed, so a later process finds it.
-fn shared_dataset_path() -> PathBuf {
-    std::env::temp_dir().join("grax-traverse-shared-stress.graxdb")
-}
-
-/// Where the loader records what it built, beside the dataset.
-fn shared_dataset_manifest_path() -> PathBuf {
-    std::env::temp_dir().join("grax-traverse-shared-stress.manifest")
-}
-
-/// What the loader built. The reader requires it to equal the current layout, then checks its
+/// What the build recorded. The readers require it to equal the current layout, then check their
 /// own counts against it.
 #[derive(Debug, PartialEq, Eq)]
 struct Manifest {
@@ -611,21 +593,20 @@ impl Manifest {
         }
     }
 
-    fn write(&self, path: &std::path::Path) {
-        let text = format!(
+    fn render(&self) -> String {
+        format!(
             "seed={}\nregions={}\nnodes_per_region={}\nedges_per_region={}\n",
             self.seed, self.regions, self.nodes_per_region, self.edges_per_region
-        );
-        std::fs::write(path, text).expect("write the manifest");
+        )
+    }
+
+    fn write(&self, path: &std::path::Path) {
+        std::fs::write(path, self.render()).expect("write the manifest");
     }
 
     fn read(path: &std::path::Path) -> Self {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-            panic!(
-                "no manifest at `{}` ({e}): run `stress_load_shared_dataset` first",
-                path.display()
-            )
-        });
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("no manifest at `{}`: {e}", path.display()));
         Self::parse(&text).unwrap_or_else(|| panic!("malformed manifest: {text:?}"))
     }
 
@@ -645,21 +626,33 @@ impl Manifest {
     }
 }
 
-/// Builds the shared dataset at its fixed path, records its manifest, and leaves both in place
-/// for `stress_concurrent_readers_diff_regions`, which runs as a separate, later invocation. There
-/// is no teardown: the dataset persists by design, and only this loader's pre-clean removes it.
-#[test]
-#[ignore]
-fn stress_load_shared_dataset() {
-    let (path, manifest_path) = (shared_dataset_path(), shared_dataset_manifest_path());
-    for stale in [&path, &manifest_path] {
-        match std::fs::remove_file(stale) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                panic!("pre-clean `{}`: {e}", stale.display())
-            }
-            _ => {}
-        }
+/// Removes the manifest sidecar when dropped, so it is gone before the database's own cleanup
+/// runs, on success and on unwind alike.
+struct Sidecar(std::path::PathBuf);
+
+impl Drop for Sidecar {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Builds the multi-region dataset in its own temporary database, records what was built in a
+/// manifest beside it, reopens it once to check the counts, then opens it twice more for the
+/// readers and reads every region from its own thread over the one shared handle, each against the
+/// manifest read back from disk. One test, one database: nothing persists past it.
+#[test]
+fn stress_shared_dataset_load_then_concurrent_readers() {
+    let target = TemporaryDatabaseTarget::reserve("shared-stress").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let path = authority.path().expect("the reserved path");
+    assert!(
+        path.to_string_lossy().ends_with(".graxdb"),
+        "the reserved dataset path keeps the database suffix: {}",
+        path.display()
+    );
+    let manifest_path = path.with_file_name("manifest");
+    let _sidecar = Sidecar(manifest_path.clone());
+
     let start = Instant::now();
     let db = Database::create(&path).expect("create the shared dataset");
     for region in 0..REGIONS {
@@ -681,35 +674,33 @@ fn stress_load_shared_dataset() {
         w.commit().expect("commit a region");
     }
     drop(db);
-    let manifest = Manifest::current();
-    manifest.write(&manifest_path);
-    let nodes = manifest.regions * manifest.nodes_per_region;
-    report("shared dataset nodes", nodes, start.elapsed());
+    Manifest::current().write(&manifest_path);
+    let nodes = REGIONS * REGION_NODES;
+    report("shared dataset nodes", nodes as u64, start.elapsed());
 
     // Reopened only after the first handle is gone: an open path refuses a second open.
-    let db = Database::open(&path).expect("reopen the shared dataset");
-    let read = db.snapshot_read().expect("snapshot");
-    let nodes = read.node_count().expect("nodes");
-    let edges = read.edge_count().expect("edges");
-    assert_eq!(nodes, manifest.regions * manifest.nodes_per_region);
-    assert_eq!(edges, manifest.regions * manifest.edges_per_region);
-    let size = std::fs::metadata(&path).expect("dataset metadata").len();
-    eprintln!("shared dataset: {} ({size} bytes)", path.display());
-}
+    let manifest = Manifest::read(&manifest_path);
+    {
+        let db = Database::open(&path).expect("reopen the shared dataset");
+        let read = db.snapshot_read().expect("snapshot");
+        assert_eq!(
+            read.node_count().expect("nodes"),
+            manifest.regions * manifest.nodes_per_region
+        );
+        assert_eq!(
+            read.edge_count().expect("edges"),
+            manifest.regions * manifest.edges_per_region
+        );
+        let size = std::fs::metadata(&path).expect("dataset metadata").len();
+        eprintln!("shared dataset: {} ({size} bytes)", path.display());
+    }
 
-/// Opens the loader's dataset twice in turn, then reads every region from its own thread over
-/// the one shared handle, each against the loader's manifest. Needs a completed
-/// `stress_load_shared_dataset` run first; leaves the dataset in place.
-#[test]
-#[ignore]
-fn stress_concurrent_readers_diff_regions() {
-    let manifest = Manifest::read(&shared_dataset_manifest_path());
     assert_eq!(
         manifest,
         Manifest::current(),
         "a dataset from another layout"
     );
-    let open = || Database::open(shared_dataset_path()).expect("open the shared dataset");
+    let open = || Database::open(&path).expect("open the shared dataset");
     let first = open();
     let total = first.snapshot_read().expect("snapshot").node_count();
     assert_eq!(
@@ -758,4 +749,7 @@ fn stress_concurrent_readers_diff_regions() {
         // Out-degree two everywhere, so twice as many two-hop walks as edges.
         assert_eq!(*rows, [nodes, edges, 2 * edges], "region {region}");
     }
+    drop(db);
+    drop(_sidecar);
+    authority.checked_cleanup().expect("clean up the dataset");
 }

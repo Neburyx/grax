@@ -66,8 +66,10 @@ filter = '''
   + binary_id(grax-storage::prop_oracle)
   + binary_id(grax-traverse::s5_closer)
   + binary_id(grax-traverse::varlen)
+  + binary_id(grax-traverse::stress_traverse)
   + binary_id(grax-server::phase6_gate)
   + binary_id(grax-cli::phase6_snap)
   + binary_id(grax-cli::phase6_gate)
+  + (binary_id(grax-storage::stress_index) & (test(=stress_index_maintenance_write_amplification) + test(=stress_index_scheduler_chaos_under_concurrent_writes)))
 '''
 test-group = 'cpu-heavy'

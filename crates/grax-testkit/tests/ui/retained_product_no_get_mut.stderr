@@ -1,5 +1,11 @@
-error[E0599]: no method named `get_mut` found for struct `RetainedTemporaryProduct<P>` in the current scope
+error[E0599]: no method named `get_mut` found for struct `RetainedTemporaryProduct` in the current scope
  --> tests/ui/retained_product_no_get_mut.rs:5:19
   |
 5 |         *retained.get_mut() = 99;
   |                   ^^^^^^^ method not found in `RetainedTemporaryProduct<i32>`
+  |
+help: consider pinning the expression with `std::pin::pin!()` and assigning that to a new binding
+ --> tests/ui/retained_product_no_get_mut.rs:5:10
+  |
+5 |         *retained.get_mut() = 99;
+  |          ^^^^^^^^

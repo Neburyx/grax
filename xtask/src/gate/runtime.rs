@@ -27,7 +27,7 @@ pub struct RuntimeExclusion {
 }
 
 /// The testkit runtime exclusions (owner Q2), each scoped to its binary.
-pub const TESTKIT: [RuntimeExclusion; 3] = [
+pub const TESTKIT: [RuntimeExclusion; 2] = [
     RuntimeExclusion {
         package: "grax-testkit",
         binary: "phase0c_prop",
@@ -41,13 +41,6 @@ pub const TESTKIT: [RuntimeExclusion; 3] = [
         test: "regimes_match_vectors",
         causes: &["testkit/vectors/eq.json: No such file or directory"],
         reason: "eq.json absent, the first of its missing inputs",
-    },
-    RuntimeExclusion {
-        package: "grax-testkit",
-        binary: "trybuild",
-        test: "id_type_safety",
-        causes: &["test tests/ui/retained_product_no_get_mut.rs ... mismatch"],
-        reason: "rustc 1.90 diagnostic drift in retained_product_no_get_mut.stderr",
     },
 ];
 
@@ -150,7 +143,7 @@ mod tests {
     const HEAD: &str = "nextest run --locked --profile default --no-fail-fast --no-tests=fail";
 
     #[test]
-    fn the_workspace_leg_excludes_exactly_the_three_binary_scoped_tests() {
+    fn the_workspace_leg_excludes_exactly_the_two_binary_scoped_tests() {
         let args = nextest_args(RuntimeLeg::Workspace, &selection(), "unused");
         assert_eq!(
             args,
@@ -163,8 +156,7 @@ mod tests {
                     "graxbench",
                     "-E",
                     "not ((binary_id(grax-testkit::phase0c_prop) & test(=entity_semantics_match_vectors)) \
-                     | (binary_id(grax-testkit::phase0c_prop) & test(=regimes_match_vectors)) \
-                     | (binary_id(grax-testkit::trybuild) & test(=id_type_safety)))",
+                     | (binary_id(grax-testkit::phase0c_prop) & test(=regimes_match_vectors)))",
                 ])
                 .collect::<Vec<_>>()
         );

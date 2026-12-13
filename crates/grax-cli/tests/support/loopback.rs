@@ -203,8 +203,7 @@ const AUDIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// return type to a plain generic `T`, anticipating that Story 10's PTY-driven
 /// `tab_completion_is_schema_free` would reuse it around a longer, interactive session. That test
 /// was redesigned instead around a real, one-entry `start_scripted_loopback_server` target (so
-/// the Tab-completion sentinel is target-provided rather than vacuous -- see
-/// `plan/v1/6/stories/8b-p5-boundary-exclusion-witnesses.md` §6's own round-2 entry), and never
+/// the Tab-completion sentinel is target-provided rather than vacuous), and never
 /// ended up calling this function at all. With both of this function's only two real callers
 /// (`phase6_gate::txn_embedded_only`, `local_open_dispatch::bolt_is_rejected_before_io`) returning
 /// `std::process::Output` specifically, the generic `T` was reverted back to the concrete type it
@@ -213,8 +212,7 @@ const AUDIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Phase 6 Slice 8, sub-slice 8b, Story 6 (promoted to this shared facade in Story 8, once a
 /// second consumer needed the identical zero-remote-I/O proof rather than a second copy of this
 /// hardened, concurrency-critical logic). Went through five review rounds in Story 6 to reach this
-/// design; see `plan/v1/6/stories/8b-p4-remaining-canonical-rows-and-support-facade.md` §6 for the
-/// full history of what was tried and rejected.
+/// design.
 ///
 /// An empty scripted-server fixture ([`start_scripted_loopback_server`] called with `Vec::new()`)
 /// cannot prove this on its own: with zero script entries its accept loop never runs at all, and

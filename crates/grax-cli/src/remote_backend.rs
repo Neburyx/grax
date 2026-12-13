@@ -1895,7 +1895,7 @@ fn classify_response(status: u16, body: &[u8]) -> ResponseClassification {
 /// decode into a different success DTO, so decoding does not belong in this shared plumbing.
 fn run_get(url: &str, path: &str) -> Result<(u16, Vec<u8>), BackendError> {
     let host = authority(url).map_err(BackendError::Remote)?;
-    let mut stream = std::net::TcpStream::connect(host)
+    let mut stream = connect_with_bounded_timeout(host)
         .map_err(|error| BackendError::Remote(format!("failed to connect to {url}: {error}")))?;
     write_get_request(&mut stream, host, path).map_err(|error| {
         BackendError::Remote(format!(
@@ -2315,8 +2315,8 @@ mod tests {
         authority, build_request, classify_response, connect_candidates_within,
         connect_with_bounded_timeout, connect_with_bounded_timeout_via,
         inject_pre_dispatch_fault_for_test, read_response, render_decoded_outcome,
-        resolve_socket_addr_literal, resolve_within, run_statement, run_statement_with_owner,
-        set_after_first_body_byte_hook_for_test,
+        resolve_socket_addr_literal, resolve_within, run_get, run_statement,
+        run_statement_with_owner, set_after_first_body_byte_hook_for_test,
         set_after_first_body_byte_hook_for_test_cross_thread,
         set_before_authoritative_publish_hook_for_test,
         set_before_cancel_abandonment_hook_for_test,
@@ -5439,10 +5439,11 @@ mod tests {
     /// could not run its assertions everywhere either.
     ///
     /// What this loses: the real `TcpStream::connect_timeout` is no longer shown timing out against a
-    /// silent peer, and the test bypasses the production wrapper's choice of connect call. A change that
-    /// made `connect_with_bounded_timeout` call an unbounded connect instead of
-    /// `TcpStream::connect_timeout` would therefore not fail here (the fast local connect test would
-    /// also still pass). The crate's own part is asserted on every host: computing the budget, handing
+    /// silent peer, and the test bypasses the production wrapper's choice of connect call. That choice
+    /// is pinned instead by `production_connects_only_through_the_bounded_timeout_wrapper`, which fails
+    /// if the wrapper stops passing `TcpStream::connect_timeout` or any production path connects without
+    /// it; `run_get_bounds_its_connect_by_the_same_budget_as_the_statement_path` covers the admin GET
+    /// path. The crate's own part is asserted on every host: computing the budget, handing
     /// the remaining time to each attempt, and returning at the bound; and
     /// `connect_with_bounded_timeout_succeeds_for_an_ordinary_fast_local_connect` still runs the real
     /// call through the same path with the override armed. A real silent-peer check needs a controlled
@@ -5495,6 +5496,522 @@ mod tests {
             "the call must return close to the short overridden bound ({short_bound:?}), not the OS's \
              own much longer default; took {elapsed:?}"
         );
+    }
+
+    /// An administration `GET` goes through the same bounded connect as a statement. The override is
+    /// armed at zero, so the budget is spent before the first attempt: a bounded connect fails without
+    /// dialing, on every host and instantly, while an unbounded one would reach the listener.
+    ///
+    /// The target is a real listener that never answers, standing in for a silent peer. This shows the
+    /// shared bound governs the admin path and that an exhausted budget fails fast with the
+    /// statement path's message shape; it does not show a real SYN-dropping peer timing out (not
+    /// portable; see the test above for the same limit).
+    #[test]
+    fn run_get_bounds_its_connect_by_the_same_budget_as_the_statement_path() {
+        struct ResetOverrideOnDrop;
+        impl Drop for ResetOverrideOnDrop {
+            fn drop(&mut self) {
+                set_connect_timeout_override_for_test(None);
+            }
+        }
+        let _reset_guard = ResetOverrideOnDrop;
+        set_connect_timeout_override_for_test(Some(std::time::Duration::ZERO));
+
+        let silent = LoopbackServer::start_as_trap();
+        let accepted = silent.accepted_connections_handle();
+        let started = std::time::Instant::now();
+        let result = run_get(&silent.url, "/schema");
+        let elapsed = started.elapsed();
+
+        let Err(BackendError::Remote(message)) = result else {
+            panic!("an exhausted connect budget must fail the admin GET as a remote error");
+        };
+        let expected_prefix = format!("failed to connect to {}:", silent.url);
+        assert!(
+            message.starts_with(&expected_prefix),
+            "the failure must keep the statement path's connect message, got {message:?}"
+        );
+        assert!(
+            message.contains("connect budget"),
+            "the failure must come from the bounded connect, got {message:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the admin GET must fail within the bound, took {elapsed:?}"
+        );
+        silent.no_request_was_received();
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a spent budget must not dial the target at all"
+        );
+    }
+
+    fn is_ident_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    /// Appends `text` to `out`, first putting back one space if whitespace or a comment separated two
+    /// identifier characters (so `fn run_get` and `let mut` keep their token boundary).
+    fn emit_token(out: &mut String, gap: &mut bool, text: &str) {
+        if *gap
+            && out.chars().last().is_some_and(is_ident_char)
+            && text.chars().next().is_some_and(is_ident_char)
+        {
+            out.push(' ');
+        }
+        *gap = false;
+        out.push_str(text);
+    }
+
+    /// If a string literal (plain, raw with any number of `#`, byte, raw byte, or C) starts at
+    /// `start`, the index just past it.
+    fn string_literal_end(chars: &[char], start: usize) -> Option<usize> {
+        let prefix_allowed = start == 0 || !is_ident_char(chars[start - 1]);
+        let mut j = start;
+        if prefix_allowed && matches!(chars.get(j), Some(&'b') | Some(&'c')) {
+            j += 1;
+        }
+        let raw = prefix_allowed && chars.get(j) == Some(&'r');
+        let mut hashes = 0;
+        if raw {
+            j += 1;
+            while chars.get(j) == Some(&'#') {
+                hashes += 1;
+                j += 1;
+            }
+        }
+        if chars.get(j) != Some(&'"') {
+            return None;
+        }
+        j += 1;
+        if raw {
+            // No escapes in a raw string: it ends at a quote followed by the same number of `#`.
+            while j < chars.len() {
+                if chars[j] == '"'
+                    && chars[j + 1..]
+                        .iter()
+                        .take(hashes)
+                        .filter(|c| **c == '#')
+                        .count()
+                        == hashes
+                {
+                    return Some(j + 1 + hashes);
+                }
+                j += 1;
+            }
+            Some(chars.len())
+        } else {
+            while j < chars.len() && chars[j] != '"' {
+                j += if chars[j] == '\\' { 2 } else { 1 };
+            }
+            Some((j + 1).min(chars.len()))
+        }
+    }
+
+    /// If the quote at `start` opens a char literal (not a lifetime), the index just past it.
+    fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
+        match chars.get(start + 1) {
+            Some(&'\\') => {
+                // Skip the quote, the backslash and the escaped character, then run to the closer.
+                let mut j = start + 3;
+                while j < chars.len() && chars[j] != '\'' {
+                    j += 1;
+                }
+                Some((j + 1).min(chars.len()))
+            }
+            Some(_) if chars.get(start + 2) == Some(&'\'') => Some(start + 3),
+            _ => None,
+        }
+    }
+
+    /// `source` reduced to its code tokens: comments (nested block comments included) are dropped,
+    /// string, raw string, byte string and char literal contents are blanked (so braces or `//` inside a
+    /// literal cannot confuse a scan), and whitespace is collapsed to a single space only where it
+    /// separates two identifier characters. `TcpStream :: connect (` and `TcpStream::connect(` therefore
+    /// reduce to the same text, while `fn run_get` keeps its boundary.
+    fn code_tokens_only(source: &str) -> String {
+        let chars: Vec<char> = source.chars().collect();
+        let mut out = String::with_capacity(source.len());
+        let mut gap = false;
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            if c.is_whitespace() {
+                gap = true;
+                i += 1;
+            } else if c == '/' && next == Some('/') {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                gap = true;
+            } else if c == '/' && next == Some('*') {
+                let mut depth = 0;
+                while i < chars.len() {
+                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                gap = true;
+            } else if let Some(end) = string_literal_end(&chars, i) {
+                emit_token(&mut out, &mut gap, "\"\"");
+                i = end;
+            } else if c == '\'' {
+                if let Some(end) = char_literal_end(&chars, i) {
+                    emit_token(&mut out, &mut gap, "''");
+                    i = end;
+                } else {
+                    emit_token(&mut out, &mut gap, "'");
+                    i += 1;
+                }
+            } else {
+                emit_token(&mut out, &mut gap, c.encode_utf8(&mut [0; 4]));
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// `code` with the `r#` prefix removed from raw identifiers (`r#connect` becomes `connect`), so
+    /// a raw spelling of a name matches the plain one. Raw strings are already blanked by
+    /// `code_tokens_only`, so an `r#` followed by an identifier start is always a raw identifier.
+    fn without_raw_identifier_prefixes(code: &str) -> String {
+        let chars: Vec<char> = code.chars().collect();
+        let mut out = String::with_capacity(code.len());
+        let mut i = 0;
+        while i < chars.len() {
+            let at_token_start = i == 0 || !is_ident_char(chars[i - 1]);
+            if at_token_start
+                && chars[i] == 'r'
+                && chars.get(i + 1) == Some(&'#')
+                && chars
+                    .get(i + 2)
+                    .is_some_and(|c| c.is_alphabetic() || *c == '_')
+            {
+                i += 2;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Whether `code` (from `code_tokens_only`) names the unbounded `TcpStream::connect` path as
+    /// complete identifier tokens: a call, a spaced or turbofish call, the function used as a value,
+    /// a raw-identifier spelling, or the type-qualified `<std::net::TcpStream>::connect`.
+    /// `connect_timeout` and a longer type name that merely ends in `TcpStream` do not count.
+    /// Aliased imports and `<T as Trait>::connect` are not followed.
+    fn mentions_unbounded_connect(code: &str) -> bool {
+        const PATH: &str = "TcpStream::connect";
+        const QUALIFIED: &str = "TcpStream>::connect";
+        let whole_token = |code: &str, at: usize, len: usize| {
+            !code[..at].chars().next_back().is_some_and(is_ident_char)
+                && !code[at + len..].chars().next().is_some_and(is_ident_char)
+        };
+        // The `<` that opens a type path ending at `end`, when it starts a qualified path. A `<`
+        // right after `::` is a turbofish (`Client::<TcpStream>::connect`), where `connect`
+        // belongs to another type. A single `:` (a struct field's `connect: <TcpStream>::connect`)
+        // is not a turbofish.
+        let qualified_path_opens = |code: &str, end: usize| {
+            let head = &code[..end];
+            let path_start = head.trim_end_matches(|c: char| is_ident_char(c) || c == ':');
+            path_start.ends_with('<') && !path_start[..path_start.len() - 1].ends_with("::")
+        };
+        let code = without_raw_identifier_prefixes(code);
+        code.match_indices(PATH)
+            .any(|(at, _)| whole_token(&code, at, PATH.len()))
+            || code.match_indices(QUALIFIED).any(|(at, _)| {
+                // `at` is the start of `TcpStream`; the type path may begin earlier.
+                whole_token(&code, at, QUALIFIED.len())
+                    && qualified_path_opens(&code, at + "TcpStream".len())
+            })
+    }
+
+    /// The index just past the `}` that closes the `{` at `open` in `code`.
+    fn balanced_block_end(code: &str, open: usize) -> usize {
+        let mut depth = 0usize;
+        for (offset, c) in code[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return open + offset + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced braces");
+    }
+
+    /// The brace-balanced body of the first function whose signature (in `code_tokens_only` form, for
+    /// example `fn run_get(`) starts with `signature_start`.
+    fn function_body<'a>(code: &'a str, signature_start: &str) -> &'a str {
+        let start = code
+            .find(signature_start)
+            .unwrap_or_else(|| panic!("no function starting with {signature_start} found"));
+        let open = start + code[start..].find('{').expect("function has a body");
+        &code[open..balanced_block_end(code, open)]
+    }
+
+    /// `code` (from `code_tokens_only`, so comments and literals are already masked) with every
+    /// top-level inline test module (`#[cfg(test)] mod name { ... }`, at nesting depth zero across
+    /// parentheses, brackets and braces, so a marker inside a macro's arguments is left alone) cut
+    /// out. An out-of-line
+    /// `#[cfg(test)] mod name;` owns no body and is left in place, and scanning continues past it.
+    /// Returns the remaining text, the number of modules cut, and whether the last cut module is
+    /// the end of the file (true when none was cut). Test-only items outside such a module stay in
+    /// the returned text, which only makes a scan stricter.
+    fn without_inline_test_modules(code: &str) -> (String, usize, bool) {
+        const MARKER: &str = "#[cfg(test)]mod ";
+        let mut out = String::with_capacity(code.len());
+        // Nesting across (), [] and {}: a marker inside a macro's arguments is not a module item.
+        let (mut depth, mut cut, mut last_ends_file) = (0usize, 0usize, true);
+        let mut i = 0;
+        while i < code.len() {
+            let rest = &code[i..];
+            if depth == 0 && rest.starts_with(MARKER) {
+                let after = &rest[MARKER.len()..];
+                let name_len = after.find(|c| !is_ident_char(c)).unwrap_or(after.len());
+                if name_len > 0 && after[name_len..].starts_with('{') {
+                    let end = balanced_block_end(code, i + MARKER.len() + name_len);
+                    cut += 1;
+                    last_ends_file = end == code.len();
+                    i = end;
+                    continue;
+                }
+            }
+            let c = rest.chars().next().expect("index is inside the text");
+            match c {
+                '{' | '(' | '[' => depth += 1,
+                '}' | ')' | ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            out.push(c);
+            i += c.len_utf8();
+        }
+        (out, cut, last_ends_file)
+    }
+
+    fn rust_sources_under(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("source directory is readable") {
+            let path = entry.expect("directory entry is readable").path();
+            if path.is_dir() {
+                rust_sources_under(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn code_tokens_only_blanks_literals_and_comments_exactly() {
+        // Raw strings may hold quotes, comment openers and path text.
+        assert_eq!(
+            code_tokens_only(r####"let s = r#"say "hi" // TcpStream::connect("#; go();"####),
+            "let s=\"\";go();"
+        );
+        assert_eq!(
+            code_tokens_only(r###"let s = r##"a "# b"##; x"###),
+            "let s=\"\";x"
+        );
+        // A raw string ending in a backslash does not swallow what follows.
+        assert_eq!(code_tokens_only(r#"r"a\"; z"#), "\"\";z");
+        // Byte and raw byte strings.
+        assert_eq!(
+            code_tokens_only(r####"b"a\"b"; br#"c"d"#; y"####),
+            "\"\";\"\";y"
+        );
+        // Char literals, including an escaped apostrophe, an escaped backslash and a double quote.
+        assert_eq!(
+            code_tokens_only(r#"let a = '\''; let b = '\\'; let c = '"'; ok"#),
+            "let a='';let b='';let c='';ok"
+        );
+        // Lifetimes are not char literals.
+        assert_eq!(
+            code_tokens_only("fn f<'a>(x: &'a str) -> &'static str { x }"),
+            "fn f<'a>(x:&'a str)->&'static str{x}"
+        );
+        // Nested block comments, and a comment still separates two identifiers.
+        assert_eq!(
+            code_tokens_only("a /* x /* TcpStream::connect( */ still comment */ b"),
+            "a b"
+        );
+        assert_eq!(code_tokens_only("let/**/x // tail\n"), "let x");
+    }
+
+    #[test]
+    fn unbounded_connect_scan_sees_every_spelling_and_no_lookalike() {
+        for spelling in [
+            "let s = std::net::TcpStream::connect(addr);",
+            "let s = std::net::TcpStream :: connect (addr);",
+            "let s = TcpStream::\n    connect(addr);",
+            "let s = TcpStream::connect::<&str>(addr);",
+            "let make = std::net::TcpStream::connect;",
+            "let s = TcpStream::/* gap */connect(addr);",
+            "let s = std::net::TcpStream::r#connect(addr);",
+            "let s = r#TcpStream::r#connect(addr);",
+            "let make = TcpStream::r#connect;",
+            "let s = <std::net::TcpStream>::connect(host);",
+            "let s = <TcpStream>::connect(host);",
+            "let s = < std::net::TcpStream > :: connect (host);",
+            "let make = <TcpStream>::connect;",
+            "let d = Dialer { connect: <TcpStream>::connect::<SocketAddr> };",
+            "let d = Dialer { connect: <std::net::TcpStream>::connect };",
+        ] {
+            assert!(
+                mentions_unbounded_connect(&code_tokens_only(spelling)),
+                "must be flagged: {spelling}"
+            );
+        }
+        for lookalike in [
+            "let s = std::net::TcpStream::connect_timeout(&a, d);",
+            "let f = std::net::TcpStream::connect_timeout;",
+            "// TcpStream::connect(addr)",
+            "let s = \"TcpStream::connect(addr)\";",
+            "let s = r#\"TcpStream::connect(addr)\"#;",
+            "/* TcpStream::connect(addr) */",
+            "let s = OtherTcpStream::connect(addr);",
+            "let s = my_TcpStream::connect(addr);",
+            "let s = std::net::TcpStream::r#connect_timeout(&a, d);",
+            "let s = <std::net::TcpStream>::connect_timeout(&a, d);",
+            "let s = <OtherTcpStream>::connect(host);",
+            "let s = <my_TcpStream>::connect(host);",
+            "let s = Client::<TcpStream>::connect(host);",
+            "let s = Client::<std::net::TcpStream>::connect(h);",
+            "let s = foo::<TcpStream>::connect();",
+        ] {
+            assert!(
+                !mentions_unbounded_connect(&code_tokens_only(lookalike)),
+                "must not be flagged: {lookalike}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_module_cut_follows_real_inline_modules_only() {
+        let scan = |source: &str| {
+            let (code, cut, last_ends_file) =
+                without_inline_test_modules(&code_tokens_only(source));
+            (mentions_unbounded_connect(&code), cut, last_ends_file)
+        };
+        // An unbounded call after an out-of-line test module is production text and is flagged,
+        // even when that function is the last item in the file.
+        assert_eq!(
+            scan("fn a() {}\n#[cfg(test)]\nmod tests;\nfn late(h: &str) { TcpStream::connect(h); }\n"),
+            (true, 0, true)
+        );
+        // A call inside a real inline test module is cut out and not flagged.
+        assert_eq!(
+            scan("fn a() {}\n#[cfg(test)]\nmod tests { fn t() { TcpStream::connect(\"x\"); } }\n"),
+            (false, 1, true)
+        );
+        // Marker text inside a block comment or a raw string is not a module: the production call
+        // that follows stays visible.
+        assert_eq!(
+            scan("/* #[cfg(test)]\nmod tests { */\nfn p(h: &str) { TcpStream::connect(h); }\n"),
+            (true, 0, true)
+        );
+        assert_eq!(
+            scan("const M: &str = r#\"#[cfg(test)]\nmod tests {\"#;\nfn p(h: &str) { TcpStream::connect(h); }\n"),
+            (true, 0, true)
+        );
+        // A marker inside a top-level macro's arguments is not a module: nothing is cut, nothing is
+        // reported as trailing, and a production call after it stays visible.
+        assert_eq!(
+            scan("const S: &str = stringify!(#[cfg(test)] mod example {});\nfn after() {}\n"),
+            (false, 0, true)
+        );
+        assert_eq!(
+            scan("macro_rules! m { () => {} }\nm![#[cfg(test)] mod example {}];\nfn p(h: &str) { TcpStream::connect(h); }\n"),
+            (true, 0, true)
+        );
+        // Something after an inline test module is reported rather than hidden.
+        assert_eq!(
+            scan("#[cfg(test)]\nmod tests { fn t() {} }\nfn after() {}\n"),
+            (false, 1, false)
+        );
+    }
+
+    /// Every real connect in this crate's production code goes through the bounded wrapper. The
+    /// timeout behaviour tests above reach the wrapper by other routes, so none of them notices a
+    /// production path (or the wrapper itself) quietly going back to an unbounded connect; this lexical
+    /// check closes that gap. It has two parts. First, for this file, function-level wiring: the
+    /// wrapper passes the bounded std call, and the statement path and the administration `GET` path
+    /// each take their stream from the wrapper. Second, a crate-wide scan: every Rust file under `src`
+    /// is read from disk and reduced to code tokens (comments and literal contents masked, whitespace
+    /// collapsed), every top-level inline test module (`#[cfg(test)] mod name { ... }`, found only after
+    /// that masking) is cut out, and the rest, which includes test-only items outside such a module and
+    /// anything after an out-of-line `mod name;`, must not name `TcpStream::connect` as complete
+    /// identifier tokens: a call, a spaced or turbofish call, a function value or a raw-identifier
+    /// spelling are all caught, while `connect_timeout` and a longer type name ending in `TcpStream`
+    /// are not. The last inline test module must also end its file. Limits: a lexical trip-wire for
+    /// good-faith regressions, not adversarial-proof; an aliased import, a re-exported name, or a
+    /// macro-built call would evade it. The behaviour tests are
+    /// `connect_with_bounded_timeout_bounds_a_non_responsive_target_instead_of_blocking_for_the_os_default`
+    /// (the shared connect logic) and `run_get_bounds_its_connect_by_the_same_budget_as_the_statement_path`,
+    /// which also catches the administration path reverting to an unbounded connect.
+    #[test]
+    fn production_connects_only_through_the_bounded_timeout_wrapper() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_sources_under(&src, &mut files);
+        files.sort();
+        for expected in ["remote_backend.rs", "application.rs", "presentation.rs"] {
+            assert!(
+                files.iter().any(|path| path.ends_with(expected)),
+                "the crate-wide scan must cover {expected}; the file walk is wrong"
+            );
+        }
+
+        for path in &files {
+            let source = std::fs::read_to_string(path).expect("source file is readable");
+            let (code, cut, last_ends_file) =
+                without_inline_test_modules(&code_tokens_only(&source));
+            assert!(
+                !mentions_unbounded_connect(&code),
+                "{} must not call an unbounded connect; only the bounded wrapper may dial",
+                path.display()
+            );
+            assert!(
+                last_ends_file,
+                "{} has items after its test module; keep the test module last",
+                path.display()
+            );
+
+            if path.ends_with("remote_backend.rs") {
+                assert!(
+                    cut == 1 && code.contains("fn run_get("),
+                    "the production text must hold the request paths and one cut test module"
+                );
+                let wrapper = function_body(&code, "fn connect_with_bounded_timeout(");
+                assert!(
+                    wrapper.contains(
+                        "connect_with_bounded_timeout_via(host,std::net::TcpStream::connect_timeout)"
+                    ),
+                    "the wrapper must hand the bounded std connect to the shared path, got {wrapper}"
+                );
+                for name in ["fn run_statement_with_owner(", "fn run_get("] {
+                    let body = function_body(&code, name);
+                    assert!(
+                        body.contains("stream=connect_with_bounded_timeout(host)"),
+                        "{name} must take its stream from the bounded wrapper"
+                    );
+                }
+            }
+        }
     }
 
     /// Phase 6 Slice 5, sub-slice 5c, Story 11 (AC3's own "after connect" case): the `cfg(test)`
@@ -9507,8 +10024,7 @@ mod tests {
     /// cannot distinguish "the successor's own local token was cancelled" from "a stale remote action
     /// was invoked as well". `active_action_is` (`Arc::ptr_eq` identity), `Arc::strong_count`, the
     /// owner's own `RequestAttempt` tag, and `set_before_cancel_abandonment_hook_for_test` observe all
-    /// of that directly. Every user-visible AC7 clause stays owned by its landed test, unchanged; the
-    /// ledger is in `plan/v1/6/stories/5e-p5-cross-mode-registry-and-switching-quiescence.md`.
+    /// of that directly. Every user-visible AC7 clause stays owned by its landed test, unchanged.
     ///
     /// **Set up through the REAL production sequence** (round-1 review finding): `publish_pending()`
     /// then `begin_running_with_replacement(remote, owner)` is exactly how a remote worker installs

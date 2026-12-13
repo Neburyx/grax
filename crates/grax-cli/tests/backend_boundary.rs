@@ -11,8 +11,7 @@
 //! all three independently confirmed to still need their exception).
 //!
 //! **This is explicitly not adversarial-proof, by design** (round 5 review escalation, resolved by
-//! an explicit user decision after 5 review rounds -- see `plan/6/stories/5a-24-backend-boundary.md`'s
-//! own "Scope of the guarantee" section for the full history): a change that goes out of its way to
+//! an explicit user decision after 5 review rounds): a change that goes out of its way to
 //! *obfuscate* a reach-through -- a macro-wrapped reference (`stringify!(..)`), a raw string
 //! literal, a nested block comment, a brace-list `use { .. }` import with no common `grax::` prefix,
 //! a leading `use ::grax`, a glob mixed with `self` in one grouped import (`use grax::{self, *};` --

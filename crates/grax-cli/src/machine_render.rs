@@ -29,7 +29,7 @@ pub enum MachineRenderError {
 }
 
 /// Classifies a `RenderError` from [`RenderSource::catalog`] by its actual failure kind rather than
-/// by *where* in [`build_resolver`] it originated: `RenderError::Storage` unwraps to the same
+/// by *where* in `build_resolver` it originated: `RenderError::Storage` unwraps to the same
 /// [`MachineRenderError::Storage`] a lookup-level [`StorageError`] already produces (via the
 /// existing `#[from]` above), so an acquisition failure and a lookup failure classify identically;
 /// every other `RenderError` variant falls back to [`MachineRenderError::Render`] (see that

@@ -21,7 +21,7 @@ pub fn render_execution_diagnostic(error: &grax::Error, source: &str) -> String 
 /// sub-slice 6c, Story 4). `None` reproduces `render_execution_diagnostic`'s own exact output
 /// byte-for-byte -- `render_execution_diagnostic` is now a thin wrapper over this function. The
 /// summary's own kind is always [`crate::PlanSummaryKind::Profile`], never threaded as a separate
-/// parameter: the only `grax::Error` variant [`partial_plan`] ever extracts a tree from is
+/// parameter: the only `grax::Error` variant `partial_plan` ever extracts a tree from is
 /// `ProfileFailed`, since `EXPLAIN` never executes and so can never partially fail mid-drive.
 pub fn render_execution_diagnostic_timed(
     error: &grax::Error,

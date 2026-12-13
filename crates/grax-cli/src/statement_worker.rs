@@ -1951,14 +1951,11 @@ mod tests {
         authority.checked_cleanup().unwrap();
     }
 
-    /// Phase 6 Slice 5, Story 21 (Running window). Per the sub-slice's own governing text ("a
-    /// pre-commit cancellation remains definitively not applied through the engine's typed
-    /// cancellation path," `plan/6/phase-6-slice-5-sub-slices.md`), "typed engine cancellation" and
-    /// "not-applied" are two properties of the *same* cancelled statement A, not a split between A
-    /// and a later statement B: A's own engine call must genuinely return the typed
-    /// `Storage(Cancelled)` error, and its write must not be durable after a genuine reopen (not a
-    /// read through the still-open handle, which cannot distinguish a committed write from an
-    /// uncommitted one visible only within the same process). `Storage(Cancelled)` is captured via
+    /// Phase 6 Slice 5, Story 21 (Running window). Both checks here are about the *same* cancelled
+    /// statement A, not a split between A and a later statement B: A's own engine call must genuinely
+    /// return the typed `Storage(Cancelled)` error, and A's write must be absent after a genuine
+    /// reopen (not a read through the still-open handle, which cannot distinguish a committed write
+    /// from an uncommitted one visible only within the same process). `Storage(Cancelled)` is captured via
     /// `spawn_execution_worker_with_pre_claim_hook` before `claim_terminal`'s `CancellationWon`
     /// override could otherwise discard it -- not because a successful write could itself be
     /// mistaken for `CancellationWon` (`claim_terminal` routes a successful `Write`/`Ddl` through

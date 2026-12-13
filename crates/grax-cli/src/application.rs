@@ -114,11 +114,11 @@ const MAX_SOURCE_DEPTH: usize = 16;
 /// `EmbeddedBackend`, a `ShellSession`, a `grax::WriteTxn`, or any reference into itself -- this is
 /// how runtime switching (Story 4) avoids the self-referential-struct problem an
 /// always-owned-and-always-borrowed embedded backend would otherwise pose, with no new Cargo
-/// dependency, `unsafe` code, owner thread, or `Box::leak` (see `plan/v1/6/stories/5d-division.md`'s
-/// own Architecture decision). Holds `embedded_backend::OpenedDatabase`, not a raw `grax::Database`,
-/// so this file's own production code never uses that type as a concrete type anywhere (this doc
-/// comment is stripped before the check runs, per `crates/grax-cli/tests/backend_boundary.rs`'s own
-/// Story 24 invariant, which scans production code only).
+/// dependency, `unsafe` code, owner thread, or `Box::leak`. Holds
+/// `embedded_backend::OpenedDatabase`, not a raw `grax::Database`, so this file's own production code
+/// never uses that type as a concrete type anywhere (this doc comment is stripped before the check
+/// runs, per `crates/grax-cli/tests/backend_boundary.rs`'s own Story 24 invariant, which scans
+/// production code only).
 pub(crate) enum PreparedTarget {
     Embedded(embedded_backend::OpenedDatabase),
     Remote(remote_backend::RemoteBackend),

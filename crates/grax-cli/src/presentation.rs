@@ -66,9 +66,9 @@ pub enum TimingSelection {
 /// each cell's names independently, per cell, via `render_result_cell_from_storage`, touching
 /// `storage` at all only for a cell that actually contains an entity, exactly once per entity
 /// *occurrence* (a `Node`/`Edge`, wherever it appears, including nested inside a `List`/`Map`). Per
-/// cell (via [`materialize_cell`]), in row-major order: the first failure -- of either
+/// cell (via `materialize_cell`), in row-major order: the first failure -- of either
 /// representation, for any cell -- wins, reproducing `render_table_from_storage`'s pre-existing
-/// error priority exactly. [`materialize_cell`] shares exactly the storage access baseline table
+/// error priority exactly. `materialize_cell` shares exactly the storage access baseline table
 /// rendering already required: for each `Node`/`Edge` occurrence, ONE catalog acquisition serves
 /// both its text and its wire value (an earlier draft acquired the catalog independently for each
 /// representation -- twice per entity instead of once -- which could newly fail between the two
@@ -178,7 +178,7 @@ fn materialize_cell(
 }
 
 /// Materialize `result` into owned wire cells alone, for JSON/NDJSON rendering. Never calls
-/// [`render_result_cell_from_storage`] and so never hydrates a path's node/edge records -- matching
+/// `render_result_cell_from_storage` and so never hydrates a path's node/edge records -- matching
 /// exactly what `render_json_from_storage`/`render_ndjson_from_storage` did before this module
 /// existed (a `WirePath` carries only ids; `grax_wire::convert_value` needs no record to exist for
 /// them). Structural validity (cell nesting depth; a path's own node/edge *count*) is still checked,
@@ -204,7 +204,7 @@ pub fn materialize_wire_rows(
 
 /// Materialize one already-resolved [`WireCell`] into compact table text, with **no storage
 /// access** -- for a cell decoded from a remote read (sub-slice 5b onward), where no
-/// [`RenderSource`] exists at all. Recurses through `List`/`Map` exactly as [`materialize_cell`]
+/// [`RenderSource`] exists at all. Recurses through `List`/`Map` exactly as `materialize_cell`
 /// does over a local [`ResultCell`] (`crate::materialize_table`'s own delimiter/quoting
 /// conventions, reused verbatim so the two paths agree in *format*).
 ///
@@ -225,11 +225,11 @@ pub fn materialize_wire_rows(
 /// `Path` cannot reproduce embedded's own hydrated arrow text at all -- a [`grax_wire::WirePath`]
 /// carries only database identity plus node/edge ids, no snapshot data, names, endpoints, or
 /// directions -- so it renders as its own canonical tagged-cell JSON text via [`grax_wire::to_json`]
-/// (reusing `WireCell`'s own already-correct `Serialize` impl, not a hand-rolled string). Per the
-/// sub-slice's own resolved governance decision (`plan/6/stories/5b-division.md`), AC1's "exactly the
-/// 5a presentation path" means the same presentation *code* path, not byte-identical text for a wire
-/// shape that cannot carry what compact-path rendering needs -- this is the correct, compliant
-/// rendering for a remote `Path` cell, not an exception.
+/// (reusing `WireCell`'s own already-correct `Serialize` impl, not a hand-rolled string). A remote
+/// path cell still goes through this shared presentation code, but it renders from the data available
+/// on the wire, which cannot carry what the compact local rendering needs, so the text is not
+/// byte-identical to the local one; the tagged-cell JSON text is the intended rendering for a remote
+/// `Path` cell, not an exception.
 pub fn wire_cell_table_text(cell: &WireCell) -> Result<String, MachineRenderError> {
     match cell {
         WireCell::Null => Ok(render_value(&Value::Null)),

@@ -1,0 +1,13 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 823
+expression: err
+---
+UnexpectedToken {
+    expected: "Return",
+    found: Profile,
+    span: Span {
+        start: 8,
+        end: 15,
+    },
+}

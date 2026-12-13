@@ -1,0 +1,12 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 1029
+expression: err
+---
+UnsupportedClause {
+    keyword: "MERGE",
+    span: Span {
+        start: 11,
+        end: 16,
+    },
+}

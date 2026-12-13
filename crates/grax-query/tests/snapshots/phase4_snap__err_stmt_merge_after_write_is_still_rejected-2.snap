@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 1030
+expression: err.to_string()
+---
+'MERGE' is not supported in v1 at 11..16

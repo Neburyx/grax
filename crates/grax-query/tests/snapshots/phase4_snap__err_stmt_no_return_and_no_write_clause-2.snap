@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 1064
+expression: err.to_string()
+---
+expected Return but found Eof at 9..9

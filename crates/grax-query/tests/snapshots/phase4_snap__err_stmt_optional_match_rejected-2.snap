@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 647
+expression: err.to_string()
+---
+'OPTIONAL' is not supported in v1 at 0..8

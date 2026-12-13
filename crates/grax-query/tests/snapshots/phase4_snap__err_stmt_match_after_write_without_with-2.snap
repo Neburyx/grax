@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 1020
+expression: err.to_string()
+---
+'MATCH' cannot follow a write clause without an intervening 'WITH' at 11..16

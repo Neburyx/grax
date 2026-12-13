@@ -1,0 +1,6 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 846
+expression: err.to_string()
+---
+expected an expression but found Star at 15..16

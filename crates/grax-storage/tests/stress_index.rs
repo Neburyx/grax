@@ -563,14 +563,14 @@ fn stress_index_high_skew_cardinality() {
 // 6. DDL churn: many create -> backfill -> drop -> cleanup cycles on the SAME (label, prop).
 //    Nothing here should grow monotonically: `IndexId`/`Generation` counters advance every cycle,
 //    but the physical `prop_index` footprint must return to zero after every cleanup and, with a
-//    small `max_index_job_history` cap forcing `prune_index_job_history` to actually do work every
-//    cycle, the on-disk file must plateau rather than grow linearly with the number of cycles.
+//    small `max_index_job_history` cap, `prune_index_job_history` must remove nothing during the
+//    first ten cycles and exactly two jobs per cycle afterwards, so the on-disk file plateaus
+//    rather than growing linearly with the number of cycles.
 // ============================================================================================
 #[test]
 fn stress_index_ddl_churn_no_leak() {
     // The leak this guards grows with the cycle count, so the cycles stay high and the graph is
-    // small. `max_index_job_history` is 20 and each cycle adds two jobs, so pruning removes jobs
-    // from about the tenth cycle on: roughly ninety cycles of pruning by the last sample.
+    // small.
     const NODES: u64 = 1_000;
     const CYCLES: u64 = 100;
     const EARLY: u64 = 9;
@@ -580,8 +580,12 @@ fn stress_index_ddl_churn_no_leak() {
     // reports `more` only when an entry lies beyond the batch): resumption at a segment boundary is
     // part of what each cycle exercises.
     const BATCH: u64 = 200;
+    const HISTORY_CAP: u32 = 20;
+    // Each cycle adds two terminal jobs: cycles 0-9 end at or below the cap and prune nothing;
+    // from cycle 10 each cycle ends two over the cap and prunes exactly the two oldest.
+    const FIRST_PRUNING_CYCLE: u64 = HISTORY_CAP as u64 / 2;
     let limits = WriteLimits {
-        max_index_job_history: 20,
+        max_index_job_history: HISTORY_CAP,
         ..WriteLimits::default()
     };
     let authority =
@@ -594,9 +598,12 @@ fn stress_index_ddl_churn_no_leak() {
     datasets::build_wide(db, NODES, 1).unwrap();
 
     let mut file_at = BTreeMap::new();
+    let mut logical_at = BTreeMap::new();
+    let mut job_ids = Vec::new();
     let t = Instant::now();
     for cycle in 0..CYCLES {
         let job = db.create_index(LabelId(0), PropKeyId(0)).unwrap();
+        job_ids.push(job.get());
         run_to_completion(db, job, BATCH);
         let footprint_online = db.lifecycle_measurements().unwrap().logical.prop_index;
         assert!(
@@ -605,6 +612,7 @@ fn stress_index_ddl_churn_no_leak() {
         );
 
         let job = db.drop_index(LabelId(0), PropKeyId(0)).unwrap();
+        job_ids.push(job.get());
         run_to_completion(db, job, BATCH);
         let footprint_after_drop = db.lifecycle_measurements().unwrap().logical.prop_index;
         assert_eq!(
@@ -612,10 +620,17 @@ fn stress_index_ddl_churn_no_leak() {
             "cycle {cycle}: cleanup must remove every physical entry"
         );
 
-        db.prune_index_job_history().unwrap();
+        let removed = db.prune_index_job_history().unwrap();
+        let expected_removed = if cycle < FIRST_PRUNING_CYCLE { 0 } else { 2 };
+        assert_eq!(
+            removed, expected_removed,
+            "cycle {cycle}: job-history pruning removed {removed}, expected {expected_removed}"
+        );
         if cycle == EARLY || cycle == MID || cycle == LATE {
             db.maintain().unwrap();
-            file_at.insert(cycle, db.lifecycle_measurements().unwrap().physical_bytes);
+            let measured = db.lifecycle_measurements().unwrap();
+            file_at.insert(cycle, measured.physical_bytes);
+            logical_at.insert(cycle, measured.logical);
         }
     }
     let elapsed = t.elapsed();
@@ -641,6 +656,28 @@ fn stress_index_ddl_churn_no_leak() {
         db.snapshot_read().unwrap().index_definition(0, 0).unwrap(),
         None
     );
+    // The logical space fields measured here must not drift with the cycle count.
+    assert_eq!(
+        logical_at[&LATE], logical_at[&EARLY],
+        "logical space must be identical at cycle {EARLY} and cycle {LATE}"
+    );
+    // The retained window is exactly the newest `HISTORY_CAP` jobs; every earlier id is gone.
+    assert_eq!(job_ids.len() as u64, CYCLES * 2);
+    let (pruned, kept) = job_ids.split_at(job_ids.len() - HISTORY_CAP as usize);
+    let view = db.snapshot_read().unwrap();
+    for id in pruned {
+        assert!(
+            view.index_job(*id).unwrap().is_none(),
+            "job {id} is older than the newest {HISTORY_CAP} and must have been pruned"
+        );
+    }
+    for id in kept {
+        assert!(
+            view.index_job(*id).unwrap().is_some(),
+            "job {id} is among the newest {HISTORY_CAP} and must still be present"
+        );
+    }
+    drop(view);
     db.verify_consistency_for_test().unwrap();
     owned.close().unwrap();
 }

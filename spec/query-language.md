@@ -362,6 +362,10 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
   to the last label), replace-properties and merge-properties (variable, ordered key/expression list:
   span from the variable to `}`). **Remove**: items of two kinds: property (span from the variable to the
   end of the key) and label. Each clause span ends at its last item.
+  Where this section gives no explicit bound for a statement node, the span rule of 3.3 applies (from the first
+  byte of its first token to the last byte of its last token): every clause span starts at its keyword
+  (`CREATE`, `SET`, `REMOVE`, `DELETE`, or `DETACH` when present), and a `REMOVE` label item runs from its
+  variable to its last label.
 - **Path**: a start node and zero or more (relationship, node) steps, in source order; its span runs from
   the first node to the end of the last node.
 - **Node pattern**: optional variable, labels in order, an ordered list of (key, expression), span from

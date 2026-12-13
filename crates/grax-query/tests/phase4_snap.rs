@@ -762,8 +762,8 @@ fn stmt_with_distinct() {
 fn stmt_multiple_with_segments_expand_a_carried_variable() {
     // Mirrors the doc's own example: a carried variable expands into a fresh pattern in the next
     // segment. Whether `b` is *actually* connected to the carried `a` is a binder question
-    // (ADR-066, slice 6) -- this slice only needs the syntax to assemble into two Segments plus a
-    // terminal tail.
+    // (ADR-066, slice 6) -- this slice only needs the syntax to assemble into one Segment plus the
+    // final part.
     let s = parse_statement("MATCH (a) WITH a MATCH (a)-[:R]->(b) RETURN a, b").unwrap();
     insta::assert_debug_snapshot!(s);
 }

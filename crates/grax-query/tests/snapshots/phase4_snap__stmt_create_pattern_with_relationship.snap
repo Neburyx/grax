@@ -1,0 +1,85 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 881
+expression: s
+---
+ParsedStatement {
+    modifier: None,
+    statement: Query(
+        Query {
+            segments: [],
+            unwind: None,
+            matches: [],
+            writes: [
+                Create(
+                    CreateClause {
+                        patterns: [
+                            PatternPath {
+                                start: NodePattern {
+                                    variable: Some(
+                                        "a",
+                                    ),
+                                    labels: [
+                                        "Person",
+                                    ],
+                                    props: [],
+                                    span: Span {
+                                        start: 7,
+                                        end: 17,
+                                    },
+                                },
+                                steps: [
+                                    (
+                                        RelPattern {
+                                            variable: None,
+                                            rel_type: Some(
+                                                "KNOWS",
+                                            ),
+                                            direction: Outgoing,
+                                            var_length: None,
+                                            props: [],
+                                            span: Span {
+                                                start: 17,
+                                                end: 28,
+                                            },
+                                        },
+                                        NodePattern {
+                                            variable: Some(
+                                                "b",
+                                            ),
+                                            labels: [
+                                                "Person",
+                                            ],
+                                            props: [],
+                                            span: Span {
+                                                start: 28,
+                                                end: 38,
+                                            },
+                                        },
+                                    ),
+                                ],
+                                span: Span {
+                                    start: 7,
+                                    end: 38,
+                                },
+                            },
+                        ],
+                        span: Span {
+                            start: 0,
+                            end: 38,
+                        },
+                    },
+                ),
+            ],
+            return_clause: None,
+            span: Span {
+                start: 0,
+                end: 38,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 38,
+    },
+}

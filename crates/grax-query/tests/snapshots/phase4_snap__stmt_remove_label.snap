@@ -1,0 +1,103 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 959
+expression: s
+---
+ParsedStatement {
+    modifier: None,
+    statement: Query(
+        Query {
+            segments: [],
+            unwind: None,
+            matches: [
+                MatchClause {
+                    patterns: [
+                        PatternPath {
+                            start: NodePattern {
+                                variable: Some(
+                                    "a",
+                                ),
+                                labels: [],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 9,
+                                },
+                            },
+                            steps: [],
+                            span: Span {
+                                start: 6,
+                                end: 9,
+                            },
+                        },
+                    ],
+                    where_clause: None,
+                    span: Span {
+                        start: 0,
+                        end: 9,
+                    },
+                },
+            ],
+            writes: [
+                Remove(
+                    RemoveClause {
+                        items: [
+                            Label {
+                                variable: "a",
+                                labels: [
+                                    "Admin",
+                                ],
+                                span: Span {
+                                    start: 17,
+                                    end: 24,
+                                },
+                            },
+                        ],
+                        span: Span {
+                            start: 10,
+                            end: 24,
+                        },
+                    },
+                ),
+            ],
+            return_clause: Some(
+                ReturnClause {
+                    distinct: false,
+                    items: [
+                        ReturnItem {
+                            expr: Expr {
+                                kind: Variable(
+                                    "a",
+                                ),
+                                span: Span {
+                                    start: 32,
+                                    end: 33,
+                                },
+                            },
+                            alias: None,
+                            span: Span {
+                                start: 32,
+                                end: 33,
+                            },
+                        },
+                    ],
+                    order_by: [],
+                    skip: None,
+                    limit: None,
+                    span: Span {
+                        start: 25,
+                        end: 33,
+                    },
+                },
+            ),
+            span: Span {
+                start: 0,
+                end: 33,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 33,
+    },
+}

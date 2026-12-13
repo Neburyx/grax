@@ -65,10 +65,8 @@ pub enum Action {
     Targets,
     /// One warnings-denied Clippy leg over the validated selection.
     Clippy(Leg),
-    /// One nextest leg, with the exclusions it owns.
+    /// One nextest leg.
     Runtime(RuntimeLeg),
-    /// Each testkit runtime exclusion runs and fails for its recorded cause.
-    InverseTestkit,
     /// Every V8 baseline test runs and fails.
     InverseQuery,
     /// `cargo test --doc`, one library package per invocation.
@@ -138,10 +136,6 @@ pub fn stages(release: bool) -> Vec<Stage> {
         Stage {
             name: "runtime-query",
             action: Action::Runtime(RuntimeLeg::Query),
-        },
-        Stage {
-            name: "inverse-testkit",
-            action: Action::InverseTestkit,
         },
         Stage {
             name: "inverse-query",
@@ -246,19 +240,6 @@ fn inverse_check(
 ) -> Result<(), String> {
     let (code, output) = captured(args)?;
     check(code, &output).inspect_err(|_| eprint!("{output}"))
-}
-
-fn inverse_testkit() -> Result<(), String> {
-    for exclusion in &runtime::TESTKIT {
-        inverse_check(&inverse::testkit_args(exclusion), |code, output| {
-            inverse::check_testkit(exclusion, code, output)
-        })?;
-        println!(
-            "gate: inverse: {} {} fails ({})",
-            exclusion.binary, exclusion.test, exclusion.reason
-        );
-    }
-    Ok(())
 }
 
 fn inverse_query() -> Result<(), String> {
@@ -467,7 +448,6 @@ impl Runner for SystemRunner {
             Action::WireContract => crate::wire_contract::run(),
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
             Action::Runtime(leg) => runtime_leg(*leg),
-            Action::InverseTestkit => reported(inverse_testkit()),
             Action::InverseQuery => reported(inverse_query()),
             Action::Doctests => reported(doctests()),
             Action::Coverage => reported(coverage()),
@@ -595,7 +575,6 @@ mod tests {
                 "runtime-workspace",
                 "runtime-bench",
                 "runtime-query",
-                "inverse-testkit",
                 "inverse-query",
                 "doctests",
                 "coverage"

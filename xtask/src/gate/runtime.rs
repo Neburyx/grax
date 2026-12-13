@@ -1,5 +1,5 @@
-//! The runtime legs: ordinary nextest over the workspace with the exact testkit exclusions, the
-//! `graxbench` library and binaries, and the query leg under the frozen V8 filterset.
+//! The runtime legs: ordinary nextest over the workspace, the `graxbench` library and binaries, and
+//! the query leg under the frozen V8 filterset.
 
 use std::path::Path;
 
@@ -15,43 +15,6 @@ pub const NEXTEST: [&str; 7] = [
     "--no-fail-fast",
     "--no-tests=fail",
 ];
-
-/// A test the ordinary leg excludes, with the substrings its failure must show.
-#[derive(Clone, Copy, Debug)]
-pub struct RuntimeExclusion {
-    pub package: &'static str,
-    pub binary: &'static str,
-    pub test: &'static str,
-    pub causes: &'static [&'static str],
-    pub reason: &'static str,
-}
-
-/// The testkit runtime exclusions (owner Q2), each scoped to its binary.
-pub const TESTKIT: [RuntimeExclusion; 1] = [RuntimeExclusion {
-    package: "grax-testkit",
-    binary: "phase0c_prop",
-    test: "entity_semantics_match_vectors",
-    causes: &["testkit/vectors/entity.json: No such file or directory"],
-    reason: "testkit/vectors/entity.json absent",
-}];
-
-impl RuntimeExclusion {
-    pub fn filter(&self) -> String {
-        format!(
-            "(binary_id({}::{}) & test(={}))",
-            self.package, self.binary, self.test
-        )
-    }
-}
-
-/// The union of the testkit exclusions, one binary-scoped term each.
-pub fn testkit_filter() -> String {
-    TESTKIT
-        .iter()
-        .map(RuntimeExclusion::filter)
-        .collect::<Vec<_>>()
-        .join(" | ")
-}
 
 /// The frozen V8 baseline, relative to the workspace root.
 pub const V8_FILTERSET: &str = "xtask/v8-baseline.filterset";
@@ -106,10 +69,8 @@ pub fn nextest_args(leg: RuntimeLeg, selection: &Selection, v8: &str) -> Vec<Str
                     "grax-query",
                     "--exclude",
                     "graxbench",
-                    "-E",
                 ],
             );
-            args.push(format!("not ({})", testkit_filter()));
         }
         RuntimeLeg::Bench => extend(&mut args, &["-p", "graxbench", "--lib", "--bins"]),
         RuntimeLeg::Query => {
@@ -134,7 +95,7 @@ mod tests {
     const HEAD: &str = "nextest run --locked --profile default --no-fail-fast --no-tests=fail";
 
     #[test]
-    fn the_workspace_leg_excludes_exactly_the_one_binary_scoped_test() {
+    fn the_workspace_leg_runs_every_test_outside_the_two_excluded_packages() {
         let args = nextest_args(RuntimeLeg::Workspace, &selection(), "unused");
         assert_eq!(
             args,
@@ -145,8 +106,6 @@ mod tests {
                     "grax-query",
                     "--exclude",
                     "graxbench",
-                    "-E",
-                    "not ((binary_id(grax-testkit::phase0c_prop) & test(=entity_semantics_match_vectors)))",
                 ])
                 .collect::<Vec<_>>()
         );

@@ -1,7 +1,7 @@
-//! The inverse stages: every runtime exclusion must still exist, run and fail. A passing or
-//! missing excluded test is a stale exclusion.
+//! The inverse stage: every V8 baseline test must still exist, run and fail. A passing or missing
+//! baseline test is a stale exclusion.
 
-use super::runtime::{query_targets, RuntimeExclusion, NEXTEST, V8_COUNT};
+use super::runtime::{query_targets, NEXTEST, V8_COUNT};
 use super::targets::Selection;
 
 /// nextest's exit code when the run completed with failing tests.
@@ -126,31 +126,6 @@ fn captured_base() -> Vec<String> {
         .collect()
 }
 
-pub fn testkit_args(exclusion: &RuntimeExclusion) -> Vec<String> {
-    let mut args = captured_base();
-    args.extend(["-p", exclusion.package, "--test", exclusion.binary, "-E"].map(String::from));
-    args.push(format!("test(={})", exclusion.test));
-    args
-}
-
-/// The one excluded test ran, failed, and its output shows every recorded cause.
-pub fn check_testkit(
-    exclusion: &RuntimeExclusion,
-    code: Option<i32>,
-    output: &str,
-) -> Result<(), String> {
-    let name = format!("{} {}", exclusion.binary, exclusion.test);
-    all_failed(code, output, 1).map_err(|error| format!("{name}: {error}"))?;
-    for cause in exclusion.causes {
-        if !output.contains(cause) {
-            return Err(format!(
-                "{name}: failed without its recorded cause `{cause}`"
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// The number of tests the V8 filterset names.
 pub fn v8_terms(v8: &str) -> usize {
     v8.matches("test(=").count()
@@ -178,7 +153,6 @@ pub fn check_v8(v8: &str, code: Option<i32>, output: &str) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gate::runtime::TESTKIT;
 
     fn out(summary: &str, body: &str) -> String {
         format!("    Starting 1 test\n{body}\n------------\n     Summary [   0.007s] {summary}\n")
@@ -223,49 +197,6 @@ mod tests {
                 .unwrap_err()
                 .starts_with("unexpected outcome `1 timed out`")
         );
-    }
-
-    fn entity() -> &'static RuntimeExclusion {
-        &TESTKIT[0]
-    }
-
-    const ENTITY_FAIL: &str = "thread 'entity_semantics_match_vectors' panicked at crates/grax-testkit/tests/phase0c_prop.rs:1:1:\ntestkit/vectors/entity.json: No such file or directory";
-
-    #[test]
-    fn a_testkit_exclusion_failing_for_its_cause_passes() {
-        let output = out("1 test run: 0 passed, 1 failed, 11 skipped", ENTITY_FAIL);
-        assert_eq!(check_testkit(entity(), Some(100), &output), Ok(()));
-        assert_eq!(
-            testkit_args(entity()).join(" "),
-            "nextest run --locked --profile default --no-fail-fast --no-tests=fail \
-             --color never --failure-output immediate -p grax-testkit --test phase0c_prop -E test(=entity_semantics_match_vectors)"
-        );
-    }
-
-    #[test]
-    fn a_passing_missing_or_wrong_cause_testkit_exclusion_is_stale() {
-        let passing = out("1 test run: 1 passed, 11 skipped", "");
-        assert!(check_testkit(entity(), Some(0), &passing)
-            .unwrap_err()
-            .contains(
-                "stale exclusion: expected 1 run and 1 failed, got 1 run, 1 passed, 0 failed"
-            ));
-        let missing = out("0 tests run: 0 passed, 12 skipped", "");
-        assert!(check_testkit(entity(), Some(4), &missing)
-            .unwrap_err()
-            .contains("stale exclusion"));
-        let wrong = out(
-            "1 test run: 0 passed, 1 failed, 11 skipped",
-            "panicked at crates/grax-testkit/tests/phase0c_gate.rs:52:5:\nassertion failed",
-        );
-        assert_eq!(
-            check_testkit(entity(), Some(100), &wrong).unwrap_err(),
-            "phase0c_prop entity_semantics_match_vectors: failed without its recorded cause `testkit/vectors/entity.json: No such file or directory`"
-        );
-        let output = out("1 test run: 0 passed, 1 failed, 11 skipped", ENTITY_FAIL);
-        assert!(check_testkit(entity(), Some(1), &output)
-            .unwrap_err()
-            .contains("nextest exited Some(1)"));
     }
 
     fn v8() -> String {

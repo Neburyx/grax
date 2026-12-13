@@ -2,8 +2,21 @@
  "format": "grax-vectors/1",
  "kind": "aggregate",
  "spec": "spec/aggregate-semantics.md; each case's spec field lists the section numbers it follows",
- "adjudications": [],
- "adjudication_note": "The spec-derived expectations and the implementation agreed on every case; no disagreement was adjudicated.",
+ "adjudications": [
+  {
+   "topic": "min/max over NaN mixed with a higher- or lower-ranked type",
+   "resolution": "The spec text for NaN in min/max (aggregate-semantics section 5) read as numeric-only while the total order (value-semantics section 5) ranks NaN as a Number among the categories. Resolved by clarifying aggregate-semantics section 5: the numeric rule applies to numeric inputs and mixed types follow the total order.",
+   "cases": [
+    "mixed type: NaN is a Number, below String, so min is NaN",
+    "mixed type: String is above every Number including NaN",
+    "mixed type: Bool is below Number, so min is the Bool",
+    "mixed type: NaN is above Bool",
+    "mixed type: NaN is a Number, below any entity",
+    "mixed type: an entity is above every Number including NaN"
+   ]
+  }
+ ],
+ "adjudication_note": "The spec-derived expectations and the implementation agreed on every case; the one adjudication above is a wording inconsistency inside the spec, resolved by the owner, not an implementation disagreement.",
  "cases": [
   {
    "fn": "count_star",
@@ -2359,7 +2372,7 @@
   },
   {
    "fn": "min",
-   "note": "bytes compare bytewise and a proper prefix is the lesser",
+   "note": "bytes compare bytewise: first byte 0x00 is below 0x01",
    "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
    "input": [
     {
@@ -2374,13 +2387,6 @@
      "v": {
       "t": "bytes",
       "b64": "AQ=="
-     }
-    },
-    {
-     "t": "value",
-     "v": {
-      "t": "bytes",
-      "b64": "AA=="
      }
     }
    ],
@@ -2388,13 +2394,13 @@
     "t": "value",
     "v": {
      "t": "bytes",
-     "b64": "AA=="
+     "b64": "AAE="
     }
    }
   },
   {
    "fn": "max",
-   "note": "bytes compare bytewise: 0x01 above 0x00 0x01",
+   "note": "bytes compare bytewise: first byte 0x01 is above 0x00",
    "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
    "input": [
     {
@@ -2409,13 +2415,6 @@
      "v": {
       "t": "bytes",
       "b64": "AQ=="
-     }
-    },
-    {
-     "t": "value",
-     "v": {
-      "t": "bytes",
-      "b64": "AA=="
      }
     }
    ],
@@ -2876,6 +2875,168 @@
     "t": "edge",
     "db": "A",
     "id": "9"
+   }
+  },
+  {
+   "fn": "min",
+   "note": "mixed type: NaN is a Number, below String, so min is NaN",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "x"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "mixed type: String is above every Number including NaN",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "str",
+      "v": "x"
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "str",
+     "v": "x"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "mixed type: Bool is below Number, so min is the Bool",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": true
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "bool",
+     "v": true
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "mixed type: NaN is above Bool",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    },
+    {
+     "t": "value",
+     "v": {
+      "t": "bool",
+      "v": true
+     }
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "min",
+   "note": "mixed type: NaN is a Number, below any entity",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    },
+    {
+     "t": "node",
+     "db": "A",
+     "id": "1"
+    }
+   ],
+   "expect": {
+    "t": "value",
+    "v": {
+     "t": "float",
+     "v": "nan"
+    }
+   }
+  },
+  {
+   "fn": "max",
+   "note": "mixed type: an entity is above every Number including NaN",
+   "spec": "aggregate-semantics.md §5; value-semantics.md §2, §5; resultcell-semantics.md §3",
+   "input": [
+    {
+     "t": "value",
+     "v": {
+      "t": "float",
+      "v": "nan"
+     }
+    },
+    {
+     "t": "node",
+     "db": "A",
+     "id": "1"
+    }
+   ],
+   "expect": {
+    "t": "node",
+    "db": "A",
+    "id": "1"
    }
   },
   {

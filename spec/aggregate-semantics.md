@@ -77,10 +77,13 @@ which counts **rows** and so counts a row even when a projected value is `NULL`.
   `Int`/`String`/`Node` returns the total-order extreme (e.g. a scalar is less than any entity;
   `Number < String`).
 - **`NULL` skipped**; all-null/empty → `NULL`.
-- **`NaN`** sits at the numeric **terminal-max** position (`value-semantics.md` §2). Therefore
-  `max` over inputs containing a `NaN` returns `NaN`; `min` returns `NaN` **only** if every input is
-  `NaN` (otherwise `NaN` is dominated). This is a direct, defined consequence of the total order — no
-  special case.
+- **`NaN`** sits at the numeric **terminal-max** position (`value-semantics.md` §2). Therefore,
+  **over numeric inputs**, `max` over inputs containing a `NaN` returns `NaN`; `min` returns `NaN`
+  **only** if every input is `NaN` (otherwise `NaN` is dominated). This is a direct, defined
+  consequence of the total order — no special case. **Mixed-type inputs follow the total order of
+  `value-semantics.md` §5**, where `NaN` is a `Number` and so ranks below every `String`, `Bytes`,
+  `List`, `Map` and entity and above every `Bool`: `min([NaN, "x"])` is `NaN`, `max([NaN, "x"])` is
+  `"x"`, `min([NaN, true])` is `true`.
 
 ## 6. `collect`
 

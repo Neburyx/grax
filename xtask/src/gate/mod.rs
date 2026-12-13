@@ -60,7 +60,8 @@ pub enum Action {
     Census,
     /// `$CARGO <args>` at the workspace root, output inherited.
     Cargo(Vec<&'static str>),
-    /// The exclusions match `cargo metadata` and every selection is nonempty.
+    /// The exclusions match `cargo metadata`, every selection is nonempty, and no target of a gated
+    /// package is left out of a clippy or runtime leg.
     Targets,
     /// One warnings-denied Clippy leg over the validated selection.
     Clippy(Leg),
@@ -102,6 +103,10 @@ pub fn stages(release: bool) -> Vec<Stage> {
             action: Action::Cargo(vec!["build", "--locked", "--workspace"]),
         },
         Stage {
+            name: "build-examples",
+            action: Action::Cargo(vec!["build", "--locked", "-p", "graxbench", "--examples"]),
+        },
+        Stage {
             name: "targets",
             action: Action::Targets,
         },
@@ -110,6 +115,7 @@ pub fn stages(release: bool) -> Vec<Stage> {
         clippy("clippy-query-unit", Leg::QueryUnit),
         clippy("clippy-bench", Leg::Bench),
         clippy("clippy-bench-unit", Leg::BenchUnit),
+        clippy("clippy-control-test", Leg::ControlTest),
         Stage {
             name: "feature-policy",
             action: Action::FeaturePolicy,
@@ -133,6 +139,10 @@ pub fn stages(release: bool) -> Vec<Stage> {
         Stage {
             name: "runtime-query",
             action: Action::Runtime(RuntimeLeg::Query),
+        },
+        Stage {
+            name: "runtime-control-test",
+            action: Action::Runtime(RuntimeLeg::ControlTest),
         },
         Stage {
             name: "doctests",
@@ -215,7 +225,12 @@ fn cargo() -> Command {
 }
 
 fn runtime_leg(leg: RuntimeLeg) -> bool {
-    let prepared = selection().map(|selection| runtime::nextest_args(leg, &selection));
+    let prepared = selection().and_then(|selection| {
+        if leg == RuntimeLeg::ControlTest {
+            control_test_selection(&selection)?;
+        }
+        Ok(runtime::nextest_args(leg, &selection))
+    });
     match prepared {
         Ok(args) => {
             let mut cargo = cargo();
@@ -224,6 +239,40 @@ fn runtime_leg(leg: RuntimeLeg) -> bool {
         }
         Err(error) => reported(Err(error)),
     }
+}
+
+/// The `nextest list` output for `args`, from the workspace root.
+fn listing(args: &[String]) -> Result<String, String> {
+    let mut cargo = cargo();
+    cargo.args(args);
+    let output = cargo
+        .output()
+        .map_err(|error| format!("cannot run `cargo {}`: {error}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`cargo {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The `control-test` leg's listing must hold tests the default listing lacks.
+fn control_test_selection(selection: &Selection) -> Result<(), String> {
+    let list = |features| {
+        listing(&runtime::list_args(
+            RuntimeLeg::ControlTest,
+            selection,
+            features,
+        ))
+    };
+    let extra = runtime::feature_only_tests(&list(true)?, &list(false)?)?;
+    println!(
+        "gate: control-test leg selects {} tests the default listing lacks",
+        extra.len()
+    );
+    Ok(())
 }
 
 /// Runs `command` to completion with inherited output; a spawn failure is reported and fails.
@@ -387,7 +436,10 @@ impl Runner for SystemRunner {
                 succeeds(cargo, &format!("cargo {}", args.join(" ")))
             }
             Action::Census => reported(census()),
-            Action::Targets => reported(selection().map(|_| ())),
+            Action::Targets => reported(metadata().and_then(|metadata| {
+                let selection = Selection::from_metadata(&metadata)?;
+                targets::verify(&metadata, &selection)
+            })),
             Action::Clippy(leg) => match selection() {
                 Ok(selection) => {
                     let args = targets::clippy_args(*leg, &selection);
@@ -515,18 +567,21 @@ mod tests {
                 "census",
                 "fmt",
                 "build",
+                "build-examples",
                 "targets",
                 "clippy-workspace",
                 "clippy-query",
                 "clippy-query-unit",
                 "clippy-bench",
                 "clippy-bench-unit",
+                "clippy-control-test",
                 "feature-policy",
                 "wire-contract",
                 "wire-corpus-clean",
                 "runtime-workspace",
                 "runtime-bench",
                 "runtime-query",
+                "runtime-control-test",
                 "doctests",
                 "coverage"
             ]

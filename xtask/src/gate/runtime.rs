@@ -20,7 +20,7 @@ pub const NEXTEST: [&str; 7] = [
 pub const V8_FILTERSET: &str = "xtask/v8-baseline.filterset";
 
 /// The number of tests V8 recorded as failing.
-pub const V8_COUNT: usize = 75;
+pub const V8_COUNT: usize = 71;
 
 /// Reads the V8 filterset from the tree; a missing or blank file fails.
 pub fn read_v8(root: &Path) -> Result<String, String> {

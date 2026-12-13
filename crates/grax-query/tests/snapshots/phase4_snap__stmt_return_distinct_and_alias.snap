@@ -1,0 +1,93 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 481
+expression: s
+---
+ParsedStatement {
+    modifier: None,
+    statement: Query(
+        Query {
+            segments: [],
+            unwind: None,
+            matches: [
+                MatchClause {
+                    patterns: [
+                        PatternPath {
+                            start: NodePattern {
+                                variable: Some(
+                                    "a",
+                                ),
+                                labels: [],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 9,
+                                },
+                            },
+                            steps: [],
+                            span: Span {
+                                start: 6,
+                                end: 9,
+                            },
+                        },
+                    ],
+                    where_clause: None,
+                    span: Span {
+                        start: 0,
+                        end: 9,
+                    },
+                },
+            ],
+            writes: [],
+            return_clause: Some(
+                ReturnClause {
+                    distinct: true,
+                    items: [
+                        ReturnItem {
+                            expr: Expr {
+                                kind: PropertyAccess(
+                                    Expr {
+                                        kind: Variable(
+                                            "a",
+                                        ),
+                                        span: Span {
+                                            start: 26,
+                                            end: 27,
+                                        },
+                                    },
+                                    "name",
+                                ),
+                                span: Span {
+                                    start: 26,
+                                    end: 32,
+                                },
+                            },
+                            alias: Some(
+                                "n",
+                            ),
+                            span: Span {
+                                start: 26,
+                                end: 37,
+                            },
+                        },
+                    ],
+                    order_by: [],
+                    skip: None,
+                    limit: None,
+                    span: Span {
+                        start: 10,
+                        end: 37,
+                    },
+                },
+            ),
+            span: Span {
+                start: 0,
+                end: 37,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 37,
+    },
+}

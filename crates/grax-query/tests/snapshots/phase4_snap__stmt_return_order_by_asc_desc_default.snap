@@ -1,0 +1,108 @@
+---
+source: crates/grax-query/tests/phase4_snap.rs
+assertion_line: 487
+expression: s
+---
+ParsedStatement {
+    modifier: None,
+    statement: Query(
+        Query {
+            segments: [],
+            unwind: None,
+            matches: [
+                MatchClause {
+                    patterns: [
+                        PatternPath {
+                            start: NodePattern {
+                                variable: Some(
+                                    "a",
+                                ),
+                                labels: [],
+                                props: [],
+                                span: Span {
+                                    start: 6,
+                                    end: 9,
+                                },
+                            },
+                            steps: [],
+                            span: Span {
+                                start: 6,
+                                end: 9,
+                            },
+                        },
+                    ],
+                    where_clause: None,
+                    span: Span {
+                        start: 0,
+                        end: 9,
+                    },
+                },
+            ],
+            writes: [],
+            return_clause: Some(
+                ReturnClause {
+                    distinct: false,
+                    items: [
+                        ReturnItem {
+                            expr: Expr {
+                                kind: Variable(
+                                    "a",
+                                ),
+                                span: Span {
+                                    start: 17,
+                                    end: 18,
+                                },
+                            },
+                            alias: None,
+                            span: Span {
+                                start: 17,
+                                end: 18,
+                            },
+                        },
+                    ],
+                    order_by: [
+                        OrderItem {
+                            expr: Expr {
+                                kind: PropertyAccess(
+                                    Expr {
+                                        kind: Variable(
+                                            "a",
+                                        ),
+                                        span: Span {
+                                            start: 28,
+                                            end: 29,
+                                        },
+                                    },
+                                    "name",
+                                ),
+                                span: Span {
+                                    start: 28,
+                                    end: 34,
+                                },
+                            },
+                            descending: false,
+                            span: Span {
+                                start: 28,
+                                end: 34,
+                            },
+                        },
+                    ],
+                    skip: None,
+                    limit: None,
+                    span: Span {
+                        start: 10,
+                        end: 34,
+                    },
+                },
+            ),
+            span: Span {
+                start: 0,
+                end: 34,
+            },
+        },
+    ),
+    span: Span {
+        start: 0,
+        end: 34,
+    },
+}

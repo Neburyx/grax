@@ -133,17 +133,23 @@ fn connect_timeout_bound() -> std::time::Duration {
 /// prompt recovery, shutdown, or a target switch; the process simply may briefly outlive one such
 /// thread per timed-out attempt.
 fn connect_with_bounded_timeout(host: &str) -> std::io::Result<std::net::TcpStream> {
+    connect_with_bounded_timeout_via(host, std::net::TcpStream::connect_timeout)
+}
+
+/// [`connect_with_bounded_timeout`] with the per-candidate connect call injected, so a test can stand in
+/// a target that never answers on any host. Production always passes `TcpStream::connect_timeout`.
+fn connect_with_bounded_timeout_via(
+    host: &str,
+    attempt: impl FnMut(
+        &std::net::SocketAddr,
+        std::time::Duration,
+    ) -> std::io::Result<std::net::TcpStream>,
+) -> std::io::Result<std::net::TcpStream> {
     let bound = connect_timeout_bound();
     let deadline = std::time::Instant::now() + bound;
     // Resolution spends from the same budget as the attempts, so the phase as a whole is bounded.
     let addrs = resolve_within(host, deadline)?;
-    connect_candidates_within(
-        host,
-        &addrs,
-        bound,
-        deadline,
-        std::net::TcpStream::connect_timeout,
-    )
+    connect_candidates_within(host, &addrs, bound, deadline, attempt)
 }
 
 /// The most resolver threads that may be alive at once (see [`resolve_within`]).
@@ -2307,9 +2313,10 @@ mod tests {
     }
     use super::{
         authority, build_request, classify_response, connect_candidates_within,
-        connect_with_bounded_timeout, inject_pre_dispatch_fault_for_test, read_response,
-        render_decoded_outcome, resolve_socket_addr_literal, resolve_within, run_statement,
-        run_statement_with_owner, set_after_first_body_byte_hook_for_test,
+        connect_with_bounded_timeout, connect_with_bounded_timeout_via,
+        inject_pre_dispatch_fault_for_test, read_response, render_decoded_outcome,
+        resolve_socket_addr_literal, resolve_within, run_statement, run_statement_with_owner,
+        set_after_first_body_byte_hook_for_test,
         set_after_first_body_byte_hook_for_test_cross_thread,
         set_before_authoritative_publish_hook_for_test,
         set_before_cancel_abandonment_hook_for_test,
@@ -5419,37 +5426,28 @@ mod tests {
         );
     }
 
-    /// Phase 6 Slice 5, sub-slice 5e, Story 1b: a SECONDARY integration proof, over the real
-    /// `std::net::TcpStream::connect_timeout`, that a target which accepts no data at the TCP layer
-    /// at all is bounded by the (overridden, for this test) timeout rather than blocking for the OS's
-    /// own default. `192.0.2.1` is TEST-NET-1 (RFC 5737) -- globally unrouted, so on an ordinary
-    /// network path the SYN is dropped with no response anywhere on the path, rather than a fast
-    /// local refusal, making this a genuine (not merely simulated) non-responsive target. This
-    /// function never writes any data to the resulting stream even on a hypothetical unexpected
-    /// success, so no request bytes can ever leave this process because of this test.
+    /// A target that never answers is bounded by the (overridden, for this test) timeout rather than blocking for the OS's own default, through the
+    /// crate's whole bounding path (resolve, then the candidate loop) with real wall-clock time.
     ///
-    /// **Accepted environment-dependence (round-1 review finding):** the PRIMARY, unconditional proof
-    /// that the bound is genuinely threaded through is the fully deterministic, network-free test
-    /// above (`connect_candidates_within_shares_one_budget_across_every_resolved_candidate`); this
-    /// test only additionally exercises the real OS/std API, and only on environments with ordinary
-    /// outbound networking to an unrouted TEST-NET-1 address.
+    /// The silent target is a stand-in connect call that blocks for exactly the time it is allowed and
+    /// then reports a timeout, as `TcpStream::connect_timeout` does against a host that drops the SYN.
+    /// It runs on every host and its assertions never depend on the network: the earlier version aimed
+    /// the real call at an unrouted address (TEST-NET-1) and returned early, without its timeout
+    /// assertions, on any network that answered or refused that address quickly. A loopback listener
+    /// with a full accept queue was tried as a real-OS alternative; it is not portable (this
+    /// platform's kernel answers the overflow with a reset rather than leaving it unanswered), so it
+    /// could not run its assertions everywhere either.
     ///
-    /// **Round-2 review finding:** some sandboxes route ALL outbound traffic through a corporate
-    /// proxy/firewall that answers or fast-refuses even TEST-NET-1 instead of letting the SYN go
-    /// unanswered -- confirmed in one such environment, where a raw
-    /// `TcpStream::connect_timeout(192.0.2.1:80, ..)` returns `Ok` in single-digit milliseconds
-    /// (`peer_addr()` still reporting `192.0.2.1:80`), i.e. something on the path completes a TCP
-    /// handshake on this unrouted address's behalf. That is a property of the network this process
-    /// runs on, not of `connect_with_bounded_timeout` -- the function only wraps
-    /// `TcpStream::connect_timeout` and cannot fabricate a socket the OS call did not itself return.
-    /// So this test now detects that posture at runtime -- an `Ok` result, or an `Err` that returns
-    /// implausibly fast -- and skips its network-dependent assertions with a loud diagnostic instead
-    /// of either failing on an environment artifact or silently passing without proof, mirroring
-    /// `a_completed_resolution_releases_its_resolver_slot`'s own "environment-dependent" framing
-    /// immediately above. The upper-bound check remains UNCONDITIONAL regardless of network posture:
-    /// this crate's own bounding code must never let the call run past the overridden bound (plus
-    /// generous slack) no matter what the network does, so a violation there is always a genuine
-    /// regression, never an environment artifact.
+    /// What this loses: the real `TcpStream::connect_timeout` is no longer shown timing out against a
+    /// silent peer, and the test bypasses the production wrapper's choice of connect call. A change that
+    /// made `connect_with_bounded_timeout` call an unbounded connect instead of
+    /// `TcpStream::connect_timeout` would therefore not fail here (the fast local connect test would
+    /// also still pass). The crate's own part is asserted on every host: computing the budget, handing
+    /// the remaining time to each attempt, and returning at the bound; and
+    /// `connect_with_bounded_timeout_succeeds_for_an_ordinary_fast_local_connect` still runs the real
+    /// call through the same path with the override armed. A real silent-peer check needs a controlled
+    /// network (for example an isolated Linux network namespace that drops SYNs), which is
+    /// platform-specific setup and not part of the portable suite.
     #[test]
     fn connect_with_bounded_timeout_bounds_a_non_responsive_target_instead_of_blocking_for_the_os_default(
     ) {
@@ -5463,43 +5461,39 @@ mod tests {
         let short_bound = std::time::Duration::from_millis(300);
         set_connect_timeout_override_for_test(Some(short_bound));
 
+        let mut allowed = Vec::new();
         let started = std::time::Instant::now();
-        let result = connect_with_bounded_timeout("192.0.2.1:80");
+        let result = connect_with_bounded_timeout_via("192.0.2.1:80", |_addr, remaining| {
+            allowed.push(remaining);
+            // A silent peer: nothing answers, so the call returns only when its own timeout expires.
+            std::thread::sleep(remaining);
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+        });
         let elapsed = started.elapsed();
-        let succeeded = result.is_ok();
 
-        // Unconditional: whatever the network does, this crate's own bound must never be exceeded by
-        // more than generous slack. This is the one part of this test that is never environment-
-        // dependent, so it is never skipped.
-        assert!(
-            elapsed < short_bound + std::time::Duration::from_secs(5),
-            "the call must return close to the short overridden bound ({short_bound:?}), not the \
-             OS's own much longer default; took {elapsed:?}"
+        let error = result.expect_err("a non-responsive target must not succeed");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut,
+            "the bound must surface as a timeout, got {error}"
         );
-
+        assert_eq!(allowed.len(), 1, "one candidate, one attempt");
+        assert!(
+            !allowed[0].is_zero() && allowed[0] <= short_bound,
+            "the attempt must be handed the remaining budget, at most the overridden bound \
+             ({short_bound:?}), got {:?}",
+            allowed[0]
+        );
         let plausible_lower_bound =
             short_bound.saturating_sub(std::time::Duration::from_millis(50));
-        if succeeded || elapsed < plausible_lower_bound {
-            eprintln!(
-                "connect_with_bounded_timeout_bounds_a_non_responsive_target_instead_of_blocking_for_the_os_default: \
-                 skipping the timeout proof -- this environment's network posture (a fast local \
-                 refusal, an intercepting proxy, or no outbound network access at all) {} the \
-                 connection to 192.0.2.1:80 in {elapsed:?} instead of leaving it genuinely \
-                 unresponsive, so the real OS timeout could not be exercised here. The unconditional, \
-                 network-free proof of this same bound is \
-                 `connect_candidates_within_shares_one_budget_across_every_resolved_candidate`, which \
-                 still ran and passed.",
-                if succeeded { "answered" } else { "refused" }
-            );
-            return;
-        }
-
-        assert!(result.is_err(), "a non-responsive target must not succeed");
         assert!(
             elapsed >= plausible_lower_bound,
-            "the call returned implausibly fast ({elapsed:?} against a {short_bound:?} bound) -- this \
-             environment's network posture prevented this test from genuinely exercising the \
-             timeout; it did not silently pass without proof"
+            "the call returned implausibly fast ({elapsed:?} against a {short_bound:?} bound)"
+        );
+        assert!(
+            elapsed < short_bound + std::time::Duration::from_secs(5),
+            "the call must return close to the short overridden bound ({short_bound:?}), not the OS's \
+             own much longer default; took {elapsed:?}"
         );
     }
 

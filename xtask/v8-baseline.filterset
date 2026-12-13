@@ -1,3 +1,0 @@
-not (
-(binary_id(grax-query::phase6b_snap) & (test(=phase6b_snap::unbound_create_diagnostic)))
-)

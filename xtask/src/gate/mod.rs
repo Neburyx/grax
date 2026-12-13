@@ -6,7 +6,6 @@
 pub mod census;
 pub mod coverage;
 pub mod doctest;
-pub mod inverse;
 pub mod runtime;
 pub mod targets;
 
@@ -67,8 +66,6 @@ pub enum Action {
     Clippy(Leg),
     /// One nextest leg.
     Runtime(RuntimeLeg),
-    /// Every V8 baseline test runs and fails.
-    InverseQuery,
     /// `cargo test --doc`, one library package per invocation.
     Doctests,
     /// `coverage-produce` in process; A6 `pass`, A5 `pass` or `recorded miss`.
@@ -136,10 +133,6 @@ pub fn stages(release: bool) -> Vec<Stage> {
         Stage {
             name: "runtime-query",
             action: Action::Runtime(RuntimeLeg::Query),
-        },
-        Stage {
-            name: "inverse-query",
-            action: Action::InverseQuery,
         },
         Stage {
             name: "doctests",
@@ -221,48 +214,8 @@ fn cargo() -> Command {
     cargo
 }
 
-/// Runs `$CARGO <args>` with its output captured; returns its exit code and stdout then stderr.
-fn captured(args: &[String]) -> Result<(Option<i32>, String), String> {
-    let mut cargo = cargo();
-    cargo.args(args).stdin(std::process::Stdio::null());
-    let output = cargo
-        .output()
-        .map_err(|error| format!("cannot run `cargo {}`: {error}", args.join(" ")))?;
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-    Ok((output.status.code(), text))
-}
-
-/// Runs one inverse check; on failure the captured output is shown before the reason.
-fn inverse_check(
-    args: &[String],
-    check: impl FnOnce(Option<i32>, &str) -> Result<(), String>,
-) -> Result<(), String> {
-    let (code, output) = captured(args)?;
-    check(code, &output).inspect_err(|_| eprint!("{output}"))
-}
-
-fn inverse_query() -> Result<(), String> {
-    let selection = selection()?;
-    let v8 = runtime::read_v8(&workspace_root())?;
-    inverse_check(&inverse::v8_args(&selection, &v8), |code, output| {
-        inverse::check_v8(&v8, code, output)
-    })?;
-    println!(
-        "gate: inverse: all {} V8 baseline tests fail",
-        runtime::V8_COUNT
-    );
-    Ok(())
-}
-
 fn runtime_leg(leg: RuntimeLeg) -> bool {
-    let prepared = selection().and_then(|selection| {
-        let v8 = match leg {
-            RuntimeLeg::Query => runtime::read_v8(&workspace_root())?,
-            RuntimeLeg::Workspace | RuntimeLeg::Bench => String::new(),
-        };
-        Ok(runtime::nextest_args(leg, &selection, &v8))
-    });
+    let prepared = selection().map(|selection| runtime::nextest_args(leg, &selection));
     match prepared {
         Ok(args) => {
             let mut cargo = cargo();
@@ -448,7 +401,6 @@ impl Runner for SystemRunner {
             Action::WireContract => crate::wire_contract::run(),
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
             Action::Runtime(leg) => runtime_leg(*leg),
-            Action::InverseQuery => reported(inverse_query()),
             Action::Doctests => reported(doctests()),
             Action::Coverage => reported(coverage()),
         }
@@ -575,7 +527,6 @@ mod tests {
                 "runtime-workspace",
                 "runtime-bench",
                 "runtime-query",
-                "inverse-query",
                 "doctests",
                 "coverage"
             ]

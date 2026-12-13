@@ -1,0 +1,14 @@
+---
+source: crates/grax-query/tests/phase6b_snap.rs
+assertion_line: 81
+expression: snapshot_view
+---
+[
+    (
+        UnboundCreateNode,
+        Warning,
+        "`CREATE` creates a fresh node here; labels and properties do not match an existing node. Bind the node with `MATCH` to reuse it; `MERGE` takes the `UnsupportedClause` error path.",
+        46,
+        64,
+    ),
+]

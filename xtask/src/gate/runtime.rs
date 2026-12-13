@@ -1,7 +1,5 @@
 //! The runtime legs: ordinary nextest over the workspace, the `graxbench` library and binaries, and
-//! the query leg under the frozen V8 filterset.
-
-use std::path::Path;
+//! the query package's library and test targets.
 
 use super::targets::Selection;
 
@@ -15,24 +13,6 @@ pub const NEXTEST: [&str; 7] = [
     "--no-fail-fast",
     "--no-tests=fail",
 ];
-
-/// The frozen V8 baseline, relative to the workspace root.
-pub const V8_FILTERSET: &str = "xtask/v8-baseline.filterset";
-
-/// The number of tests V8 recorded as failing.
-pub const V8_COUNT: usize = 1;
-
-/// Reads the V8 filterset from the tree; a missing or blank file fails.
-pub fn read_v8(root: &Path) -> Result<String, String> {
-    let path = root.join(V8_FILTERSET);
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| format!("cannot read {V8_FILTERSET}: {error}"))?;
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(format!("{V8_FILTERSET} is empty"));
-    }
-    Ok(text.to_owned())
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeLeg {
@@ -57,7 +37,7 @@ pub fn query_targets(args: &mut Vec<String>, selection: &Selection) {
     }
 }
 
-pub fn nextest_args(leg: RuntimeLeg, selection: &Selection, v8: &str) -> Vec<String> {
+pub fn nextest_args(leg: RuntimeLeg, selection: &Selection) -> Vec<String> {
     let mut args = base();
     match leg {
         RuntimeLeg::Workspace => {
@@ -73,11 +53,7 @@ pub fn nextest_args(leg: RuntimeLeg, selection: &Selection, v8: &str) -> Vec<Str
             );
         }
         RuntimeLeg::Bench => extend(&mut args, &["-p", "graxbench", "--lib", "--bins"]),
-        RuntimeLeg::Query => {
-            query_targets(&mut args, selection);
-            args.push("-E".to_owned());
-            args.push(v8.to_owned());
-        }
+        RuntimeLeg::Query => query_targets(&mut args, selection),
     }
     args
 }
@@ -96,7 +72,7 @@ mod tests {
 
     #[test]
     fn the_workspace_leg_runs_every_test_outside_the_two_excluded_packages() {
-        let args = nextest_args(RuntimeLeg::Workspace, &selection(), "unused");
+        let args = nextest_args(RuntimeLeg::Workspace, &selection());
         assert_eq!(
             args,
             HEAD.split(' ')
@@ -114,39 +90,12 @@ mod tests {
     #[test]
     fn the_bench_and_query_legs_select_their_targets() {
         assert_eq!(
-            nextest_args(RuntimeLeg::Bench, &selection(), "unused").join(" "),
+            nextest_args(RuntimeLeg::Bench, &selection()).join(" "),
             format!("{HEAD} -p graxbench --lib --bins")
         );
-        let args = nextest_args(RuntimeLeg::Query, &selection(), "not (x)");
         assert_eq!(
-            args[..args.len() - 1].join(" "),
-            format!("{HEAD} -p grax-query --lib --test phase4_agg --test phase6b_gate -E")
+            nextest_args(RuntimeLeg::Query, &selection()).join(" "),
+            format!("{HEAD} -p grax-query --lib --test phase4_agg --test phase6b_gate")
         );
-        // The filterset is one argument, never split.
-        assert_eq!(args.last().unwrap(), "not (x)");
-    }
-
-    #[test]
-    fn a_missing_or_blank_filterset_fails() {
-        let dir = std::env::temp_dir().join(format!("gate-v8-{}", std::process::id()));
-        let file = dir.join(V8_FILTERSET);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let _ = std::fs::remove_file(&file);
-        assert!(read_v8(&dir).unwrap_err().starts_with("cannot read "));
-        std::fs::write(&file, " \n\t\n").unwrap();
-        assert_eq!(
-            read_v8(&dir).unwrap_err(),
-            format!("{V8_FILTERSET} is empty")
-        );
-        std::fs::write(&file, "not (x)\n").unwrap();
-        assert_eq!(read_v8(&dir).unwrap(), "not (x)");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_real_filterset_names_the_recorded_count() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let v8 = read_v8(root).unwrap();
-        assert_eq!(super::super::inverse::v8_terms(&v8), V8_COUNT);
     }
 }

@@ -1,0 +1,10 @@
+cap.a4.api.negative_contract R20
+cap.a4.capability_matrix R14
+cap.a4.claim_surface.completeness R22
+cap.a4.client_helpers.unwind R21
+cap.a4.plan_shape.unwind_generator R27
+cap.a4.report.provenance_binding R29
+cap.a4.unwind.limits R13
+cap.a4.unwind.subset R12
+cap.a4.write.indexed_update_throughput R15
+cap.a4.write.relationship_create_comparison R16

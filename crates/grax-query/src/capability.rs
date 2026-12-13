@@ -387,45 +387,60 @@ mod tests {
         );
     }
 
+    /// The registry file holds `identity requirement-label` pairs only; this compares it with the
+    /// expected pairs in both directions and fails on any drift.
+    fn reconcile_registry(registry: &str, expected: &[(&str, &str)]) -> Result<(), String> {
+        let mut rows = BTreeMap::new();
+        for line in registry.lines().filter(|line| !line.trim().is_empty()) {
+            let mut fields = line.split_whitespace();
+            let (Some(id), Some(requirement), None) = (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(format!("malformed registry row `{line}`"));
+            };
+            if rows.insert(id, requirement).is_some() {
+                return Err(format!("duplicate registry row for {id}"));
+            }
+        }
+        for (id, requirement) in expected {
+            match rows.get(id) {
+                None => return Err(format!("registry is missing {id}")),
+                Some(found) if found != requirement => {
+                    return Err(format!("registry drift for {id}: {found} != {requirement}"))
+                }
+                Some(_) => {}
+            }
+        }
+        let known = expected.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
+        match rows.keys().find(|id| !known.contains(**id)) {
+            Some(id) => Err(format!("registry has an unexpected row {id}")),
+            None => Ok(()),
+        }
+    }
+
+    const SHIPPED: [(&str, &str); 4] = [
+        (UNWIND_SUBSET_ID, "R12"),
+        (UNWIND_LIMITS_ID, "R13"),
+        (CAPABILITY_MATRIX_ID, "R14"),
+        (UNWIND_PLAN_SHAPE_ID, "R27"),
+    ];
+    const DOWNSTREAM_STATUS_FREE: [(&str, &str); 6] = [
+        (INDEXED_UPDATE_THROUGHPUT_ID, "R15"),
+        (RELATIONSHIP_CREATE_COMPARISON_ID, "R16"),
+        (NEGATIVE_CONTRACT_ID, "R20"),
+        (UNWIND_HELPERS_ID, "R21"),
+        (CLAIM_SURFACE_ID, "R22"),
+        (REPORT_PROVENANCE_ID, "R29"),
+    ];
+
     #[test]
     fn matrix_identities_reconcile_with_the_stage2_status_free_registry() {
-        let registry_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../plan/v1/6b/benchmark-surface-schema.md");
-        let registry = std::fs::read_to_string(&registry_path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", registry_path.display()));
-        let rows = registry
-            .lines()
-            .filter_map(|line| {
-                let mut columns = line.split('|').map(str::trim);
-                columns.next()?;
-                let id = columns.next()?.strip_prefix('`')?.strip_suffix('`')?;
-                let requirement = columns.next()?;
-                id.starts_with("cap.a4.")
-                    .then(|| (id.to_owned(), requirement.to_owned()))
-            })
-            .collect::<BTreeMap<_, _>>();
+        let registry = include_str!("../capability-registry.txt");
+        let expected = SHIPPED
+            .into_iter()
+            .chain(DOWNSTREAM_STATUS_FREE)
+            .collect::<Vec<_>>();
+        reconcile_registry(registry, &expected).unwrap();
 
-        let shipped = [
-            (UNWIND_SUBSET_ID, "R12"),
-            (UNWIND_LIMITS_ID, "R13"),
-            (CAPABILITY_MATRIX_ID, "R14"),
-            (UNWIND_PLAN_SHAPE_ID, "R27"),
-        ];
-        let downstream_status_free = [
-            (INDEXED_UPDATE_THROUGHPUT_ID, "R15"),
-            (RELATIONSHIP_CREATE_COMPARISON_ID, "R16"),
-            (NEGATIVE_CONTRACT_ID, "R20"),
-            (UNWIND_HELPERS_ID, "R21"),
-            (CLAIM_SURFACE_ID, "R22"),
-            (REPORT_PROVENANCE_ID, "R29"),
-        ];
-        for (id, requirement) in shipped.into_iter().chain(downstream_status_free) {
-            assert_eq!(
-                rows.get(id).map(String::as_str),
-                Some(requirement),
-                "Stage-2 registry drift for {id}"
-            );
-        }
         let matrix_ids = production_capability_matrix()
             .expect("valid production matrix")
             .entries()
@@ -434,9 +449,55 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(
             matrix_ids,
-            shipped.into_iter().map(|(id, _)| id).collect(),
+            SHIPPED.into_iter().map(|(id, _)| id).collect(),
             "only the four shipped Stage-2 identities may carry status"
         );
+    }
+
+    #[test]
+    fn registry_reconciliation_fails_on_each_seeded_drift() {
+        let registry = include_str!("../capability-registry.txt");
+        let expected = SHIPPED
+            .into_iter()
+            .chain(DOWNSTREAM_STATUS_FREE)
+            .collect::<Vec<_>>();
+        assert_eq!(reconcile_registry(registry, &expected), Ok(()));
+
+        let without_row = registry
+            .lines()
+            .filter(|line| !line.starts_with(UNWIND_SUBSET_ID))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(reconcile_registry(&without_row, &expected)
+            .unwrap_err()
+            .contains("missing cap.a4.unwind.subset"));
+
+        let extra_row = format!("{registry}cap.a4.unknown R99\n");
+        assert!(reconcile_registry(&extra_row, &expected)
+            .unwrap_err()
+            .contains("unexpected row cap.a4.unknown"));
+
+        let changed_label =
+            registry.replace("cap.a4.unwind.limits R13", "cap.a4.unwind.limits R99");
+        assert!(reconcile_registry(&changed_label, &expected)
+            .unwrap_err()
+            .contains("drift for cap.a4.unwind.limits"));
+
+        let duplicate = format!("{registry}cap.a4.unwind.limits R13\n");
+        assert!(reconcile_registry(&duplicate, &expected)
+            .unwrap_err()
+            .contains("duplicate registry row"));
+
+        let malformed = format!("{registry}cap.a4.only_an_identity\n");
+        assert!(reconcile_registry(&malformed, &expected)
+            .unwrap_err()
+            .contains("malformed"));
+
+        let mut missing_on_the_code_side = expected.clone();
+        missing_on_the_code_side.pop();
+        assert!(reconcile_registry(registry, &missing_on_the_code_side)
+            .unwrap_err()
+            .contains("unexpected row"));
     }
 
     #[test]

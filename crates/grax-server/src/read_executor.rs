@@ -398,8 +398,8 @@ enum Terminal {
 }
 
 /// The Reader registration owner (Phase 5 Slice 20.2 S3f2), mirroring the writer lane's
-/// `WriteRegistration` (`writer.rs`, S3f1) — see
-/// `plan/5/stories/20.2-s3f-registration-lifetime.md` §4.1/§4.4. It is the shared owner-enum shape for
+/// `WriteRegistration` (`writer.rs`, S3f1).
+/// It is the shared owner-enum shape for
 /// BOTH the non-stream dispatch closure and [`AdminRead`]'s travelling result share; S3f3 reuses it
 /// again for the streaming aggregate/handle/batch fan-out. `Held` is the sole production variant;
 /// `UnregisteredHarness` exists only so the pre-existing direct-executor tests below (which
@@ -525,7 +525,7 @@ pub(crate) struct AdminRead<T> {
     /// The Reader registration's travelling share (Phase 5 Slice 20.2 S3f2): cloned from the blocking
     /// task's own share into a SUCCESSFUL result, before terminal construction, so the lifecycle class
     /// entry stays registered until the caller drops this whole `AdminRead` — task completion alone is
-    /// insufficient (§4.4). Held purely for its `Drop` (leading underscore).
+    /// insufficient. Held purely for its `Drop` (leading underscore).
     _registration: ReadRegistration,
 }
 
@@ -590,7 +590,7 @@ impl ActiveServiceGuardCell {
     }
 
     /// The wrapped share's current `Arc` strong count, or `None` once released. Test-only regression
-    /// probe — not a production API and not this story's acceptance oracle (see
+    /// probe — not a production API and not the acceptance oracle for the release behavior (see
     /// `Database::is_serving`/a second `ExecutionService::start` for the real behavioral proof).
     #[cfg(test)]
     pub(crate) fn strong_count(&self) -> Option<usize> {
@@ -665,7 +665,7 @@ impl DatabaseCell {
 /// The live "reads currently executing" (permit-held) counter, paired with a [`Notify`] so a caller
 /// can `.await` a genuine wakeup when the count changes instead of polling with `yield_now()`
 /// (Phase 5 Slice 21c-S18's own diagnostic seam: a scoped, authorized production change confirming
-/// spawn ORDER for that story's concurrency audit).
+/// spawn ORDER for the read-concurrency audit).
 ///
 /// **Hot-path cost (round-6 review finding).** [`ActivePermit`] increments this on EVERY read's permit
 /// acquisition and decrements it on release, so both operations sit on the production read hot path —
@@ -1015,7 +1015,7 @@ impl ServerReadExecutor {
     /// this confirms and does NOT confirm). Also returns when the high-water mark since
     /// [`ServerReadExecutor::reset_active_reads_peak`] reached `target`, so it confirms "N reads held an
     /// execution permit at the same instant at some point since the reset (they may have finished
-    /// already)". Lets a caller (this story's own concurrency audit) confirm that before spawning further
+    /// already)". Lets a caller (the read-concurrency audit) confirm that before spawning further
     /// work, replacing a `yield_now`-polling gate a Codex Architectural review found was not formally
     /// deterministic for spawn ORDER.
     pub(crate) async fn wait_until_active_reads_at_least(&self, target: usize) {
@@ -1244,7 +1244,7 @@ impl ServerReadExecutor {
     /// The one private convergence point (Phase 5 Slice 20.2 S3f3) shared by the registered production
     /// entry and the test-only harness above — never a duplicated admission/spawn/handshake
     /// implementation; they differ only in the [`ReadRegistration`] they carry. Implements the full
-    /// streaming fan-out (§4.5 of `plan/5/stories/20.2-s3f-registration-lifetime.md`): a CLONE of
+    /// streaming fan-out: a CLONE of
     /// `registration` travels into the spawned [`StreamingReadUnwindOwner`] (the common ancestor of the
     /// producer/batch chain), while the value ITSELF becomes the returned [`ServerReadHandle`]'s field
     /// on the success path — so a caller-side early return before that point releases only this
@@ -1396,7 +1396,7 @@ impl ServerReadExecutor {
         let result = match first_event {
             // On `Columns`, the consumer-side admission lease (inflight slot + Query floor + receiver
             // slot share) transfers into the handle — released on terminal consumption OR handle drop.
-            // The ORIGINAL Reader registration share (S3f3, §4.5) transfers here too — the handle keeps
+            // The ORIGINAL Reader registration share (S3f3) transfers here too — the handle keeps
             // it through `finish()`, releasing it only on the handle's own `Drop`.
             Some(ServerReadMessage::Columns(columns)) => Ok(ServerReadHandle {
                 columns,
@@ -1458,10 +1458,10 @@ impl ServerReadExecutor {
     /// (inflight permit + `Query` reservation + `OutputChannel` slot reservation together) — moves into
     /// the `spawn_blocking` closure and releases ONLY when that closure actually finishes, NEVER on a
     /// dropped caller future: the blocking work is uncancellable, so releasing admission early while it
-    /// still ran would under-account the governor (iter-3 plan finding).
+    /// still ran would under-account the governor.
     ///
     /// The dispatch drive runs inside [`std::panic::catch_unwind`] on the `spawn_blocking` thread (the
-    /// read-side §12 convention — this path DOES use `spawn_blocking`, matching the read executor's own
+    /// read-side convention — this path DOES use `spawn_blocking`, matching the read executor's own
     /// thread model), through the shared `grax_query::dispatch` engine against `db.storage()` with the
     /// service's `db.governor()` and the plan-shape-conditional `Caps`
     /// ([`DispatchedStatement::default_caps`](grax_query::DispatchedStatement::default_caps),
@@ -1470,7 +1470,7 @@ impl ServerReadExecutor {
     /// dispatch/execution failure becomes the typed [`ServerReadError::Dispatch`]/
     /// [`ServerReadError::Statement`], a caught panic a sanitized [`ServerReadError::Panicked`]. The
     /// registered queued permit wait observes cancellation. After a successful permit and spawn, the
-    /// dispatch engine still observes neither cancellation nor the deadline (§8), so the spawned suffix
+    /// dispatch engine still observes neither cancellation nor the deadline, so the spawned suffix
     /// installs NO `CancelOnDrop`: a dropped caller future leaves the blocking task running and
     /// releasing admission on its own completion.
     ///
@@ -1483,7 +1483,7 @@ impl ServerReadExecutor {
     /// This is the production, REGISTERED entry (Phase 5 Slice 20.2 S3f2): the caller's
     /// [`WorkRegistration`] is carried through admission/the permit wait, then MOVED into the
     /// `spawn_blocking` closure alongside the rest of the admission bundle, so a dropped caller future
-    /// leaves the still-running uncancellable dispatch registered (§4.3). Reached only via
+    /// leaves the still-running uncancellable dispatch registered. Reached only via
     /// [`crate::ExecutionService::execute_query_controlled`]'s Read-class-with-modifier arm.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_dispatch_read_parsed_registered(
@@ -1595,7 +1595,7 @@ impl ServerReadExecutor {
         // One non-cloneable aggregate (Phase 5 Slice 20.3-Q12 / F-R2, reused unaltered from Q11): Rust's
         // generated field-drop order is the every-exit release authority, with the Reader dispatch
         // registration physically last. Constructed BEFORE the submission-handoff attempt so a sealed
-        // loser also releases through this exact order (see the plan's exit matrix).
+        // loser also releases through this exact order (`DispatchReadUnwindOwner` defines the order).
         let terminal_registration = registration.query_registration();
         let deadline_registration = terminal_registration.clone();
         let reconciliation_registration = terminal_registration.clone();
@@ -1641,7 +1641,7 @@ impl ServerReadExecutor {
 
         // 6. Await the single terminal, BOUNDED by the deadline (Slice 19.2, D7). Unlike the registered
         //    queued permit wait, this post-spawn suffix installs no `CancelOnDrop` (the dispatch engine
-        //    does not observe cancellation — §8); on a deadline timeout the caller gets
+        //    does not observe cancellation); on a deadline timeout the caller gets
         //    `DeadlineExceeded` while the background blocking task keeps its admission until it finishes
         //    on its own (truthfully uncancellable-after-`spawn_blocking`). A sender dropped without
         //    sending is a broken invariant (`Internal`) — the closure always sends.
@@ -1731,7 +1731,7 @@ impl ServerReadExecutor {
     /// This is the production, REGISTERED entry (Phase 5 Slice 20.2 S3f2): the caller's
     /// [`WorkRegistration`] is carried through admission/the permit wait, then MOVED into the blocking
     /// closure as its task share; on success a CLONE travels in the returned [`AdminRead`] (beside
-    /// `_charge`), so task completion alone does not remove the lifecycle class entry (§4.4). Reached
+    /// `_charge`), so task completion alone does not remove the lifecycle class entry. Reached
     /// only via [`crate::ExecutionService::index_job`]/`list_indexes`/`schema`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_admin_read_registered<T, F>(
@@ -1812,7 +1812,7 @@ impl ServerReadExecutor {
         // One non-cloneable aggregate (Phase 5 Slice 20.3-Q14 / F-R2, reused unaltered from Q11/Q12):
         // Rust's generated field-drop order is the every-exit release authority, with the Reader
         // registration physically last. Constructed BEFORE the submission-handoff attempt so a sealed
-        // loser also releases through this exact order (see the plan's exit matrix).
+        // loser also releases through this exact order (`AdminReadUnwindOwner` defines the order).
         let owner = AdminReadUnwindOwner {
             reservation: Some(AdminReservationState::Admission(parts)),
             snapshot: None,
@@ -2182,7 +2182,7 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
 
 /// The one non-cloneable ReadDispatch task owner (Phase 5 Slice 20.3-Q12 / F-R2), reusing exactly the
 /// field-order-is-drop-order mechanism [`StreamingReadUnwindOwner`] locked for the streaming family.
-/// Read-class dispatch is UNCANCELLABLE once submitted (§8 in the module doc): the whole admission
+/// Read-class dispatch is UNCANCELLABLE once submitted: the whole admission
 /// bundle moves into one detached `spawn_blocking` task and releases only when that task actually
 /// finishes, never on a dropped caller future or a post-spawn cancellation/deadline. Rust drops struct
 /// fields in declaration order, so this declaration is the authoritative fallback release order on
@@ -2283,7 +2283,7 @@ fn run_dispatch_read(mut owner: DispatchReadUnwindOwner, #[cfg(test)] hook: Test
         hold.enter();
     }
 
-    // The dispatch drive, isolated by `catch_unwind` (§12, read-side convention). `parsed` is taken
+    // The dispatch drive, isolated by `catch_unwind` (read-side convention). `parsed` is taken
     // exactly once into the caught body (`dispatch_parsed_statement` consumes it); `db`/`src`/`params`/
     // `request_id` are borrowed, matching the exact simultaneous-shared-borrow pattern already proven
     // sound in `run_server_read`. `AssertUnwindSafe` is sound: after the catch we only read owner
@@ -2348,7 +2348,7 @@ fn run_dispatch_read(mut owner: DispatchReadUnwindOwner, #[cfg(test)] hook: Test
     record_dispatch_read_drop_step(&drop_steps, DispatchReadDropStep::BackendCloneDropped);
 
     // Construct/map the terminal — INCLUDING the panic-path `log_query_panic` — while STILL HOLDING the
-    // execution permit (matching Q11's panic-report bound, §4.4 of the story plan): a panic storm plus
+    // execution permit (matching the panic-report bound): a panic storm plus
     // a slow tracing subscriber cannot accumulate blocking-pool work outside the configured execution
     // bound. The admission bundle and task backend are already released above, so nothing but the
     // permit and ordinary task payload is held here.
@@ -2396,7 +2396,7 @@ fn run_dispatch_read(mut owner: DispatchReadUnwindOwner, #[cfg(test)] hook: Test
 
     // Generated field drop now releases remaining task payload/control and then this task's OWN Reader
     // dispatch registration share, which is physically last — a genuine unwind-order guarantee (not
-    // merely a duration one, §5/20.3-F-R2): every other task-owned resource above is gone before this
+    // merely a duration one): every other task-owned resource above is gone before this
     // drop, on every normal return AND on every unexpected unwind past this point.
     drop(owner);
     #[cfg(test)]
@@ -2604,7 +2604,7 @@ where
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             let projection = owner.take_projection();
-            // Disjoint field borrows (Phase 5 Slice 20.3-Q14 gotcha #9): `owner.snapshot` and
+            // Disjoint field borrows (Phase 5 Slice 20.3-Q14): `owner.snapshot` and
             // `owner.reservation` are borrowed directly, never through a whole-owner method, so the
             // simultaneous shared/mutable borrows `F` needs coexist without conflict.
             let value = {
@@ -2642,7 +2642,7 @@ where
                 panic!("grax-server test: injected post-projection admin-read panic");
             }
 
-            // Clone the result registration BEFORE taking the Query reservation (§4.5): `clone` is
+            // Clone the result registration BEFORE taking the Query reservation: `clone` is
             // an infallible `Arc` operation, so no recoverable fallible step remains between partial
             // export and the complete move-only `AdminRead` literal below.
             let result_registration = owner.clone_registration_for_result();
@@ -2674,7 +2674,7 @@ where
     record_admin_read_drop_step(&drop_steps, AdminReadDropStep::BackendCloneDropped);
 
     // Construct/map the terminal — INCLUDING the panic-path sanitized location extraction — while
-    // STILL HOLDING the execution permit (matching Q11/Q12's bound, §5.4 of the story plan):
+    // STILL HOLDING the execution permit (the same execution-permit limit, `max_read_concurrency`, still applies):
     // reservation/snapshot/backend are already released above, so nothing but the permit and ordinary
     // task payload is held here.
     let terminal: Result<AdminRead<T>, ServerReadError> = match drive_result {
@@ -2707,7 +2707,7 @@ where
 
     // Generated field drop now releases remaining projection payload (if `F` was never taken) and then
     // this task's OWN Reader registration share, which is physically last — a genuine unwind-order
-    // guarantee (§5/20.3-F-R2). A successful result's own travelling registration clone (inside
+    // guarantee. A successful result's own travelling registration clone (inside
     // `AdminRead<T>`, already exported above) is independent and may keep the same WorkId registered
     // after this share drops.
     drop(owner);
@@ -2882,7 +2882,7 @@ impl<R: grax_storage::QueryReadProduct> ChunkSink for ChannelChunkSink<'_, R> {
 /// the batch retains its `MemoryOwner::OutputChannel` payload reservation until the caller (a future
 /// transport, Slice 14) serializes and drops it, so accounting is not released early.
 ///
-/// **Registration ownership (Phase 5 Slice 20.2 S3f3, §4.5, D9).** This handle carries the ORIGINAL
+/// **Registration ownership (Phase 5 Slice 20.2 S3f3).** This handle carries the ORIGINAL
 /// Reader registration share the executor future held — NOT a clone — from a successful first-event
 /// handshake through [`ServerReadHandle::finish`] and beyond: unlike `rx`/`terminal`/`lease`, which
 /// `finish` clears on terminal consumption, the registration field is untouched there, so a
@@ -2915,7 +2915,7 @@ pub struct ServerReadHandle {
     /// Set when a `BufferedConsumer` handle observes `Done`: the final claim and retirement are this
     /// handle's to make, through [`ServerReadHandle::finalize_buffered`] or its `Drop`.
     owes_final_claim: bool,
-    /// This handle's Reader registration share (Phase 5 Slice 20.2 S3f3, §4.5): held purely for its
+    /// This handle's Reader registration share (Phase 5 Slice 20.2 S3f3): held purely for its
     /// `Drop`, through `finish()` and beyond. Deliberately NOT cleared by `finish()` — a retained
     /// completed handle stays a live registration owner (D9).
     registration: ReadRegistration,
@@ -3792,7 +3792,7 @@ pub(crate) mod phase5_tests {
         Arc::new(db.try_claim_service(0).expect("claim the serving slot"))
     }
 
-    /// S3r-AC (`plan/5/stories/20.2-s3r-releasebackend-adapter.md` §7.2): `ActiveServiceGuardCell::release`
+    /// `ActiveServiceGuardCell::release`
     /// is intrinsically idempotent, and cloning the cell handle never clones the wrapped guard share —
     /// only one cell exists, releasing through any clone empties it for every other clone too.
     #[test]
@@ -5652,8 +5652,8 @@ pub(crate) mod phase5_tests {
     // ---- 20.3-Q12: DispatchReadUnwindOwner releases in the locked order after a prepared-snapshot
     // panic ------------------------------------------------------------------------------------------
 
-    /// Q12-AC1 (`plan/5/stories/20.3-q12-dispatch-read-unwind-owner.md` §2, the ownership subclaim of
-    /// 20.3-A7): a registered ReadDispatch, cancelled AFTER it has already crossed Q04's real spawn
+    /// A registered ReadDispatch, cancelled AFTER it has already crossed
+    /// the real spawn
     /// boundary and prepared a genuinely live counted snapshot, still ignores that post-spawn
     /// cancellation, and a caught panic while that snapshot is live releases every task-owned resource
     /// in the exact locked order (registration physically last), surfacing to the caller a typed
@@ -5705,7 +5705,7 @@ pub(crate) mod phase5_tests {
         let parsed =
             parse_statement("EXPLAIN MATCH (p:Person) RETURN p.age").expect("parse EXPLAIN");
 
-        // Retain the original dispatch future so §7.3 can await its actual returned `Result` — never a
+        // Retain the original dispatch future so the final assertions can await its actual returned `Result` — never a
         // detached/replaced future.
         let mut dispatch_future = Box::pin(exec.execute_dispatch_read_parsed_registered(
             "EXPLAIN MATCH (p:Person) RETURN p.age".into(),
@@ -5751,7 +5751,7 @@ pub(crate) mod phase5_tests {
 
         // Cancel the exact registered token AFTER spawn: ReadDispatch is uncancellable past this point,
         // so this must neither release the owner nor produce a `Cancelled` terminal. Reassert EVERY
-        // held value from the arrange step (§7.2): the complete owner remains charged, not merely the
+        // held value from the arrange step: the complete owner remains charged, not merely the
         // snapshot/active-count/registration subset.
         token.cancel();
         assert!(
@@ -5842,7 +5842,7 @@ pub(crate) mod phase5_tests {
 
         // Prove the one-shot fault and owner cleanup neither leak nor poison the executor: a fresh
         // registered ReadDispatch on the SAME executor still succeeds and leaves no residual
-        // registration. Clear the one-test-only hold AND step sender (§7.4) before reuse, so the
+        // registration. Clear the one-test-only hold AND step sender before reuse, so the
         // follow-up task's real release trace is never mixed into `steps_rx`.
         exec.hook.dispatch_after_prepare_hold = None;
         exec.hook.panic_after_dispatch_prepare.store(false, SeqCst);
@@ -6694,8 +6694,8 @@ pub(crate) mod phase5_tests {
     // ---- 20.3-Q14: AdminReadUnwindOwner releases in the locked order and preserves the success
     // export ------------------------------------------------------------------------------------------
 
-    /// Q14-AC1 (`plan/5/stories/20.3-q14-admin-unwind-owner.md` §2, the ownership subclaim of 20.3-A7): a
-    /// registered AdminProjection, cancelled AFTER its projection has already converted the whole
+    /// A registered AdminProjection, cancelled AFTER its projection has already
+    /// converted the whole
     /// admission bundle into the surviving `Query` reservation and returned successfully, still ignores
     /// that post-spawn cancellation and, on a caught post-projection (pre-export) panic, unwinds through
     /// the exact eight-step locked release order — releasing inflight/`OutputChannel` immediately at

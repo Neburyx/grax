@@ -242,7 +242,7 @@ fn build_http_graceful(
     build_http_graceful_observed(listener, service, cfg, None)
 }
 
-/// Test-only widening of the shared graceful-run composition (Slice 20.2-S3j story §6.3): after the
+/// Test-only widening of the shared graceful-run composition (Slice 20.2-S3j): after the
 /// S3i `wait_for_stop()` future resolves, optionally notifies `stop_observed` before letting the
 /// shutdown future return to `with_graceful_shutdown`. This causally proves the focused test's
 /// stop-observed ordering without a sleep/timing oracle; it does NOT prove the listening socket has
@@ -329,7 +329,7 @@ pub(crate) async fn spawn_http_listener(
     Ok(HttpListenerJoin(handle))
 }
 
-/// The test-visible form of [`spawn_http_listener`] (Slice 20.2-S3j story §6.1): identical bind-then-
+/// The test-visible form of [`spawn_http_listener`] (Slice 20.2-S3j): identical bind-then-
 /// spawn behavior, but plumbs an optional test-only stop-observed notification into
 /// [`build_http_graceful_observed`] instead of calling the production [`build_http_graceful`] entry.
 /// Never used by [`serve_http`] or [`spawn_http_listener`] themselves. Same eager-subscribe ordering as
@@ -401,7 +401,7 @@ mod phase5_tests {
 
     /// A minimal RAII guard that opens `hold` on drop (including on an unwinding panic), so a failed
     /// assertion between arming the held request and releasing it cannot strand the blocking-pool
-    /// client thread or the spawned listener task (story §6.4 point 15). `CapLatch::open` is
+    /// client thread or the spawned listener task. `CapLatch::open` is
     /// idempotent, so this is harmless even on the clean release path.
     struct OpenOnDrop<'a>(&'a CapLatch);
     impl Drop for OpenOnDrop<'_> {
@@ -434,7 +434,7 @@ mod phase5_tests {
     }
 
     /// The outcome of one refusal-probe attempt in
-    /// `http_listener_graceful_stop_drains_then_joins`'s bounded retry loop (story §6.3 point 11),
+    /// `http_listener_graceful_stop_drains_then_joins`'s bounded retry loop,
     /// named explicitly so a timeout can never be silently folded into a refusal.
     enum ProbeAttempt {
         /// A definitive signal that acceptance is closed: a connect-time refusal/reset, or the
@@ -583,13 +583,13 @@ mod phase5_tests {
         }
     }
 
-    /// S3j-AC1: starting the real HTTP listener via `spawn_http_listener`'s test-visible observed form
+    /// Starting the real HTTP listener via `spawn_http_listener`'s test-visible observed form
     /// registers the S3i stop receiver and returns a separate [`HttpListenerJoin`]. With one real
     /// request admitted and deterministically parked before columns, `signal_stop()` closes new
     /// acceptance while the held request keeps the join incomplete; releasing the request lets it
-    /// complete, and only then does the join resolve with both layers `Ok`. See
-    /// `plan/5/stories/20.2-s3j-http-listener-split.md` §6 for the exact ordering this proves and why the
-    /// bounded retry-until-refused loop (step 11) is the one permitted non-causal exception.
+    /// complete, and only then does the join resolve with both layers `Ok`.
+    /// The bounded retry-until-refused loop is the one permitted non-causal
+    /// exception.
     #[tokio::test(flavor = "current_thread")]
     async fn http_listener_graceful_stop_drains_then_joins() {
         let db = TemporaryDatabase::create("graceful-stop");
@@ -633,7 +633,7 @@ mod phase5_tests {
         .await
         .expect("the listener binds and starts");
 
-        // --- Admit and hold one real HTTP request (story §6.2). ---
+        // --- Admit and hold one real HTTP request. ---
         let request_bytes = post_query_request_bytes();
         let client = tokio::task::spawn_blocking(move || {
             let mut stream =
@@ -652,7 +652,7 @@ mod phase5_tests {
 
         // Wait for the held drive's arrival from the blocking pool, so the current-thread runtime
         // stays free to drive Axum. The arrival — not elapsed time — proves the connection/request is
-        // admitted and parked in-flight (story §6.2 point 7).
+        // admitted and parked in-flight.
         tokio::task::spawn_blocking(move || {
             pre_columns_rx
                 .recv()
@@ -661,7 +661,7 @@ mod phase5_tests {
         .await
         .expect("the blocking-pool arrival wait joins");
 
-        // --- Establish stop observation and closed acceptance (story §6.3). ---
+        // --- Establish stop observation and closed acceptance. ---
         assert_eq!(
             service.listener_control().signal_stop(),
             Ok(SignalStopOutcome::Signalled),
@@ -679,8 +679,8 @@ mod phase5_tests {
             "the join must remain incomplete while the admitted request is held"
         );
 
-        // A small, explicitly bounded retry-until-refused loop of fresh TCP connections (story §6.3
-        // point 11). Axum runs the S3i stop future in a task separate from its accept loop; the loop
+        // A small, explicitly bounded retry-until-refused loop of fresh TCP connections.
+        // Axum runs the S3i stop future in a task separate from its accept loop; the loop
         // drops the listener only when it next re-polls and takes its closed-signal branch, a
         // transition this test cannot directly observe. A probe landing in that unobservable window may
         // still see a valid `200` (OS backlog/scheduler race) even though it is causally after stop
@@ -721,7 +721,7 @@ mod phase5_tests {
         .await
         .expect("the bounded retry-until-refused probe joins");
 
-        // --- Release, complete, and join (story §6.4). ---
+        // --- Release, complete, and join. ---
         pre_columns_hold.open();
 
         let response = client.await.expect("the blocking client task joins");

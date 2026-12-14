@@ -1,4 +1,4 @@
-//! S18-S19: the producers. Each one clears its stale outputs first, runs the policy's exact receipt
+//! The producers. Each one clears its stale outputs first, runs the policy's exact receipt
 //! commands, reads the fresh export, and publishes `target/xtask-coverage/<profile>/artifact.json`
 //! with the raw measurements and the receipts' exit codes. The policies judge the artifact later;
 //! a producer only refuses to publish what is not a measurement (a receipt that did not exit

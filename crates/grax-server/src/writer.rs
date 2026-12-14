@@ -10,8 +10,8 @@
 //! through [`ExecutionService::execute_write`](crate::ExecutionService::execute_write), so they can
 //! never bypass the service lifecycle.
 //!
-//! **Why a dedicated `std::thread`, not `spawn_blocking` (unlike the read executor).** The spec requires
-//! "exactly one dedicated blocking writer thread" (ADR-019/025): a durable commit performs an fsync, so
+//! **Why a dedicated `std::thread`, not `spawn_blocking` (unlike the read executor).** The lane is exactly one dedicated
+//! blocking writer thread (ADR-019/025): a durable commit performs an fsync, so
 //! the lane must NEVER fsync on an async runtime worker, and a single serial lane matches the storage
 //! engine's single-writer discipline. The dedicated thread is spawned once at
 //! [`ExecutionService::start`] and is independent of the caller's tokio blocking pool — the starvation
@@ -161,7 +161,7 @@ pub enum ServerWriteError {
     Control(ErrorCode),
     /// This request's own statement executed cleanly, but the writer lane opportunistically
     /// coalesced it with other independent callers' writes into one physical commit
-    /// (write-coalescing Story 2, `plan/write-coalescing-plan.md`), and that shared commit was
+    /// (write coalescing), and that shared commit was
     /// aborted because of a DIFFERENT member of the same batch — a sibling's own statement failed
     /// after mutating the shared transaction, panicked, or had its cancellation/deadline fire (or
     /// lost a query-level cancellation race) between admission and the shared commit. This
@@ -297,7 +297,7 @@ fn map_gate_error(e: StorageError) -> ServerWriteError {
 }
 
 /// Map a drive/commit-origin [`grax::Error`] (from [`grax::drive_write_autocommit`]) to a typed
-/// terminal, **preserving the timeout/cancel origin** (plan-review v3 §3). A **commit-origin**
+/// terminal, **preserving the timeout/cancel origin**. A **commit-origin**
 /// rejection re-surfaces the storage boundary error nested as `Exec(Storage(..))` and is mapped to the
 /// **flat** `Cancelled`/`DeadlineExceeded`/`WriteLaneBusy`/`Resource` variant; a **drive-origin**
 /// rejection (an operator drive abort, `Exec(Traverse(..))`) is left nested inside
@@ -333,8 +333,8 @@ fn map_drive_error(e: GraxError) -> ServerWriteError {
 /// full `src`/`parsed`/`params`/`cancel`/`deadline`/`respond` set, so `cancel-on-drop` and Q17's
 /// pre-dequeue Q16a queue-control race apply identically to both. Only the POST-dequeue classification
 /// differs (Phase 5 Slice 20.3-Q18): `PlainWrite` still observes `cancel`/`deadline` immediately before
-/// its controlled pipeline, while `Dispatch` — audited to expose no authoritative precommit API (Q16a
-/// §2) — has exactly one post-dequeue boundary, S3a-c Story 9's terminal-control closure immediately
+/// its controlled pipeline, while `Dispatch` — audited to expose no authoritative precommit API
+/// — has exactly one post-dequeue boundary, S3a-c Story 9's terminal-control closure immediately
 /// before engine entry, and once the engine is entered it drains unconditionally and reports its
 /// actual engine result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,11 +344,11 @@ enum WriterJobKind {
     /// [`StatementOutcome::Write`].
     PlainWrite,
     /// Index DDL (`StatementClass::Ddl`) or a `PROFILE`-of-a-write, routed here because its effective
-    /// class runs on the writer lane (ADR-029/§6). Runs the shared `grax_query::dispatch` engine
+    /// class runs on the writer lane (ADR-029). Runs the shared `grax_query::dispatch` engine
     /// (`dispatch_parsed_statement` → `execute_dispatched_statement`), yielding the engine's own
     /// [`StatementOutcome`] directly (a DDL registration `Ddl`, an EXPLAIN/PROFILE `Plan`, or a write
     /// `Write`) — no `result_set_into_write_outcome` conversion. The dispatch call itself does not
-    /// consult `cancel`/`deadline` (§8/§10 — an accepted engine limitation, signed off by the Q16a/Q18
+    /// consult `cancel`/`deadline` (an accepted engine limitation, signed off by the Q16a/Q18
     /// dispatch audit): a dispatch job is cancellable only while genuinely `Queued`, through Q17's queue
     /// control. Winning `Dequeued` (Phase 5 Slice 20.3-Q18) transfers OWNERSHIP to the writer thread; the
     /// uncancellable linearization point is S3a-c Story 9's successful terminal-control closure
@@ -361,8 +361,8 @@ enum WriterJobKind {
 /// One writer job's arbitration phase (Phase 5 Slice 20.3-Q16a central design lock). Encoded as an
 /// explicit six-value byte — never produced via `transmute`/pointer cast/unsafe; every raw byte this
 /// module ever writes is one of these six constants, and [`WriterJobArbitration::decode_phase`] decodes
-/// exhaustively. See `plan/5/stories/20.3-q16a-writer-job-arbitration.md` §4 for the complete locked graph,
-/// actor authorities, and panic contract this type participates in.
+/// exhaustively. An unrecognized byte is unreachable under safe code, since only these six values
+/// are ever stored.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WriterJobPhase {
@@ -374,7 +374,7 @@ enum WriterJobPhase {
     WriterFinished = 5,
 }
 
-/// The exact six legal Q16a arbitration edges (§4.3). Carried only inside a successful
+/// The exact six legal Q16a arbitration edges. Carried only inside a successful
 /// [`WriterJobTransitionWin`] — never constructed independently of a real CAS win.
 // Q17: `QueueControl`/`Dequeue` production-live. Q18: `FinishDequeued` production-live (dispatch
 // drain). Q19: `PrecommitControl`/`CommitEntry`/`FinishCommitted` production-live (plain-write edges).
@@ -396,7 +396,7 @@ enum WriterJobTransition {
     FinishCommitted,
 }
 
-/// The sole authority a successful Q16a arbitration CAS returns (§4.7). Deliberately not
+/// The sole authority a successful Q16a arbitration CAS returns. Deliberately not
 /// `Clone`/`Copy`: only the one actor whose `compare_exchange` actually won may hold it, and it carries
 /// no terminal value, response sender, or `Drop` behavior — [`WriterTerminalPublisher::from_winner`]
 /// (Q16b) consumes it, by value, alongside an already-constructed typed candidate. A losing or
@@ -416,9 +416,9 @@ impl WriterJobTransitionWin {
     }
 }
 
-/// The complete result of one Q16a arbitration attempt (§4.5). `Lost`/`NotApplicable` carry the phase
-/// actually observed, so a losing/denied caller can follow the exact loser table (§4.5) without a
-/// second load.
+/// The complete result of one Q16a arbitration attempt. `Lost` and `NotApplicable` each carry the
+/// phase observed at the failed attempt, so a losing or denied caller can decide what to do next
+/// without a second load of the phase.
 // Staged (Phase 5 Slice 20.3-Q16a/Q17): `Won`/`Lost` are already read by Q17's real
 // `attempt_queue_control_cancel`/`try_into_dequeued` production consumers. `NotApplicable`'s fields are
 // constructed only by the still-unattached kind-gated methods — Q18/Q19 wire those real actors.
@@ -445,8 +445,8 @@ struct WriterJobArbitrationInner {
     phase: AtomicU8,
 }
 
-/// One writer job's arbitration handle — the Q16a central design lock
-/// (`plan/5/stories/20.3-q16a-writer-job-arbitration.md`). Cloning shares the same underlying atomic: it
+/// One writer job's arbitration handle — the Q16a central design lock.
+/// Cloning shares the same underlying atomic: it
 /// creates no second state authority, only a second racing view, which is exactly what lets the real
 /// queue-control cancellation callback (Q17) and the dedicated writer thread compete on the SAME
 /// object. This type and its six named transition methods are the ENTIRE mechanism — no raw
@@ -461,7 +461,7 @@ struct WriterJobArbitration(Arc<WriterJobArbitrationInner>);
 
 impl WriterJobArbitration {
     /// Construct one arbiter for `kind`, initialized to `Queued`. Callers must not expose/arm/clone this
-    /// to a second actor until the real enqueue (`try_send`) has already returned `Ok(())` (§4.1) — a
+    /// to a second actor until the real enqueue (`try_send`) has already returned `Ok(())` — a
     /// rule enforced by Q17's `WriterJobClaim`/`WriterQueueControlArm` production wiring
     /// ([`WriterJobClaim::new_job`] seals the arm as a dormant `Weak` until
     /// [`WriterQueueControlArm::arm_after_enqueue`] runs post-`try_send`), not by this constructor.
@@ -500,7 +500,7 @@ impl WriterJobArbitration {
         }
     }
 
-    /// A non-mutating snapshot of the current phase (§4.6): `Acquire`, never a substitute for a CAS —
+    /// A non-mutating snapshot of the current phase: `Acquire`, never a substitute for a CAS —
     /// no caller may use this followed by an unguarded side effect as a stand-in for winning a
     /// transition.
     // Staged (Phase 5 Slice 20.3-Q16a/Q17): only the still-unattached kind-gated methods below call
@@ -511,7 +511,7 @@ impl WriterJobArbitration {
     }
 
     /// The one shared CAS shape every named edge below hard-codes its own `from`/`to` literals into —
-    /// private and not a caller-visible generic `transition(from, to)` (§4.3): every actual call site in
+    /// private and not a caller-visible generic `transition(from, to)`: every actual call site in
     /// this module still names one fixed edge.
     fn try_cas(&self, from: WriterJobPhase, to: WriterJobPhase) -> Result<(), WriterJobPhase> {
         match self.0.phase.compare_exchange(
@@ -526,7 +526,7 @@ impl WriterJobArbitration {
     }
 
     /// Edge 1: `Queued -> QueueControlWon`. Legal for either job kind, only after the caller's real
-    /// enqueue has already succeeded (§4.1/§4.4).
+    /// enqueue has already succeeded.
     fn try_win_queue_control(&self) -> WriterJobArbitrationAttempt {
         match self.try_cas(WriterJobPhase::Queued, WriterJobPhase::QueueControlWon) {
             Ok(()) => WriterJobArbitrationAttempt::Won(WriterJobTransitionWin(
@@ -537,7 +537,7 @@ impl WriterJobArbitration {
     }
 
     /// Edge 2: `Queued -> Dequeued`. Legal only for the sole dedicated writer thread, immediately after
-    /// a real receive and before any other per-job work (§4.4).
+    /// a real receive and before any other per-job work.
     fn try_win_dequeue(&self) -> WriterJobArbitrationAttempt {
         match self.try_cas(WriterJobPhase::Queued, WriterJobPhase::Dequeued) {
             Ok(()) => WriterJobArbitrationAttempt::Won(WriterJobTransitionWin(
@@ -548,7 +548,7 @@ impl WriterJobArbitration {
     }
 
     /// Edge 3: `Dequeued -> PrecommitControlWon`. `WriterJobKind::Dispatch` is structurally
-    /// `NotApplicable` before any CAS (§2/§4.8) — the signed-off dispatch audit found no authoritative
+    /// `NotApplicable` before any CAS — the signed-off dispatch audit found no authoritative
     /// controlled DDL/write-`PROFILE` precommit API.
     // Phase 5 Slice 20.3-Q19: production-live for the plain-write pre-pipeline cancel/deadline check.
     fn try_win_precommit_control(&self) -> WriterJobArbitrationAttempt {
@@ -570,7 +570,7 @@ impl WriterJobArbitration {
     }
 
     /// Edge 4: `Dequeued -> CommitEntered`. `WriterJobKind::Dispatch` is structurally `NotApplicable`
-    /// before any CAS (§2/§3.3/§4.8) — dispatch has no authoritative commit boundary this graph may use.
+    /// before any CAS — dispatch has no authoritative commit boundary this graph may use.
     // Phase 5 Slice 20.3-Q19: production-live for the commit-entry callback in the plain drive.
     fn try_win_commit_entry(&self) -> WriterJobArbitrationAttempt {
         if self.0.kind != WriterJobKind::PlainWrite {
@@ -588,7 +588,7 @@ impl WriterJobArbitration {
     }
 
     /// Edge 5: `Dequeued -> WriterFinished`. Legal for the sole writer thread with a proven no-commit
-    /// plain result, or any completed dispatch drain (§4.2/§4.8) — both job kinds use this edge, so no
+    /// plain result, or any completed dispatch drain — both job kinds use this edge, so no
     /// kind check gates it.
     // Phase 5 Slice 20.3-Q18: production-live for the dispatch-drain case (`process_job`'s
     // `WriterJobKind::Dispatch` arm). Q19 still wires the plain-write proven-no-commit caller.
@@ -602,7 +602,7 @@ impl WriterJobArbitration {
     }
 
     /// Edge 6: `CommitEntered -> WriterFinished`. `WriterJobKind::Dispatch` is structurally
-    /// `NotApplicable` before any CAS (§4.8): `CommitEntered` itself is unreachable for `Dispatch`
+    /// `NotApplicable` before any CAS: `CommitEntered` itself is unreachable for `Dispatch`
     /// (edge 4 already denies it), so this method locks the same explicit kind gate as
     /// `try_win_precommit_control`/`try_win_commit_entry` rather than relying on that reachability
     /// argument alone.
@@ -626,13 +626,13 @@ impl WriterJobArbitration {
     }
 }
 
-/// The exact typed writer terminal Q16b publishes (Phase 5 Slice 20.3-Q16b,
-/// `plan/5/stories/20.3-q16b-writer-terminal-publisher.md` §4.1): the current writer-lane response
+/// The exact typed writer terminal Q16b publishes:
+/// the current writer-lane response
 /// candidate, named so the publisher never invents a second shape or clones it merely to keep an
 /// internal record.
 type WriterTerminalCandidate = Result<ResolvedStatementOutcome, ServerWriteError>;
 
-/// The stable success/failure classification the publisher records before any response attempt (§4.1).
+/// The stable success/failure classification the publisher records before any response attempt.
 /// The mapping is total: `Ok(_) -> Committed`, `Err(error) -> Failed(error.code())`. No `OutcomeUnknown`
 /// variant exists here or anywhere on the server write surface (ADR-037 reserves that value for the test
 /// client only).
@@ -643,7 +643,7 @@ enum WriterDefinitiveStatus {
 }
 
 /// The one immutable internal terminal record a [`WriterTerminalPublisher`] stores independently of
-/// response delivery (§4.1/§4.5): the exact Q16a terminal-winning edge plus the stable status above. It
+/// response delivery: the exact Q16a terminal-winning edge plus the stable status above. It
 /// deliberately retains no detailed result/error payload, request source, transaction, or backend —
 /// Q22's later correlated event combines this with the job's own `request_id`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -652,9 +652,9 @@ struct WriterDefinitiveTerminal {
     status: WriterDefinitiveStatus,
 }
 
-/// Whether the one nonblocking response attempt actually reached a live receiver (§4.1/§4.4). Delivery
+/// Whether the one nonblocking response attempt actually reached a live receiver. Delivery
 /// metadata only: a dropped receiver never changes, weakens, or reinterprets the recorded
-/// [`WriterDefinitiveTerminal`] (§5.2 — response delivery is not outcome truth).
+/// [`WriterDefinitiveTerminal`] (response delivery is not outcome truth).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WriterResponseDelivery {
     Delivered,
@@ -662,7 +662,7 @@ enum WriterResponseDelivery {
 }
 
 /// The cached, byte-for-byte-identical receipt every concurrent or repeated
-/// [`WriterTerminalPublisher::publish`] caller observes (§4.1/§4.4): the immutable terminal plus this
+/// [`WriterTerminalPublisher::publish`] caller observes: the immutable terminal plus this
 /// one response attempt's delivery outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct WriterTerminalPublication {
@@ -670,7 +670,7 @@ struct WriterTerminalPublication {
     delivery: WriterResponseDelivery,
 }
 
-/// The one sealed candidate/sender pair behind a [`WriterTerminalPublisher`] (§4.2). The two stable,
+/// The one sealed candidate/sender pair behind a [`WriterTerminalPublisher`]. The two stable,
 /// externally observable shapes are `pending_response: Some, publication: None` (sealed, not yet
 /// attempted) and `pending_response: None, publication: Some(_)` (the one response attempt completed).
 /// The only permitted transient — both `None` — exists solely while [`finish_terminal_publication`]
@@ -685,7 +685,7 @@ struct WriterTerminalPublisherState {
     publication: Option<WriterTerminalPublication>,
 }
 
-/// The shared allocation behind every [`WriterTerminalPublisher`] clone (§4.2): one mutex over the one
+/// The shared allocation behind every [`WriterTerminalPublisher`] clone: one mutex over the one
 /// sealed candidate/sender pair. Per-terminal, never global/static, and contains no
 /// queue/dequeue/precommit/commit phase — [`WriterJobArbitration`] remains the sole arbiter; this mutex
 /// only single-flights identical post-win publication calls.
@@ -694,7 +694,7 @@ struct WriterTerminalPublisherInner {
 }
 
 /// The one nonblocking finish helper shared by [`WriterTerminalPublisher::publish`] and the final-inner
-/// `Drop` fallback (§4.4/§4.6). Caller must already hold exclusive access to `state`. Idempotent: a
+/// `Drop` fallback. Caller must already hold exclusive access to `state`. Idempotent: a
 /// second call observes `publication: Some(_)` and returns the cached receipt without touching
 /// `pending_response` again. The only side effect is one nonblocking `oneshot::Sender::send`; no
 /// blocking wait, allocation beyond the returned copy, logging, or callback occurs here.
@@ -719,18 +719,18 @@ fn finish_terminal_publication(
         terminal: state.terminal,
         delivery,
     };
-    // Cache the receipt BEFORE dropping any receiver-rejected candidate (§4.4 step 7 / §12 gotcha 12):
+    // Cache the receipt BEFORE dropping any receiver-rejected candidate:
     // if the candidate's own destructor unexpectedly panics, poison recovery must still observe this
     // already-completed publication rather than losing finalization (a panic here would otherwise
     // leave `pending_response`/`publication` both `None` — an unrecoverable, externally-observable
-    // violation of the §4.2 two-stable-shape invariant).
+    // violation of the two-stable-shape invariant).
     state.publication = Some(publication);
     drop(lost_candidate);
     publication
 }
 
 /// Returned when [`WriterTerminalPublisher::from_winner`] is called with a phase-authority token
-/// (`Dequeue`/`CommitEntry`) rather than a terminal-winning one (§4.3). All three original inputs are
+/// (`Dequeue`/`CommitEntry`) rather than a terminal-winning one. All three original inputs are
 /// returned by value so a wrong-phase call is non-destructive: it neither sends a response, records a
 /// terminal, nor drops caller ownership.
 struct WriterTerminalPublishRejection {
@@ -739,12 +739,12 @@ struct WriterTerminalPublishRejection {
     respond: oneshot::Sender<WriterTerminalCandidate>,
 }
 
-/// The exactly-once writer terminal publisher (Phase 5 Slice 20.3-Q16b central design lock,
-/// `plan/5/stories/20.3-q16b-writer-terminal-publisher.md`). Constructed only from a consumed Q16a
+/// The exactly-once writer terminal publisher.
+/// Constructed only from a consumed Q16a
 /// terminal-winning [`WriterJobTransitionWin`] plus its already-built [`WriterTerminalCandidate`] and the
 /// existing one-shot response sender; single-flights every subsequent concurrent/repeated publication
 /// call so the response sender is consumed at most once and every caller observes the same cached
-/// receipt. It is never a second write arbiter (§5.1): it holds no queue/precommit/commit authority and
+/// receipt. It is never a second write arbiter: it holds no queue/precommit/commit authority and
 /// never chooses between candidates, only ever finishing the one already-sealed candidate. Still
 /// entirely staged: nothing in `grax-server` constructs this yet — Q17 deliberately landed direct
 /// cancellation delivery instead (its queue-control win sends `Cancelled` straight over the existing
@@ -755,7 +755,7 @@ struct WriterTerminalPublishRejection {
 struct WriterTerminalPublisher(Arc<WriterTerminalPublisherInner>);
 
 impl WriterTerminalPublisher {
-    /// The Q16b internal-terminal-publication linearization point (§4.3): consuming a terminal-winning
+    /// The Q16b internal-terminal-publication linearization point: consuming a terminal-winning
     /// token means the token has been used and the immutable terminal is now recorded independently of
     /// delivery. Only `QueueControl`/`PrecommitControl`/`FinishDequeued`/`FinishCommitted` may construct
     /// a publisher; `Dequeue`/`CommitEntry` are phase-authority edges and are rejected without a record
@@ -763,8 +763,8 @@ impl WriterTerminalPublisher {
     ///
     /// The `Err` is boxed (`clippy::result_large_err`): [`WriterTerminalPublishRejection`] carries the
     /// full owned candidate/sender so a wrong-phase call stays non-destructive, which makes it large
-    /// relative to the success handle. Boxing only the rejection changes no ownership/ordering rule in
-    /// §4.3 — ownership still moves once, by value, on either path.
+    /// relative to the success handle. Boxing only the rejection changes no ownership/ordering rule on
+    /// the publication path — ownership still moves once, by value, on either path.
     fn from_winner(
         win: WriterJobTransitionWin,
         candidate: WriterTerminalCandidate,
@@ -801,7 +801,7 @@ impl WriterTerminalPublisher {
     }
 
     /// Perform the one nonblocking response attempt for this sealed candidate, or return the already-
-    /// cached receipt if a concurrent or prior call already completed it (§4.4). Every caller — original
+    /// cached receipt if a concurrent or prior call already completed it. Every caller — original
     /// or duplicate — observes byte-for-byte the same [`WriterTerminalPublication`]; the first caller
     /// does not "win" anything Q16a has not already decided.
     fn publish(&self) -> WriterTerminalPublication {
@@ -810,7 +810,7 @@ impl WriterTerminalPublisher {
     }
 
     /// The immutable internal terminal, present as soon as `from_winner` succeeds — before `publish()`
-    /// or the final-inner `Drop` fallback ever attempts a response (§4.5). A dropped receiver changes
+    /// or the final-inner `Drop` fallback ever attempts a response. A dropped receiver changes
     /// only the cached [`WriterResponseDelivery`]; it never replaces `Committed`/`Failed`, changes the
     /// error code, or produces `OutcomeUnknown`.
     #[allow(dead_code)] // Only used in the Q16b test; no production caller yet (Q22 will add one).
@@ -824,7 +824,7 @@ impl WriterTerminalPublisher {
 }
 
 impl Drop for WriterTerminalPublisherInner {
-    /// The Q16a §6.1 panic-safe last-owner fallback (§4.6): when the final publisher handle is dropped,
+    /// The Q16a panic-safe last-owner fallback: when the final publisher handle is dropped,
     /// finish any still-pending publication through the same shared helper — a no-op if `publish()`
     /// already cached a receipt. Runs on whatever thread drops the last handle; never blocks, logs,
     /// allocates beyond the helper's own return value, or assumes a Tokio context.
@@ -839,11 +839,11 @@ impl Drop for WriterTerminalPublisherInner {
 /// The Writer registration owner (Phase 5 Slice 20.2 S3f1). Held inside [`WriterJobPayload`] (Phase 5
 /// Slice 20.3-Q17: previously a direct `WriteJob` field), this is the one production share that can keep
 /// a registered write's lifecycle entry alive across queue wait, gate wait, drive, commit/fsync, and
-/// terminal construction (§3.3/§4.2 of `plan/5/stories/20.2-s3f-registration-lifetime.md`) — the submitting
+/// terminal construction — the submitting
 /// service future is not that owner, and may be dropped while the job is still queued or draining.
 /// Ownership passes to whichever Q16a frontier winner (queue-control or dequeue) takes the payload via
-/// [`WriterJobClaimInner::take_payload_after_win`]: a queue-control win drops it promptly (§4.4 of
-/// `plan/5/stories/20.3-q17-queued-writer-cancel.md`), never waiting for physical dequeue; a dequeue win
+/// [`WriterJobClaimInner::take_payload_after_win`]: a queue-control win drops it promptly,
+/// never waiting for physical dequeue; a dequeue win
 /// retains it through `process_job`'s existing tail. `Held` is the sole production variant;
 /// `UnregisteredHarness` exists only so the pre-existing direct-lane `WriterLane`/`phase5_gate.rs` tests,
 /// which intentionally bypass `ExecutionService` and mint no real lifecycle registration, keep compiling
@@ -943,15 +943,15 @@ struct WriterJobPayload {
     respond: oneshot::Sender<WriterTerminalCandidate>,
     /// The Writer's lifecycle registration (Phase 5 Slice 20.2 S3f1): moved in at construction and held
     /// until whichever Q16a frontier winner releases it. On a queue-control win, the cancellation
-    /// callback drops this promptly (§4.4), without waiting for physical dequeue. On a dequeue win,
+    /// callback drops this promptly, without waiting for physical dequeue. On a dequeue win,
     /// `process_job` still drops it only at its definitive normal terminal boundary — after terminal
-    /// publication and the existing outcome-tracing tail (§4.2 of `20.2-s3f-registration-lifetime.md`).
+    /// publication and the existing outcome-tracing tail.
     /// This is a DURATION guarantee only: neither path claims ordering against the write
     /// transaction/gate/commit resources on an unwind (that unified ordering is 20.3/F-R2's, Q20).
     registration: WriteRegistration,
 }
 
-/// The per-job claim state (Phase 5 Slice 20.3-Q17, plan §4.1/§4.2): at most one movable payload plus
+/// The per-job claim state (Phase 5 Slice 20.3-Q17): at most one movable payload plus
 /// at most one retained cancellation subscription. `payload: None` means a Q16a frontier winner
 /// (queue-control or dequeue) has already taken it — there is no third state, and this mutex never
 /// itself decides which winner may take it; only a consumed Q16a win token may.
@@ -970,7 +970,7 @@ struct WriterJobClaimInner {
 }
 
 impl WriterJobClaimInner {
-    /// The one token-consuming payload-take seam every Q16a frontier winner uses (§4.4 step 4/§4.5):
+    /// The one token-consuming payload-take seam every Q16a frontier winner uses:
     /// consumes the non-cloneable `win` by value, moves the payload/subscription out under the claim
     /// mutex, releases the mutex, THEN validates both the winning transition and the payload's presence
     /// — so an impossible-invariant panic here can never poison the claim mutex. `win` is otherwise
@@ -1007,20 +1007,20 @@ impl WriterJobClaimInner {
     }
 }
 
-/// The strong, by-value channel shell (Phase 5 Slice 20.3-Q17, plan §4.1): [`WriteJob`] is now exactly
+/// The strong, by-value channel shell (Phase 5 Slice 20.3-Q17): [`WriteJob`] is now exactly
 /// one non-cloneable-from-outside claim handle, so a later physical dequeue can always safely observe a
 /// queue-control win and no-op without the channel element itself changing shape.
 struct WriterJobClaim(Arc<WriterJobClaimInner>);
 
-/// A submitter-local, dormant capability to arm the real queue-control cancellation callback (§4.2/§4.3
-/// of `plan/5/stories/20.3-q17-queued-writer-cancel.md`). Exposes no CAS method and is not itself an armed
+/// A submitter-local, dormant capability to arm the real queue-control cancellation callback.
+/// Exposes no CAS method and is not itself an armed
 /// callback: [`WriterQueueControlArm::arm_after_enqueue`] is the only way to activate it, and only after
 /// the caller's own `try_send` has already returned `Ok(())`. Captures nothing beyond a `Weak` handle
 /// once armed, so it can never create a strong callback/claim cycle.
 struct WriterQueueControlArm(Weak<WriterJobClaimInner>);
 
 impl WriterJobClaim {
-    /// Build a fresh claim for `payload` and its matching dormant arm (§4.2). Caller-local only until a
+    /// Build a fresh claim for `payload` and its matching dormant arm. Caller-local only until a
     /// real `try_send` succeeds: this constructor exposes no strong claim to any other actor, and the
     /// returned [`WriterQueueControlArm`] is inert until [`WriterQueueControlArm::arm_after_enqueue`] is
     /// called on it after that success.
@@ -1039,8 +1039,8 @@ impl WriterJobClaim {
 }
 
 impl WriterQueueControlArm {
-    /// Consume this dormant arm and register the real queue-control cancellation callback on `token`
-    /// (§4.3). Must be called only after the matching `try_send` has already returned `Ok(())` — Q16a's
+    /// Consume this dormant arm and register the real queue-control cancellation callback on `token`.
+    /// Must be called only after the matching `try_send` has already returned `Ok(())` — Q16a's
     /// own post-enqueue exposure rule. The registered closure captures only a `Weak` — no sender,
     /// registration, payload field, database, or strong claim — so it cannot create a callback/claim
     /// cycle, and a normally completed job can always reclaim the whole claim even if the token itself
@@ -1056,7 +1056,7 @@ impl WriterQueueControlArm {
     ///
     /// `CancellationToken::register` invokes an already-cancelled token's callback immediately and
     /// synchronously, before returning, so this call may itself run the queue-control attempt inline on
-    /// the calling thread (Q17's scoped "already cancelled at registration" case — see plan §2.8/§4.7:
+    /// the calling thread (Q17's scoped "already cancelled at registration" case:
     /// only a token cancelled strictly after the service's earlier pre-resource checkpoint and no later
     /// than this call).
     fn arm_after_enqueue(self, token: &CancellationToken) {
@@ -1081,7 +1081,7 @@ impl WriterQueueControlArm {
         // assignment) so any unexpectedly-already-present subscription is displaced out, not dropped in
         // place: a plain `=` would run that displaced handle's destructor — which takes the token
         // registry lock — WHILE this claim mutex is still held, violating the absolute lock-order
-        // contract (§4.3/§4.9) even though normal single-call usage never actually populates one.
+        // contract even though normal single-call usage never actually populates one.
         let (stale, displaced) = {
             let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.payload.is_some() {
@@ -1120,7 +1120,7 @@ fn enqueue_definitive_write_outcome(
     );
 }
 
-/// The real queue-control cancellation callback body (Phase 5 Slice 20.3-Q17, plan §4.4): synchronous,
+/// The real queue-control cancellation callback body (Phase 5 Slice 20.3-Q17): synchronous,
 /// bounded, and panic-isolated by `CancellationToken::register`'s own contract (it must contain no
 /// intentional panic on its ordinary path). Captures only a `Weak` — no sender, registration, payload
 /// field, database, or runtime handle — and performs exactly one Q16a attempt, one short claim-mutex
@@ -1131,14 +1131,14 @@ fn attempt_queue_control_cancel(claim: &Weak<WriterJobClaimInner>) {
     let Some(inner) = claim.upgrade() else {
         return; // the whole claim is already gone: fully resolved and dropped by its real winner.
     };
-    // Build the complete candidate BEFORE the Q16a attempt (§4.4 step 2 / Q16a's own pre-CAS candidate
+    // Build the complete candidate BEFORE the Q16a attempt (Q16a's own pre-CAS candidate
     // rule), preserving cancel-first precedence regardless of which side wins.
     let candidate: WriterTerminalCandidate = Err(ServerWriteError::Cancelled);
     match inner.arbitration.try_win_queue_control() {
         WriterJobArbitrationAttempt::Won(win) => {
             let (payload, subscription, win) =
                 inner.take_payload_after_win(win, WriterJobTransition::QueueControl);
-            // Drop the subscription outside the claim mutex (§4.3): its own destructor takes the
+            // Drop the subscription outside the claim mutex: its own destructor takes the
             // token's registry lock, which must never nest inside this claim's mutex.
             drop(subscription);
             // Build the Q16b-owning aggregate (Q20) and seal the one real terminal — no direct send.
@@ -1190,7 +1190,7 @@ impl WriteJob {
         self.0 .0.arbitration.kind()
     }
 
-    /// The writer thread's own real Q16a LOGICAL dequeue attempt (§4.5): must be called before
+    /// The writer thread's own real Q16a LOGICAL dequeue attempt: must be called before
     /// `ActiveWriteGuard`, hooks, or any queue-wait/pipeline work for this job. Note this is the
     /// LOGICAL dequeue (the Q16a phase transition) — a job's PHYSICAL removal from the channel (a
     /// `recv`/`try_recv` returning it) may have happened earlier, in a prior iteration's opportunistic
@@ -1210,7 +1210,7 @@ impl WriteJob {
                 // Phase-only token: the `Dequeue` edge has no Q16b terminal capability; drop it.
                 let _ = win;
                 // Retire any retained subscription BEFORE `process_job` runs, outside the claim mutex
-                // (§5.5): a normally-dequeued job must not carry a dangling queue-stage callback through
+                // so a normally-dequeued job does not carry a dangling queue-stage callback through
                 // gate/drive/commit.
                 drop(subscription);
                 Some(DequeuedWriteJob { claim, payload })
@@ -1218,7 +1218,7 @@ impl WriteJob {
             WriterJobArbitrationAttempt::Lost { observed } => {
                 // One receiver calls dequeue exactly once per physical shell. Any loss other than the
                 // real queue-control winner is a wiring invariant violation, not a case to retry or
-                // process without authority (plan §4.5).
+                // process without authority.
                 assert_eq!(
                     observed,
                     WriterJobPhase::QueueControlWon,
@@ -1434,7 +1434,7 @@ impl WriterLane {
     /// The production, registered single-lane write entry (Phase 5 Slice 20.2 S3f1): parse + classify
     /// BEFORE the queue, then hand the caller-supplied [`WorkRegistration`] into the registered parsed
     /// continuation, which moves it into the queued [`WriteJob`] — the job, not this future, is the
-    /// registration's owner from here on (§4.2). Reached only via
+    /// registration's owner from here on. Reached only via
     /// [`crate::ExecutionService::execute_write`].
     pub(crate) async fn execute_write_registered(
         &self,
@@ -1785,7 +1785,7 @@ impl WriterLane {
                 return Err(ServerWriteError::Internal)
             }
         }
-        // `arm` is intentionally still dormant/unarmed on every path above (Q16a §4.1/§4.4, Q02 handoff
+        // `arm` is intentionally still dormant/unarmed on every path above (Q16a, Q02 handoff
         // sealing): no queue-control callback may exist before a real `try_send` has actually returned
         // `Ok(())`, and on `Full`/`Disconnected`/a closed lane it is simply dropped here — a harmless
         // no-op, since it holds only a `Weak`.
@@ -1795,8 +1795,8 @@ impl WriterLane {
         let mut guard = CancelOnDrop::new(cancel, disconnect_query);
 
         // Register the real queue-control cancellation callback on the SAME token this guard now owns,
-        // synchronously and with no intervening `.await`/yield since step 4 (Phase 5 Slice 20.3-Q17,
-        // plan §4.2): a token cancelled strictly after the service's earlier pre-resource checkpoint and
+        // synchronously and with no intervening `.await`/yield since step 4 (Phase 5 Slice 20.3-Q17):
+        // a token cancelled strictly after the service's earlier pre-resource checkpoint and
         // no later than this call fires `register`'s own immediate-fire branch inline, right here.
         arm.arm_after_enqueue(guard.token());
 
@@ -1914,7 +1914,7 @@ impl Drop for WriterLaneInner {
 /// the separate `active` counter `Arc` — so a real join of this thread's `JoinHandle` can always safely
 /// run from another thread (Phase 5 Slice 20.2 S3p).
 ///
-/// `write_batch_cap` (write-coalescing Story 2/3, `plan/write-coalescing-plan.md` §4/§5.5): the
+/// `write_batch_cap` (write coalescing): the
 /// `ServerConfig::max_write_batch_size` this lane was built with, validated non-zero. `1` reproduces
 /// Story 1's own provable no-op (the drain loop's own condition, `jobs.len() < cap`, is false before
 /// its body ever runs, so `try_recv` is never even called) — used only by tests that need to pin the
@@ -1966,7 +1966,7 @@ fn writer_loop(
         // Story 2: a real batch (`>= 2`) goes through `process_batch`'s shared-commit orchestration;
         // a batch of exactly 1 (the low/no-load case, `write_batch_cap == 1`, and always for a
         // `Dispatch` job) still calls the existing, completely unmodified `process_job` — zero
-        // behavioral risk for the non-coalesced path (`plan/write-coalescing-plan.md` §5.5).
+        // behavioral risk for the non-coalesced path.
         if batch.len() >= 2 {
             process_batch(
                 &db,
@@ -1998,8 +1998,8 @@ fn writer_loop(
 /// Opportunistically extend `first` (already dequeued — the Q16a win is one-way, so it MUST be run;
 /// there is no path that defers or "un-dequeues" it) into a coalescible batch, purely non-blocking:
 /// `Receiver::try_recv` on an empty channel returns immediately (`Err(Empty)`), so this can never add
-/// wait time ahead of `first` — see `plan/write-coalescing-plan.md` §3.2's "opportunistic bounded
-/// drain" policy. Only `WriterJobKind::PlainWrite` jobs are coalescible (`process_batch`, Story 2,
+/// wait time ahead of `first` (the drain is opportunistic and bounded).
+/// Only `WriterJobKind::PlainWrite` jobs are coalescible (`process_batch`, Story 2,
 /// requires the controlled auto-commit pipeline uniformly across the batch); a job pulled mid-drain
 /// has its kind peeked via `WriteJob::kind` BEFORE any dequeue attempt, so a non-coalescible one is
 /// handed back still-`Queued` as the lookahead carry, never dequeued-then-stranded.
@@ -2113,7 +2113,7 @@ fn process_job(
             } else {
                 // Run the complete controlled pipeline inside catch_unwind. The owner's `write` slot
                 // holds the transaction between begin and take-for-drive so any caught panic leaves
-                // it under the aggregate (Q20 §3.5); `release_write` after the catch aborts/releases
+                // it under the aggregate; `release_write` after the catch aborts/releases
                 // it before terminal arbitration or publication.
                 // `AssertUnwindSafe` is sound: db/owner fields are borrowed in one of: (a) the catch
                 // body where the WriteTxn's own Drop handles rollback, (b) the outer tail that only
@@ -2224,7 +2224,7 @@ fn process_job(
                         ));
                     }
                 }
-                // Select the finish edge from actual token ownership — never from a phase load (Q19 §3.5).
+                // Select the finish edge from actual token ownership — never from a phase load.
                 match commit_entry_win {
                     None => {
                         // Storage's entry callback did not run: commit was not entered. Win edge 5.
@@ -2387,8 +2387,8 @@ fn process_job(
     #[cfg(test)]
     hook.before_tail();
 
-    // Step 3: single tail, exact order on every path (Q20/F-R2 §3.8, Q22):
-    //   1. active release   — BEFORE publish ("terminal implies idle", BINDING #3)
+    // The single tail, in exact order on every path (Q20/F-R2, Q22):
+    //   1. active release   — BEFORE publish ("terminal implies idle")
     //   2. publish terminal — oneshot response attempt (or cached receipt if already done)
     //   3. outcome trace    — sanitized definitive event (Q22: one shared seam for both paths)
     //   4. owner drop       — registration is its last production field
@@ -2468,7 +2468,7 @@ fn finish_batch_member_committed(
 /// Run `jobs.len() >= 2` already-dequeued `PlainWrite` jobs through ONE shared physical commit
 /// (write-coalescing Story 2). `process_job` remains the sole path for a batch of exactly 1 — this
 /// function is never called with fewer than 2 jobs (`writer_loop` routes a batch of 1 to
-/// `process_job` unchanged, per `plan/write-coalescing-plan.md` §5.5's story split).
+/// `process_job` unchanged).
 ///
 /// **Phase 1** (this function's own loop, below): run each member's statement, in arrival order,
 /// against ONE shared, uncommitted `grax_storage::WriteTxn`, classifying each outcome via
@@ -2483,8 +2483,8 @@ fn finish_batch_member_committed(
 ///
 /// **Phase 2** (`write.commit_with_fallible_entry`, called once, only if Phase 1 found zero
 /// poisoning failures): a read-only cancel/deadline scan, then `query.close_control()` for every
-/// survivor BEFORE any Q16a edge-4 CAS is attempted — the corrected design from this Story's design
-/// review (round 1 `REVISE`, round 2 `APPROVE`): closing every survivor's query-level terminal
+/// survivor BEFORE any Q16a edge-4 CAS is attempted — the design this function follows:
+/// closing every survivor's query-level terminal
 /// control authority before contending for commit-entry is what prevents a cancellation cause from
 /// winning after this callback's own read-only scan reported clean but before the physical commit
 /// (`crate::query_registry::QueryTerminalAuthority::close_control`, wired identically to the solo
@@ -2492,11 +2492,11 @@ fn finish_batch_member_committed(
 /// failed `close_control()` aborts the WHOLE batch (every survivor resolves via edge 5, `BatchAborted`
 /// for every one except the specific member whose own token/deadline/control caused the abort) —
 /// per-member exclusion at this late stage is impossible: every survivor has ALREADY executed its
-/// statement into the shared, uncommitted transaction, so there is no legal Q16a recovery edge for
-/// "un-admit one member after others may already be contending for commit entry" (design review
-/// round 1 finding #1). Only once every survivor's `close_control()` succeeds does the callback
+/// statement into the shared, uncommitted transaction, so there is no legal Q16a recovery edge that
+/// takes one member back out of the batch once the others may be contending for commit entry.
+/// Only once every survivor's `close_control()` succeeds does the callback
 /// perform ALL of the batch's edge-4 CASes, storing each won token into a pre-allocated slot via an
-/// infallible move — per the review's hard mechanical invariant, no fallible operation of any kind
+/// infallible move — a hard mechanical invariant: no fallible operation of any kind
 /// (allocation, candidate construction, logging, a hook, an assertion, an `Err` path) may follow the
 /// FIRST edge-4 win.
 fn process_batch(
@@ -2536,17 +2536,17 @@ fn process_batch(
 
     // The shared physical commit this whole batch contends for. Deliberately the UNCONTROLLED
     // convenience path (`begin_write`, not `begin_write_controlled`): there is no single governing
-    // cancel/deadline for a multi-member batch (`plan/write-coalescing-plan.md` §5.3) -- per-member
+    // cancel/deadline for a multi-member batch -- per-member
     // timing is handled entirely by Phase 1's admission-time check (mirrored below) and Phase 2's
     // late recheck, never by `WriteTxn`'s own single-context pre-commit check.
     //
-    // Wrapped in its own `catch_unwind` (code review round 1, finding 1): `process_job`'s solo path
+    // Wrapped in its own `catch_unwind`: `process_job`'s solo path
     // contains a panic from its own `begin_write_controlled` call the same way (`writer.rs:2122`);
     // nothing here has touched the shared transaction yet, so every member is equally, symmetrically
     // affected by a panic at this point -- mirroring the uniform `Control(code)` treatment its `Err`
     // sibling already gets, just with `Panicked` in place of a mapped storage error.
     let write = match catch_unwind(AssertUnwindSafe(|| {
-        // Code review round 1, finding 3: install BEFORE the storage call this closure catches,
+        // Install BEFORE the storage call this closure catches,
         // mirroring the solo path's own placement (`writer.rs:2122`) -- `catch_unwind` only runs
         // after the process's prior panic hook, so an unguarded panic here would invoke that prior
         // hook (potentially leaking the raw payload) instead of being sanitized, with its location
@@ -2609,14 +2609,14 @@ fn process_batch(
     let mut resolved = vec![false; owners.len()];
     // Population (a) survivors' own successful result, staged here (not on `WriterUnwindOwner`
     // itself -- that struct's exact field layout/drop order is shared with the solo `process_job`
-    // path and deliberately untouched by this Story). `None` until Phase 1 succeeds for that index.
+    // path and deliberately left unchanged). `None` until Phase 1 succeeds for that index.
     let mut staged: Vec<Option<ResolvedStatementOutcome>> =
         (0..owners.len()).map(|_| None).collect();
     let mut survivors: Vec<usize> = Vec::with_capacity(owners.len());
     let mut poisoned_at: Option<usize> = None;
     for i in 0..owners.len() {
         // Cancel-first/deadline-second admission check (mirrors `process_job`'s own pre-pipeline
-        // check), exactly as the plan's §5.3 specified: a member whose control already fired never
+        // check), exactly as `process_job` does: a member whose control already fired never
         // touches the shared transaction at all, so excluding it here is always free and correct --
         // there is nothing to unwind, and it does not affect any sibling.
         if owners[i].cancel.is_cancelled() {
@@ -2689,7 +2689,7 @@ fn process_batch(
             }
             Ok(Err(server_err)) => {
                 let after = write.mutation_progress();
-                // Code review round 1, finding 3: a zero mutation-progress delta is NOT sufficient
+                // A zero mutation-progress delta is NOT sufficient
                 // proof of "safe to isolate" -- `charge`'s `WriteTooLarge` path poisons the shared
                 // txn WITHOUT moving `mutation_count`/`byte_count` at all. Checking `is_poisoned()`
                 // directly closes that gap; see that accessor's own doc for the exact mechanism.
@@ -2754,7 +2754,7 @@ fn process_batch(
         return;
     }
 
-    // Code review round 1, finding 4: every member finished in Phase 1 (all population b, none
+    // Every member finished in Phase 1 (all population b, none
     // reaching population a) -- there is no shared work left to commit. Roll back and go straight to
     // the tail; calling `commit_with_fallible_entry` with zero survivors would still perform a real,
     // unowned physical commit (metadata/`commit_seq` only, but a genuine `w.commit()` all the same)
@@ -2792,24 +2792,24 @@ fn process_batch(
         .iter()
         .map(|_| std::cell::RefCell::new(None))
         .collect();
-    // Code review round 1, finding 2: both scans below run over EVERY survivor unconditionally (no
+    // Both scans below run over EVERY survivor unconditionally (no
     // early break/return) and collect the FULL set of culprits, not just the first. The original
     // short-circuited version could leave a second stale survivor mis-resolved as `BatchAborted`
     // instead of its own `Cancelled`/`DeadlineExceeded`, and -- more seriously -- could leave later
     // survivors' `close_control()` never called at all, letting a cancellation cause win for one of
     // them after this callback returns but before its own edge-5 terminal is sealed (the exact race
-    // Story 2's design review exists to close). `close_control()` is one-way/absorbing
+    // this scan-then-close ordering exists to close). `close_control()` is one-way/absorbing
     // (`query_registry.rs:375-386`), so calling it on an already-stale survivor too is harmless.
     let stale: std::cell::RefCell<Vec<(usize, bool)>> = std::cell::RefCell::new(Vec::new());
     let control_failed: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
-    // Code review round 3: distinguishes "panic before the edge-4 loop ever ran" (every slot
+    // Distinguishes "panic before the edge-4 loop ever ran" (every slot
     // legitimately empty -- edge 5 is fine) from "panic partway through it" (some slots won, some
     // not -- see the panic-catch branch below for why that specific state must never be resolved
     // via Q16a at all). Set to `true` as the very first action of the loop's first iteration,
     // before that iteration's own CAS attempt.
     let entered_edge4_loop = std::cell::Cell::new(false);
     let commit_seq_result = catch_unwind(AssertUnwindSafe(|| {
-        // Code review round 1, finding 3: same reasoning as the `begin_write()` catch above --
+        // Same reasoning as the `begin_write()` catch above --
         // install before the storage call this closure catches, mirroring the solo path.
         let _panic_guard = crate::panic_hook::ExecutionUnitPanicGuard::new();
         write.commit_with_fallible_entry(|| {
@@ -2844,7 +2844,7 @@ fn process_batch(
             }
 
             // Step 3: every survivor's control is now permanently closed and no other live actor can
-            // win a cancellation for any of them (design review round 2, finding #3) -- every edge-4
+            // win a cancellation for any of them -- every edge-4
             // CAS from here on is guaranteed to win. No fallible operation may follow the FIRST one.
             for (slot, &idx) in entry_slots.iter().zip(survivors.iter()) {
                 entered_edge4_loop.set(true);
@@ -2870,7 +2870,7 @@ fn process_batch(
 
     match commit_seq_result {
         Err(payload) => {
-            // Code review round 1, finding 1 (round 3 correction): a panic must not strand a
+            // A panic must not strand a
             // survivor -- but "not stranding" a genuinely illegal Q16a state does NOT mean
             // resolving it through Q16a anyway. `entry_slots` is captured by reference (never
             // moved into the unwound closure's own stack), so it is safely inspectable here
@@ -2882,15 +2882,15 @@ fn process_batch(
                 // Some slots are `Some` (won edge 4 -- Q16a `CommitEntered`, a REAL arbitration
                 // state transition, not just local bookkeeping) while others are `None`. The
                 // edge-4 loop's own body is infallible once every survivor's `close_control()` has
-                // succeeded (design review round 2, finding 3): its only two outcomes are "store
+                // succeeded: its only two outcomes are "store
                 // the win" or `unreachable!()`. A panic THIS specific step never returns from
                 // therefore means an `unreachable!()` already fired -- Q16a's own invariant is
                 // already violated. The earlier-won survivors are genuinely `CommitEntered` with NO
                 // legal further edge: edge 6 requires a definitive past-precommit RESULT (Q16a
-                // §4.3/§5.2), and none was ever attempted here -- the callback never returned
+                // arbitration), and none was ever attempted here -- the callback never returned
                 // `Ok(())`, so `commit_with_fallible_entry` never reached `self.inner.take()`
                 // (`grax-storage/src/db.rs`); calling this "best-effort edge 6" was itself the
-                // stranded-state trap the design review exists to forbid (code review round 3).
+                // stranded-state trap this handling exists to forbid.
                 // There is no legal resolution to attempt for ANYONE in this batch -- propagate the
                 // REAL caught payload (not a synthetic one) so this thread panics for real. Once
                 // `catch_unwind` has returned, the thread is no longer unwinding, so this is a
@@ -2914,8 +2914,8 @@ fn process_batch(
             // `close_control()` loop, or before the loop's first iteration), so no survivor has
             // touched Q16a past `Dequeued` yet; every one finishes through edge 5. (b) every slot
             // populated -- the panic happened in `commit_with_fallible_entry`'s own post-callback
-            // work (real `w.commit()`, dict publish, effects, wake -- Q16a §4.2 / Q19 §3.5's
-            // documented "`CommitEntered` may still encounter a panic"), which only runs after the
+            // work (real `w.commit()`, dict publish, effects, wake -- a panic after `CommitEntered`
+            // is still possible there), which only runs after the
             // callback above already returned `Ok(())`, meaning the edge-4 loop already completed
             // for EVERY survivor; every one finishes through edge 6 with `Panicked`.
             let panic_location = crate::panic_hook::take_stashed_location();
@@ -2968,7 +2968,7 @@ fn process_batch(
         Ok(Err(_)) if entry_slots.iter().all(|s| s.borrow().is_none()) => {
             // The callback itself aborted (one or more stale tokens/deadlines, and/or one or more
             // failed `close_control`s) -- every culprit resolves with its own real cause; every
-            // other survivor resolves with `BatchAborted`. Generalized to N culprits (finding 2):
+            // other survivor resolves with `BatchAborted`. Generalized to N culprits:
             // stale takes precedence over a close-control failure if a survivor is (rarely) both.
             let stale = stale.into_inner();
             let control_failed = control_failed.into_inner();
@@ -3002,7 +3002,7 @@ fn process_batch(
             // Every survivor won edge 4 (their slots are populated), but the PHYSICAL commit itself
             // failed afterward. Every survivor must still finish via edge 6, with the same
             // classification as its own candidate -- N parallel instances of today's single-job case,
-            // never a strand (design review round 2, non-blocking caution).
+            // never a strand.
             assert!(
                 entry_slots.iter().all(|s| s.borrow().is_some()),
                 "process_batch invariant: a non-abort Err after Phase 2 must still have every slot \
@@ -3031,7 +3031,7 @@ fn process_batch(
 
 /// The shared per-batch tail: after every member has been sealed (either path above), release each
 /// owner's active-count share, retire its registration, publish its terminal, and trace its
-/// definitive outcome -- exactly `process_job`'s own single-job tail (Q20/F-R2 §3.8, Q22), looped
+/// definitive outcome -- exactly `process_job`'s own single-job tail (Q20/F-R2, Q22), looped
 /// over every member instead of run once. Each owner's OWN `Drop` (registration last) still runs
 /// when this function's `owners` binding goes out of scope, in per-owner field-declaration order,
 /// unchanged from the solo path.
@@ -3127,8 +3127,8 @@ impl Drop for CancelOnDrop {
 
 // ---- Q20: aggregate F-R2 unwind owner (Phase 5 Slice 20.3-Q20) ----------------------------------
 
-/// The aggregate F-R2 owner for every accepted writer job (Phase 5 Slice 20.3-Q20,
-/// `plan/5/stories/20.3-q20-writer-unwind-owner.md`). Field declaration order is the every-exit
+/// The aggregate F-R2 owner for every accepted writer job.
+/// Field declaration order is the every-exit
 /// release authority: Rust's generated drop glue drops fields in declaration order, so any return
 /// or unwind that skips the normal tail still settles write transaction/gate, active count, Q16b
 /// publisher/response/outcome, claim/payload, and lifecycle registration in exactly this order,
@@ -3284,7 +3284,7 @@ impl<'db> WriterUnwindOwner<'db> {
         expected_transition: WriterJobTransition,
     ) {
         let query_outcome = writer_terminal_outcome(&candidate);
-        // Stage before any assertion that can unwind (plan §12 gotcha 3).
+        // Stage before any assertion that can unwind.
         self.terminal_win = Some(win);
         self.terminal_candidate = Some(candidate);
         let win_ref = self.terminal_win.as_ref().expect("just staged");
@@ -3414,9 +3414,9 @@ pub(crate) struct WriterHook {
     /// When set, the writer thread panics OUTSIDE catch_unwind (after publisher is sealed),
     /// forcing the aggregate's generated field-drop order to run.
     pub(crate) panic_before_tail: Arc<std::sync::atomic::AtomicBool>,
-    /// Latch cloned into `after_write_drop_probe` of each dequeued owner (Q20 §8.1).
+    /// Latch cloned into `after_write_drop_probe` of each dequeued owner (Q20).
     pub(crate) after_write_drop_latch: Option<Arc<Latch>>,
-    /// Latch cloned into `after_publisher_drop_probe` of each dequeued owner (Q20 §8.1).
+    /// Latch cloned into `after_publisher_drop_probe` of each dequeued owner (Q20).
     pub(crate) after_publisher_drop_latch: Option<Arc<Latch>>,
     /// If set, `process_batch` (write-coalescing Story 2) writes every Phase-1 survivor's own
     /// `QueryHandle` here, THEN parks at `pre_phase2_latch` -- immediately before Phase 2's shared
@@ -3424,7 +3424,7 @@ pub(crate) struct WriterHook {
     /// deterministic access to real, registered query handles at the exact moment needed to inject
     /// multiple external causes (`ExecutionService::claim_query_cause_for_test`/`cancel_query`)
     /// before the stale-token scan or the `close_control` loop ever runs, so it can construct
-    /// multiple-culprit scenarios (code review round 1, finding 2) without racing real wall-clock
+    /// multiple-culprit scenarios without racing real wall-clock
     /// timing. `None` unless a survivor has a real (non-`UnregisteredHarness`) registration.
     pub(crate) pre_phase2_handles: Option<Arc<Mutex<Vec<crate::query_registry::QueryHandle>>>>,
     /// Blocks `process_batch` immediately after populating `pre_phase2_handles`, before Phase 2
@@ -3740,19 +3740,19 @@ mod phase5_tests {
         a
     }
 
-    /// Q16a-AC1 (`plan/5/stories/20.3-q16a-writer-job-arbitration.md` §7, the arbitration subclaim of
-    /// 20.3-A5): the locked six-state/six-edge graph is exhaustive (every legal prefix reaches its exact
-    /// state; every other state/method combination loses or is denied without mutation), and every
+    /// The locked six-state/six-edge graph is exhaustive: every legal prefix reaches its exact
+    /// state, and every other state/method combination loses or is denied without mutation.
+    /// Beyond that, every
     /// contested frontier (queued race, the three-way dequeued frontier, duplicate commit-finish, and
     /// duplicate dispatch drain-finish) yields exactly one non-cloneable win token with the observed
     /// final phase matching that one winner. Q16b separately proves/publishes exactly one terminal from
-    /// the winning tokens this test observes and closes A5's remaining subclaim.
+    /// the winning tokens this test observes (the publisher tests below cover that half).
     #[test]
     fn writer_job_arbitration_enforces_locked_graph_and_single_winners() {
         // ---- 1. Static/thread-safety shape -----------------------------------------------------
         assert_arbiter_handle_traits::<WriterJobArbitration>();
         assert_win_token_traits::<WriterJobTransitionWin>();
-        // `WriterJobTransitionWin`'s declaration derives neither `Clone` nor `Copy` (§4.7) — confirmed
+        // `WriterJobTransitionWin`'s declaration derives neither `Clone` nor `Copy` — confirmed
         // by source review, not an unstable negative-trait check.
 
         // ---- 2. Exact legal-prefix transition table --------------------------------------------
@@ -4250,7 +4250,7 @@ mod phase5_tests {
     }
 
     /// One real `Ok(_)` typed success candidate — an actual `ResolvedStatementOutcome`, not an error
-    /// variant relabeled as success (§8 step 2).
+    /// variant relabeled as success.
     fn success_candidate(governor: &grax_core::MemoryGovernor) -> WriterTerminalCandidate {
         Ok(ResolvedStatementOutcome {
             outcome: StatementOutcome::Write {
@@ -4261,7 +4261,7 @@ mod phase5_tests {
         })
     }
 
-    // `ResolvedStatementOutcome` (`resolver.rs`, out of this story's path allowlist) does not derive
+    // `ResolvedStatementOutcome` (`resolver.rs`) does not derive
     // `Debug`, so every fallback arm below is spelled out instead of formatting the received value.
     fn assert_success_candidate_delivered(
         received: Result<WriterTerminalCandidate, oneshot::error::TryRecvError>,
@@ -4285,11 +4285,11 @@ mod phase5_tests {
         }
     }
 
-    /// The complete Q16b duplicate-publication proof (`plan/5/stories/20.3-q16b-writer-terminal-publisher.md`
-    /// §8): the exhaustive terminal-token filter (including a real `Ok(_)`/`Committed` row), phase-token
+    /// The complete Q16b duplicate-publication proof:
+    /// the exhaustive terminal-token filter (including a real `Ok(_)`/`Committed` row), phase-token
     /// rejection, a genuine Q16a completion race composed with the publisher's own single-flight race,
     /// response-loss independence, the final-inner `Drop` fallback, and fresh-object reuse — all without
-    /// ever fabricating a second winning token (§3.1/§3.2).
+    /// ever fabricating a second winning token.
     #[test]
     fn writer_terminal_publisher_singleflights_duplicate_completion() {
         // ---- 1. Static shape --------------------------------------------------------------------
@@ -4374,7 +4374,7 @@ mod phase5_tests {
             assert!(matches!(rx.try_recv(), Ok(Err(ServerWriteError::Internal))));
         }
 
-        // FinishCommitted: an error candidate — commit entry does not guarantee commit success (§12.8).
+        // FinishCommitted: an error candidate — commit entry does not guarantee commit success.
         {
             let arbiter = reach_commit_entered();
             let win = expect_won(arbiter.try_finish_committed());
@@ -4432,7 +4432,7 @@ mod phase5_tests {
                 Ok(Err(ServerWriteError::Cancelled))
             ));
 
-            // §8 step 3 continuation: the rejected `from_winner` call never touched the Q16a atomic,
+            // Follow-up check: the rejected `from_winner` call never touched the Q16a atomic,
             // so this SAME arbiter (now legally `Dequeued`) must still construct a publisher normally
             // through its next legal edge, using a fresh terminal candidate — never a fabricated token.
             let finish_win = expect_won(arbiter.try_finish_dequeued());
@@ -4479,7 +4479,7 @@ mod phase5_tests {
             let _ = rejection.respond.send(rejection.candidate);
             assert!(matches!(rx.try_recv(), Ok(Err(ServerWriteError::Internal))));
 
-            // §8 step 3 continuation: advance this SAME arbiter (now legally `CommitEntered`) through
+            // Follow-up check: advance this SAME arbiter (now legally `CommitEntered`) through
             // its next legal edge with a fresh terminal candidate, proving the rejection above left the
             // Q16a atomic completely untouched.
             let finish_win = expect_won(arbiter.try_finish_committed());
@@ -4504,9 +4504,9 @@ mod phase5_tests {
             ));
         }
 
-        // ---- 4./5. Real duplicate-completion race, composed with the publisher's own race --------
+        // ---- 4. Real duplicate-completion race, composed with the publisher's own race --------
         /// Which contender won one race round — tracked so the final receiver check can assert the
-        /// EXACT winner-specific candidate was delivered, not merely "some error" (§8 step 4).
+        /// EXACT winner-specific candidate was delivered, not merely "some error".
         #[derive(Clone, Copy)]
         enum RaceWinner {
             Precommit,
@@ -4517,9 +4517,9 @@ mod phase5_tests {
         const CLONES: usize = 4;
         for _ in 0..ROUNDS {
             let arbiter = reach_dequeued(WriterJobKind::PlainWrite);
-            // Both contenders build their own complete candidate BEFORE racing (§6.1: "construct the
-            // complete typed candidate before attempting the applicable terminal-winning CAS") — never
-            // conjured after the fact from knowledge of who won.
+            // Both contenders build their own complete candidate BEFORE racing: each candidate is fixed
+            // before the terminal-winning CAS is attempted — never conjured after the fact from
+            // knowledge of who won.
             let precommit_candidate: WriterTerminalCandidate = Err(ServerWriteError::Cancelled);
             let finish_candidate: WriterTerminalCandidate = Err(ServerWriteError::Internal);
             let race_barrier = std::sync::Barrier::new(2);
@@ -4649,7 +4649,7 @@ mod phase5_tests {
             );
         }
 
-        // ---- 6. Response-loss independence -------------------------------------------------------
+        // ---- 5. Response-loss independence -------------------------------------------------------
         {
             let arbiter = fresh(WriterJobKind::Dispatch);
             let win = expect_won(arbiter.try_win_queue_control());
@@ -4700,7 +4700,7 @@ mod phase5_tests {
             );
         }
 
-        // ---- 7. Last-handle fallback --------------------------------------------------------------
+        // ---- 6. Last-handle fallback --------------------------------------------------------------
         {
             let arbiter = reach_commit_entered();
             let win = expect_won(arbiter.try_finish_committed());
@@ -4721,7 +4721,7 @@ mod phase5_tests {
             );
         }
 
-        // ---- 8. Fresh-object reuse: no global/static publication state ---------------------------
+        // ---- 7. Fresh-object reuse: no global/static publication state ---------------------------
         {
             let arbiter = fresh(WriterJobKind::Dispatch);
             let win = expect_won(arbiter.try_win_queue_control());

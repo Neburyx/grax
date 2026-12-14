@@ -81,7 +81,7 @@ fn totals(artifact: &Artifact) -> Result<Totals, String> {
     .map_err(|error| format!("invalid measurements: {error}"))
 }
 
-/// How a failing policy check counts at the M5 gate (division §7): a `Miss` is a completed
+/// How a failing policy check counts at the M5 gate: a `Miss` is a completed
 /// measurement below a floor or budget, recorded for the owner; a `Defect` is anything else, and
 /// red. Every check is evaluated, not only the first one the ladder reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

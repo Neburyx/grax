@@ -5,7 +5,7 @@
 //! `default_shutdown_coordinator` from, the HTTP/gRPC listeners observe for graceful stop, and
 //! `crate::runtime_bridge::shutdown_and_join` drives as the real, live caller of shutdown.
 //!
-//! The primitives and the invariants they enforce (see `plan/5/phase-5-slice-20-sub-slices.md`):
+//! The primitives and the invariants they enforce:
 //!
 //! * [`Lifecycle`] — one shared, cheaply cloneable, **monotonic** state (D4) behind a single mutex,
 //!   plus a **race-free admission/work-registration fence** (D5) whose registration follows the actual
@@ -15,10 +15,10 @@
 //!   owns the fixed nine-step D7 order, records each barrier strictly *after* its operation completes
 //!   (D10), contains action failures and panics so every later release step is still attempted,
 //!   retains the *first* failure, and publishes a terminal `Stopped`/`Failed` **only after** all nine
-//!   barrier attempts have completed (§5.9). Concurrent callers join the one operation and all receive
+//!   barrier attempts have completed. Concurrent callers join the one operation and all receive
 //!   the identical terminal result.
 //!
-//! Boundaries (§5): no `unsafe` (the crate is `#![forbid(unsafe_code)]`); no Tokio/Tonic/Axum edge and
+//! Boundaries: no `unsafe` (the crate is `#![forbid(unsafe_code)]`); no Tokio/Tonic/Axum edge and
 //! no async runtime (`std` + `grax_core` only); `grax-wire` is untouched; the one dependency edge is
 //! one-way (`grax-server::lifecycle → grax_core + std`). This module adds no write arbiter — its state
 //! mutex is admission/coordination only, never write ordering.
@@ -551,8 +551,8 @@ impl Lifecycle {
     /// A locked snapshot count of registry entries currently classed `class` (Phase 5 Slice 20.2 S3f1).
     /// Locks `LifecycleData` once and counts `work.values()` whose stored class equals the argument; it
     /// returns a snapshot only — no wait, notify, mutation, token clone, or id/registration exposure.
-    /// The sole test-only lifetime oracle for the S3f writer/reader focused proofs
-    /// (`plan/5/stories/20.2-s3f-registration-lifetime.md` §6.1); S3n4/S3o6 own the real drain waits.
+    /// The sole test-only lifetime oracle for the S3f writer/reader focused proofs.
+    /// The real drain waits are proven by the shutdown tests in `service.rs`.
     #[cfg(test)]
     pub(crate) fn registered_work_count(&self, class: WorkClass) -> usize {
         class_count(&lock_state(&self.inner), class)
@@ -1024,7 +1024,7 @@ impl ShutdownCoordinator {
             }
         }
 
-        // Terminal publication (§5.9): only now, after all nine barrier attempts, is a terminal state
+        // Terminal publication: only now, after all nine barrier attempts, is a terminal state
         // published. The barrier trace is complete by construction (the leader recorded all nine).
         let (is_stopping, registry_empty) = {
             let data = lock_state(&self.inner.lifecycle.inner);
@@ -1174,7 +1174,7 @@ impl ShutdownCoordinator {
     }
 
     /// Construct a coordinator with the S2 admission-race test hook installed (Phase 5 Slice
-    /// 20.2-S3h, §3.3): the one narrow, purpose-named entry point `service::tests` uses to reuse the
+    /// 20.2-S3h): the one narrow, purpose-named entry point `service::tests` uses to reuse the
     /// EXACT `registration_locked`/`closure_locked` gates and `TestEvent` stream
     /// `admission_fence_linearizes_registration_against_draining` already proves against
     /// `Lifecycle::register_work`/`ShutdownCoordinator::publish_draining` — this time wired into a
@@ -1315,22 +1315,22 @@ const _: fn() = || {
 };
 
 // ---------------------------------------------------------------------------
-// Deterministic test-only boundary hooks (D10); absent from production builds
+// Deterministic test-only boundary hooks; absent from production builds
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 #[derive(Clone)]
 struct TestHook {
-    // Deviation from the plan's literal `mpsc::Sender<TestEvent>` field: an `mpsc::Sender` is `Send`
-    // but `!Sync`, which would make `Lifecycle`/`ShutdownCoordinator` un-`Send` across threads and
-    // break the threaded unit tests below (and the `_assert_thread_safety` proof). Wrapping the sender
-    // in `Arc<Mutex<_>>` makes the hook `Send + Sync + Clone` with no change to observable behavior.
+    // The one shared event sender, held behind `Arc<Mutex<_>>`. Cloning the hook clones the `Arc`,
+    // not the sender: every clone, on whichever thread it runs, sends its events through this same
+    // mutex-protected sender, so all events arrive on one stream in the order the sends take the
+    // lock.
     events: Arc<Mutex<std::sync::mpsc::Sender<TestEvent>>>,
     registration_locked: Option<Arc<TestGate>>,
     closure_locked: Option<Arc<TestGate>>,
 }
 
-// Phase 5 Slice 20.2-S3h (§3.3): `pub(crate)` so `service::tests` can distinguish
+// Phase 5 Slice 20.2-S3h: `pub(crate)` so `service::tests` can distinguish
 // `RegistrationLockAttempted` from `ClosureLockAttempted` on the shared event stream produced by
 // `ShutdownCoordinator::new_with_admission_test_hook` below. `TestHook` itself, `publish_draining`,
 // the lifecycle mutex/data, and all state mutation stay private — only this event vocabulary and
@@ -1379,10 +1379,10 @@ pub(crate) enum TestEvent {
 /// production lock. It runs no callback/user code — arrival is a bounded bool/condvar update — so it is
 /// the direct proof of the lock's behavior, never a way to smuggle arbitrary code under the lock.
 ///
-/// Phase 5 Slice 20.2-S3h (§3.3): the struct and its `new`/`enter`/`wait_until_arrived`/`open` are
+/// Phase 5 Slice 20.2-S3h: the struct and its `new`/`enter`/`wait_until_arrived`/`open` are
 /// `pub(crate)` so `service::tests` can reuse the EXACT gates `register_work`/`publish_draining`
 /// already park on (via `ShutdownCoordinator::new_with_admission_test_hook`'s `registration_locked`/
-/// `closure_locked`), and — per that story's §3.3 — so a service test can ALSO park a step-2
+/// `closure_locked`), and so a service test can ALSO park a step-2
 /// `CloseAdmission` action after core `Draining` publication and before step 3, entirely outside the
 /// lifecycle mutex. `open` is idempotent (repeat calls just re-set an already-`true` bool and
 /// notify), so it doubles as a panic-safe cleanup primitive.
@@ -1735,7 +1735,7 @@ mod phase5_tests {
 
     // Phase 5 Slice 20.3-Q02 -------------------------------------------------
 
-    /// Q02-AC1 (`plan/5/stories/20.3-q02-handoff-core.md` §3): using the real
+    /// Using the real
     /// `register_work_with_handoff`, `begin_submission`, and `publish_draining` operations on
     /// concurrent threads, a pending handoff (A) that activates before sealing prevents `Draining`
     /// publication until its `SubmissionGuard` drops (including through a caught caller unwind), while
@@ -2326,9 +2326,9 @@ mod phase5_tests {
         }
     }
 
-    // 8.9 (Phase 5 Slice 20.2-S3n4, S3n4-AC2) ------------------------------
+    // 8.9 (Phase 5 Slice 20.2-S3n4) ------------------------------
 
-    /// S3n4-AC2: with no writer registration, `wait_for_class_drained(Writer)` returns synchronously —
+    /// With no writer registration, `wait_for_class_drained(Writer)` returns synchronously —
     /// no sleep, no arbitrary maximum-duration assertion. A nonempty registry would park this call
     /// forever with no other thread ever able to wake it, so simply returning is the whole proof.
     #[test]
@@ -2337,9 +2337,9 @@ mod phase5_tests {
         lifecycle.wait_for_class_drained(WorkClass::Writer);
     }
 
-    // 8.10 (Phase 5 Slice 20.2-S3n4, S3n4-AC3) -----------------------------
+    // 8.10 (Phase 5 Slice 20.2-S3n4) -----------------------------
 
-    /// S3n4-AC3: the class predicate is exact and the final-drop wake is exact. A writer waiter stays
+    /// The class predicate is exact and the final-drop wake is exact. A writer waiter stays
     /// parked across an unrelated reader drop AND a non-final writer clone drop, and wakes only once
     /// the last writer share drops. Ordering is anchored entirely by the production
     /// `TestEvent::ClassWaitParked` emission (itself emitted under the same state lock immediately

@@ -327,7 +327,7 @@ mod phase5_tests {
     }
 
     /// The shared health `ServiceState → WireServiceState` projection maps every native state to its
-    /// distinct expected wire state (S3l-AC1 five-row table), including the two distinct terminal
+    /// distinct expected wire state (five-row table), including the two distinct terminal
     /// states `Stopped`/`Failed`.
     #[test]
     fn health_projection_maps_every_state() {

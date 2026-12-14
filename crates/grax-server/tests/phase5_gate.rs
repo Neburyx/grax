@@ -3340,8 +3340,8 @@ mod phase5_gate {
     /// A read-class modifier (`EXPLAIN` of a read) executes on the READ executor even though Slice 14d
     /// folds its completed plan into `QueryOutcome::Write`. The access line's `lane` must therefore come
     /// from the service's classification, never be inferred from the `QueryOutcome` variant — otherwise
-    /// this request would be mislabeled `lane="write"`. Asserts `lane == "read"` (Phase 5 Slice 16a,
-    /// plan-review follow-up).
+    /// this request would be mislabeled `lane="write"`.
+    /// Asserts `lane == "read"` (Phase 5 Slice 16a).
     #[tokio::test]
     async fn access_log_lane_is_read_for_read_modifier() {
         const MARKER: &str = "MarkerLabelLaneRead16a";
@@ -5047,14 +5047,14 @@ mod phase5_gate {
         );
     }
 
-    /// 19.1-A4: all 39 core `ErrorCode` variants have the settled independent gRPC mapping, with the
+    /// All 39 core `ErrorCode` variants have the settled independent gRPC mapping, with the
     /// semantic distinctions preserved.
     #[test]
     fn grpc_error_mapping_is_exhaustive_and_distinguishes_semantics() {
         assert_grpc_error_mapping_independent();
     }
 
-    /// The canonical alias (plan §6.3): runs BOTH the independent HTTP expectation helper AND the
+    /// The canonical alias: runs BOTH the independent HTTP expectation helper AND the
     /// independent gRPC expectation helper. Neither expectation is derived from the other.
     #[test]
     fn error_mapping() {
@@ -5666,7 +5666,7 @@ mod phase5_gate {
         );
     }
 
-    /// 19.1-A5: the adapter-built `tonic::Status` is sanitized, lossless, versioned, and correlated. This
+    /// The adapter-built `tonic::Status` is sanitized, lossless, versioned, and correlated. This
     /// decodes the real `Status` produced by `status_for` and asserts: the gRPC code matches the
     /// independent mapping; the message is EXACTLY `ErrorCode::public_message()`; the details decode to
     /// an `ErrorDetail` carrying the lossless `WireErrorCode`, the wire `format_version`, and a partial
@@ -6054,7 +6054,7 @@ mod phase5_gate {
         }
     }
 
-    /// 19.2-A1/A2/A9: a `Run` read streams one Header, MANY bounded `Rows` messages, and one Terminal
+    /// A `Run` read streams one Header, MANY bounded `Rows` messages, and one Terminal
     /// carrying the returned-row count — decoded to the exact ORDERED logical row/column sequence, never
     /// raw bytes. 2,049 rows cross >= 3 ENGINE batches (over the 1,024-row engine cap), AND a small
     /// `max_response_message_bytes` further splits each engine batch into several protobuf `Rows` messages,
@@ -6139,7 +6139,7 @@ mod phase5_gate {
         drop(svc);
     }
 
-    /// 19.2-A3/A4: HTTP JSON and gRPC protobuf decode INDEPENDENTLY into identical logical representations
+    /// HTTP JSON and gRPC protobuf decode INDEPENDENTLY into identical logical representations
     /// — tabular values (including node/edge entities) AND EXPLAIN/PROFILE plan documents. Both transports
     /// wrap the SAME `ExecutionService`, so any difference is a pure encoding/decoding divergence.
     #[tokio::test]
@@ -6301,7 +6301,7 @@ mod phase5_gate {
         drop(svc);
     }
 
-    /// 19.2-A5: `CREATE INDEX` driven through gRPC `Run` produces the SAME decoded DDL job/index/generation/
+    /// `CREATE INDEX` driven through gRPC `Run` produces the SAME decoded DDL job/index/generation/
     /// state as HTTP `POST /query` on an equivalent fresh database, and the same durable catalog + job
     /// record — proving DDL has no path except `Run` and matches HTTP logically and durably.
     #[tokio::test]
@@ -6587,7 +6587,7 @@ mod phase5_gate {
     // the loopback-default listener, and the resolved-feature/no-start policy gates.
     // ================================================================================================
 
-    /// 19.3-A1/A2: HTTP and gRPC adapters hold POINTER-IDENTICAL clones of the ONE started
+    /// HTTP and gRPC adapters hold POINTER-IDENTICAL clones of the ONE started
     /// `ExecutionService`, and that service, both adapters, and the database all observe the SAME
     /// `MemoryGovernor` — a single shared budget, not a transport-local one. An intentionally-held real
     /// governor reservation is observed IDENTICALLY through BOTH live Health surfaces. Finally the EXACT
@@ -6698,7 +6698,7 @@ mod phase5_gate {
         drop(service);
     }
 
-    /// 19.3-A3: `Schema` returns exactly the governed native schema lists in stable ascending
+    /// `Schema` returns exactly the governed native schema lists in stable ascending
     /// dictionary-id order, and passes INDEPENDENTLY of Run/Health (no other RPC is called here). The
     /// seed interns `Person`; `name` then `age`; `KNOWS` — so the lists are exactly those, in that order.
     #[tokio::test]
@@ -6752,7 +6752,7 @@ mod phase5_gate {
         drop(svc);
     }
 
-    /// 19.3-A4: `Health` returns the shared live state/counters/identities and passes INDEPENDENTLY of
+    /// `Health` returns the shared live state/counters/identities and passes INDEPENDENTLY of
     /// Run/Schema. On a fresh idle service: state Running, zero counters, and the service's own scheduler
     /// id / config fingerprint.
     #[tokio::test]
@@ -6815,7 +6815,7 @@ mod phase5_gate {
         drop(svc);
     }
 
-    /// 19.3-A5: every malformed/truncated/oversize gRPC request is a sanitized non-OK Status, produces no
+    /// Every malformed/truncated/oversize gRPC request is a sanitized non-OK Status, produces no
     /// mutation, correlates with an `x-request-id`, and does NOT poison the service — a valid Health
     /// request on the SAME service immediately afterward succeeds. A SENTINEL embedded in the malformed
     /// bytes appears NOWHERE in any Status message/details/metadata or captured `grax_server::access` log.
@@ -11259,7 +11259,7 @@ mod phase5_gate {
 
         // A third, separately scoped fixture: a real gRPC listener's stop receiver is genuinely
         // dropped (tonic keeps its graceful-shutdown signal inline, unlike axum, which detaches it onto
-        // a separate task -- see the S4k1 story plan for the verified mechanism), so the production
+        // a separate task), so the production
         // StopListeners action observes zero live receivers and the public shutdown report is Failed.
         {
             let failed_path = tmp_path("lifecycle-shutdown-listener-stop-failure");
@@ -11336,7 +11336,7 @@ mod phase5_gate {
 
     // ---- 20.3-S8.2: maintenance quiescence proof -----------------------------------------------
 
-    /// S8.2-AC1 (A8, acquired-segment half): `ExecutionService::shutdown()` slot-5 (`StopScheduler`)
+    /// The acquired-segment half: `ExecutionService::shutdown()` slot-5 (`StopScheduler`)
     /// runs `begin_shutdown()`+`join()` while a scheduler segment is currently acquired (holding the
     /// write gate, actively running). That segment commits exactly once (segment gate proves it is
     /// in flight), no continuation starts, and the shutdown report shows `Stopped` with
@@ -11436,7 +11436,7 @@ mod phase5_gate {
 
     // ---- 20.3-X11: cross-surface full-stack proof --------------------------------------------------
 
-    /// X11-AC1 (A11): embedded, HTTP, and gRPC decode to the same logical outcomes/values/plans and
+    /// Embedded, HTTP, and gRPC decode to the same logical outcomes/values/plans and
     /// independently expected error codes while sharing pointer-identical service/governor/backend.
     #[tokio::test]
     async fn cross_surface_embedded_http_grpc_full_stack() {

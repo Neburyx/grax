@@ -1,6 +1,6 @@
-//! S20-S21: `cargo xtask coverage-produce`. It takes no arguments. It refuses a dirty tree, runs the
+//! `cargo xtask coverage-produce`. It takes no arguments. It refuses a dirty tree, runs the
 //! A5 leg then the A6 leg, and refuses to publish if `HEAD` or the tracked status moved during the
-//! legs. Then it prints the `coverage-qualify` report and one gate class per profile (division §7):
+//! legs. Then it prints the `coverage-qualify` report and one gate class per profile:
 //! `pass`, `recorded miss` or `red`. The class evaluates every policy check and, for A5, the diff
 //! receipt's retained streams; the ladder text is unchanged.
 
@@ -91,7 +91,7 @@ impl Repo for SystemRepo {
     }
 }
 
-/// The gate class of one profile (division §7).
+/// The gate class of one profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Class {
     Pass,
@@ -162,7 +162,7 @@ fn diff_streams_consistent(root: &Path, exit_code: i32) -> Result<(), String> {
     }
 }
 
-/// Division §7: anything but a current artifact judged by its policy is red; any defect is red;
+/// Anything but a current artifact judged by its policy is red; any defect is red;
 /// A5's retained streams must agree with its diff receipt; a failure made only of misses is a
 /// recorded miss; no failing check is a pass.
 pub fn classify(root: &Path, profile: &Profile, report: &ProfileReport) -> Classification {

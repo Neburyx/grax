@@ -14,7 +14,7 @@ use std::fmt;
 use super::evidence::EvidenceSubject;
 
 /// The only baseline name the producer publishes durable evidence under. Accepting only it is a
-/// reconstruction (M6 division §3): no historical rule text survives.
+/// reconstruction: no historical rule text survives.
 pub const BASELINE_NAME: &str = "p5";
 
 /// The only `--on-miss` policy.

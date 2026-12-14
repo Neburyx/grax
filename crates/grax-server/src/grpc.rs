@@ -430,8 +430,8 @@ fn committed_row_batch() -> proto::RowBatch {
     proto::wire_body_to_terminal_row_batch(&WireResponseBody::Committed)
 }
 
-/// Enforce the per-message byte cap on a fully-built `RowBatch` before it is yielded (Phase 5 Slice
-/// 19.2, decision D9/19.2-A9). EVERY emitted message — the read `Header` and `Terminal` included, not
+/// Enforce the per-message byte cap on a fully-built `RowBatch` before it is yielded.
+/// EVERY emitted message — the read `Header` and `Terminal` included, not
 /// just `Rows`/terminal — is measured; an over-cap message is a correlated `ResponseBufferOverflow`
 /// Status instead of an oversized frame on the wire.
 fn cap_or_overflow(
@@ -1081,7 +1081,7 @@ impl ReadState {
             match self.phase {
                 ReadPhase::Header => {
                     self.phase = ReadPhase::Rows;
-                    // The Header is capped like every other message (D9/19.2-A9): a long column alias
+                    // The Header is capped like every other message: a long column alias
                     // over the effective cap is a ResponseBufferOverflow Status, never an oversized frame.
                     return match cap_or_overflow(
                         header_row_batch(&self.columns),
@@ -1221,7 +1221,7 @@ impl ReadState {
                 }
                 ReadPhase::Complete => {
                     self.phase = ReadPhase::Done;
-                    // The Terminal is capped like every other message (D9/19.2-A9).
+                    // The Terminal is capped like every other message.
                     return match cap_or_overflow(
                         complete_row_batch(
                             self.rows_returned,
@@ -1528,7 +1528,7 @@ impl GrpcAdapter {
             property_keys: view.property_keys.clone(),
         };
         let response = proto::wire_schema_to_proto(&wire);
-        // Cap the unary response against the response-message cap (D9/19.2-A9).
+        // Cap the unary response against the response-message cap.
         if proto::message_encoded_len(&response) > self.config.max_response_message_bytes {
             return Err(ErrorCode::ResponseBufferOverflow);
         }
@@ -1568,7 +1568,7 @@ impl GrpcAdapter {
         if proto::message_encoded_len(&response) > MAX_HEALTH_RESPONSE_ENCODED_BYTES {
             return Err(ErrorCode::ResponseBufferOverflow);
         }
-        // Cap the unary response against the response-message cap (D9/19.2-A9).
+        // Cap the unary response against the response-message cap.
         if proto::message_encoded_len(&response) > self.config.max_response_message_bytes {
             return Err(ErrorCode::ResponseBufferOverflow);
         }
@@ -2656,7 +2656,7 @@ mod phase5_tests {
         }
     }
 
-    /// 19.2-A9: the per-message cap fires for the read `Header` AND `Terminal` shapes (the `Terminal`
+    /// The per-message cap fires for the read `Header` AND `Terminal` shapes (the `Terminal`
     /// path is otherwise structurally unreachable via a real read — a `Terminal` is always smaller than
     /// the `Header`/`Rows` that precede it — so this directly exercises `cap_or_overflow`, the exact
     /// check `ReadState::poll` runs for both). The overflow is a correlated, sanitized
@@ -2699,9 +2699,9 @@ mod phase5_tests {
     }
 
     // ==============================================================================================
-    // Phase 5 Slice 20.2-S3k — the cross-transport A8 test: one service, two real listeners, one
-    // stop signal, two definitive acceptance closures, two drained clients, two successful joins.
-    // See `plan/5/stories/20.2-s3k-grpc-listener-split.md` §6 for the exact ordering this proves.
+    // Phase 5 Slice 20.2-S3k — the cross-transport A8 test: one service, two real listeners,
+    // one stop signal, two definitive acceptance closures, two drained clients, two successful
+    // joins.
     // ==============================================================================================
 
     use std::io::{Read, Write};
@@ -2941,7 +2941,7 @@ mod phase5_tests {
     }
 
     /// Append one HPACK literal string (RFC 7541 §5.2), NEVER Huffman-coded — the length prefix's
-    /// high (Huffman) bit is always 0, matching the plan's "minimal non-Huffman" test encoder.
+    /// high (Huffman) bit is always 0.
     fn hpack_literal_string(out: &mut Vec<u8>, s: &str) {
         hpack_integer(out, 0x00, 7, s.len());
         out.extend_from_slice(s.as_bytes());
@@ -2967,7 +2967,7 @@ mod phase5_tests {
         hpack_literal_string(out, value);
     }
 
-    /// The fixed, minimal HPACK header block for one gRPC `Run` request (story §6.2 point 8): the
+    /// The fixed, minimal HPACK header block for one gRPC `Run` request: the
     /// required pseudo-headers (`:method: POST`, `:scheme: http`, `:path: /grax.v1.Grax/Run`,
     /// `:authority`) plus `content-type: application/grpc` and `te: trailers`. `:method`/`:scheme` are
     /// full static-table matches (indexed); the rest are non-Huffman literals (indexed or new name).
@@ -3469,7 +3469,7 @@ mod phase5_tests {
     /// first-frame SETTINGS (RFC 7540 §3.5) — mirrors
     /// `tests/phase5_gate.rs::grpc_listener_runs_on_current_thread`'s proven single-frame assumption
     /// (the server's connection preface's first frame IS SETTINGS), extended to also send the ACK the
-    /// plan requires (story §6.2 point 7).
+    /// server expects after its SETTINGS.
     fn perform_http2_handshake(stream: &mut TcpStream) -> std::io::Result<()> {
         stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")?;
         write_frame(stream, FRAME_SETTINGS, 0, 0, &[])?;
@@ -3488,7 +3488,7 @@ mod phase5_tests {
 
     /// Open stream 1 with a `Run` request: a HEADERS frame (END_HEADERS, no END_STREAM) followed by
     /// one DATA frame carrying the 5-byte uncompressed gRPC envelope + the prost-encoded `RunRequest`
-    /// (END_STREAM — the whole request is exactly one message, story §6.2 point 8).
+    /// (END_STREAM — the whole request is exactly one message).
     fn send_run_request(
         stream: &mut TcpStream,
         stream_id: u32,
@@ -3512,7 +3512,7 @@ mod phase5_tests {
         write_frame(stream, FRAME_DATA, FLAG_END_STREAM, stream_id, &envelope)
     }
 
-    /// Drive one full raw gRPC `Run` client to completion (story §6.2 points 7-9, §6.4 point 16):
+    /// Drive one full raw gRPC `Run` client to completion:
     /// connect, handshake, send the request on stream 1, then read frames until END_STREAM — tolerating
     /// harmless mid-stream SETTINGS/PING/WINDOW_UPDATE, but failing loudly on RST_STREAM/GOAWAY for the
     /// held stream (proof that acceptance-close later drains rather than cancels the admitted stream).
@@ -3631,7 +3631,7 @@ mod phase5_tests {
 
         // Decode the accumulated DATA bytes as a sequence of length-prefixed gRPC messages: a 5-byte
         // uncompressed envelope (1-byte flag + 4-byte big-endian length) then exactly that many bytes
-        // of a prost-encoded `RowBatch` (story §6.4 point 16).
+        // of a prost-encoded `RowBatch`.
         let mut batches = Vec::new();
         let mut offset = 0usize;
         while offset < data.len() {
@@ -3661,8 +3661,8 @@ mod phase5_tests {
         batches
     }
 
-    /// The expected successful Run sequence for a trivial literal read (story §6.4 point 16, "at
-    /// minimum a versioned header and clean completion"): a `Header` naming `expected_columns` first,
+    /// The expected successful Run sequence for a trivial literal read (versioned header, clean
+    /// completion): a `Header` naming `expected_columns` first,
     /// and a `Terminal` record present (a `RETURN 1 AS n` read also emits `Rows` in between, but the
     /// row count is not asserted here — the drain proof only needs Header-then-Terminal). "Versioned"
     /// is checked directly against [`WIRE_VERSION`] (never a literal) on every decoded batch, not just
@@ -3696,7 +3696,7 @@ mod phase5_tests {
     }
 
     /// The outcome of one refusal-probe attempt against a fresh connection (shared shape for both
-    /// transports; story §6.3 points 11-12), named explicitly so a timeout can never be silently
+    /// transports), named explicitly so a timeout can never be silently
     /// folded into a refusal.
     enum ProbeAttempt {
         /// A definitive signal that acceptance is closed.
@@ -3722,7 +3722,7 @@ mod phase5_tests {
         )
     }
 
-    /// One HTTP refusal-probe attempt (story §6.3 point 11): a fresh `GET /health` request. A
+    /// One HTTP refusal-probe attempt: a fresh `GET /health` request. A
     /// connect-time refusal, a mid-request closure, or a clean read with no valid `200` status line is
     /// `Refused`; a complete valid `200` is `ValidResponse`; a read/connect timeout or any other
     /// unclassified error is `Inconclusive`.
@@ -3773,9 +3773,9 @@ mod phase5_tests {
         }
     }
 
-    /// One gRPC refusal-probe attempt (story §6.4 point 17, run only after the held gRPC `Run` has
+    /// One gRPC refusal-probe attempt (run only after the held gRPC `Run` has
     /// drained and `GrpcListenerJoin::join()` has succeeded — never while an operation is still held,
-    /// story §6.3.1): a fresh raw HTTP/2 preface/SETTINGS
+    /// since tonic keeps the fd open until drain): a fresh raw HTTP/2 preface/SETTINGS
     /// handshake attempt, WITHOUT the ACK (a probe only needs to observe the server's opening frame).
     /// Only a DEFINITIVE signal counts as evidence either way: a connect refusal/reset/abort/broken-pipe,
     /// or a clean close (EOF) before any valid server frame, is `Refused`; a validated non-ACK stream-0
@@ -3903,7 +3903,7 @@ mod phase5_tests {
         None
     }
 
-    /// One small, fixed-attempt, stop-at-first-refusal probe loop (story §6.3 point 13): the sole
+    /// One small, fixed-attempt, stop-at-first-refusal probe loop: the sole
     /// non-causal retry allowance in this test. `Inconclusive` (including every timeout) is an
     /// IMMEDIATE test failure, never folded into evidence of closure; only `ValidResponse` is retried.
     fn probe_until_refused(
@@ -4036,13 +4036,13 @@ mod phase5_tests {
         }
     }
 
-    /// 20.2-A8 / S3k-AC1: one `Arc<ExecutionService>`, one real HTTP listener, one real gRPC listener,
+    /// One `Arc<ExecutionService>`, one real HTTP listener, one real gRPC listener,
     /// one stop signal. Both listeners subscribe their own receiver eagerly (before either is
     /// spawned); one real read is admitted and held (deterministically parked in the shared
     /// pre-columns hold) through EACH transport; `signal_stop()` returns `Signalled` without waiting
     /// for either held operation or either join.
     ///
-    /// The two transports' refusal proofs are deliberately asymmetric in TIMING (story §6.3.1), because
+    /// The two transports' refusal proofs are deliberately asymmetric in TIMING, because
     /// axum and tonic close acceptance differently:
     ///
     /// - **HTTP proves refusal WHILE held.** Axum 0.8.9 drops its listening socket the instant graceful
@@ -4111,7 +4111,7 @@ mod phase5_tests {
             ..GrpcConfig::default()
         };
 
-        // Eager startup (story §6.1 point 5): each bind completes and each non-async builder
+        // Eager startup: each bind completes and each non-async builder
         // subscribes before spawning, so a successful return proves two ready sockets and two
         // registered stop receivers without a readiness sleep/retry.
         let http_join = crate::listener::spawn_http_listener(Arc::clone(&service), http_cfg)
@@ -4121,7 +4121,7 @@ mod phase5_tests {
             .await
             .expect("the gRPC listener binds and starts");
 
-        // --- Admit and identify one held operation per transport (story §6.2). ---
+        // --- Admit and identify one held operation per transport. ---
         let http_request_bytes = post_query_request_bytes();
         let http_client = tokio::task::spawn_blocking(move || {
             let mut stream =
@@ -4141,7 +4141,7 @@ mod phase5_tests {
         });
 
         // The first CapLatch arrival: starting the HTTP client alone before the gRPC client causally
-        // identifies this arrival as HTTP (story §6.2 point 6). The receiver is handed back out of the
+        // identifies this arrival as HTTP. The receiver is handed back out of the
         // blocking closure so the SAME channel can be awaited a second time for the gRPC arrival.
         let pre_columns_rx = tokio::task::spawn_blocking(move || {
             pre_columns_rx
@@ -4152,7 +4152,7 @@ mod phase5_tests {
         .await
         .expect("the HTTP arrival wait joins");
 
-        // Then the raw gRPC client (story §6.2 points 7-9): started only AFTER the HTTP arrival was
+        // Then the raw gRPC client: started only AFTER the HTTP arrival was
         // already consumed, so the SECOND CapLatch arrival below causally proves the real gRPC Run
         // passed listener acceptance, HTTP/2/gRPC decode, adapter dispatch, and admission, reaching the
         // same closed pre-columns hold.
@@ -4167,7 +4167,7 @@ mod phase5_tests {
         .await
         .expect("the gRPC arrival wait joins");
 
-        // --- One signal, two definitive acceptance closures (story §6.3). ---
+        // --- One signal, two definitive acceptance closures. ---
         assert_eq!(
             service.listener_control().signal_stop(),
             Ok(SignalStopOutcome::Signalled),
@@ -4180,7 +4180,7 @@ mod phase5_tests {
         .await
         .expect("the bounded HTTP refusal probe joins");
 
-        // Deliberately NO gRPC "refused while held" probe here (story §6.3.1): tonic 0.14.6's
+        // Deliberately NO gRPC "refused while held" probe here: tonic 0.14.6's
         // `serve_with_incoming_shutdown` keeps the gRPC listener fd open until every already-accepted
         // connection — including the one still parked in the pre-columns hold below — finishes
         // draining. A fresh gRPC connect attempted in this window can enter the kernel backlog and
@@ -4190,7 +4190,7 @@ mod phase5_tests {
         // (below), when tonic has actually dropped the listener fd and refusal is deterministic. This
         // is the same axum-vs-tonic timing asymmetry documented on the test function itself.
 
-        // --- Release, then prove both drains (story §6.4 points 13-15). ---
+        // --- Release, then prove both drains. ---
         pre_columns_hold.open();
 
         let http_response = http_client
@@ -4212,7 +4212,7 @@ mod phase5_tests {
             .expect("the gRPC blocking client task joins");
         assert_successful_run_sequence(&grpc_batches, &["n"]);
 
-        // --- Join gRPC, THEN prove gRPC refusal is now deterministic (story §6.4 points 16-17). ---
+        // --- Join gRPC, THEN prove gRPC refusal is now deterministic. ---
         match grpc_join.join().await {
             Ok(Ok(())) => {}
             other => panic!(
@@ -4229,7 +4229,7 @@ mod phase5_tests {
         .await
         .expect("the bounded post-join gRPC refusal probe joins");
 
-        // --- Join HTTP last (story §6.4 point 18). ---
+        // --- Join HTTP last. ---
         match http_join.join().await {
             Ok(Ok(())) => {}
             other => panic!(
@@ -4244,9 +4244,9 @@ mod phase5_tests {
     // ==============================================================================================
     // Phase 5 Slice 20.2-S3v — the A3 cross-transport five-state observation matrix: native
     // `ExecutionService`/`Lifecycle` introspection, in-process HTTP `/health`, and in-process
-    // protobuf `Health` must exhaustively agree at `Running`, `Draining`, `Stopping`, `Stopped`, and
-    // `Failed`. See `plan/5/stories/20.2-s3v-grpc-health-cross-transport-matrix.md` for the exact
-    // checkpoint design and race-freedom argument.
+    // protobuf `Health` must exhaustively agree at `Running`, `Draining`, `Stopping`,
+    // `Stopped`, and `Failed`.
+    // Each of the five states is observed through all three views.
     // ==============================================================================================
 
     use axum::body::to_bytes;
@@ -4467,12 +4467,12 @@ mod phase5_tests {
         );
     }
 
-    /// S3v-AC1 / 20.2-A3: drives one real service through the real `ShutdownCoordinator` (a
+    /// Drives one real service through the real `ShutdownCoordinator` (a
     /// synthetic, state-observation-only action table — NOT the production D7 action bodies S3s
     /// already proves) to `Running -> Draining -> Stopping -> Stopped`, then drives a second real
     /// service through a minimal single injected action failure to terminal `Failed`. At each of the
     /// five checkpoints, native `ExecutionService`/`Lifecycle` introspection, in-process HTTP
-    /// `/health`, and in-process protobuf `Health` are proven to agree — closing 20.2-A3. `Draining`
+    /// `/health`, and in-process protobuf `Health` are proven to agree. `Draining`
     /// and `Stopping` are held by explicit `TestGate`s reached only after their authoritative
     /// `TestEvent::StatePublished` events, so neither checkpoint races the coordinator moving past it.
     #[tokio::test]
@@ -4650,16 +4650,16 @@ mod phase5_tests {
     // slot-9 backend-claim release), a caller that still holds the original `Arc<ExecutionService>`
     // must be able to build FRESH in-process `HttpAdapter`/`GrpcAdapter` instances and read the
     // terminal state correctly — while a fresh connection attempt to the now-closed listener socket
-    // is definitively refused. See
-    // `plan/5/stories/20.2-s3w-retained-handle-terminal-readability.md` for the exact checkpoint
-    // design and why this composes S3k's real listeners with S3v's retained-handle health drivers.
+    // is definitively refused.
+    // The test composes S3k's real listeners with S3v's retained-handle health
+    // drivers.
     // ==============================================================================================
 
     use std::collections::HashMap;
 
     use crate::ServerWriteError;
 
-    /// S3w-AC1 / 20.2-A4: two fixtures over separate real databases and listener pairs, each
+    /// Two fixtures over separate real databases and listener pairs, each
     /// starting real HTTP/gRPC listeners, driving the real default nine-slot coordinator through
     /// `crate::runtime_bridge::shutdown_and_join`, and — only after both listener joins and a
     /// definitive post-join refusal probe — proving native `ExecutionService::state()`, a fresh

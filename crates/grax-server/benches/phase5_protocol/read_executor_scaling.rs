@@ -18,8 +18,8 @@
 //! `read_executor_scaling` Criterion measurement still drives `run_concurrency_point` and observes no
 //! sampler task; wiring the audited variant into that actual TIMED registration remains a later job,
 //! though 21c-S23 (below) now EMITS evidence from the audited points themselves. The
-//! §1d production seam does add one uncontended atomic load per permit transition to the measured read
-//! path — no mutex, see `ActiveReadCounter`'s own doc — which this module does NOT claim is zero).
+//! `ActiveReadCounter` production change does add one uncontended atomic load per permit transition
+//! to the measured read path (no mutex, see its own doc), which this module does NOT claim is zero).
 //!
 //! **21c-S18's audit design:** `run_concurrency_point` returns only after every dispatch task has
 //! already completed, by which point every read has released its permit/snapshot — auditing "active
@@ -53,13 +53,13 @@
 //! independent verification of the actual production invariant — replacing a meaningful two-subsystem
 //! comparison (grax-server's own bookkeeping vs. grax-storage's own, completely separate bookkeeping)
 //! with a self-referential one. **Both attempts are abandoned.** This bound rests on the SAME
-//! source-grounded architectural evidence documented since round 2 (the producer struct that owns both
+//! source-grounded architectural evidence described here (the producer struct that owns both
 //! the counted snapshot and the execution permit — `StreamingReadUnwindOwner` — declares its snapshot
 //! field strictly BEFORE its permit field, and Rust drops struct fields in declaration order), plus
 //! extensive empirical evidence (30+ repeated isolated runs across all review rounds and both fix
 //! attempts, plus repeated full-gate runs, zero observed violations) — a disclosed, not formally
-//! portable, guarantee. See the story's own plan document (`plan/5/stories/
-//! 21c-s18-read-scaling-bound-audit.md`, §1c/§1d/§7) for the full accounting; closing this fully would
+//! portable, guarantee.
+//! Closing this fully would
 //! require genuine cross-crate synchronization (a shared lock spanning grax-server and grax-storage
 //! across all four lifecycle events: permit-acquire, snapshot-open, snapshot-close, permit-release) —
 //! a real architectural investment, not a small, scoped change.
@@ -184,7 +184,7 @@ pub(crate) struct ScalingDispatchResult {
 
 /// A [`ServerConfig`] with the given `max_read_concurrency`, otherwise [`ServerConfig::default`] —
 /// `max_inflight_reads` (the FIFO admission cap) is deliberately left at its own much larger default,
-/// so only the EXECUTION cap is varied by this story (Division Review note 1).
+/// so only the EXECUTION cap is varied by this benchmark.
 pub(crate) fn config_with_concurrency(max_read_concurrency: usize) -> ServerConfig {
     ServerConfig {
         max_read_concurrency,
@@ -524,7 +524,7 @@ pub(crate) fn run_audited_concurrency_point(
                 // Continue sampling until every dispatch task has recorded its own completion, PLUS one
                 // final sample afterward (captures the fully-drained, idle-baseline state too) —
                 // `yield_now` cooperatively hands control back to the executor with no wall-clock delay,
-                // letting the dispatch tasks make progress between samples (module doc §4.2's rationale).
+                // letting the dispatch tasks make progress between samples instead of being starved by the sampler.
                 loop {
                     // Round-3-response (revised, twice): the audit's own bound uses grax-storage's
                     // INDEPENDENT `open_read_txn_count()` again — restoring the two-subsystem cross-check
@@ -532,7 +532,7 @@ pub(crate) fn run_audited_concurrency_point(
                     // permit lifecycle it would compare against was found, by review, to make the check
                     // nearly tautological rather than an independent verification). This pair remains two
                     // separate atomic reads — NOT provably atomic together (round-3 finding #2 is an
-                    // accepted, disclosed limitation; see the plan document's own accounting, §1d/§7).
+                    // accepted, disclosed limitation).
                     let active_reads = sampler_service.active_reads();
                     let open_read_txns = sampler_db.storage().open_read_txn_count();
                     samples.push(BoundSample {

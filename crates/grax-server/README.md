@@ -91,8 +91,8 @@ a loopback bind never warns.
 
 > **V2 product boundary:** `allow_insecure_remote` is retained for Core-P5 development and
 > controlled security tests only. The V2-P05 release gate rejects this configuration; a permissive
-> binary carries the release-disabled marker and its readiness encoder omits readiness. See
-> `plan/v2/04-core-v2-boundary-and-release-gates.md`.
+> binary carries the release-disabled marker, and its readiness encoder omits readiness for
+> such a binary.
 
 ## gRPC
 

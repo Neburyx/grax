@@ -7,18 +7,18 @@ mod phase5_fixture_corpus {
     //! Drives a real, live `ExecutionService` over a fresh temp database through the real HTTP
     //! `router` and gRPC `GrpcAdapter` (no `#[cfg(test)]` library hook anywhere in this file — an
     //! external integration test cannot see them), decodes real outputs through `grax-wire`'s own
-    //! canonical wire consumers, and compares them logically with matching checked-in fixture cases
-    //! (Stage S3a-g, Stories 1-4). This supports AC-g3's intent but does not co-own it: AC-g3 remains
-    //! solely and completely proved by Story 5's independent golden harness
+    //! canonical wire consumers, and compares them logically with matching checked-in fixture cases.
+    //! This supports the wire-fixture goal but does not co-own it:
+    //! that goal is solely and completely proved by the independent golden harness
     //! (`crates/grax-wire/tests/phase5_wire_fixtures.rs`).
     //!
-    //! See `plan/v2/01/stories/s3a-g-p4-downstream-discovery-and-representative-consumption.md` §4.3
-    //! for the explicit scope decisions on what this file deliberately does NOT attempt live
-    //! (administrative termination and a genuine in-flight cancel race) and why: those are already
-    //! exhaustively proved by the checked-in corpus, Story 5's golden harness, and `grax-server`'s own
-    //! existing internal `#[cfg(test)]`-hook-driven unit suite. Live deadline-clamp arithmetic and a
-    //! mid-stream transport failure ARE driven live here (§4.1 items 8-9) — see §4.3 for exactly
-    //! which variant of each is proved and why.
+    //! This file deliberately does NOT attempt live
+    //! (administrative termination and a genuine in-flight cancel race): those are already
+    //! exhaustively proved by the checked-in corpus, the golden harness, and `grax-server`'s own
+    //! existing internal `#[cfg(test)]`-hook-driven unit suite. Two things ARE driven live here: an
+    //! over-ceiling requested deadline is clamped to the server's own limit, and an oversized later
+    //! row (one that exceeds the per-batch byte cap after earlier rows already flowed) causes a
+    //! mid-stream transport failure that stays distinguishable from a clean end of stream.
 
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -354,8 +354,8 @@ mod phase5_fixture_corpus {
     /// A real Cancel request for a handle that was never dispatched deterministically returns a
     /// COMPLETE `ConsumerFailure` EXACTLY equal to fixture case `error.invalid_argument`'s own folded
     /// value -- proving the live Cancel wire round trip (encode, real transport, decode, canonical
-    /// fold) without a timing-sensitive race against a genuinely in-flight read (see the plan's §4.3
-    /// for why that race is deliberately not attempted here).
+    /// fold) without a timing-sensitive race against a genuinely in-flight read (that race is
+    /// deliberately not attempted here).
     #[tokio::test(flavor = "current_thread")]
     async fn http_cancel_request_round_trips_through_the_real_wire_path() {
         let service = fresh_service("http-cancel");
@@ -745,8 +745,8 @@ mod phase5_fixture_corpus {
     /// A real gRPC Cancel request for a handle that was never dispatched deterministically returns a
     /// COMPLETE `ConsumerFailure` EXACTLY equal to fixture case `error.invalid_argument.protobuf`'s
     /// own folded value -- the gRPC counterpart of `http_cancel_request_round_trips_through_the_real_wire_path`,
-    /// proving the live Cancel wire round trip over BOTH transports the division's own Story 7 charter
-    /// names ("real HTTP and gRPC ... cancellation" among the listed paths), not just one.
+    /// proving the live Cancel wire round trip over BOTH transports,
+    /// not just one.
     #[tokio::test(flavor = "current_thread")]
     async fn grpc_cancel_request_round_trips_through_the_real_wire_path() {
         let service = fresh_service("grpc-cancel");

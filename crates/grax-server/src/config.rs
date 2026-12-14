@@ -110,8 +110,8 @@ pub struct ServerConfig {
     pub min_per_query_budget: usize,
     /// The bound on queued writes on the single writer lane (Slice 11). Defined-not-used in Slice 09.
     pub max_write_queue_depth: usize,
-    /// The writer lane's opportunistic-drain size cap (write-coalescing Story 2,
-    /// `plan/write-coalescing-plan.md` §2/§4): a pure backstop, never a trigger — it only ever
+    /// The writer lane's opportunistic-drain size cap:
+    /// a pure backstop, never a trigger — it only ever
     /// *limits* how large a single physical commit's coalesced batch may grow, it never adds
     /// latency the way a debounce/max-wait would (this design deliberately has no such timer).
     /// **Validated**: non-zero and no larger than `max_write_queue_depth`.
@@ -158,10 +158,10 @@ impl Default for ServerConfig {
             max_inflight_reads: 256,
             min_per_query_budget: 16 * 1024 * 1024,
             max_write_queue_depth: 256,
-            // plan/write-coalescing-plan.md §4: an order of magnitude below max_write_queue_depth
+            // An order of magnitude below max_write_queue_depth
             // (mirroring how that field's own default is framed relative to MAX_WRITE_QUEUE_DEPTH),
-            // landing inside §8.10's measured sweet spot -- most of the available per-edge byte
-            // reduction is already captured by a batch this size, and the §2 worst-case added
+            // landing inside the measured sweet spot -- most of the available per-edge byte
+            // reduction is already captured by a batch this size, and the worst-case added
             // latency at this cap stays in the tens of milliseconds, not seconds.
             max_write_batch_size: 32,
             // 100_000 entries at ~30s TERMINAL_RETENTION supports >3,000 sustained query

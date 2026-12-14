@@ -571,7 +571,7 @@ static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl ExecutionService {
     /// The default S2 shutdown scaffold (Phase 5 Slice 20.2-S3a; extracted as its own helper in
-    /// S3h §3.2). Both production [`ExecutionService::start`] and the existing
+    /// S3h). Both production [`ExecutionService::start`] and the existing
     /// [`ExecutionService::start_with_test_hooks`] select this EXACT default; only the
     /// `#[cfg(test)]` [`ExecutionService::start_with_test_hooks_and_shutdown_coordinator`]
     /// substitutes a caller-built (gated) coordinator instead.
@@ -590,7 +590,7 @@ impl ExecutionService {
     /// Slot 2 (`CloseAdmission`) stays a permanent no-op: `run_shutdown` publishes `Draining` under
     /// the lifecycle admission lock before invoking this action, and `register_work` uses that same
     /// state/lock as the sole D5 fence, so a second admission authority here would be redundant
-    /// (Phase 5 Slice 20.2-S3c §4.6). Slot 3 (`CancelWork`) likewise stays a permanent no-op:
+    /// (Phase 5 Slice 20.2-S3c). Slot 3 (`CancelWork`) likewise stays a permanent no-op:
     /// `run_shutdown` calls `cancel_registered_work` before invoking this action; that core method
     /// snapshots every registered work entry's `CancellationToken` under the lifecycle state lock and
     /// cancels each outside the lock with per-token panic isolation. Slot 4 (`FinishCommits`, Phase 5
@@ -657,7 +657,7 @@ impl ExecutionService {
     /// an already-empty cell and does nothing), so this closure always returns `Ok(())`.
     ///
     /// This is the complete, final nine-slot production D7 table (Phase 5 Slice 20.2-S3s): every slot
-    /// story from S3m through S3r has landed, so nothing here remains a staged placeholder — the two
+    /// action is implemented, so nothing here remains a staged placeholder — the two
     /// permanent no-ops (slots 2 and 3) are deliberate final decisions, not unfinished work.
     ///
     /// `lifecycle` is received rather than constructed here (Phase 5 Slice 20.2-S3s), so a caller can
@@ -856,7 +856,7 @@ impl ExecutionService {
     /// before making the service usable. Production `start`, `start_with_test_hooks`, and the
     /// `#[cfg(test)]` `start_with_test_hooks_and_shutdown_coordinator` all converge here only after
     /// their fallible claim, validation, and writer-thread construction have succeeded — differing
-    /// in WHICH `ShutdownCoordinator` the caller selected (Phase 5 Slice 20.2-S3h §3.2):
+    /// in WHICH `ShutdownCoordinator` the caller selected (Phase 5 Slice 20.2-S3h):
     /// `lifecycle` is derived from that exact coordinator, so `ExecutionService::state()` can never
     /// read a second, independently constructed `Lifecycle`.
     ///
@@ -1132,7 +1132,7 @@ impl ExecutionService {
     }
 
     /// [`ExecutionService::start_with_test_hooks`] with a caller-supplied [`ShutdownCoordinator`] in
-    /// place of the default coordinator (Phase 5 Slice 20.2-S3h §3.2): converges on the identical
+    /// place of the default coordinator (Phase 5 Slice 20.2-S3h): converges on the identical
     /// claim-then-scheduler-liveness-then-validate order (`check_scheduler_live`) and hook-aware
     /// executor/lane construction, differing only in which
     /// coordinator `finish_start` stores — so the injected coordinator's `Lifecycle` is, BY
@@ -1468,7 +1468,7 @@ impl ExecutionService {
                 terminal_registration.claim_terminal(QueryTerminalOutcome::Error(error.code()));
             })?;
         let registration = registration.with_query(query_registration);
-        // The last common pre-resource checkpoint (§4.3): a token cancelled between registration and
+        // The last common pre-resource checkpoint: a token cancelled between registration and
         // this handoff acquires no read-admission reservation, permit, or snapshot.
         if registration.cancellation().is_cancelled() {
             let error = ServerReadError::Cancelled;
@@ -1478,7 +1478,7 @@ impl ExecutionService {
         // Phase 5 Slice 20.2 S3f3: MOVE `registration` into the registered streaming entry rather than
         // dropping it here after the await — the fan-out of producer task/sink/batch/handle owners (see
         // `read_executor.rs`), not this service future, is the registration's owner from here on, so it
-        // survives a dropped caller and a completed-but-retained handle/batch (§4.5). `handoff` (Phase 5
+        // survives a dropped caller and a completed-but-retained handle/batch. `handoff` (Phase 5
         // Slice 20.3-Q03) travels alongside it so the executor's one physical `spawn_blocking` submission
         // is fenced against a concurrent `publish_draining` seal.
         self.read_executor
@@ -1687,7 +1687,7 @@ impl ExecutionService {
     ///   20.3-Q18);
     /// - a Read-class `EXPLAIN`/`PROFILE` dispatch passes the supplied registered token to its queued
     ///   execution-permit wait, but stays truthfully uncancellable after it moves into `spawn_blocking`
-    ///   (the dispatch engine observes neither token nor deadline — §8); a timed-out caller gets a Status
+    ///   (the dispatch engine observes neither token nor deadline); a timed-out caller gets a Status
     ///   while the background task keeps its admission until it actually finishes.
     ///
     /// `service.rs` stays wire-free: `ExecutionControl` is `grax_core`-native only.
@@ -1784,7 +1784,7 @@ impl ExecutionService {
             "write"
         });
 
-        // The last common pre-resource checkpoint (§4.3): a token cancelled between registration and
+        // The last common pre-resource checkpoint: a token cancelled between registration and
         // this handoff acquires no read admission or writer job.
         if registration.cancellation().is_cancelled() {
             let error = if class == StatementClass::Read {
@@ -1836,7 +1836,7 @@ impl ExecutionService {
             // Phase 5 Slice 20.2 S3f3: MOVE `registration` into the registered streaming continuation —
             // the fan-out of producer task/sink/batch/handle owners, not this match arm, is the
             // registration's owner from here on, so it survives a dropped caller and a
-            // completed-but-retained handle/batch (see `read_executor.rs`, §4.5).
+            // completed-but-retained handle/batch (see `read_executor.rs`).
             (StatementClass::Read, false) => self
                 .read_executor
                 .execute_read_parsed_registered(
@@ -1895,7 +1895,7 @@ impl ExecutionService {
             // Index DDL, with OR without a modifier (plain DDL, or a `PROFILE`-of-DDL — which keeps the
             // `Ddl` class since `PROFILE` inherits the wrapped class; an `EXPLAIN`-of-DDL is instead
             // `Read`-class and routes to the read arm above): the SAME bounded writer-lane dispatch job
-            // (Slice 14c). DDL is auto-commit-only and runs on the writer lane (ADR-029/§6),
+            // (Slice 14c). DDL is auto-commit-only and runs on the writer lane (ADR-029),
             // getting the SAME FIFO fairness, `max_write_queue_depth` bound, and `active_writes()`
             // accounting as a plain write. `execute_dispatched_statement` itself applies ADR-064's
             // `profile_on_ddl_is_failed` rule for a `PROFILE`-wrapped DDL (a `StatementFailure` →
@@ -1957,7 +1957,7 @@ impl ExecutionService {
         }
         // Phase 5 Slice 20.2 S3f2: MOVE `registration` into the registered admin continuation — the
         // uncancellable blocking closure owns a task share, and a SUCCESSFUL result carries its own
-        // clone (§4.4), so this service future is no longer the registration's owner (see
+        // clone, so this service future is no longer the registration's owner (see
         // `read_executor.rs`). `handoff` (Phase 5 Slice 20.3-Q05) travels alongside it so the
         // executor's one physical `spawn_blocking` submission is fenced against a concurrent
         // `publish_draining` seal.
@@ -2233,19 +2233,19 @@ mod phase5_tests {
         assert_eq!(service.shutdown(), ShutdownResult::Stopped);
     }
 
-    /// S3a-AC1: every successfully constructed `ExecutionService` owns exactly one
+    /// Every successfully constructed `ExecutionService` owns exactly one
     /// `ShutdownCoordinator` plus a `Lifecycle` view sharing its inner state, with all nine D7 action
     /// slots supplied. Runs the real `ExecutionService::start` production path (which converges on
     /// `finish_start`, the same site `start_with_test_hooks` uses), then invokes
     /// `shutdown_coordinator().shutdown()` ONLY here in the test — never in production.
     ///
-    /// S3n4-AC2 (`plan/5/stories/20.2-s3n4-finishcommits-drain.md` §7.3): this idle service has zero
+    /// This idle service has zero
     /// writer registrations, so the real default `FinishCommits` closure's
     /// `wait_for_class_drained(WorkClass::Writer)` must take the zero-count fast path and return
     /// without parking — proven here by the synchronous `Stopped` result and a `Completed` D7 index-3
     /// (`FinishCommits`) barrier, not by a timing assertion.
     ///
-    /// S3o6 (`plan/5/stories/20.2-s3o6-drainreaders-adapter.md` §4.2): this idle service likewise has
+    /// This idle service likewise has
     /// zero reader registrations, so the real default `DrainReaders` closure's
     /// `wait_for_class_drained(WorkClass::Reader)` must take the same zero-count fast path — proven
     /// here by the synchronous `Stopped` result and a `Completed` D7 index-5 (`DrainReaders`) barrier.
@@ -2258,7 +2258,7 @@ mod phase5_tests {
         let db =
             TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
 
-        // Retain a clone (Phase 5 Slice 20.2-S3o §5.1) so the shared scheduler's own terminal state
+        // Retain a clone (Phase 5 Slice 20.2-S3o) so the shared scheduler's own terminal state
         // can be observed independently of the service, proving slot 5 addresses the SAME scheduler
         // rather than a separately constructed test scheduler.
         let service =
@@ -2293,7 +2293,7 @@ mod phase5_tests {
         assert_eq!(service.lifecycle.state(), LifecycleState::Stopped);
 
         // The retained clone observes the SAME scheduler's clean terminal stop (Phase 5 Slice
-        // 20.2-S3o §5.1): the default slot-5 action's `begin_shutdown`+`join` reached the exact
+        // 20.2-S3o): the default slot-5 action's `begin_shutdown`+`join` reached the exact
         // shared `IndexScheduler` this externally held `db` clone also addresses.
         assert_eq!(db.scheduler_state(), grax::SchedulerState::Stopped);
 
@@ -2316,7 +2316,7 @@ mod phase5_tests {
         );
     }
 
-    /// S3r-AC1 (`plan/5/stories/20.2-s3r-releasebackend-adapter.md` §7.1): D7 slot 9 (`ReleaseBackend`)
+    /// D7 slot 9 (`ReleaseBackend`)
     /// explicitly releases the database's one-active-service claim while the just-shut-down service
     /// remains allocated and readable. The real behavioral proof is the lower-level
     /// `Database::try_claim_service` primitive winning again (and the grant counter advancing) — not
@@ -2501,7 +2501,7 @@ mod phase5_tests {
 
     // ---- S3s: the complete D7 trace, proven under combined Writer+Reader load (owns A6) -------------
 
-    /// S3s-AC1 (`plan/5/stories/20.2-s3s-d7-exact-trace-proof.md` §1, owns 20.2-A6): through the REAL
+    /// Through the REAL
     /// `default_shutdown_coordinator` production table (via `start_with_test_hooks_and_lifecycle`,
     /// never a synthetic/injected action table), hold a real write past the storage pre-commit
     /// cancellation boundary AND a real streaming read past its columns handshake AT THE SAME TIME, so
@@ -2859,7 +2859,7 @@ mod phase5_tests {
             .all(|barrier| barrier.outcome == ShutdownStepOutcome::Completed));
     }
 
-    /// 20.2-A1: `ServiceState` has exactly five variants, `From<LifecycleState>` is a total,
+    /// `ServiceState` has exactly five variants, `From<LifecycleState>` is a total,
     /// wildcard-free same-named mapping, and the public `state()` accessor delegates to the service's
     /// one shared lifecycle without regressing after a real terminal transition.
     #[test]
@@ -2900,7 +2900,7 @@ mod phase5_tests {
         }
     }
 
-    /// S3b-AC1: every clone of one `Arc<ExecutionService>` converges on the SAME shutdown run —
+    /// Every clone of one `Arc<ExecutionService>` converges on the SAME shutdown run —
     /// concurrent callers all observe `ShutdownResult::Stopped` from a single nine-barrier
     /// coordinator execution, and repeat calls (through the original `Arc` and fresh clones) keep
     /// returning that same cached result without appending more barriers.
@@ -2967,7 +2967,7 @@ mod phase5_tests {
         );
     }
 
-    /// S3d-AC1: a native call on the shared `ExecutionService` and calls through either transport
+    /// A native call on the shared `ExecutionService` and calls through either transport
     /// adapter's own explicit shutdown entry all route to the ONE owned `ShutdownCoordinator`. The
     /// first call is made through the HTTP adapter (not the native entry), so this proves the real
     /// shutdown run can be entered through an adapter seam, not merely observed after a native-only
@@ -3007,7 +3007,7 @@ mod phase5_tests {
         );
     }
 
-    /// 20.2-A5 / S3e-AC1: mixed native, HTTP-adapter, and gRPC-adapter shutdown callers racing over
+    /// Mixed native, HTTP-adapter, and gRPC-adapter shutdown callers racing over
     /// one pointer-identical `Arc<ExecutionService>` converge on a single coordinator run and one
     /// retained terminal result, and calls repeated afterward through those same three entry
     /// families replay that result without executing another barrier sequence. This is the
@@ -3106,7 +3106,7 @@ mod phase5_tests {
         assert_eq!(service.shutdown_coordinator().barriers().len(), 9);
     }
 
-    /// S3c-AC1: after a real `ExecutionService` has left `Running` (driven to the terminal `Stopped`
+    /// After a real `ExecutionService` has left `Running` (driven to the terminal `Stopped`
     /// through the real coordinator), every valid direct read, direct write, unified query route, and
     /// admin projection is rejected AT the lifecycle registration gate with the exact typed Busy error
     /// — and no read admission reservation, execution permit, counted snapshot, per-work serving-claim
@@ -3294,7 +3294,7 @@ mod phase5_tests {
         assert!(matches!(err, ServerAdminError::Admission));
         assert_eq!(err.code(), ErrorCode::Busy);
 
-        // No-acquisition assertions (§6.3): every observed resource/hook stays at its pre-call baseline.
+        // No-acquisition assertions: every observed resource/hook stays at its pre-call baseline.
         assert_eq!(service.reserved_bytes(), reserved_baseline);
         assert_eq!(service.read_queue_depth(), queue_depth_baseline);
         assert_eq!(service.active_reads(), active_reads_baseline);
@@ -3333,7 +3333,7 @@ mod phase5_tests {
         Pin::new(fut).poll(&mut cx)
     }
 
-    /// S3m-AC1: the default coordinator's D7 slot 1 calls the production `signal_stop()` on the
+    /// The default coordinator's D7 slot 1 calls the production `signal_stop()` on the
     /// EXACT same `Arc<StopListenersInner>` `ExecutionService::listener_control()` exposes.
     /// Subscribing through the real service accessor BEFORE calling the real `shutdown()` entry,
     /// then polling the resulting receiver's `wait_for_stop()` exactly once with a no-op waker,
@@ -3367,13 +3367,13 @@ mod phase5_tests {
         );
     }
 
-    /// S3m-AC3: a receiver that previously registered through the service's real listener control,
+    /// A receiver that previously registered through the service's real listener control,
     /// then vanished before any successful stop publication, is a genuine delivery anomaly — not
     /// the benign never-subscribed case. The default slot-1 action maps
     /// `SignalStopError::DeliveryFailed` to a typed `ShutdownActionError`; the existing S2
     /// `run_shutdown` core records it as the first failure at `ShutdownStep::StopListeners`, still
     /// attempts every later step (all nine barriers are recorded), and settles on `Failed` — the
-    /// focused production proof of specification §7.4 that the error reaches the S2 core, later
+    /// focused production proof that the error reaches the S2 core, later
     /// cleanup slots are still attempted, and admission is never reopened. Subscribe, drop, and
     /// shutdown run sequentially on this one test thread with no concurrently racing subscriber, so
     /// the required `DeliveryFailed` classification is deterministic and is not subject to the
@@ -3422,7 +3422,7 @@ mod phase5_tests {
         assert_eq!(service.state(), ServiceState::Failed);
     }
 
-    /// S3f1-AC (`plan/5/stories/20.2-s3f-registration-lifetime.md` §6.2): after a write is accepted onto
+    /// After a write is accepted onto
     /// the writer lane's bounded FIFO queue, its `WorkClass::Writer` lifecycle registration remains
     /// present while the job is queued/parked, even after the SUBMITTING service future is dropped — it
     /// is removed only when the job reaches its definitive terminal, which here is observed via the
@@ -3443,7 +3443,7 @@ mod phase5_tests {
         let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
         let entry_latch = Arc::new(Latch::new(arrived_tx));
         // The existing per-job completion signal fires at the very end of `process_job`'s tail — after
-        // the terminal is published AND (per this story) the job's registration has been dropped — so
+        // the terminal is published AND (by design) the job's registration has been dropped — so
         // receiving it is the deterministic "registration has been removed" boundary.
         let (completed_tx, completed_rx) = std::sync::mpsc::channel::<()>();
 
@@ -3509,7 +3509,7 @@ mod phase5_tests {
         );
 
         // 6. Release the parked job. It now observes its cancelled token, reaches its definitive internal
-        //    terminal, publishes it, and (per this story) drops its registration — all BEFORE signaling
+        //    terminal, publishes it, and (by design) drops its registration — all BEFORE signaling
         //    the completion channel awaited here.
         entry_latch.open();
         completed_rx
@@ -3544,10 +3544,10 @@ mod phase5_tests {
 
     /// The sole FI-08 setup site (Phase R Slice 6 sub-slice 6d): a fresh gated database with an
     /// armed-on-demand fault plan, wrapped in the facade. Both consumers below call this -- the one
-    /// neutral constructor-call site for FI-08; each arms the plan's blocked-commit barrier at its
-    /// own point. The plan's `wait_until_blocked_commit_arrived` exposes a genuine condvar-based
+    /// neutral constructor-call site for FI-08; each arms the blocked-commit barrier at its
+    /// own point. The `wait_until_blocked_commit_arrived` helper exposes a genuine condvar-based
     /// wait rather than a polled arrival counter observed through a `wait_until`-style spin helper --
-    /// this story's own discipline forbids inferring ordering from a sampled count. The neutral
+    /// this suite's own discipline forbids inferring ordering from a sampled count. The neutral
     /// barrier blocks the selected implementation at the commit's own post-precommit boundary once
     /// armed, which is the authoritative "durable commit has begun" proof: the storage pre-commit
     /// cancellation check has already passed.
@@ -3559,7 +3559,7 @@ mod phase5_tests {
         (db, plan)
     }
 
-    /// S3n4-AC1 (`plan/5/stories/20.2-s3n4-finishcommits-drain.md` §3, §7.2): D7 slot 4 (`FinishCommits`)
+    /// D7 slot 4 (`FinishCommits`)
     /// blocks on the production `wait_for_class_drained(WorkClass::Writer)` while a REAL write is
     /// already past the storage pre-commit check — a blocked commit at the neutral barrier, the same
     /// authoritative proof `phase5_gate::fsync_durability_scenario` uses — and only records `Completed`
@@ -3574,7 +3574,7 @@ mod phase5_tests {
 
         // Panic-safe cleanup: release the barrier on any unwind so a failed assertion can never
         // strand the writer thread or the shutdown thread. Constructed as the FIRST statement after
-        // `plan`/`db` exist (S3n4 review Finding 2) -- before `pre_drive_rx.recv_timeout`,
+        // `plan`/`db` exist -- before `pre_drive_rx.recv_timeout`,
         // `plan.wait_until_blocked_commit_arrived()`, or any assertion, all of which can block or
         // panic while the commit may already be blocked at the barrier (armed). Without this, a
         // panic anywhere below could leave the commit permanently blocked, and `service`/`db`'s
@@ -3599,7 +3599,7 @@ mod phase5_tests {
             ..WriterHook::default()
         };
 
-        // One standalone lifecycle (Phase 5 Slice 20.2-S3n4 §7.2 step 3): cloned into the instrumented
+        // One standalone lifecycle (Phase 5 Slice 20.2-S3n4): cloned into the instrumented
         // `FinishCommits` action below and moved into the coordinator, so the writer registration and
         // the slot-4 wait share one registry once `finish_start` derives the service lifecycle from
         // this exact coordinator. Hook-wired via the narrow `Lifecycle::new_with_test_event_sender`
@@ -3782,7 +3782,7 @@ mod phase5_tests {
 
     // ---- S3p: the D7 slot-7 JoinWriter adapter over the real Arc-backed WriterLane -----------------
 
-    /// S3p-AC1 clean path (`plan/5/stories/20.2-s3p-joinwriter-adapter.md` §6.1): through the PRODUCTION
+    /// Clean path: through the PRODUCTION
     /// default coordinator (`ExecutionService::start_with_test_hooks`, never a synthetic slot-7
     /// action), invoking shutdown closes this idle service's real writer submission channel and joins
     /// its real `grax-writer` OS thread. The proof is a real loop-exit observation
@@ -3840,13 +3840,13 @@ mod phase5_tests {
 
         assert_eq!(service.active_writes(), 0);
 
-        // Idempotency (§4.3/§6.1 step 6): a second direct `close()` — called here from the descendant
+        // Idempotency: a second direct `close()` — called here from the descendant
         // test module, reaching the service's private `writer` field directly — returns the retained
         // clean result without performing a second join or any further thread/channel transition.
         assert_eq!(service.writer.close(), Ok(()));
     }
 
-    /// S3p-AC1 real-thread-panic path (`plan/5/stories/20.2-s3p-joinwriter-adapter.md` §6.2): a genuine
+    /// Real-thread-panic path: a genuine
     /// WHOLE-THREAD panic on the real `grax-writer` OS thread — injected via `WriterHook::start_log`
     /// (called from `process_job` BEFORE the per-job pipeline's `catch_unwind` boundary), never via
     /// `maybe_panic` (which fires INSIDE that boundary and must keep proving the thread survives a
@@ -3943,13 +3943,13 @@ mod phase5_tests {
         }
 
         // A second direct `close()` returns the SAME cached `Err(WriterJoinError)` without another
-        // join (§6.2 step 7).
+        // join.
         assert_eq!(service.writer.close(), Err(WriterJoinError));
     }
 
     // ---- S3o: a real scheduler-thread panic becomes the slot-5 terminal action failure ------------
 
-    /// S3o-AC2 (`plan/5/stories/20.2-s3o-stopscheduler-adapter.md` §5.2, §3): a real scheduler worker
+    /// A real scheduler worker
     /// panic during a maintenance write — injected at the narrowest existing cross-crate seam, since
     /// the storage-private `trigger_worker_panic_for_test` cannot be called from this crate — becomes
     /// the exact `ShutdownResult::Failed` slot-5 terminal failure through the PRODUCTION default
@@ -3964,7 +3964,7 @@ mod phase5_tests {
         // Declared BEFORE `db`/`service` (matches this module's established convention, e.g.
         // `execution_service_constructs_full_shutdown_scaffold` above) so reverse drop order tears the
         // service/database down FIRST and only then runs checked cleanup — panic-safe even if an
-        // assertion below fails (Phase 5 Slice 20.2-S3o §5.2 step 7).
+        // assertion below fails (Phase 5 Slice 20.2-S3o).
         let _guard = TempPath(path.clone());
 
         let (notify_tx, notify_rx) = std::sync::mpsc::channel::<()>();
@@ -3978,7 +3978,7 @@ mod phase5_tests {
             .expect("create scheduler-panic-backed storage");
         let db = Database::from_storage_for_test(storage).expect("wrap scheduler-panic database");
 
-        // Retain a clone for scheduler observation (S3o §5.2 step 1), started through the PRODUCTION
+        // Retain a clone for scheduler observation (S3o), started through the PRODUCTION
         // default coordinator (`ExecutionService::start`, never a test-injected coordinator) so this
         // proves the real default slot-5 adapter wiring, not a synthetic action.
         let service = ExecutionService::start(db.clone(), ServerConfig::default())
@@ -3999,7 +3999,7 @@ mod phase5_tests {
         );
 
         // Step 3: arm, then submit CREATE INDEX through the SAME registered Writer dispatch path
-        // (`execute_query_resolved`) DDL/admin callers use — never directly through storage (§2.3).
+        // (`execute_query_resolved`) DDL/admin callers use — never directly through storage.
         plan.arm_commit_panic();
         let mut lane_out: Option<&'static str> = None;
         let resolved = service
@@ -4034,7 +4034,7 @@ mod phase5_tests {
         // panicking worker's `ExitGuard` records `Panicked`.
         let shutdown_result = service.shutdown_coordinator().shutdown();
 
-        // Step 6: the exact S3o-AC2 value/message.
+        // Step 6: the exact value/message.
         assert_eq!(
             shutdown_result,
             ShutdownResult::Failed(ShutdownFailure {
@@ -4070,9 +4070,9 @@ mod phase5_tests {
             assert_eq!(barrier.outcome, ShutdownStepOutcome::Completed);
         }
 
-        // Teardown-only note (S3o review finding, verified empirically): every S3o-AC2 assertion above
+        // Teardown-only note (S3o review finding, verified empirically): every assertion above
         // has ALREADY passed by this point — the adapter's `begin_shutdown`+`join` proxying, the exact
-        // `ShutdownResult::Failed` value, and the complete nine-barrier trace are the story's real
+        // `ShutdownResult::Failed` value, and the complete nine-barrier trace are the test's real
         // proof. What follows is `redb` 4.1.0's OWN poison-on-panic behavior, orthogonal to that proof:
         // our backend deliberately panics INSIDE `StorageBackend::write` while `redb` holds its
         // internal shared page-cache lock (`cached_file::LRUWriteCache`) for the maintenance commit, so
@@ -4080,9 +4080,9 @@ mod phase5_tests {
         // Database::drop` itself unconditionally runs its own internal close-time housekeeping
         // (`ensure_allocator_state_table_and_trim`, a fresh internal read/write transaction) and
         // `.lock().unwrap()`s that SAME now-poisoned mutex, so simply dropping this test's `db`/
-        // `service` after a real mid-commit panic — exactly the scenario S3o's own §6 defers to a
-        // later "ReleaseBackend" story — panics again here, in `redb`'s own code, on close. That is a
-        // real, useful discovery for whichever story eventually implements graceful backend release
+        // `service` after a real mid-commit panic — a scenario that graceful backend release must
+        // handle separately — panics again here, in `redb`'s own code, on close. That is a
+        // real, useful discovery for whichever change eventually implements graceful backend release
         // after a scheduler panic, but it is not an S3o slot-5 adapter defect, so it is caught and
         // discarded here rather than failing an otherwise-fully-passing test on unrelated close-time
         // housekeeping.
@@ -4092,7 +4092,7 @@ mod phase5_tests {
         }));
     }
 
-    /// S3f2-AC (`plan/5/stories/20.2-s3f-registration-lifetime.md` §6.3): a non-stream Reader's
+    /// A non-stream Reader's
     /// `WorkClass::Reader` lifecycle registration follows the DETACHED, uncancellable dispatch closure
     /// past a dropped caller future (phase 1), and — for the governed admin executor seam shared by
     /// `index_job`/`list_indexes`/`schema` — survives task completion via a travelling clone inside a
@@ -4139,7 +4139,7 @@ mod phase5_tests {
         )
         .expect("service starts");
 
-        // ---- Phase 1: read-class EXPLAIN/PROFILE dispatch (§4.3) -------------------------------
+        // ---- Phase 1: read-class EXPLAIN/PROFILE dispatch -------------------------------
 
         // Pin the controlled unified entry and manually poll it ONCE with a no-op waker, so it parses,
         // registers, admits, and spawns the detached dispatch closure without depending on the
@@ -4183,7 +4183,7 @@ mod phase5_tests {
         );
 
         // Release the parked closure. It runs the dispatch, publishes its terminal to the now-dropped
-        // receiver (ignored — the outcome is definitive regardless), and (per this story) drops its
+        // receiver (ignored — the outcome is definitive regardless), and (by design) drops its
         // registration — all BEFORE signaling the completion channel awaited here.
         dispatch_hold.open();
         dispatch_done_rx
@@ -4194,7 +4194,7 @@ mod phase5_tests {
             0
         );
 
-        // ---- Phase 2: admin projections (§4.4) --------------------------------------------------
+        // ---- Phase 2: admin projections --------------------------------------------------
 
         // Pin and manually poll TWO representative `schema()` calls once each against the SAME closed
         // admin latch, and wait for both hook arrivals — each call mints its own `WorkId`, so this
@@ -4267,9 +4267,9 @@ mod phase5_tests {
         );
     }
 
-    /// S3f3-AC and the parent S3f closure (`plan/5/stories/20.2-s3f-registration-lifetime.md` §6.4): a
-    /// streaming Reader's `WorkClass::Reader` registration follows the producer task/sink/batch/handle
-    /// fan-out (§4.5) — it survives producer completion while EITHER a retained completed
+    /// A streaming Reader's
+    /// `WorkClass::Reader` registration follows the producer task/sink/batch/handle
+    /// fan-out — it survives producer completion while EITHER a retained completed
     /// [`ServerReadHandle`] OR a retained buffered `ServerReadBatch` remains, and is removed
     /// synchronously only when the LAST such owner drops. This is the regression boundary at which
     /// S3c's service-local post-await `drop(registration)` would have removed the entry as soon as the
@@ -4286,7 +4286,7 @@ mod phase5_tests {
         // snapshot/sink still held); its arrival channel proves the producer actually reached that
         // point. The existing per-task completion signal (made `pub(crate)` for this test, S3f3) fires
         // at the very end of `run_server_read` — AFTER the terminal is published, the serving-claim
-        // share released, AND (per this story) the task's OWN registration share dropped — so receiving
+        // share released, AND (by design) the task's OWN registration share dropped — so receiving
         // it is the deterministic "task share removed" boundary, never a sleep or the terminal-receiver
         // wakeup alone.
         let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
@@ -4421,7 +4421,7 @@ mod phase5_tests {
 
     // ---- 20.2-S3o6: DrainReaders adapter -----------------------------------------------------------
 
-    /// S3o6-AC1 (`plan/5/stories/20.2-s3o6-drainreaders-adapter.md` §4.1): a real `WorkClass::Reader`
+    /// A real `WorkClass::Reader`
     /// registration gates production slot 6 (`DrainReaders`) and the subsequent `Stopping`
     /// publication, exactly mirroring `finish_commits_waits_for_past_commit_writer_terminal`'s slot-4
     /// proof but for a real streaming read instead of a real gated write.
@@ -4476,7 +4476,7 @@ mod phase5_tests {
         read_hook.latch = Some(Arc::clone(&latch));
         read_hook.completed = Some(completed_tx);
 
-        // One standalone lifecycle (mirrors S3n4 §7.2 step 3): cloned into the instrumented
+        // One standalone lifecycle (mirrors S3n4): cloned into the instrumented
         // `DrainReaders` action below and moved into the coordinator, so the streaming read's
         // registration and the slot-6 wait share one registry once `finish_start` derives the service
         // lifecycle from this exact coordinator. Hook-wired via `Lifecycle::new_with_test_event_sender`
@@ -4663,8 +4663,8 @@ mod phase5_tests {
 
     // ---- 20.3-Q13: ReadDispatch shutdown drain and terminal truth ---------------------------------
 
-    /// Q13-AC1 (`plan/5/stories/20.3-q13-dispatch-read-drain.md` §2, the drain/shutdown-truthfulness
-    /// subclaim of 20.3-A7): a registered ReadDispatch parked at the real post-spawn
+    /// A registered ReadDispatch parked
+    /// at the real post-spawn
     /// `dispatch_drive_hold` remains fully charged after real shutdown slot 3 cancels its registered
     /// token; the real default D7 slot 6 (`DrainReaders`) genuinely parks on
     /// `wait_for_class_drained(WorkClass::Reader)`; and releasing the task lets it complete naturally,
@@ -4967,8 +4967,8 @@ mod phase5_tests {
 
     // ---- 20.3-Q15: AdminProjection shutdown drain and terminal truth ------------------------------
 
-    /// Q15-AC1 (`plan/5/stories/20.3-q15-admin-drain.md` §2, the drain/shutdown-truthfulness subclaim of
-    /// 20.3-A7 — the final A7 subclaim after Q12/Q13/Q14): a registered AdminProjection (the production
+    /// A registered AdminProjection
+    /// (the production
     /// `schema()` route) parked at the real post-spawn `admin_drive_hold` remains fully charged after
     /// real shutdown slot 3 cancels its token; the real default D7 slot 6 (`DrainReaders`) genuinely
     /// parks on `wait_for_class_drained(WorkClass::Reader)`; releasing the task lets it complete
@@ -5081,7 +5081,7 @@ mod phase5_tests {
             0
         );
 
-        // Move the pinned future INTO the scope (Phase 5 Slice 20.3-Q15 gotcha #3): if any assertion
+        // Move the pinned future INTO the scope (drop before join): if any assertion
         // below panics, the moved future — and any ready `AdminRead` trapped in its oneshot receiver —
         // must drop while this closure unwinds, BEFORE `thread::scope` attempts to join the still-
         // parked shutdown thread. Leaving it outside would deadlock panic cleanup: slot 6 would wait on
@@ -5271,19 +5271,19 @@ mod phase5_tests {
 
     // ---- 20.2-S3h: the close-vs-register admission race table -------------------------------------
     //
-    // `plan/5/stories/20.2-s3h-admission-race-table.md` owns 20.2-A2: only `Running` admits/registers
+    // Only `Running` admits/registers
     // new query/admin work, and registration/step-2 are race-free. S2's
     // `admission_fence_linearizes_registration_against_draining` already proves the core one-lock
     // theorem on `Lifecycle::register_work`/`ShutdownCoordinator::publish_draining` directly; this
     // table composes that proof with S3c's live registration calls and S3f's actual work-owner
-    // lifetime, around a REAL `ExecutionService`, for every listed live entry family (§4).
+    // lifetime, around a REAL `ExecutionService`, for every listed live entry family.
 
-    /// Deadlock failsafe only — never an ordering oracle (§7). Every wait below is gated by an
+    /// Deadlock failsafe only — never an ordering oracle. Every wait below is gated by an
     /// attempted-lock `TestEvent`, a `TestGate`/`CapLatch`/`Latch` arrival, or a definitive
     /// completion signal; this bound only turns a genuine deadlock into a readable failure.
     const S3H_FAILSAFE: std::time::Duration = std::time::Duration::from_secs(10);
 
-    /// One of the seven live entry-point families from §4. Each selects its own expected
+    /// One of the seven live entry-point families. Each selects its own expected
     /// [`WorkClass`], downstream ownership hook, and typed Busy error; all seven share one
     /// table-driven harness for the three lock-interleaving columns.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5337,7 +5337,7 @@ mod phase5_tests {
         /// EITHER observed outcome — see its own doc for exactly how. `DirectRead` (streaming reads,
         /// Q03), `ControlledReader` (read-class dispatch, Q04), `AdminJob`/`AdminIndexes`/
         /// `AdminSchema` (admin projections, Q05), and `DirectWrite`/`ControlledWriter` (writer jobs,
-        /// Q06) are wired; each story added itself here in its own commit, never preemptively.
+        /// Q06) are wired; each was added here in its own commit, never preemptively.
         fn wins_registration_but_loses_handoff(self) -> bool {
             matches!(
                 self,
@@ -5363,10 +5363,10 @@ mod phase5_tests {
     /// the production defaults for everything except `CloseAdmission` (Phase 5 Slice 20.2-S3m did not
     /// change this fixture's own no-op slot 1, which is intentionally caller-owned test
     /// instrumentation, not the production `signal_stop()` action) — except the `CloseAdmission` slot
-    /// parks on `gate` (via `TestGate::enter`, lifecycle.rs §3.3) — AFTER core
+    /// parks on `gate` (via `TestGate::enter`, the lifecycle test gate) — AFTER core
     /// `Draining` publication (`ShutdownCoordinator::publish_draining`, which runs first) but BEFORE
     /// step 3's cancellation fan-out. This is the one test-only observation barrier the whole table
-    /// relies on (§5 steps 7/12, §6.1 steps 1/4/6, §6.2): freezing the coordinator here lets a
+    /// relies on (every cell below): freezing the coordinator here lets a
     /// winning live entry reach its real owner without being cancelled, and lets a losing entry be
     /// checked while state is exactly `Draining`. It changes no D7 step order or production action.
     fn actions_with_close_admission_gate(gate: Arc<TestGate>) -> ShutdownActions {
@@ -5386,9 +5386,9 @@ mod phase5_tests {
         )
     }
 
-    /// Every downstream ownership hook §3.4 lists, fresh per fixture: the case's own target hold
+    /// Every downstream ownership hook the table exercises, fresh per fixture: the case's own target hold
     /// starts closed (a fresh `CapLatch`/`Latch` is closed until `open()`), while the arrival
-    /// channels double as the §6.3 silence proof for the losing-column drivers (a call rejected
+    /// channels double as the silence proof for the losing-column drivers (a call rejected
     /// before admission can never reach any of them, regardless of which one is this fixture's
     /// actual target).
     struct CaseHooks {
@@ -5506,7 +5506,7 @@ mod phase5_tests {
             }
         }
 
-        /// Panic-safe cleanup (§7): idempotently open every hold this fixture installed, regardless
+        /// Panic-safe cleanup: idempotently open every hold this fixture installed, regardless
         /// of which one (if any) is actually parked.
         fn open_all_holds(&self) {
             if let Some(hold) = &self.read_hook.pre_columns_hold {
@@ -5523,7 +5523,7 @@ mod phase5_tests {
             }
         }
 
-        /// §6.3's silent-drive proof: no rejected call ever reached any downstream ownership hold,
+        /// The silent-drive proof: no rejected call ever reached any downstream ownership hold,
         /// and no writer-lane job ever started.
         fn assert_silent(&self) {
             assert!(
@@ -5549,9 +5549,9 @@ mod phase5_tests {
         }
     }
 
-    /// The raw outcome of running one [`EntryCase`] (§7: "an internal test enum may erase differing
-    /// successful result types"). The `Controlled*` variants carry the routed lane (`lane_out`)
-    /// alongside the query result so a losing call's `lane_out == None` proof (§6.3) travels with it.
+    /// The raw outcome of running one [`EntryCase`]; the enum erases the differing
+    /// successful result types. The `Controlled*` variants carry the routed lane (`lane_out`)
+    /// alongside the query result so a losing call's `lane_out == None` proof travels with it.
     enum CaseRunResult {
         DirectRead(Result<(ServerReadHandle, ServerReadBatch), ServerReadError>),
         DirectWrite(Result<StatementOutcome, ServerWriteError>),
@@ -5568,11 +5568,11 @@ mod phase5_tests {
         AdminSchema(Result<AdminRead<SchemaView>, ServerAdminError>),
     }
 
-    /// Run ONE [`EntryCase`]'s valid statement/call (§4) to completion on a test-owned
-    /// current-thread Tokio runtime (§7 — never `rt-multi-thread`, never the caller's own executor;
+    /// Run ONE [`EntryCase`]'s valid statement/call to completion on a test-owned
+    /// current-thread Tokio runtime (never `rt-multi-thread`, never the caller's own executor;
     /// this is a plain `#[test]`). For `DirectRead`, drains the single-row fixture fully (mirroring
     /// `registration_outlives_work_until_completion`) so the caller can perform the S3f
-    /// handle-then-batch drop sequence (§5 step 10) without a second await point on another thread.
+    /// handle-then-batch drop sequence without a second await point on another thread.
     fn run_case(case: EntryCase, service: &Arc<ExecutionService>) -> CaseRunResult {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -5635,14 +5635,14 @@ mod phase5_tests {
         }
     }
 
-    /// Q03-Q06 compatibility: all seven entry cases now have a second race after registration wins.
-    /// Once the registration gate opens, `publish_draining` may seal before the entry reaches
-    /// `begin_submission`; that rejection is the A2-correct outcome, while an adversarial schedule may
-    /// still let submission win. Therefore the cell releases the downstream hold before joining,
-    /// verifies the outcome it actually observed, and permits a transient registered-count snapshot
+    /// All seven entry cases have a second race after registration wins: once the registration
+    /// gate opens, shutdown can seal the handoff (`publish_draining`) before the entry reaches
+    /// `begin_submission`, so the entry is rejected; an adversarial schedule may still let
+    /// submission win. Therefore the cell releases the downstream hold before joining, verifies the
+    /// outcome it actually observed, and permits a transient registered-count snapshot
     /// of 0 or 1 only for these handoff-wired cases.
     ///
-    /// The 20.3-A2 outcome for a case that wins registration but LOSES the SEPARATE submission-handoff
+    /// The outcome for a case that wins registration but LOSES the SEPARATE submission-handoff
     /// race (`EntryCase::wins_registration_but_loses_handoff`): the same typed Busy error verified
     /// for a closure-wins cell, applied here to the actually-observed rejection, plus proof the
     /// transient registration is already gone (RAII unwound synchronously, on the entry's own thread,
@@ -5758,7 +5758,7 @@ mod phase5_tests {
         }
     }
 
-    /// Verify the registration-wins outcome (§5 steps 9-11): the case-appropriate success, the S3f
+    /// Verify the registration-wins outcome: the case-appropriate success, the S3f
     /// retained-owner boundary, and both class counts zero only after the actual owner(s) drop.
     fn verify_registration_win(
         service: &Arc<ExecutionService>,
@@ -5931,8 +5931,8 @@ mod phase5_tests {
         }
     }
 
-    /// Verify a losing outcome (§6.3): the exact typed Busy error/code and `lane_out`, matched
-    /// structurally per the plan's exhaustive error table. Mirrors `admission_rejects_when_not_running`'s
+    /// Verify a losing outcome: the exact typed Busy error/code and `lane_out`, matched
+    /// structurally, one arm per case type. Mirrors `admission_rejects_when_not_running`'s
     /// `match result { Ok(_) => panic!(..), Err(e) => e }` idiom — the success types here (a live
     /// handle, an `AdminRead`) are not `Debug`, so `Result::expect_err` cannot be used.
     fn verify_typed_busy(result: CaseRunResult) {
@@ -6010,7 +6010,7 @@ mod phase5_tests {
         }
     }
 
-    /// The §6.3 resource/hook baselines, taken before a losing call and asserted unchanged after it
+    /// The resource/hook baselines, taken before a losing call and asserted unchanged after it
     /// (mirrors `admission_rejects_when_not_running`'s baseline/probe method). `guard_strong` is
     /// `Option<usize>` (Phase 5 Slice 20.2-S3r): this harness's caller-supplied coordinator (via
     /// `start_with_test_hooks_and_shutdown_coordinator`) installs its own no-op slot 9, so the
@@ -6044,7 +6044,7 @@ mod phase5_tests {
         }
     }
 
-    /// Panic-safe cleanup (§7): idempotently opens every gate/hold a cell installed, so a failed
+    /// Panic-safe cleanup: idempotently opens every gate/hold a cell installed, so a failed
     /// assertion between "parked" and "released" can never leave a worker thread, blocking-pool
     /// task, or the synchronous shutdown coordinator parked indefinitely. `TestGate::open`/
     /// `CapLatch::open`/`Latch::open` are all idempotent, so this is harmless even on a clean run
@@ -6064,7 +6064,7 @@ mod phase5_tests {
         }
     }
 
-    /// One registration-wins cell (§5): registration linearizes while `Running` even though step 2
+    /// One registration-wins cell: registration linearizes while `Running` even though step 2
     /// is already contending, and the winning entry reaches its real owner and is proven tracked
     /// through the S3f boundary before shutdown is allowed to finish.
     fn registration_wins_cell(case: EntryCase) {
@@ -6140,8 +6140,8 @@ mod phase5_tests {
 
             // 7. Wait for the post-publication `CloseAdmission` action gate — causally after core
             //    `Draining` publication and before step 3's cancellation fan-out. A case already wired
-            //    to Q02's handoff (`EntryCase::wins_registration_but_loses_handoff`, Phase 5 Slice
-            //    20.3-Q03-Q06) is overwhelmingly likely to lose the SEPARATE submission race and so never
+            //    to the submission handoff (`EntryCase::wins_registration_but_loses_handoff`) is
+            //    overwhelmingly likely to lose the SEPARATE submission race and so never
             //    reach its downstream hold (see that method's doc) — but not with an absolute,
             //    scheduler-independent guarantee, so this fixture must not unconditionally block waiting
             //    for an arrival that could legitimately never come.
@@ -6206,7 +6206,7 @@ mod phase5_tests {
         });
     }
 
-    /// One closure-wins cell (§6.1): step 2 wins the handoff, so the contending entry returns its
+    /// One closure-wins cell: step 2 wins the handoff, so the contending entry returns its
     /// exact typed Busy result with no resource acquisition.
     fn closure_wins_cell(case: EntryCase) {
         let path = tmp_path("s3h_closure_wins");
@@ -6214,7 +6214,7 @@ mod phase5_tests {
         let db =
             TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
 
-        // Losing shape (§6.1 step 1): every hold starts OPEN, so a bug that let a rejected call slip
+        // Losing shape: every hold starts OPEN, so a bug that let a rejected call slip
         // through could never hang this fixture.
         let hooks = CaseHooks::new(true);
         let close_lock_gate = TestGate::new();
@@ -6258,7 +6258,7 @@ mod phase5_tests {
             });
             close_lock_gate.wait_until_arrived();
 
-            // 3. Take the §6.3 baselines, then start the live entry and wait for its attempted lock.
+            // 3. Take the baselines, then start the live entry and wait for its attempted lock.
             let baseline = Baseline::capture(&service);
             let entry = scope.spawn({
                 let service = Arc::clone(&service);
@@ -6304,7 +6304,7 @@ mod phase5_tests {
         });
     }
 
-    /// One entry case run against an already-`Draining` service (§6.2): every otherwise-valid entry
+    /// One entry case run against an already-`Draining` service: every otherwise-valid entry
     /// started after step 2 has published `Draining` returns the same typed Busy result.
     fn already_draining_case(case: EntryCase, service: &Arc<ExecutionService>, hooks: &CaseHooks) {
         let baseline = Baseline::capture(service);
@@ -6328,7 +6328,7 @@ mod phase5_tests {
         hooks.assert_silent();
     }
 
-    /// The already-`Draining` column (§6.2): one shared service, held at the post-publication action
+    /// The already-`Draining` column: one shared service, held at the post-publication action
     /// gate, exercises every entry case sequentially while state is exactly `Draining`.
     fn already_draining_column() {
         let path = tmp_path("s3h_already_draining");
@@ -6387,27 +6387,27 @@ mod phase5_tests {
         });
     }
 
-    /// 20.2-A2 / S3h-AC1: the close-vs-register outcome table (§4) over the four live entry
+    /// The close-vs-register outcome table over the four live entry
     /// families — direct read, direct write, controlled Reader/Writer dispatch, and all three admin
     /// projections — proves that only `Running` admits/registers new work and that registration and
-    /// step 2 are race-free, by composing S2's proved lifecycle-lock linearization with S3c's live
-    /// registration calls and S3f's actual work-owner lifetime.
+    /// step 2 are race-free, by composing the proved lifecycle-lock linearization with the live
+    /// registration calls and the actual work-owner lifetime.
     ///
-    /// 20.3-`Q07`-AC1 / 20.3-A2 (full cross-family closure): now that `Q03`-`Q06` have wired every
-    /// production [`WorkKind`] through Q02's same-registration [`WorkHandoff`], this same table is
+    /// Full cross-family closure: every production [`WorkKind`] is now wired through the
+    /// same-registration [`WorkHandoff`], so this same table is
     /// ALSO the one path-table proof that no request accepted after `Draining` creates a new
     /// blocking task, writer job, snapshot, permit, or reservation. [`EntryCase::ALL`] is the
     /// exhaustive inventory of the seven centralized production registration paths (`DirectRead`,
     /// `DirectWrite`, `ControlledReader`, `ControlledWriter`, `AdminJob`, `AdminIndexes`,
     /// `AdminSchema`); each controlled row's one fixture statement stands in for every syntactic
     /// variant sharing that row's registration site — `ControlledReader` for both an
-    /// `EXPLAIN`/`PROFILE`-of-a-read dispatch and, through the same `(Read, false)` seam Q03 already
-    /// covers, a plain streaming read under `execute_query_controlled`; `ControlledWriter` for a
+    /// `EXPLAIN`/`PROFILE`-of-a-read dispatch and, through the same `(Read, false)` seam the
+    /// streaming-read handoff test already covers, a plain streaming read under `execute_query_controlled`; `ControlledWriter` for a
     /// controlled plain write, a write-`PROFILE`, and DDL with or without a modifier, all reaching
     /// the two writer-job builders' one shared `try_send`.
     ///
-    /// The three interleaving columns compose with `Q03`-`Q06`'s four focused physical-boundary
-    /// tests (`streaming_read_handoff_guards_both_production_routes`,
+    /// The three interleaving columns compose with four focused physical-boundary handoff
+    /// tests (one per production route family: `streaming_read_handoff_guards_both_production_routes`,
     /// `dispatch_read_handoff_guards_production_route`,
     /// `admin_projection_handoff_guards_all_production_routes`,
     /// `writer_handoff_guards_all_production_job_routes`): `registration_wins_cell` accepts only a
@@ -6419,13 +6419,13 @@ mod phase5_tests {
     /// read-queue depth, active reads/writes, the active-service guard share) and each family's
     /// downstream silence hooks are the resource half of the proof: a rejected call acquires no
     /// permit/reservation, and a snapshot cannot open because every snapshot open lives inside
-    /// already-submitted blocking work (`Q03`-`Q05`) or the one already-submitted writer job (`Q06`)
-    /// — never inside a caller rejected before submission.
+    /// already-submitted blocking work (the streaming, dispatch and admin read routes) or the one
+    /// already-submitted writer job (the writer route) — never inside a caller rejected before submission.
     ///
     /// Scope: this proves non-creation/non-submission of NEW admitted work after closure only. It
-    /// does not own cancellation or aggregate unwind of already-admitted work (`Q08`-`Q20`),
-    /// logging/backend-release/reopen/singleflight behavior (`Q21`-`Q29`), scheduler maintenance
-    /// quiescence (`S8`), or cross-surface embedded/HTTP/gRPC composition (`X11`) — those resources
+    /// does not own cancellation or aggregate unwind of already-admitted work,
+    /// logging/backend-release/reopen/singleflight behavior, scheduler maintenance
+    /// quiescence, or cross-surface embedded/HTTP/gRPC composition — those resources
     /// may legitimately remain alive during `Draining` and are separately owned.
     #[test]
     fn close_vs_register_outcome_table() {
@@ -6450,13 +6450,13 @@ mod phase5_tests {
     // close those remaining rows using `ShutdownCoordinator::replace_ready_action_for_test` — a
     // narrow #[cfg(test)] seam that substitutes exactly ONE slot of an already-built, otherwise-real
     // `default_shutdown_coordinator` before any shutdown caller exists, so every other slot, the
-    // lifecycle, and the coordinator identity remain the real ones a live `ExecutionService` owns.
-    // See `plan/5/stories/20.2-s3x-terminal-failure-matrix.md` for the exact per-row design.
+    // lifecycle, and the coordinator identity remain the real ones a live
+    // `ExecutionService` owns.
     // ==============================================================================================
 
     use std::sync::atomic::AtomicUsize;
 
-    /// S3x-AC1 row: log (`plan/5/stories/20.2-s3x-terminal-failure-matrix.md` §7). `JoinLog` is a
+    /// Row: log. `JoinLog` is a
     /// permanent 20.2 no-op with no real production fault source (S3q), so this is a live-coordinator
     /// INTEGRATION proof over an otherwise-real `default_shutdown_coordinator` with exactly one typed-
     /// error substitution — never a claim that a real log resource failed, flushed, or joined.
@@ -6520,8 +6520,8 @@ mod phase5_tests {
         assert_eq!(service.shutdown_coordinator().barriers(), snapshot);
     }
 
-    /// S3x-AC1 row: coordinator action panic + `Failed`-terminal multi-caller convergence
-    /// (`plan/5/stories/20.2-s3x-terminal-failure-matrix.md` §8). No production D7 action is expected
+    /// Row: coordinator action panic + `Failed`-terminal multi-caller convergence.
+    /// No production D7 action is expected
     /// to panic, so this substitutes the resource-free, already-permanent-no-op `CancelWork` slot with
     /// a closure that panics after being gated — proving both that the unchanged production
     /// `run_action` catches an action panic without it escaping any caller, AND (mirroring S3e's own
@@ -6701,8 +6701,8 @@ mod phase5_tests {
         assert_eq!(service.shutdown_coordinator().barriers(), snapshot);
     }
 
-    /// S3x-AC1 row: coordinator terminal invariant (`plan/5/stories/20.2-s3x-terminal-failure-matrix.md`
-    /// §9) — the currently-untested final classification. `DrainReaders` is replaced with a counted
+    /// Row: coordinator terminal invariant — the currently-untested final classification.
+    /// `DrainReaders` is replaced with a counted
     /// no-op while a real `WorkClass::Reader` registration is deliberately retained, so the real
     /// slot-3 cancellation fan-out and slot-6 `publish_stopping()` still run, but the coordinator's
     /// own post-loop "registry empty" check (never a per-step outcome) fails — exposing the real
@@ -6794,7 +6794,7 @@ mod phase5_tests {
 
     // ---- Q01: the lifecycle work-kind taxonomy (Phase 5 Slice 20.3-Q01) ----------------------------
 
-    /// Q01-AC1 (`plan/5/stories/20.3-q01-work-kind-registry.md` §2): every one of the seven centralized
+    /// Every one of the seven centralized
     /// service registration invocations records its exact `WorkKind`, in call order, and every kind
     /// projects to its unchanged D7 `WorkClass`. `QueryMode::Auto` is used for both unified-query calls
     /// so a parse/mode/pre-admission failure cannot make the history assertion pass for the wrong
@@ -6943,10 +6943,10 @@ mod phase5_tests {
     // ---- 20.3-Q03: streaming-read submission handoff -----------------------------------------------
 
     /// Which production streaming-read route a `streaming_read_handoff_guards_both_production_routes`
-    /// sub-case exercises (`plan/5/stories/20.3-q03-stream-handoff.md` §6): both converge on the SAME
+    /// sub-case exercises: both converge on the SAME
     /// registered streaming entry (`execute_read_parsed_registered`) and the SAME physical
-    /// `spawn_blocking` boundary, so covering both — not just one — is required for Q03-AC1's "both
-    /// production streaming-read entries" claim.
+    /// `spawn_blocking` boundary, so covering both — not just one — is required to show that every
+    /// production streaming-read entry is exercised.
     #[derive(Clone, Copy)]
     enum StreamRoute {
         Direct,
@@ -7002,7 +7002,7 @@ mod phase5_tests {
         }
     }
 
-    /// Q03-AC1 (`plan/5/stories/20.3-q03-stream-handoff.md` §2, the streaming subclaim of 20.3-A2): both
+    /// Both
     /// production streaming-read routes — direct `execute_read` and `execute_query_controlled`'s
     /// modifier-free Read arm — still stream an ordinary successful read exactly as before, and each
     /// deterministically refuses admission at the real physical `spawn_blocking` boundary once a real
@@ -7141,8 +7141,8 @@ mod phase5_tests {
 
                 // Run the route on a dedicated OS thread with its own current-thread Tokio runtime, so
                 // the real blocking `CapLatch::enter()` call inside `execute_read_parsed_impl` — which
-                // runs directly in async code, immediately before `begin_submission`, by design (§5.2
-                // of the story plan) — never blocks this test's own runtime.
+                // runs directly in async code, immediately before `begin_submission`, by design —
+                // never blocks this test's own runtime.
                 let query_service = Arc::clone(&sealed_service);
                 let query_thread = scope.spawn(move || {
                     let rt = tokio::runtime::Builder::new_current_thread()
@@ -7430,8 +7430,8 @@ mod phase5_tests {
 
     // ---- 20.3-Q04: read-class dispatch submission handoff -------------------------------------------
 
-    /// Q04-AC1 (`plan/5/stories/20.3-q04-dispatch-read-handoff.md` §2, the read-dispatch subclaim of
-    /// 20.3-A2): the sole production Read-class modifier route
+    /// The sole production Read-class
+    /// modifier route
     /// (`execute_query_controlled`'s `(Read, true)` arm) still resolves its existing concrete plan
     /// unchanged, and deterministically refuses admission at the real physical `spawn_blocking`
     /// boundary once a real `publish_draining` has sealed handoffs, returning the pre-existing
@@ -7707,10 +7707,10 @@ mod phase5_tests {
     // ---- 20.3-Q05: admin-projection submission handoff ----------------------------------------------
 
     /// Which production admin route a `admin_projection_handoff_guards_all_production_routes`
-    /// sub-case exercises (`plan/5/stories/20.3-q05-admin-handoff.md` §7): all three converge on the SAME
+    /// sub-case exercises: all three converge on the SAME
     /// generic registered admin entry (`execute_admin_read_registered`) and the SAME physical
-    /// `spawn_blocking` boundary, so covering all three — not just one — is required for Q05-AC1's
-    /// "each production admin entry" claim.
+    /// `spawn_blocking` boundary, so covering all three — not just one — is required to show that every
+    /// production admin entry is exercised.
     #[derive(Clone, Copy)]
     enum AdminRoute {
         Job,
@@ -7739,7 +7739,7 @@ mod phase5_tests {
         }
     }
 
-    /// Q05-AC1 (`plan/5/stories/20.3-q05-admin-handoff.md` §2, the admin subclaim of 20.3-A2): each of
+    /// Each of
     /// the three production admin entries — `index_job`, `list_indexes`, `schema` — still returns its
     /// actual governed projection value unchanged, positively invokes its generic projection exactly
     /// once, and keeps the travelling `AdminRead` as the Reader class's sole owner after task
@@ -8123,7 +8123,7 @@ mod phase5_tests {
         }
     }
 
-    /// Q06-AC1: all production Writer route shapes still return their concrete outcomes and invoke
+    /// All production Writer route shapes still return their concrete outcomes and invoke
     /// the shared `try_send` once; after a real handoff seal each returns Busy without invoking it.
     #[tokio::test(flavor = "current_thread")]
     async fn writer_handoff_guards_all_production_job_routes() {
@@ -8287,7 +8287,7 @@ mod phase5_tests {
 
     // ---- 20.3-Q17: queued-writer cancellation races Q16a's real production frontier ----------------
 
-    /// Q17-AC1 (`plan/5/stories/20.3-q17-queued-writer-cancel.md` §7): a real queued writer cancellation
+    /// A real queued writer cancellation
     /// and the sole writer's real physical dequeue share one Q16a arbiter and one payload. Four isolated
     /// sub-scenarios (fresh service/database each) prove: (A) a live-receiver queue-control win releases
     /// promptly and the later physical dequeue is a genuine storage-free no-op; (B) a too-late
@@ -8940,7 +8940,7 @@ mod phase5_tests {
 
     // ---- 20.3-Q18: dispatch cancellation is queued-only; dequeued dispatch drains through edge 5 --
 
-    /// Q18-AC1 (`plan/5/stories/20.3-q18-dispatch-drain-classification.md` §7): for both real
+    /// For both real
     /// `DispatchWrite` families — write-`PROFILE` and index DDL — a Q17 token cancellation while
     /// `Queued` returns exactly `ServerWriteError::Cancelled` without touching storage; after the
     /// writer wins `Dequeued`, a cancelled token plus an already-expired deadline cannot synthesize
@@ -9243,7 +9243,7 @@ mod phase5_tests {
                         .recv_timeout(S3H_FAILSAFE)
                         .expect("target completion after existing tail");
                     // Writer registration and active writes must already reflect completion before
-                    // the route-effect oracles run (plan §8.2 step 6).
+                    // the route-effect oracles run.
                     assert_eq!(
                         service.lifecycle.registered_work_count(WorkClass::Writer),
                         0,

@@ -4,8 +4,8 @@
 //! This is the first crate-level orchestration API that ties the service's synchronous D7 shutdown
 //! coordinator ([`crate::service::ExecutionService::shutdown`]) to the separately owned, asynchronous
 //! HTTP/gRPC listener serve tasks ([`crate::listener::HttpListenerJoin`] /
-//! [`crate::grpc::GrpcListenerJoin`], from Slices 20.2-S3j/S3k). Locked design decision ("Option (a),
-//! caller-runtime bridge", `plan/5/stories/20.2-status.md`): `StopListeners` signals only; this module
+//! [`crate::grpc::GrpcListenerJoin`], from Slices 20.2-S3j/S3k). Design decision (the
+//! caller-runtime bridge): `StopListeners` signals only; this module
 //! awaits HTTP/gRPC listener joins asynchronously, OUTSIDE the coordinator's own call stack. No
 //! coordinator action ever blocks the caller's current-thread runtime.
 //!
@@ -17,9 +17,9 @@
 //! `grax-server` has no host/binary yet (P6 CLI is a stub), so the listener-owning bridge
 //! ([`shutdown_and_join`]), its outcome/error types, and the listener spawn/join wrappers all stay
 //! `pub(crate)`: a future host story must choose and review its own public facade for those
-//! deliberately, rather than this story speculatively exporting them. Slice 20.2-S4d is the one
-//! narrow, deliberate exception: [`shutdown`] is production-public because the approved minimal
-//! shutdown facade (`plan/5/stories/20.2-status.md`) needs exactly one listener-free trigger reachable
+//! deliberately, rather than this module speculatively exporting them. Slice 20.2-S4d is the one
+//! narrow, deliberate exception: [`shutdown`] is production-public because the minimal
+//! shutdown facade needs exactly one listener-free trigger reachable
 //! from outside the crate — it takes no listener join and awaits no listener task.
 
 use std::sync::Arc;
@@ -44,7 +44,7 @@ pub(crate) type GrpcListenerCompletion =
 /// `ShutdownResult::Failed(..)` is still a completed coordinator result (the coordinator attempted all
 /// nine D7 slots, including listener signaling), so it is carried here, never treated as a bridge error.
 ///
-/// Every field here is read by this story's own test, but only through `shutdown_and_join` — itself
+/// Every field here is read by this module's own test, but only through `shutdown_and_join` — itself
 /// unreachable in the plain (non-test) library target until a future P6 host calls it.
 pub(crate) struct ShutdownAndJoinOutcome {
     #[allow(dead_code)]
@@ -66,7 +66,7 @@ pub(crate) struct ShutdownAndJoinOutcome {
 /// `StopListeners`, or guesses that D7 slot 1 ran. The caller decides what to do with the returned
 /// joins (e.g. await them directly, knowing shutdown may not have been signaled).
 ///
-/// This branch is deliberately never exercised, even by this story's own test (§7.3: the success-path
+/// This branch is deliberately never exercised, even by this module's own test (the success-path
 /// test does not manufacture a `spawn_blocking` panic/cancellation merely to reach it — S3e/lifecycle
 /// tests already own that panic/action-failure matrix). Its fields are therefore compiled and
 /// structurally preserved but unread by anything in-crate; a future P6 host is this seam's real reader.
@@ -337,16 +337,16 @@ mod phase5_tests {
         }
     }
 
-    /// The outcome of one post-join closure-probe attempt (story §7.4): never treat a timeout as
+    /// The outcome of one post-join closure-probe attempt: never treat a timeout as
     /// evidence either way.
     enum ProbeAttempt {
         /// A definitive signal that acceptance is closed: a connect-time refusal/reset/abort/broken
         /// pipe.
         Refused,
         /// A fresh TCP connection still succeeded. Because both listener tasks have already joined by
-        /// the time this probe runs, this is never closure evidence — retry within the bounded cap
-        /// (story §7.4: "a simple fresh TCP-connect classifier is enough: a successful connect is
-        /// `ValidResponse`, never closure evidence").
+        /// the time this probe runs, this is never closure evidence — retry within the bounded cap.
+        /// A successful TCP connection calls for another attempt; it does not establish closure.
+        /// Only a refusal is evidence of closure.
         ValidResponse,
         /// Neither of the above: a connect timeout/`WouldBlock` or any other unclassified error. This
         /// is silence, not evidence, and must never stand in for a refusal.
@@ -371,7 +371,7 @@ mod phase5_tests {
         }
     }
 
-    /// A bounded retry-until-refused loop (story §7.4): stops at the first definitive refusal, panics
+    /// A bounded retry-until-refused loop: stops at the first definitive refusal, panics
     /// immediately on any `Inconclusive` result (never folds a timeout into a refusal), and panics if
     /// the fixed attempt cap is exhausted without ever observing a definitive refusal.
     fn probe_until_refused(label: &str, addr: SocketAddr) {
@@ -393,9 +393,9 @@ mod phase5_tests {
         );
     }
 
-    /// S3t-AC1 (`plan/5/stories/20.2-s3t-caller-runtime-bridge.md` §1): the first caller-facing proof
+    /// The first caller-facing proof
     /// that composes S3e's coordinator single flight (A5), S3s's real nine-action D7 trace (A6), and
-    /// S3j/S3k's separately owned HTTP/gRPC listener joins (A8) through this story's own bridge —
+    /// S3j/S3k's separately owned HTTP/gRPC listener joins (A8) through this module's own bridge —
     /// never `ExecutionService::shutdown()` called directly, and never a synthetic/injected action
     /// table.
     #[tokio::test(flavor = "current_thread")]
@@ -459,7 +459,7 @@ mod phase5_tests {
             .await
             .expect("the gRPC listener binds and starts");
 
-        // --- Admit and hold one real HTTP request (story §7.1 point 5). ---
+        // --- Admit and hold one real HTTP request. ---
         let request_bytes = post_query_request_bytes();
         let client = tokio::task::spawn_blocking(move || {
             let mut stream =
@@ -494,7 +494,7 @@ mod phase5_tests {
             "the held HTTP read is the sole live Reader registration"
         );
 
-        // --- Drive the real bridge (story §7.2): one call owns both listener joins, a concurrent
+        // --- Drive the real bridge: one call owns both listener joins, a concurrent
         // second call owns neither, proving the pure-embedded/no-listener shape is valid. Do not
         // assume which becomes coordinator leader. ---
         let join_owning_bridge = tokio::spawn(shutdown_and_join(
@@ -545,7 +545,7 @@ mod phase5_tests {
         }
 
         // --- Release and require the held request to reach a definitive terminal, then await both
-        // bridge tasks (story §7.2 last paragraph). ---
+        // bridge tasks. ---
         //
         // `run_shutdown` fires every registered work item's `CancellationToken` (`cancel_registered_work`)
         // near slot 3, strictly before `ClassWaitParked(Reader)` can fire from slot 6's wait — already
@@ -589,7 +589,7 @@ mod phase5_tests {
             ),
         };
 
-        // --- Assert every result layer and the exact trace (story §7.3). ---
+        // --- Assert every result layer and the exact trace. ---
         assert_eq!(join_owning_outcome.shutdown, ShutdownResult::Stopped);
         match join_owning_outcome.http {
             Some(Ok(Ok(()))) => {}
@@ -630,7 +630,7 @@ mod phase5_tests {
             .iter()
             .all(|barrier| barrier.outcome == ShutdownStepOutcome::Completed));
 
-        // --- Definitive post-join closure probes (story §7.4): only now, after both joins have
+        // --- Definitive post-join closure probes: only now, after both joins have
         // actually resolved, is a fresh connection attempt deterministically refused. ---
         tokio::task::spawn_blocking(move || probe_until_refused("HTTP", http_addr))
             .await

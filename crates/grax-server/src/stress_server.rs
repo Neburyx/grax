@@ -3,9 +3,9 @@
 //! Analogue of `grax-storage/tests/stress_report.rs`/`stress_index.rs`,
 //! `grax-traverse/tests/stress_traverse.rs`, and `grax-query/tests/stress_query.rs`, but targeting the
 //! Phase 5 server surface (writer lane, read executor, HTTP/gRPC transports, cancellation, shutdown)
-//! rather than the single-process storage/query engine — see the research spec these tests implement
-//! against (`plan/5/stories/22h-s11-research-spec.md`; this story's own plan is
-//! `plan/5/stories/22h-s11-phase5-stress-suite.md`).
+//! rather than the single-process storage/query engine.
+//!
+//! The writer and read stress scenarios open a real temporary database and drive the server layer on it.
 //!
 //! Lives as a crate-root library module (`#[cfg(test)]`, like [`crate::phase5_gate`]) rather than under
 //! `tests/`, for the SAME reason `phase5_gate` does: these tests need the writer's/read-executor's own
@@ -14,12 +14,12 @@
 //! listeners, ordinary client traffic) belong in `tests/stress_server.rs` instead — none exist yet in
 //! this first slice.
 //!
-//! **Scale is deliberately reduced from the full research spec** for this first slice: the spec's own
-//! `stress_writer_queue_boundary_concurrent_waves` calls for 5 queue depths × 4 wave sizes × 200
-//! repetitions; this slice proves the identical boundary property at 3 depths × 1 repetition each,
-//! fast enough to run in a debug build every time rather than only under an explicit stress invocation.
-//! Scaling up (more depths, repeated waves, seeded randomization) is real, valuable follow-on work, not
-//! yet done here.
+//! **The small tests here are deliberately reduced; the larger sweeps already exist** as the
+//! `_full_scale` siblings. The writer-queue sweep runs 19 combinations (five depths; the zero-size
+//! wave is skipped) and the read-admission sweep runs 18 after filtering and deduplication. Each
+//! combination repeats 3 times by default; 200 and 100 are optional `GRAX_STRESS_REPEATS` settings.
+//! The small tests prove the same boundary at 3 points, once each, fast enough for every debug run.
+//! Seeded randomization is real, valuable follow-on work, not yet done here.
 
 #[cfg(test)]
 mod tests {
@@ -225,9 +225,9 @@ mod tests {
     /// accepts AT MOST `max_write_queue_depth` queued jobs beyond the one currently being processed --
     /// never more (silent over-admission) and never fewer (spurious rejection while capacity remains).
     ///
-    /// Scaled-down real-repository version of the research spec's own
-    /// `stress_writer_queue_boundary_concurrent_waves` (`plan/5/stories/22h-s11-research-spec.md`):
-    /// 3 queue depths, 1 wave each, rather than 5 depths × 4 wave sizes × 200 repetitions.
+    /// This is the scaled-down real-repository version of the full-scale sibling
+    /// `stress_writer_queue_boundary_concurrent_waves_full_scale`:
+    /// 3 queue depths, 1 wave each, rather than the sweep's 19 depth and wave-size combinations.
     ///
     /// For each depth: hold one "sentinel" job at the entry latch (dequeued -- OUT of the channel's own
     /// buffer -- so the buffer starts genuinely empty), offer `depth + 1` more jobs, and require exactly
@@ -372,10 +372,10 @@ mod tests {
         assert!(std::panic::catch_unwind(|| repeats_from(None, 0)).is_err());
     }
 
-    /// Full research-spec parameter sweep for `stress_writer_queue_boundary_concurrent_waves`
-    /// (`plan/5/stories/22h-s11-research-spec.md`): depths 1, 2, 8, 64, 256; at each depth, wave sizes
+    /// Full parameter sweep for `stress_writer_queue_boundary_concurrent_waves`:
+    /// depths 1, 2, 8, 64, 256; at each depth, wave sizes
     /// `depth-1`, `depth`, `depth+1`, and `4*depth`; [`stress_repeats`] repetitions per point
-    /// (default 3 -- the spec's own full count is 200).
+    /// (default 3; 200 is an optional `GRAX_STRESS_REPEATS` setting).
     ///
     /// Unlike the smaller sibling test above (a caller-sequenced `poll_once`-per-offer loop, one
     /// offer polled to a decision before the next is even constructed), each wave here is offered by
@@ -402,7 +402,7 @@ mod tests {
     /// regardless of which specific racing offer wins a slot, so — unlike the smaller sibling test —
     /// this does not assert WHICH offer index is accepted, only the totals.
     ///
-    /// Runs in the default suite (a few seconds at the default repeat count). For the spec's full
+    /// Runs in the default suite (a few seconds at the default repeat count). For the full
     /// repeat count set `GRAX_STRESS_REPEATS=200` and run it alone, for example `cargo nextest run
     /// -p grax-server --release -E
     /// 'test(=stress_server::tests::stress_writer_queue_boundary_concurrent_waves_full_scale)'
@@ -603,9 +603,9 @@ mod tests {
     /// concurrently; every read beyond the cap must wait on the permit rather than execute, and the
     /// live count returns exactly to baseline once every read completes.
     ///
-    /// Scaled-down real-repository version of the research spec's own `stress_read_admission_cap_matrix`
-    /// (`plan/5/stories/22h-s11-research-spec.md`): 3 `(concurrency, inflight)` points, 1 wave each,
-    /// rather than 6 points × 5 offer sizes × 100 rounds.
+    /// This is the scaled-down real-repository version of the full-scale sibling
+    /// `stress_read_admission_cap_matrix_full_scale`: 3 `(concurrency, inflight)` points, 1 wave each,
+    /// rather than the sweep's 18 combinations of point and offered count.
     #[tokio::test]
     async fn stress_read_admission_cap_matrix() {
         for (concurrency, inflight) in [(1usize, 4usize), (2, 8), (4, 16)] {
@@ -700,30 +700,30 @@ mod tests {
     }
 
     /// Full parameter-MATRIX sweep of `stress_read_admission_cap_matrix`'s own EXECUTION-CONCURRENCY
-    /// boundary (`plan/5/stories/22h-s11-research-spec.md`) -- **this test does NOT validate the
+    /// boundary -- **this test does NOT validate the
     /// separate `max_inflight_reads` ADMISSION-cap boundary** (`ServerReadError::AdmissionFull`);
-    /// see the scope note below for exactly why, and this story's own Explicit exclusions for that
-    /// real, not-yet-done work. What IS covered: `(max_read_concurrency, max_inflight_reads)` at
+    /// see the scope note below for exactly why; that boundary is real, not-yet-done work. What IS
+    /// covered: `(max_read_concurrency, max_inflight_reads)` at
     /// `(1,1)`, `(1,8)`, `(2,2)`, `(2,17)`, `(8,8)`, `(8,64)`; at each point, offered-read counts
     /// `cap-1`, `cap`, `cap+1`, `2*cap`, `8*cap` (`cap` = `max_read_concurrency`, matching the
     /// smaller sibling test's own boundary property, generalized here to `expected_running =
     /// concurrency.min(wave)` rather than assuming `wave == concurrency`); [`stress_repeats`]
-    /// repetitions per point (default 3 -- the spec's own full count is 100).
+    /// repetitions per point (default 3; 100 is an optional `GRAX_STRESS_REPEATS` setting).
     ///
-    /// **Scope note (deliberate, documented restriction; round-1 review confirmed the mechanism is
-    /// correct).** An offered count is skipped whenever it exceeds `max_inflight_reads` for that
-    /// point (`w > 0 && w <= inflight`) -- offering MORE reads than the admission cap would trigger
+    /// **Scope note (deliberate, documented restriction).** An offered count is skipped whenever it
+    /// exceeds `max_inflight_reads` for that point (`w > 0 && w <= inflight`) -- offering MORE reads
+    /// than the admission cap would trigger
     /// `ServerReadError::AdmissionFull` (whose real precondition is exhausting the
-    /// `max_inflight_reads` semaphore), a real, distinct boundary the spec calls out separately
-    /// (its own guarantee text: "`max_inflight_reads` bounds queued plus active/undrained work")
+    /// `max_inflight_reads` semaphore), a real, distinct boundary
+    /// (queued reads, and reads with work or output still outstanding, hold admission slots)
     /// that neither this test nor its smaller sibling covers. Testing it correctly needs to
     /// classify a THIRD immediate outcome (admission-rejected, not merely pending-on-permit or
-    /// parked-in-drive); that is real, valuable, not-yet-done follow-on work (see this story's own
-    /// Explicit exclusions). Mixing it in here under the guise of "scaling up" would silently
-    /// narrow what "accepted" means without saying so; skipping those combinations keeps every
+    /// parked-in-drive); that is real, valuable, not-yet-done follow-on work. Mixing it in here
+    /// under the guise of "scaling up" would silently narrow what "accepted" means without saying so;
+    /// skipping those combinations keeps every
     /// assertion below well-defined and honest about what it actually proves.
     ///
-    /// Runs in the default suite (a few seconds at the default repeat count). For the spec's full
+    /// Runs in the default suite (a few seconds at the default repeat count). For the full
     /// repeat count set `GRAX_STRESS_REPEATS=100` and run it alone, for example `cargo nextest run
     /// -p grax-server --release -E
     /// 'test(=stress_server::tests::stress_read_admission_cap_matrix_full_scale)' --no-capture`.

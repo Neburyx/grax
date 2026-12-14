@@ -1,5 +1,5 @@
 //! The benchmark-owned current-thread Tokio runtime factory (Phase 5 Slice 21c's own locked
-//! boundary, `plan/5/phase-5-slice-21-sub-slices.md`).
+//! boundary).
 //!
 //! Every async harness component in this sub-slice constructs its runtime through
 //! [`current_thread_runtime`] rather than independently choosing a flavor — this is the one place the

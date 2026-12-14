@@ -834,7 +834,7 @@ async fn precommit_rollback_scenario() {
     let lane =
         WriterLane::new_with_hook(db.clone(), &cfg(8), claim(&db), hook).expect("build lane");
 
-    // Scheduling-safe progressive-deadline protocol (plan-review v3 §2): race the post-gate pre-drive
+    // Scheduling-safe progressive-deadline protocol: race the post-gate pre-drive
     // latch arrival against the terminal. If the terminal arrives first, the deadline was too small to
     // reach the gate (a gate-origin timeout) — retry with a larger deadline. Once the latch arrival
     // fires, the gate has been passed and the thread is parked pre-drive; spin the (still-live) deadline
@@ -5060,7 +5060,7 @@ async fn grpc_run_response_future_resolves_without_awaiting_execution() {
 
 // ---- 20.3-Q19: plain-write commit-truth via Q16a edges 3/4/5/6 ---------------------------------
 
-/// Q19-AC1 (`plan/5/stories/20.3-q19-plain-commit-truth.md` §7): for every dequeued `PlainWrite`,
+/// For every dequeued `PlainWrite`,
 /// the same Q16a arbiter that won dequeue supplies all terminal authority. Three isolated fresh
 /// fixtures prove the exact edge traces and effects:
 ///   Row A — pre-pipeline expired deadline wins edge 3 (`PrecommitControl`), no storage touch.
@@ -5342,7 +5342,7 @@ async fn plain_write_arbitration_distinguishes_precommit_from_irrevocable_commit
     }
 }
 
-/// Q20-AC1: the aggregate F-R2 owner (`WriterUnwindOwner`) holds every writer resource in the
+/// The aggregate F-R2 owner (`WriterUnwindOwner`) holds every writer resource in the
 /// correct field-drop order and publishes through Q16b on every exit path. This test forces a
 /// caught drive panic (inner, inside `catch_unwind`) to seal a Q16b publisher via edge 5, then
 /// forces an intentional outer panic after sealing but before `release_active`. The two
@@ -5555,7 +5555,7 @@ async fn writer_unwind_owner_drops_transaction_active_publisher_before_registrat
 
 // ---- 20.3-Q22: definitive outcome enqueue covers queue-control and dequeued paths ------- -------
 
-/// Q22-AC1 (`plan/5/stories/20.3-q22-definitive-outcome-enqueue.md` §7): for every explicitly
+/// For every explicitly
 /// completed writer terminal (queue-control winner and dequeued), exactly one `grax_server::write_outcome`
 /// event emits from Q16b's cached terminal before registration drops. A queue-control winner with a
 /// dropped receiver emits with delivered=false, status/code from terminal truth. The focused proof
@@ -5717,7 +5717,7 @@ async fn writer_definitive_outcome_covers_queue_control_dequeue_and_receiver_los
 
 // ---- 20.3-Q23: real join log — slot 8 seals/flushes/joins after Q22 outcome and writer join -----
 
-/// Q23-AC1 (`plan/5/stories/20.3-q23-real-join-log.md` §1): a started service owns exactly one
+/// A started service owns exactly one
 /// bounded log controller distinct from any host sink; D7 slot 8 seals, flushes, and joins that
 /// controller only after Q22's correlated writer-outcome event and slot-7's writer join, and before
 /// slot-9's backend/claim release.
@@ -5967,7 +5967,7 @@ async fn real_join_log_runs_after_writer_outcome_and_join_before_backend_release
 
 // ---- 20.3-Q24: log failure singleflight — BoundedLogJoinError → Failed, later slots complete ---
 
-/// Q24-AC1 (`plan/5/stories/20.3-q24-log-failure-singleflight.md` §1): a real `BoundedLogJoinError`
+/// A real `BoundedLogJoinError`
 /// from slot-8's `flush_and_join` maps to `ShutdownResult::Failed` at `JoinLog`; all earlier and
 /// later slots (including `ReleaseBackend`) still complete; a repeat `shutdown()` call returns the
 /// same cached result without re-running slot 8 (singleflight).
@@ -6084,7 +6084,7 @@ fn log_failure_maps_to_coordinator_failed_with_later_slots_completing() {
 
 // ---- 20.3-Q25: read backend release cell — db clone released before active-service claim ------
 
-/// Q25-AC1 (`plan/5/stories/20.3-q25-read-backend-release.md` §1): the read executor's `Database`
+/// The read executor's `Database`
 /// clone is wrapped in an explicitly releasable `DatabaseCell`; `release()` drops the clone while
 /// the executor and service remain allocated and the active-service claim is still held; the claim
 /// is released only afterward by the guard cells during real shutdown.
@@ -6119,7 +6119,7 @@ fn read_backend_cell_is_released_before_active_service_claim() {
 
 // ---- 20.3-Q26: service backend release cell — db clone released before active-service claim ----
 
-/// Q26-AC1: service's `Database` clone is wrapped in `DatabaseCell`; `scheduler_id()` and `state()`
+/// The service's `Database` clone is wrapped in `DatabaseCell`; `scheduler_id()` and `state()`
 /// remain readable after release; claim still held; full shutdown completes `Stopped`.
 #[test]
 fn service_backend_cell_is_released_before_active_service_claim() {
@@ -6156,7 +6156,7 @@ fn service_backend_cell_is_released_before_active_service_claim() {
 
 // ---- 20.3-Q27: slot 9 releases db cells then guards via real default coordinator -------------
 
-/// Q27-AC1: D7 slot 9, driven by the real `default_shutdown_coordinator`, releases both
+/// D7 slot 9, driven by the real `default_shutdown_coordinator`, releases both
 /// `DatabaseCell`s (read executor's then service's) before releasing the `ActiveServiceGuard`
 /// shares; claim is fully gone after shutdown.
 #[test]
@@ -6193,7 +6193,7 @@ fn slot9_releases_db_cells_then_guards_via_real_default_coordinator() {
 
 // ---- 20.3-Q28: full reopen oracle — stale clone rejected, fresh open succeeds ---------------
 
-/// Q28-AC1: after full shutdown, a stale pre-shutdown `db.clone()` is rejected with
+/// After full shutdown, a stale pre-shutdown `db.clone()` is rejected with
 /// `SchedulerStopped`; a genuine `Database::open` succeeds and the second service shuts down.
 #[test]
 fn full_reopen_oracle_stale_clone_rejected_then_fresh_open_succeeds() {
@@ -6255,7 +6255,7 @@ fn full_reopen_oracle_stale_clone_rejected_then_fresh_open_succeeds() {
 
 // ---- 20.3-Q29: real resource singleflight — concurrent shutdowns observe WaiterParked --------
 
-/// Q29-AC1: concurrent `service.shutdown()` callers all receive `ShutdownResult::Stopped`; at least
+/// Concurrent `service.shutdown()` callers all receive `ShutdownResult::Stopped`; at least
 /// one concurrent caller genuinely parks as a waiter while the first runs D7 (observed via
 /// `TestEvent::WaiterParked`); barriers show each slot ran exactly once; repeat call returns the
 /// cached result unchanged.
@@ -6392,7 +6392,7 @@ fn concurrent_shutdown_callers_all_receive_same_stopped_result() {
 
 // ---- 20.3-C3+C4: the exact commit test — one write before, one write after the commit point ----
 
-/// C3+C4-AC1 (A3 precommit half + A4): shutdown places one write before the storage commit point
+/// Shutdown places one write before the storage commit point
 /// and one write after it (past-commit-point write: the commit is blocked at the neutral barrier,
 /// mid-commit/fsync). Shutdown cancels/rolls back the former and waits for the latter; a genuine
 /// `Database::open()` reopen proves exactly one mutation landed.
@@ -7235,7 +7235,7 @@ async fn run_lifecycle_response_lost_case(path: TemporaryPath) {
 
 // ---- 20.3-L1: final assembly — seven-case lifecycle table test ---------------------------------
 
-/// L1-AC1 (A1): the canonical seven-case lifecycle table proves exactly the required terminal for
+/// The canonical seven-case lifecycle table proves exactly the required terminal for
 /// each of: queued, admitted, active-read, full-channel, precommit, committing, response-lost.
 #[tokio::test]
 async fn lifecycle_shutdown_table_queued_admitted_active_read_full_channel_precommit_committing_response_lost(

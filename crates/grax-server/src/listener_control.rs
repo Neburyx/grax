@@ -224,7 +224,7 @@ impl ListenerStopReceiver {
 mod phase5_tests {
     use super::*;
 
-    /// S3i-AC1: `signal_stop()` publishes and classifies a stop request without waiting for a
+    /// `signal_stop()` publishes and classifies a stop request without waiting for a
     /// listener loop to observe it or exit, on a current-thread runtime where no other task could
     /// make progress while `signal_stop()` itself runs; and a control whose last receiver was
     /// dropped before any signal reports typed delivery failure rather than either success variant.
@@ -232,7 +232,7 @@ mod phase5_tests {
     /// timeout-as-oracle, or elapsed duration.
     #[tokio::test(flavor = "current_thread")]
     async fn listener_stop_signal_is_nonblocking_on_current_thread() {
-        // --- Part 1 (story §6.1): successful non-blocking and idempotent path. ---
+        // --- Part 1: successful non-blocking and idempotent path. ---
         let control = StopListeners::new();
         let mut receiver = control.subscribe();
 
@@ -287,7 +287,7 @@ mod phase5_tests {
             .await
             .expect("fake listener task must not panic");
 
-        // --- Part 2 (story §6.2): typed delivery-failure path on a separate fresh control. ---
+        // --- Part 2: typed delivery-failure path on a separate fresh control. ---
         let failure_control = StopListeners::new();
         let failure_receiver = failure_control.subscribe();
         drop(failure_receiver);

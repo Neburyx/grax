@@ -261,12 +261,63 @@ pub struct OwnedDirectoryTarget {
     lock_identity: PathBuf,
     seal: [u8; 32],
     identity: DirectoryIdentity,
+    pin: DirectoryPin,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct DirectoryIdentity {
     volume: u64,
     object: u64,
+}
+
+/// Widen a raw `st_dev` / `st_ino` value to `u64`, sign-extending signed types as `as u64` does.
+#[cfg(unix)]
+fn widen_identity(raw: impl Into<i128>) -> u64 {
+    raw.into() as u64
+}
+
+/// An open directory descriptor held for the life of an ownership token. While it is open the
+/// filesystem cannot hand the claimed directory's inode to a replacement, because a freed inode can
+/// be reused immediately on some filesystems. This relies on the filesystem keeping live
+/// `(st_dev, st_ino)` pairs unique, as POSIX requires; some FUSE and overlay filesystems do not.
+#[cfg(unix)]
+struct DirectoryPin(std::os::fd::OwnedFd);
+
+#[cfg(not(unix))]
+struct DirectoryPin;
+
+impl DirectoryPin {
+    #[cfg(unix)]
+    fn verify(&self, expected: DirectoryIdentity) -> Result<(), StorageError> {
+        let stat =
+            rustix::fs::fstat(&self.0).map_err(|error| StorageError::Io(error.to_string()))?;
+        if (DirectoryIdentity {
+            volume: widen_identity(stat.st_dev),
+            object: widen_identity(stat.st_ino),
+        }) != expected
+        {
+            return Err(StorageError::Io(
+                "owned directory pin identity changed".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn verify(&self, _expected: DirectoryIdentity) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    #[cfg(all(
+        test,
+        any(target_vendor = "apple", target_os = "linux", target_os = "android")
+    ))]
+    fn try_clone(&self) -> Result<Self, StorageError> {
+        self.0
+            .try_clone()
+            .map(Self)
+            .map_err(|error| StorageError::Io(error.to_string()))
+    }
 }
 
 const OWNED_DIRECTORY_SEAL: &str = ".grax-owned-directory-seal";
@@ -574,7 +625,7 @@ fn ensure_unix_target_identity(
     path: &Path,
 ) -> Result<(), StorageError> {
     let TargetIdentity::Unix(expected) = expected;
-    if observed.st_dev as u64 != expected.volume || observed.st_ino != expected.object {
+    if widen_identity(observed.st_dev) != expected.volume || observed.st_ino != expected.object {
         return Err(StorageError::Io(format!(
             "database measurement target identity changed: {}",
             path.display()
@@ -1056,8 +1107,8 @@ fn validate_open_owned_directory(
     use rustix::fs::{fstat, openat, FileType, Mode, OFlags};
     use std::io::Read;
     let stat = fstat(directory).map_err(|error| StorageError::Io(error.to_string()))?;
-    if stat.st_dev as u64 != ownership.identity.volume
-        || stat.st_ino as u64 != ownership.identity.object
+    if widen_identity(stat.st_dev) != ownership.identity.volume
+        || widen_identity(stat.st_ino) != ownership.identity.object
     {
         return Err(StorageError::Io(format!(
             "opened directory identity changed: {}",
@@ -1291,8 +1342,8 @@ fn create_owned_directory_attempt_with(
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(io_error(error)),
         }
-        let identity = match opened_directory_identity(&staging) {
-            Ok(identity) => identity,
+        let (pin, identity) = match open_directory_pin(&staging) {
+            Ok(opened) => opened,
             Err(error) => {
                 return Err(StorageError::Io(format!(
                     "{error}; retaining unverified private directory attempt {}",
@@ -1316,6 +1367,7 @@ fn create_owned_directory_attempt_with(
             lock_identity: staging.clone(),
             seal,
             identity,
+            pin,
         };
         let install_result = (|| {
             let mut seal_file = std::fs::OpenOptions::new()
@@ -1431,7 +1483,7 @@ pub fn claim_owned_directory(path: &Path) -> Result<OwnedDirectoryTarget, Storag
         path.parent().expect("claim validation requires a parent"),
         ".grax-claim",
     )?;
-    let identity = opened_directory_identity(&staging)?;
+    let (pin, identity) = open_directory_pin(&staging)?;
     let seal_path = staging.join(OWNED_DIRECTORY_SEAL);
     let mut seal_file = std::fs::OpenOptions::new()
         .write(true)
@@ -1463,6 +1515,7 @@ pub fn claim_owned_directory(path: &Path) -> Result<OwnedDirectoryTarget, Storag
         lock_identity,
         seal,
         identity,
+        pin,
     };
     validate_owned_directory(path, &ownership)?;
     Ok(ownership)
@@ -1549,6 +1602,7 @@ fn validate_owned_directory(
     root: &Path,
     ownership: &OwnedDirectoryTarget,
 ) -> Result<(), StorageError> {
+    ownership.pin.verify(ownership.identity)?;
     if opened_directory_identity(root)? != ownership.identity {
         return Err(StorageError::Io(format!(
             "owned directory identity changed: {}",
@@ -1721,7 +1775,7 @@ fn rename_no_replace(_source: &Path, _destination: &Path) -> Result<(), StorageE
 }
 
 #[cfg(unix)]
-fn opened_directory_identity(path: &Path) -> Result<DirectoryIdentity, StorageError> {
+fn open_directory_pin(path: &Path) -> Result<(DirectoryPin, DirectoryIdentity), StorageError> {
     use rustix::fs::{fstat, open, Mode, OFlags};
     let fd = open(
         path,
@@ -1729,11 +1783,22 @@ fn opened_directory_identity(path: &Path) -> Result<DirectoryIdentity, StorageEr
         Mode::empty(),
     )
     .map_err(|error| StorageError::Io(error.to_string()))?;
-    let stat = fstat(fd).map_err(|error| StorageError::Io(error.to_string()))?;
-    Ok(DirectoryIdentity {
-        volume: stat.st_dev as u64,
-        object: stat.st_ino as u64,
-    })
+    let stat = fstat(&fd).map_err(|error| StorageError::Io(error.to_string()))?;
+    let identity = DirectoryIdentity {
+        volume: widen_identity(stat.st_dev),
+        object: widen_identity(stat.st_ino),
+    };
+    Ok((DirectoryPin(fd), identity))
+}
+
+#[cfg(not(unix))]
+fn open_directory_pin(path: &Path) -> Result<(DirectoryPin, DirectoryIdentity), StorageError> {
+    opened_directory_identity(path).map(|identity| (DirectoryPin, identity))
+}
+
+#[cfg(unix)]
+fn opened_directory_identity(path: &Path) -> Result<DirectoryIdentity, StorageError> {
+    open_directory_pin(path).map(|(_, identity)| identity)
 }
 
 #[cfg(windows)]
@@ -1789,7 +1854,9 @@ fn remove_owned_directory_in_place(
     let root_fd = openat(&parent_fd, name, flags, Mode::empty())
         .map_err(|error| StorageError::Io(error.to_string()))?;
     let stat = fstat(&root_fd).map_err(|error| StorageError::Io(error.to_string()))?;
-    if stat.st_dev as u64 != identity.volume || stat.st_ino as u64 != identity.object {
+    if widen_identity(stat.st_dev) != identity.volume
+        || widen_identity(stat.st_ino) != identity.object
+    {
         return Err(StorageError::Io(format!(
             "owned directory identity changed: {}",
             root.display()
@@ -1798,7 +1865,9 @@ fn remove_owned_directory_in_place(
     remove_open_directory_contents(&root_fd, root, true, before_remove)?;
     let final_stat = statat(&parent_fd, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|error| StorageError::Io(error.to_string()))?;
-    if final_stat.st_dev as u64 != identity.volume || final_stat.st_ino as u64 != identity.object {
+    if widen_identity(final_stat.st_dev) != identity.volume
+        || widen_identity(final_stat.st_ino) != identity.object
+    {
         return Err(StorageError::Io(format!(
             "owned directory identity changed before removal: {}",
             root.display()
@@ -1990,6 +2059,31 @@ mod tests {
             .status()
             .unwrap()
             .success());
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    fn fixture_pin() -> DirectoryPin {
+        #[cfg(unix)]
+        {
+            open_directory_pin(&std::env::temp_dir().canonicalize().unwrap())
+                .unwrap()
+                .0
+        }
+        #[cfg(not(unix))]
+        {
+            DirectoryPin
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn widen_identity_sign_extends_like_as_u64() {
+        for raw in [i32::MIN, -1, 0, 1, i32::MAX] {
+            assert_eq!(widen_identity(raw), raw as u64);
+        }
+        for raw in [0, 1, u64::MAX, u64::from(u32::MAX) + 1] {
+            assert_eq!(widen_identity(raw), raw);
+        }
     }
 
     impl OwnedDirectoryTarget {
@@ -2574,6 +2668,7 @@ mod tests {
             lock_identity: source.lock_identity.clone(),
             seal: other.seal,
             identity: other.identity,
+            pin: other.pin.try_clone().unwrap(),
         };
         assert!(copy_owned_directory(&mismatched, &destination_root).is_err());
         assert!(!destination_root.exists());
@@ -2875,6 +2970,7 @@ mod tests {
                 volume: 0,
                 object: 0,
             },
+            pin: fixture_pin(),
         };
 
         assert!(matches!(

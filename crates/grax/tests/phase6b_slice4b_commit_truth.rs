@@ -403,9 +403,9 @@ fn a_mutation_failure_after_a_staged_prefix_commits_no_prefix() {
 }
 
 /// Cancellation that arrives once the commit is already authoritative must NOT be reported as a
-/// failure, and must not un-persist anything -- the existing engine contract
-/// (`plan/v1/6b/phase-6b-slice-4-sub-slices.md`: "including definitive success if commit already
-/// became authoritative"), now exercised through an `UNWIND`-led write for the first time; see `cap.a4.unwind.limits`.
+/// failure, and must not un-persist anything -- the existing engine contract (a commit that has
+/// become authoritative is a durable success), now exercised through an `UNWIND`-led write for the
+/// first time; see `cap.a4.unwind.limits`.
 ///
 /// `drive_write_autocommit_with_entry`'s `on_commit_entry` callback is the exact commit-authority
 /// boundary, so firing the token from inside it is the one deterministic way to land a cancellation

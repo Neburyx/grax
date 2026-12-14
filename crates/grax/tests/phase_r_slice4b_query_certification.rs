@@ -1,10 +1,10 @@
-//! Phase R Slice 4, sub-slice 4b, Story 3 (RDB-R-BR05/F04, AC1): executable, end-to-end
+//! Phase R Slice 4, sub-slice 4b, Story 3: executable, end-to-end
 //! confirmation that the compiled `grax-query` route's batched `CREATE` ingest path stays
 //! mutation-only and never itself encounters 4a's typed bulk-ingest guard, even across multiple
 //! internal chunk boundaries. `grax-traverse`'s own
 //! `control_tests::batched_create_matches_streaming_across_chunk_boundaries` already proves
 //! chunking *correctness* directly against `grax-traverse`; this proves the same path is reachable
-//! and read-free when driven by a real compiled query, which is the audit evidence AC1 requires.
+//! and read-free when driven by a real compiled query.
 //!
 //! Deliberately does **not** use `Session::run_unwind_rows` (as
 //! `phase6b_slice4i_unwind_rows.rs` does): that helper always calls the *controlled* execution

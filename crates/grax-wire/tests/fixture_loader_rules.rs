@@ -18,7 +18,7 @@ fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/v2")
 }
 
-/// Copied from `grax-testkit/src/fixtures.rs:27-40` (division §3.1 copy rule), returning the
+/// Copied from `grax-testkit/src/fixtures.rs:27-40`, returning the
 /// testkit's panic message as an error.
 fn parse_family(name: &str) -> Result<FixtureFamily, String> {
     Ok(match name {

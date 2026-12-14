@@ -384,7 +384,7 @@ enum UnaryFrame<'a> {
     Committed,
 }
 
-/// The unary fold (division ruling Q1): a lone `WriteResult`, `DdlResult`, `Plan` or `Committed`
+/// The unary fold: a lone `WriteResult`, `DdlResult`, `Plan` or `Committed`
 /// frame, whose version and handle the caller has already checked. Protobuf has no unary `Rows`, so
 /// a read's buffered rows arrive as `Write` (U-46).
 fn fold_unary(frame: UnaryFrame<'_>) -> Result<ConsumerOutcome, ConsumerError> {
@@ -448,7 +448,7 @@ impl ReadFrame<'_> {
     }
 }
 
-/// The transport-neutral read-stream grammar (division §3.4 G).
+/// The transport-neutral read-stream grammar.
 #[derive(Default)]
 struct ReadStream {
     columns: Vec<String>,
@@ -562,7 +562,7 @@ fn check_message(code: WireErrorCode, message: &str) -> Result<(), ConsumerError
     }
 }
 
-/// The one mapping of a `WireError` into the consumer vocabulary (division §3.3, N9).
+/// The one mapping of a `WireError` into the consumer vocabulary.
 fn payload(e: WireError) -> ConsumerError {
     match e {
         WireError::UnsupportedVersion => ConsumerError::UnsupportedVersion,

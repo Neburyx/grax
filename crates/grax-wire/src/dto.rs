@@ -151,7 +151,7 @@ pub struct WireRequestedDeadline {
     pub timeout_ms: u64,
 }
 
-/// Stamped encoders emit `CURRENT` whatever the field holds (division §2.4).
+/// Stamped encoders emit `CURRENT` whatever the field holds.
 fn stamp_current<S: Serializer>(_: &WireVersion, serializer: S) -> Result<S::Ok, S::Error> {
     WireVersion::CURRENT.serialize(serializer)
 }

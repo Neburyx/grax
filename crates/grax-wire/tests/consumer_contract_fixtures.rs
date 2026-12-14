@@ -1,5 +1,5 @@
-//! The `all_cases` consumer mirror (division §3.9; story W6a-1, piece 1a-i): every call shape the
-//! consumers apply to `all_cases`, at both of its paths (F1). The other fixture shapes are mirrored
+//! The `all_cases` consumer mirror: every call shape the
+//! consumers apply to `all_cases`, at both of its paths. The other fixture shapes are mirrored
 //! by W1's `fixture_descriptor_shapes` and the W2–W5 decode and fold mirrors.
 
 use std::collections::BTreeSet;
@@ -39,8 +39,8 @@ fn all_cases_call_shapes() {
 const ITEMS: [&str; 2] = ["grax_wire::all_cases", "grax_wire::fixtures::all_cases"];
 
 /// Every path in a value position, as its joined segments. Copied from
-/// `tests/consumer_contract_consumer.rs` `ValueNames` (division §3.1 copy rule), changed to record
-/// whole paths so that the two spellings of `all_cases` are told apart (division §3.9). `use` trees
+/// `tests/consumer_contract_consumer.rs` `ValueNames`, changed to record
+/// whole paths so that the two spellings of `all_cases` are told apart. `use` trees
 /// and type positions are not visited, and `syn` leaves macro bodies unparsed.
 #[derive(Default)]
 struct ValuePaths(BTreeSet<String>);

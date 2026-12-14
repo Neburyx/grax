@@ -1,7 +1,7 @@
-//! Criterion 3 (division `plan/restore/stories/W4-division.md` W4-7): the checked and bounded
-//! response-direction helpers of `grax_wire::proto`, including the protobuf carrier depth budget
-//! that closes the response side of U-44 inside the kept logical 64 (H1) and the F4 committed-batch
-//! floor.
+//! The checked and bounded response-direction helpers of `grax_wire::proto`, including the
+//! protobuf carrier depth budget, which refuses cells within the logical nesting limit of 64
+//! that stock prost could not decode, and the minimum encoded length of a committed batch
+//! (which includes the echoed query handle).
 
 use std::collections::BTreeMap;
 

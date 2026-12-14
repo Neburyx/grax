@@ -1,4 +1,4 @@
-//! Criterion 1: `grax-wire` stays a leaf over `grax-core` (division §3 dependency set).
+//! Criterion 1: `grax-wire` stays a leaf over `grax-core`.
 
 use std::collections::BTreeSet;
 use std::process::Command;

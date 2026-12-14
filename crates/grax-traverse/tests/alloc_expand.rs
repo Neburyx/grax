@@ -1,4 +1,4 @@
-//! `alloc_expand` (V3 division F7, OQ-2): `Expand` adds **zero** allocations per relationship over
+//! `alloc_expand`: `Expand` adds **zero** allocations per relationship over
 //! the bare counted topology stream. The storage stream itself allocates sublinearly in degree
 //! (`grax-storage/tests/alloc_ops.rs`), so the assertion compares marginals: between hubs of N and
 //! 2N relationships, the operator's marginal minus the bare stream's marginal is 0.

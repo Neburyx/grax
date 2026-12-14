@@ -1,4 +1,4 @@
-//! The Control family's boundary and version cases (division §3.6): each versioned document class
+//! The Control family's boundary and version cases: each versioned document class
 //! rewritten to `format_version` 1, in every encoding a strict in-crate decoder refuses it in; the
 //! non-canonical spellings; and the encoded-byte bounds, each at its limit and one over.
 

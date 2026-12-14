@@ -1,7 +1,7 @@
-//! Criterion 2c (division `plan/restore/stories/W4-division.md` W4-5): the admin and control
-//! conversions of `grax_wire::proto` — capabilities, health, schema and cancel — with the version
-//! rule (U-49), the required sub-messages (U-45, U-47) and the wildcard-free `ServiceState` helper
-//! (W3 holistic N1).
+//! The admin and control conversions of `grax_wire::proto`: capabilities, health, schema and
+//! cancel. The tests cover the version rule and the required sub-messages, and a source scan
+//! checks that the `ServiceState` helpers have no wildcard match arm, so a new state cannot
+//! be mapped by default.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

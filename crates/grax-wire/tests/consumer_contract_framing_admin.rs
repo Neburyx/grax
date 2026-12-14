@@ -1,7 +1,7 @@
-//! Criterion 1 (story W3-4, split by E3): every consumer call shape and member use of the W3
-//! framing surface (inventory §1e) and of the admin, schema, health and capability documents
-//! (inventory §1f). W3-4a wrote the framing, admin and schema sections; W3-4b the capability and
-//! health sections.
+//! Every consumer call shape and member use of the framing surface and of the admin,
+//! schema, health and capability documents. The sections run framing first,
+//! then admin and schema, then capabilities and health, with the signatures
+//! at the end of the file.
 //!
 //! Each block cites the consumer line it mirrors (grax-server unless marked grax-cli; grax-server's
 //! `src/phase5_gate.rs` and `tests/phase5_gate.rs` are distinct files). A missing member, field,
@@ -38,7 +38,7 @@ fn query_handle() -> WireQueryHandle {
     WireQueryHandle::from_bytes([7; 16])
 }
 
-/// The longest effective deadline: `false` is longer than `true` (division §3.5 rule F).
+/// The longest effective deadline: `false` is longer than `true`.
 const LONGEST_DEADLINE: WireEffectiveDeadline = WireEffectiveDeadline {
     timeout_ms: u64::MAX,
     clamped: false,
@@ -56,7 +56,7 @@ const AMPLE: AppState = AppState {
     max_batch_bytes: 1 << 20,
 };
 
-// ---- adapter plumbing (inventory §1e) ------------------------------------------------------
+// ---- adapter plumbing ----------------------------------------------------------------------
 
 /// `http.rs:757-794`: the adapter's failure surface; wire errors ride tuple-variant constructors
 /// (`.map_err(HttpAdapterError::Encode)`, `admin.rs:107` `.map_err(HttpAdapterError::Decode)`), and
@@ -106,7 +106,7 @@ fn join_primed_lines(first: String, second: String) -> Vec<u8> {
     bytes
 }
 
-// ---- encoders and size checks (inventory §1e) ----------------------------------------------
+// ---- encoders and size checks --------------------------------------------------------------
 
 /// `http.rs:217-239`: one admitted-failure terminal, buffered or as one NDJSON record; the envelope
 /// moves by value into the NDJSON arm.
@@ -465,7 +465,7 @@ fn buffered_and_ndjson_encoder_shapes() {
     assert_eq!(error, WireError::NestingTooDeep);
 }
 
-// ---- rows writer (inventory §1e) -----------------------------------------------------------
+// ---- rows writer ---------------------------------------------------------------------------
 
 const DB: DatabaseId = DatabaseId(1);
 
@@ -726,7 +726,7 @@ fn writer_is_send() {
     assert_eq!(bytes, rows_identity(&["n"], None, &[row]));
 }
 
-// ---- commit-truth floor (inventory §1e) ----------------------------------------------------
+// ---- commit-truth floor --------------------------------------------------------------------
 
 /// `http.rs:622-627`; `listener.rs:164`: the router refuses a cap below the floor up front, which is
 /// what makes the committed fallback's `expect` infallible.
@@ -777,7 +777,7 @@ fn router_floor_shapes() {
     }
 }
 
-// ---- admin and schema documents (inventory §1f) --------------------------------------------
+// ---- admin and schema documents ------------------------------------------------------------
 
 /// grax-storage `JobKind` and `IndexState`, which grax-wire cannot name (it is a leaf over
 /// grax-core; grax-cli `administration.rs:27-30`).
@@ -1030,7 +1030,7 @@ fn admin_mapping_shapes() {
     ));
 }
 
-// ---- grax-cli rendering and client (inventory §1f) -----------------------------------------
+// ---- grax-cli rendering and client ---------------------------------------------------------
 
 /// grax-cli `administration.rs:87-101`.
 fn render_schema(schema: &WireSchemaResponse) -> String {
@@ -1258,7 +1258,7 @@ fn admin_client_shapes() {
     assert_eq!(embedded_index_job(&None), None);
 }
 
-// ---- grax-server gate reads (inventory §1f) ------------------------------------------------
+// ---- grax-server gate reads ----------------------------------------------------------------
 
 /// `tests/phase5_gate.rs:498-505` (and `decode_list`/`decode_schema`, `:523-540`): the error is
 /// rendered with `{e:?}`.
@@ -1375,7 +1375,7 @@ fn admin_gate_read_shapes() {
     assert_eq!(schema.property_keys, vec!["name", "age"]);
 }
 
-// ---- capabilities (inventory §1f) ----------------------------------------------------------
+// ---- capabilities --------------------------------------------------------------------------
 
 /// `capabilities.rs:19-24`.
 const MAX_HEALTH_CAPABILITY_ENTRIES: usize = MAX_CAPABILITY_ENTRIES;
@@ -1824,7 +1824,7 @@ fn advertisement_is_send_sync() {
     assert_eq!(count, Ok(8));
 }
 
-// ---- health (inventory §1f) ----------------------------------------------------------------
+// ---- health --------------------------------------------------------------------------------
 
 /// `service.rs:62-75`.
 #[derive(Clone, Copy, Debug)]
@@ -2000,7 +2000,7 @@ fn health_shapes() {
     );
 }
 
-// ---- signatures (inventory §1e, §1f) -------------------------------------------------------
+// ---- signatures ----------------------------------------------------------------------------
 
 /// `http.rs:1109-1116`: the six arguments, in order.
 type StartWithCellCap = fn(

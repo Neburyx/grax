@@ -1,5 +1,5 @@
 //! W5 criterion 2b: `consume_json_failure` and `consume_proto_failure` fold every canonical failure
-//! to the same `ConsumerFailure`, and reject the same faults in the order of division §3.4 D.
+//! to the same `ConsumerFailure`, and reject the same faults, each encoding in a fixed precedence.
 
 use std::time::Duration;
 
@@ -339,7 +339,7 @@ fn partial_plans_are_checked_on_both_encodings() {
     assert_eq!(json_with(uniform_bad.clone()), non_canonical);
     assert_eq!(proto_with(uniform_bad), non_canonical);
     // Mixed and non-canonical: mixed wins for in-memory JSON only. Protobuf converts the plan
-    // first, so the duration is reported (division §3.4 C, R2 fix 1).
+    // first, so the duration is reported.
     assert_eq!(
         json_with(mixed_non_canonical_plan()),
         Err(ConsumerError::MixedPlanProfiles)

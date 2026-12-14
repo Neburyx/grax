@@ -148,7 +148,7 @@ fn value_cases(cases: &mut Vec<FixtureCase>) {
         let twin = checked(&native_cell(&value));
         cases.push(protobuf_case(FixtureFamily::Value, name, &twin));
     }
-    // Well-formed cells outside the native model, encoded as cells; JSON only (division §3.6).
+    // Well-formed cells outside the native model, encoded as cells; JSON only.
     let refusals = [
         ("refuse_unsafe_int", WireCell::Int(MAX_SAFE + 1)),
         ("refuse_inf", WireCell::Float(f64::INFINITY)),

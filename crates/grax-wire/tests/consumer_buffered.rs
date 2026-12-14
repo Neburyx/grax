@@ -1,5 +1,5 @@
 //! W5 criterion 2a: `consume_json_response` folds the five buffered bodies, and its checks run in
-//! the order version, cells, table, plan (division §3.4 A-C).
+//! the order version, cells, table, plan.
 
 use grax_core::{DatabaseId, NodeId};
 use grax_wire::{
@@ -428,7 +428,7 @@ fn plan_check_reports_mixed_before_durations() {
             "{text:?}"
         );
     }
-    // Mixed wins over a non-canonical duration (in-memory JSON, §3.4 C).
+    // Mixed wins over a non-canonical duration (in-memory JSON).
     assert_eq!(
         consume(plan_body(vec![profiled(0, "01", vec![node(1, vec![])])])),
         mixed

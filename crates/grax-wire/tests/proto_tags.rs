@@ -1,9 +1,9 @@
-//! Criteria 1-i, 1-ii and 1-iii (division `plan/restore/stories/W4-division.md` §3.3): the tag
-//! proof, two independent ways sharing only the parsed `.proto`.
+//! The tag proof, two independent ways: a parser leg and an encode leg, which share only the
+//! parsed `.proto`.
 //! - **Parser leg:** `grax.proto` is parsed with a closed grammar after comment stripping, and
 //!   `src/proto.rs` is read with syn into the same descriptor model. The two item sets must be
 //!   equal and every message and enum must match its declaration. The `Value` arms are also
-//!   checked against the spec's arm table (N4), and the RPC types against tonic's bounds.
+//!   checked against the spec's arm table, and the RPC types against tonic's bounds.
 //! - **Encode leg:** every message is encoded by prost with sentinel fields, exhaustively and one
 //!   field at a time, and the raw `(field number, wire type)` keys must be the descriptor's.
 //! - **`ErrorCode` order:** values 1..=39 follow `grax_core::ErrorCode`'s declaration order.
@@ -684,7 +684,7 @@ fn rust_table() -> Descriptor {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Spec :646-658 `Value` arm table (N4)
+// Spec :646-658 `Value` arm table
 // ---------------------------------------------------------------------------------------------
 
 /// The spec's arms as `Value` fields, plus the logical `WireCell` names in table order.
@@ -913,7 +913,7 @@ fn comparator_reports_a_changed_tag() {
     );
 }
 
-/// Division §3.2 D: what tonic's generated service requires of its request and response types.
+/// What tonic's generated service requires of its request and response types.
 fn assert_rpc<T: prost::Message + Default + Send + Sync + 'static>() {}
 
 #[test]
@@ -945,7 +945,7 @@ fn value_arms_match_the_spec_table() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Encode leg (§3.3 C): prost's own output, walked as raw bytes
+// Encode leg: prost's own output, walked as raw bytes
 // ---------------------------------------------------------------------------------------------
 
 const VARINT: u8 = 0;
@@ -1386,9 +1386,9 @@ macro_rules! arm {
     };
 }
 
-/// Every `(message, field)` with exactly that field set (N3).
+/// Every `(message, field)` with exactly that field set.
 // One-field messages make `..Default::default()` redundant; every row keeps the same
-// "default, then one field" shape (division §3.3 C 2).
+// "default, then one field" shape.
 #[allow(clippy::needless_update)]
 fn per_field_instances() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     vec![
@@ -1640,7 +1640,7 @@ fn encode_leg_comparator_rejects_wrong_keys() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// `ErrorCode` order (§3.3 D, N2; R2-2's single owner)
+// `ErrorCode` order
 // ---------------------------------------------------------------------------------------------
 
 const CORE_CODES: [grax_core::ErrorCode; 39] = {

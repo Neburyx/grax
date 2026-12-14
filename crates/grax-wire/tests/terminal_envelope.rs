@@ -1,4 +1,4 @@
-//! Criterion 3b: the terminal envelope JSON, its spelling table (division §8) and
+//! Criterion 3b: the terminal envelope JSON, its spelling table and
 //! `decode_terminal_envelope`.
 
 use grax_wire::{

@@ -1,9 +1,9 @@
-//! Criterion 2b (division `plan/restore/stories/W4-division.md` W4-4): the protobuf value
-//! conversions under spec :642-679, both `run_request_params` constraints, and the U-44
-//! characterization. U-44 is decided by the owner (2026-12-07, "Keep 64, log for later"): depth 64
-//! is enforced in both directions, and the decodable-depth tests below characterize the raw codec
-//! gap. The checked response converter refuses cells past it (H1), and a gRPC Run request past it
-//! gets a typed `InvalidArgument` at the decode boundary (H2).
+//! The protobuf value conversions under spec :642-679, both `run_request_params` constraints, and
+//! the nesting-depth characterization. Depth 64 is enforced in both directions, and the
+//! decodable-depth tests below characterize the raw codec gap (cells within depth 64 that
+//! prost's decode limit still refuses). The checked response converter refuses cells past the
+//! decodable depth (lists past 48, maps past 32), and a gRPC Run request past it gets a typed
+//! `InvalidArgument` at the decode boundary.
 
 use std::collections::BTreeMap;
 

@@ -1,11 +1,11 @@
-//! Criterion 2 (story W6b-5, pieces 2-i and 2-ii; division §3.6): this file imports every name the
+//! Criterion 2: this file imports every name the
 //! consumers under `crates/{grax-server,grax-cli,grax-testkit}/**` and `bench/**` reference from
 //! `grax_wire` and `grax_wire::proto`, and a std-only scan of their comment-stripped text asserts
 //! that the referenced set is a subset of this file's own `use` items. Names under the public
-//! modules `cell`, `version`, `fixtures` and `proto` are keyed by full path (N6). The B1 check does
-//! the same for the variants of `proto::ExecutionMode` and `proto::ServiceState`. Criterion 3
-//! (story W6b-6): every member form a consumer uses is mirrored here or in a
-//! `consumer_contract_*.rs`, and every inventory §1 member is a syn-collected candidate.
+//! modules `cell`, `version`, `fixtures` and `proto` are keyed by full path. The variant check does
+//! the same for the variants of `proto::ExecutionMode` and `proto::ServiceState`. Criterion 3:
+//! every member form a consumer uses is mirrored here or in a `consumer_contract_*.rs`, and
+//! every `INVENTORY_MEMBERS` row is a syn-collected candidate.
 
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
@@ -59,8 +59,8 @@ use grax_wire::{
     WIRE_VERSION,
 };
 
-/// Every imported name used (division §3.1 as amended by A5, OQ-2): types through `PhantomData`,
-/// functions and constants as tuples of items, modules through a path, the B1 variants as arrays
+/// Every imported name used: types through `PhantomData`,
+/// functions and constants as tuples of items, modules through a path, the proto variants as arrays
 /// written through `proto::` so that the variant reader reads them.
 const _: () = {
     let _ = PhantomData::<(WireCell, WireEdge, WireNode, WirePath)>;
@@ -141,7 +141,7 @@ const _: () = {
     let _ = [proto::ServiceState::Failed];
 };
 
-/// Criterion 2's roots, relative to the workspace (division §3.6; `bench/**` has no consumer, F5).
+/// Criterion 2's roots, relative to the workspace (`bench/**` has no consumer).
 const CONSUMER_ROOTS: [&str; 4] = [
     "crates/grax-server",
     "crates/grax-cli",
@@ -149,15 +149,15 @@ const CONSUMER_ROOTS: [&str; 4] = [
     "bench",
 ];
 
-/// Public modules whose names are keyed by full module path (division §3.6, N6; `proto` so that a
+/// Public modules whose names are keyed by full module path (`proto` so that a
 /// `proto` name is never met by a top-level name of the same spelling).
 const PATH_MODULES: [&str; 4] = ["cell", "fixtures", "proto", "version"];
 
 /// A criterion-3 candidate: (type, member, kind), the kind `method`, `assoc` or `field`.
 type Member = (String, String, &'static str);
 
-/// Inventory §1 (`plan/restore/W/inventory.md`) members as `line kind Type name…` (division F7).
-/// Associated consts, enum variant fields and free functions are not members (p6 plan D5).
+/// The members the consumers use, as `line kind Type name…` (`line` only labels failures).
+/// Associated consts, enum variant fields and free functions are not members.
 const INVENTORY_MEMBERS: &str = "
 251 field WireVersion 0
 269 method WireError code
@@ -209,8 +209,8 @@ const INVENTORY_MEMBERS: &str = "
 492 field FixtureCase family encoding id path bytes
 ";
 
-/// The trait impls and trait members inventory §1 names, as `line Type item…` (A4, F7): not
-/// candidates, they rest on the mirrors. `Message` stands for every `prost` message.
+/// The trait impls and trait members listed with them, as `line Type item…` (`line` only labels
+/// failures): not candidates, they rest on the mirrors. `Message` stands for every `prost` message.
 const EXCLUDED_TRAIT_IMPLS: &str = "
 270 WireError Error Display
 273 WireErrorCode From
@@ -297,7 +297,7 @@ fn is_word(ch: char) -> bool {
 
 /// Removes `//` comments (doc comments included) and nested `/* */` comments, tracking string,
 /// raw-string and char literals so that `//` inside one is not a comment and a lifetime is not a
-/// char literal (division §3.6, N7). Literal contents are kept, or blanked to `""`.
+/// char literal. Literal contents are kept, or blanked to `""`.
 fn strip_comments(text: &str, keep_literals: bool) -> String {
     let c: Vec<char> = text.chars().collect();
     let at = |i: usize, s: &str| {
@@ -460,7 +460,7 @@ fn wire_paths(text: &str) -> Vec<Vec<String>> {
     out
 }
 
-/// The `proto::…` paths of a file importing `proto` (division §3.6): each `proto` token not after
+/// The `proto::…` paths of a file importing `proto`: each `proto` token not after
 /// `::` read as a use tree, so `use proto::{a, b::C};` expands like a plain path. A `proto` rename
 /// (A5.1) or a `self::`, `super::` or `crate::proto` path (p5 r1) would hide paths: each panics.
 fn proto_paths(text: &str) -> Vec<Vec<String>> {
@@ -541,7 +541,7 @@ fn surface_names(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The `proto::{ExecutionMode,ServiceState}::V` variants of `texts` (division §3.6, B1), keyed
+/// The `proto::{ExecutionMode,ServiceState}::V` variants of `texts`, keyed
 /// `Enum::V`. A lower-case `V` (`try_from`) is not a variant; anything else, a glob included, is.
 fn proto_variants(texts: &[(PathBuf, String)]) -> BTreeSet<String> {
     texts
@@ -575,7 +575,7 @@ fn workspace_texts() -> Vec<(PathBuf, String)> {
     texts
 }
 
-/// Criterion 3's candidates (division §3.6): `pub` fns of inherent `impl`s (`method` with a
+/// Criterion 3's candidates: `pub` fns of inherent `impl`s (`method` with a
 /// receiver, else `assoc`) and `pub` named or tuple fields (`field`; a tuple field is its index),
 /// keyed by the bare type name (p6 D1), with the `pub` types seen.
 #[derive(Default)]
@@ -584,7 +584,7 @@ struct Candidates {
     members: BTreeSet<Member>,
 }
 
-/// `Visibility::Public` only (`pub(crate)` is not a candidate, §3.6).
+/// `Visibility::Public` only (`pub(crate)` is not a candidate).
 fn public(vis: &syn::Visibility) -> bool {
     matches!(vis, syn::Visibility::Public(_))
 }
@@ -652,7 +652,7 @@ fn candidates(texts: &[String]) -> BTreeSet<Member> {
         .collect()
 }
 
-/// Every `.rs` file under this crate's `src/` (division §3.6: I-2 proves it is the module graph).
+/// Every `.rs` file under this crate's `src/` (`source_inventory.rs` shows it is the module graph).
 fn source_texts() -> Vec<String> {
     let mut files = Vec::new();
     collect_rs_files(
@@ -742,7 +742,7 @@ fn consumer_referenced_names_are_imported_by_the_surface() {
     );
 }
 
-/// B1 (the W4 carry): every `proto::ExecutionMode`/`proto::ServiceState` variant a consumer uses is
+/// The variant check: every `proto::ExecutionMode`/`proto::ServiceState` variant a consumer uses is
 /// named here; the surface names all 10 (`src/proto.rs:53-58`, `:510-517`).
 #[test]
 fn consumer_used_proto_variants_are_named_by_the_surface() {
@@ -915,8 +915,8 @@ fn consumer_member_uses_are_mirrored() {
     );
 }
 
-/// Criterion 3: each inventory §1 member is a candidate of its type and kind, and no trait impl or
-/// trait member it names is one (F7).
+/// Criterion 3: each listed member is a candidate of its type and kind, and no trait impl or
+/// trait member it names is one.
 #[test]
 fn inventory_members_are_candidates() {
     let candidates = candidates(&source_texts());

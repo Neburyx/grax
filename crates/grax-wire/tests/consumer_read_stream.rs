@@ -1,6 +1,6 @@
 //! W5 criteria 3b and 3c: the read-stream grammar over NDJSON records and protobuf `Run` frames.
-//! One logical case table runs on both encodings, each against one explicit expectation
-//! (division §3.4 G, H).
+//! One logical case table runs on both encodings, each against one explicit expectation, so the
+//! two encodings are held to the same grammar.
 
 use std::collections::BTreeMap;
 

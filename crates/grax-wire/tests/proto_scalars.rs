@@ -1,6 +1,6 @@
-//! Criterion 2a (division `plan/restore/stories/W4-division.md` W4-3): the scalar, enum, handle and
-//! deadline conversions of `grax_wire::proto`. The `grax_core` declaration-order proof of
-//! `ErrorCode` is W4-8's (R2-2); this file proves exhaustiveness and the 39-code round trip only.
+//! The scalar, enum, handle and deadline conversions of `grax_wire::proto`. This file proves
+//! exhaustiveness and the 39-code `ErrorCode` round trip only; the declaration-order proof of
+//! `grax_core`'s `ErrorCode` lives in `proto_tags.rs`.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;

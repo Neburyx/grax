@@ -1,7 +1,7 @@
-//! Criterion 2d (division `plan/restore/stories/W4-division.md` W4-6): the terminal, plan and body
-//! conversions of `grax_wire::proto`, with the version rule (U-49), the required oneof and
-//! sub-message (U-45), `Rows` → `WriteResult` (U-46) and the wildcard-free `TerminalReason` helper
-//! (p2 review finding 1).
+//! The terminal, plan and body conversions of `grax_wire::proto`, with the version rule, the
+//! required oneof and sub-message, `Rows` → `WriteResult`, and the wildcard-free `TerminalReason`
+//! helper (a source scan checks that its match
+//! has no wildcard arm).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;

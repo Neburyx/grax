@@ -1,5 +1,5 @@
 //! W5 criteria 3a and 1-ii: `fold_terminal_envelope` and `consume_proto_terminal`, which is exactly
-//! `proto_to_terminal_envelope` followed by the fold (division §3.4 E, F).
+//! `proto_to_terminal_envelope` followed by the fold.
 
 use grax_core::ErrorCode;
 use grax_wire::proto::{self, terminal_envelope};
@@ -82,7 +82,7 @@ fn failure(code: WireErrorCode) -> TerminalFoldOutcome {
     })
 }
 
-/// The §3.3 mapping, spelled out: only the version fault changes vocabulary.
+/// The mapping, spelled out: only the version fault changes vocabulary.
 fn routed(e: WireError) -> ConsumerError {
     match e {
         WireError::UnsupportedVersion => ConsumerError::UnsupportedVersion,

@@ -1,5 +1,5 @@
-//! The in-process facade's `Database`/`Session`/`WriteTxn`/`ResultSet` surface
-//! (`plan/5/phase-5-slices.md` slices 5.1 + 5.2a). [`Session::run`] runs one statement in auto-commit:
+//! The in-process facade's `Database`/`Session`/`WriteTxn`/`ResultSet` surface.
+//! [`Session::run`] runs one statement in auto-commit:
 //! a read query drives the read pipeline against a single fresh snapshot (binding, planning, and
 //! execution all read one point-in-time — no plan/execute skew); a write query
 //! (`CREATE`/`SET`/`REMOVE`/`DELETE`) drives the write pipeline through a fresh `WriteTxn` opened
@@ -256,7 +256,7 @@ impl Database {
         })
     }
 
-    /// The underlying storage handle. This is the seam the server (`grax-server`, P5 §2) wraps for
+    /// The underlying storage handle. This is the seam the server (`grax-server`) wraps for
     /// its writer lane and read executor, and a direct escape hatch for advanced use and compact
     /// test-fixture setup (interning a schema + laying down a base graph in one commit). Ordinary
     /// in-process use goes through [`Session`] and [`WriteTxn`].
@@ -1434,8 +1434,8 @@ pub fn drive_write_autocommit_with_fallible_entry<R>(
     Ok(result)
 }
 
-/// One coalesced write-batch member's statement drive (write-coalescing Story 2,
-/// `plan/write-coalescing-plan.md` §5). Runs `parsed` against an ALREADY-OPEN `write` **by
+/// One coalesced write-batch member's statement drive.
+/// Runs `parsed` against an ALREADY-OPEN `write` **by
 /// reference** and makes **no commit/rollback decision** — unlike every other `drive_write_*`
 /// function in this module, which each own a `WriteTxn` outright and always commit-on-`Ok`/
 /// rollback-on-`Err` themselves. A batch's physical commit is a separate, later step shared by every

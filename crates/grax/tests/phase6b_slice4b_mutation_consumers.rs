@@ -443,7 +443,7 @@ fn set_targets_preserve_their_distinct_entity_type_errors() {
 /// single-property and label forms, so the whole-property `Replace`/`Merge` branches — and the
 /// documented empty-merge exception — went untested with a carried value.
 ///
-/// Per ADR-083 (`plan/02-design-decisions.md:3427-3439`):
+/// Per ADR-083:
 /// - single-property, `Replace` (`SET r = {...}`), and **non-empty** `Merge` (`SET r += {...}`)
 ///   against a non-entity all raise `TraverseError::SlotNotEntity`;
 /// - a **label** target raises `TraverseError::SlotNotNode` instead (covered above);

@@ -1,5 +1,5 @@
-//! Source invariants J-1..J-7 of `grax-traverse` (V document, crate-wide constraints; V1 division
-//! §3.6): the in-crate equivalents of the closed inventory's obligations
+//! Source invariants J-1..J-7 of `grax-traverse` (crate-wide constraints): the in-crate
+//! equivalents of the closed inventory's obligations
 //! (`crates/grax-storage/tests/pins/closed_inventory.rs`), which cannot compile inside
 //! Phase RESTORE, plus the manifest, `local_read` and counted-cursor rules.
 
@@ -32,9 +32,9 @@ const FORBIDDEN: [&str; 7] = [
     "grax",
 ];
 
-/// J-7's list: every cursor- or stream-returning method of the consumed read traits (V2 division
-/// §3.2, from `IndexReadProduct`, `TopologyReadProduct`, `TraversalScanProduct` and `Topology`).
-/// `pair` returns an owned `Vec` and is excluded. Later divisions may only add (round-3 ruling 2).
+/// J-7's list: every cursor- or stream-returning method of the consumed read traits (from
+/// `IndexReadProduct`, `TopologyReadProduct`, `TraversalScanProduct` and `Topology`).
+/// `pair` returns an owned `Vec` and is excluded. The list may only grow.
 const J7_METHODS: [&str; 7] = [
     "label_cursor",
     "prop_index_cursor",
@@ -671,7 +671,7 @@ impl<'ast> Visit<'ast> for CursorCalls<'_> {
         syn::visit::visit_expr_path(self, path);
     }
 
-    /// A bang-macro body that parses as comma-separated expressions is walked like code (OQ-3); any
+    /// A bang-macro body that parses as comma-separated expressions is walked like code; any
     /// other body (`vec![x; n]`, item-like bodies, non-expression patterns) is not checked.
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         let parser = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
@@ -1102,7 +1102,7 @@ fn type_names(ty: &syn::Type, ident: &str) -> bool {
     finder.found
 }
 
-/// The counted helper set (V2 division §3.3), defined by rule so later openers join it without
+/// The counted helper set, defined by rule so later openers join it without
 /// editing the pin: `struct Counted`, its `impl`s, and any `pub(crate) fn` whose return type names
 /// `Counted`; plus the helpers' own imports ([`is_helper_use`]).
 fn is_helper_item(item: &syn::Item) -> bool {

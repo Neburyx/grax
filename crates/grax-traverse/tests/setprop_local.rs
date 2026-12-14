@@ -3,7 +3,7 @@
 //! V6b-1b (2-i-b): the label and merge forms, the `SET` type errors, and the failure legs.
 //!
 //! `LocalTraversalReadProduct` is sealed and only the write transaction hands out a `LocalRead`;
-//! J-6 keeps that call out of `src/`, so every `SetProp` proof lives here (division F3, OQ-7).
+//! J-6 keeps that call out of `src/`, so every `SetProp` proof lives here.
 
 use std::cell::Cell;
 use std::rc::Rc;

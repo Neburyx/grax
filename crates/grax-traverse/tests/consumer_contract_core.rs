@@ -1,4 +1,4 @@
-//! Criterion 1-ii (story V1-7): every consumer call shape of the V1 surface (inventory §1a), as
+//! Every consumer call shape of the V1 surface, as
 //! `grax-query`, `grax`, `grax-server` and `grax-cli` use it.
 //!
 //! Each block cites the consumer line it mirrors (`grax-query/src/` unless the path says otherwise).
@@ -28,7 +28,7 @@ use grax_traverse::{
     TraverseError,
 };
 
-/// The 17 root names of inventory §1a: the exact public surface of the crate root.
+/// The 17 V1 root names: the crate root's public surface before the V2 additions.
 const V1_ITEMS: [&str; 17] = [
     "TraverseError",
     "map_write_error",
@@ -49,7 +49,7 @@ const V1_ITEMS: [&str; 17] = [
     "SingleRow",
 ];
 
-/// The twelve V2 root names (V2 division §3.9), each added by the item story that root-exports it.
+/// The twelve V2 root names.
 const V2_ITEMS: [&str; 12] = [
     "AllNodesScan",
     "NodesByIds",
@@ -65,7 +65,7 @@ const V2_ITEMS: [&str; 12] = [
     "Distinct",
 ];
 
-/// The V3 names root-exported so far (V3 division §3.4).
+/// The V3 names root-exported so far.
 const V3_ITEMS: [&str; 6] = [
     "Expand",
     "ExpandInto",
@@ -75,11 +75,11 @@ const V3_ITEMS: [&str; 6] = [
     "VarTarget",
 ];
 
-/// The V3b name (V3b division §3.4): the one root name no consumer imports, reached through
+/// The V3b name: the one root name no consumer imports, reached through
 /// `Plan::shortest_path` (the V7 audit).
 const V3B_ITEMS: [&str; 1] = ["ShortestPath"];
 
-/// The V4 names landed so far (V4 division §3.4).
+/// The V4 names landed so far.
 const V4_ITEMS: [&str; 7] = [
     "AggKind",
     "aggregate_over",

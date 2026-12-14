@@ -1,4 +1,4 @@
-//! Criterion 2: `TraverseError` semantics (V1 division §3.3; the OV-7 text table). Reproduces the
+//! Criterion 2: `TraverseError` semantics, each variant's code and display text. Reproduces the
 //! consumer assertions that pin it (`grax-query/tests/phase5_error.rs:394-560`, `:2350-2790`;
 //! `phase6b_slice4b_privacy.rs:395-440`; `grax-cli/src/embedded_backend.rs:1585-1597`).
 
@@ -153,7 +153,7 @@ fn traverse_variant(e: &TraverseError) -> &'static str {
     }
 }
 
-/// Every variant with its §3.3 code and exact Display.
+/// Every variant with its code and exact Display.
 fn every_traverse_error() -> Vec<(TraverseError, ErrorCode, String)> {
     vec![
         (

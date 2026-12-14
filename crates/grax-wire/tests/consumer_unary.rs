@@ -1,5 +1,5 @@
 //! W5 criterion 2c: a lone unary `RowBatch` (`WriteResult`, `DdlResult`, `Plan`, `Committed`) folds
-//! through `consume_proto_run` with the buffered rules of 2a (division §3.4 H, ruling Q1).
+//! through `consume_proto_run` with the buffered rules of 2a.
 
 use std::collections::BTreeMap;
 
@@ -348,7 +348,7 @@ fn plan_frames_follow_the_plan_rules() {
         fold(unary(&plan(mixed))),
         Err(ConsumerError::MixedPlanProfiles)
     );
-    // No mixed-wins on protobuf: the conversion rejects the duration before uniformity (§3.4 C).
+    // No mixed-wins on protobuf: the conversion rejects the duration before uniformity.
     let mixed_and_non_canonical = vec![plan_node(0, Some("+1"), vec![plan_node(1, None, vec![])])];
     assert_eq!(
         fold(raw(&plan(mixed_and_non_canonical))),

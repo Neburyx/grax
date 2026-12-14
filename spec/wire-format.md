@@ -3,7 +3,7 @@
 > **Version authority:** this document is the Core-P5 baseline. V2-P02 and later may add result or
 > operation shapes only by incrementing `format_version` and updating every supported codec,
 > compatibility fixture, range, migration note, and fail-closed negotiation as required by
-> `plan/v2/04-core-v2-boundary-and-release-gates.md`.
+> the new shape.
 
 ## Value encoding
 

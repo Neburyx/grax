@@ -9,8 +9,8 @@
 //!
 //! Phase 5 Slice 20.3-Q21 adds [`BoundedLogController`] / [`BoundedLogProducer`]: a service-owned,
 //! non-cloneable controller with explicit seal, flush, and join — independent of the host [`LogSink`]
-//! and process-global subscriber. See `plan/5/stories/20.3-q21-bounded-log-owner.md` §1 for the locked
-//! logging policy. D7 slot-8 wiring is Q23's scope.
+//! and process-global subscriber.
+//! D7 slot-8 wiring is Q23's scope.
 
 use grax_core::resource::{MemoryGovernor, MemoryOwner, Reservation};
 use std::fmt;
@@ -394,7 +394,7 @@ fn enqueue(tx: &SyncSender<Vec<u8>>, dropped: &AtomicU64, cap: usize, buf: &[u8]
 
 // ---- Phase 5 Slice 20.3-Q21: BoundedLogController (service-owned, non-cloneable) ---------------
 
-/// Why construction of a [`BoundedLogController`] failed (Q21 §3).
+/// Why construction of a [`BoundedLogController`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum BoundedLogStartError {
     /// The governor's [`MemoryOwner::Logging`] reservation could not be satisfied.
@@ -406,7 +406,7 @@ pub enum BoundedLogStartError {
 }
 
 /// The cached, permanently repeatable terminal result of a [`BoundedLogController::flush_and_join`]
-/// (Q21 §3). `Clone + Copy + Eq` so every later call returns an identical value without re-joining.
+/// call; `Clone + Copy + Eq` so every later call returns an identical value without re-joining.
 /// Panic payload text is never retained or formatted: the raw `Box<dyn Any + Send>` is normalized to
 /// the unit `Panicked` variant (the host-owned global panic hook may independently observe it).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -422,7 +422,7 @@ pub enum BoundedLogJoinError {
     Panicked,
 }
 
-/// The service-owned, non-cloneable bounded log controller (Q21 §1, `plan/5/stories/20.3-q21-…`).
+/// The service-owned, non-cloneable bounded log controller.
 /// Owns exactly one bounded channel + one background writer thread + one [`MemoryOwner::Logging`]
 /// reservation. [`BoundedLogProducer`]s are issued before seal; seal is irreversible and idempotent;
 /// [`BoundedLogController::flush_and_join`] seals, drains, flushes, joins, caches the result, and

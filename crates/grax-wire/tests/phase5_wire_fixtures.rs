@@ -1,11 +1,11 @@
-//! The golden harness over `all_cases()` (division `W6b-division.md`, criterion 1; the binary name is
-//! pinned by `grax-server/tests/phase5_fixture_corpus.rs:11-13`). Criterion 1a (story W6b-1): every
-//! valid JSON case and `.ndjson` stream round-trips through its canonical decoder, and every
-//! `.ndjson` case is a Control stream of more than one record. Criterion 1b (story W6b-2): every
-//! valid `.pb` round-trips through its converters. Criterion 1c (story W6b-3): every invalid case is
-//! refused with its exact error, every case is in exactly one class, and the unsupported-version
-//! class rows are pinned to the crate's strict version-check sites. Criterion 1d (story W6b-4):
-//! every JSON case and its `.protobuf` twin fold to equal consumer or converter outputs.
+//! The golden harness over `all_cases()` (the binary name is pinned by
+//! `grax-server/tests/phase5_fixture_corpus.rs:11-13`), in four parts. 1a: every valid JSON case
+//! and `.ndjson` stream round-trips through its canonical decoder, and every `.ndjson` case is a
+//! Control stream of more than one record. 1b: every valid `.pb` round-trips through its
+//! converters. 1c: every invalid case is refused with its exact error, every case is in exactly
+//! one class, and the unsupported-version class rows are pinned to the crate's strict
+//! version-check sites. 1d: every JSON case and its `.protobuf` twin fold to equal consumer or
+//! converter outputs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,9 +29,9 @@ use grax_wire::{
 use prost::Message;
 use syn::visit::{self, Visit};
 
-// ---- the case classifier (division §3.2) -------------------------------------------------------
+// ---- the case classifier -----------------------------------------------------------------------
 
-/// Copied from `tests/fixture_producer.rs:29-43` (division §3.1 copy rule).
+/// Copied from `tests/fixture_producer.rs:29-43`.
 fn family_str(family: FixtureFamily) -> &'static str {
     match family {
         FixtureFamily::Request => "request",
@@ -63,7 +63,7 @@ enum Class {
 }
 
 /// By id, independently of the producer: the refusals, unsupported-version rewrites,
-/// non-canonical spellings and one-over bounds are invalid (criterion 1c); the rest by encoding.
+/// non-canonical spellings and one-over bounds are invalid (part 1c); the rest by encoding.
 fn class(case: &FixtureCase) -> Class {
     let id = case.id.as_str();
     let invalid = [
@@ -85,12 +85,12 @@ fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap_or_else(|error| panic!("not UTF-8: {error}"))
 }
 
-// ---- 1a: valid JSON cases (story W6b-1) --------------------------------------------------------
+// ---- 1a: valid JSON cases ----------------------------------------------------------------------
 
 /// Decodes a document and re-encodes it with `to_json`.
 type JsonRoundTrip = fn(&[u8]) -> Result<String, WireError>;
 
-/// The JSON column of division §3.3.
+/// The JSON round trip for a case, chosen by its family and name.
 fn json_round_trip(case: &FixtureCase) -> JsonRoundTrip {
     use FixtureFamily::{Admin, Cell, Control, Error, Health, Ndjson, Request, Response, Value};
     match (case.family, name(case)) {
@@ -229,7 +229,7 @@ fn ndjson_cases_are_control_streams() {
     }
 }
 
-// ---- 1b: valid protobuf cases (story W6b-2) ----------------------------------------------------
+// ---- 1b: valid protobuf cases ------------------------------------------------------------------
 
 /// Decodes a message, converts or consumes it, and re-encodes it.
 type PbRoundTrip = fn(&[u8]) -> Result<Vec<u8>, String>;
@@ -283,7 +283,7 @@ fn row_batch_round_trip(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(batch.encode_to_vec())
 }
 
-/// The protobuf column of division §3.3.
+/// The protobuf round trip for a case, chosen by its family and name.
 fn pb_round_trip(case: &FixtureCase) -> PbRoundTrip {
     use FixtureFamily::{Admin, Cell, Control, Error, Health, Ndjson, Request, Response, Value};
     match (case.family, name(case)) {
@@ -380,7 +380,7 @@ fn valid_protobuf_cases_round_trip_through_their_converters() {
     assert_eq!(count, 90);
 }
 
-// ---- 1c: invalid cases are rejections (story W6b-3) --------------------------------------------
+// ---- 1c: invalid cases are rejections ----------------------------------------------------------
 
 /// Accepted, or refused with the error's `Debug` spelling: `"UnsupportedVersion"` for both
 /// `WireError` and `ConsumerError`. Copied from `tests/fixture_producer.rs:1257-1261`.
@@ -393,7 +393,7 @@ type Refuses = fn(&[u8]) -> Result<(), String>;
 
 /// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
 /// refuses a version other than `CURRENT`. Copied from `tests/fixture_producer.rs:1265-1309`
-/// (division §3.1 copy rule); W6b-4 reuses these rows for its unsupported-version twins (N9).
+/// (the twin-fold tests below reuse these rows for their unsupported-version twins).
 const JSON_VERSIONED: [(&str, &str, Refuses); 13] = [
     ("request", "request.mode_read", |b| {
         refusal(decode_request(b))
@@ -590,7 +590,7 @@ fn every_case_is_classified_exactly_once() {
     assert_eq!(cases.len(), 232);
 }
 
-// ---- 1c: the versioned-class guard (division §3.5) ---------------------------------------------
+// ---- 1c: the versioned-class guard -------------------------------------------------------------
 
 /// A version-check site's target: a strict class row, or a re-check of a decoded JSON class.
 #[derive(Clone, Copy, Debug)]
@@ -919,9 +919,9 @@ fn site_scanner_keys_calls_by_enclosing_fn_and_ordinal() {
     assert_eq!(scanned, expected);
 }
 
-// ---- 1d: the float-aware comparator (story W6b-4) ----------------------------------------------
+// ---- 1d: the float-aware comparator ------------------------------------------------------------
 
-/// Copied from `tests/phase5_prop.rs:514-591` (division §3.1 copy rule; `json_eq_read` is not
+/// Copied from `tests/phase5_prop.rs:514-591` (`json_eq_read` is not
 /// needed here). A finite `f64` must equal a bare `serde_json` round trip of the expected value;
 /// every NaN equals every NaN (JSON canonicalizes NaN, U-16); the other exceptional values are exact.
 fn json_float_eq(expected: f64, actual: f64) -> bool {
@@ -999,7 +999,7 @@ fn json_eq_outcome(expected: &ConsumerOutcome, actual: &ConsumerOutcome) -> bool
     }
 }
 
-// ---- 1d: twins fold equal (story W6b-4) --------------------------------------------------------
+// ---- 1d: twins fold equal ----------------------------------------------------------------------
 
 /// Decoded, converted or folded, or the error's `Debug` spelling (the value-keeping `refusal`).
 fn wire<T, E: std::fmt::Debug>(converted: Result<T, E>) -> Result<T, String> {
@@ -1007,7 +1007,7 @@ fn wire<T, E: std::fmt::Debug>(converted: Result<T, E>) -> Result<T, String> {
 }
 
 /// Through a converter pair, both ways: the twin converts onto the JSON value, and the JSON value
-/// converts back onto the twin's message (division §3.4; D2).
+/// converts back onto the twin's message.
 fn both_ways<M: Message + Default + PartialEq, W: PartialEq>(
     json: Result<W, WireError>,
     pb: &[u8],
@@ -1018,8 +1018,8 @@ fn both_ways<M: Message + Default + PartialEq, W: PartialEq>(
     Ok(wire(to_wire(&message))? == json && to_proto(&json) == message)
 }
 
-/// The fold of division §3.4 for a JSON case and its twin's bytes: `Ok(true)` when they fold equal.
-/// The protobuf side is the comparator's `expected` (D4).
+/// The fold for a JSON case and its twin's bytes: `Ok(true)` when they fold equal.
+/// The protobuf side is the comparator's `expected`.
 fn twins_fold(json: &FixtureCase, pb: &[u8]) -> Result<bool, String> {
     use FixtureFamily::{Admin, Cell, Control, Error, Health, Ndjson, Request, Response, Value};
     let j = json.bytes.as_slice();
@@ -1141,7 +1141,7 @@ fn twins_fold(json: &FixtureCase, pb: &[u8]) -> Result<bool, String> {
                     proto::wire_terminal_envelope_to_proto,
                 )?)
         }
-        // Both refused by their class rows' strict decoders (the 1c copies, N9).
+        // Both refused by their class rows' strict decoders (the 1c copies).
         (Control, rewrite) if rewrite.starts_with("unsupported_version_") => {
             let class = rewrite.trim_start_matches("unsupported_version_");
             let refused = Err(format!("{:?}", WireError::UnsupportedVersion));
@@ -1152,7 +1152,7 @@ fn twins_fold(json: &FixtureCase, pb: &[u8]) -> Result<bool, String> {
     }
 }
 
-/// The `.protobuf` cases with no JSON sibling (division §4 W6b-4; U-62 for the third).
+/// The `.protobuf` cases with no JSON sibling.
 const PROTOBUF_ONLY: [&str; 3] = [
     "control.bound_value_bytes_exact.protobuf",
     "control.bound_value_bytes_one_over.protobuf",

@@ -19,7 +19,7 @@ fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/v2")
 }
 
-/// Copied from `grax-testkit/src/fixtures.rs:27-40`, reversed (division §3.1 copy rule).
+/// Copied from `grax-testkit/src/fixtures.rs:27-40`, reversed.
 fn family_str(family: FixtureFamily) -> &'static str {
     match family {
         FixtureFamily::Request => "request",
@@ -42,7 +42,7 @@ fn encoding_str(encoding: FixtureEncoding) -> &'static str {
     }
 }
 
-/// The manifest (division §3.7, OQ-2): one generic object per case in `all_cases()` order, keys
+/// The manifest: one generic object per case in `all_cases()` order, keys
 /// alphabetical (`preserve_order` is off), pretty-printed, with one trailing newline.
 fn render_manifest(cases: &[FixtureCase]) -> Vec<u8> {
     let entries: Vec<serde_json::Value> = cases
@@ -126,7 +126,7 @@ fn real_checked_corpus_matches_its_canonical_producer() {
     );
 }
 
-/// The only writer of the corpus (division §3.7, OQ-3). It never runs in the gate.
+/// The only writer of the corpus. It never runs in the gate.
 #[test]
 #[ignore = "rewrites fixtures/v2 from the producer; run by hand"]
 fn regenerate_checked_corpus() {

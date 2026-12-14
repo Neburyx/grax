@@ -24,9 +24,9 @@ use grax_wire::{
 };
 use prost::Message;
 
-// ---- the naming rule (division §3.2) -----------------------------------------------------------
+// ---- the naming rule ---------------------------------------------------------------------------
 
-/// Copied from `grax-testkit/src/fixtures.rs:27-47`, reversed (division §3.1 copy rule).
+/// Copied from `grax-testkit/src/fixtures.rs:27-47`, reversed.
 fn family_str(family: FixtureFamily) -> &'static str {
     match family {
         FixtureFamily::Request => "request",
@@ -41,7 +41,7 @@ fn family_str(family: FixtureFamily) -> &'static str {
     }
 }
 
-/// Reserved for the §3.6 boundary and version cases, which live in the Control family only.
+/// Reserved for the boundary and version cases, which live in the Control family only.
 const CONTROL_PREFIXES: [&str; 3] = ["unsupported_version_", "non_canonical_", "bound_"];
 
 /// The first way `case` breaks the naming rule, if any.
@@ -117,7 +117,7 @@ fn every_case_follows_the_naming_rule() {
 
 #[test]
 fn single_document_json_files_carry_no_trailing_newline() {
-    // Division §3.4: only `.ndjson` streams end with the newline `encode_ndjson_record` emits.
+    // Only `.ndjson` streams end with the newline `encode_ndjson_record` emits.
     for case in all_cases().iter().filter(|c| c.path.ends_with(".json")) {
         assert!(
             !case.bytes.ends_with(b"\n"),
@@ -208,7 +208,7 @@ fn naming_rule_checker_rejects_each_planted_violation() {
     }
 }
 
-// ---- the Request family (division §3.3) --------------------------------------------------------
+// ---- the Request family ------------------------------------------------------------------------
 
 struct Expected {
     name: &'static str,
@@ -377,7 +377,7 @@ fn request_cases_decode_to_their_documents() {
     }
 }
 
-// ---- the Value and Cell families (division §3.3, §3.6) -----------------------------------------
+// ---- the Value and Cell families ---------------------------------------------------------------
 
 fn family_ids(cases: &[FixtureCase], family: FixtureFamily) -> BTreeSet<&str> {
     cases
@@ -540,7 +540,7 @@ fn database_uuid_case_carries_all_sixteen_bytes() {
     }
 }
 
-// ---- the Error family (division §3.3, §3.5; story W6a-2) ---------------------------------------
+// ---- the Error family --------------------------------------------------------------------------
 
 /// No wildcard: a new `WireErrorCode` fails to compile here until its `<name>` is listed.
 fn error_name(code: WireErrorCode) -> &'static str {
@@ -601,7 +601,7 @@ fn error_detail(case: &FixtureCase) -> proto::ErrorDetail {
     proto::ErrorDetail::decode(case.bytes.as_slice()).unwrap_or_else(|e| panic!("{}: {e}", case.id))
 }
 
-/// The fold every pinned error id must give (division §3.5).
+/// The fold every pinned error id must give.
 fn public_failure(code: WireErrorCode) -> ConsumerFailure {
     ConsumerFailure {
         code,
@@ -712,7 +712,7 @@ fn tier_three_error_files_are_reproduced_byte_for_byte() {
     }
 }
 
-// ---- the Response and NDJSON families (division §3.3, §3.5; story W6a-3) -----------------------
+// ---- the Response and NDJSON families ----------------------------------------------------------
 
 fn row_batch_body(case: &FixtureCase) -> row_batch::Body {
     let batch =
@@ -871,7 +871,7 @@ fn response_and_ndjson_cases_decode_with_their_twins() {
     }
 }
 
-// ---- the Health and Admin families (division §3.3; story W6a-4) -------------------------------
+// ---- the Health and Admin families ------------------------------------------------------------
 
 /// Tier-3 `health/capability_populated.json`, recorded whole at
 /// `bench/claim-surface-inventory.json:190353-190362`; copied from `tests/health_capabilities.rs:59`.
@@ -976,7 +976,7 @@ fn health_capability_populated_is_the_tier_three_file() {
     );
 }
 
-// ---- the Control documents and streams (division §3.3, §3.5; story W6a-5) ---------------------
+// ---- the Control documents and streams --------------------------------------------------------
 
 /// Decodes one encoding of a document and re-encodes it as JSON, for comparison with a literal.
 type Renders = fn(&[u8]) -> String;
@@ -993,7 +993,7 @@ fn decoded<M: Message + Default>(bytes: &[u8]) -> M {
     M::decode(bytes).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// The NDJSON read-fold input: one record per newline-terminated line (division §3.4).
+/// The NDJSON read-fold input: one record per newline-terminated line.
 fn stream_records(case: &FixtureCase) -> Vec<WireNdjsonRecord> {
     let body = text(&case.bytes)
         .strip_suffix('\n')
@@ -1023,8 +1023,8 @@ const UNCLAMPED: Option<WireEffectiveDeadline> = Some(WireEffectiveDeadline {
 fn control_documents_decode_with_their_twins() {
     let cases = all_cases();
     // (name, literal, JSON renderer, twin renderer): spec :242 and :251 verbatim for the cancel
-    // documents; the requested deadline has no W4 conversion, so no twin; the query handle's twin
-    // follows the §3.3 rule (pass plan DV-1).
+    // documents; the requested deadline has no protobuf conversion, so no twin; the query handle
+    // is twinned.
     let documents: [(&str, &str, Renders, Option<Renders>); 7] = [
         (
             "query_handle",
@@ -1093,8 +1093,8 @@ fn control_documents_decode_with_their_twins() {
         ("terminal_reason_disconnect", reason("disconnect")),
     ];
 
-    // The §3.6 cases (W6a-6) and the `.ndjson` streams are outside this set; a stream twin would be
-    // a `.pb` and so would show up here.
+    // The boundary and version cases and the `.ndjson` streams are outside this set; a stream twin
+    // would be a `.pb` and so would show up here.
     let names = documents
         .iter()
         .map(|(name, _, _, twin)| (*name, twin.is_some()))
@@ -1252,7 +1252,7 @@ fn control_stream_mid_stream_error_is_an_in_band_error_terminal() {
     }
 }
 
-// ---- the unsupported-version cases (division §3.6; story W6a-6, piece 1f-i under E4) ------------
+// ---- the unsupported-version cases --------------------------------------------------------------
 
 /// Accepted, or refused with the error's `Debug` spelling: `"UnsupportedVersion"` for both
 /// `WireError` and `ConsumerError`.
@@ -1408,7 +1408,7 @@ fn unsupported_version_protobuf_cases_are_refused_by_their_strict_decoders() {
     }
 }
 
-// ---- the non-canonical and bound cases (division §3.6; story W6a-6, piece 1f-ii under E4) -------
+// ---- the non-canonical and bound cases ----------------------------------------------------------
 
 #[test]
 fn non_canonical_cases_are_refused_with_their_exact_errors() {
@@ -1604,13 +1604,13 @@ fn value_byte_bounds_hold_at_the_limit_and_one_over() {
         proto::wire_cell_to_checked_value(&WireCell::Str(longer)),
         Err(WireError::ResponseBufferOverflow)
     );
-    // Protobuf only (division §3.6).
+    // Protobuf only.
     for id in ["exact", "one_over"].map(|b| format!("control.bound_value_bytes_{b}")) {
         assert!(!cases.iter().any(|c| c.id == id), "{id}");
     }
 }
 
-// ---- producer coverage (division §2.2 1f closing check; story W6a-6, piece 1f-ii) --------------
+// ---- producer coverage -------------------------------------------------------------------------
 
 #[test]
 fn producer_covers_every_family_twin_and_pinned_id() {
@@ -1637,8 +1637,8 @@ fn producer_covers_every_family_twin_and_pinned_id() {
     ]);
     assert_eq!(bound, expected);
 
-    // §3.3 rows only: the §3.6 cases are outside the twin rule (N5), and so are the Value refusals
-    // and the `.ndjson` streams. The query handle is twinned (p3b DV-1).
+    // Twinned rows only: the boundary and version cases are outside the twin rule, and so are the
+    // Value refusals and the `.ndjson` streams. The query handle is twinned.
     let twinless = [
         "admin.index_ddl_request",
         "admin.index_job",

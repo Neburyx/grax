@@ -1,7 +1,7 @@
 """Concurrent-writer measurement over Grax's HTTP transport (`grax-serve`'s `POST /query`).
 
 Every incremental-write number published so far in this investigation
-(`docs/imdb-benchmark-findings.md` SS8.10-8.12, `imdb-incremental[-unwind].rs`) came from ONE thread
+(`imdb-incremental[-unwind].rs`) came from ONE thread
 issuing writes one at a time, in-process, with zero network latency between commits. Grax's write
 path is architecturally single-writer regardless (`crates/grax-server/src/writer.rs`: one dedicated
 `grax-writer` OS thread draining a bounded FIFO queue through the shared storage `WriteGate`), so

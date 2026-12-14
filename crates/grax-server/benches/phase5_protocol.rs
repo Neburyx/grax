@@ -183,8 +183,8 @@ fn protocol_overhead(c: &mut Criterion) {
     let runtime_flavor = format!("{:?}", rt.handle().runtime_flavor());
 
     // Diagnostic only — this invocation's own run mode is never asserted against this function's own
-    // transitional metadata below (see 21c-s4-run-provenance.md §3/§4.4 for why: a developer-smoke
-    // run's structurally-valid data must never be conflatable with genuine `p5` evidence, so no
+    // transitional metadata below (a developer-smoke run's structurally-valid data must never be
+    // conflatable with genuine `p5` evidence, so no
     // combinator is invented here).
     let run_mode = classify_current_run_mode();
     // Constructed ONCE and reused for BOTH the provenance gate below and this run's own evidence
@@ -972,7 +972,7 @@ fn read_executor_scaling(c: &mut Criterion) {
     // correction, see the runner's own doc for why) — asserting the SAME five bounds the dedicated
     // tests assert, via the SAME shared helper, OUTSIDE any timed closure. The TIMED sub-benchmarks
     // below (still driven by `run_concurrency_point` over THIS function's own `fixture`) are therefore
-    // untouched by the sampler: no timed measurement observes a sampler task (the §1d production seam
+    // untouched by the sampler: no timed measurement observes a sampler task (the production seam
     // does add a couple of uncontended atomic operations per permit transition to the measured read path;
     // see `ActiveReadCounter`'s own doc. With this bench target's `occupier-hold` test seam compiled in,
     // each streaming read also takes one uncontended mutex to look for an armed hold, which the timed
@@ -1288,7 +1288,7 @@ fn hf6_larger_than_cache(c: &mut Criterion) {
         dataset_edge_count: 1,
         store_cache_bytes: fixture.database().memory_capacity().store_cache,
         cache_state: "larger-than-cache".to_owned(),
-        // Genuinely accurate: this witness builds no property index at all (21c-S30's own §2.1).
+        // Genuinely accurate: this witness builds no property index at all.
         indexes: vec!["none".to_owned()],
         service_config_fingerprint: grax_server::ServerConfig::default().fingerprint(),
         runtime_flavor: format!("{:?}", fixture.runtime().handle().runtime_flavor()),

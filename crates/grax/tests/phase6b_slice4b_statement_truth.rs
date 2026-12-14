@@ -1,6 +1,6 @@
 //! Core-P6B Slice 4, sub-slice 4b, Pass 8 (Stories 21-22, proof-only): empty-input and later-row
 //! rollback breadth, and cancellation/deadline/commit-truth breadth — both across **every**
-//! operation family §4b names, not just the one Pass 6 happened to use.
+//! operation family the sub-slice covers, not just the one Pass 6 happened to use.
 //!
 //! Pass 6's Story 16 delivered eight commit-truth fixtures and **all eight are on the `CREATE`
 //! path**. So the gaps this file closes are:

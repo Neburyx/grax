@@ -1,5 +1,5 @@
 //! Criterion 2-b (story V7-5), over 2-a's value positions (story V7-1): the fluent plan as the
-//! consumers spell it (inventory §1g).
+//! consumers spell it.
 //!
 //! - `drive_materialize_into_sink` and `drive_plan_into_sink` (`grax-query/src/execute.rs:2102-2118`,
 //!   `:2168-2186`): as written, with `ExecError` as `TraverseError`, over a stand-in `ExecSink`.

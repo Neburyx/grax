@@ -2624,11 +2624,11 @@ const PAIR_SCRIPT: &str = concat!(":format table\n:timing off\n", pair_statement
 /// It is the per-statement shape assertions in that same test — not this count — that catch one
 /// statement being replaced by a different one of the same cardinality; the count alone cannot.
 ///
-/// 15, not 16: the plan's original inventory listed a 16th statement querying `n.profile` directly to
-/// reach the seeded nested list-of-map. That is not expressible -- `PROFILE` is a lexer keyword (used
-/// by `:profile <query>`) and the v1 grammar has no quoted-identifier escape -- so it is folded into
-/// statement 14's `properties(n)` call instead, which reaches the same seeded value through the map
-/// accessor. See the plan's deviation ledger.
+/// 15, not 16: a 16th statement querying `n.profile` directly to reach the seeded nested
+/// list-of-map is not expressible -- `PROFILE` is a lexer keyword (used by `:profile <query>`)
+/// and the v1 grammar has no quoted-identifier escape -- so statement 14's
+/// `properties(n)` call reaches that seeded value through the map accessor
+/// instead.
 const PAIR_SCRIPT_STATEMENT_COUNT: usize = 15;
 
 /// The leading control block used by the pair script, and the same block with timing flipped.

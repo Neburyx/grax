@@ -1,5 +1,5 @@
 //! Criterion 1-i (story W5-8, split E7 into 1-i-a and 1-i-b): every consumer call shape, member
-//! use and implied bound of the §1g items. 1-i-a is the buffered and failure surface
+//! use and implied bound of the consumer items. 1-i-a is the buffered and failure surface
 //! (`ConsumerOutcome`, `ConsumerFailure`, `ConsumerError`, `consume_json_response`,
 //! `consume_json_failure`, `consume_proto_failure`); 1-i-b is the terminal and read-stream surface
 //! (`ConsumerTerminal`, `TerminalFoldOutcome`, `ReadOutcome`, `ReadStreamViolation`,
@@ -965,7 +965,7 @@ fn terminal_fold_shapes() {
     ];
     let mut folds = Vec::new();
     for wire in envelopes {
-        // §1g: `consume_proto_terminal(&proto::TerminalEnvelope)` (no consumer yet; U-57).
+        // `consume_proto_terminal(&proto::TerminalEnvelope)` (no consumer yet).
         let proto_envelope = proto::wire_terminal_envelope_to_proto(&wire);
         let from_proto = grax_wire::consume_proto_terminal(&proto_envelope);
         let folded = grax_wire::fold_terminal_envelope(wire);
@@ -1167,7 +1167,7 @@ fn bench_protobuf_run_shape() {
 
 // ---- coverage guard ---------------------------------------------------------------------------
 
-/// Every §1g item (criterion 1-i). Each must appear here in a value position (a call, a literal, a
+/// Every item (criterion 1-i). Each must appear here in a value position (a call, a literal, a
 /// pattern or a variant path), not only in an import, a signature or a macro body.
 const ITEMS: [&str; 14] = [
     "consume_json_response",

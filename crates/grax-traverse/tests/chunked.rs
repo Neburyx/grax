@@ -1,4 +1,4 @@
-//! `MaterializeResults::drive_chunked` (V2 division V2-6, criterion 3c).
+//! `MaterializeResults::drive_chunked`.
 
 use std::cell::Cell;
 use std::num::NonZeroUsize;

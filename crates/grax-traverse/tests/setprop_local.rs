@@ -1,6 +1,6 @@
-//! `SetProp` (V6b division, story V6b-1: sub-criterion 2-i-a): the property and replace forms over
-//! real persisted databases, with read-your-own-writes through the write's local read view. Story
-//! V6b-1b (2-i-b): the label and merge forms, the `SET` type errors, and the failure legs.
+//! `SetProp`: the property and replace forms over real persisted databases, with
+//! read-your-own-writes through the write's local read view. It also covers the label and merge
+//! forms, the `SET` type errors, and the failure legs.
 //!
 //! `LocalTraversalReadProduct` is sealed and only the write transaction hands out a `LocalRead`;
 //! J-6 keeps that call out of `src/`, so every `SetProp` proof lives here.

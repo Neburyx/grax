@@ -223,7 +223,7 @@ fn renders_every_cell_family_end_to_end_in_one_real_table() {
 
     // Explicit per-column width tabulation (header length vs. this row's one rendered cell
     // length in that column), computed before transcribing the literal below rather than
-    // eyeballed, per the plan's instruction for this larger asymmetric fixture:
+    // eyeballed, as this larger asymmetric fixture warrants:
     //
     // col 0 "value": header=5, cell "42"=2                                        -> width 5
     // col 1 "node":  header=4, cell "(:Person {name:\"Ada\"})"=22                  -> width 22

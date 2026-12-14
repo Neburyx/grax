@@ -1,18 +1,18 @@
-//! The shortest-path surface (inventory §1c, `ShortestPath` row).
+//! The shortest-path surface (the `ShortestPath` row).
 //!
-//! No consumer builds `ShortestPath` yet (inventory §3.2), so the owner's OV-5 shape, as the V3b
-//! division fixes it, is the contract that V7's `Plan::shortest_path` must follow:
+//! No consumer builds `ShortestPath` yet, so the shape pinned here is the contract that
+//! `Plan::shortest_path` must follow:
 //! - `ShortestPath::new(id, child, topology, from, to, path_slot, direction, rel_type, max)`, generic
-//!   over `T: Topology + ?Sized` (F2).
+//!   over `T: Topology + ?Sized`.
 //! - `from` and `to` are input slots, both read per input row and never written; a non-node in
-//!   either is `SlotNotNode(slot)`. Only `path_slot` is written (F3).
+//!   either is `SlotNotNode(slot)`. Only `path_slot` is written.
 //! - Per input row, at most one path: the fewest relationships (at most `max`, itself capped by
 //!   `max_path_len`) in `direction`, optionally of one type, found breadth-first; ties go to the
-//!   neighbor the topology yields first. `from == to` is the zero-hop path; no path, no row (D-2,
-//!   D-3). Edges are in walk order from `from`, never reversed (D-1).
+//!   neighbor the topology yields first. `from == to` is the zero-hop path; no path, no row.
+//!   Edges are in walk order from `from`, never reversed.
 //! - A relationship already bound in the uniqueness scope is not walked; the path's relationships
-//!   are bound on the trail while its row is live (D-4).
-//! - The frontier is charged to `MemoryOwner::Query` and released before each row returns (D-5).
+//!   are bound on the trail while its row is live.
+//! - The frontier is charged to `MemoryOwner::Query` and released before each row returns.
 //!
 //! A missing member, bound or signature is a compile error here; behaviour is proven by the
 //! operator's own tests.

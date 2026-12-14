@@ -1,5 +1,5 @@
-//! Private redb table layout (B + E) (Phase R Slice 5 sub-slice 5f Stories 4-5; originally
-//! documented in `01-architecture.md §3`, P0B `spike-report.md`). redb 4.2.0: COW B-trees over file
+//! Private redb table layout (B + E) (Phase R Slice 5 sub-slice 5f Stories 4-5). redb 4.2.0: COW
+//! B-trees over file
 //! I/O + user-space cache (ADR-055). Each definition's name is sourced from the neutral [`CfId`]
 //! descriptor instead of a literal string, so a persisted table's name and its `CfId` identity can
 //! never drift apart. Ordinary storage never names these directly -- it reaches every family through

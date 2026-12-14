@@ -181,8 +181,8 @@ fn run_switching_loop(
 /// paragraph). Every other `shutdown()` failure still refuses. Callers must already have refused the
 /// request (never calling this function at all) when
 /// `old_backend.transaction_is_active()` -- that guard is deliberately not repeated here, since it
-/// must run *before* `candidate` is even constructed (the sub-slice's own locked "do not construct...
-/// a candidate" rule for a refused switch), which only each meta-command's own arm can enforce. Given
+/// must run *before* `candidate` is even constructed (a refused switch must not construct a
+/// candidate at all), which only each meta-command's own arm can enforce. Given
 /// that guard already passed, this function's own `rollback_transaction()` call is always a genuine
 /// no-op in practice -- kept only to mirror `shutdown_and_exit`'s own identical pairing for its own
 /// callers' orderly exit paths (shared by every controlled entry and the terminal path alike, not
@@ -1388,8 +1388,8 @@ pub(crate) fn dispatch_line(
             // Phase 6 Slice 5, sub-slice 5d, Story 4: `:connect` runs equally at any `:source`
             // nesting depth, exactly like every other meta-command here -- nothing in this arm is
             // depth-gated. The active-transaction guard runs *before* `RemoteBackend::new` is even
-            // called, per the sub-slice's own locked "do not construct... a candidate" rule for a
-            // refused switch -- it is deliberately not inside `attempt_switch` itself, since that
+            // called, because a refused switch never builds a candidate -- it is deliberately not
+            // inside `attempt_switch` itself, since that
             // shared coordinator has no way to refuse constructing a candidate its own caller already
             // built.
             Some(rest) if rest == "connect" || rest.starts_with("connect ") => {
@@ -2200,8 +2200,8 @@ fn drive_source_frame(session: &mut shell_state::ShellSession, my_frame: usize) 
 /// If a target switch left any `:source`d files interrupted mid-traversal, resume dispatching into
 /// them -- innermost first, cascading outward as each finishes cleanly -- until every open frame has
 /// either finished or produced a genuine `Leave` (Phase 6 Slice 5, sub-slice 5d, Story 4). This is what
-/// makes "a switch inside `:source` can... later resume the same script at the next line" (the
-/// sub-slice's own locked Architecture-decision promise, motivating Story 2b's persistent source
+/// makes a target switch inside a `:source`d script resume that script at its next line (the
+/// promise motivating Story 2b's persistent source
 /// frames in the first place) actually true, rather than merely leaving the frames present but unread.
 ///
 /// Returns `None` when nothing was open at all -- the ordinary, non-resuming case every per-target
@@ -5091,8 +5091,8 @@ mod tests {
         authority.checked_cleanup().unwrap();
     }
 
-    /// Phase 6 Slice 4c, Story 5 (AC5, the terminal-claim-race resolution itself, plan §3.3): forces
-    /// the exact race the division review flagged -- a `cancel_running` call that wins the
+    /// Phase 6 Slice 4c, Story 5 (AC5, the terminal-claim-race resolution itself): forces
+    /// the exact race flagged in review -- a `cancel_running` call that wins the
     /// mutex-serialized claim *after* `Backend::execute_active_statement` has already returned `Ok`,
     /// but *before* `dispatch_line` calls into `finalize_active_transaction_statement` -- then calls
     /// that real production function directly (not a reimplementation of its logic) with the outcome

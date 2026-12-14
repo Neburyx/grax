@@ -16,14 +16,14 @@ getrandom.workspace = true
 # `rt` for `spawn_blocking` (bridges the sync drive onto a blocking thread) + its blocking pool;
 # `sync` for `Semaphore`/`mpsc`; `net` (Slice 14f) for the real `tokio::net::TcpListener` the HTTP
 # listener binds. `time` is NOT listed here — it arrives transitively via axum's own optional
-# `[dependencies.tokio] features = ["time"]` entry (§5), which `axum::serve`'s accept-error backoff
+# `[dependencies.tokio] features = ["time"]` entry, which `axum::serve`'s accept-error backoff
 # requires; `cargo tree -p grax-server -e features` confirms `net`+`time`+`rt`+`sync` present.
 # Deliberately STILL NO `rt-multi-thread` — the executor uses the caller's runtime (Slice 10a); the
 # net+time exception is the ONE scoped widening (CLAUDE.md D1), rt-multi-thread stays forbidden.
 tokio = { workspace = true, features = ["rt", "sync", "net"] }
 # The HTTP transport. Slice 13b added the feature-free in-process `POST /query` router; Slice 14f
 # enables `"tokio"`+`"http1"` so `axum::serve` can bind a real socket in `listener.rs` — these pull in
-# `hyper`/`hyper-util`/`mio`/`socket2` (and force `tokio/net`+`tokio/time`, §5). `axum::serve` is
+# `hyper`/`hyper-util`/`mio`/`socket2` (and force `tokio/net`+`tokio/time`). `axum::serve` is
 # `#[cfg(all(feature = "tokio", any(feature = "http1", feature = "http2")))]`, so both are structurally
 # required to serve HTTP/1 at all.
 axum = { workspace = true, features = ["tokio", "http1"] }

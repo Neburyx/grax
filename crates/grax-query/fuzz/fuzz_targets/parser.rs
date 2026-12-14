@@ -1,5 +1,5 @@
 //! `cargo fuzz run parser` — coverage-guided fuzzing of the lexer+parser over arbitrary UTF-8 input
-//! (`plan/4/phase-4-slices.md` slice 19; deferred here from slice 1/2 deliberately — one target for
+//! (deliberately deferred, then added as one target for
 //! the whole lex→parse pipeline once the full v1 grammar exists, not a lexer-only target that would
 //! just be replaced by this one). Complementary to `phase4_prop.rs`'s `proptest`-based fuzz-smoke
 //! tests (`lex_never_panics_on_arbitrary_input`, `parse_statement_never_panics_on_arbitrary_token_soup`,

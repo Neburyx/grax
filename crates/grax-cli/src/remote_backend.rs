@@ -7908,13 +7908,13 @@ mod tests {
         assert!(control.clear(generation));
     }
 
-    /// Phase 6 Slice 5, sub-slice 5e, Story 5 (division `5e-division.md` change-proof, first of the
-    /// minimum safety table): a mutation cancelled genuinely BEFORE the dispatch marker (between
-    /// `RemoteRequestOwner::attach` succeeding and `RequestAttempt::mark_dispatched` running) is
-    /// `DefinitelyNotApplied`, and the fixture observes a real TCP accept but zero request bytes --
-    /// nothing was ever sent, not merely "reported as if nothing was sent." Uses the new
-    /// `set_before_mark_dispatched_hook_for_test` rendezvous to land deterministically in that narrow
-    /// window rather than inferring it from timing.
+    /// Phase 6 Slice 5, sub-slice 5e, Story 5: a mutation cancelled genuinely BEFORE the dispatch
+    /// marker (between `RemoteRequestOwner::attach` succeeding and
+    /// `RequestAttempt::mark_dispatched` running) is `DefinitelyNotApplied`, and the fixture
+    /// observes a real TCP accept but zero request bytes -- nothing was ever sent, not merely
+    /// "reported as if nothing was sent." Uses the new `set_before_mark_dispatched_hook_for_test`
+    /// rendezvous to land deterministically in that narrow window rather than inferring it from
+    /// timing.
     #[test]
     fn a_mutation_cancelled_before_the_marker_is_definitely_not_applied_with_zero_bytes_sent() {
         let server = LoopbackServer::start_counting("HTTP/1.1 200 OK", Vec::new());

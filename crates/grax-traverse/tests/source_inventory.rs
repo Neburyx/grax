@@ -21,7 +21,7 @@ const NORMAL_DEPENDENCIES: [&str; 4] = ["grax-core", "grax-storage", "grax-topol
 
 const DEV_DEPENDENCIES: [&str; 3] = ["grax-testkit", "proptest", "syn"];
 
-/// Banned as a dependency of any kind (V document manifest rule; division F8).
+/// Banned as a dependency of any kind.
 const FORBIDDEN: [&str; 7] = [
     "grax-index",
     "grax-wire",
@@ -337,7 +337,7 @@ fn forbids_unsafe_code(file: &syn::File) -> bool {
     })
 }
 
-/// A minimal JSON tree: `serde_json` is not an allowed dev-dependency (division F8). Numbers keep
+/// A minimal JSON tree: `serde_json` is not an allowed dev-dependency. Numbers keep
 /// their source text because the manifest check never reads one.
 #[derive(Debug, PartialEq)]
 enum Json {
@@ -1282,7 +1282,7 @@ fn cursor_gate_self_test() {
     );
 }
 
-// ---- Control seam pin (V5b division S-4b) ------------------------------------------------------
+// ---- Control seam pin --------------------------------------------------------------------------
 
 /// Every `control_test` path in the walked code (expression and type paths, `use` trees, and
 /// expression-shaped macro bodies), counted as gated when an item, impl item or statement carrying
@@ -1511,7 +1511,7 @@ fn control_seam_self_test() {
     ));
 }
 
-// ---- Preflight pin (V2 division 1-ii, B2) ------------------------------------------------------
+// ---- Preflight pin -----------------------------------------------------------------------------
 
 /// The closed inventory's check on `preflight.rs` (`assert_slice8h3_preflight`), and the file it
 /// reads.
@@ -1652,7 +1652,7 @@ fn builder_rs_carries_the_plan_default_pin() {
     );
 }
 
-// ---- Shared-dataset path pin (V8 division 2-b, D-P1) -------------------------------------------
+// ---- Shared-dataset path pin -------------------------------------------------------------------
 
 /// The closed inventory's live path check, the one path it pins in this crate, and the token it
 /// counts, spelled in two halves so that this file holds none.

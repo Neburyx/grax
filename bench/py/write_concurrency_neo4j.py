@@ -4,8 +4,8 @@ comparable rather than merely similar-looking.
 
 **One methodology difference from the Grax side, deliberate:** `write_concurrency_http.py` copies
 the whole database file fresh before each concurrency level, because Grax's copy-on-write B-tree
-write cost is sensitive to the tree's accumulated size/shape (`docs/imdb-benchmark-findings.md`
-SS8.0-8.11) -- an earlier level's writes could otherwise bias a later level's result. Neo4j's
+write cost is sensitive to the tree's accumulated size/shape -- an earlier level's writes could
+otherwise bias a later level's result. Neo4j's
 storage (mutable in-place records + index-free adjacency) has no equivalent per-commit
 size-sensitivity, and a per-level container reload here would cost ~9 minutes each (the rich load's
 own measured time) for a change of at most 100,000 edges against 12M+ already loaded -- under 1%

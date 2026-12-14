@@ -155,7 +155,7 @@ hang, never forcibly invalidate a retained Rust handle.
     `MigrationRequired`, while v2 metadata makes a v1 binary reject downgrade. No automatic or
     in-place v1→v2 migration ships in this change; the explicit offline migration command remains a
     P7 deliverable. Until then, operators must retain a verified v1 backup/export and build a fresh
-    v2 database through the supported ingest path. See `plan/schema-v2-migration.md`.
+    v2 database through the supported ingest path.
 
 ## 7. Corruption / monitoring
 

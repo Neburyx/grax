@@ -1,4 +1,4 @@
-//! The benchmark-owned current-thread Tokio runtime factory (Phase 5 Slice 21c's own locked
+//! The benchmark-owned current-thread Tokio runtime factory (Phase 5 Slice 21c's own
 //! boundary).
 //!
 //! Every async harness component in this sub-slice constructs its runtime through

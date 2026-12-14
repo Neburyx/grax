@@ -1,4 +1,4 @@
-//! The composed liveness proof for the V6b writers (V6b division, criterion 4): over one topology
+//! The composed liveness proof for the writers: over one topology
 //! built from the write transaction's own read view, no cursor is live at any mutation `Delete`
 //! (behind a local `Expand`, no `Eager`), `SetProp` or `Remove` (each between two `Eager`s) stages,
 //! and `in_use_by(Query)` reads zero at every control checkpoint. J-6 keeps that read view out of

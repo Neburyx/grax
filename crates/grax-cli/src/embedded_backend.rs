@@ -3,8 +3,8 @@
 //! [`grax::Database`] (via [`open_database`], the one place this crate calls `grax::Database::open`
 //! in production code) and holds `Option<grax::WriteTxn<'db>>` in a [`RefCell`] -- interior
 //! mutability because every `Backend` method takes `&self`. It does *not* own the database (an
-//! owned-plus-borrowing-into-itself struct would be self-referential, which the sub-slice's locked
-//! constraints forbid): the caller constructs `EmbeddedBackend::new(&database)` borrowing an
+//! owned-plus-borrowing-into-itself struct would be self-referential, which safe Rust cannot
+//! express directly): the caller constructs `EmbeddedBackend::new(&database)` borrowing an
 //! already-owned database value, so the transaction can borrow the identical lifetime without
 //! `EmbeddedBackend` borrowing from itself.
 //!

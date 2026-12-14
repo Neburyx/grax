@@ -4,9 +4,9 @@
 //! database, snapshot (5a), column-family handle (5b), transaction (5c), and pinned-value (5d)
 //! rows.
 //!
-//! Throwaway evidence only (see `plan/rocksdb/phases/0/phase-0-slice-5-sub-slices.md`). This
-//! crate is excluded from the root workspace and introduces no production API. It does not
-//! depend on, and is not depended on by, `rocksdb-spike-cursor`.
+//! Throwaway evidence only. This crate is excluded from the root workspace and introduces no
+//! production API. It does not depend on, and is not depended on by,
+//! `rocksdb-spike-cursor`.
 
 use ouroboros::self_referencing;
 use rocksdb::{
@@ -247,7 +247,7 @@ pub fn build_owned_snapshot(db: Arc<Db>) -> OwnedSnapshotRead {
 // beyond what the two consumers actually use.
 static_assertions::assert_impl_all!(rocksdb::DBPinnableSlice<'static>: std::ops::Deref<Target = [u8]>, AsRef<[u8]>);
 
-// TX-18 (`plan/rocksdb/phases/0/evidence/1c-transaction-surface-audit.md`): `Transaction` is
+// `Transaction` is
 // `Send` but not `Sync`, so a shared reference or an `Arc` around it cannot cross a thread. These
 // are compiled negative artifacts -- each line fails to compile if the named trait became
 // implemented -- not a comment asserting the fact. `'static` is a concrete trait-test

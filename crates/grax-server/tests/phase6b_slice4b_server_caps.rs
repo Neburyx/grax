@@ -1,7 +1,7 @@
 //! Core-P6B Slice 4, sub-slice 4b — holistic-audit gap closure: **discriminating** proof that the
 //! server's own entry seams thread the plan-conditional finite `Caps` through to execution.
 //!
-//! §4b: "real execution entry points receive the same plan-conditional caps as embedded use".
+//! Checked here: the server's real entry points apply the same plan-dependent caps as embedded use.
 //!
 //! The sub-slice's existing server test (`phase6_gate.rs`) deliberately supplies **no** `$rows`, so
 //! parameter pre-validation fails before any cap is consulted — its own comment concedes that every

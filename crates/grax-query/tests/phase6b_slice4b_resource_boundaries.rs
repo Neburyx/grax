@@ -2,9 +2,9 @@
 //! matrix, reached through **real statements** rather than by constructing operators directly under
 //! `cap.a4.unwind.limits` and `cap.a4.plan_shape.unwind_generator`.
 //!
-//! §4b's acceptance bullet: "Exact-cap cases succeed. One-past list/row cases and governor refusal
-//! fail before the prohibited clone or before mutation, as applicable. Both eager and delete
-//! frontiers enforce the same finite row cap."
+//! What this file checks: a statement exactly at a cap succeeds; one list element or row past it,
+//! or a governor refusal, fails before the clone it would need or before any mutation; the eager
+//! and delete frontiers share one finite row cap.
 //!
 //! Five admission paths — the complete *inventory* of enforcement points. Only **three** of them
 //! fire on an `UNWIND` plan; the eager and delete caps are **shadowed** there (the generator shares

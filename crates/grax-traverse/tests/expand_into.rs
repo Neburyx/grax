@@ -1,5 +1,5 @@
-//! `ExpandInto` onto a bound node (V3 division 2b-i) and onto a bound set (2b-ii). Integration-level
-//! because the recording fake (F6) and the local-read cases (F1) belong outside `src/`.
+//! `ExpandInto` onto a bound node and onto a bound set. Integration-level
+//! because the recording fake and the local-read cases belong outside `src/`.
 
 use std::cell::RefCell;
 

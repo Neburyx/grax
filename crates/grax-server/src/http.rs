@@ -1493,8 +1493,8 @@ fn join_primed_lines(first: String, second: String) -> Bytes {
 
 /// Convert and write every row in `batch` into `writer`, via the BORROWED [`RowBatch::rows`]
 /// accessor — never [`RowBatch::into_rows`], the documented embedding-host boundary that releases
-/// the batch's `OutputChannel` charge early (Grounding §10 of the Slice 13 plan). The caller keeps
-/// `batch` alive (and thus its reservation charged) for exactly as long as this call takes.
+/// the batch's `OutputChannel` charge early. The caller keeps `batch` alive (and thus its
+/// reservation charged) for exactly as long as this call takes.
 fn write_batch_rows(
     writer: &mut BufferedRowsWriter,
     batch: &ServerReadBatch,

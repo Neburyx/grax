@@ -1,5 +1,5 @@
-//! `ShortestPath` over a transaction's own pending state, and over both snapshot backings (V3b
-//! division F4). J-6 keeps `local_read` out of `src/`, so these cases live here; they read the
+//! `ShortestPath` over a transaction's own pending state, and over both snapshot backings.
+//! J-6 keeps `local_read` out of `src/`, so these cases live here; they read the
 //! live-cursor counter, hence the feature gate.
 
 #![cfg(feature = "control-test")]

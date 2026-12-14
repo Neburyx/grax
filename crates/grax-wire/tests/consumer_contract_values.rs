@@ -1,5 +1,5 @@
 //! Criterion 1 (story W1-9): every consumer call shape and member use of the W1 surface
-//! (inventory §1a, §1b except `validate_response_size`, §1d, and the fixture descriptor types).
+//! (version, sizes, errors, cells, plan and fixture descriptors; not `validate_response_size`).
 //!
 //! Each block cites the consumer line it mirrors. A missing member, bound or type is a compile
 //! error here, before the consumers themselves can build.
@@ -21,7 +21,7 @@ use grax_wire::{
 };
 use serde::{Deserialize, Serialize};
 
-// ---- version (inventory §1a) ---------------------------------------------------------------
+// ---- version -------------------------------------------------------------------------------
 
 /// `phase5_fixture_corpus.rs:132-145`: the version is a by-value request parameter.
 fn stamp(format_version: WireVersion) -> WireVersion {
@@ -55,7 +55,7 @@ fn version_shapes() {
     assert_eq!(to_json(&WireVersion(u32::MAX)).unwrap(), "4294967295");
 }
 
-// ---- size constants (inventory §1a) --------------------------------------------------------
+// ---- size constants ------------------------------------------------------------------------
 
 /// `http.rs:689`: the response cap is a `usize`.
 fn router(max_response_bytes: usize) -> usize {
@@ -153,7 +153,7 @@ fn size_constant_shapes() {
     );
 }
 
-// ---- errors (inventory §1a) ----------------------------------------------------------------
+// ---- errors --------------------------------------------------------------------------------
 
 /// `grax-cli/src/machine_render.rs:10-15`, `error.rs:62`: what `#[from] WireError` expands to.
 #[derive(Debug)]
@@ -190,7 +190,7 @@ fn unresolved_wire(kind: &'static str, id: u32) -> WireError {
 
 #[test]
 fn wire_error_shapes() {
-    // error.rs (WireError variants, inventory §1a).
+    // error.rs (WireError variants).
     let every = [
         unresolved_wire("label", LabelId(7).get()),
         WireError::Codec("bad".to_string()),
@@ -305,7 +305,7 @@ fn wire_error_code_shapes() {
     assert_eq!(decoded, well_formed_failure(WireErrorCode::Busy));
 }
 
-// ---- cells and entities (inventory §1b) ----------------------------------------------------
+// ---- cells and entities --------------------------------------------------------------------
 
 /// `presentation.rs:233-262`: an exhaustive match over all 11 variants and their payload types.
 fn wire_cell_table_text(cell: &WireCell) -> Result<String, RenderError> {
@@ -544,7 +544,7 @@ fn entity_literal_shapes() {
     assert_eq!(nodes, vec![node_a]);
 }
 
-// ---- resolver and conversions (inventory §1b) ----------------------------------------------
+// ---- resolver and conversions --------------------------------------------------------------
 
 /// `grax-cli/src/entity_names.rs:13-71`.
 #[derive(Default)]
@@ -718,7 +718,7 @@ fn codec_call_shapes() {
     );
 }
 
-// ---- plan (inventory §1d) ------------------------------------------------------------------
+// ---- plan ----------------------------------------------------------------------------------
 
 /// `plan_rendering.rs:11-19`.
 fn leaf(id: u64, name: &str) -> WirePlanNode {
@@ -818,7 +818,7 @@ fn plan_shapes() {
     assert_eq!(doc.segments[0], leaf(7, "Root"));
 }
 
-// ---- fixture descriptors (inventory §1i) ---------------------------------------------------
+// ---- fixture descriptors -------------------------------------------------------------------
 
 /// `grax-testkit/src/fixtures.rs:27-40`.
 fn parse_family(name: &str) -> FixtureFamily {

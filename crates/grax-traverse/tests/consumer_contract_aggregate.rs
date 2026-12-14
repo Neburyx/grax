@@ -1,4 +1,4 @@
-//! The aggregation surface `grax-query` uses (inventory §1d).
+//! The aggregation surface `grax-query` uses.
 //!
 //! - `AggKind` is imported at `execute.rs:42` and named by path, all seven variants, at
 //!   `execute.rs:3872-3882` and `phase4_agg.rs:27-38`; it is printed with `{kind:?}` and reused after

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // ------------------------------------------------------------------------------------
 // Counting global allocator — the machine-INDEPENDENT metric for the row-model spike.
-// phase-0b §2: "Gate on allocations and bytes copied per produced relationship, not
-// elapsed time." Only armed while a measurement is running so it never taxes timing.
+// The gate counts allocations and bytes copied per produced relationship instead of elapsed
+// time. Only armed while a measurement is running so it never taxes timing.
 // ------------------------------------------------------------------------------------
 pub static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);

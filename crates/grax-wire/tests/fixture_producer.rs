@@ -1,9 +1,9 @@
-//! Criteria 1a (story W6a-1; pieces 1a-i and 1a-ii under E1), 1b (W6a-2), 1c (W6a-3), 1d (W6a-4),
-//! 1e (W6a-5) and 1f-i (W6a-6, under E4): the producer invariants over every case `all_cases()`
-//! returns, the Request, Value and Cell families' own coverage, the Error family, the Response and
-//! NDJSON pinned ids, the Health and Admin families, the Control documents and streams, the
-//! unsupported-version cases (1f-i), the non-canonical and bound cases, and the closing coverage
-//! check (1f-ii).
+//! The producer invariants over every case `all_cases()` returns: the naming rule, the
+//! Request, Value and Cell families' own coverage, the Error family, the Response and
+//! NDJSON pinned ids, the Health and Admin families, the Control documents and
+//! streams, the unsupported-version cases, the non-canonical and bound cases, and the
+//! closing coverage check (every family, twin and pinned id has a producer
+//! case).
 
 use std::collections::{BTreeMap, BTreeSet};
 

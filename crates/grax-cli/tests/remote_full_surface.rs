@@ -765,11 +765,11 @@ fn timing_off_sends_no_request_and_suppresses_elapsed_in_a_later_remote_read() {
 
 /// Phase 6 Slice 5, sub-slice 5c, Story 21 (AC10): `:begin`, `:commit`, `:rollback` are each rejected
 /// with the exact approved embedded-only message, send zero requests, and neither block nor alter the
-/// two real reads surrounding them in the same mixed session -- this test owns the "locks the complete
-/// ordered request log for its mixed session" requirement. Rejections print to STDERR (not stdout, per
-/// this cluster's own round-1 review finding correcting the plan's own initial wording); stderr is
-/// compared for exact equality against the three rejection lines and nothing else, and stdout is
-/// reconstructed exactly as the two reads' own blocks back to back with nothing in between.
+/// two real reads surrounding them in the same mixed session -- this test owns pinning the
+/// complete, ordered request log of that mixed session. Rejections print to STDERR (not stdout);
+/// stderr is compared for exact equality against the three rejection lines and nothing else, and
+/// stdout is reconstructed exactly as the two reads' own blocks back to back with nothing in
+/// between.
 #[test]
 fn begin_commit_rollback_are_rejected_with_no_request_and_no_transaction_state() {
     let script = vec![

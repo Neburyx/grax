@@ -1,11 +1,11 @@
-//! `phase_r_slice3d_products` (V6b division, story V6b-6: criterion 5): the operators over explicit
+//! `phase_r_slice3d_products`: the operators over explicit
 //! read products, on real persisted state.
 //!
-//! Tier 3: `3d-cA-traversal-read-product-migration.md:56-80` (snapshot and local scans with literal
+//! Tier 3 coverage: (snapshot and local scans with literal
 //! ordered ids, pending create and delete visibility, unchanged snapshot registration, a typed
 //! governor refusal; `Expand` over explicit snapshot and local topologies; `ApplySeek` with a lazy
 //! callback over the product's label cursor, without `grax-index`; `SetProp::Replace` over an
-//! explicit `LocalRead`) and `7j-p7-traversal-closure-stress-adoption.md:117-126` (one test, one
+//! explicit `LocalRead`) and (one test, one
 //! authority, owned database and borrowed view; every product ended before the checked close).
 
 use std::cell::Cell;

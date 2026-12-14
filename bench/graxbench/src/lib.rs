@@ -371,8 +371,8 @@ pub struct WriteCounters {
 /// An unavailable or unparseable counter source (both `/proc` paths are Linux-only, and the
 /// database path must already exist) is a distinct outcome from a genuine zero-byte observation.
 /// Collapsing the two used to read as an infinite improvement on a host that simply couldn't
-/// produce the counter at all (07-benchmark-plan.md §1.4a) — every caller must refuse to publish
-/// a write-amplification result built from an `Err` here.
+/// produce the counter at all — every caller must refuse to publish a write-amplification
+/// result built from an `Err` here.
 pub fn read_counters(db_path: &str, device: &str) -> Result<WriteCounters, String> {
     let process_write_bytes = std::fs::read_to_string("/proc/self/io")
         .map_err(|e| {
@@ -520,8 +520,8 @@ mod counter_tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    /// An unreadable counter source must fail closed, never silently report a fake zero
-    /// (07-benchmark-plan.md §1.4a). A nonexistent database path and a device name that cannot
+    /// An unreadable counter source must fail closed, never silently report a fake zero.
+    /// A nonexistent database path and a device name that cannot
     /// match any real `/proc/diskstats` entry make this fail on every platform: on a host without
     /// `/proc` (e.g. macOS) it fails at the process counter; on Linux it fails at the device or the
     /// database-measurement step. Either way, `Ok` is never produced from missing counters.

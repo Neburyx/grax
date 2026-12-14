@@ -4,7 +4,7 @@
 //! class -- `Read`, `Write` (Phase 6 Slice 4d Story 6), and `Ddl` for both `CREATE INDEX` (Story 7)
 //! and `DROP INDEX` (Story 9) -- calls `Session::run_statement_controlled`; `grax-cli` calls the
 //! legacy `Session::run_controlled` nowhere at all as of Story 9 (it remains fully intact and
-//! unchanged as a stable part of `grax`'s own public API, per Story 1's own locked
+//! unchanged as a stable part of `grax`'s own public API, per Story 1's own
 //! characterization -- only this crate's own use of it disappeared). `run_statement_controlled`'s
 //! own `Read`/`Write` arms call the identical controlled helpers a direct `run_controlled` call
 //! would have called, so those two classes share one cancellation guarantee; its `Ddl` arm (used by
@@ -415,7 +415,7 @@ fn render_tabular_result(
 /// statement class -- `Read`, `Write`, and (since Phase 6 Slice 4d Story 9) `Ddl`, for both `CREATE
 /// INDEX` and `DROP INDEX` -- goes through the outcome-aware `Session::run_statement_controlled`;
 /// `grax-cli` calls the legacy `Session::run_controlled` nowhere at all as of this story (it remains
-/// fully intact and unchanged as a stable part of `grax`'s own public API, per Story 1's own locked
+/// fully intact and unchanged as a stable part of `grax`'s own public API, per Story 1's own
 /// characterization -- only this crate's own use of it disappears). Returns the outcome, a flag
 /// indicating whether the engine returned `Ok` (`engine_ok = true`) -- for a `Write`/`Ddl` statement
 /// this means a durable commit, regardless of whether rendering then succeeded -- and the

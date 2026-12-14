@@ -1,4 +1,4 @@
-//! Scans over a transaction's own pending state (V2 division F1). J-6 keeps `local_read` out of
+//! Scans over a transaction's own pending state. J-6 keeps `local_read` out of
 //! `src/`, so these cases live here; they read the live-cursor counter, hence the feature gate.
 
 #![cfg(feature = "control-test")]

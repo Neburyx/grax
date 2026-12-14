@@ -1,4 +1,4 @@
-//! The applied-seek surface (inventory §1e, the `ApplySeek` and `AppliedSeekFn` rows).
+//! The applied-seek surface (the `ApplySeek` and `AppliedSeekFn` rows).
 //!
 //! `execute.rs:42` imports both names. The consumer types each seek closure as `AppliedSeekFn<'t,
 //! P>` in the form `move |frame, ctx: &ExecCtx<'_, P>| ...`, returning `Ok(Box::new(iter) as

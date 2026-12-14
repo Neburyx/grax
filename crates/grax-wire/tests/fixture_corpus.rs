@@ -1,6 +1,6 @@
-//! Criterion 2 (story W6a-7): the checked-in corpus under `fixtures/v2/` equals the producer byte
-//! for byte, `manifest.json` included, with no extra or missing file; its extensions; the
-//! test-only regeneration path; and the A1 addition, a checked-in `.pb` that is not UTF-8 (F4).
+//! The checked-in corpus under `fixtures/v2/` equals the producer byte for byte, `manifest.json`
+//! included, with no extra or missing file; its extensions; the test-only regeneration path; and a
+//! checked-in `.pb` file that is not UTF-8.
 //!
 //! Regenerate after any producer change with
 //! `cargo nextest run -p grax-wire --run-ignored only regenerate_checked_corpus`.
@@ -62,7 +62,7 @@ fn render_manifest(cases: &[FixtureCase]) -> Vec<u8> {
 }
 
 /// Copied verbatim from `grax-testkit/src/fixtures.rs:52-78`: it excludes only `manifest.json`,
-/// exactly as the loader does, so the two walks can never disagree (division Risk 6).
+/// exactly as the loader does, so the two walks can never disagree.
 fn walk_relative_files_sorted(root: &Path) -> Vec<String> {
     fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
         for entry in

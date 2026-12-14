@@ -1,7 +1,7 @@
-"""One-shot cold-read latency probe: A5-#3 (plan/write-read-perf-findings.md) sort-by-dst
+"""One-shot cold-read latency probe: sort-by-dst
 locality experiment. Unlike bench/py/runner.py's workload registry (which only has OUTGOING
-`-[:KNOWS]->` queries -- OUT_ADJ, src-keyed, already locality-friendly regardless of load order per
-the finding's own reasoning), this probes BOTH directions so the IN_ADJ (dst-keyed) hypothesis
+`-[:KNOWS]->` queries -- OUT_ADJ, src-keyed, already locality-friendly regardless of load order),
+this probes BOTH directions so the IN_ADJ (dst-keyed) hypothesis
 that sort-by-dst is actually supposed to affect can be measured directly, with an outgoing-query
 control expected to show ~no difference.
 

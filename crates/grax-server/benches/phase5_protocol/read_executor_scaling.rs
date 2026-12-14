@@ -480,8 +480,8 @@ pub(crate) fn run_audited_concurrency_point(
 
     let service = Arc::clone(fixture.service());
     let db = fixture.database().clone();
-    // One separately-derived, fully OWNED `ServiceRequest` per offered task (§3.1's `LogicalWorkload`
-    // non-`Clone` rationale).
+    // One separately-derived, fully OWNED `ServiceRequest` per offered task (`LogicalWorkload` is
+    // not `Clone`, so each task's request is derived from it separately).
     let requests: Vec<_> = (0..offered_concurrency)
         .map(|_| workload.to_service_request())
         .collect();

@@ -28,7 +28,7 @@
 
 use grax_core::Value;
 
-/// Maximum encoded key size in bytes (provisional default, ADR-016 §4; confirmed against the
+/// Maximum encoded key size in bytes (provisional default, ADR-016; confirmed against the
 /// selected backend's actual key limit in P0B). Measured on the **final encoded** bytes, not the
 /// source value's size.
 pub const MAX_INDEX_KEY_BYTES: usize = 2048;

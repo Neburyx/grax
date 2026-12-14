@@ -150,7 +150,7 @@ fn valid_json_cases_round_trip_through_their_canonical_decoders() {
         );
         count += 1;
     }
-    // Division F2: 104 valid JSON cases, 8 of them streams.
+    // 104 valid JSON cases, 8 of them streams, which this loop skips.
     assert_eq!(count, 96);
 }
 
@@ -376,7 +376,7 @@ fn valid_protobuf_cases_round_trip_through_their_converters() {
         );
         count += 1;
     }
-    // Division F2: 90 valid protobuf cases.
+    // 90 valid protobuf cases.
     assert_eq!(count, 90);
 }
 
@@ -548,7 +548,7 @@ fn invalid_cases_are_rejected_with_their_exact_errors() {
         );
         count += 1;
     }
-    // Division F2: 6 refusals, 9 non-canonical, 3 one-over, 13 + 7 unsupported-version.
+    // 6 refusals, 9 non-canonical, 3 one-over, 13 + 7 unsupported-version.
     assert_eq!(count, 38);
 
     // Every class row has its case, and its decoder accepts the valid case it rewrites.
@@ -583,7 +583,7 @@ fn every_case_is_classified_exactly_once() {
         }
         *counts.entry(format!("{:?}", class(case))).or_insert(0) += 1;
     }
-    // Division F2: 104 + 90 + 38 = 232.
+    // 104 + 90 + 38 = 232.
     let expected = [("Invalid", 38), ("ValidJson", 104), ("ValidProtobuf", 90)];
     let expected = expected.map(|(class, count)| (class.to_owned(), count));
     assert_eq!(counts, BTreeMap::from(expected));
@@ -601,7 +601,7 @@ enum Check {
 }
 
 /// `(file under src/, enclosing fn, ordinal of the call in it, target)`: every `check_version(`
-/// call in the crate (division F4). `frame_handle` is private, reached from `consume_proto_run`.
+/// call in the crate. `frame_handle` is private, reached from `consume_proto_run`.
 const SITES: [(&str, &str, usize, Check); 24] = [
     ("codec.rs", "decode_request", 0, Check::Json("request")),
     (
@@ -834,7 +834,7 @@ fn versioned_classes_match_the_strict_check_sites() {
         .iter()
         .map(|(file, (calls, _))| (file.as_str(), *calls))
         .collect();
-    // Division F4: 13 JSON, 5 protobuf and 6 consumer sites, and no other file.
+    // 13 JSON, 5 protobuf and 6 consumer sites, and no other file.
     let expected = BTreeMap::from([("codec.rs", 13), ("consumer.rs", 6), ("proto.rs", 5)]);
     assert_eq!(counts, expected);
     let mut keys = BTreeSet::new();
@@ -1195,7 +1195,7 @@ fn every_protobuf_case_has_its_json_twin_except_three() {
         };
         *counts.entry(key).or_insert(0) += 1;
     }
-    // Division F2: 89 valid pairs and 6 unsupported-version pairs.
+    // 89 valid pairs and 6 unsupported-version pairs.
     let expected = BTreeMap::from([
         ("admin", 1),
         ("cell", 12),

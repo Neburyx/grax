@@ -1,4 +1,4 @@
-//! Criterion 3 (story W6a-8): the testkit loader's rules (`grax-testkit/src/fixtures.rs:23-151`,
+//! The testkit loader's rules (`grax-testkit/src/fixtures.rs:23-151`,
 //! `tests/phase5_fixture_discovery.rs:76-85`) re-asserted in-crate: the pinned directory, the
 //! manifest shape, unique and strictly sorted ids, every declared path present and nothing
 //! undeclared, the family and encoding strings, and the extensions. Each rule runs over the real

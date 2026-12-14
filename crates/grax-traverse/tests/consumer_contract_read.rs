@@ -1,4 +1,4 @@
-//! The read-pipeline surface (inventory §1b) as `grax-query` builds it.
+//! The read-pipeline surface as `grax-query` builds it.
 //!
 //! Each shape cites the consumer line it mirrors (`grax-query/src/` unless the path says
 //! otherwise). A missing member, bound or signature is a compile error here. Behaviour is proven by

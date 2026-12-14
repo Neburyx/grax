@@ -1,5 +1,5 @@
-//! The execution error vocabulary. Every Display text is fixed by the OV-7 table (V1 division
-//! §3.3). `Storage`, `Topology` and `Resource` are real `source()` hops, never transparent, and each
+//! The execution error vocabulary. Every Display text is a fixed string. `Storage`, `Topology` and
+//! `Resource` are real `source()` hops, never transparent, and each
 //! adds its own prefix: callers tell a nested cancellation from the direct `Cancelled` by text alone.
 
 use grax_core::{ErrorCode, NodeId, ResourceLimit};

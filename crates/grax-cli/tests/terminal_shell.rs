@@ -2581,7 +2581,7 @@ fn terminal_sigint_cancels_a_sourced_statement_and_source_unwinds_cleanly() {
 /// sub-slice 5d, Story 3b) got wrong: `source_file` folded its own accumulated failure directly into
 /// the propagated clean quit's `ExitCode` right here, which `run_terminal_shell` then returned raw,
 /// making an interactive session that sources a fail-then-`:quit` file exit non-zero for the first
-/// time -- a real regression against this story's own locked invariant that the terminal reader's
+/// time -- a real regression against this story's own invariant that the terminal reader's
 /// exit status never depends on earlier per-statement failures. (An earlier version of this test sent
 /// `:quit` as a separate top-level line *after* `:source` returned, which does not exercise this path
 /// at all -- caught in Round-2 review -- since a top-level `:quit`'s own clean-quit outcome is never

@@ -1,5 +1,5 @@
 //! Criterion 1 (story W2-8): every consumer call shape and member use of the W2 query surface
-//! (inventory §1c), excluding the W3 encoders and `validate_response_sizes` (§1e).
+//! (excluding the W3 encoders and `validate_response_sizes`).
 //!
 //! Each block cites the consumer line it mirrors (grax-server unless marked grax-cli). A missing
 //! member, field, variant, derive or signature is a compile error here, before the consumers
@@ -31,7 +31,7 @@ use serde::Serialize;
 const HANDLE_BYTES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 const HANDLE: &str = "AAECAwQFBgcICQoLDA0ODw";
 
-// ---- query handle (inventory §1c) ----------------------------------------------------------
+// ---- query handle --------------------------------------------------------------------------
 
 /// `query_registry.rs:21-44`: the registry's newtype derives through the wire handle.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -101,7 +101,7 @@ fn query_handle_shapes() {
     );
 }
 
-// ---- request (inventory §1c) ---------------------------------------------------------------
+// ---- request -------------------------------------------------------------------------------
 
 /// `phase5_fixture_corpus.rs:132-147`: a full-field literal with the version by value.
 fn http_request(
@@ -273,7 +273,7 @@ fn mode_and_framing_shapes() {
     assert_eq!(framing, Some(WireFramingPreference::Ndjson));
 }
 
-// ---- cancel and control (inventory §1c) ----------------------------------------------------
+// ---- cancel and control --------------------------------------------------------------------
 
 /// `http.rs:659-672`: decode, move the handle out, acknowledge with a literal.
 fn handle_cancel(bytes: &[u8]) -> Result<(QueryHandle, String), HttpAdapterError> {
@@ -361,7 +361,7 @@ fn cancel_and_control_shapes() {
     assert_eq!(repeat, first);
 }
 
-// ---- error response (inventory §1c) --------------------------------------------------------
+// ---- error response ------------------------------------------------------------------------
 
 /// grax-cli `remote_backend.rs:1811-1813`: a version-first decode, the error made a `String`.
 fn decode_error_text(body: &[u8]) -> Result<WireErrorResponse, String> {
@@ -449,7 +449,7 @@ fn error_response_shapes() {
     assert!(kept.is_some());
 }
 
-// ---- terminal envelope (inventory §1c) -----------------------------------------------------
+// ---- terminal envelope ---------------------------------------------------------------------
 
 /// `query_registry.rs:262-267`: a `Copy` enum carrying the reason.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -650,7 +650,7 @@ fn terminal_shapes() {
     );
 }
 
-// ---- NDJSON records (inventory §1c) --------------------------------------------------------
+// ---- NDJSON records ------------------------------------------------------------------------
 
 /// grax-cli `presentation.rs:398-424`: a header, the rows, and a clean terminal.
 fn render_ndjson(columns: &[String], rows: &[Vec<WireCell>]) -> String {
@@ -727,7 +727,7 @@ fn ndjson_shapes() {
     }
 }
 
-// ---- success response (inventory §1c) ------------------------------------------------------
+// ---- success response ----------------------------------------------------------------------
 
 /// `tests/support/client.rs:23-27`: the client's outcome holds a whole response.
 #[derive(Clone, Debug, PartialEq)]
@@ -906,7 +906,7 @@ fn response_shapes() {
     assert_eq!(stats_json, r#"{"rows_returned":1}"#);
 }
 
-// ---- conversions (inventory §1c) -----------------------------------------------------------
+// ---- conversions ---------------------------------------------------------------------------
 
 struct Names;
 
@@ -996,7 +996,7 @@ fn conversion_shapes() {
     assert_eq!(wire_failure.message, failure.public_message());
 }
 
-// ---- trait bounds and signatures (inventory §1c) -------------------------------------------
+// ---- trait bounds and signatures -----------------------------------------------------------
 
 fn serde_both<T: Serialize + DeserializeOwned + Debug + PartialEq>(value: &T) {
     let text = to_json(value).expect("encode");
@@ -1029,7 +1029,7 @@ fn trait_bound_shapes() {
         body: WireResponseBody::Committed,
     };
 
-    // Every W2 DTO is `Serialize + Deserialize` (inventory §1c; `to_json`/`from_json` sites).
+    // Every W2 DTO is `Serialize + Deserialize` (`to_json`/`from_json` sites).
     serde_both(&handle);
     serde_both(&http_request(
         "RETURN 1",
@@ -1074,7 +1074,7 @@ fn trait_bound_shapes() {
     send_static::<WireResponse>();
     send_static::<WireRequest>();
 
-    // The exact signatures the consumers call (inventory §1c "Decoders" and "Converters").
+    // The exact signatures the consumers call (the decoders and the converters).
     // Intentionally stricter than the consumers need: these pins are change detectors.
     let _: fn(&[u8]) -> Result<WireRequest, WireError> = decode_request;
     let _: fn(&[u8]) -> Result<WireCancelRequest, WireError> = decode_cancel_request;

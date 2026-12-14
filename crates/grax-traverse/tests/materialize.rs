@@ -1,4 +1,4 @@
-//! `MaterializeResults::{from_product, into_batch}` (V2 division V2-5, criterion 3b).
+//! `MaterializeResults::{from_product, into_batch}`.
 
 use std::cell::Cell;
 use std::rc::Rc;

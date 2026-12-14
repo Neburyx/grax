@@ -6570,8 +6570,8 @@ fn command_statement_unbound_create_diagnostic_renders_once_on_stderr_and_the_wr
     // against `looks_like_a_duration_debug_value` -- the exact `Duration::Debug` shape this
     // file's own adjacent tests already use to pin an elapsed value precisely -- leaving nothing
     // in the tail unconstrained. The identity string (round-4 review finding: dropped by the
-    // round-3 fix) and the public message are both rejected explicitly, matching the plan's own
-    // "no warning identity/message text" requirement verbatim.
+    // round-3 fix) and the public message are both rejected explicitly, matching the requirement
+    // that no warning identity or message text appears.
     let expected_prefix = "\n\n\nRows: 1 | Elapsed: ";
     assert!(
         stdout.starts_with(expected_prefix),
@@ -9039,7 +9039,7 @@ fn ordinary_reads_and_writes_render_identically_through_the_outcome_aware_facade
 /// scheduler wake -- normal, unrelated system behavior this test neither stops nor needs to stop).
 /// The "no follow-up poll" half of this story's own contract is a structural property of the call
 /// chain (`Session::run_statement_controlled` -> ... -> `execute_create_index`, one commit, one
-/// returned record, one field copy -- see this story's own plan §6 for the source trace); this
+/// returned record, one field copy, as a reading of that source shows); this
 /// black-box test instruments no storage reads and so cannot itself distinguish "rendered from the
 /// commit's own fields" from "rendered from a read-back" by watching output alone -- the proof is
 /// the source trace, not anything this test's own timing could establish. What this test DOES prove,

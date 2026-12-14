@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A5-#3 (plan/write-read-perf-findings.md) sort-by-dst locality experiment: cold-read comparison
+# Sort-by-dst locality experiment: cold-read comparison
 # between an as-written-order dataset and a sorted-by-dst-order dataset, same node/edge shape, same
 # 8-core server envelope. Interleaved across repeats (the same run-order-drift lesson from the
 # read-concurrency sweep applies here too), with the OS page cache genuinely dropped

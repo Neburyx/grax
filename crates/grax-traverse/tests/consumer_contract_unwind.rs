@@ -1,4 +1,4 @@
-//! The `UNWIND` surface (inventory §1e, the `ApplyUnwind` and `UnwindSource` rows).
+//! The `UNWIND` surface (the `ApplyUnwind` and `UnwindSource` rows).
 //!
 //! `execute.rs:43` imports `ApplyUnwind` and `:48` `UnwindSource`. `lower_unwind_source`
 //! (`execute.rs:3597-3615`) builds `UnwindSource::Parameter(name.clone())` and

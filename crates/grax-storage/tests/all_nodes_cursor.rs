@@ -1,7 +1,7 @@
 //! `TraversalScanProduct::all_nodes_cursor` — the raw full-table primitive Phase 4 slice 11's `AllNodesScan`
 //! operator (`grax-traverse`) wraps. Closes a P2 gap: `nodes` had no "iterate every live node"
-//! surface at all before this (`phase-2-traversal-engine.md` §5 names `AllNodesScan` as a P2 core
-//! operator, but nothing underneath it existed).
+//! surface at all before this (`AllNodesScan` was planned as a P2 core operator, but nothing
+//! underneath it existed).
 
 use grax_core::{LabelId, PropMap};
 use grax_storage::{Database, TraversalScanProduct};

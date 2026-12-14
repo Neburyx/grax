@@ -1,4 +1,4 @@
-//! The `CREATE` surface (inventory §1f, the `Create`, `CreateNodeSpec` and `CreateEdgeSpec` rows).
+//! The `CREATE` surface (the `Create`, `CreateNodeSpec` and `CreateEdgeSpec` rows).
 //!
 //! `execute.rs:43` imports the three names. `compile_create` (`execute.rs:4008-4061`) types the
 //! spec lists `Vec<CreateNodeSpec<'t>>` and `Vec<CreateEdgeSpec<'t>>` (`:4024-4025`), builds both
@@ -14,10 +14,10 @@
 //! (`:4008-4061`) and `compile_create_node` (`:4065-4085`), over stand-ins for the bound clause and
 //! the compiler (`maybe_timed`, `:2771-2777`; the resolvers, `:3926-3987`). Its legs drive the
 //! frozen and unfrozen inputs, timed and untimed, a reused endpoint, both written arrows and the
-//! refused undirected one over a real write transaction. Not mirrored (A1 does not itemise them):
-//! the resolvers' `Known` arms and the `BoundRelType::Any` refusal.
+//! refused undirected one over a real write transaction. Not mirrored (the consumer contract does
+//! not list them): the resolvers' `Known` arms and the `BoundRelType::Any` refusal.
 //!
-//! The §3.7 flows then run the consumer's `CREATE` statements through that compile path over real
+//! The flow tests then run the consumer's `CREATE` statements through that compile path over real
 //! databases, each committed or rolled back and then reopened: `UNWIND`-led creates under
 //! `max_rows`, a chain, a reused endpoint, the Halloween freeze under `LIMIT` and `SKIP`, the
 //! non-storable payloads after a staged prefix, and R16 with its duplicate anchors over a
@@ -608,7 +608,7 @@ fn state(db: &Database) -> Vec<String> {
     out
 }
 
-// ---- the §3.7 flows, committed or rolled back, then reopened ---------------------------------
+// ---- the flows, committed or rolled back, then reopened --------------------------------------
 
 /// `UNWIND $rows AS r`, `r` in slot 0: the `Create` arm's input, already compiled.
 fn unwound<'t, P: ProfileSink + 't>(params: &'t HashMap<String, Value>) -> BoxedOp<'t, P> {

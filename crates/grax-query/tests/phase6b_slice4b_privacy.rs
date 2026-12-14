@@ -1,20 +1,20 @@
 //! Core-P6B Slice 4, sub-slice 4b — holistic-audit gap closure: the **privacy/security** boundary
 //! concern, which no pass had a story for.
 //!
-//! Two obligations, from two different sub-slices. Closure review round 4: an earlier version of
-//! this comment attributed both to §4b.
+//! Two obligations, from two different sub-slices. The first is inherited from the earlier
+//! sub-slice; the second is this sub-slice's own.
 //!
-//! §4a, "Quality and boundary concerns" (`phase-6b-slice-4-sub-slices.md:229-230`) — **inherited**
-//! by 4b, which is the first sub-slice that can execute a plan and so the first that can observe a
-//! profiled document at all:
+//! Plans — **inherited** by 4b, which is the first sub-slice that can execute a plan and so the
+//! first that can observe a profiled document at all. The earlier sub-slice stated the
+//! obligation for plans:
 //!
-//! > **Privacy/security:** plans expose identifiers and shape only under the existing plan redaction
-//! > contract; parameter values are not copied into plan text.
+//! - plan text carries identifiers and shape only, as the plan redaction contract already
+//!   requires, and never a copied parameter value.
 //!
-//! §4b's own (`:340-341`), which covers *errors* only:
+//! Errors — this sub-slice's own, which covers *errors* only:
 //!
-//! > **Privacy/security:** limit and control errors expose stable public categories, never raw
-//! > parameter values, credentials, paths, or internal allocation details.
+//! - an error from a limit or control path carries only its stable public category: no parameter
+//!   value, credential, path or allocation detail.
 //!
 //! `UNWIND`'s source is, by definition, **caller-supplied data** — it is the one place in this
 //! sub-slice where user values flow through the engine in bulk. So "parameter values never reach
@@ -46,8 +46,8 @@
 //! logs/diagnostics; this is a structurally distinct, payload-free path". `grax-wire` returns only
 //! `public_message` to a remote caller.
 //!
-//! So the §4b error obligation — "expose stable public categories, never raw parameter values,
-//! credentials, paths, or **internal allocation details**" — is a statement about
+//! So the error obligation (only a stable public category, never a parameter value, credential,
+//! path or **internal allocation detail**) is a statement about
 //! `ErrorCode`/`public_message`. `ResourceLimit`'s own `Display` does carry
 //! `owner`/`requested`/`in_use`/`cap` — deliberately, as the designated internal diagnostic
 //! surface, not a leak of the public one. These tests therefore assert the public pair is
@@ -428,7 +428,7 @@ fn every_limit_and_control_error_has_a_stable_payload_free_public_category() {
             case.label
         );
 
-        // 3. Stronger than §4b requires: not even the internal diagnostic rendering carries a
+        // 3. Stronger than required: not even the internal diagnostic rendering carries a
         //    parameter value. None of these variants holds row data, and this pins that.
         let rendered = format!("{err}");
         let debug = format!("{err:?}");

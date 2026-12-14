@@ -1,4 +1,4 @@
-//! The composed liveness proof (V6a division, criterion 4): over a topology built once from the
+//! The composed liveness proof: over a topology built once from the
 //! write transaction's own read view, no cursor is live at any mutation `Create` stages, on the
 //! streaming and the batched path, with or without an input-side `Eager`. J-6 keeps that read view
 //! out of `src/`, so the proof lives here; it reads the live-cursor counter, hence the feature gate.

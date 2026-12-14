@@ -41,8 +41,8 @@ SAFE = re.compile(r"^[ -~]{1,512}$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 RUN_ID = re.compile(r"^[a-z][a-z0-9]{0,7}-[0-9a-f]{32}$")
-#: Manifest section 10's one matched outer envelope: 12 GiB and 16 cores on both paths. Section 5.2
-#: records it in each path's *own* terms rather than one normalized shape, so the two are kept
+#: The one matched outer envelope: 12 GiB and 16 cores on both paths. The provenance record
+#: states it in each path's *own* terms rather than one normalized shape, so the two are kept
 #: distinct here: systemd's `MemoryMax`/`MemorySwapMax`/`CPUQuota` for a Grax process, and Docker's
 #: `--memory`/`--memory-swap`/`--cpus` for Neo4j. The two spell "no additional swap" differently —
 #: systemd with `MemorySwapMax=0`, Docker by setting `--memory-swap` *equal* to `--memory` — and
@@ -51,7 +51,7 @@ SYSTEMD_ENVELOPE_FIELDS = {
     "schema_version", "platform", "architecture", "memory_max_bytes", "memory_swap_max_bytes",
     "memory_accounting", "cpu_quota_micros_per_sec", "cpu_quota_cores", "cpu_accounting",
 }
-#: The section 5.2 fields a Grax HTTP run may record as an explicit `null` when its own per-run
+#: The fields a Grax HTTP run may record as an explicit `null` when its own per-run
 #: accounting finds no OS-level ceiling — present in the record, never omitted, and never a
 #: wholly-null record.
 NULLABLE_OS_FIELDS = {
@@ -64,18 +64,18 @@ DOCKER_ENVELOPE_FIELDS = {
 ENVELOPE_MEMORY_BYTES = 12 * 1024 ** 3
 ENVELOPE_CPU_MICROS = 16_000_000
 ENVELOPE_CPU_CORES = 16
-#: The application-level allocation inside that ceiling, per engine (section 10): Grax's own
+#: The application-level allocation inside that ceiling, per engine: Grax's own
 #: `--ceiling-mib`/`--cache-mib`, and Neo4j's JVM page cache plus heap.
 GRAX_APPLICATION_ENVELOPE = {"ceiling_mib": 11_264, "cache_mib": 4_096}
 NEO4J_APPLICATION_ENVELOPE = {"page_cache_gib": 8, "heap_gib": 3}
-#: The frozen statement- and transport-level caps a producer must report (section 10, ADR-084).
+#: The frozen statement- and transport-level caps a producer must report (ADR-084).
 WRITE_CAPS = {"max_mutations": 1_000_000, "max_write_mib": 256}
 ADJACENCY_LARGE_WRITE_CAPS = {"max_mutations": 1_200_000, "max_write_mib": 256}
 UNWIND_CAPS = {"max_unwind_list_len": 1_000_000, "max_rows": 1_000_000}
 HTTP_BYTE_CAPS = {"max_request_bytes": 4 * 1024 ** 2, "max_response_bytes": 64 * 1024 ** 2}
-#: Section 7's `RunMode::NamedBaseline` string for R18's adjacency evidence.
+#: The `RunMode::NamedBaseline` string for R18's adjacency evidence.
 ADJACENCY_BASELINE_ID = "adjacency-decision-v1"
-#: Section 5.2 pins the comparison image by tag *alongside* its digest, so both are checked.
+#: The comparison image is pinned by tag *alongside* its digest, so both are checked.
 NEO4J_TAG = "neo4j:5.26-community"
 IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 R18_INVALIDITY_REASONS = {
@@ -283,7 +283,7 @@ COMMON_BASE_FIELDS = {
     "storage_medium", "dedicated_host_ack", "storage_medium_verified", "host_equivalence",
     "durability", "dataset_config",
 }
-#: Section 5.2's engine-conditional identity fields, compared *within* an engine rather than across
+#: The engine-conditional identity fields, compared *within* an engine rather than across
 #: engines: a Grax row and a Neo4j row of the same run necessarily carry a different artifact/image
 #: identity, and only the Neo4j rows carry the `SHOW SETTINGS` durability capture.
 ENGINE_SCOPED_FIELDS = ("grax_artifact", "neo4j_image", "durability")
@@ -352,7 +352,7 @@ def atomic_write(path, value):
 
 
 def validate_common_identity(common, engine):
-    """Validate section 5.2's common provenance identity for a cell produced by `engine`."""
+    """Validate the common provenance identity for a cell produced by `engine`."""
     if engine not in ("grax", "neo4j"):
         raise ArtifactError("unknown provenance engine")
     identity_field = "grax_artifact" if engine == "grax" else "neo4j_image"
@@ -403,9 +403,9 @@ def validate_common_identity(common, engine):
 
 
 def _validate_systemd_envelope(record, architecture, nullable):
-    """The systemd-scope envelope every Grax process runs inside (manifest section 10).
+    """The systemd-scope envelope every Grax process runs inside.
 
-    On the Grax HTTP path section 5.2 allows each OS-level memory/CPU field to be recorded as an
+    On the Grax HTTP path each OS-level memory/CPU field may be recorded as an
     explicit `null` when no ceiling was configured for that run; the fields stay present, and the
     record as a whole is never null. Any field that *is* reported must still be the frozen value.
     """
@@ -450,7 +450,7 @@ def _validate_envelope_identity(record, architecture):
 
 
 def _validate_resource_envelope(envelope, family, architecture):
-    """Section 5.2's per-path accounting, checked here rather than trusted from the producer.
+    """The per-path accounting, checked here rather than trusted from the producer.
 
     A published cell's envelope is part of the claim, so the artifact validator owns it: exact key
     sets leave no room for free-form producer content, and each path is held to the shape its own
@@ -479,12 +479,12 @@ def _validate_caps(provenance, family):
 
 
 def _validate_durability(durability, engine):
-    """Section 5.2's durability record: Grax's chosen mode, plus Neo4j's own settings capture.
+    """The durability record: Grax's chosen mode, plus Neo4j's own settings capture.
 
-    The `SHOW SETTINGS YIELD name, value, startupValue, isExplicitlySet ORDER BY name` projection is
-    pinned by the manifest as an executable selection rule, so the capture is checked for that exact
+    The `SHOW SETTINGS YIELD name, value, startupValue, isExplicitlySet ORDER BY name` projection
+    is a fixed executable selection rule, so the capture is checked for that exact
     four-column shape and its name ordering — a resorted or re-projected capture is not the evidence
-    the manifest requires. It rides on Neo4j cells only, like `neo4j_image`.
+    the artifact requires. It rides on Neo4j cells only, like `neo4j_image`.
     """
     expected = {"grax_mode"} if engine == "grax" else {"grax_mode", "neo4j_settings"}
     if not isinstance(durability, dict) or set(durability) != expected \
@@ -541,7 +541,7 @@ def _validate_neo4j_image(image):
 
 
 def expected_provenance_keys(family):
-    """Section 5.2's provenance applicability for one family, stated per field, never assumed."""
+    """The provenance applicability for one family, stated per field, never assumed."""
     keys = {"common", "resource_envelope"}
     if family.leg in ADJACENCY_LEGS:
         keys.add("baseline_id")
@@ -602,7 +602,7 @@ def validate_row(row, seen):
     family = _resolve_family(row)
     if family.classification == "excluded":
         raise ArtifactError("an excluded cell cannot publish a measurement")
-    # Section 5.3 gives R18's adjacency cells their own `R18Candidate`/`R18Repetition` shape rather
+    # R18's adjacency cells have their own `R18Candidate`/`R18Repetition` shape rather
     # than `EmittedRow`, and their evidence-arrival contract is not defined until story 4. Until then
     # an adjacency row is refused outright rather than admitted under the wrong shape.
     if family.leg in ADJACENCY_LEGS:
@@ -1033,7 +1033,7 @@ def validate_complement(entries):
 
 
 def validate_minimum(entries):
-    """Require section 8's floor to be non-empty, publishable, warm, and outside the complement."""
+    """Require the floor to be non-empty, publishable, warm, and outside the complement."""
     floor = report_surface.MINIMUM_PUBLISHABLE_SET
     if not floor:
         raise ArtifactError("the minimum publishable set is empty")

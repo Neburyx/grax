@@ -93,7 +93,7 @@ fn leaf_crate_has_no_query_facade_server_or_runtime_dependency() {
     assert!(features_of("serde_json").iter().any(|f| f == "raw_value"));
     assert!(features_of("serde").iter().any(|f| f == "derive"));
     // prost keeps its decode recursion limit: `no-recursion-limit` would unify into grax-server's
-    // decode of untrusted request bodies (division F2, U-44).
+    // decode of untrusted request bodies.
     assert!(features_of("prost")
         .iter()
         .all(|f| f != "no-recursion-limit"));

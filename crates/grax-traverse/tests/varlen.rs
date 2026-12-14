@@ -1,6 +1,6 @@
-//! `VarLengthExpand`: the DFS core with `VarTarget::Any` and control in the DFS (V3 division 3a-i,
-//! 3a-ii), the `Node` and `Set` terminals (3b) and the two-root depth proof (3c). Integration-level
-//! because the local-read case (F1) and the fake topologies belong outside `src/`.
+//! `VarLengthExpand`: the DFS core with `VarTarget::Any` and control in the DFS,
+//! the `Node` and `Set` terminals and the two-root depth proof. Integration-level
+//! because the local-read case and the fake topologies belong outside `src/`.
 
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;

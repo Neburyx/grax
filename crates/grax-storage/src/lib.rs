@@ -1687,7 +1687,7 @@ fn charged_name_list(
 /// Dictionary lookups (label/reltype/propkey interning). The read side is product-parameterized in
 /// P1; the trait lives here (ADR-023), not in `grax-core`. Fallible: `Ok(None)` means "no such
 /// name/id"; `Err` is a genuine read failure (e.g. I/O) and must **not** be conflated with
-/// not-found (error-model §9) — callers must not treat a lookup error as an empty result.
+/// not-found — callers must not treat a lookup error as an empty result.
 pub trait Catalog {
     fn label_id(&self, name: &str) -> Result<Option<LabelId>, StorageError>;
     fn label_name(&self, id: LabelId) -> Result<Option<String>, StorageError>;

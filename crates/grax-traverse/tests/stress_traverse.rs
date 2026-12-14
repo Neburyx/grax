@@ -1,4 +1,4 @@
-//! Stress tests for the traversal operators (tier-3 unit `stress_traverse`; V8 division D-ST).
+//! Stress tests for the traversal operators (tier-3 unit `stress_traverse`).
 //! They run in the default test runner, in the `cpu-heavy` group (see `.config/nextest.toml`), and
 //! can be run alone with `cargo nextest run --locked -p grax-traverse --test stress_traverse`.
 //!

@@ -10,9 +10,9 @@
 //! - `pair(b, a, t, outgoing)` and `pair(a, b, t, incoming)` agree as well (both list the
 //!   reverse-direction edges, usually none).
 //!
-//! Every sampled edge is checked against all three before any timing. Findings §8.12 used this probe
-//! to compare layouts with and without a separate `IN_PAIR` table; that table no longer exists, so
-//! this probe measures the current single-table layout only.
+//! Every sampled edge is checked against all three before any timing. An earlier investigation used
+//! this probe to compare layouts with and without a separate `IN_PAIR` table; that table no longer
+//! exists, so this probe measures the current single-table layout only.
 //!
 //! The run is warm: one untimed pass over every sample, then one timed outgoing and one timed
 //! incoming lookup per sample. Each direction reports the shared `Stats` shape (p50, p90, p99).

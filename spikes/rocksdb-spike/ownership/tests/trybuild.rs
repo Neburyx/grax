@@ -1,6 +1,6 @@
 //! Sub-slice 5d's negative escape-boundary witnesses: each producer path gets its own
 //! separately-named compile-fail fixture so a failure in one cannot be read as evidence for the
-//! other (see `plan/rocksdb/phases/0/phase-0-slice-5-sub-slices.md`, section 5d).
+//! other.
 
 #[test]
 fn snapshot_pinned_value_cannot_escape_producer() {

@@ -70,11 +70,11 @@ const SLICE_7M_STORY_6: SemanticInventory = SemanticInventory::new(4, 0, 3, 8, 1
 const SLICE_7M_STORY_7: SemanticInventory = SemanticInventory::new(9, 0, 6, 16, 0);
 
 // These three broader-ledger figures come from the earlier semantic inventory of this cleanup,
-// recorded outside this file,
-// specifically its live-baseline classified ledger and the derivation immediately below it. This
-// terminal fix does not claim to have independently re-enumerated all 108 spans. The Pass 4 record
-// names the source-backed proportional samples checked here: 10/38 selected-destruction consumers,
-// 4/16 copy operations, and 15/54 measurement operations, spanning D/C/F where applicable.
+// recorded outside this file: its live-baseline classified ledger and the derivation
+// immediately below it. This terminal fix does not claim to have independently re-enumerated
+// all 108 spans. The source-backed proportional samples checked here are:
+// 10/38 selected-destruction consumers, 4/16 copy operations, and 15/54 measurement operations,
+// spanning D/C/F where applicable.
 // The 38D row was spot-checked through ten live selected-destruction consumers.
 const ALREADY_PORTABLE_SELECTED_DESTRUCTION: SemanticInventory =
     SemanticInventory::new(0, 0, 38, 0, 0);

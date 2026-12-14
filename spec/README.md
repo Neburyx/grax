@@ -1,9 +1,9 @@
 # Grax specifications (`spec/`) — the P0A deliverable
 
 These are the **frozen semantics and contracts** produced by **Phase 0A**
-(`plan/0a/phase-0a-semantics-and-contract.md`), *before* any engine code. Later phases implement and
-test against them; they change only via a documented decision (an ADR amendment in
-`plan/02-design-decisions.md`), never silently.
+*before* any engine code. Later phases implement and
+test against them; they change only via a documented decision (an ADR amendment),
+never silently.
 
 | Spec | Pins | Consumed by |
 |------|------|-------------|

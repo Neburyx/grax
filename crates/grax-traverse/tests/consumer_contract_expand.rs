@@ -1,4 +1,4 @@
-//! The expansion surface (inventory §1c) as `grax-query` builds it.
+//! The expansion surface as `grax-query` builds it.
 //!
 //! Each shape cites the consumer line it mirrors (`grax-query/src/` unless the path says
 //! otherwise). A missing member, bound or signature is a compile error here. Behaviour is proven by

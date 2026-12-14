@@ -250,8 +250,8 @@ impl ObservationTap {
 
     /// Calls `sink.observe_table(presentation)`, isolating any panic (Pass P5 holistic-review
     /// finding 1). The sub-slice's own contract forbids observation from ever suppressing or
-    /// altering the caller's rendered text or process outcome, and "tap publication adds no
-    /// `Result` and no new error classification" is itself a locked decision -- so a panicking sink's
+    /// altering the caller's rendered text or process outcome, and tap publication adds no
+    /// `Result` and no new error classification -- so a panicking sink's
     /// unwind is caught here and never propagated into the caller's own render/outcome path. This is
     /// not the same as silence: the default panic hook still runs during the unwind (before
     /// `catch_unwind` regains control) and, unless the caller installed its own hook, writes its

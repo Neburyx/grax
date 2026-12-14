@@ -1,4 +1,4 @@
-//! The closer (V7 division criterion 4): distinct, profiling, work, timed decoration, the
+//! The closer: distinct, profiling, work, timed decoration, the
 //! shortest-path closure through `Plan::shortest_path`, resource limits and fluent streaming.
 //!
 //! Each test owns one temporary database through its cleanup authority, and releases every

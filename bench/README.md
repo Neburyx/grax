@@ -3,8 +3,8 @@
 A head-to-head comparison of this repository's Grax engine against Neo4j 5.26 Community, run on one
 identical generated dataset, with every comparison verified answer-identical before it's timed.
 
-For the findings this harness has actually produced, see `docs/neo4j-comparison-findings.md` at the
-repository root — this file documents the harness itself.
+For the findings this harness has actually produced, see the separate comparison findings write-up
+— this file documents the harness itself.
 
 ## What makes the comparison meaningful
 
@@ -76,7 +76,7 @@ load comparison remain evidence, not a current status authority.
 
 All paths inside every script are computed relative to the script's own location (`git worktree
 add`-safe), so this harness works whether it lives in a separate worktree or committed directly into
-the main repository, as it currently is (`bench/`, alongside `docs/neo4j-comparison-findings.md`).
+the main repository, as it currently is (`bench/`).
 
 ## Running it
 
@@ -124,7 +124,7 @@ this red — there is no skip-to-green path.
 
 By default this only **validates** the current real engines' behavior against the already
 committed evidence (`bench/results/phase6b-diff-unbound-create-vs-neo4j.json`) and the delimited
-section it publishes in `docs/neo4j-comparison-findings.md` (§11). To (re)generate both from a
+section it publishes in the comparison findings write-up. To (re)generate both from a
 fresh real run instead:
 
 ```sh

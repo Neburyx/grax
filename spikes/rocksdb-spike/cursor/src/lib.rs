@@ -2,8 +2,8 @@
 
 //! Phase 0, Slice 4, sub-slice 4a: owned CF snapshot-cursor feasibility.
 //!
-//! Throwaway evidence only (see `plan/rocksdb/phases/0/phase-0-slice-4-sub-slices.md`, section
-//! 4a). This crate is excluded from the root workspace and introduces no production API.
+//! Throwaway evidence only. This crate is excluded from the root workspace and introduces no
+//! production API.
 
 use ouroboros::self_referencing;
 use rocksdb::{

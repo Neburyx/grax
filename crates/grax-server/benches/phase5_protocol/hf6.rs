@@ -5,7 +5,7 @@
 //! [`LargerThanCacheDatasetFingerprint`] and the fixture it was built against. This function SWEEPS
 //! that entire dataset through real reads: a full-table node scan (the snapshot product's
 //! `all_nodes_cursor` — the
-//! dataset has no property index by design, 21c-S30's own §2.1), independently recomputing the SAME
+//! dataset has no property index by design), independently recomputing the SAME
 //! FNV-1a-64 structure checksum the dataset builder computed BEFORE the run, purely from generated
 //! bytes — this sweep's own `observed_checksum` shares no code path with that `expected_checksum`. It
 //! also tracks the ACTUAL termination reached (`Completed` if the sweep finishes; `TimedOut` if a

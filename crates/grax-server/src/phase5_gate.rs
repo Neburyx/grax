@@ -1513,8 +1513,8 @@ async fn cancellation_outcomes() {
 
 // ---- write_timeout (canonical alias, independently runnable over the two commit-point helpers) ----
 
-/// The canonical `write_timeout` acceptance name (`phase-5-slices-v2.md:786`): both commit-point
-/// proofs — the precommit-rollback and the fsync-durability boundary — over the same helpers, as an
+/// The canonical `write_timeout` acceptance name: both commit-point proofs — the
+/// precommit-rollback and the fsync-durability boundary — over the same helpers, as an
 /// independently runnable test in this slice.
 #[tokio::test]
 async fn write_timeout() {
@@ -8405,7 +8405,7 @@ async fn write_coalescing_a_storage_poison_with_zero_mutation_delta_is_not_miscl
 /// Finding 1 (round 2 correction): a panic genuinely AFTER every survivor has already won Q16a
 /// edge 4 (commit-entry) -- during the real `w.commit()` fsync, not a synthetic hook inside the
 /// commit-entry callback -- must not strand them in `CommitEntered`. Every one of them must still
-/// finish, through edge 6 (Q19 §3.5's own documented caught-post-entry-panic path), never edge 5.
+/// finish, through edge 6 (`FinishCommitted`, taken once commit was entered), never edge 5.
 ///
 /// The neutral `FaultPlan`'s durability-stage panic fires inside `RedbFaultBackend::sync_data()` --
 /// redb's fsync call, issued only as part of a REAL `WriteTransaction::commit()` under

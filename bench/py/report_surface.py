@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The frozen benchmark-surface type system: metrics, cell families, applicability, and the floor.
 
-Pure data and pure functions. Every value here restates `plan/v1/6b/benchmark-surface-schema.md`
-(itself a restatement of `plan/v1/6b/benchmark-manifest.md` section 8) rather than deriving a new one,
-so the R28 predicate iterates a declared finite surface instead of a seven-way Cartesian product.
+Pure data and pure functions. Every value here is declared, not inferred,
+so the R28 predicate iterates a declared finite surface instead of a
+seven-way Cartesian product.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from collections import namedtuple
 
 SCHEMA_VERSION = 1
 
-#: Schema section 5.1's eight `Stats` fields, in its own order. `metric.<name>` is the published id.
+#: The eight `Stats` fields, in their published order. `metric.<name>` is the published id.
 STATS_METRICS = (
     "ops_per_sec", "mean_ms", "p50_ms", "p90_ms", "p99_ms", "max_ms", "rows_total", "wall_secs",
 )
@@ -37,10 +37,10 @@ WORKLOADS = (
     "point_lookup", "one_hop", "two_hop", "var_len_1_3", "degree", "country_count", "range_scan",
 )
 COLD_WORKLOADS = ("point_lookup", "one_hop", "two_hop")
-#: Manifest section 5 caps these two workloads at 20 timed operations in both runners, at every
+#: These two workloads are capped at 20 timed operations in both runners, at every
 #: dialect and concurrency.
 SCAN_WORKLOADS = ("country_count", "range_scan")
-#: Manifest section 5's canonical `run-all.sh` sample sizes, pinned per family rather than left as
+#: The canonical `run-all.sh` sample sizes, pinned per family rather than left as
 #: "whatever the run reported": a short run is incomplete evidence, not a smaller publishable cell.
 FULL_SWEEP_OPS = 2000
 SCAN_OPS = 20
@@ -62,7 +62,7 @@ FORBIDDEN_EXCLUSION_REASONS = ("harness-gap", "producer-not-implemented")
 READINESS_STATES = ("ready", "not-ready", "qualified-unclaimed")
 
 ADJACENCY_LEGS = ("adjacency_ingest_small_batch", "adjacency_ingest_large_batch")
-#: Legs whose statement contains `UNWIND`, and therefore carry `provenance.unwind_caps` (section 5.2).
+#: Legs whose statement contains `UNWIND`, and therefore carry `provenance.unwind_caps`.
 UNWIND_LEGS = ("unwind", "update_unwind", "relationship_create")
 
 UNWIND_CAPABILITIES = (
@@ -118,7 +118,7 @@ def _write(cell_id, engine, transport, leg, batch_size, capabilities=(), semanti
 
 
 _READ_FAMILIES = (
-    # Section 7.1's warm read families.
+    # The warm read families.
     _read("cell.read.grax_embedded_literal", "grax", "embedded", "literal",
           WORKLOADS, CONCURRENCIES, "warm", 21),
     _read("cell.read.grax_embedded_param_pair", "grax", "embedded", "param",
@@ -136,7 +136,7 @@ _READ_FAMILIES = (
           ("point_lookup", "one_hop", "two_hop", "var_len_1_3", "degree"), SINGLE, "warm", 5),
     _read("cell.read.neo4j_bolt_literal_scan", "neo4j", "bolt", "neo4j_literal",
           ("country_count", "range_scan"), SINGLE, "warm", 2),
-    # Section 7.4: the cold instances reuse their warm counterpart's id and differ only by qualifier.
+    # The cold instances reuse their warm counterpart's id and differ only by qualifier.
     _read("cell.read.grax_embedded_literal", "grax", "embedded", "literal",
           COLD_WORKLOADS, SINGLE, "cold", 3),
     _read("cell.read.neo4j_bolt_param", "neo4j", "bolt", "neo4j_param",
@@ -146,7 +146,7 @@ _READ_FAMILIES = (
 )
 
 _WRITE_FAMILIES = (
-    # Section 7.2's pre-existing legs.
+    # The pre-existing legs.
     _write("cell.write.autocommit_embedded", "grax", "embedded", "autocommit", None),
     _write("cell.write.batch_txn_embedded", "grax", "embedded", "batch_txn", 1000),
     _write("cell.write.update_embedded", "grax", "embedded", "update", None),
@@ -163,7 +163,7 @@ _WRITE_FAMILIES = (
     _write("cell.write.batch_txn_bolt", "neo4j", "bolt", "batch_txn", 1000),
     _write("cell.write.unwind_bolt", "neo4j", "bolt", "unwind", 1000),
     _write("cell.write.update_bolt", "neo4j", "bolt", "update", None),
-    # Section 7.3: R15, R16, and R18.
+    # The update-with-unwind, relationship-create and adjacency-ingest legs.
     _write("cell.write.update_unwind_embedded", "grax", "embedded", "update_unwind", 1000,
            capabilities=CORRELATED_SEEK_CAPABILITIES + UNWIND_CAPABILITIES),
     _write("cell.write.update_unwind_http", "grax", "http", "update_unwind", 1000,
@@ -190,13 +190,13 @@ _WRITE_FAMILIES = (
            exclusion_reason="dimension-inapplicable", exclusion_rule="W2", metrics=()),
 )
 
-#: Keyed by `(cell_id, cache_state)`, so section 7.4's cold instances share their warm id.
+#: Keyed by `(cell_id, cache_state)`, so the cold instances share their warm id.
 FAMILIES = {
     (family.cell_id, family.cache_state): family
     for family in _READ_FAMILIES + _WRITE_FAMILIES
 }
 
-#: Section 8's floor: the three canonical full-sweep read families, warm, plus every R16 write cell.
+#: The floor: the three canonical full-sweep read families, warm, plus every R16 write cell.
 MINIMUM_PUBLISHABLE_SET = (
     ("cell.read.grax_embedded_literal", "warm"),
     ("cell.read.grax_http_literal", "warm"),
@@ -208,9 +208,9 @@ MINIMUM_PUBLISHABLE_SET = (
 
 
 def excluded_by_rule(engine, transport, leg):
-    """Derive an exclusion from section 3's rules W1-W3, or `None` when the coordinate is admissible.
+    """Derive an exclusion from the declared exclusion rules, or `None` when the coordinate is admissible.
 
-    Section 3 requires every exclusion be derived from a stated rule rather than hand-declared per
+    Every exclusion must be derived from a stated rule rather than hand-declared per
     cell, so this function — not the family table — is the authority the table is checked against.
     """
     if leg == "batch_txn" and transport == "http":
@@ -242,7 +242,7 @@ def coordinates(family):
 
 
 def minimum_coordinates():
-    """Every coordinate the section 8 floor covers, as `(cell_id, cache_state, tuple)` triples."""
+    """Every coordinate the floor covers, as `(cell_id, cache_state, tuple)` triples."""
     expanded = []
     for cell_id, cache_state in MINIMUM_PUBLISHABLE_SET:
         family = FAMILIES[(cell_id, cache_state)]
@@ -258,7 +258,7 @@ def excluded_families():
 
 
 def readiness_entries():
-    """The manifest §8 producer-readiness projection, separate from publishability."""
+    """The producer-readiness projection, separate from publishability."""
     entries = []
     for family in FAMILIES.values():
         if family.classification == "excluded":
@@ -283,12 +283,12 @@ def readiness_entries():
 
 
 def expected_sample_ops(family, resolved):
-    """Manifest section 5's pinned timed sample size for one coordinate, or `None` where none applies.
+    """The pinned timed sample size for one coordinate, or `None` where none applies.
 
-    Section 5 enumerates the read counts completely (2,000 full-sweep, 20 for scans at any dialect,
-    20 for the embedded `param` companion leg, 200 cold) and pins `run-all.sh`'s 1,000-op write
-    sample. A batched write leg takes one timed sample per statement rather than per row (manifest
-    section 2), so its sample size is the statement count that 1,000 ops at its declared batch size
+    This function enumerates the read counts completely (2,000 full-sweep, 20 for scans at any
+    dialect, 20 for the embedded `param` companion leg, 200 cold) and pins `run-all.sh`'s 1,000-op
+    write sample. A batched write leg takes one timed sample per statement rather than per row, so
+    its sample size is the statement count that 1,000 ops at its declared batch size
     produces — which is exactly what R15's merged evidence reports.
     """
     if family.leg in ADJACENCY_LEGS:

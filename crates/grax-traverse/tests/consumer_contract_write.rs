@@ -1,4 +1,4 @@
-//! The write surface (inventory §1f): `SET` (the `SetProp` and `SetItemSpec` rows), `REMOVE` (the
+//! The write surface: `SET` (the `SetProp` and `SetItemSpec` rows), `REMOVE` (the
 //! `Remove` and `RemoveItemSpec` rows) and `DELETE` (the `Delete` row).
 //!
 //! `execute.rs:47` imports both names. `compile_set` (`execute.rs:4093-4119`) takes the write and
@@ -28,7 +28,7 @@
 //! mirrored: the resolvers' `Known` arms, and the evaluator behind `project_fn` (V1's), here cut to
 //! a literal, a variable read and a node property read through the write's read view.
 //!
-//! The §3.7 flows then run the consumer's `SET`, `REMOVE` and `DELETE` statements through that
+//! The flow tests then run the consumer's `SET`, `REMOVE` and `DELETE` statements through that
 //! compile path over real databases, each committed or rolled back and then reopened (each flow
 //! cites its consumer test). A `MATCH` is the input given compiled (`NodesByIds`, or an `Expand`
 //! over the write's own read view); an `UNWIND … CREATE` prefix is built by hand from the root's
@@ -811,7 +811,7 @@ fn a_resolver_refusal_arrives_through_map_write_error() {
     write.rollback();
 }
 
-// ---- the §3.7 flows, committed or rolled back, then reopened ---------------------------------
+// ---- the flows, committed or rolled back, then reopened --------------------------------------
 
 fn reopen(authority: &TemporaryCleanupAuthority, owned: Owned) -> Owned {
     drop(owned);

@@ -207,7 +207,7 @@ pub enum EdgeOrder {
     AsWritten,
     /// Materializes one window's whole `(k, j, dst NodeId)` set first, sorts it by
     /// `(dst.get(), k, j)`, then applies `create_edge` in that order — an experiment in adjacency
-    /// locality (`plan/write-read-perf-findings.md` §A.5-#3), not a drop-in replacement for
+    /// locality, not a drop-in replacement for
     /// `AsWritten`: `EdgeId`s allocate immediately before each edge record is inserted
     /// (`crates/grax-storage/src/db.rs`), so this changes `EdgeId` allocation order and therefore
     /// the resulting database's physical adjacency layout relative to `AsWritten`. A separately

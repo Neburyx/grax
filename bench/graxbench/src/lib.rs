@@ -349,7 +349,7 @@ impl Stats {
 }
 
 /// One phase boundary's write counters, for the write-amplification measurement that
-/// `docs/imdb-benchmark-findings.md` §8.4 names as the gate before any structural write-path work.
+/// gates any structural write-path work.
 /// The open question it settles: is the edge phase's decay copy-on-write page-rewrite *volume*
 /// (physical >> logical, IO-bound) or CPU/allocation (physical ~= logical)? Those two have
 /// completely different remedies and are indistinguishable from a throughput curve alone.

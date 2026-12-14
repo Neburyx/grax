@@ -69,8 +69,8 @@ const SLICE_7M_STORY_5: SemanticInventory = SemanticInventory::new(6, 0, 3, 8, 0
 const SLICE_7M_STORY_6: SemanticInventory = SemanticInventory::new(4, 0, 3, 8, 1);
 const SLICE_7M_STORY_7: SemanticInventory = SemanticInventory::new(9, 0, 6, 16, 0);
 
-// These three broader-ledger figures come from
-// `plan/rocksdb/phases/R/phase-R-slice-7-sub-slices.md`, "Semantic inventory method",
+// These three broader-ledger figures come from the earlier semantic inventory of this cleanup,
+// recorded outside this file,
 // specifically its live-baseline classified ledger and the derivation immediately below it. This
 // terminal fix does not claim to have independently re-enumerated all 108 spans. The Pass 4 record
 // names the source-backed proportional samples checked here: 10/38 selected-destruction consumers,

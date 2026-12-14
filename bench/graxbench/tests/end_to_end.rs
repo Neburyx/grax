@@ -90,7 +90,7 @@ fn all_edge_triples(db: &grax::Database) -> Vec<(i64, i64, i64)> {
     triples
 }
 
-/// `EdgeOrder::SortedByDst` (`plan/write-read-perf-findings.md` §A.5-#3) changes `EdgeId`
+/// `EdgeOrder::SortedByDst` changes `EdgeId`
 /// allocation order — and therefore physical adjacency layout — relative to the baseline
 /// `AsWritten` order, but must create the IDENTICAL set of `(src, dst, weight)` edges. This is the
 /// oracle for that: two databases built from the same spec, one per order, must agree on the full

@@ -1,11 +1,11 @@
-//! Transport-neutral one-active-service claim (Phase 5 Slice 09a; the binding API amendment at
-//! `plan/5/phase-5-slices-v2.md:10-28`, ADR-058/070).
+//! Transport-neutral one-active-service claim (Phase 5 Slice 09a;
+//! ADR-058/070).
 //!
 //! A [`ActiveServiceClaim`] is the engine-critical shared cell a database hands to at most one active
 //! service at a time (the `grax-server` `ExecutionService` in Slice 09c claims against it). It is
 //! deliberately free of any server type: it holds NO `Arc`/`Weak` into `grax-server`, no callback, no
 //! transport — only a single synchronized `{ active, fingerprint, grants, service_started }` state.
-//! This keeps the amendment's cycle prohibition (the database's shared inner never owns a server
+//! This keeps the cycle prohibition (the database's shared inner never owns a server
 //! object) structural rather than a runtime convention.
 //!
 //! **One synchronized state, not a bare flag + fingerprint.** The active flag, the recorded config

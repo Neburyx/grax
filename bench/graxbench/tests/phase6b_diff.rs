@@ -599,7 +599,7 @@ fn assert_matches_committed(fresh: &EvidenceRecord, committed: &EvidenceRecord) 
 
 /// Publication-consistency check: re-render the findings-doc section from the COMMITTED record
 /// (never the fresh observation -- provenance is frozen at record time) and require an exact
-/// match against the actual current delimited section in `docs/neo4j-comparison-findings.md`. A
+/// match against the actual current delimited section in the Neo4j comparison findings document. A
 /// hand-edited divergence, including one that still "looks plausible", fails this assertion.
 fn assert_publication_matches(committed: &EvidenceRecord) {
     let expected = render_section(committed);

@@ -1,5 +1,5 @@
-//! Phase 4 slice 13 gate: the expression evaluator + read-executor spine
-//! (`plan/4/phase-4-slices.md` slice 13). Unlike the earlier phase-4 gates (which bind against a
+//! Phase 4 slice 13 gate: the expression evaluator + read-executor spine.
+//! Unlike the earlier phase-4 gates (which bind against a
 //! `FakeStorage` catalog), these run the **whole** pipeline end-to-end against one real on-disk
 //! `Database` — binding **and** executing against the same `db.catalog()`, so interned label/
 //! rel-type/prop-key ids are consistent between plan time and de-intern (result) time.

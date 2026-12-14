@@ -1,5 +1,5 @@
-//! Phase 4 slice 15a gate: write-execution plumbing + the `Eager` frontier breaker + `CREATE`
-//! (`plan/4/phase-4-slices.md` slice 15a). Runs end-to-end against a real on-disk `Database`, like
+//! Phase 4 slice 15a gate: write-execution plumbing + the `Eager` frontier breaker + `CREATE`.
+//! Runs end-to-end against a real on-disk `Database`, like
 //! `phase4_exec.rs`/`phase4_agg.rs`, but through [`execute_write`] and an explicit [`WriteTxn`]
 //! rather than a read-only snapshot.
 

@@ -1,5 +1,5 @@
-//! Phase 4 slice 14 gate: `Aggregate` + `ORDER BY`/`Sort` + `DISTINCT`-on-`EvalCell`
-//! (`plan/4/phase-4-slices.md` slice 14). `aggregate_semantics_matches_spec` drives the six aggregate
+//! Phase 4 slice 14 gate: `Aggregate` + `ORDER BY`/`Sort` + `DISTINCT`-on-`EvalCell`.
+//! `aggregate_semantics_matches_spec` drives the six aggregate
 //! functions against the committed `testkit/vectors/aggregate.json` vectors (spec-exact edge cases);
 //! the rest execute whole queries end-to-end against one real on-disk `Database`, like `phase4_exec`.
 

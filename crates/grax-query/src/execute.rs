@@ -1,6 +1,6 @@
-//! The read-executor spine (`plan/4/phase-4-slices.md` slice 13; `plan/4/phase-4-query-language.md`
-//! design-detail step 7). Compiles an already-lowered [`PhysicalParsedStatement`] into the P2
-//! `grax_traverse` pull-operator tree and drives it to a [`ResultSet`].
+//! The read-executor spine. Compiles an already-lowered
+//! [`PhysicalParsedStatement`] into the P2 `grax_traverse` pull-operator tree and
+//! drives it to a [`ResultSet`].
 //!
 //! **What this slice covers:** the read path — `AllNodesScan`/`LabelScan`/`IndexSeekScan` seeds (the
 //! last over [`grax_index::prop_seek`] + the ADR-050 residual re-filter), `Expand`/`ExpandInto`/
@@ -141,7 +141,7 @@ pub(crate) const DDL_VIA_NON_DDL_ENTRYPOINT: &str = "DDL must be executed via ex
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
     /// A `$name` referenced by the statement has no binding in the supplied parameter map (the
-    /// binder deferred this check to execution — `plan/4/phase-4-query-language.md` step 3).
+    /// binder deferred this check to execution).
     #[error("unknown parameter ${0}")]
     UnknownParameter(String),
     /// `SKIP`/`LIMIT` did not evaluate to a non-negative integer constant.
@@ -151,13 +151,13 @@ pub enum ExecError {
     #[error("unsupported in this slice: {0}")]
     Unsupported(&'static str),
     /// `CREATE INDEX`/`DROP INDEX` was attempted through a `WriteTxn`-mediated entrypoint
-    /// (`execute_write`/`execute_write_and_commit`) instead of [`crate::execute_ddl`]
-    /// (`plan/4/phase-4-query-language.md`: "CREATE/DROP inside an explicit embedded transaction
-    /// returns `DdlRequiresAutoCommit` without mutation"). V1 index DDL is auto-commit only —
-    /// `grax_storage::Database::create_index`/`drop_index` manage their own commit and have no
-    /// `WriteTxn`-scoped counterpart, so DDL can never legitimately arrive with a live `WriteTxn`
-    /// in play, whether that `WriteTxn` is backing one auto-commit-style statement or several
-    /// explicitly-batched ones — either way the caller should have used `execute_ddl` instead.
+    /// (`execute_write`/`execute_write_and_commit`) instead of [`crate::execute_ddl`]. V1
+    /// index DDL is auto-commit only —
+    /// `grax_storage::Database::create_index`/`drop_index` manage their own commit and
+    /// have no `WriteTxn`-scoped counterpart, so DDL can never legitimately arrive with a
+    /// live `WriteTxn` in play, whether that `WriteTxn` is backing one auto-commit-style
+    /// statement or several explicitly-batched ones — either way the caller should have
+    /// used `execute_ddl` instead.
     #[error("index DDL requires auto-commit (no WriteTxn); use execute_ddl")]
     DdlRequiresAutoCommit,
     #[error(transparent)]
@@ -215,7 +215,7 @@ enum Check {
 /// time inside a function returning [`ExecError`], which already has its own dedicated
 /// `ExecError::Index` variant) executes inside a `grax_traverse::Operator::next()` body and can only
 /// return `TraverseError` — a type `grax-traverse` owns and which must never gain a dependency on
-/// `grax-index` (`plan/01-architecture.md` places the two crates in the same layer). `IndexError::
+/// `grax-index`. `IndexError::
 /// Storage` converts losslessly via the identical `StorageError` both error types already wrap.
 /// `IndexError::Encoding` (a corrupted on-disk index — effectively unreachable in correct operation)
 /// reuses `TraverseError::Dangling`'s own already-documented "impossible invariant, classify as
@@ -915,7 +915,7 @@ fn execute_write_and_commit_with_entry<'t, R>(
     }
 }
 
-/// Execute `physical` with `PROFILE` instrumentation (`plan/4/phase-4-slices.md` slice 17c; ADR-064).
+/// Execute `physical` with `PROFILE` instrumentation (ADR-064).
 /// Unlike `EXPLAIN`'s plan-only [`render_plan`], this **runs** a read-only statement and returns a
 /// [`ProfileOutcome`] carrying its [`ResultSet`] plus a
 /// [`crate::profile::ProfiledPlanDocument`] annotated with each node's rows/work/coarse time.
@@ -1304,10 +1304,10 @@ pub fn execute_profile_and_commit_controlled<'t>(
     drive_profile_write_once(write, move |write| drive.run(write))
 }
 
-/// [`execute`] plus one query-log event (`plan/4/phase-4-slices.md` slice 18b; ADR-038). `src` is the
+/// [`execute`] plus one query-log event (ADR-038). `src` is the
 /// statement's original source text — needed only for [`crate::redact::normalize`]; `execute`
-/// itself never sees or needs it (it operates on the already-lowered `physical`, per the design's
-/// plan-cache seam: planning is a pure function of the *normalized* statement, not the raw one).
+/// itself never sees or needs it (it operates on the already-lowered `physical`:
+/// planning is a pure function of the *normalized* statement, not the raw one).
 /// Logs unconditionally, whether `execute` succeeds or fails — never silently skipping the log on
 /// an error path (ADR-038: "this extends to error and panic logs"). A `None, None` call into
 /// [`execute_logged_controlled`] (Phase 6 Slice 2c), so the uncontrolled and controlled paths share
@@ -3204,7 +3204,7 @@ where
     /// variants an ordinary single-anchor seed can become, since [`crate::physical::lower_seed_scan`]
     /// is the one function that builds both this and the driving anchor's own scan). Deliberately
     /// keeps every `grax_index` reference inside `grax-query`: `grax-traverse` must not gain a
-    /// dependency on `grax-index` (`plan/01-architecture.md` places them in the same layer), so
+    /// dependency on `grax-index`, so
     /// `ApplySeek`'s own `seek` field is a plain closure that never leaks `IndexKey`/`Predicate`
     /// across the crate boundary -- only its already-`TraverseError`-safe, still-lazy
     /// `Box<dyn Iterator<Item = Result<NodeId, TraverseError>>>` result does (R02: each candidate is

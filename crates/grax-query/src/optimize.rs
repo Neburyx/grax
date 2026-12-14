@@ -1,8 +1,8 @@
-//! Slice 7's optimizer rule: filter pushdown (`plan/4/phase-4-slices.md` slice 7's "filter-pushdown
-//! rule (first optimizer rule)"; `plan/4/phase-4-query-language.md` design-detail step 5's "Filter
-//! pushdown into the seed"). The first entry in what ADR-068 calls "an ordered pipeline of small,
-//! individually-tested rules" — later slices (9, 10) add more rules to this same module rather
-//! than growing one monolithic `optimize()`.
+//! Slice 7's optimizer rule: filter pushdown. The first entry
+//! in what ADR-068 calls "an ordered pipeline of small,
+//! individually-tested rules" — later slices (9, 10) add more
+//! rules to this same module rather than growing one
+//! monolithic `optimize()`.
 //!
 //! **What this rule does**: splits a [`crate::LogicalPlan::Selection`] sitting directly on top of
 //! a [`crate::LogicalPlan::PatternScan`] into its top-level `AND` conjuncts, and relocates each
@@ -248,15 +248,15 @@ fn push_down_plan(plan: LogicalPlan, scope: &BTreeMap<String, Slot>) -> LogicalP
     }
 }
 
-/// Runs seed selection + expansion ordering (`plan/4/phase-4-slices.md` slice 9; ADR-068) over every
+/// Runs seed selection + expansion ordering (ADR-068) over every
 /// segment of `stmt`'s query — a no-op for a DDL statement. `carried` supplies each segment's own
 /// [`crate::BoundSegment::carried`] set, in the same order as [`LogicalQuery::segments`] — the one
 /// piece of binder output this rule needs beyond the plan tree itself, exactly mirroring how
 /// [`push_down_filters`] needs `scopes`. `stats`/`index` are read-product-scoped (slice 8;
 /// `grax-index`'s `PropIndex`), so the whole rule is a pure function of one snapshot (ADR-068).
 ///
-/// Run this **after** [`push_down_filters`] (design-detail pipeline order: "filter pushdown →
-/// seed(s) → expansion order → operator classification") — a scan's `pushed_where`/`prop_filters`
+/// Run this **after** [`push_down_filters`] (the pipeline order is filter pushdown, then
+/// seed selection and expansion order, then physical operator classification) — a scan's `pushed_where`/`prop_filters`
 /// inform seed ranking, so pushdown should already have relocated what it can before this runs.
 pub fn select_seed_and_order(
     stmt: LogicalParsedStatement,
@@ -907,10 +907,10 @@ fn populate_value_anchor_selection(
 }
 
 /// Runs a deliberately **naive** seed-selection + expansion-ordering rule — the "optimizer off" half
-/// of slice 19's `optimizer_preserves_results` differential (`plan/4/phase-4-slices.md` slice 19;
-/// there is no existing flag/bypass to disable [`select_seed_and_order`], so this is a second,
-/// cost-blind rule alternative producing the same [`PatternGraphPlan::order`] shape, not a "skip
-/// planning" toggle — [`crate::lower_physical`] has no code path for an empty `order`).
+/// of slice 19's `optimizer_preserves_results` differential (there is no existing flag/bypass to
+/// disable [`select_seed_and_order`], so this is a second, cost-blind rule alternative producing the
+/// same [`PatternGraphPlan::order`] shape, not a "skip planning" toggle — [`crate::lower_physical`]
+/// has no code path for an empty `order`).
 ///
 /// Same shape/signature contract as [`select_seed_and_order`] (one `carried` set per segment, same
 /// order as [`LogicalQuery::segments`]) but **infallible and reads no storage**: it never calls

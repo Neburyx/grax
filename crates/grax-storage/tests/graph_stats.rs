@@ -1,4 +1,4 @@
-//! P4 slice 8 gate: the explicit-product graph-stats accessor (`plan/4/phase-4-slices.md` slice 8).
+//! P4 slice 8 gate: the explicit-product graph-stats accessor.
 //! The property this slice exists for is snapshot isolation across *multiple* stat reads within
 //! one held view — `Database::label_cardinality`/etc.'s own pre-existing "parity" is already
 //! re-proven every run by `oracle_stats.rs`/`db.rs`'s own stats tests continuing to pass unchanged

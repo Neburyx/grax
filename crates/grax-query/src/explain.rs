@@ -1,4 +1,4 @@
-//! `EXPLAIN` plan-document rendering (`plan/4/phase-4-slices.md` slice 12; ADR-064). Turns an
+//! `EXPLAIN` plan-document rendering (ADR-064). Turns an
 //! already-lowered [`PhysicalParsedStatement`] into a [`PlanDocument`] — a generic, backend-neutral
 //! tree of [`PlanNode`]s (operator id/name/key-args/children, ADR-064's own wording) that is
 //! **plan-only, side-effect-free**: this module reads nothing beyond what `stmt` already carries
@@ -15,8 +15,8 @@
 //! join, so this renderer doesn't invent one either. `segments` here mirrors
 //! [`crate::PhysicalQuery::segments`] 1:1, in order.
 //!
-//! **Why `VarLengthExpand` sometimes renders as `"VarLengthExpandInto"`**: per
-//! `plan/4/phase-4-query-language.md` step 6, that name is *only* the plan-document label for a
+//! **Why `VarLengthExpand` sometimes renders as `"VarLengthExpandInto"`**: that name is
+//! *only* the plan-document label for a
 //! variable-length step whose target is already bound (`PhysicalVarTarget::Node`/`Set`) — physically
 //! it is the same [`crate::PhysicalOp::VarLengthExpand`] operator as the fresh-target
 //! (`PhysicalVarTarget::Any`) case, not a separate operator type.

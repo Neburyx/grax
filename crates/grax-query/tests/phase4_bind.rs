@@ -1,8 +1,8 @@
-//! Phase 4 slice 6 gates: the binder (`plan/4/phase-4-slices.md` slice 6). Test names mirror the
-//! doc's own list where a direct match exists (`reject_disjoint_patterns`,
-//! `connectivity_across_segments`, `unknown_label_empty`, `unknown_name_errors`) even though these
-//! are slice-level unit/snapshot tests here, not the eventual whole-phase `phase4_gate` integration
-//! suite (slice 19) those names are ultimately reserved for.
+//! Phase 4 slice 6 gates: the binder. Test names follow the whole-phase naming where a direct
+//! match exists (`reject_disjoint_patterns`, `connectivity_across_segments`,
+//! `unknown_label_empty`, `unknown_name_errors`) even though these are slice-level unit/snapshot
+//! tests here, not the eventual whole-phase `phase4_gate` integration suite (slice 19) those names
+//! are ultimately reserved for.
 //!
 //! Uses `grax_testkit::FakeStorage` as the [`Catalog`] under test -- the same fake P0C already
 //! established for storage/topology round-trip tests, extended here (`intern_reltype`/
@@ -234,7 +234,7 @@ fn known_names_are_not_flagged_unknown() {
 
 #[test]
 fn unknown_label_in_create_is_also_not_an_error() {
-    // Write-position names stay symbolic (interned by the Coordinator at execution, per the doc) --
+    // Write-position names stay symbolic (interned by the Coordinator at execution) --
     // an unresolved label there is exactly as unremarkable as in a read pattern.
     let bound = bind("CREATE (n:Company {name: 'Acme'})").unwrap();
     insta::assert_debug_snapshot!(bound);

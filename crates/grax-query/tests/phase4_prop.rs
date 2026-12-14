@@ -1,7 +1,7 @@
-//! Phase 4 property/oracle gates. Slice 1: the lexer's fuzz-smoke criterion ("Parser never
-//! panics/hangs", `plan/4/phase-4-query-language.md` testing strategy) — verified here via `proptest`
-//! over arbitrary byte-derived strings, since this environment's Cargo mirror cannot fetch
-//! `libfuzzer-sys`/`arbitrary` for a real `cargo-fuzz` target (the same corporate-network limitation
+//! Phase 4 property/oracle gates. Slice 1: the lexer's fuzz-smoke criterion (the parser never panics
+//! or hangs on arbitrary input) — verified here via `proptest` over arbitrary byte-derived strings,
+//! since this environment's Cargo mirror cannot fetch `libfuzzer-sys`/`arbitrary` for a real
+//! `cargo-fuzz` target (the same corporate-network limitation
 //! `crates/grax-storage/fuzz/fuzz_targets/orderkey.rs` already documents). The actual
 //! `fuzz_targets/parser` `cargo-fuzz` harness (unverified-but-present, same precedent) is deferred to
 //! slice 19, once there is a full parser to fuzz end-to-end — a lexer-only libFuzzer target now would

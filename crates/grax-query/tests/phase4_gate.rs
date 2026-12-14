@@ -1,4 +1,4 @@
-//! Phase 4 slice 19a gate: `optimizer_preserves_results` (`plan/4/phase-4-slices.md` slice 19).
+//! Phase 4 slice 19a gate: `optimizer_preserves_results`.
 //! ADR-068's whole contract is "a bad order is only slower, never wrong" — this file is what holds
 //! that accountable: the same statement, planned once through the real cost-based
 //! `select_seed_and_order` and once through the deliberately naive, cost-blind
@@ -283,12 +283,12 @@ fn optimizer_preserves_results_with_carried_anchor() {
 }
 
 // ================================================================================================
-// triangle_index_changes_seed (slice 19c; `plan/4/phase-4-query-language.md`'s own "seed changes the
-// spanning tree" scenario): a 3-node/3-edge cycle, planned once before an index exists (label-scan
-// tier, tie-broken to the pattern's smallest slot) and once after (the filtered node's index-seek
-// tier wins instead) — results must be identical even though the chosen seed, and therefore which
-// relationship the walk classifies as the *closing* one, genuinely differs under
-// `cap.a3.index_seek.inline_literal_equality` and `cap.a3.index_seek.result_parity`.
+// triangle_index_changes_seed (slice 19c): a 3-node/3-edge cycle, planned once before an index
+// exists (label-scan tier, tie-broken to the pattern's smallest slot) and once after (the
+// filtered node's index-seek tier wins instead) — results must be identical even though the
+// chosen seed, and therefore which relationship the walk classifies as the *closing* one,
+// genuinely differs under `cap.a3.index_seek.inline_literal_equality` and
+// `cap.a3.index_seek.result_parity`.
 // ================================================================================================
 
 #[test]

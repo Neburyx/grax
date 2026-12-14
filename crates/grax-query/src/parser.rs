@@ -1,7 +1,7 @@
 //! Slice 2: the expression parser — recursive descent with a **Pratt** core for operator
-//! precedence (`plan/4/phase-4-query-language.md` design-detail step 2). [`parse_expr`] parses a
-//! *complete* expression from a token stream (trailing tokens before `Eof` are a parse error);
-//! [`parse`] is the `lex` + `parse_expr` convenience for a raw source string.
+//! precedence. [`parse_expr`] parses a *complete* expression from a token stream (trailing
+//! tokens before `Eof` are a parse error); [`parse`] is the `lex` + `parse_expr` convenience
+//! for a raw source string.
 //!
 //! **Precedence table** (low to high — not pinned by any ADR, a documented convention like the
 //! lexer's case-sensitivity choices), encoded as binding powers in [`bp`]:
@@ -56,9 +56,9 @@ mod bp {
 /// Recursion-depth cap for [`Parser::parse_expr_bp`] (every recursive descent — nested parens,
 /// prefix-operator chains, function-call/list-literal argument nesting — passes back through this
 /// one entry point). Without it, adversarial input like `"(".repeat(200_000)` overflows the stack
-/// and **aborts the process** (`SIGABRT`, not a catchable panic — confirmed empirically), directly
-/// contradicting the locked "parser never panics/hangs" acceptance criterion
-/// (`plan/4/phase-4-query-language.md`).
+/// and **aborts the process** (`SIGABRT`, not a catchable panic — confirmed
+/// empirically), directly contradicting the requirement that the parser
+/// never panics or hangs.
 ///
 /// **64, chosen empirically, not guessed** — detecting "too deep" still requires physically
 /// recursing to the cap first (the frames below it are still live when the check fires), so this
@@ -88,13 +88,13 @@ pub enum ParseError {
     #[error("expression nesting exceeds the {limit} depth limit at {span}")]
     NestingTooDeep { span: Span, limit: usize },
     /// `MERGE`/`UNWIND`/`CALL`/`OPTIONAL` are lexed as their own keywords specifically so this
-    /// variant can name them (`plan/4/phase-4-query-language.md` "Explicitly rejected in v1" —
-    /// "clear errors, not wrong answers"), rather than falling through to a generic
-    /// `UnexpectedToken`. `MERGE`/`CALL`/`OPTIONAL` still always produce this variant. `UNWIND` no
-    /// longer does, as of Core-P6B sub-slice 4a: at its two ADR-082-reserved grammar positions it
-    /// now parses as a real [`crate::statement::UnwindClause`] instead, and at every other position
-    /// it falls through to whatever ordinary structural grammar error naturally follows (typically
-    /// `UnexpectedToken`) rather than this variant.
+    /// variant can name them (`MERGE`/`CALL`/`OPTIONAL` are unsupported in v1, and the error says so),
+    /// rather than falling through to a generic `UnexpectedToken`. `MERGE`/`CALL`/`OPTIONAL` still
+    /// always produce this variant. `UNWIND` no longer does, as of Core-P6B sub-slice 4a: at its
+    /// two ADR-082-reserved grammar positions it now parses as a real
+    /// [`crate::statement::UnwindClause`] instead, and at every other position it falls through to
+    /// whatever ordinary structural grammar error naturally follows (typically `UnexpectedToken`)
+    /// rather than this variant.
     #[error("'{keyword}' is not supported in v1 at {span}")]
     UnsupportedClause { keyword: &'static str, span: Span },
     /// A `MATCH` appeared after a write clause in the same query part with no `WITH` boundary

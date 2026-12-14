@@ -677,9 +677,9 @@ fn ingest_reads_through_write_view_ryow() {
 /// closure can hold another `&WriteTxn` to the same transaction — `Batch` itself exposes no read
 /// methods at all, so this is the only way to reach this) does NOT silently return stale/torn
 /// counter data. It fails LOUDLY, immediately, with the typed, documented
-/// `StorageError::BulkIngestActive` (RDB-R-BR05) — a deliberate Grax product policy now, not an
+/// `StorageError::BulkIngestActive` — a deliberate Grax product policy now, not an
 /// incidental backend table-open conflict (that engine-message assertion is exactly what this test used
-/// to make, and exactly what the sub-slice's own exclusions forbid relying on going forward).
+/// to make, and is no longer relied on).
 #[test]
 fn ingest_captured_read_view_during_batch_fails_with_typed_policy_not_silently_stale() {
     let authority = TemporaryCleanupAuthority::new(
@@ -727,7 +727,7 @@ fn ingest_captured_read_view_during_batch_fails_with_typed_policy_not_silently_s
 /// Originally this asserted exact values (200, then 205), guarding a specific historical bug:
 /// computing the bound from a batch's delta alone rather than each node's `stored_total + delta`.
 /// That bug class is now structurally impossible — `NODE_TOTAL_DEGREE` and the accumulator's
-/// per-node delta map are both gone (`plan/node-total-degree-relaxation-plan.md`), and the bound is
+/// per-node delta map are both gone, and the bound is
 /// derived from the monotonic `M_NEXT_EDGE` instead. So this asserts the contract that actually
 /// survives and is actually promised (`QueryReadProduct::max_degree_upper_bound`, `prop_oracle.rs`): the
 /// value is an upper BOUND on the true max total degree, never an exact figure, and it does reflect
@@ -988,7 +988,7 @@ fn ingest_unwind_and_write_limit_poison_roll_back_every_prefix() {
     limit_owned.close().unwrap();
 }
 
-/// RDB-R-BR05 (Phase R Slice 4, sub-slice 4a, Story 2): a nested `ingest()` call -- reached the same
+/// A nested `ingest()` call -- reached the same
 /// way `local_read()`'s own doc comment documents (a closure that captures a second `&WriteTxn` from
 /// the enclosing scope, legal Rust since `ingest` only borrows `&self`) -- is rejected with a typed
 /// `BulkIngestActive` error *before* any inner batch work runs, and the outer ingest is undisturbed:
@@ -1044,7 +1044,7 @@ fn ingest_nested_call_is_rejected_before_inner_batch_and_outer_completes_normall
     owned.close().unwrap();
 }
 
-/// RDB-R-BR05 (Story 3): the active-ingest interval clears after a successful `ingest()` call, after
+/// The active-ingest interval clears after a successful `ingest()` call, after
 /// an ordinary (non-poisoning) closure error, and remains clear afterward -- three sequential,
 /// non-nested `ingest()` calls on the same live `WriteTxn` must all succeed.
 #[test]
@@ -1098,7 +1098,7 @@ fn ingest_success_then_ordinary_error_then_success_all_clear_the_interval() {
     owned.close().unwrap();
 }
 
-/// RDB-R-BR05 (Story 3): after a panic unwinds through `ingest()` and is caught above while the same
+/// After a panic unwinds through `ingest()` and is caught above while the same
 /// `WriteTxn` is retained, the active-ingest interval still clears -- but this must not suppress the
 /// established rollback-only response to the resulting incomplete deferred-counter flush. A second
 /// `ingest()` call on the same (now poisoned) `WriteTxn` must report the pre-existing poison error,
@@ -1146,7 +1146,7 @@ fn ingest_unwind_then_reingest_reports_poison_not_active_guard() {
     owned.close().unwrap();
 }
 
-/// RDB-R-BR05 (Story 5): every `LocalRead` operation -- across point, statistic, dictionary/job,
+/// Every `LocalRead` operation -- across point, statistic, dictionary/job,
 /// index, topology, traversal, and query entry points -- is rejected with the typed
 /// `BulkIngestActive` error while its originating transaction is actively bulk-ingesting,
 /// regardless of whether the handle was constructed before or during that interval. Once the
@@ -1354,7 +1354,7 @@ fn local_read_every_operation_matrix_rejects_during_active_ingest_regardless_of_
     owned.close().unwrap();
 }
 
-/// RDB-R-BR05: clearing the active-ingest interval must never be read as "safe to read this
+/// Clearing the active-ingest interval must never be read as "safe to read this
 /// transaction's state" once a caught unwind has left deferred degree/relationship-statistic
 /// counters incomplete. `create_edge` writes the edge record and adjacency *before* the panic;
 /// the counters that should have landed alongside it never do, because the panic skips the
@@ -1421,7 +1421,7 @@ fn local_read_rejects_torn_edge_view_after_caught_unwind_leaves_counters_incompl
     owned.close().unwrap();
 }
 
-/// RDB-R-BR05: the same permanent read-rejection must also cover the *other* counter-poisoning
+/// The same permanent read-rejection must also cover the *other* counter-poisoning
 /// path -- one that never touches `EdgeCounterAccumulator::flushed` at all. `Batch::create_edge`
 /// poisons directly (bypassing `Batch::drop`'s flush-based backstop entirely) when a coalesced
 /// counter bump's governed-memory charge is refused *mid-call*, strictly after that edge's

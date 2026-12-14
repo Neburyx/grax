@@ -301,14 +301,14 @@ fn where_over_the_carried_value_admits_and_refuses_the_same_way() {
     owned.close().unwrap();
 }
 
-/// The frozen R16 relationship-create workload, verbatim from
-/// `plan/v1/6b/phase-6b-comparison-grade-core.md:90`, including the `{weight: r.w}` relationship
+/// The frozen R16 relationship-create workload, including the
+/// `{weight: r.w}` relationship
 /// property projection. Slice 3's correlated seek machinery is now present under
 /// `cap.a3.index_seek.correlated` and `cap.a3.plan_shape.value_anchored_seeding`, so this pins the
 /// live composed plan and write result.
 ///
-/// Three separate claims, each asserted rather than implied (round-1 review finding: an earlier
-/// draft asserted only the plan-name vector, which proves neither of the other two):
+/// Three separate claims, each asserted rather than implied (asserting only
+/// the plan-name vector would prove neither of the other two):
 ///
 /// 1. the plan is `Create` over two indexed applies over the generator;
 /// 2. the `{weight: r.w}` relationship property **survived into the bound clause** — checked by

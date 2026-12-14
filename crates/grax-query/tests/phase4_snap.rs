@@ -1,9 +1,9 @@
 //! Phase 4 golden-snapshot gates (`insta`). Slice 1: lexer token-stream goldens + malformed-input
-//! error goldens (`plan/4/phase-4-query-language.md` testing strategy: "Lexer/parser: golden ASTs
-//! (insta); error snapshots for malformed input"). Slice 2 adds the expression-parser goldens;
-//! slice 3 adds MATCH/WHERE/RETURN statement goldens below. Later slices add plan/`EXPLAIN`
-//! snapshots to this same file rather than new ones, per `plan/04-testing-and-evaluation.md`'s
-//! one-file-per-kind convention.
+//! error goldens. Slice 2 adds the expression-parser
+//! goldens; slice 3 adds MATCH/WHERE/RETURN statement
+//! goldens below. Later slices add plan/`EXPLAIN` snapshots
+//! to this same file rather than new ones, keeping one
+//! snapshot file per kind of golden.
 
 use grax_query::{lex, parse, parse_statement};
 
@@ -760,7 +760,7 @@ fn stmt_with_distinct() {
 
 #[test]
 fn stmt_multiple_with_segments_expand_a_carried_variable() {
-    // Mirrors the doc's own example: a carried variable expands into a fresh pattern in the next
+    // A representative case: a carried variable expands into a fresh pattern in the next
     // segment. Whether `b` is *actually* connected to the carried `a` is a binder question
     // (ADR-066, slice 6) -- this slice only needs the syntax to assemble into one Segment plus the
     // final part.
@@ -776,7 +776,7 @@ fn stmt_with_starting_a_query_with_no_preceding_match() {
 
 #[test]
 fn stmt_ordered_collect_via_with_order_by() {
-    // The doc's own deterministic-collect motivating example for WITH's ORDER BY.
+    // The deterministic-collect motivating case for WITH's ORDER BY.
     let s = parse_statement("WITH 1 AS x ORDER BY x RETURN collect(x)").unwrap();
     insta::assert_debug_snapshot!(s);
 }

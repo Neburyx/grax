@@ -1,5 +1,5 @@
-//! [`StoreGraphStats`]: the concrete, explicit-product implementation of [`crate::GraphStats`]
-//! (`plan/4/phase-4-slices.md` slice 8). Mirrors [`crate::catalog::StoreCatalog`]'s role for
+//! [`StoreGraphStats`]: the concrete, explicit-product implementation of [`crate::GraphStats`].
+//! Mirrors [`crate::catalog::StoreCatalog`]'s role for
 //! [`crate::Catalog`] and `grax-index`'s `PropIndex` (the `Index` impl behind `prop_seek`) —
 //! a borrowed read product, not owned — every read here goes through the held product's
 //! own public methods, never a fresh transaction, so a planner holding one `StoreGraphStats` across

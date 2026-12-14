@@ -1,5 +1,5 @@
-//! Phase 4 slice 16a gate: `execute_ddl` + `CREATE INDEX`/`DROP INDEX` happy path
-//! (`plan/4/phase-4-slices.md` slice 16a). Runs end-to-end against a real on-disk `Database`, like
+//! Phase 4 slice 16a gate: `execute_ddl` + `CREATE INDEX`/`DROP INDEX` happy path.
+//! Runs end-to-end against a real on-disk `Database`, like
 //! `phase4_write.rs`, but through [`execute_ddl`] — DDL bypasses the operator tree and the
 //! `WriteTxn`-shaped executors entirely.
 
@@ -273,14 +273,14 @@ fn create_index_on_an_already_interned_label_and_prop_does_not_re_intern() {
     owned.close().unwrap();
 }
 
-/// `index_ddl_requires_auto_commit` (`plan/4/phase-4-slices.md` slice 16b;
-/// `plan/4/phase-4-query-language.md`: "CREATE/DROP inside an explicit embedded transaction returns
-/// `DdlRequiresAutoCommit` without mutation; the same statement in auto-commit returns a durable
-/// job"). Feeds the *same* `CREATE INDEX` physical statement through `execute_write` (the
-/// `WriteTxn`-mediated entrypoint every explicit multi-statement transaction shares, ADR-065) —
-/// this must be rejected, and rejected *before* any mutation (no interning, no job registration).
-/// The identical statement then succeeds normally through [`execute_ddl`]'s dedicated auto-commit
-/// path.
+/// `index_ddl_requires_auto_commit`: DDL inside an explicit embedded transaction
+/// returns `DdlRequiresAutoCommit` without mutation, and the same statement in
+/// auto-commit returns a durable job. Feeds the *same* `CREATE INDEX` physical
+/// statement through `execute_write` (the `WriteTxn`-mediated entrypoint every
+/// explicit multi-statement transaction shares, ADR-065) — this must be
+/// rejected, and rejected *before* any mutation (no interning, no job
+/// registration). The identical statement then succeeds normally through
+/// [`execute_ddl`]'s dedicated auto-commit path.
 #[test]
 fn create_index_inside_an_explicit_write_txn_requires_auto_commit_without_mutation() {
     let authority = TemporaryCleanupAuthority::new(
@@ -364,7 +364,7 @@ fn create_index_through_plain_execute_is_unsupported_not_requires_auto_commit() 
     owned.close().unwrap();
 }
 
-/// `index_ddl_job_status` (`plan/4/phase-4-slices.md` slice 16c): after `CREATE INDEX` registers a
+/// `index_ddl_job_status`: after `CREATE INDEX` registers a
 /// `Building` job, driving its backfill via `Database::run_index_job_segment` to completion must
 /// be observable end-to-end through the query layer's own [`ddl_job_status`] accessor — not just
 /// `grax-storage`'s own snapshot product.

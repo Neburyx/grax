@@ -2,11 +2,11 @@
 //! plan → deterministic rule optimizer (greedy expansion order, ADR-068) → physical plan →
 //! streaming pull executor.
 //!
-//! **Slice 12 (this milestone):** `EXPLAIN` plan-document rendering (`plan/4/phase-4-slices.md`
-//! slice 12; ADR-064) — turns an already-lowered physical plan into a generic, backend-neutral
-//! `PlanDocument` (operator id/name/args/children), pulled forward ahead of slice 13 since it needs
-//! no executor to exist: it's the only way to snapshot-test slices 9–11's seed/order/classification
-//! decisions before then. Still no execution (no read product or `ExecCtx`) — that's slice 13.
+//! **Slice 12 (this milestone):** `EXPLAIN` plan-document rendering (ADR-064) — turns an
+//! already-lowered physical plan into a generic, backend-neutral `PlanDocument` (operator
+//! id/name/args/children), pulled forward ahead of slice 13 since it needs no executor to exist:
+//! it's the only way to snapshot-test slices 9–11's seed/order/classification decisions before
+//! then. Still no execution (no read product or `ExecCtx`) — that's slice 13.
 #![forbid(unsafe_code)]
 
 mod ast;

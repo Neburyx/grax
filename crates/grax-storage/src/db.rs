@@ -150,7 +150,7 @@ impl Default for WriteLimits {
 /// need to reconstruct the exact original [`StorageError`] on every subsequent call, rather than
 /// collapsing every poison cause into one hardcoded variant. `pub(crate)` (not merely private) so
 /// [`crate::read::LocalRead`] can recognize the two counter-related reasons and reproduce their
-/// exact error via [`Self::into_error`] (RDB-R-BR05) — a structurally-written-but-counter-
+/// exact error via [`Self::into_error`] — a structurally-written-but-counter-
 /// incomplete transaction must stay permanently unreadable, not only uncommittable.
 #[derive(Clone)]
 pub(crate) enum PoisonReason {
@@ -2569,7 +2569,7 @@ impl Drop for Batch<'_, '_> {
     }
 }
 
-/// RAII guard for [`WriteTxn::ingest`]'s active-bulk-ingest interval (RDB-R-BR05). Acquiring it
+/// RAII guard for [`WriteTxn::ingest`]'s active-bulk-ingest interval. Acquiring it
 /// marks the interval active from *before* the borrowing batch is even attempted — covering the
 /// acquisition attempt itself, not only a successfully-opened batch — through the guard's own
 /// drop. A failed acquisition, an ordinary closure error, or an unwind through the whole `ingest`
@@ -2678,7 +2678,7 @@ pub struct WriteTxn<'db> {
     /// (the borrowing-batch acquisition attempt itself, through the unconditional deferred-counter
     /// flush, through batch teardown), cleared by the guard's `Drop` on every terminal path
     /// including a failed acquisition and unwind. Interval-scoped, unlike `poisoned` above —
-    /// distinct state on purpose (RDB-R-BR05): a nested/blocked bulk-ingest attempt must be typed
+    /// distinct state on purpose: a nested/blocked bulk-ingest attempt must be typed
     /// and retryable once the interval ends, never a permanent rollback-only failure.
     ingest_active: std::cell::Cell<bool>,
     /// Accumulated post-commit effects (ADR-036/048/061), delivered to `effects_sink` only after
@@ -2749,7 +2749,7 @@ impl<'db> WriteTxn<'db> {
     }
 
     /// Refuse with the typed [`StorageError::BulkIngestActive`] while this transaction's active
-    /// bulk-ingest interval is open (RDB-R-BR05). Distinct from `check_not_poisoned` above (which
+    /// bulk-ingest interval is open. Distinct from `check_not_poisoned` above (which
     /// already covers every poison reason, including the two counter-related ones
     /// [`crate::read::LocalRead::check_ingest_policy`] specifically matches on) — dictionary
     /// interning already calls `check_not_poisoned`, so the only piece it was missing is this one.
@@ -2853,7 +2853,7 @@ impl<'db> WriteTxn<'db> {
     ///
     /// Every operation on the returned handle refuses with the typed
     /// [`StorageError::BulkIngestActive`] for the exact duration of this transaction's active
-    /// [`WriteTxn::ingest`] interval (RDB-R-BR05) — checked at each operation's call time, so a
+    /// [`WriteTxn::ingest`] interval — checked at each operation's call time, so a
     /// handle obtained before `ingest()` starts is covered exactly the same as one obtained during
     /// it, including from inside an `ingest` closure's own captured `self`
     /// (e.g. `txn.ingest(|b| { txn.local_read()...; b.create_edge(...) })` — legal Rust, since
@@ -2908,7 +2908,7 @@ impl<'db> WriteTxn<'db> {
         // Checked before `check_not_poisoned()` so a stuck-`true` flag is never masked by an
         // unrelated poison: on every path that exists today (poisoned but not actively ingesting)
         // this flag is `false`, so the check below passes through immediately and the poison check
-        // fires exactly as before (RDB-R-BR05).
+        // fires exactly as before.
         if self.ingest_active.get() {
             return Err(StorageError::BulkIngestActive);
         }
@@ -3437,7 +3437,7 @@ impl<'db> WriteTxn<'db> {
     }
 
     /// Snapshot of this txn's cumulative logical mutation/byte counters (`charge`'s running totals),
-    /// as of right now (write-coalescing Story 2, `plan/write-coalescing-plan.md` §5.2 item 2).
+    /// as of right now.
     ///
     /// Lets a caller detect "did the call I just made mutate anything," without any static
     /// statement-shape classifier: comparing two `mutation_progress()` reads taken immediately
@@ -4904,7 +4904,7 @@ fn drop_segment_active_row(
 /// and property-index inserts all go through `tables` (already established: `CfId::LabelIndex`
 /// borrowing traversal, the neutral `PointRead` seam, and `batch_apply_prop_index_insert`); the
 /// fresh catalog revalidation already happened in the caller, through `view`'s narrow
-/// `index_catalog` surface (RDB-R-BR05's closed production audit — this keeps the segment
+/// `index_catalog` surface (this keeps the segment
 /// executor's own re-validation read from being able to reach any other counter/index state,
 /// exactly the guarantee sub-slice 4b built `IndexJobRead` to hold), via
 /// `create_segment_active_row` — see that function's and `run_index_job_segment_txn`'s own doc

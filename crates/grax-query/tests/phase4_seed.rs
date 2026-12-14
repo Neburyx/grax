@@ -1,8 +1,8 @@
-//! Phase 4 slice 9 gate: the optimizer's seed-selection + expansion-order rule
-//! (`plan/4/phase-4-slices.md` slice 9) and the `WITH`-segment fold (carried variables as free,
-//! pre-bound seeds, ADR-066). Unlike `phase4_logical.rs`'s filter-pushdown tests, this rule reads
-//! live storage (`GraphStats`/`Index`), so every test here opens a small real, on-disk `Database` --
-//! a `FakeStorage` can supply names (`Catalog`), but not cardinality/degree statistics.
+//! Phase 4 slice 9 gate: the optimizer's seed-selection + expansion-order rule and the
+//! `WITH`-segment fold (carried variables as free, pre-bound seeds, ADR-066). Unlike
+//! `phase4_logical.rs`'s filter-pushdown tests, this rule reads live storage (`GraphStats`/`Index`),
+//! so every test here opens a small real, on-disk `Database` -- a `FakeStorage` can supply names
+//! (`Catalog`), but not cardinality/degree statistics.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -137,7 +137,7 @@ fn planner_deterministic() {
 
 #[test]
 fn with_segment_planning() {
-    // The post-`WITH` seed *is* the upstream stream (`plan/4/phase-4-query-language.md`): `a` arrives
+    // The post-`WITH` seed *is* the upstream stream: `a` arrives
     // already bound from the first part, so the second part's plan must anchor on it directly, with
     // no cardinality-ranked scan -- even though `b` also carries a `Person` label and would
     // otherwise be a plausible ranked candidate too.

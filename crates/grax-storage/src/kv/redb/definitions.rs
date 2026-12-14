@@ -73,7 +73,7 @@ pub(super) const STAT_LABEL_COUNT: TableDefinition<u32, u64> =
 /// degree-sum table is unnecessary -- it is derived from this one.
 pub(super) const STAT_RELTYPE_COUNT: TableDefinition<u32, u64> =
     TableDefinition::new(CfId::StatReltypeCount.descriptor().name);
-// `node_total_degree[NodeId]` -- REMOVED (`plan/node-total-degree-relaxation-plan.md`). It held each
+// `node_total_degree[NodeId]` -- REMOVED. It held each
 // node's exact out+in adjacency-entry count, maintained by TWO random-position B-tree writes per
 // edge (one per endpoint) on insert and two more on delete, for one consumer: deriving
 // `max_degree_upper_bound`. That bound's contract was already `>=` actual, never equality

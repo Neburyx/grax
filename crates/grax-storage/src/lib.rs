@@ -85,8 +85,8 @@ pub enum StorageError {
     #[error("busy: {reason}")]
     Busy { reason: String },
     /// A nested [`WriteTxn::ingest`] call, or a transaction-local read attempted through
-    /// [`WriteTxn::local_read`], while this transaction's active bulk-ingest interval is still open
-    /// (RDB-R-BR05). Distinct from [`StorageError::Busy`]'s write-lane admission meaning; classified
+    /// [`WriteTxn::local_read`], while this transaction's active bulk-ingest interval is still open.
+    /// Distinct from [`StorageError::Busy`]'s write-lane admission meaning; classified
     /// under the same [`grax_core::ErrorCode::Busy`] because both describe a transient,
     /// retry-after-the-interval-ends condition. Never converted to [`StorageError::Io`], and never
     /// implies `Cancelled`, `DeadlineExceeded`, an unknown commit outcome, or a rollback-only poison
@@ -1697,7 +1697,7 @@ pub trait Catalog {
     fn propkey_name(&self, id: PropKeyId) -> Result<Option<String>, StorageError>;
 }
 
-/// Planner-facing graph statistics (`plan/4/phase-4-slices.md` slice 8; ADR-062 fixes *which* stats
+/// Planner-facing graph statistics (ADR-062 fixes *which* stats
 /// exist, this trait fixes their *access shape*), mirroring [`Catalog`]'s "a trait grax-query
 /// consumes generically, backed by an explicit-product implementation" pattern and `grax-index`'s
 /// `PropIndex` (the `Index` impl behind `prop_seek`) — a borrowed read product, not owned — so a
@@ -1712,7 +1712,7 @@ pub trait Catalog {
 pub trait GraphStats {
     /// Exact live node count, as of this view's snapshot — one of ADR-062's own exact counters
     /// (`M_NODE_COUNT`), missing from this trait since slice 8: that slice's tests only needed the
-    /// other four, but `plan/4/phase-4-slices.md` slice 9 (seed selection) needs the all-nodes-scan
+    /// other four, but slice 9 (seed selection) needs the all-nodes-scan
     /// cardinality tier, which is exactly this number.
     fn node_count(&self) -> Result<u64, StorageError>;
     fn label_cardinality(&self, label: LabelId) -> Result<u64, StorageError>;

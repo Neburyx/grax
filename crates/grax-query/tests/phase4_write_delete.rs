@@ -1,5 +1,5 @@
-//! Phase 4 slice 15c gate: `DELETE`/`DETACH DELETE` execution + write caps + atomicity closeout
-//! (`plan/4/phase-4-slices.md` slice 15c). Runs end-to-end against a real on-disk `Database` through
+//! Phase 4 slice 15c gate: `DELETE`/`DETACH DELETE` execution + write caps + atomicity closeout.
+//! Runs end-to-end against a real on-disk `Database` through
 //! [`execute_write_and_commit`], like `phase4_write.rs`/`phase4_write_set.rs` (slices 15a/15b).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

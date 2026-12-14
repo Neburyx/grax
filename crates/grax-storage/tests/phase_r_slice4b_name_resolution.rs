@@ -1,9 +1,9 @@
-//! Phase R Slice 4, sub-slice 4b, Story 1 (RDB-R-BR05, AC2/AC4): dictionary interning and
+//! Phase R Slice 4, sub-slice 4b, Story 1: dictionary interning and
 //! `StoreCatalog`'s cache-hit path must both refuse with the same typed policy result as
 //! `LocalRead` while a bulk-ingest interval is active, whether the lookup would have hit the
 //! shared cache or fallen through to the durable tables. Neither branch may be treated as an
 //! exception to the uniform policy 4a already established. Exercised for all three dictionary
-//! kinds (label, reltype, propkey) -- AC4's "every bypass-capable... class" -- not just one.
+//! kinds (label, reltype, propkey), not just one.
 
 use std::collections::BTreeMap;
 

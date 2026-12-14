@@ -1,7 +1,7 @@
-//! Phase 4 slice 12 gate: `EXPLAIN` plan-document rendering (`plan/4/phase-4-slices.md` slice 12;
-//! ADR-064). Like `phase4_physical.rs`, every test runs the full pipeline (parse → bind → lower →
-//! push_down_filters → select_seed_and_order → lower_physical → render_plan) against a small real,
-//! on-disk `Database`, since seed classification depends on `Index::is_online`.
+//! Phase 4 slice 12 gate: `EXPLAIN` plan-document rendering (ADR-064). Like `phase4_physical.rs`,
+//! every test runs the full pipeline (parse → bind → lower → push_down_filters →
+//! select_seed_and_order → lower_physical → render_plan) against a small real, on-disk `Database`,
+//! since seed classification depends on `Index::is_online`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

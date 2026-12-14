@@ -1,17 +1,17 @@
-//! Slice 2: the v1 expression AST (`plan/4/phase-4-query-language.md` scope's locked "Minimal Cypher
-//! core" — entity accessors `id/labels/type/keys/properties/coalesce`, arithmetic `+ - * / %`,
-//! string concat via `+`, plus the full `WHERE` predicate grammar: comparisons, `AND/OR/NOT`,
-//! `IS (NOT) NULL`, `IN`, `STARTS WITH`/`ENDS WITH`/`CONTAINS`, property access `v.key`, label test
-//! `v:Label`, literals, parameters). Statement-level clauses (`MATCH`/`WHERE`/`RETURN`/…) are later
-//! slices; this is only the expression sub-grammar they'll all embed.
+//! Slice 2: the v1 expression AST — entity accessors `id/labels/type/keys/properties/coalesce`,
+//! arithmetic `+ - * / %`, string concat via `+`, plus the full `WHERE` predicate grammar:
+//! comparisons, `AND/OR/NOT`, `IS (NOT) NULL`, `IN`, `STARTS WITH`/`ENDS WITH`/`CONTAINS`,
+//! property access `v.key`, label test `v:Label`, literals, parameters. Statement-level
+//! clauses (`MATCH`/`WHERE`/`RETURN`/…) are later slices; this is only the expression
+//! sub-grammar they'll all embed.
 //!
 //! **Deliberately generic on function names and unknown identifiers**: [`ExprKind::FunctionCall`]
 //! accepts any name — whether `coalesce` is one of the six allowed v1 functions, or `x`/`n` refer to
 //! a variable actually bound somewhere, is a *semantic* question the binder (slice 6) answers, not a
 //! syntactic one. This mirrors the lexer's own "stay context-free" discipline.
 //!
-//! **One addition beyond the doc's literal wording**: a list-literal expression `[expr, expr, …]`.
-//! The doc's `WHERE` grammar lists `IN` but never spells out what a list *looks like* as an
+//! **One addition beyond the grammar listed above**: a list-literal expression `[expr, expr, …]`.
+//! That `WHERE` grammar lists `IN` but never spells out what a list *looks like* as an
 //! expression — a bare `IN` is unusable without one. This is the minimal, direct implementation of
 //! an already-in-scope grammar item, not new scope: no comprehensions (`[x IN y WHERE … | …]`,
 //! explicitly rejected in v1) and no indexing/slicing are added alongside it.
@@ -61,10 +61,10 @@ pub enum ExprKind {
         name: String,
         args: Vec<Expr>,
     },
-    /// The bare `*` argument inside `count(*)` (`plan/4/phase-4-query-language.md`: "`count` (as
-    /// `count(*)` or `count(expr)`"). Syntactically valid only as a function-call argument; the
-    /// binder rejects it appearing anywhere else, or as an argument to any function other than
-    /// `count` — both semantic checks, not this slice's job.
+    /// The bare `*` argument inside `count(*)` (as opposed to `count(expr)`).
+    /// Syntactically valid only as a function-call argument; the binder rejects it
+    /// appearing anywhere else, or as an argument to any function other than `count` —
+    /// both semantic checks, not this slice's job.
     Wildcard,
     Unary {
         op: UnaryOp,

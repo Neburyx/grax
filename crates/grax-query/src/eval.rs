@@ -1,9 +1,9 @@
-//! The P4 expression evaluator (`plan/4/phase-4-slices.md` slice 13; `plan/4/phase-4-query-language.md`
-//! design-detail step 7). Evaluates a bound [`Expr`] against one traversal row (a
-//! [`grax_traverse::Frame`]) plus the read snapshot, producing a [`grax_traverse::EvalCell`] — the
-//! same identity-ref-based cell the frame slots hold, so a bare entity variable stays a
-//! `NodeRef`/`EdgeRef` (hydrated only later, by `MaterializeResults`) and only computed scalars
-//! become `Value`s.
+//! The P4 expression evaluator. Evaluates a bound [`Expr`] against one
+//! traversal row (a [`grax_traverse::Frame`]) plus the read snapshot,
+//! producing a [`grax_traverse::EvalCell`] — the same identity-ref-based cell
+//! the frame slots hold, so a bare entity variable stays a
+//! `NodeRef`/`EdgeRef` (hydrated only later, by `MaterializeResults`) and
+//! only computed scalars become `Value`s.
 //!
 //! **Three regimes, one source of truth (`grax_core::cmp`, ADR-016/P0A):** predicate equality is
 //! 3-valued ([`Trilean`]); ordering comparisons reuse the total order but re-impose the predicate

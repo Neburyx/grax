@@ -1,15 +1,15 @@
-//! Slice 3: graph pattern AST — node/relationship patterns and the paths they chain into
-//! (`plan/4/phase-4-query-language.md` scope: "node patterns `(v:Label {k: val})`, relationship
-//! patterns `-[v:TYPE {k: val}]->`, `<-[..]-`, `-[..]-`, and variable-length `-[:TYPE*min..max]->`").
-//! A separate concern from `ast.rs`'s expression grammar — patterns describe graph *shape* to
-//! match, expressions describe *values* — even though property-map values and `WHERE` reuse the
-//! same [`crate::Expr`].
+//! Slice 3: graph pattern AST — node patterns such as `(v:Label {k: val})`, relationship
+//! patterns in all three directions (`-[v:TYPE {k: val}]->`, `<-[..]-`, `-[..]-`) and
+//! variable-length steps like `-[:TYPE*min..max]->`, and the paths they chain into. A
+//! separate concern from `ast.rs`'s expression grammar — patterns describe graph *shape* to
+//! match, expressions describe *values* — even though property-map values and `WHERE` reuse
+//! the same [`crate::Expr`].
 //!
 //! **Purely syntactic, like the rest of the parser so far**: whether a pattern is actually
 //! connected (ADR-066), whether `Expand` vs `ExpandInto` applies to a given relationship step (a
-//! *physical planner* decision made after seed selection, `plan/4/phase-4-query-language.md` design
-//! detail step 6), and what `min`/`max` default to when omitted from `*min..max` are all binder/
-//! planner questions (later slices) — this module only records what the source text says.
+//! *physical planner* decision made after seed selection), and what `min`/`max` default to when
+//! omitted from `*min..max` are all binder/planner questions (later slices) — this module only
+//! records what the source text says.
 
 use crate::span::Span;
 use crate::Expr;
@@ -41,9 +41,9 @@ pub enum Direction {
 }
 
 /// The syntactic content of `*min..max` (or `*`, `*N`, `*..M`, `*N..`) — `None` on either side
-/// means "not written," not a resolved default. `plan/4/phase-4-query-language.md`'s
-/// `VarLengthExpand` takes concrete `usize` bounds; resolving `None` (e.g. a bare `*`'s min
-/// defaults to 1 in Cypher) is the binder's job.
+/// means "not written," not a resolved default. `grax_traverse`'s `VarLengthExpand` takes
+/// concrete `usize` bounds; resolving `None` (e.g. a bare `*`'s min defaults to 1 in
+/// Cypher) is the binder's job.
 #[derive(Clone, Copy, Debug)]
 pub struct VarLength {
     pub min: Option<i64>,

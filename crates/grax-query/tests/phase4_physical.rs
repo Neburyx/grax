@@ -1,4 +1,4 @@
-//! Phase 4 slice 11 gate: physical lowering (`plan/4/phase-4-slices.md` slice 11) — seed/scan
+//! Phase 4 slice 11 gate: physical lowering — seed/scan
 //! classification (`AllNodesScan`/`LabelScan`/`IndexSeekScan`) and post-seed-selection edge
 //! classification (`Expand`/`ExpandInto`/`VarLengthExpand{target}`). Like `phase4_seed.rs`, this
 //! rule's *seed choice* comes from a real optimized plan, so every test runs the full pipeline

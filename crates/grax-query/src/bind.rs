@@ -1,9 +1,9 @@
-//! Slice 6: the binder (`plan/4/phase-4-slices.md` slice 6; `plan/4/phase-4-query-language.md`
-//! design-detail step 3, "Binder / semantic"). Turns a [`crate::ParsedStatement`] into a
-//! [`BoundParsedStatement`]: every variable reference resolved to a stable [`Slot`], every
-//! label/rel-type/prop-key name in a graph *pattern* position resolved via [`Catalog`] (unknown
-//! names there are not errors — see [`BoundPatternGraph::has_unknown_name`]), every query segment's
-//! `MATCH`-derived pattern checked for connectivity against its carried scope (ADR-066).
+//! Slice 6: the binder. Turns a [`crate::ParsedStatement`] into a
+//! [`BoundParsedStatement`]: every variable reference resolved to a stable [`Slot`],
+//! every label/rel-type/prop-key name in a graph *pattern* position resolved via
+//! [`Catalog`] (unknown names there are not errors — see
+//! [`BoundPatternGraph::has_unknown_name`]), every query segment's `MATCH`-derived
+//! pattern checked for connectivity against its carried scope (ADR-066).
 //!
 //! **What this slice deliberately does NOT do**, so later slices' scope is clear:
 //! - **No `Expand`/`ExpandInto` decision.** [`BoundPatternGraph`] records nodes/edges and which
@@ -18,8 +18,8 @@
 //!   (slice 13) needs a `Catalog` lookup at execution time anyway to index into a snapshot's
 //!   interned property map, so resolving it twice (once here, speculatively, and again there) would
 //!   be pure waste with no present consumer.
-//! - **No "unknown parameter" check.** The locked unknown-name rule lists it alongside undefined
-//!   variables/functions, but binding is a function of `(AST, catalog)` — no parameter *values* —
+//! - **No "unknown parameter" check.** A `$name` is a name like any undefined
+//!   variable or function, but binding is a function of `(AST, catalog)` — no parameter *values* —
 //!   so there is nothing to check a `$name` against yet; that's an execution-time (slice 13) concern
 //!   once an actual parameter map exists.
 //! - **No nested-aggregate / grouping-key validation.** Recognizing that `count`/`collect`/`sum`/
@@ -45,7 +45,7 @@ use crate::ParsedStatement;
 /// The six scalar functions the v1 expression grammar allows (`ast.rs`'s own doc, restated here
 /// as the binder's authoritative allow-list).
 const SCALAR_FUNCTIONS: &[&str] = &["id", "labels", "type", "keys", "properties", "coalesce"];
-/// The six aggregate functions (`plan/4/phase-4-query-language.md` "Aggregation" bullet, ADR-035).
+/// The six aggregate functions (ADR-035).
 const AGGREGATE_FUNCTIONS: &[&str] = &["count", "collect", "sum", "avg", "min", "max"];
 
 /// A stable per-query identity for one bound variable. Assigned fresh, in first-introduction
@@ -211,9 +211,9 @@ pub struct BoundEdge {
 }
 
 /// A query part's whole `MATCH`-derived pattern graph — every `MATCH` clause in the part unioned
-/// together (`plan/4/phase-4-query-language.md`: "the binder builds that segment's combined pattern
-/// graph … unioning every `MATCH` in the segment"), already connectivity-checked
-/// ([`BindError::PatternNotConnected`]) by the time a caller sees one, under the boundaries
+/// together, already connectivity-checked
+/// ([`BindError::PatternNotConnected`]) by the time a caller sees
+/// one, under the boundaries
 /// `cap.legacy.plan_shape.disjoint_read_pattern` and
 /// `cap.a1.relationship_create.uncorrelated_anchors`. Carries **no**
 /// `Expand`/`ExpandInto` kind — see this module's top doc.
@@ -246,13 +246,13 @@ pub struct BoundPatternGraph {
 }
 
 impl BoundPatternGraph {
-    /// The unknown-name rule's concrete "empty-plan marker" (`plan/4/phase-4-query-language.md`:
-    /// "it plans to an empty-yielding scan"): `true` iff some label/rel-type/prop-key this pattern
-    /// references by name isn't in the catalog (yet) — a later slice's planner short-circuits such
-    /// a `Scan` to empty rather than actually searching, since a not-yet-interned name cannot match
-    /// anything that exists. This slice doesn't build that scan (there is no logical plan yet); it
-    /// only needs to make the fact machine-checkable, which a plain `Option`-typed resolution
-    /// already does — this method just names the derived condition.
+    /// The unknown-name marker: `true` iff some label/rel-type/prop-key this pattern
+    /// references by name isn't in the catalog (yet) — a later slice's planner
+    /// short-circuits such a `Scan` to empty rather than actually searching, since a
+    /// not-yet-interned name cannot match anything that exists. This slice doesn't build
+    /// that scan (there is no logical plan yet); it only needs to make the fact
+    /// machine-checkable, which a plain `Option`-typed resolution already does — this method
+    /// just names the derived condition.
     pub fn has_unknown_name(&self) -> bool {
         self.nodes.iter().any(|n| {
             n.labels.iter().any(|l| matches!(l, BoundLabel::Unknown(_)))
@@ -450,7 +450,7 @@ pub struct BoundSegment {
     pub scope: BTreeMap<String, Slot>,
     /// The slots this part received already bound *before* its own `MATCH`* ran — empty for a
     /// carried-free (leading) part; for a post-`WITH` part, exactly the prior part's `introduces`
-    /// slots. Exists for the same reason `scope` does (`plan/4/phase-4-slices.md` slice 9): the
+    /// slots. Exists for the same reason `scope` does: the
     /// optimizer's seed-selection rule needs to know which of *this* part's pattern-graph nodes
     /// arrived already bound (ADR-066/068's "the post-`WITH` seed *is* the upstream stream" — no
     /// scan needed, the row's own value anchors the walk) versus which are genuinely fresh and need
@@ -869,7 +869,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             let own_slots: Vec<Slot> = graph.nodes[nodes_before..].iter().map(|n| n.slot).collect();
             // Each clause's own WHERE only sees what's bound *up through this clause* (carried
             // scope + this and earlier MATCHes in the same part) -- not a later MATCH in the same
-            // part, avoiding a forward-reference reading nothing in the doc actually calls for.
+            // part, avoiding a forward-reference reading that no rule calls for.
             let where_clause = match &m.where_clause {
                 Some(w) => {
                     Self::validate_expr(w, &working)?;
@@ -2454,7 +2454,7 @@ mod unwind_scope_kind_tests {
         }
     }
 
-    /// Story 2's own acceptance criterion: an `UNWIND`-bound output name is an ordinary
+    /// An `UNWIND`-bound output name is an ordinary
     /// `ScopeKind::Other` carried value slot, the same kind a computed `WITH ... AS alias` mints --
     /// never `Node`/`Edge`. `ScopeKind` is private to this module, so only an internal test can
     /// observe it directly (external tests can only prove the externally-visible `Slot`/provenance

@@ -1,4 +1,4 @@
-//! Phase 4 slice 15b gate: `SET` + `REMOVE` execution (`plan/4/phase-4-slices.md` slice 15b). Runs
+//! Phase 4 slice 15b gate: `SET` + `REMOVE` execution. Runs
 //! end-to-end against a real on-disk `Database` through [`execute_write_and_commit`], like
 //! `phase4_write.rs` (slice 15a). `SET`/`REMOVE` reuse 15a's `Eager`-frontier machinery — no new
 //! breaker; the coverage here is about the two clauses' own semantics (ADR-069's null-removes-key

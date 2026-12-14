@@ -1,6 +1,6 @@
-//! `execute_ddl` — `CREATE INDEX`/`DROP INDEX` execution (`plan/4/phase-4-slices.md` slice 16a;
-//! `plan/4/phase-4-query-language.md` design-detail step 6: "DDL statements bypass the operator tree
-//! and call `grax-storage`'s durable index-job DDL ... directly").
+//! `execute_ddl` — `CREATE INDEX`/`DROP INDEX` execution. DDL never becomes an operator tree:
+//! the statement goes straight to `grax-storage`, which registers a durable index job and
+//! returns it.
 //!
 //! **Why this is not just another arm of [`crate::execute::execute_write`]:** every read/write
 //! entrypoint in [`crate::execute`] is built around a [`grax_storage::WriteTxn`] (or a read-only
@@ -18,8 +18,8 @@ use crate::execute::ExecError;
 use crate::physical::{PhysicalParsedStatement, PhysicalStatement};
 
 /// The result of executing one DDL statement: the durable job it registered, plus that job's
-/// record as observed immediately after the registering commit (`plan/4/phase-4-query-language.md`:
-/// "each statement atomically registers `BUILDING`/`DROPPING` and returns `IndexJobId` + state").
+/// record, captured from the registering transaction's own view (the job is registered in the
+/// same storage transaction that commits) and returned only after that commit has succeeded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DdlOutcome {
     pub job_id: IndexJobId,
@@ -121,7 +121,7 @@ pub fn execute_drop_index(
 
 /// Look up a durable DDL job's current record by id — the query-layer surface a caller polls to
 /// observe a `Building -> Online|Failed|Cancelled` / `Dropping -> Removed` transition
-/// (`plan/4/phase-4-slices.md` slice 16c; the actual segment-by-segment progress is driven by
+/// (the actual segment-by-segment progress is driven by
 /// `Database::run_index_job_segment`/`IndexScheduler`, outside this crate's scope). Unlike a
 /// registering commit's own in-transaction record read (where a missing row is corruption),
 /// `Ok(None)` is a normal outcome here (the job id never existed, or its terminal row has since been

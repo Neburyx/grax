@@ -1,8 +1,8 @@
-//! Slice 7: the logical plan (`plan/4/phase-4-slices.md` slice 7; `plan/4/phase-4-query-language.md`
-//! design-detail step 4). Lowers a [`BoundParsedStatement`] into a [`LogicalParsedStatement`] — a
-//! **pure, infallible** structural transformation (every name is already resolved, every
-//! connectivity/scope rule already checked by the binder; there is nothing left here that can
-//! fail).
+//! Slice 7: the logical plan. Lowers a [`BoundParsedStatement`] into a
+//! [`LogicalParsedStatement`] — a **pure, infallible** structural
+//! transformation (every name is already resolved, every
+//! connectivity/scope rule already checked by the binder; there is nothing
+//! left here that can fail).
 //!
 //! **ADR-032's "logical plan is backend-agnostic (pattern graph + relational ops)" is taken
 //! literally**: [`PatternGraphPlan`] embeds the segment's whole pattern graph as-is (one
@@ -14,10 +14,10 @@
 //! `Skip`/`Limit`/writes — genuinely is a linear chain already, since relational operators compose
 //! that way regardless of backend.
 //!
-//! **`Remove` is added here beyond the doc's literal `Create, SetProp, Delete` list** — an
-//! omission, not a deliberate exclusion: slice 5 parsed `REMOVE` and slice 6 bound it fully
-//! (`BoundRemoveClause`), so dropping it here would silently discard real, already-implemented
-//! syntax rather than lowering it.
+//! **`Remove` is lowered here alongside `Create`/`SetProp`/`Delete`**: slice 5 parsed `REMOVE`
+//! and slice 6 bound it fully (`BoundRemoveClause`), so dropping it here would silently
+//! discard real, already-implemented syntax rather than lowering it. It is part of the same
+//! write-clause family and gets the same treatment.
 //!
 //! **Filter pushdown itself lives in [`crate::optimize`]**, not here — this module only builds the
 //! *naive* plan (every `MATCH`-attached `WHERE` sitting as one combined [`LogicalPlan::Selection`]
@@ -59,11 +59,11 @@ pub struct LogicalScan {
     pub span: Span,
 }
 
-/// A relationship-pattern occurrence — "kind undetermined" (`plan/4/phase-4-slices.md` slice 7's own
-/// phrase): `var_length` is `None`/`Some` exactly as written, but whether a fixed-length edge here
-/// becomes `Expand` or `ExpandInto`, or a variable-length one `VarLengthExpand{Any}` vs.
-/// `{Node,Set}`, is undecided until seed selection (slice 9) picks a walk order over this same
-/// graph and physical lowering (slice 11) classifies each edge against it.
+/// A relationship-pattern occurrence whose kind is still undetermined: `var_length` is
+/// `None`/`Some` exactly as written, but whether a fixed-length edge here becomes `Expand` or
+/// `ExpandInto`, or a variable-length one `VarLengthExpand{Any}` vs. `{Node,Set}`, is undecided
+/// until seed selection (slice 9) picks a walk order over this same graph and physical lowering
+/// (slice 11) classifies each edge against it.
 #[derive(Clone, Debug)]
 pub struct LogicalRelationship {
     pub slot: Option<Slot>,
@@ -80,7 +80,7 @@ pub struct LogicalRelationship {
     pub span: Span,
 }
 
-/// What kind of seed a [`PlanStep::Seed`] is (`plan/4/phase-4-slices.md` slices 9/10). Orthogonal to
+/// What kind of seed a [`PlanStep::Seed`] is. Orthogonal to
 /// whether the slot needs a physical scan operator at all: [`SeedKind::Carried`] never does
 /// (ADR-066/068's "the post-`WITH` seed *is* the upstream stream"). `Ranked`, `Build`, and `Probe`
 /// are fresh scan seeds chosen by estimated cardinality; `ValueAnchored` is fresh too, but its node
@@ -108,9 +108,9 @@ pub enum SeedKind {
     ValueAnchored,
 }
 
-/// One step of the optimizer's chosen walk over a [`PatternGraphPlan`] (`plan/4/phase-4-slices.md`
-/// slice 9; ADR-068). Populated by `crate::optimize::select_seed_and_order`; empty in the naive,
-/// pre-optimization plan `lower_statement` produces — nothing here commits to a physical operator
+/// One step of the optimizer's chosen walk over a [`PatternGraphPlan`] (ADR-068). Populated by
+/// `crate::optimize::select_seed_and_order`; empty in the naive, pre-optimization plan
+/// `lower_statement` produces — nothing here commits to a physical operator
 /// (`Expand`/`ExpandInto`/`AllNodesScan`/etc. are slice 11's job, strictly after this).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanStep {
@@ -380,9 +380,9 @@ pub struct LogicalQuery {
 #[derive(Clone, Debug)]
 pub enum LogicalStatement {
     Query(Box<LogicalQuery>),
-    /// DDL bypasses the operator tree entirely (`plan/4/phase-4-query-language.md`: "DDL statements
-    /// bypass the operator tree and call `grax-storage`'s durable index-job DDL directly") — kept
-    /// here only as a pass-through of the already-bound statement, not lowered into anything.
+    /// DDL bypasses the operator tree entirely: it is kept here
+    /// only as a pass-through of the already-bound statement, not
+    /// lowered into anything.
     CreateIndex(BoundCreateIndexStatement),
     DropIndex(BoundDropIndexStatement),
 }
@@ -584,10 +584,10 @@ fn same_part_bridge(seg: &BoundSegment, slot_x: Slot, slot_y: Slot) -> Option<(S
         return None;
     }
     // The pair returned is ordered by *source* (MATCH pattern) position, never by which the
-    // `CREATE` clause happened to name first -- the locked "first-anchor-child" contract
-    // (`plan/v1/6b/stories/1c-division.md`'s Story 2 section: "source order supplies the first
-    // literal anchor") that comma and chained layouts must normalize to identically. A
-    // `CREATE (b)-[:R]->(a)` written against `MATCH (a {...}), (b {...})` must still drive from `a`.
+    // `CREATE` clause happened to name first -- so comma and chained layouts
+    // of the same pattern normalize to an identical pair. A
+    // `CREATE (b)-[:R]->(a)` written against `MATCH (a {...}), (b {...})` must
+    // still drive from `a`.
     let source_index = |slot: Slot| {
         seg.pattern
             .nodes
@@ -774,20 +774,20 @@ fn cross_with_correlated_origin(segments: &[BoundSegment], idx: usize, slot: Slo
 }
 
 /// Core-P6B sub-slice 1c: does this axis-A/axis-B-admitted segment's pattern qualify for real
-/// `ApplySeek` execution, and if so, which two slots are its endpoints? See
-/// `plan/v1/6b/stories/1c-s1-governed-applyseek-and-transactional-create.md`'s "Design" §1 (the
-/// original same-part-only shape) and
-/// `plan/v1/6b/stories/1c-s2-syntax-layout-and-terminal-scope-parity.md`'s "Design" §1 (chained-
-/// `MATCH`/cross-`WITH` generalization) for the full rationale, including the three-component
-/// confound this closes. `bind.rs`'s own admission decision (whether this pattern is
-/// disjoint-but-bridgeable at all) is never re-derived here or second-guessed --
-/// the structured admission now retains the bridge endpoints and correlated source facts for 3c.
-/// This older R26 classifier deliberately does not consume those facts yet: it performs a strictly
-/// narrower compatibility walk for the already-landed uncorrelated literal/parameter subset, so
-/// only `None` can turn an admitted segment away from R26 execution, never the reverse. `segments`
-/// is the whole query's segment list and `idx` names the current (`CREATE`-owning) one -- needed by
-/// the cross-`WITH` R26 branch to find the earlier literal/parameter origin. The 3c enabling pass
-/// will consume the binder-owned endpoints directly rather than repeating this walk.
+/// `ApplySeek` execution, and if so, which two slots are its endpoints? It
+/// handles same-part bridges (comma or chained `MATCH`) and cross-`WITH`
+/// bridges. `bind.rs`'s own admission decision (whether this pattern is
+/// disjoint-but-bridgeable at all) is never re-derived here or second-guessed
+/// -- the structured admission now retains the bridge endpoints and
+/// correlated source facts for 3c. This older R26 classifier deliberately
+/// does not consume those facts yet: it performs a strictly narrower
+/// compatibility walk for the already-landed uncorrelated literal/parameter
+/// subset, so only `None` can turn an admitted segment away from R26
+/// execution, never the reverse. `segments` is the whole query's segment list
+/// and `idx` names the current (`CREATE`-owning) one -- needed by the
+/// cross-`WITH` R26 branch to find the earlier literal/parameter origin. The
+/// 3c enabling pass will consume the binder-owned endpoints directly rather
+/// than repeating this walk.
 fn classify_uncorrelated_literal_bridge(
     segments: &[BoundSegment],
     idx: usize,

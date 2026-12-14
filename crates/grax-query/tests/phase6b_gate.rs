@@ -1,7 +1,7 @@
 //! Core-P6B Slice 2, sub-slice 2a gate: pins the already-shipped fresh-slot semantics of an
 //! unbound `CREATE` node variable as a durable regression, per ADR-082's fresh-node provenance
 //! classification. No production behavior changes here -- this file is the regression oracle for
-//! `plan/mvp/STATUS.md`'s reproduced hazard
+//! a reproduced hazard
 //! (`MATCH (a:Person {key:1}) CREATE (a)-[:KNOWS]->(b:Person {key:2})`), which succeeds, creates one
 //! new node, and leaves two nodes matching `key:2`. This crate keeps no shared test-support module
 //! across its phase6* files (established per-file convention; see `phase6d_slice1.rs`'s own doc
@@ -177,8 +177,8 @@ fn assert_positive_case_facts(db: &Database, fresh_b: NodeId, preexisting_key2: 
 mod phase6b_gate {
     use super::*;
 
-    /// Core-P6B-R04 / slice acceptance criterion C1: the reproduced ambiguous-`CREATE` hazard
-    /// (`plan/mvp/STATUS.md` line 55) continues to create a fresh node under the pinned semantics,
+    /// The reproduced ambiguous-`CREATE` hazard
+    /// continues to create a fresh node under the pinned semantics,
     /// that fact survives a real close/reopen, and an already-bound control reuses the existing
     /// node instead of duplicating it. No assertion anywhere accepts statement rejection or a
     /// match-or-create/`MERGE`-shaped result as an alternative outcome for either case.

@@ -4,8 +4,8 @@
 //! DELETE`) that can follow a segment's `MATCH`* run.
 //!
 //! [`Statement`] keeps growing variants as later slices add statement kinds — not speculative
-//! scaffolding, every addition here is already committed in the 19-slice plan
-//! (`plan/4/phase-4-slices.md`).
+//! scaffolding: every addition here is a statement kind the language is already
+//! committed to supporting.
 
 use crate::pattern::PatternPath;
 use crate::span::Span;
@@ -124,7 +124,7 @@ impl Statement {
 
 /// Zero or more `WITH`-terminated [`Segment`]s, then a final segment's `UNWIND`? `MATCH`*
 /// `WriteClause`* ending in `RETURN` (or, if it has at least one write clause, ending right there
-/// — see `return_clause`'s doc) — the doc's "a segment is the clauses between `WITH` boundaries,"
+/// — see `return_clause`'s doc) — a segment is the run of clauses between `WITH` boundaries,
 /// with the query's own end being the last boundary. Core-P6B sub-slice 4a adds the optional
 /// leading/post-`WITH` `unwind` field below (ADR-082); it carries no `MATCH`/`WriteClause`
 /// ordering of its own since it always opens the part, before either.
@@ -189,7 +189,7 @@ pub struct Segment {
 }
 
 /// `CREATE`/`SET`/`REMOVE`/`DELETE`/`DETACH DELETE` — the slice 5 write-clause surface
-/// (`plan/4/phase-4-slices.md` slice 5; `plan/4/phase-4-query-language.md` scope's "Writing" bullet).
+/// (the write clauses that can follow a segment's `MATCH` run).
 /// `MERGE` has no variant here; its parser branch returns
 /// [`crate::ParseError::UnsupportedClause`] before constructing this AST.
 #[derive(Clone, Debug)]
@@ -232,8 +232,8 @@ pub struct SetClause {
 
 /// Four forms: `variable.key = expr` (single-property set), `variable:Label(:Label)*` (label
 /// add), `variable = { key: expr, … }` (whole-property replace), `variable += { key: expr, … }`
-/// (whole-property merge) — the last two are ADR-069's own examples (`plan/02-design-decisions.md`
-/// ADR-069, "Accepted (P0A)"), which pins them as locked user-visible semantics, not an optional
+/// (whole-property merge) — the last two are ADR-069's own examples, and that ADR
+/// pins them as user-visible semantics, not an optional
 /// extra: `SET n = {a: 1, b: null}` sets `a` and **removes** `b` (every key the map omits is also
 /// removed — a full replace), `SET n += {p: null}` removes only `p` and leaves every other
 /// existing property untouched (a merge). Both reuse the exact same `{key: expr, …}` syntax
@@ -334,8 +334,8 @@ pub struct DeleteClause {
 /// consecutive `MATCH` clauses even when disjoint; connectivity is a binder check under
 /// `cap.legacy.plan_shape.disjoint_read_pattern` and
 /// `cap.a1.relationship_create.uncorrelated_anchors`, not a parse-time one. The earlier v1
-/// disjoint-pattern cases are valid syntax that fails later, "a clear error, not a silent
-/// cartesian product," per the doc's own framing.
+/// disjoint-pattern cases are valid syntax that fails later with a clear error, never a silent
+/// cartesian product.
 #[derive(Clone, Debug)]
 pub struct MatchClause {
     pub patterns: Vec<PatternPath>,

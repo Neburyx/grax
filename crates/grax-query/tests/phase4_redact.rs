@@ -1,5 +1,5 @@
-//! Phase 4 slice 18a gate: the normalized-statement renderer + plan hash (`plan/4/phase-4-slices.md`
-//! slice 18; ADR-038).
+//! Phase 4 slice 18a gate: the normalized-statement renderer + plan hash (ADR-038): literals are
+//! redacted, and the plan hash is stable per plan but independent of literal values.
 
 use grax_index::PropIndex;
 use grax_query::{

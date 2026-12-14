@@ -104,7 +104,7 @@ impl SnapshotRead {
 /// provide stronger auto traits. A future selected transaction is known to be `!Sync`; local reads
 /// therefore never acquire a false worker-mobility contract.
 ///
-/// Every `LocalRead` is guarded (RDB-R-BR05) -- there is no unguarded constructor. Sub-slice 4b's
+/// Every `LocalRead` is guarded -- there is no unguarded constructor. Sub-slice 4b's
 /// original closed production audit found six internal storage-coordinator call sites (across
 /// five functions) that had built one from a raw `&redb::WriteTransaction` with no `WriteTxn` to
 /// draw a guard signal from; 4b converted all six to build an [`IndexJobRead`] instead, a narrower
@@ -117,7 +117,7 @@ impl SnapshotRead {
 /// is a hand-maintained statement and the source is authoritative.
 pub struct LocalRead<'txn> {
     inner: SelectedLocalRead<'txn>,
-    /// Consulted by every operation below at call time (RDB-R-BR05).
+    /// Consulted by every operation below at call time.
     ingest_active: &'txn std::cell::Cell<bool>,
     /// A reference to the *same* `poisoned` cell `WriteTxn::check_not_poisoned`/`commit()` already
     /// consult -- not a separate, mirrored flag, so there is exactly one source of truth for
@@ -131,7 +131,7 @@ pub struct LocalRead<'txn> {
 impl<'txn> LocalRead<'txn> {
     /// Every operation on the returned handle refuses with a typed error for the exact duration of
     /// the originating transaction's active bulk-ingest interval, and permanently once that
-    /// transaction is poisoned for a counter-related reason (RDB-R-BR05) -- used only by
+    /// transaction is poisoned for a counter-related reason -- used only by
     /// [`WriteTxn::local_read`]. A handle built before either condition starts is covered exactly
     /// the same as one built during it, because the check runs at each operation's call time, not
     /// at construction.
@@ -149,7 +149,7 @@ impl<'txn> LocalRead<'txn> {
     }
 
     /// Refuse with a typed, documented error while the originating transaction is actively
-    /// bulk-ingesting, or once it is permanently poisoned for a counter-related reason (RDB-R-BR05)
+    /// bulk-ingesting, or once it is permanently poisoned for a counter-related reason
     /// -- called by every operation below, at call time. This is an intentional strengthening over
     /// relying on whichever second table-open the active ingest batch happens to conflict with:
     /// every operation below returns the same typed error, not only the ones that would
@@ -227,7 +227,7 @@ impl<'txn> LocalRead<'txn> {
 }
 
 /// A narrow, unguarded read capability limited to exactly the index/job-catalog surface the
-/// closed production audit (sub-slice 4b, RDB-R-BR05/AC3) found safe to leave outside 4a's
+/// closed production audit (sub-slice 4b) found safe to leave outside 4a's
 /// `check_ingest_policy` guard: `index_catalog`/`index_job` never read
 /// `DEGREE`/`STAT_RELTYPE_COUNT`-backed counter data, so they cannot observe a torn or
 /// bulk-ingest-active view. Deliberately exposes **no other method** and no way to reach the

@@ -1,7 +1,7 @@
-//! Phase 4 slice 7 gates: the logical plan + the filter-pushdown rule (`plan/4/phase-4-slices.md`
-//! slice 7). Two kinds of test here, matching the doc's own split: "logical-plan snapshots" (the
-//! naive, pre-pushdown shape `lower_statement` produces) and "filter-pushdown assertions" (what
-//! `push_down_filters` actually relocates).
+//! Phase 4 slice 7 gates: the logical plan + the filter-pushdown rule. Two
+//! kinds of test here: snapshots of the naive, pre-pushdown shape
+//! `lower_statement` produces, and assertions on what `push_down_filters`
+//! actually relocates.
 
 use std::collections::BTreeMap;
 

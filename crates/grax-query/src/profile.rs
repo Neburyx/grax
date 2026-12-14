@@ -1,7 +1,7 @@
-//! `PROFILE`'s annotated plan document (`plan/4/phase-4-slices.md` slice 17c; ADR-064's "per-node
-//! `{rows, work, time_coarse}`"). [`ProfiledNode`]/[`ProfiledPlanDocument`] mirror
-//! [`crate::explain::PlanNode`]/[`crate::explain::PlanDocument`]'s shape exactly (same `id`/`name`/
-//! `args`/`children`) with three counters merged in — the counters come from a
+//! `PROFILE`'s annotated plan document (ADR-064's per-node `{rows, work, time_coarse}` counters).
+//! [`ProfiledNode`]/[`ProfiledPlanDocument`] mirror
+//! [`crate::explain::PlanNode`]/[`crate::explain::PlanDocument`]'s shape exactly (same
+//! `id`/`name`/`args`/`children`) with three counters merged in — the counters come from a
 //! [`grax_traverse::CollectProfile`] populated by actually running the statement
 //! ([`crate::execute_profile`]), not from a second, independent rendering pass.
 //!

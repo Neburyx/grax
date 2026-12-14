@@ -1,7 +1,7 @@
-//! Phase 4 slice 18 gate: query logging + injection safety (`plan/4/phase-4-slices.md` slice 18;
-//! ADR-038). A minimal hand-rolled `tracing::Subscriber` captures every emitted event's fields into
-//! a `Vec` for assertion — no extra test-only tracing dependency needed beyond the `tracing`/
-//! `tracing-subscriber` already in the workspace.
+//! Phase 4 slice 18 gate: query logging + injection safety (ADR-038). A minimal hand-rolled
+//! `tracing::Subscriber` captures every emitted event's fields into a `Vec` for assertion —
+//! no extra test-only tracing dependency needed beyond the `tracing`/`tracing-subscriber`
+//! already in the workspace.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -217,7 +217,7 @@ fn execute_logged_matches_plain_execute() {
 }
 
 // ============================================================================================
-// query_log_no_literal_leak / query_log_no_param_leak (the plan doc's own gate names)
+// query_log_no_literal_leak / query_log_no_param_leak (the gate tests for redaction)
 // ============================================================================================
 
 #[test]

@@ -260,7 +260,7 @@ fn render_and_log(
 }
 
 /// Project a [`ProfileOutcome`] into the public success/failure boundary (ADR-064's partial-PROFILE
-/// rule, `plan/5/phase-5-slice-05f-sub-slices.md` cross-cutting decision 2): `Complete` carries the
+/// rule): `Complete` carries the
 /// annotated plan forward as a success; `Partial` keeps its already-collected annotated plan in
 /// [`StatementFailure::with_partial_plan`] rather than discarding it; `Failed` never had a plan to
 /// report, so it uses the ordinary [`StatementFailure::new`].
@@ -280,8 +280,8 @@ fn profile_outcome_into_result(
 /// Phase 5 Slice 05f3: the synchronous outcome-producing adapter over an already-dispatched
 /// statement ([`dispatch_statement`]/[`dispatch_parsed_statement`], 05c). Consumes `dispatched` by
 /// value and matches its retained lane against the prepared physical statement's `EXPLAIN`/`PROFILE`
-/// modifier **exhaustively, with no fallback** (`plan/5/phase-5-slice-05f3-claude-handoff.md`'s
-/// lane/modifier table): plain read/write/DDL execute through the existing logged executors; any
+/// modifier **exhaustively, with no fallback**:
+/// plain read/write/DDL execute through the existing logged executors; any
 /// `EXPLAIN` renders only and never mutates; `PROFILE` read/write execute through the existing
 /// logged profiling executors; `PROFILE`-wrapped DDL preserves the accepted `profile_on_ddl_is_failed`
 /// contract (ADR-064) by never executing/mutating and never inventing metrics.
@@ -485,13 +485,13 @@ pub fn execute_statement(
 // Normal dispatch (`dispatch_statement`/`dispatch_parsed_statement`) never produces a `Write` or
 // `Ddl` lane carrying an `EXPLAIN` modifier -- `ParsedStatement::class` always routes any `EXPLAIN`
 // to the `Read` lane. Now that `DispatchedStatement` is opaque, that combination can no longer be
-// constructed from outside this module at all (the review finding this closes: it used to be
+// constructed from outside this module at all (this closes a hole: it used to be
 // publicly destructurable/reconstructible). These two lanes' `Some(StatementModifier::Explain)`
 // arms are therefore unreachable through any public safe input -- but `execute_dispatched_statement`
 // still matches every modifier exhaustively, so these in-crate unit tests construct the combination
 // directly (same-module access to `DispatchedInner`'s private fields) to prove those defensive arms
-// themselves stay total and side-effect-free, the way `plan/5/phase-5-slice-05f3-claude-handoff.md`'s
-// lane/modifier table requires.
+// themselves stay total and side-effect-free: an `EXPLAIN` never executes or mutates, whichever
+// lane it arrives in.
 #[cfg(test)]
 mod phase5_tests {
     use super::*;

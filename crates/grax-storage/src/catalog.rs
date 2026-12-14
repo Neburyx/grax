@@ -266,8 +266,8 @@ impl<'a, 't> StoreCatalog<'a, 't> {
     }
 
     /// Refuse with the typed, documented policy error while the wrapped transaction-local product
-    /// is actively bulk-ingesting or permanently poisoned for a counter-related reason
-    /// (RDB-R-BR05) — delegates to the already-guarded [`LocalRead::check_ingest_policy`] for
+    /// is actively bulk-ingesting or permanently poisoned for a counter-related reason —
+    /// delegates to the already-guarded [`LocalRead::check_ingest_policy`] for
     /// `CatalogSource::Local`; a no-op for `CatalogSource::Snapshot`, which retains its existing
     /// semantics unconditionally. Checked *before* the cache fast path below: a cache hit is not
     /// permission to evade the active policy.

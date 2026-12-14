@@ -1,6 +1,6 @@
-//! Slice 1: the hand-written lexer (`plan/4/phase-4-query-language.md` design-detail step 1). Turns
-//! query source text into a flat [`Vec<Token>`], each carrying a [`Span`] — no grammar/clause
-//! knowledge here, that's the parser's job (later slices). Two deliberate simplifications, stated
+//! Slice 1: the hand-written lexer. Turns query source text into a flat
+//! [`Vec<Token>`], each carrying a [`Span`] — no grammar/clause knowledge here,
+//! that's the parser's job (later slices). Two deliberate simplifications, stated
 //! rather than silently assumed:
 //!
 //! - **Keywords are matched case-insensitively** (`MATCH`/`match`/`Match` all lex the same token),

@@ -774,10 +774,10 @@ fn self_loop_relationship_confound_keeps_the_whole_segment_unsupported() {
 
 #[test]
 fn reversed_create_direction_still_drives_from_the_source_first_anchor() {
-    // The locked "first-anchor-child" contract (`plan/v1/6b/stories/1c-division.md`'s Story 2
-    // section): driving/applied order is derived from *source* (MATCH) position, never from which
-    // endpoint the `CREATE` clause happens to name first. `CREATE (b)-[:R]->(a)` against
-    // `MATCH (a {...}), (b {...})` must still drive from `a`.
+    // Driving/applied order is derived from *source* (MATCH) position,
+    // never from which endpoint the `CREATE` clause happens to name first.
+    // `CREATE (b)-[:R]->(a)` against `MATCH (a {...}), (b {...})` must
+    // still drive from `a`.
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("reversed-create-direction").unwrap(),
     );
@@ -1741,8 +1741,8 @@ fn unrelated_carried_slot_conjunct_keeps_the_whole_segment_unsupported() {
 /// actually *correlated* (disabling this check does not leave `$c = 1` silently unenforced -- it would
 /// remain the segment's own residual `Selection`, evaluated correctly against the bound parameter,
 /// same as any other statement-parameter comparison elsewhere in this codebase), but this gate does
-/// not special-case it, matching the acceptance criterion's own narrow "literal/parameter and
-/// pushed-equality" framing rather than the widest theoretically-safe surface.
+/// not special-case it, keeping to the narrow literal/parameter and
+/// pushed-equality cases rather than the widest theoretically-safe surface.
 #[test]
 fn unrelated_zero_slot_conjunct_keeps_the_whole_segment_unsupported() {
     let authority = TemporaryCleanupAuthority::new(
@@ -1775,8 +1775,8 @@ fn unrelated_zero_slot_conjunct_keeps_the_whole_segment_unsupported() {
 /// `$c = 1` silently unenforced; it would remain the origin segment's own residual `Selection`,
 /// evaluated correctly against the bound parameter before the `CREATE` ever runs, same as any other
 /// statement-parameter comparison elsewhere in this codebase. This gate simply does not special-case
-/// a zero-slot conjunct, matching the acceptance criterion's own narrow "literal/parameter and
-/// pushed-equality" framing rather than the widest theoretically-safe surface.
+/// a zero-slot conjunct, keeping to the narrow literal/parameter and
+/// pushed-equality cases rather than the widest theoretically-safe surface.
 #[test]
 fn unrelated_zero_slot_conjunct_at_the_origin_keeps_the_whole_segment_unsupported() {
     let authority = TemporaryCleanupAuthority::new(

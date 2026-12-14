@@ -1,7 +1,7 @@
-//! Phase 4 slice 17 gate: `PROFILE` execution + work/db-hit counter (`plan/4/phase-4-slices.md`
-//! slice 17; ADR-064). Runs the full pipeline end-to-end against a real on-disk `Database`, same
-//! shape as `phase4_exec.rs`, but through `execute_profile`/`execute_profile_and_commit` instead of
-//! plain `execute`.
+//! Phase 4 slice 17 gate: `PROFILE` execution + work/db-hit counter (ADR-064). Runs
+//! the full pipeline end-to-end against a real on-disk `Database`, same shape as
+//! `phase4_exec.rs`, but through `execute_profile`/`execute_profile_and_commit`
+//! instead of plain `execute`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;

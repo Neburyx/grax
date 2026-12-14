@@ -1,4 +1,4 @@
-//! Phase 4 slice 19b gate: `results_match_oracle` (`plan/4/phase-4-slices.md` slice 19).
+//! Phase 4 slice 19b gate: `results_match_oracle`.
 //!
 //! `grax-testkit::ModelGraph` (the CRUD/topology-parity oracle used since P1/P3) has no
 //! pattern-matching capability at all — it only answers single node/edge/neighbor/degree lookups,

@@ -1124,7 +1124,7 @@ mod phase5_statement {
 
     // ---- Slice 05e3g: the canonical exhaustive/stable ErrorCode acceptance gate -----------------------
     //
-    // Test-only closeout of Slice 05e/05e3: this is the single parent-plan gate that samples every
+    // Test-only closeout of Slice 05e/05e3: this is the single gate that samples every
     // already-accepted owner-local `code()` mapping (core/storage/topology/index/traverse/query),
     // proves nested Prepare/Dispatch/Exec delegation without flattening, and drives one real default
     // `execute_logged` failure through the public production seams to prove the query-log path never
@@ -1256,7 +1256,7 @@ mod phase5_statement {
         captured
     }
 
-    /// The canonical parent-plan gate (`plan/5/phase-5-slice-05-sub-slices.md` Slice 05e). Not run under
+    /// The proof that every `ErrorCode` variant is covered and stable (Slice 05e). Not run under
     /// Miri: Part C opens a real temporary `Database` and drives a real `tracing` subscriber. The seven
     /// pure owner/delegation proofs in `phase5_error.rs` remain the Miri-compatible gates.
     #[test]
@@ -1973,7 +1973,7 @@ mod phase5_statement {
         }
     }
 
-    /// The 05f3 acceptance test (`plan/5/phase-5-slice-05f3-claude-handoff.md`): real production
+    /// The 05f3 acceptance test: real production
     /// `dispatch_statement` output driven through the new production `execute_dispatched_statement`
     /// populates every `StatementOutcome` success shape, through the exact selected transaction/view,
     /// with exactly one sanitized query-log event per rendered/executed statement and no leaked
@@ -3020,8 +3020,8 @@ mod phase5_statement {
     }
 
     // ====================================================================================================
-    // Slice 05f4 -- the canonical PROFILE/error/commit/logging hardening matrix
-    // (`plan/5/phase-5-slice-05f4-claude-handoff.md`). Every leg below drives real production
+    // Slice 05f4 -- the canonical PROFILE/error/commit/logging hardening matrix.
+    // Every leg below drives real production
     // `dispatch_statement` + `execute_dispatched_statement` and proves the exact stable `ErrorCode`,
     // Partial-vs-Failed `partial_plan` semantics, atomicity/cleanup, and default-logging redaction for a
     // materially distinct non-happy-path shape. No case is replaced by a lower-level executor call.
@@ -3429,7 +3429,7 @@ mod phase5_statement {
         (owned, plan)
     }
 
-    /// The 05f4 acceptance test (`plan/5/phase-5-slice-05f4-claude-handoff.md`): the ten materially
+    /// The 05f4 acceptance test: the ten materially
     /// distinct ordinary/PROFILE, read/write, and DDL failure legs, plus both durable-commit-failure
     /// legs, all driven through real production `dispatch_statement` + `execute_dispatched_statement`.
     #[test]
@@ -4871,8 +4871,8 @@ mod phase5_statement {
     }
 
     // ====================================================================================================
-    // Slice 05f5 -- raw-source composition and final Slice 05 acceptance
-    // (`plan/5/phase-5-slice-05f5-claude-handoff.md`). Every case below drives the new public
+    // Slice 05f5 -- raw-source composition and final Slice 05 acceptance.
+    // Every case below drives the new public
     // `execute_statement` convenience directly, never a manual `dispatch_statement` +
     // `execute_dispatched_statement` pairing (the accepted 05f3/05f4 tests above already cover that
     // lower seam) -- this test has teeth against a broken or bypassed composition specifically.

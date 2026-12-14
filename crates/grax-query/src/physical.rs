@@ -1,18 +1,18 @@
-//! Physical lowering (`plan/4/phase-4-slices.md` slice 11; `plan/4/phase-4-query-language.md`
-//! design-detail step 6). Turns an *already-optimized* [`LogicalParsedStatement`] (filter pushdown,
-//! then seed selection, both already run) into a [`PhysicalParsedStatement`] — the first
-//! **backend-aware** stage (ADR-032): [`crate::PatternGraphPlan`]'s pattern graph, together with
-//! its [`crate::PlanStep`] walk order, is linearized into a concrete tree of [`PhysicalOp`] nodes,
-//! each naming a real (or soon-to-be-real, `grax-traverse`) operator shape. **Nothing here executes
-//! anything** — this is still a pure data structure (no read product or `ExecCtx`), so `EXPLAIN` (slice
-//! 12) can render it and the read-executor (slice 13) can later compile it into a live operator
-//! tree, without either needing the other to exist first.
+//! Physical lowering. Turns an *already-optimized* [`LogicalParsedStatement`] (filter
+//! pushdown, then seed selection, both already run) into a [`PhysicalParsedStatement`] —
+//! the first **backend-aware** stage (ADR-032): [`crate::PatternGraphPlan`]'s pattern
+//! graph, together with its [`crate::PlanStep`] walk order, is linearized into a concrete
+//! tree of [`PhysicalOp`] nodes, each naming a real (or soon-to-be-real, `grax-traverse`)
+//! operator shape. **Nothing here executes anything** — this is still a pure data structure
+//! (no read product or `ExecCtx`), so `EXPLAIN` (slice 12) can render it and the
+//! read-executor (slice 13) can later compile it into a live operator tree, without either
+//! needing the other to exist first.
 //!
-//! **Classification happens post-seed-selection, on purpose** (the architectural point of this
-//! whole phase, `plan/4/phase-4-slices.md`'s own words): a different seed yields a different spanning
-//! tree over the same pattern text, so *which* relationship becomes the closing `ExpandInto` moves
-//! with it — see the triangle differential test in the design doc. This module only reads the
-//! seed/order decision slices 9/10 already made; it never second-guesses it.
+//! **Classification happens post-seed-selection, on purpose** (the architectural point of this whole
+//! phase): a different seed yields a different spanning tree over the same pattern text, so *which*
+//! relationship becomes the closing `ExpandInto` moves with it — see `triangle_index_changes_seed` in
+//! `tests/phase4_gate.rs`. This module only reads the seed/order decision slices 9/10 already made;
+//! it never second-guesses it.
 //!
 //! **Consumes the persisted seed-selection winner, never re-derives it (Core-P6B sub-slice 3a,
 //! Story 4)**: when `crate::optimize::compute_order` already ran (`PatternGraphPlan::selection ==
@@ -74,7 +74,7 @@ pub enum PhysicalCloseTarget {
 /// Mirrors `grax_traverse::VarTarget` for a variable-length relationship's terminal.
 #[derive(Clone, Debug)]
 pub enum PhysicalVarTarget {
-    /// Fresh terminal (`plan/4/phase-4-query-language.md` step 6: `VarTarget::Any`).
+    /// Fresh terminal (`VarTarget::Any`).
     Any,
     /// Bound-endpoint terminal — a single already-bound slot (`VarTarget::Node`).
     Node(Slot),
@@ -236,7 +236,7 @@ pub enum PhysicalOp {
         pushed_where: Vec<Expr>,
         span: Span,
     },
-    /// Fixed-length, fresh target (`plan/4/phase-4-query-language.md` step 6). `edge_*` are the
+    /// Fixed-length, fresh target. `edge_*` are the
     /// relationship's own filters (e.g. `-[:R {since:2020}]->`); `to_prop_filters`/`to_pushed_where`
     /// are the target node's own inline property filters; `to_labels` are its required labels — `to`
     /// is never a `Seed` (only a seed slot gets its own scan node), so this is the only place in
@@ -285,8 +285,8 @@ pub enum PhysicalOp {
         span: Span,
     },
     /// Variable-length, either target shape (`VarTarget::Any`/`Node`/`Set` — "`VarLengthExpandInto`"
-    /// is only the `EXPLAIN`/plan-document label for the latter two, not a separate operator type,
-    /// `plan/4/phase-4-query-language.md` step 6). `min`/`max` are carried exactly as written (`None`
+    /// is only the `EXPLAIN`/plan-document label for the latter two, not a separate operator type).
+    /// `min`/`max` are carried exactly as written (`None`
     /// meaning "not written," not a resolved default) — filling an absent `max` from `Caps::
     /// max_path_len` needs `ExecCtx`, so that resolution is slice 13's, not this data structure's.
     /// `edge_*`/`to_prop_filters`/`to_pushed_where`/`to_labels` mirror

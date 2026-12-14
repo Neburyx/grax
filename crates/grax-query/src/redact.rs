@@ -1,4 +1,4 @@
-//! Normalized-statement rendering + plan hashing (`plan/4/phase-4-slices.md` slice 18a; ADR-038).
+//! Normalized-statement rendering + plan hashing (ADR-038).
 //! Query logs must never contain a literal token verbatim — [`normalize`] produces the redacted
 //! statement text the log actually records, and [`plan_hash`] gives a stable-within-one-process id
 //! for correlating repeated occurrences of the same plan (ADR-038: "a statement/plan hash for

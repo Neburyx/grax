@@ -1,17 +1,17 @@
-//! The query-log event (`plan/4/phase-4-slices.md` slice 18b; ADR-038). Emits one `tracing` event
+//! The query-log event (ADR-038). Emits one `tracing` event
 //! per executed statement: a [`crate::redact::normalize`]d statement, parameter *names* only, a
 //! [`crate::redact::plan_hash`], duration, and row count/error kind — never raw statement text or
 //! raw parameter values unless [`QueryLogOpts`] explicitly opts in (ADR-038's "separate, explicit
 //! debug-only opt-ins").
 //!
 //! **Why this lives in `grax-query`, not `grax`'s existing [`grax::log`] sink.** `grax` depends on
-//! `grax-query` (never the reverse — `grax-query` is a leaf crate, `plan/01-architecture.md`'s
-//! dependency direction), and there is no `Session`/`run` facade yet (P5) sitting between them that
-//! could intercept every statement generically — every `execute*` entrypoint is still called
-//! directly by whoever holds a `Database`/`WriteTxn`. So the emission point has to be *inside*
-//! `grax-query` itself, via the `tracing` crate's global dispatcher (a real subscriber, e.g. `grax`'s
-//! `LogSink`-backed one, is wired up independently and completely decoupled from this module — it
-//! just needs to be listening on the `"grax_query::querylog"` target).
+//! `grax-query` (never the reverse: `grax-query` does not depend on `grax`), and there is no
+//! `Session`/`run` facade yet (P5) sitting between them that could intercept every statement
+//! generically — every `execute*` entrypoint is still called directly by whoever holds a
+//! `Database`/`WriteTxn`. So the emission point has to be *inside* `grax-query` itself, via the
+//! `tracing` crate's global dispatcher (a real subscriber, e.g. `grax`'s `LogSink`-backed one, is
+//! wired up independently and completely decoupled from this module — it just needs to be listening
+//! on the `"grax_query::querylog"` target).
 //!
 //! **Deferred, not decided unilaterally:** the full schema `05-observability-and-logging.md`
 //! describes also names `request_id` and resource-usage fields — both need a `Session`/request

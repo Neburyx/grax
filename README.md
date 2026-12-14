@@ -1,60 +1,166 @@
 # Grax
 
-Grax is a property-graph database written in Rust. It is run as a server (`grax-server`, speaking
-HTTP and gRPC), with an interactive REPL (`grax`, from `grax-cli`), and it speaks a Cypher-style
-query language.
+Grax is a property-graph database written in Rust. It runs as a server that speaks HTTP and gRPC,
+comes with an interactive REPL (`grax`, from `grax-cli`), and uses a Cypher-style query language.
+It is a server, not an embeddable database.
 
-The storage layer runs on [redb](https://github.com/cberner/redb). A move to RocksDB is planned;
-[`spikes/rocksdb-spike`](spikes/rocksdb-spike) holds the throwaway feasibility spike and
-[`spikes/spike-report.md`](spikes/spike-report.md) its findings.
+The storage layer sits behind a backend-neutral boundary. The current storage engine remains the
+default. RocksDB is being evaluated as a possible alternative backend, and no decision has been made.
+Throwaway evaluation code lives under [`spikes/`](spikes/).
+
+## Key properties
+
+- **Concurrency model:** one writer and many snapshot readers. Reads see a consistent snapshot, and
+  a write transaction can read its own writes ([`spec/durability.md`](spec/durability.md)). The
+  server runs foreground writes on a single writer lane and reads on a bounded read executor
+  ([`crates/grax-server/README.md`](crates/grax-server/README.md)). Background index maintenance
+  commits through the storage write gate on its own worker.
+- **Query language:** a subset of openCypher 9 with documented deviations
+  ([`spec/query-language.md`](spec/query-language.md)).
+- **Interfaces:** HTTP and gRPC, sharing one wire contract
+  ([`spec/wire-format.md`](spec/wire-format.md), [`crates/grax-server/proto/grax.proto`](crates/grax-server/proto/grax.proto)).
+- **REPL:** `grax` connects to a running server or opens a database file directly.
+- **Safety:** every crate library sets `#![forbid(unsafe_code)]`.
 
 ## Workspace layout
 
-| Path | Contents |
+| Path | Role |
 |---|---|
-| `crates/grax-core` | IDs, `Value`, recursive `ResultCell`, comparison regimes, memory governor |
-| `crates/grax-storage` | Catalog/storage traits, `ReadView`, `WriteGate`, redb backend |
-| `crates/grax-topology` | Adjacency/topology views over storage read products |
-| `crates/grax-traverse` | Traversal executor: operator pipeline, row frames, execution context |
-| `crates/grax-index` | Planner-facing index trait: seek, DDL, cardinality |
-| `crates/grax-query` | Lexer, parser, AST, planner, executor |
-| `crates/grax-wire` | Wire format: DTOs, codecs and canonical fixtures |
-| `crates/grax` | Core database API (`Database`, sessions, transactions) the server and CLI build on, plus structured logging |
-| `crates/grax-server` | Writer lane, bounded read executor, HTTP (`axum`) and gRPC (`tonic`) |
-| `crates/grax-cli` | `grax` REPL shell |
-| `crates/grax-testkit` | Dev-only oracle model, generators, fakes, vector loader |
-| `crates/fence-windows` | Windows-only storage shim *(stub)* |
-| `xtask` | Workspace automation entry point for `cargo xtask` *(placeholder, see below)* |
-| `bench/` | `graxbench` crate, Python/shell harnesses, Neo4j comparison, results |
-| `spec/` | Normative specs: durability, wire format, value and aggregate semantics, perf contract |
-| `spikes/` | Throwaway architecture spikes, each its own isolated Cargo workspace |
-| `scripts/` | Helper scripts for loading data and running queries |
+| [`crates/grax-core`](crates/grax-core) | Ids, `Value`, recursive `ResultCell`, comparison regimes, memory governor |
+| [`crates/grax-storage`](crates/grax-storage) | `Catalog`/`Storage` traits, `LocalRead` and `SnapshotRead` read products, the shared write gate, index scheduler |
+| [`crates/grax-topology`](crates/grax-topology) | Adjacency views over storage read products |
+| [`crates/grax-traverse`](crates/grax-traverse) | Traversal executor: operator pipeline, row frames, execution context |
+| [`crates/grax-index`](crates/grax-index) | Planner-facing `Index` trait (cardinality, index selection) and separate seek functions. Index DDL lives in `grax` and `grax-storage` |
+| [`crates/grax-query`](crates/grax-query) | Lexer, parser, AST, planner, executor |
+| [`crates/grax-wire`](crates/grax-wire) | Wire format: JSON and protobuf DTOs, codec, fixtures |
+| [`crates/grax`](crates/grax) | Core database library (`Database`, sessions, transactions) plus structured logging |
+| [`crates/grax-server`](crates/grax-server) | Writer lane, bounded read executor, HTTP and gRPC |
+| [`crates/grax-cli`](crates/grax-cli) | The `grax` REPL binary |
+| [`crates/grax-testkit`](crates/grax-testkit) | Dev-only oracle model, generators, fakes, vector loader |
+| [`crates/fence-windows`](crates/fence-windows) | Windows file-fence shim (placeholder stub) |
+| [`xtask`](xtask) | Workspace automation: gates, feature policy, wire contract, coverage |
+| [`bench/`](bench) | `graxbench` crate and Grax vs Neo4j harness |
+| [`spec/`](spec) | Normative specs |
+| [`testkit/vectors/`](testkit/vectors) | Machine-checkable test vectors for the specs |
+| [`scripts/`](scripts) | Helpers for loading data and running queries |
+| [`spikes/`](spikes) | Throwaway architecture spikes, each in an isolated workspace |
 
-> **Note:** `fence-windows` and `xtask` are placeholder stubs. They let the workspace resolve, but
-> `cargo xtask` currently exits with an error, so use the plain `cargo` commands below.
+## Quick start
 
-## Requirements
-
-- Rust 1.90 (pinned in `rust-toolchain.toml`; rustup installs it automatically)
-- `protoc` on `PATH` (or set `PROTOC`); `grax-server`'s build script needs it to generate gRPC code
-- Optional: [`cargo-nextest`](https://nexte.st) (config lives in `.config/nextest.toml`)
-
-## Build and test
+Requirements: Rust 1.90 (pinned in [`rust-toolchain.toml`](rust-toolchain.toml); rustup installs it
+automatically) and `protoc` on `PATH` or in `PROTOC`, which the `grax-server` build script needs to
+generate gRPC code.
 
 ```sh
 cargo build --workspace
-cargo test --workspace                 # or: cargo nextest run --workspace
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo bench -p grax-core
 ```
 
-## Running
+Windows is not supported yet: `fence-windows` is a stub, so the storage layer does not build there.
+
+Start the HTTP server in one terminal
+([`crates/grax-server/examples/serve.rs`](crates/grax-server/examples/serve.rs)):
 
 ```sh
-cargo run -p grax-cli                  # interactive REPL
-cargo run -p grax-server --example serve   # see crates/grax-server/README.md
+cargo run -p grax-server --example serve
 ```
+
+It takes two optional positional arguments after `--`: a database path (default `grax.db`, created if
+missing) and a bind address (default `127.0.0.1:8080`). The example serves HTTP only and binds loopback
+only; it rejects non-loopback addresses.
+
+In a second terminal, connect with the REPL
+([`crates/grax-cli/src/main.rs`](crates/grax-cli/src/main.rs)). This starts an interactive session:
+
+```sh
+cargo run -p grax-cli -- connect http://127.0.0.1:8080
+```
+
+To run one statement and exit instead, pass `-c`:
+
+```sh
+cargo run -p grax-cli -- connect http://127.0.0.1:8080 -c 'CREATE (:Person {name: "Ada", age: 36})'
+cargo run -p grax-cli -- connect http://127.0.0.1:8080 -c 'MATCH (p:Person) RETURN p.name AS name, p.age AS age'
+```
+
+Type `:help` in the REPL for its meta-commands. Both modes support, for example, `:explain <query>`,
+`:profile <query>`, `:schema`, `:indexes` and `:quit`. `:begin`, `:commit` and `:rollback` work only
+in a local session, started with `grax open <path>` or entered with `:open <path>`; a REPL connected to a server rejects them.
+
+`grax open <path>` opens an existing database file directly. It cannot open a database that a running
+server holds, so stop the server first.
+
+Without the REPL, [`scripts/grax-query.sh`](scripts/grax-query.sh) sends a query to the HTTP server
+(it needs `curl` and `python3`):
+
+```sh
+bash scripts/grax-query.sh 'MATCH (p:Person) RETURN p.name AS name, p.age AS age'
+bash scripts/grax-query.sh --health
+```
+
+The example server has no authentication or TLS. gRPC is provided by the `grax-server` library
+(`serve_grpc`); the example does not serve it.
+
+## Query language
+
+Defined in [`spec/query-language.md`](spec/query-language.md). Supported, per that spec:
+
+| Area | Supported |
+|---|---|
+| Reading | `MATCH` with `WHERE` (5.2). The parser accepts comma-separated patterns. The binder requires connected patterns and rejects general disjoint ones. It admits specific correlated and uncorrelated cases, for example two independently matched nodes that a following `CREATE` connects with a relationship |
+| Generators | `UNWIND ... AS`, only as the first clause or directly after `WITH` (5.3) |
+| Projection | `WITH` and `RETURN` with `DISTINCT`, `AS`, `ORDER BY`, `SKIP`, `LIMIT` (5.4) |
+| Writing | `CREATE`, `SET` (property, labels, `=` and `+=` maps), `REMOVE`, `DELETE`, `DETACH DELETE` (5.5) |
+| Indexes | `CREATE INDEX ON :Label(property)` and `DROP INDEX ON :Label(property)` (5.7) |
+| Plans | `EXPLAIN` and `PROFILE` prefixes (5.1) |
+| Expressions | Boolean, comparison, arithmetic, `IS [NOT] NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, lists, parameters (`$name`), function calls (3) |
+| Not supported | `MERGE`, `CALL`, `OPTIONAL MATCH` (rejected as unsupported, 6.1.1); comments; backtick-quoted names (2.1, 2.3) |
+
+Value, result and aggregate semantics are pinned in
+[`value-semantics.md`](spec/value-semantics.md), [`resultcell-semantics.md`](spec/resultcell-semantics.md)
+and [`aggregate-semantics.md`](spec/aggregate-semantics.md).
+
+## Wire protocol and API
+
+| What | Where |
+|---|---|
+| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) (its route table omits `POST /query/cancel`; see the cancellation section of [`spec/wire-format.md`](spec/wire-format.md)) |
+| JSON and protobuf contract, value encoding, errors | [`spec/wire-format.md`](spec/wire-format.md) |
+| gRPC service `Grax` (exactly four RPCs: `Run`, `Schema`, `Health`, `Cancel`) | [`crates/grax-server/proto/grax.proto`](crates/grax-server/proto/grax.proto) |
+| In-process Rust API (`Database`, `Session`, `ReadTxn`, `WriteTxn`) | [`crates/grax/README.md`](crates/grax/README.md) |
+| Durability, ACID model, admission and bounded writes | [`spec/durability.md`](spec/durability.md) |
+
+## Testing
+
+```sh
+cargo test --workspace
+cargo nextest run --workspace          # config: .config/nextest.toml
+cargo nextest run -p grax-storage      # one crate
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo xtask gate all                   # full gate
+```
+
+The gate requires [`cargo-nextest`](https://nexte.st). `cargo xtask ci` runs the same stages and adds a
+locked release build. `cargo xtask` also provides `feature-policy`, `wire-contract` and `coverage`
+stages ([`xtask/src/main.rs`](xtask/src/main.rs)).
+
+## Benchmarks
+
+- `cargo bench -p grax-core` runs the criterion smoke benchmark.
+- [`bench/`](bench) holds a Grax vs Neo4j harness over one generated dataset. Answer parity between
+  the engines is checked before the later query measurements. It also contains
+  the Python and shell drivers and a `graxbench` crate that defines the dataset. This README does not
+  give a one-line run command for it.
+- Performance floors and targets are defined in [`spec/perf-contract.md`](spec/perf-contract.md).
+
+## Status and invariants
+
+- Rust 1.90; every crate library sets `#![forbid(unsafe_code)]`.
+- Normal (non-dev) dependencies between shipping crates flow one way only, enforced by `cargo xtask feature-policy`. Dev-dependencies, such as between `grax` and `grax-testkit`, are outside that rule.
+- Topology is dispatched by enum, not `dyn Trait`. There is no general join operator in v1.
+- In the shipping crates, tokio is used only in `grax-server`, and never with `rt-multi-thread`.
+- `grax-wire` stays a leaf crate. The in-process `grax` library stays runtime-free.
+- Windows is not supported yet; `fence-windows` is a placeholder stub.
 
 ## License
 

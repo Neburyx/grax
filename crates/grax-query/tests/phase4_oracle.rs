@@ -382,7 +382,7 @@ proptest! {
             .collect();
         let mut oracle_rows: Vec<Vec<usize>> = oracle_match(&graph, &shape);
         // Bag (order-independent, but count-sensitive) comparison — these queries have no `ORDER
-        // BY`, matching `phase-4-query-language.md`'s qualified differential-testing semantics.
+        // BY`, which makes bag semantics the correct differential-testing rule.
         engine_rows.sort_unstable();
         oracle_rows.sort_unstable();
 

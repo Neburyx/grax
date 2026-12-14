@@ -1,7 +1,7 @@
 //! `grax-testkit` (dev-only): the `ModelGraph` **oracle**, `proptest` generators, test **fakes**
 //! (a test-local `FakeTopology`/`FakeStorage` that are **not** production
 //! `TopologyImpl` variants),
-//! and the P0A **vector loader**. See `04-testing-and-evaluation.md`.
+//! and the P0A **vector loader**.
 #![forbid(unsafe_code)]
 
 pub mod datasets;

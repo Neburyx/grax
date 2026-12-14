@@ -97,7 +97,7 @@ pub enum EstimateBasis<'a> {
 /// ADR-050); stats never change answers (ADR-062).
 pub trait Index {
     /// Estimated matching-row cardinality for planning (`None` when no index/stat is available).
-    /// Predicate-aware (`phase-3-indexing.md` scope item 7): an `Eq` (concrete or, per
+    /// Predicate-aware: an `Eq` (concrete or, per
     /// [`EstimateBasis::Equality`], not-yet-resolved) divides the index's total live entry count by
     /// its maintained distinct-value count; `Range`/`Prefix` (concrete or their corresponding
     /// value-free basis) use the total entry count. `None` remains a valid unavailable estimate.

@@ -552,7 +552,7 @@ pub struct Session<'db> {
 
 impl<'db> Session<'db> {
     /// Attach a caller-supplied correlation id to this session (Phase 5 Slice 16a;
-    /// `05-observability-and-logging.md`: embedders who want access↔query joinability may carry the
+    /// embedders who want access↔query joinability may carry the
     /// same id an HTTP/gRPC handler would generate). It is recorded as the raw `request_id` event
     /// field on every query-log line produced by a [`Session::run`]/[`Session::stream`] on the
     /// returned session — never a span field, never a rendered `Option`. Consuming builder.
@@ -1582,7 +1582,7 @@ impl<'db> WriteTxn<'db> {
     }
 
     /// Attach a caller-supplied correlation id to this explicit write transaction (Phase 5 Slice
-    /// 16a; `05-observability-and-logging.md` names both `Session` **and** `WriteTxn`). Recorded as
+    /// 16a; the same id is accepted on both `Session` **and** `WriteTxn`). Recorded as
     /// the raw `request_id` event field on every query-log line a [`WriteTxn::run`] on the returned
     /// transaction produces. Consuming builder.
     pub fn with_correlation_id(self, id: impl Into<Arc<str>>) -> WriteTxn<'db> {

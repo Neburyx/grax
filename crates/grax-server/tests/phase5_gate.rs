@@ -3004,8 +3004,8 @@ mod phase5_gate {
 
     #[tokio::test]
     async fn execute_query_write_mode_permits_a_read_statement_unlike_direct_execute_write() {
-        // Slice 14b: `QueryMode::Write` now ADMITS a read-class statement (`phase-5-apis.md`: "`write`
-        // permits read/write/DDL"), routing it through the read path — the OPPOSITE of the pre-14b
+        // Slice 14b: `QueryMode::Write` now ADMITS a read-class statement like every other class,
+        // routing it through the read path — the OPPOSITE of the pre-14b
         // behavior this test used to assert. The direct single-lane `execute_write` entry point still
         // serves writes only, so the two now legitimately diverge; the point of Slice 14b is exactly that
         // `execute_query`'s mode routing is more permissive than the raw write lane.
@@ -4556,8 +4556,8 @@ mod phase5_gate {
     /// Slice 14b — server-enforced classification cannot be bypassed by the client-supplied mode: an
     /// explicit `read` mode rejects a write (and a `PROFILE`-wrapped write, whose effective class is
     /// `Write`) with the SAME typed rejection the direct `execute_read` gives, and no mutation occurs.
-    /// This is the security property `phase-5-apis.md` states as "a client-supplied mode can never
-    /// downgrade a mutation into the read executor." (Supersedes the pre-14b
+    /// This is the security property of server-side classification: no mode routes a mutation
+    /// to the read executor. (Supersedes the pre-14b
     /// `http_mode_read_on_write_and_mode_write_on_read_reproduce_the_direct_rejection` test, whose
     /// write-mode-on-read half is now a SUCCESS — covered positively by `http_query_modes` — since
     /// `write` mode permits reads.)

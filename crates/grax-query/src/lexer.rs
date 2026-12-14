@@ -8,7 +8,7 @@
 //!   and is not pinned by any ADR, so it's a documented convention, not a locked decision.
 //! - **Identifiers are ASCII-only** (`[A-Za-z_][A-Za-z0-9_]*`); string-literal *contents* are
 //!   unrestricted UTF-8. No backtick-quoted identifiers (`` `weird name` ``) — not in the v1 scope
-//!   `phase-4-query-language.md` describes.
+//!   of the query language.
 //! - **Comment markers follow ordinary tokenization** in v1: `//` produces two `Slash` tokens and
 //!   reaches the parser's error path.
 //!
@@ -118,8 +118,8 @@ pub enum TokenKind {
     Eof,
 }
 
-/// A lex-time failure, always span-tracked (`phase-4-query-language.md` risk: "Parser error quality
-/// — span-tracked, snapshot-tested diagnostics"). Lexing stops at the first error rather than
+/// A lex-time failure, always span-tracked so diagnostics can point at the offending text. Lexing
+/// stops at the first error rather than
 /// attempting multi-error recovery — v1 keeps this simple; there is no requirement anywhere for a
 /// lexer that reports more than one error per call.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]

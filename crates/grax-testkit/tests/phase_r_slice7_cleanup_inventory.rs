@@ -328,8 +328,8 @@ fn completed_slice7_cohorts_and_7m_increments_are_exact() {
         .add(pass4);
     // Proof scope: this is aggregate bookkeeping over cohort totals whose D/C/F classifications
     // were independently checked span-by-span against real source when each cohort closed. The
-    // historical evidence is recorded in 7j-closeout.md, 7k-closeout.md, 7l-closeout.md, and the
-    // 7m-p1 through 7m-p4 pass records. Thus G = D ∪ C ∪ F and pairwise disjointness hold by the
+    // historical evidence is recorded in the closeout records of the 7j, 7k and 7l cohorts and the
+    // per-pass records of the 7m cohort. Thus G = D ∪ C ∪ F and pairwise disjointness hold by the
     // counting method used at those reviews: every counted source span entered exactly one column.
     // This assertion does not pretend to freshly re-enumerate all 1,774 spans in this file. Story
     // 7, the new contribution in this pass, additionally has the full named BTreeSet/source proof

@@ -108,8 +108,8 @@ pub enum QueryMode {
     /// classification — a client mode can never downgrade a mutation into the read executor). Behaves
     /// identically to `Write`/`Auto` for an admitted Read-class statement.
     Read,
-    /// The write mode: admits every statement class — read, write, AND index DDL (`phase-5-apis.md`:
-    /// "`write` permits read/write/DDL auto-commit statements"). A read statement submitted under this
+    /// The write mode: admits every statement class — read, write, AND index DDL auto-commit
+    /// statements. A read statement submitted under this
     /// mode succeeds through the read path (Slice 14b — this is NOT a rejection, unlike the direct
     /// [`ExecutionService::execute_write`] single-lane entry point, which still serves writes only).
     /// Behaviorally identical to `Auto`.
@@ -1606,8 +1606,8 @@ impl ExecutionService {
 
     /// Execute one statement through the unified, wire-agnostic dispatch entry point (Phase 5 Slices
     /// 13a/14b). ALL THREE modes share one class-then-modifier routing shape, differing only in which
-    /// statement classes each admits (`phase-5-apis.md:96-98`): `read` admits Read-class statements
-    /// ONLY; `write` and `auto` admit every class (`write` "permits read/write/DDL"). The statement is
+    /// statement classes each admits: `read` admits Read-class statements
+    /// ONLY; `write` and `auto` admit every class. The statement is
     /// parsed EXACTLY ONCE via [`grax_query::parse_statement`] (the global "parse exactly once before
     /// dispatch" rule), then:
     ///
@@ -1718,9 +1718,9 @@ impl ExecutionService {
         let class = parsed.class();
 
         // Per-mode class admission. `read` admits Read-class only and reproduces `execute_read`'s own
-        // typed rejection for anything else (adding no bypass); `write`/`auto` admit every class
-        // (`phase-5-apis.md:96-98` — `write` permits read/write/DDL). The check runs BEFORE the
-        // modifier check so classification can never be bypassed via a modifier.
+        // typed rejection for anything else (adding no bypass); `write`/`auto` admit every class.
+        // The check runs BEFORE the modifier check so classification can never be bypassed via a
+        // modifier.
         if mode == QueryMode::Read && class != StatementClass::Read {
             let error = ServerQueryError::Read(ServerReadError::NotAReadStatement { class });
             terminal_registration.claim_terminal(QueryTerminalOutcome::Error(error.code()));

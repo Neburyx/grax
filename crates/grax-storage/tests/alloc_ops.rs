@@ -147,7 +147,7 @@ fn ingest_alloc_per_edge_is_bounded() {
     owned.close().unwrap();
 }
 
-/// `alloc_ops::ingest_alloc_per_edge_batched` (`phase-3-indexing.md`): the same workload as
+/// `alloc_ops::ingest_alloc_per_edge_batched`: the same workload as
 /// [`ingest_alloc_per_edge_is_bounded`], but through `WriteTxn::ingest` (P3 slice 5), which opens
 /// every table **once** for the whole batch instead of once per `create_edge` call. Must sit well
 /// below the unbatched path's ~112 alloc/edge.
@@ -182,8 +182,8 @@ fn ingest_alloc_per_edge_batched() {
 
     let per_edge = allocs as f64 / EDGES as f64;
     eprintln!("[alloc:ingest-batched] {allocs} allocs / {EDGES} edges = {per_edge:.1} alloc/edge");
-    // Ceiling set from the real post-implementation measurement (`phase-3-indexing.md` acceptance
-    // row), not asserted in advance: ~8.6 alloc/edge measured (release build) -- a ~13x reduction
+    // Ceiling set from the real post-implementation measurement, not asserted in advance: ~8.6
+    // alloc/edge measured (release build) -- a ~13x reduction
     // from the unbatched path's ~112.5/edge, since every table is opened once for the whole batch
     // instead of once per `create_edge` call. The remaining allocs are per-op (record postcard
     // encode, key `Vec`s) that batching the table opens can't remove. Same ~1.3-1.75x headroom over

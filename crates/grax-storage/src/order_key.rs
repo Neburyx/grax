@@ -6,7 +6,7 @@
 //! **Guarantee:** for every pair of *indexable* [`Value`]s `a`, `b`,
 //! `encode(a)?.cmp(&encode(b)?) == grax_core::cmp::total_cmp(a, b)` — byte-lexicographic order on
 //! the encoded key exactly matches P0A's total order. This is the single highest-risk codec in the
-//! build (`phase-3-indexing.md`); this module's `order_key::phase5_tests` differentially test every case
+//! build; this module's `order_key::phase5_tests` differentially test every case
 //! against `total_cmp` itself, not a re-derivation of the ordering rules.
 //!
 //! **Indexable types only (v1, ADR-016):** `Bool`, `Int`/`Float` (one unified numeric domain — `1`

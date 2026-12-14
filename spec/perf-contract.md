@@ -120,7 +120,7 @@ single-writer ingest · mixed read/write · **capped supernode `DETACH DELETE`**
 (client not draining results, server layer). For each: **latency (p50/p95/p99), throughput, memory,
 storage amplification**, each tagged hard-floor or aspirational per §1–§2.
 
-## 6. Benchmark methodology (targets here; method in `04-testing-and-evaluation.md`)
+## 6. Benchmark methodology (targets here; the measurement method is documented separately)
 
 Separate **in-process vs server vs protocol** overhead; **warm vs cold** cache; pinned
 Neo4j/JVM/heap/GC/config; pinned dataset **seed**; index definitions; batch sizes; client concurrency;

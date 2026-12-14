@@ -109,7 +109,7 @@ fn has_arg(node: &PlanNode, key: &str, needle: &str) -> bool {
 fn explain_index_vs_scan() {
     // Same pattern text, planned twice against the same fixture data -- once with no index (falls
     // to LabelScan), once with an online index on the same label/prop (IndexSeekScan). This is the
-    // differential ADR-064/phase4-slices.md's own test name names: EXPLAIN's shape moves with the
+    // differential this test pins: EXPLAIN's shape moves with the
     // index, not with the query text.
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("index-vs-scan").unwrap());

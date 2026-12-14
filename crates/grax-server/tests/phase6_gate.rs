@@ -1994,8 +1994,8 @@ fn a_copy_opens_alongside_the_server_without_a_lock_race() {
 struct CanonicalProjection {
     columns: Vec<String>,
     rows: Vec<Vec<grax_wire::WireCell>>,
-    /// The terminal row count **Story 5's division scope** names as part of the projection
-    /// (`phase-6-slice-7-sub-slices.md:369-370`).
+    /// The terminal row count that Story 5 includes as part of the canonical
+    /// projection.
     ///
     /// Round-2 review finding 4: an earlier comment attributed this to AC7b-5, which does not mention
     /// row count at all — the published "terminal row-count meaning" wording belongs to AC7b-3
@@ -2550,11 +2550,11 @@ fn a_remote_unwind_statement_is_handled_without_panicking_through_the_real_dispa
 // ===========================================================================================
 
 /// The shared pair script. Format and timing are selected through **real CLI meta-commands** rather
-/// than a test-side parameter — the division requires "real CLI controls", and `FormatSelection` is
+/// than a test-side parameter — the pair must go through real CLI controls, and `FormatSelection` is
 /// `pub(crate)` so a parameter is not expressible anyway.
 ///
 /// Pass P6 (Story 8, AC7b-3) extended this from a single scalar statement to the frozen
-/// statement-to-result-family inventory in `7b-p6-query-reachable-matrix.md`. Every entry is one
+/// statement-to-result-family inventory defined just below. Every entry is one
 /// statement; ordering is deterministic throughout (`ORDER BY` on every multi-row result, `WITH …
 /// ORDER BY` before every `collect`), so neither backend is ever post-sorted or rewritten. No two
 /// disconnected `MATCH` clauses appear — joins are forbidden in v1 — so every multi-entity statement

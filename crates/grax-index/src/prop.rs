@@ -4,7 +4,7 @@
 //! (unregistered, `Building`, `Failed`, `Dropping`), mirroring `label_seek`'s "no special coherence
 //! protocol needed" reasoning. A snapshot product uses one MVCC view of catalog state and physical
 //! entries; a local product reads both through the live write transaction's own-view, including
-//! pending changes (`phase-3-indexing.md`). Explicit-product callers preserve their backing
+//! pending changes. Explicit-product callers preserve their backing
 //! behavior through the same generic core.
 //!
 //! **Predicate → byte-range lowering** is this module's job, not `grax-storage`'s (ADR-012's
@@ -258,8 +258,8 @@ fn predicate_range(index_id: u32, generation: u32, predicate: &Predicate) -> Pre
 }
 
 /// The `Online` `(IndexId, Generation)` for `key`, if any — the shared lookup [`PropIndex`] and
-/// [`prop_seek`] both need before doing anything else (`phase-3-indexing.md`: "only `Online` indexes
-/// are offered to the planner").
+/// [`prop_seek`] both need before doing anything else (an absent index, or one in any other state,
+/// is not offered to the planner).
 fn selected_online_index<R: IndexReadProduct>(
     view: &R,
     key: IndexKey,

@@ -39,7 +39,7 @@ pub enum StatementOutcome {
         columns: Vec<String>,
         rows: Vec<Vec<ResultCell>>,
     },
-    /// The asynchronous index-DDL registration response (`phase-5-apis.md`): the just-committed job
+    /// The asynchronous index-DDL registration response: the just-committed job
     /// identity/state as plain `u32`s + a core lifecycle enum, severed from storage wrapper types.
     Ddl {
         job_id: u32,

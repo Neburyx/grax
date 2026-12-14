@@ -13,9 +13,9 @@
 //! wired up independently and completely decoupled from this module — it just needs to be listening
 //! on the `"grax_query::querylog"` target).
 //!
-//! **Deferred, not decided unilaterally:** the full schema `05-observability-and-logging.md`
-//! describes also names `request_id` and resource-usage fields — both need a `Session`/request
-//! concept this codebase does not have yet (P5). This slice logs everything that *is* available at
+//! **Deferred:** a fuller log schema would also carry `request_id` and resource-usage fields —
+//! both need a `Session`/request concept this codebase does not have yet (P5). This slice logs
+//! everything that *is* available at
 //! the statement boundary today (normalized statement, param names, plan hash, duration, row count/
 //! error kind); `request_id`/resource-usage are a P5-time addition to this same event, not a gap in
 //! this slice's own scope.
@@ -41,8 +41,8 @@ pub struct QueryLogOpts {
 }
 
 /// The per-statement query-log context (Phase 5 Slice 16a; ADR-028): the ADR-038 opt-ins **plus** an
-/// optional `request_id`/correlation id (`05-observability-and-logging.md` — "the same `request_id`
-/// is threaded through the execution channel so query/access lines can be joined"). It is deliberately
+/// optional `request_id`/correlation id, so that query lines and access lines can be joined on it.
+/// It is deliberately
 /// a `Copy` value carrying a borrowed `Option<&str>` (never a span field — the `fmt`/`json`
 /// subscriber does not fold span fields into event fields, and the capture subscribers read only
 /// event fields), so the id is emitted as a first-class event field on the one query-log emission

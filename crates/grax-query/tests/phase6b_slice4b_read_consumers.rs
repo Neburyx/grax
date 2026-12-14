@@ -2,16 +2,16 @@
 //! the carried `UNWIND` value under `cap.a4.unwind.subset` and
 //! `cap.a4.plan_shape.unwind_generator`.
 //!
-//! **The consumers split in two, and the split is not obvious from the story's wording.** The
-//! division asks to "prove the carried value behaves identically in `MATCH` property maps,
-//! `WHERE`, `RETURN`, `WITH`". In 4b only the last two *execute*:
+//! **The consumers split in two, and the split is not obvious from the wording.** The
+//! goal is to prove the carried value behaves identically in `MATCH` property maps,
+//! `WHERE`, `RETURN`, `WITH`. In 4b only the last two *execute*:
 //!
 //! - `RETURN` / `WITH` — real execution proofs.
 //! - `MATCH` property maps / `WHERE` over the carried value — these make the pattern an **axis-B
 //!   value-anchor form**, which routes to `LogicalPlan::Unsupported`'s marker and awaits **Slice
-//!   3**. The sub-slice says so itself (`phase-6b-slice-4-sub-slices.md:365-367`): the frozen
-//!   `UNWIND` → `MATCH` → `MATCH` → `CREATE` shape "is admitted even though its correlated seeks
-//!   await Slice 3", and C4/R16 are listed as *contributing*, not owned, criteria; see
+//!   3**. The frozen `UNWIND` → `MATCH` → `MATCH` → `CREATE` shape therefore parses and plans
+//!   today, while its correlated seeks only execute once Slice 3 lands. The capability entries
+//!   that track that follow-up work are
 //!   `cap.a3.index_seek.correlated` and `cap.a3.plan_shape.value_anchored_seeding`.
 //!
 //! So for those two consumers this file proves **admission and refusal truth** rather than

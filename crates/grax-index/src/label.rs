@@ -7,7 +7,7 @@
 //! **Correctness comes from the selected transaction view** — a [`grax_storage::SnapshotRead`] uses
 //! the store's MVCC snapshot isolation, while a [`grax_storage::LocalRead`] uses the live write
 //! transaction's read-your-own-writes view. No special coherence protocol is needed (the same
-//! reasoning as `prop_index`, see `phase-3-indexing.md`): `label_index` is maintained with
+//! reasoning as `prop_index`): `label_index` is maintained with
 //! node/label mutations, so a seek agrees with node data visible to that same product.
 //! Explicit-product callers preserve the corresponding backing behavior through the same generic
 //! core.

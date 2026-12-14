@@ -3289,10 +3289,10 @@ fn ddl_presentation(job_id: u32, index_id: u32) -> grax_cli::DdlPresentation {
 /// -- proving each case is `LineOutcome::Continue`, not a shell-ending `Break`/`Exit`, matching
 /// `dispatch_line`'s own existing behavior for every backend statement error (unchanged production
 /// code; this test proves the property holds across the specific remote taxonomy, not just asserts it
-/// from source). "Request-serialization failure" (`5b-c3-remote-failure-classification.md`'s own
-/// "Scope clarification") is not exercised here: `run_read` always sends an empty `params` map and an
-/// already-valid-UTF-8 `String` statement, so `grax_wire::to_json` cannot fail through this live path
-/// today. "Invalid URL/unsupported scheme" and "connection-refused" are exercised by the two
+/// from source). A request-serialization failure is not exercised here: `run_read` always sends
+/// an empty `params` map and an already-valid-UTF-8 `String` statement, so `grax_wire::to_json`
+/// cannot fail through this live path today. "Invalid URL/unsupported scheme" and
+/// "connection-refused" are exercised by the two
 /// standalone tests below instead, since a rejected/never-connected `connect` never reaches a live
 /// session to recover *within*.
 #[test]

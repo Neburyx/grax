@@ -16,8 +16,8 @@ mod phase5_error {
     //! (`grax-topology`/`grax-index`/`grax-traverse`'s own `tests/phase5_error.rs`) remain the
     //! exhaustive per-type gates; this file adds cross-layer coverage, it does not replace them.
     //!
-    //! This file also accumulates the small query-owner mapping proofs, one per `phase-5-slice-05e3-\
-    //! sub-slices.md` rotation, starting with 05e3a's `LexError` gate below.
+    //! This file also accumulates the small query-owner mapping proofs, one per query-owner error
+    //! type, starting with the `LexError` gate below.
     //!
     //! Pure construction and classification only — no database, temp file, thread, timing, callback,
     //! environment switch, or fault hook.

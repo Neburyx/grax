@@ -4,8 +4,8 @@
 //! (truncation marker appended). A fixed [`MemoryOwner::Logging`] reservation covers the worst-case
 //! channel bytes.
 //!
-//! P0C stands up the mechanism + field conventions; the full per-phase taxonomy is P1/P4/P5's job
-//! (`05-observability-and-logging.md`).
+//! P0C stands up the mechanism + field conventions; the full per-phase taxonomy is
+//! P1/P4/P5's job.
 //!
 //! Phase 5 Slice 20.3-Q21 adds [`BoundedLogController`] / [`BoundedLogProducer`]: a service-owned,
 //! non-cloneable controller with explicit seal, flush, and join — independent of the host [`LogSink`]

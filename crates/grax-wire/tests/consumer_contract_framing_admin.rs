@@ -76,7 +76,7 @@ struct Response {
     body: Vec<u8>,
 }
 
-/// `http.rs:1494-1496`: the bytes are already wire-encoded upstream.
+/// `http.rs:1512-1514`: the bytes are already wire-encoded upstream.
 fn json_response(status: u16, bytes: Vec<u8>) -> Response {
     Response {
         status,

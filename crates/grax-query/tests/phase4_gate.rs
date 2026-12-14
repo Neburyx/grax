@@ -91,9 +91,9 @@ fn run_with_params(
 }
 
 /// Every row rendered to its `Debug` text, sorted — a bag comparison (order-independent), matching
-/// `phase-4-query-language.md`'s qualified differential-testing semantics for a statement with no
+/// the differential-testing rule for a statement with no
 /// `ORDER BY` (this file's statements are all bare `MATCH ... RETURN`, no `ORDER BY`/`LIMIT`/`SKIP`,
-/// so unqualified bag comparison is the correct rule here, not a shortcut).
+/// so plain bag comparison is the correct rule here, not a shortcut).
 fn bag(rs: &ResultSet) -> Vec<String> {
     let mut out: Vec<String> = rs.rows.iter().map(|r| format!("{r:?}")).collect();
     out.sort_unstable();
@@ -568,7 +568,7 @@ fn order_independent_results() {
 
 // ================================================================================================
 // order_by_matches_regardless_of_plan (review-caught coverage gap): every differential above
-// compares result *bags* (`phase-4-query-language.md`'s own rule for a statement with no `ORDER
+// compares result *bags* (the rule for a statement with no `ORDER
 // BY`) — none of them are order-*sensitive*. `ORDER BY`'s whole contract is a specific row
 // *sequence*; this is the one differential in this file that actually compares sequences, not
 // bags, proving `Sort`'s output is identical (not just set-equal) regardless of which plan (the

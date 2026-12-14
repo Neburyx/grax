@@ -110,7 +110,7 @@ pub(super) const PROP_INDEX: TableDefinition<&[u8], ()> =
 pub(super) const INDEX_NEXT_GENERATION: TableDefinition<u32, u32> =
     TableDefinition::new(CfId::IndexNextGeneration.descriptor().name);
 /// `(IndexId,Generation) -> exact live entry count` -- maintained stat backing the `Eq`/`Range`
-/// cardinality formula (`phase-3-indexing.md` scope item 7).
+/// cardinality formula.
 pub(super) const STAT_INDEX_ENTRY_COUNT: TableDefinition<&[u8; 8], u64> =
     TableDefinition::new(CfId::StatIndexEntryCount.descriptor().name);
 /// `(IndexId,Generation) -> exact live distinct-encoded-value count` -- maintained stat; `Eq`

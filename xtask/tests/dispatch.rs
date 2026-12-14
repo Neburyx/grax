@@ -548,6 +548,12 @@ fn the_cargo_alias_is_locked_and_dispatches_to_the_gate() {
     let output = Command::new(cargo)
         .args(["xtask", "gate", "6x"])
         .current_dir(workspace_root())
+        // Build into a private target dir: this run must not re-link the binary the sibling tests
+        // spawn (`CARGO_BIN_EXE_xtask`), or they can fail mid-replace with NotFound.
+        .env(
+            "CARGO_TARGET_DIR",
+            workspace_root().join("target/xtask-alias-test"),
+        )
         .output()
         .expect("run cargo");
     assert_eq!(output.status.code(), Some(2));

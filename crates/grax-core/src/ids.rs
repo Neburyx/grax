@@ -33,19 +33,34 @@ macro_rules! id_newtype {
 
 id_newtype!(
     /// Node identity: dense, writer-allocated, no reuse in v1 (deletions tombstone).
-    NodeId, u64, "NodeId");
+    NodeId,
+    u64,
+    "NodeId"
+);
 id_newtype!(
     /// Edge identity: dense, writer-allocated, no reuse in v1.
-    EdgeId, u64, "EdgeId");
+    EdgeId,
+    u64,
+    "EdgeId"
+);
 id_newtype!(
     /// Interned label id (dictionary-backed).
-    LabelId, u32, "LabelId");
+    LabelId,
+    u32,
+    "LabelId"
+);
 id_newtype!(
     /// Interned relationship-type id (dictionary-backed).
-    RelTypeId, u32, "RelTypeId");
+    RelTypeId,
+    u32,
+    "RelTypeId"
+);
 id_newtype!(
     /// Interned property-key id (dictionary-backed).
-    PropKeyId, u32, "PropKeyId");
+    PropKeyId,
+    u32,
+    "PropKeyId"
+);
 
 /// Database lineage id (a UUID as `u128`). Generated/persisted by `grax-storage` (ADR-043);
 /// `grax-core` only carries and compares it. A copied file shares one lineage/UUID.

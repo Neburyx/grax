@@ -384,6 +384,41 @@ mod tests {
             (ADAPTER, LEAF),
         ];
         assert!(!gated(&inline_only, ADAPTER));
+        let mixed_case = [
+            (LIB, "mod kv;"),
+            (
+                KV,
+                "#[cfg(feature = \"backend-rocksdb\")] mod adapter;\n\
+                 #[cfg(not(feature = \"backend-rocksdb\"))] mod Adapter { mod lease; }",
+            ),
+            (ADAPTER, "mod lease;"),
+            (LEASE, LEAF),
+        ];
+        assert!(!gated(&mixed_case, LEASE));
+        assert!(!gated(&mixed_case, ADAPTER));
+        let mixed_out_of_line = [
+            (LIB, "mod kv;"),
+            (
+                KV,
+                "#[cfg(feature = \"backend-rocksdb\")] mod adapter;\n\
+                 #[cfg(not(feature = \"backend-rocksdb\"))] mod ADAPTER;",
+            ),
+            (ADAPTER, "mod lease;"),
+            (LEASE, LEAF),
+        ];
+        assert!(!gated(&mixed_out_of_line, LEASE));
+        assert!(!gated(&mixed_out_of_line, ADAPTER));
+        let unrelated_case = [
+            (LIB, "mod kv;"),
+            (
+                KV,
+                "#[cfg(feature = \"backend-rocksdb\")] mod adapter;\nmod Adaptor { }",
+            ),
+            (ADAPTER, "mod lease;"),
+            (LEASE, LEAF),
+        ];
+        assert!(gated(&unrelated_case, LEASE));
+        assert!(gated(&unrelated_case, ADAPTER));
         let without_fallback = [
             (LIB, "mod kv;"),
             (

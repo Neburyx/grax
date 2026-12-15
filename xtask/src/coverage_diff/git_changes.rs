@@ -855,6 +855,23 @@ mod tests {
                     true,
                 ),
                 (
+                    "a differently cased inline fallback beside the gated declaration",
+                    &[(
+                        "crates/grax/src/kv/mod.rs",
+                        "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n\
+                         #[cfg(not(feature = \"backend-rocksdb\"))]\nmod Adapter {\n    mod lease;\n}\n",
+                    )],
+                    true,
+                ),
+                (
+                    "an unrelated module of a similar name beside the gated declaration",
+                    &[(
+                        "crates/grax/src/kv/mod.rs",
+                        "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\nmod Adaptor {}\n",
+                    )],
+                    false,
+                ),
+                (
                     "a path attribute to a file that declares the module",
                     &[
                         (

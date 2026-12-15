@@ -93,7 +93,7 @@ pub(super) fn is_crate_root(path: &RepoPath) -> bool {
 
 /// The declaration of the module `path` defines, or `None` unless it is proven: exactly one
 /// parent file exists and parses, it holds exactly one declaration of the module, under any cfg
-/// (an inline module of the same name is another declaration), and that declaration is not inline
+/// (an inline module, or one spelled in another case, is another declaration), and that declaration is not inline
 /// and not redirected. `read` returns a file's committed text, `Ok(None)` when
 /// absent; any read error means not proven, so it can never hide a second parent candidate.
 pub(super) fn declaration(
@@ -113,11 +113,19 @@ pub(super) fn declaration(
         return None;
     };
     let parent_file = syn::parse_file(text).ok()?;
+    let wanted = name.to_lowercase();
     let declarations: Vec<&syn::ItemMod> = parent_file
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::Mod(module) if module.ident.to_string().trim_start_matches("r#") == name => {
+            Item::Mod(module)
+                if module
+                    .ident
+                    .to_string()
+                    .trim_start_matches("r#")
+                    .to_lowercase()
+                    == wanted =>
+            {
                 Some(module)
             }
             _ => None,

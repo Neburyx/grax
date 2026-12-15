@@ -92,7 +92,7 @@ impl<P: ProfileSink> Sort<'_, P> {
         }
         drop(input);
         // The stable sort's scratch is charged, as an upper bound, for the span of the sort. On the
-        // pinned 1.90 toolchain driftsort allocates `max(max(n - n / 2, min(n, 8 MB /
+        // pinned 1.100.1 toolchain driftsort allocates `max(max(n - n / 2, min(n, 8 MB /
         // size_of::<Entry>())), 48)` entries (`core/src/slice/sort/stable/mod.rs:114-117`; the 48
         // is `SMALL_SORT_GENERAL_SCRATCH_LEN`, `shared/smallsort.rs:188`), and none for n <= 20.
         let scratch = buffered.len().max(48).saturating_mul(size_of::<Entry>());

@@ -26,7 +26,7 @@ use super::{
 };
 
 /// An owned copy of one stored value.
-pub(crate) struct RocksValueGuard(Vec<u8>);
+pub(crate) struct RocksValueGuard(pub(super) Vec<u8>);
 
 impl ValueGuard for RocksValueGuard {
     fn as_bytes(&self) -> &[u8] {

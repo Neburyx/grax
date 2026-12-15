@@ -3,7 +3,7 @@
 
 use std::{cell::Cell, marker::PhantomData, ops::Bound, rc::Rc};
 
-use rocksdb::{AsColumnFamilyRef, DBRawIteratorWithThreadMode};
+use rocksdb::{AsColumnFamilyRef, DBAccess, DBRawIteratorWithThreadMode};
 
 use crate::{
     kv::{
@@ -115,15 +115,72 @@ enum Position {
     Done,
 }
 
-/// A forward cursor over one family inside one live transaction. Pending writes of that
-/// transaction are part of what it yields. It borrows the transaction, never leaves the
-/// transaction's thread, and enforces both endpoints itself rather than through engine read
-/// options. While it is alive the session refuses every write.
-pub(crate) struct RocksBorrowingTraversal<'a> {
-    iter: DBRawIteratorWithThreadMode<'a, NativeTxn<'a>>,
+/// Where one forward scan is and where it stops. It enforces both endpoints itself rather than
+/// through engine read options, and is driven one entry at a time over any raw iterator.
+pub(super) struct Scan {
     position: Position,
     end: Bound<Vec<u8>>,
     unit_values: bool,
+}
+
+impl Scan {
+    pub(super) fn new(family: CfId, bounds: TraversalBounds<'_>) -> Result<Self, StorageError> {
+        Ok(Self {
+            position: Position::Start(encode_bound(family, bounds.start)?),
+            end: encode_bound(family, bounds.end)?,
+            unit_values: family.descriptor().value == Codec::Unit,
+        })
+    }
+
+    pub(super) fn step<'i, D: DBAccess>(
+        &mut self,
+        iter: &'i mut DBRawIteratorWithThreadMode<'_, D>,
+    ) -> Result<Option<TraversalEntry<'i>>, StorageError> {
+        match std::mem::replace(&mut self.position, Position::Running) {
+            Position::Done => {
+                self.position = Position::Done;
+                return Ok(None);
+            }
+            Position::Running => iter.next(),
+            Position::Start(Bound::Unbounded) => iter.seek_to_first(),
+            Position::Start(Bound::Included(key)) => iter.seek(&key),
+            Position::Start(Bound::Excluded(key)) => {
+                iter.seek(&key);
+                if iter.key() == Some(key.as_slice()) {
+                    iter.next();
+                }
+            }
+        }
+        if !iter.valid() {
+            self.position = Position::Done;
+            iter.status().map_err(io)?;
+            return Ok(None);
+        }
+        if !self.within_end(iter) {
+            self.position = Position::Done;
+            return Ok(None);
+        }
+        let unit_values = self.unit_values;
+        Ok(iter
+            .item()
+            .map(|(key, value)| TraversalEntry::new(key, if unit_values { &[] } else { value })))
+    }
+
+    fn within_end<D: DBAccess>(&self, iter: &DBRawIteratorWithThreadMode<'_, D>) -> bool {
+        iter.key().is_some_and(|key| match &self.end {
+            Bound::Included(end) => key <= end.as_slice(),
+            Bound::Excluded(end) => key < end.as_slice(),
+            Bound::Unbounded => true,
+        })
+    }
+}
+
+/// A forward cursor over one family inside one live transaction. Pending writes of that
+/// transaction are part of what it yields. It borrows the transaction, never leaves the
+/// transaction's thread, and while it is alive the session refuses every write.
+pub(crate) struct RocksBorrowingTraversal<'a> {
+    iter: DBRawIteratorWithThreadMode<'a, NativeTxn<'a>>,
+    scan: Scan,
     _live: LiveRead<'a>,
     _not_send: PhantomData<Rc<()>>,
 }
@@ -136,13 +193,10 @@ impl<'a> RocksBorrowingTraversal<'a> {
         family: CfId,
         bounds: TraversalBounds<'_>,
     ) -> Result<Self, StorageError> {
-        let start = encode_bound(family, bounds.start)?;
-        let end = encode_bound(family, bounds.end)?;
+        let scan = Scan::new(family, bounds)?;
         Ok(Self {
             iter: txn.raw_iterator_cf(handle),
-            position: Position::Start(start),
-            end,
-            unit_values: family.descriptor().value == Codec::Unit,
+            scan,
             _live: live.enter(),
             _not_send: PhantomData,
         })
@@ -154,47 +208,11 @@ impl<'a> RocksBorrowingTraversal<'a> {
     ) -> Result<Option<T>, StorageError> {
         self.next_entry()?.map(decode).transpose()
     }
-
-    fn within_end(&self) -> bool {
-        self.iter.key().is_some_and(|key| match &self.end {
-            Bound::Included(end) => key <= end.as_slice(),
-            Bound::Excluded(end) => key < end.as_slice(),
-            Bound::Unbounded => true,
-        })
-    }
 }
 
 impl BorrowingCursor for RocksBorrowingTraversal<'_> {
     fn next_entry(&mut self) -> Result<Option<TraversalEntry<'_>>, StorageError> {
-        match std::mem::replace(&mut self.position, Position::Running) {
-            Position::Done => {
-                self.position = Position::Done;
-                return Ok(None);
-            }
-            Position::Running => self.iter.next(),
-            Position::Start(Bound::Unbounded) => self.iter.seek_to_first(),
-            Position::Start(Bound::Included(key)) => self.iter.seek(&key),
-            Position::Start(Bound::Excluded(key)) => {
-                self.iter.seek(&key);
-                if self.iter.key() == Some(key.as_slice()) {
-                    self.iter.next();
-                }
-            }
-        }
-        if !self.iter.valid() {
-            self.position = Position::Done;
-            self.iter.status().map_err(io)?;
-            return Ok(None);
-        }
-        if !self.within_end() {
-            self.position = Position::Done;
-            return Ok(None);
-        }
-        let unit_values = self.unit_values;
-        Ok(self
-            .iter
-            .item()
-            .map(|(key, value)| TraversalEntry::new(key, if unit_values { &[] } else { value })))
+        self.scan.step(&mut self.iter)
     }
 }
 
@@ -210,8 +228,8 @@ mod tests {
 
     use super::super::{
         fixtures::{
-            assert_codec, commit_puts, fresh_owner, reopen, samples, write_all_samples, Owned,
-            BATCH_EXTENDED, BATCH_TRAVERSAL, LOCAL_TRAVERSAL,
+            assert_codec, assert_not_impl, commit_puts, fresh_owner, reopen, samples,
+            write_all_samples, Owned, BATCH_EXTENDED, BATCH_TRAVERSAL, LOCAL_TRAVERSAL,
         },
         scratch::ScratchDir,
     };
@@ -899,16 +917,6 @@ mod tests {
 
     #[test]
     fn cursors_are_not_send() {
-        macro_rules! assert_not_impl {
-            ($ty:ty: $bound:path) => {{
-                trait AmbiguousIfImpl<A> {
-                    fn witness() {}
-                }
-                impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
-                impl<T: ?Sized + $bound> AmbiguousIfImpl<u8> for T {}
-                let _ = <$ty as AmbiguousIfImpl<_>>::witness;
-            }};
-        }
         assert_not_impl!(RocksBorrowingTraversal<'static>: Send);
         assert_not_impl!(RocksBorrowingTraversal<'static>: Sync);
         assert_not_impl!(super::super::read::RocksLocalRead<'static>: Send);

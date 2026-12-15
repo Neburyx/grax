@@ -6,10 +6,12 @@ mod batch;
 mod definitions;
 #[cfg(test)]
 mod fixtures;
+mod lease;
 mod lifecycle;
 mod read;
 #[cfg(test)]
 mod scratch;
+mod snapshot;
 mod traversal;
 mod write;
 
@@ -29,12 +31,15 @@ use definitions::{
     column_family_name, create_native, first_missing_family, listed_families, open_native,
     NativeDb, NativeTxn,
 };
+use lease::LeaseRegistry;
 use lifecycle::RocksDatabaseLifecycle;
 
 /// The RocksDB database owner. Its `create` and `open` take the shape of the neutral owner
 /// contract; the cache size is accepted and not applied.
 pub(crate) struct RocksDatabaseOwner {
-    inner: NativeDb,
+    /// Shared so that a snapshot lease and its cursors keep the engine open after the owner is gone.
+    inner: Arc<NativeDb>,
+    leases: Arc<LeaseRegistry>,
 }
 
 impl RocksDatabaseOwner {
@@ -46,7 +51,7 @@ impl RocksDatabaseOwner {
         RocksDatabaseLifecycle::validate_create(target)?;
         let path = target.path();
         let inner = create_native(path).map_err(|error| busy_or_io(path, &error))?;
-        Ok(Self { inner })
+        Ok(Self::from_native(inner))
     }
 
     /// Opens an existing complete store and nothing else: never creates a directory, a store or
@@ -68,14 +73,18 @@ impl RocksDatabaseOwner {
             )));
         }
         let inner = open_native(path).map_err(|error| busy_or_io(path, &error))?;
-        Ok(Self { inner })
+        Ok(Self::from_native(inner))
+    }
+
+    fn from_native(inner: NativeDb) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            leases: Arc::default(),
+        }
     }
 
     fn family_handle(&self, family: CfId) -> Result<Arc<BoundColumnFamily<'_>>, StorageError> {
-        let name = column_family_name(family);
-        self.inner
-            .cf_handle(name)
-            .ok_or_else(|| StorageError::Io(format!("column family {name} is not open")))
+        bound_family(&self.inner, family)
     }
 
     /// One optimistic transaction with a synced commit and no snapshot: the transaction every
@@ -86,6 +95,13 @@ impl RocksDatabaseOwner {
         self.inner
             .transaction_opt(&write_options, &OptimisticTransactionOptions::default())
     }
+}
+
+/// The open handle of `family` on `db`; the one place the "not open" error is spelled.
+fn bound_family(db: &NativeDb, family: CfId) -> Result<Arc<BoundColumnFamily<'_>>, StorageError> {
+    let name = column_family_name(family);
+    db.cf_handle(name)
+        .ok_or_else(|| StorageError::Io(format!("column family {name} is not open")))
 }
 
 /// One native transaction used only to bring a freshly created store into its initial state and
@@ -185,10 +201,9 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::definitions::{
-        column_family_descriptors, create_native, default_family_is_empty, listed_families,
-        open_or_create_native,
+        create_native, default_family_is_empty, listed_families, open_or_create_native,
     };
-    use super::fixtures::{expect_err, raw_rows, resolve};
+    use super::fixtures::{expect_err, owner_without, raw_rows, resolve};
     use super::scratch::{fabricate_store, tree_contents, ScratchDir};
     use super::*;
     use crate::tables;
@@ -253,15 +268,7 @@ mod tests {
     #[test]
     fn initialize_family_fails_for_a_family_the_store_lacks() {
         let dir = ScratchDir::new();
-        fabricate_store(&dir.store(), Some("index_jobs"), None);
-        let descriptors = column_family_descriptors()
-            .into_iter()
-            .filter(|descriptor| descriptor.name() != "index_jobs")
-            .collect::<Vec<_>>();
-        let inner =
-            NativeDb::open_cf_descriptors(&rocksdb::Options::default(), dir.store(), descriptors)
-                .unwrap();
-        let owner = RocksDatabaseOwner { inner };
+        let owner = owner_without(&dir, CfId::IndexJobs);
         let session = RocksInitializationSession::begin(&owner).unwrap();
         assert!(session.initialize_family(CfId::Nodes).is_ok());
         let error = session.initialize_family(CfId::IndexJobs).unwrap_err();

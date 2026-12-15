@@ -1,7 +1,7 @@
 //! Test support for the write path: initialized stores, raw column-family reads, literal family
 //! sets that are deliberately independent of the production dispatch, and one sample row per family.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use grax_core::{LabelId, NodeId, PropKeyId, RelTypeId, Value};
 
@@ -12,6 +12,7 @@ use crate::{
         family::CfId,
         lifecycle::{DatabaseLifecycle, DatabaseTarget},
         owner::InitializationSession,
+        traversal::OwnedTraversal,
         write::WriteSession,
     },
     prop_index::{
@@ -22,9 +23,9 @@ use crate::{
 };
 
 use super::{
-    definitions::{column_family_name, NativeDb},
+    definitions::{column_family_descriptors, column_family_name, NativeDb},
     lifecycle::RocksDatabaseLifecycle,
-    scratch::ScratchDir,
+    scratch::{fabricate_store, ScratchDir},
     RocksDatabaseOwner, RocksInitializationSession,
 };
 
@@ -109,6 +110,73 @@ pub(super) const BATCH_TRAVERSAL: [CfId; 7] = [
     CfId::IndexJobs,
 ];
 
+/// The families a snapshot traversal supports (the other seven fail closed).
+pub(super) const SNAPSHOT_TRAVERSAL: [CfId; 17] = [
+    CfId::Meta,
+    CfId::Nodes,
+    CfId::Edges,
+    CfId::LabelRev,
+    CfId::ReltypeRev,
+    CfId::PropkeyRev,
+    CfId::OutAdj,
+    CfId::InAdj,
+    CfId::OutPair,
+    CfId::LabelIndex,
+    CfId::Degree,
+    CfId::StatReltypeCount,
+    CfId::SelfLoopDegree,
+    CfId::IndexByDefinition,
+    CfId::IndexCatalog,
+    CfId::PropIndex,
+    CfId::IndexJobs,
+];
+
+/// The families a snapshot can count (the other ten fail closed).
+pub(super) const ENTRY_COUNT: [CfId; 14] = [
+    CfId::Nodes,
+    CfId::Edges,
+    CfId::LabelRev,
+    CfId::ReltypeRev,
+    CfId::PropkeyRev,
+    CfId::OutAdj,
+    CfId::InAdj,
+    CfId::OutPair,
+    CfId::LabelIndex,
+    CfId::Degree,
+    CfId::StatLabelCount,
+    CfId::StatReltypeCount,
+    CfId::SelfLoopDegree,
+    CfId::IndexByDefinition,
+];
+
+/// The families whose stored bytes a snapshot reports (the other thirteen fail closed).
+pub(super) const STORED_BYTES: [CfId; 11] = [
+    CfId::Nodes,
+    CfId::Edges,
+    CfId::OutAdj,
+    CfId::InAdj,
+    CfId::OutPair,
+    CfId::LabelIndex,
+    CfId::Degree,
+    CfId::SelfLoopDegree,
+    CfId::StatLabelCount,
+    CfId::StatReltypeCount,
+    CfId::PropIndex,
+];
+
+/// Asserts at compile time that `$ty` does not implement `$bound`.
+macro_rules! assert_not_impl {
+    ($ty:ty: $bound:path) => {{
+        trait AmbiguousIfImpl<A> {
+            fn witness() {}
+        }
+        impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+        impl<T: ?Sized + $bound> AmbiguousIfImpl<u8> for T {}
+        let _ = <$ty as AmbiguousIfImpl<_>>::witness;
+    }};
+}
+pub(super) use assert_not_impl;
+
 pub(super) fn resolve(path: &Path) -> DatabaseTarget {
     RocksDatabaseLifecycle::resolve_target(path).unwrap()
 }
@@ -148,8 +216,49 @@ pub(super) fn fresh_owner(dir: &ScratchDir) -> RocksDatabaseOwner {
     owner
 }
 
+/// An owner over a store fabricated without `family` and opened with that same family subset.
+pub(super) fn owner_without(dir: &ScratchDir, family: CfId) -> RocksDatabaseOwner {
+    let name = column_family_name(family);
+    fabricate_store(&dir.store(), Some(name), None);
+    let descriptors: Vec<_> = column_family_descriptors()
+        .into_iter()
+        .filter(|descriptor| descriptor.name() != name)
+        .collect();
+    let inner =
+        NativeDb::open_cf_descriptors(&rocksdb::Options::default(), dir.store(), descriptors)
+            .unwrap();
+    RocksDatabaseOwner::from_native(inner)
+}
+
 pub(super) fn reopen(dir: &ScratchDir) -> RocksDatabaseOwner {
     RocksDatabaseOwner::open(&resolve(&dir.store()), 0).unwrap()
+}
+
+/// The engine's own count of native snapshots on the owner's database. A cross-check only: it is
+/// not the lease count.
+pub(super) fn native_snapshots(owner: &RocksDatabaseOwner) -> Option<u64> {
+    owner
+        .inner
+        .property_int_value(rocksdb::properties::NUM_SNAPSHOTS.as_c_str())
+        .unwrap()
+}
+
+/// A store holding one row for every family, whose lease releases record the engine's snapshot
+/// count at the moment of release.
+pub(super) fn watched_owner(dir: &ScratchDir) -> RocksDatabaseOwner {
+    let owner = fresh_owner(dir);
+    write_all_samples(&owner);
+    owner.leases.trace.watch(Arc::clone(&owner.inner));
+    owner
+}
+
+/// Every remaining entry of an owned cursor, as owned key and value bytes.
+pub(super) fn collect_owned(cursor: &mut impl OwnedTraversal) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut rows = Vec::new();
+    while let Some(entry) = cursor.next_entry().unwrap() {
+        rows.push((entry.key().to_vec(), entry.value().to_vec()));
+    }
+    rows
 }
 
 pub(super) fn raw_rows(db: &NativeDb, family: CfId) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -195,6 +304,23 @@ impl Owned {
             Self::Utf8(value) => LogicalValue::Utf8(value),
             Self::Unit => LogicalValue::Unit,
             Self::Bytes(value) => LogicalValue::Bytes(value),
+        }
+    }
+
+    /// A well-formed key of the same kind that no sample wrote.
+    pub(super) fn missing(&self) -> Self {
+        match self {
+            Self::U32(value) => Self::U32(value.wrapping_add(1)),
+            Self::U64(value) => Self::U64(value.wrapping_add(1)),
+            Self::Utf8(_) => Self::Utf8("absent"),
+            Self::Unit => Self::Unit,
+            Self::Bytes(value) => {
+                let mut bytes = value.clone();
+                if let Some(last) = bytes.last_mut() {
+                    *last ^= 0xFF;
+                }
+                Self::Bytes(bytes)
+            }
         }
     }
 

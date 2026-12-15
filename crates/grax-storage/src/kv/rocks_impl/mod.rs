@@ -1,16 +1,21 @@
 //! RocksDB implementation of the backend-neutral storage contracts: column-family layout, the
-//! native create and open, directory lifecycle and the initialization session.
+//! native create and open, directory lifecycle, the initialization session, and the write path
+//! (write sessions, mutation batches, local reads, borrowing traversal).
 
+mod batch;
 mod definitions;
+#[cfg(test)]
+mod fixtures;
 mod lifecycle;
+mod read;
 #[cfg(test)]
 mod scratch;
+mod traversal;
+mod write;
 
 use std::{path::Path, sync::Arc};
 
-use rocksdb::{
-    BoundColumnFamily, ErrorKind, OptimisticTransactionOptions, Transaction, WriteOptions,
-};
+use rocksdb::{BoundColumnFamily, ErrorKind, OptimisticTransactionOptions, WriteOptions};
 
 use crate::StorageError;
 
@@ -21,7 +26,8 @@ use super::{
     owner::InitializationSession,
 };
 use definitions::{
-    column_family_name, create_native, first_missing_family, listed_families, open_native, NativeDb,
+    column_family_name, create_native, first_missing_family, listed_families, open_native,
+    NativeDb, NativeTxn,
 };
 use lifecycle::RocksDatabaseLifecycle;
 
@@ -71,6 +77,15 @@ impl RocksDatabaseOwner {
             .cf_handle(name)
             .ok_or_else(|| StorageError::Io(format!("column family {name} is not open")))
     }
+
+    /// One optimistic transaction with a synced commit and no snapshot: the transaction every
+    /// session type starts from.
+    fn native_txn(&self) -> NativeTxn<'_> {
+        let mut write_options = WriteOptions::default();
+        write_options.set_sync(true);
+        self.inner
+            .transaction_opt(&write_options, &OptimisticTransactionOptions::default())
+    }
 }
 
 /// One native transaction used only to bring a freshly created store into its initial state and
@@ -78,17 +93,15 @@ impl RocksDatabaseOwner {
 /// counter, so a value written as `0` stays `0`.
 pub(crate) struct RocksInitializationSession<'db> {
     owner: &'db RocksDatabaseOwner,
-    txn: Transaction<'db, NativeDb>,
+    txn: NativeTxn<'db>,
 }
 
 impl<'db> RocksInitializationSession<'db> {
     pub(crate) fn begin(owner: &'db RocksDatabaseOwner) -> Result<Self, StorageError> {
-        let mut write_options = WriteOptions::default();
-        write_options.set_sync(true);
-        let txn = owner
-            .inner
-            .transaction_opt(&write_options, &OptimisticTransactionOptions::default());
-        Ok(Self { owner, txn })
+        Ok(Self {
+            owner,
+            txn: owner.native_txn(),
+        })
     }
 }
 
@@ -175,32 +188,12 @@ mod tests {
         column_family_descriptors, create_native, default_family_is_empty, listed_families,
         open_or_create_native,
     };
+    use super::fixtures::{expect_err, raw_rows, resolve};
     use super::scratch::{fabricate_store, tree_contents, ScratchDir};
     use super::*;
     use crate::tables;
 
     const HOLDER_STORE_ENV: &str = "GRAX_ROCKS_LOCK_HOLDER_STORE";
-
-    fn resolve(path: &Path) -> DatabaseTarget {
-        RocksDatabaseLifecycle::resolve_target(path).unwrap()
-    }
-
-    fn expect_err<T>(result: Result<T, StorageError>) -> StorageError {
-        match result {
-            Ok(_) => panic!("expected an error"),
-            Err(error) => error,
-        }
-    }
-
-    fn rows(db: &NativeDb, family: CfId) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let handle = db.cf_handle(column_family_name(family)).unwrap();
-        db.iterator_cf(&handle, rocksdb::IteratorMode::Start)
-            .map(|row| {
-                let (key, value) = row.unwrap();
-                (key.to_vec(), value.to_vec())
-            })
-            .collect()
-    }
 
     fn sorted_listing(path: &Path) -> Vec<String> {
         let mut listed = listed_families(path).unwrap();
@@ -226,11 +219,11 @@ mod tests {
         session.commit().unwrap();
 
         assert_eq!(
-            rows(&owner.inner, CfId::Meta),
+            raw_rows(&owner.inner, CfId::Meta),
             vec![(tables::M_COMMIT_SEQ.as_bytes().to_vec(), vec![0u8; 8])]
         );
         for family in CfId::ALL.into_iter().filter(|family| *family != CfId::Meta) {
-            assert!(rows(&owner.inner, family).is_empty(), "{family:?}");
+            assert!(raw_rows(&owner.inner, family).is_empty(), "{family:?}");
         }
         assert!(default_family_is_empty(&owner.inner).unwrap());
         drop(owner);

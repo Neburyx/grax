@@ -5,13 +5,14 @@
 use std::path::Path;
 
 use rocksdb::{
-    ColumnFamilyDescriptor, MultiThreaded, OptimisticTransactionDB, Options,
+    ColumnFamilyDescriptor, MultiThreaded, OptimisticTransactionDB, Options, Transaction,
     DEFAULT_COLUMN_FAMILY_NAME,
 };
 
 use crate::kv::family::CfId;
 
 pub(super) type NativeDb = OptimisticTransactionDB<MultiThreaded>;
+pub(super) type NativeTxn<'a> = Transaction<'a, NativeDb>;
 
 pub(super) const fn column_family_name(id: CfId) -> &'static str {
     id.descriptor().name

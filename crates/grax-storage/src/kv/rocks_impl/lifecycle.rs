@@ -1,0 +1,287 @@
+//! RocksDB database lifecycle: a database is a directory the engine owns. No ownership token or
+//! marker file is involved; destroying proves the directory is a complete store by its own
+//! column-family list and then removes only what the engine recognises as its own.
+
+use std::path::Path;
+
+use crate::kv::lifecycle::{
+    measure_target_physical_bytes, path_traverses_symlink, resolve_portable_target,
+    DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
+};
+use crate::StorageError;
+
+use super::busy_or_io;
+use super::definitions::{destroy_native, is_complete_family_set, listed_families};
+
+pub(crate) struct RocksDatabaseLifecycle;
+
+impl DatabaseLifecycle for RocksDatabaseLifecycle {
+    fn resolve_target(path: &Path) -> Result<DatabaseTarget, StorageError> {
+        resolve_portable_target(path)
+    }
+
+    fn validate_create(target: &DatabaseTarget) -> Result<(), StorageError> {
+        match target {
+            DatabaseTarget::Missing { .. } => Ok(()),
+            _ => Err(StorageError::Io(format!(
+                "database target already exists: {}",
+                target.path().display()
+            ))),
+        }
+    }
+
+    fn validate_open(target: &DatabaseTarget) -> Result<(), StorageError> {
+        match target {
+            DatabaseTarget::ExistingDirectory { .. } => Ok(()),
+            DatabaseTarget::Missing { .. } => Err(StorageError::Io(format!(
+                "database directory does not exist: {}",
+                target.path().display()
+            ))),
+            _ => Err(StorageError::Io(format!(
+                "database target is not a directory: {}",
+                target.path().display()
+            ))),
+        }
+    }
+
+    fn accepts_existing_target_kind(kind: DatabaseTargetKind) -> bool {
+        kind == DatabaseTargetKind::Directory
+    }
+
+    fn validate_copy_source(source: &DatabaseTarget) -> Result<(), StorageError> {
+        Err(copy_unsupported(source.path()))
+    }
+
+    fn create_copy_attempt(
+        destination: &DatabaseTarget,
+    ) -> Result<DatabaseCopyAttempt, StorageError> {
+        Err(copy_unsupported(destination.path()))
+    }
+
+    fn copy_closed(
+        source: &DatabaseTarget,
+        _attempt: &mut DatabaseCopyAttempt,
+    ) -> Result<(), StorageError> {
+        Err(copy_unsupported(source.path()))
+    }
+
+    fn destroy(target: &DatabaseTarget) -> Result<(), StorageError> {
+        if path_traverses_symlink(target.path())? {
+            return Err(StorageError::Io(format!(
+                "refusing to destroy database through symlink {}",
+                target.path().display()
+            )));
+        }
+        match target {
+            DatabaseTarget::Missing { .. } => Ok(()),
+            DatabaseTarget::ExistingDirectory { .. } => destroy_complete_store(target.path()),
+            _ => Err(StorageError::Io(format!(
+                "database target is not a directory: {}",
+                target.path().display()
+            ))),
+        }
+    }
+
+    fn physical_bytes(target: &DatabaseTarget) -> Result<u64, StorageError> {
+        measure_target_physical_bytes(target)
+    }
+}
+
+/// The shared directory-copy attempt cannot be built from outside the lifecycle module, so a
+/// directory database is not copied yet. Refusing creates no destination.
+fn copy_unsupported(path: &Path) -> StorageError {
+    StorageError::Io(format!(
+        "copying a directory database is not supported: {}",
+        path.display()
+    ))
+}
+
+/// Destroys the store at `path` only if its column-family list is exactly the Grax set. The
+/// engine's own destroy takes the store's `LOCK` and removes only files it recognises, and the
+/// directory is then removed without recursion, so a file the engine does not own is never
+/// deleted.
+fn destroy_complete_store(path: &Path) -> Result<(), StorageError> {
+    let listed = listed_families(path).map_err(|error| {
+        StorageError::Io(format!(
+            "refusing to destroy a directory that is not a Grax store: {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !is_complete_family_set(&listed) {
+        return Err(StorageError::Io(format!(
+            "refusing to destroy a directory whose column families are not exactly the Grax set: {}",
+            path.display()
+        )));
+    }
+    destroy_native(path).map_err(|error| busy_or_io(path, &error))?;
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StorageError::Io(format!(
+            "store files were removed but the directory holds files the engine does not own: {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::definitions::open_or_create_native;
+    use super::super::scratch::{fabricate_store, tree_contents, ScratchDir};
+    use super::*;
+    use crate::kv::rocks_impl::RocksDatabaseOwner;
+    use crate::lock::PathLock;
+
+    fn resolve(path: &Path) -> DatabaseTarget {
+        RocksDatabaseLifecycle::resolve_target(path).unwrap()
+    }
+
+    fn expect_err<T>(result: Result<T, StorageError>) -> StorageError {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn existing_kind_acceptance_is_directory_only() {
+        assert!(RocksDatabaseLifecycle::accepts_existing_target_kind(
+            DatabaseTargetKind::Directory
+        ));
+        assert!(!RocksDatabaseLifecycle::accepts_existing_target_kind(
+            DatabaseTargetKind::File
+        ));
+        assert!(!RocksDatabaseLifecycle::accepts_existing_target_kind(
+            DatabaseTargetKind::Other
+        ));
+    }
+
+    #[test]
+    fn resolve_validate_create_and_open_by_kind() {
+        let dir = ScratchDir::new();
+        let file = dir.root().join("file");
+        std::fs::write(&file, b"x").unwrap();
+
+        let missing = resolve(&dir.store());
+        assert_eq!(missing.kind(), None);
+        assert!(RocksDatabaseLifecycle::validate_create(&missing).is_ok());
+        assert!(RocksDatabaseLifecycle::validate_open(&missing).is_err());
+
+        let directory = resolve(dir.root());
+        assert_eq!(directory.kind(), Some(DatabaseTargetKind::Directory));
+        assert!(RocksDatabaseLifecycle::validate_create(&directory).is_err());
+        assert!(RocksDatabaseLifecycle::validate_open(&directory).is_ok());
+
+        let file = resolve(&file);
+        assert_eq!(file.kind(), Some(DatabaseTargetKind::File));
+        assert!(RocksDatabaseLifecycle::validate_create(&file).is_err());
+        assert!(RocksDatabaseLifecycle::validate_open(&file).is_err());
+    }
+
+    #[test]
+    fn destroy_removes_a_complete_store_and_its_directory() {
+        let dir = ScratchDir::new();
+        drop(open_or_create_native(&dir.store()).unwrap());
+        RocksDatabaseLifecycle::destroy(&resolve(&dir.store())).unwrap();
+        assert!(!dir.store().exists());
+        assert!(tree_contents(dir.root()).is_empty());
+    }
+
+    #[test]
+    fn destroy_of_a_missing_target_succeeds() {
+        let dir = ScratchDir::new();
+        RocksDatabaseLifecycle::destroy(&resolve(&dir.store())).unwrap();
+    }
+
+    #[test]
+    fn destroy_refuses_a_file_target() {
+        let dir = ScratchDir::new();
+        let file = dir.root().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(RocksDatabaseLifecycle::destroy(&resolve(&file)).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+    }
+
+    #[test]
+    fn destroy_refuses_what_is_not_a_complete_store() {
+        let dir = ScratchDir::new();
+        let empty = dir.root().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let short = dir.root().join("one-family-missing");
+        fabricate_store(&short, Some("nodes"), None);
+        let extra = dir.root().join("one-extra-family");
+        fabricate_store(&extra, None, Some("extra"));
+
+        let before = tree_contents(dir.root());
+        for path in [&empty, &short, &extra] {
+            let error = expect_err(RocksDatabaseLifecycle::destroy(&resolve(path)));
+            assert!(
+                matches!(&error, StorageError::Io(text) if text.starts_with("refusing to destroy")),
+                "{error:?}"
+            );
+        }
+        assert_eq!(tree_contents(dir.root()), before);
+    }
+
+    #[test]
+    fn destroy_of_a_live_store_is_refused_and_the_store_survives() {
+        let dir = ScratchDir::new();
+        let owner = RocksDatabaseOwner::create(&resolve(&dir.store()), 0).unwrap();
+        let error = expect_err(RocksDatabaseLifecycle::destroy(&resolve(&dir.store())));
+        assert!(
+            matches!(error, StorageError::DatabaseBusy { .. }),
+            "{error:?}"
+        );
+        drop(owner);
+        assert!(RocksDatabaseOwner::open(&resolve(&dir.store()), 0).is_ok());
+    }
+
+    #[test]
+    fn fixture_cleanup_shape_removes_store_then_sandbox() {
+        let sandbox = ScratchDir::new();
+        let store = sandbox.root().join("database.graxdb");
+        drop(RocksDatabaseOwner::create(&resolve(&store), 0).unwrap());
+
+        let target = resolve(&store);
+        let lock = PathLock::acquire(&target).unwrap();
+        RocksDatabaseLifecycle::destroy(&target).unwrap();
+        drop(lock);
+        std::fs::remove_dir(sandbox.root()).unwrap();
+        assert!(!sandbox.root().exists());
+    }
+
+    #[test]
+    fn physical_bytes_sums_the_stores_regular_files() {
+        let dir = ScratchDir::new();
+        drop(open_or_create_native(&dir.store()).unwrap());
+        let expected: u64 = std::fs::read_dir(dir.store())
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap())
+            .inspect(|metadata| assert!(metadata.is_file()))
+            .map(|metadata| metadata.len())
+            .sum();
+        assert!(expected > 0);
+        assert_eq!(
+            RocksDatabaseLifecycle::physical_bytes(&resolve(&dir.store())).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn copy_is_refused_and_creates_nothing() {
+        let dir = ScratchDir::new();
+        drop(open_or_create_native(&dir.store()).unwrap());
+        let destination = dir.root().join("copy");
+        let before = tree_contents(dir.root());
+
+        let source = resolve(&dir.store());
+        assert!(RocksDatabaseLifecycle::validate_copy_source(&source).is_err());
+        let target = resolve(&destination);
+        assert!(RocksDatabaseLifecycle::create_copy_attempt(&target).is_err());
+        let mut attempt = DatabaseCopyAttempt::Directory { ownership: None };
+        assert!(RocksDatabaseLifecycle::copy_closed(&source, &mut attempt).is_err());
+
+        assert!(!destination.exists());
+        assert_eq!(tree_contents(dir.root()), before);
+    }
+}

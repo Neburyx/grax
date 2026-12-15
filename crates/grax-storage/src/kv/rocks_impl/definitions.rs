@@ -1,5 +1,6 @@
-//! Private RocksDB column-family layout. Each family's name is sourced from the neutral [`CfId`]
-//! descriptor, so a persisted column family's name and its `CfId` identity cannot drift apart.
+//! Private RocksDB column-family layout and the native create, open, list and destroy primitives.
+//! Each family's name is sourced from the neutral [`CfId`] descriptor, so a persisted column
+//! family's name and its `CfId` identity cannot drift apart.
 
 use std::path::Path;
 
@@ -16,17 +17,59 @@ pub(super) const fn column_family_name(id: CfId) -> &'static str {
     id.descriptor().name
 }
 
-/// `default` first, then the 24 families in `CfId::ALL` order. The engine requires `default` to be
-/// opened on every open; Grax never writes it.
+/// `default` first, then the 24 families in `CfId::ALL` order.
+pub(super) fn family_names() -> impl Iterator<Item = &'static str> {
+    std::iter::once(DEFAULT_COLUMN_FAMILY_NAME).chain(CfId::ALL.map(column_family_name))
+}
+
+/// The engine requires `default` to be opened on every open; Grax never writes it.
 pub(super) fn column_family_descriptors() -> Vec<ColumnFamilyDescriptor> {
-    std::iter::once(DEFAULT_COLUMN_FAMILY_NAME)
-        .chain(CfId::ALL.map(column_family_name))
+    family_names()
         .map(|name| ColumnFamilyDescriptor::new(name, Options::default()))
         .collect()
 }
 
-/// Creating open: missing families are created. It must not become the production open, where a
-/// missing family has to fail rather than be repaired.
+/// The first expected family absent from `listed`, in inventory order.
+pub(super) fn first_missing_family(listed: &[String]) -> Option<&'static str> {
+    family_names().find(|name| !listed.iter().any(|found| found == name))
+}
+
+/// Whether `listed` is exactly the expected set: nothing missing and nothing extra.
+pub(super) fn is_complete_family_set(listed: &[String]) -> bool {
+    first_missing_family(listed).is_none() && listed.len() == family_names().count()
+}
+
+/// The families recorded in the store's manifest. Reads metadata only and creates nothing.
+pub(super) fn listed_families(path: &Path) -> Result<Vec<String>, rocksdb::Error> {
+    NativeDb::list_cf(&Options::default(), path)
+}
+
+/// Creating open for a path that must not hold a store: the engine itself refuses an existing one.
+pub(super) fn create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
+    let mut options = Options::default();
+    options.create_if_missing(true);
+    options.create_missing_column_families(true);
+    options.set_error_if_exists(true);
+    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
+}
+
+/// Strict open: neither the store nor a family may be created. The caller rejects a missing
+/// directory first, because the binding creates the directory itself before the engine looks.
+pub(super) fn open_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
+    let mut options = Options::default();
+    options.create_if_missing(false);
+    options.create_missing_column_families(false);
+    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
+}
+
+/// Removes the files the engine itself recognises as its own; refuses a store that is open
+/// anywhere because it takes the engine's `LOCK`.
+pub(super) fn destroy_native(path: &Path) -> Result<(), rocksdb::Error> {
+    NativeDb::destroy(&Options::default(), path)
+}
+
+/// Creating open that also accepts an existing store. Fabricates stores in tests.
+#[cfg(test)]
 pub(super) fn open_or_create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
     let mut options = Options::default();
     options.create_if_missing(true);
@@ -47,9 +90,8 @@ pub(super) fn default_family_is_empty(db: &NativeDb) -> Result<bool, rocksdb::Er
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeSet, HashMap};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
+    use super::super::scratch::ScratchDir;
     use super::*;
 
     const EXPECTED_NAMES: [&str; 24] = [
@@ -78,33 +120,6 @@ mod tests {
         "stat_index_distinct_count",
         "index_jobs",
     ];
-
-    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
-
-    /// A unique directory removed on drop, so a failing test leaves nothing behind.
-    struct ScratchDir(PathBuf);
-
-    impl ScratchDir {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "grax-rocks-layout-{}-{}",
-                std::process::id(),
-                NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-
-        fn store(&self) -> PathBuf {
-            self.0.join("store")
-        }
-    }
-
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn expected_with_default() -> BTreeSet<String> {
         EXPECTED_NAMES
@@ -217,5 +232,19 @@ mod tests {
             listed(&dir.store()).into_iter().collect::<BTreeSet<_>>(),
             expected_with_default()
         );
+    }
+
+    #[test]
+    fn family_set_checks_report_missing_and_extra_families() {
+        let mut listed: Vec<String> = family_names().map(str::to_owned).collect();
+        assert_eq!(first_missing_family(&listed), None);
+        assert!(is_complete_family_set(&listed));
+        listed.push("extra".to_owned());
+        assert_eq!(first_missing_family(&listed), None);
+        assert!(!is_complete_family_set(&listed));
+        listed.retain(|name| name != "extra" && name != "edges");
+        assert_eq!(first_missing_family(&listed), Some("edges"));
+        assert!(!is_complete_family_set(&listed));
+        assert_eq!(first_missing_family(&[]), Some(DEFAULT_COLUMN_FAMILY_NAME));
     }
 }

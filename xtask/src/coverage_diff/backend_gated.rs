@@ -398,6 +398,9 @@ mod tests {
                     "crates/k/src/kv/adapter/lease.rs".to_owned(),
                     LEAF.to_owned(),
                 ),
+                ("crates/k/src/elsewhere.rs".to_owned(), LEAF.to_owned()),
+                ("crates/k/src/kv/other.rs".to_owned(), LEAF.to_owned()),
+                ("crates/k2/src/lease.rs".to_owned(), LEAF.to_owned()),
             ]
         };
         let proven = |sibling: &str| {
@@ -548,34 +551,42 @@ mod tests {
             assert_eq!(with(&extra), (false, false), "{name}");
         }
 
-        for (name, extra) in [
+        type Files<'a> = &'a [(&'a str, &'a str)];
+        let unrelated: [(&str, Files<'_>); 4] = [
             (
                 "an unrelated resolvable path",
-                [(
-                    "crates/cli/src/main.rs",
-                    "#[path = \"worker.rs\"]\nmod worker;",
-                )],
+                &[
+                    (
+                        "crates/cli/src/main.rs",
+                        "#[path = \"worker.rs\"]\nmod worker;",
+                    ),
+                    ("crates/cli/src/worker.rs", LEAF),
+                ],
             ),
             (
                 "an unrelated manifest target",
-                [(
-                    "crates/cli/Cargo.toml",
-                    "[[bin]]\nname = \"cli\"\npath = \"src/main.rs\"\n",
-                )],
+                &[
+                    (
+                        "crates/cli/Cargo.toml",
+                        "[[bin]]\nname = \"cli\"\npath = \"src/main.rs\"\n",
+                    ),
+                    ("crates/cli/src/main.rs", LEAF),
+                ],
             ),
             (
                 "a file of the same package outside the module",
-                [("crates/k/tests/it.rs", "include!(\"../src/lib.rs\");")],
+                &[("crates/k/tests/it.rs", "include!(\"../src/lib.rs\");")],
             ),
             (
                 "the generated include",
-                [(
+                &[(
                     "crates/server/src/grpc.rs",
                     "mod pb { include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\")); }",
                 )],
             ),
-        ] {
-            assert_eq!(with(&extra), (true, true), "{name}");
+        ];
+        for (name, extra) in unrelated {
+            assert_eq!(with(extra), (true, true), "{name}");
         }
     }
 
@@ -593,6 +604,8 @@ mod tests {
                 "crates/other/src/lib.rs",
                 "#[path = \"moved.rs\"] mod moved;\ninclude!(\"x.rs\");",
             ),
+            ("crates/other/src/moved.rs", LEAF),
+            ("crates/other/src/x.rs", LEAF),
         ];
         assert!(gated(&tree, "crates/k/src/kv/adapter.rs"));
         assert_eq!(gate, "#[cfg(feature = \"backend-rocksdb\")]");

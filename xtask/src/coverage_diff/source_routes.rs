@@ -8,7 +8,7 @@
 //! Sources are lexed, not parsed as items, so comments and string contents are not code and line
 //! layout does not matter.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use proc_macro2::{Delimiter, Literal, TokenStream, TokenTree};
 
@@ -30,35 +30,128 @@ pub enum Route {
     Unresolved(String),
 }
 
-/// The listed files of the workspace and every route found in them.
+/// The listed files of the workspace and every route found in them and in the files they lead to.
 #[derive(Debug)]
 pub struct Workspace {
     pub files: BTreeSet<RepoPath>,
     pub routes: Vec<Route>,
 }
 
-/// Lists, reads and scans every `.rs` file and `Cargo.toml` under [`WORKSPACE_ROOTS`]. Any listing
-/// or read failure is an error: nothing is then proven.
+/// What one scanned file names.
+#[derive(Debug, Default)]
+struct Found {
+    routes: Vec<Route>,
+    /// The resolved targets of its `include!` invocations.
+    included: Vec<RepoPath>,
+    /// Whether it holds a `path` attribute, in any form.
+    path_attribute: bool,
+}
+
+/// Hops from a listed file that are followed before the scan gives up, the files followed that
+/// were not listed, and the largest such file read. Each overflow is an unresolved route.
+const MAX_HOPS: usize = 32;
+const MAX_FOLLOWED: usize = 2048;
+const MAX_FOLLOWED_BYTES: usize = 8 << 20;
+
+/// Lists, reads and scans every `.rs` file and `Cargo.toml` under [`WORKSPACE_ROOTS`], then follows
+/// every resolved route to the file it names, whatever its suffix, and scans that too. A resolved
+/// route to a file that is not committed is unresolved. Any listing or read failure is an error:
+/// nothing is then proven.
 pub fn scan_workspace(read: Read<'_>, list: List<'_>) -> Result<Workspace, String> {
     let mut files = BTreeSet::new();
     for root in WORKSPACE_ROOTS {
         files.extend(list(root)?);
     }
-    let mut routes = Vec::new();
+    let mut closure = Closure::default();
+    let mut listed = Vec::new();
     for file in &files {
         let is_source = file.as_str().ends_with(".rs");
         let is_manifest = file.as_str().rsplit('/').next() == Some("Cargo.toml");
-        if !is_source && !is_manifest {
-            continue;
-        }
-        let text = read(file)?.ok_or_else(|| format!("`{file}` was listed but is absent"))?;
-        if is_source {
-            scan_source(file, &text, &mut routes);
-        } else {
-            scan_manifest(file, &text, &mut routes);
+        if is_source || is_manifest {
+            closure.scanned.insert(file.clone());
+            listed.push((file.clone(), is_manifest));
         }
     }
-    Ok(Workspace { files, routes })
+    for (file, is_manifest) in listed {
+        let text = read(&file)?.ok_or_else(|| format!("`{file}` was listed but is absent"))?;
+        let mut found = Found::default();
+        if is_manifest {
+            scan_manifest(&file, &text, &mut found);
+        } else {
+            scan_source(&file, &text, &mut found);
+        }
+        closure.absorb(&file, found, 0);
+    }
+    let mut followed = 0;
+    while let Some((file, hops)) = closure.pending.pop_front() {
+        followed += 1;
+        if followed > MAX_FOLLOWED {
+            closure.routes.push(Route::Unresolved(format!(
+                "more than {MAX_FOLLOWED} files are reached only through routes"
+            )));
+            break;
+        }
+        match read(&file)? {
+            None => closure.routes.push(Route::Unresolved(format!(
+                "a route names {file}, which is not a committed file"
+            ))),
+            Some(text) if text.len() > MAX_FOLLOWED_BYTES => {
+                closure.routes.push(Route::Unresolved(format!(
+                    "{file} is reached by a route and is larger than {MAX_FOLLOWED_BYTES} bytes"
+                )));
+            }
+            Some(text) => {
+                let mut found = Found::default();
+                scan_source(&file, &text, &mut found);
+                closure.absorb(&file, found, hops);
+            }
+        }
+    }
+    // A `#[path]` in code that `include!` pulls into another file resolves against that file's
+    // directory, which cannot be known from the included file alone.
+    for file in closure.included.intersection(&closure.with_path_attribute) {
+        closure.routes.push(Route::Unresolved(format!(
+            "{file} is included by `include!` and holds a `path` attribute"
+        )));
+    }
+    Ok(Workspace {
+        files,
+        routes: closure.routes,
+    })
+}
+
+/// The scan's working state: every route so far, the files already scanned or queued, and the
+/// queue of files reached only through a route, with their distance from a listed file.
+#[derive(Default)]
+struct Closure {
+    routes: Vec<Route>,
+    scanned: BTreeSet<RepoPath>,
+    pending: VecDeque<(RepoPath, usize)>,
+    included: BTreeSet<RepoPath>,
+    with_path_attribute: BTreeSet<RepoPath>,
+}
+
+impl Closure {
+    fn absorb(&mut self, file: &RepoPath, found: Found, hops: usize) {
+        self.included.extend(found.included);
+        if found.path_attribute {
+            self.with_path_attribute.insert(file.clone());
+        }
+        for route in found.routes {
+            if let Route::Resolved(target) = &route {
+                if self.scanned.insert(target.clone()) {
+                    if hops + 1 > MAX_HOPS {
+                        self.routes.push(Route::Unresolved(format!(
+                            "{file}: route to {target} is more than {MAX_HOPS} hops from a listed file"
+                        )));
+                    } else {
+                        self.pending.push_back((target.clone(), hops + 1));
+                    }
+                }
+            }
+            self.routes.push(route);
+        }
+    }
 }
 
 /// The module file's subtree: the file itself and, for `mod.rs`, `lib.rs` or `main.rs`, its
@@ -75,12 +168,16 @@ fn subtree_of(module: &RepoPath) -> (&str, String) {
 
 /// Whether some route could compile the module's file or any file below it: any unresolved route,
 /// or a resolved one that is the module's file or lies in its directory subtree.
+/// Names are compared lowercased, so a differently cased spelling of the same file, as on a
+/// case-insensitive worktree, is a hit too.
 pub fn reaches(routes: &[Route], module: &RepoPath) -> bool {
     let (file, prefix) = subtree_of(module);
+    let (file, prefix) = (file.to_lowercase(), prefix.to_lowercase());
     routes.iter().any(|route| match route {
         Route::Unresolved(_) => true,
         Route::Resolved(target) => {
-            target.as_str() == file || target.as_str().starts_with(prefix.as_str())
+            let target = target.as_str().to_lowercase();
+            target == file || target.starts_with(&prefix)
         }
     })
 }
@@ -135,17 +232,17 @@ fn unraw(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
 
-fn scan_source(file: &RepoPath, text: &str, out: &mut Vec<Route>) {
+fn scan_source(file: &RepoPath, text: &str, out: &mut Found) {
     match text.parse::<TokenStream>() {
         Ok(stream) => walk(stream, 0, file, out),
-        Err(error) => out.push(Route::Unresolved(format!(
+        Err(error) => out.routes.push(Route::Unresolved(format!(
             "{file}: cannot be lexed: {error}"
         ))),
     }
 }
 
 /// `depth` counts the enclosing delimiter groups: zero is the file's own item list.
-fn walk(stream: TokenStream, depth: usize, file: &RepoPath, out: &mut Vec<Route>) {
+fn walk(stream: TokenStream, depth: usize, file: &RepoPath, out: &mut Found) {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     let mut at = 0;
     while at < trees.len() {
@@ -159,7 +256,7 @@ fn walk(stream: TokenStream, depth: usize, file: &RepoPath, out: &mut Vec<Route>
                         at += 3;
                         continue;
                     }
-                    _ => out.push(Route::Unresolved(format!(
+                    _ => out.routes.push(Route::Unresolved(format!(
                         "{file}: `include` is named without being invoked (an import or an alias)"
                     ))),
                 }
@@ -187,21 +284,20 @@ fn walk(stream: TokenStream, depth: usize, file: &RepoPath, out: &mut Vec<Route>
 /// The arguments of an `include!`: one plain literal, or the generated-file form
 /// `concat!(env!("OUT_DIR"), "<literal>", ..)`, which names a file a build script writes under the
 /// build output directory and no committed source.
-fn include_arguments(file: &RepoPath, arguments: TokenStream, out: &mut Vec<Route>) {
+fn include_arguments(file: &RepoPath, arguments: TokenStream, out: &mut Found) {
     let trees: Vec<TokenTree> = arguments.into_iter().collect();
     if let [TokenTree::Literal(literal)] = trees.as_slice() {
-        out.push(resolve(
-            file,
-            directory_of(file),
-            literal,
-            "`include!` argument",
-        ));
+        let route = resolve(file, directory_of(file), literal, "`include!` argument");
+        if let Route::Resolved(target) = &route {
+            out.included.push(target.clone());
+        }
+        out.routes.push(route);
         return;
     }
     if is_generated_include(&trees) {
         return;
     }
-    out.push(Route::Unresolved(format!(
+    out.routes.push(Route::Unresolved(format!(
         "{file}: `include!` argument is not a plain string literal"
     )));
 }
@@ -225,23 +321,42 @@ fn is_generated_include(trees: &[TokenTree]) -> bool {
     if !is_punct(Some(comma), ',') || tail.is_empty() {
         return false;
     }
-    tail.iter().enumerate().all(|(at, tree)| match tree {
-        TokenTree::Literal(literal) => at % 2 == 0 && stays_in_output_directory(literal),
-        TokenTree::Punct(punct) => at % 2 == 1 && punct.as_char() == ',',
-        _ => false,
-    })
+    let mut suffix = String::new();
+    for (at, tree) in tail.iter().enumerate() {
+        match tree {
+            TokenTree::Literal(literal) if at % 2 == 0 => match string_body(literal) {
+                Some(body) => suffix.push_str(&body),
+                None => return false,
+            },
+            TokenTree::Punct(punct) if at % 2 == 1 && punct.as_char() == ',' => {}
+            _ => return false,
+        }
+    }
+    stays_in_output_directory(&suffix)
 }
 
-/// A plain string literal that is appended to the build output directory and cannot climb out of it.
-fn stays_in_output_directory(literal: &Literal) -> bool {
+/// The text of a plain string literal: no escape and no raw form.
+fn string_body(literal: &Literal) -> Option<String> {
     let text = literal.to_string();
-    text.strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .is_some_and(|inner| !inner.contains('\\') && inner.split('/').all(|part| part != ".."))
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.contains('\\')).then(|| inner.to_owned())
+}
+
+/// What follows `env!("OUT_DIR")` once the literals are joined: it must begin with a separator, so
+/// it names something inside the directory, and carry no drive prefix, backslash or parent
+/// traversal anywhere in the joined text, and end in a file name.
+fn stays_in_output_directory(suffix: &str) -> bool {
+    suffix.starts_with('/')
+        && !suffix.contains([':', '\\'])
+        && suffix.split('/').all(|part| part != "..")
+        && suffix
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| !name.is_empty() && name != ".")
 }
 
 /// The inside of one `#[..]`: a `path`, or a `cfg_attr` that may carry one.
-fn attribute(file: &RepoPath, body: TokenStream, depth: usize, out: &mut Vec<Route>) {
+fn attribute(file: &RepoPath, body: TokenStream, depth: usize, out: &mut Found) {
     let trees: Vec<TokenTree> = body.into_iter().collect();
     if is_ident(trees.first(), "path") {
         path_attributes(file, &trees, depth, out);
@@ -252,17 +367,19 @@ fn attribute(file: &RepoPath, body: TokenStream, depth: usize, out: &mut Vec<Rou
 
 /// Every `path` among `trees`, at any depth of nesting: `path = "literal"` outside an inline module
 /// resolves against the file's directory, and every other form is unresolved.
-fn path_attributes(file: &RepoPath, trees: &[TokenTree], depth: usize, out: &mut Vec<Route>) {
+fn path_attributes(file: &RepoPath, trees: &[TokenTree], depth: usize, out: &mut Found) {
     for (at, tree) in trees.iter().enumerate() {
         match tree {
             TokenTree::Ident(name) if unraw(&name.to_string()) == "path" => {
+                out.path_attribute = true;
                 match (trees.get(at + 1), trees.get(at + 2)) {
                     (Some(TokenTree::Punct(equals)), Some(TokenTree::Literal(literal)))
                         if equals.as_char() == '=' && depth == 0 =>
                     {
-                        out.push(resolve(file, directory_of(file), literal, "`#[path]`"));
+                        out.routes
+                            .push(resolve(file, directory_of(file), literal, "`#[path]`"));
                     }
-                    _ => out.push(Route::Unresolved(format!(
+                    _ => out.routes.push(Route::Unresolved(format!(
                         "{file}: `path` attribute is not `= \"literal\"` at the top of the file"
                     ))),
                 }
@@ -276,72 +393,297 @@ fn path_attributes(file: &RepoPath, trees: &[TokenTree], depth: usize, out: &mut
     }
 }
 
-/// `text` up to a `#` that is outside a double-quoted string.
-fn without_comment(text: &str) -> &str {
-    let mut quoted = false;
-    for (at, character) in text.char_indices() {
-        match character {
-            '"' => quoted = !quoted,
-            '#' if !quoted => return &text[..at],
-            _ => {}
-        }
-    }
-    text
+/// Manifest keys that name no source file, in a target table and in `[package]`.
+const TARGET_KEYS: [&str; 14] = [
+    "name",
+    "test",
+    "doctest",
+    "bench",
+    "doc",
+    "harness",
+    "edition",
+    "crate-type",
+    "crate_type",
+    "required-features",
+    "proc-macro",
+    "proc_macro",
+    "plugin",
+    "doc-scrape-examples",
+];
+const PACKAGE_KEYS: [&str; 26] = [
+    "name",
+    "version",
+    "edition",
+    "rust-version",
+    "description",
+    "license",
+    "license-file",
+    "authors",
+    "repository",
+    "homepage",
+    "documentation",
+    "readme",
+    "keywords",
+    "categories",
+    "publish",
+    "autolib",
+    "autobins",
+    "autoexamples",
+    "autotests",
+    "autobenches",
+    "default-run",
+    "resolver",
+    "links",
+    "exclude",
+    "include",
+    "metadata",
+];
+const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Table {
+    /// `[lib]` and the target arrays: a `path` key names a source file.
+    Target,
+    /// `[package]`: a `build` key names a source file.
+    Package,
+    /// A table whose keys cannot name a source file.
+    Skipped,
 }
 
-/// The target paths a manifest names: `path` in `[lib]`, `[[bin]]`, `[[test]]`, `[[bench]]` and
-/// `[[example]]`, and `build` in `[package]`, each as a plain literal on one line. A `path` key
-/// anywhere else outside a dependency table, or in any other form, is unresolved. Dependency
-/// tables name package directories, which are scanned like any other, so they are skipped.
-fn scan_manifest(file: &RepoPath, text: &str, out: &mut Vec<Route>) {
+/// `raw` without its comment, with `depth` moved by the brackets and braces outside strings. An
+/// unterminated string or a bracket closed before it opened is an error.
+fn code_of(raw: &str, depth: &mut i32) -> Result<String, ()> {
+    let mut code = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in raw.chars() {
+        match quote {
+            Some(open) => {
+                code.push(character);
+                if escaped {
+                    escaped = false;
+                } else if open == '"' && character == '\\' {
+                    escaped = true;
+                } else if character == open {
+                    quote = None;
+                }
+            }
+            None => match character {
+                '"' | '\'' => {
+                    quote = Some(character);
+                    code.push(character);
+                }
+                '#' => break,
+                '[' | '{' => {
+                    *depth += 1;
+                    code.push(character);
+                }
+                ']' | '}' => {
+                    *depth -= 1;
+                    if *depth < 0 {
+                        return Err(());
+                    }
+                    code.push(character);
+                }
+                _ => code.push(character),
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err(());
+    }
+    Ok(code)
+}
+
+fn is_bare(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// The dotted segments of a table header: bare names, or a name in matching quotes with no escape.
+/// Each is returned with whether it was quoted.
+fn header_segments(inner: &str) -> Option<Vec<(String, bool)>> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for character in inner.chars() {
+        match quote {
+            Some(open) => {
+                current.push(character);
+                if character == open {
+                    quote = None;
+                }
+            }
+            None if character == '"' || character == '\'' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            None if character == '.' => segments.push(std::mem::take(&mut current)),
+            None => current.push(character),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    segments.push(current);
+    segments
+        .into_iter()
+        .map(|segment| {
+            let segment = segment.trim();
+            if is_bare(segment) {
+                return Some((segment.to_owned(), false));
+            }
+            let open = segment.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let body = segment.strip_prefix(open)?.strip_suffix(open)?;
+            (!body.is_empty() && !body.contains([open, '\\'])).then(|| (body.to_owned(), true))
+        })
+        .collect()
+}
+
+fn is_dependency_table(names: &[&str]) -> bool {
+    match names {
+        ["workspace", "dependencies"] | ["workspace", "dependencies", _] => true,
+        [table] | [table, _] => DEPENDENCY_TABLES.contains(table),
+        _ => false,
+    }
+}
+
+/// The kind of table a header line opens; `None` when it is not understood exactly.
+fn classify_header(line: &str) -> Option<Table> {
+    let (inner, array) = match line.strip_prefix("[[") {
+        Some(rest) => (rest.strip_suffix("]]")?, true),
+        None => (line.strip_prefix('[')?.strip_suffix(']')?, false),
+    };
+    let segments = header_segments(inner)?;
+    let names: Vec<&str> = segments.iter().map(|(name, _)| name.as_str()).collect();
+    if segments.iter().any(|(_, quoted)| *quoted) {
+        let only_the_target_name_is_quoted = segments
+            .iter()
+            .enumerate()
+            .all(|(at, (_, quoted))| !quoted || at == 1)
+            && names.len() >= 3
+            && names[0] == "target";
+        return (!array && only_the_target_name_is_quoted && is_dependency_table(&names[2..]))
+            .then_some(Table::Skipped);
+    }
+    match (array, names.as_slice()) {
+        (false, ["package"]) => Some(Table::Package),
+        (false, ["lib"]) => Some(Table::Target),
+        (true, ["bin" | "test" | "bench" | "example"]) => Some(Table::Target),
+        (false, names) if is_dependency_table(names) => Some(Table::Skipped),
+        (
+            false,
+            ["features"]
+            | ["workspace"]
+            | ["badges"]
+            | ["workspace", "package"]
+            | ["profile", _]
+            | ["patch", _]
+            | ["lints", ..]
+            | ["workspace", "lints", ..]
+            | ["workspace", "metadata", ..]
+            | ["package", "metadata", ..],
+        ) => Some(Table::Skipped),
+        _ => None,
+    }
+}
+
+/// The inside of a single-line `"double-quoted literal"` value that is a plain relative path.
+fn quoted_path(value: &str) -> Option<&str> {
+    let inner = value.strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.is_empty() && !inner.contains(['"', '\\', ':']) && !inner.starts_with('/'))
+        .then_some(inner)
+}
+
+/// The target paths a manifest names: a bare `path` key in `[lib]`, `[[bin]]`, `[[test]]`,
+/// `[[bench]]` and `[[example]]`, and a bare `build` key in `[package]`, each with a single-line
+/// double-quoted literal. The manifest is not parsed as TOML, so anything not read exactly this way
+/// is unresolved: a quoted or dotted key, an inline table, a single-quoted, escaped or multi-line
+/// value, an unknown key or table header, a key before the first header, a triple-quoted string, an
+/// unterminated string or an unbalanced bracket. Dependency tables name package directories, which
+/// are scanned like any other, so their keys are skipped.
+fn scan_manifest(file: &RepoPath, text: &str, out: &mut Found) {
     let directory = directory_of(file);
-    let mut section = String::new();
+    let fail = |out: &mut Found, why: String| {
+        out.routes.push(Route::Unresolved(format!("{file}: {why}")));
+    };
+    if text.contains("\"\"\"") || text.contains("'''") {
+        fail(out, "a multi-line string is not read".to_owned());
+        return;
+    }
+    let mut table = None;
+    let mut depth = 0;
     for raw in text.lines() {
-        let line = without_comment(raw).trim();
-        if line.is_empty() {
+        let continuation = depth > 0;
+        let Ok(code) = code_of(raw, &mut depth) else {
+            fail(out, format!("cannot be read: `{}`", raw.trim()));
+            return;
+        };
+        let line = code.trim();
+        if continuation || line.is_empty() {
             continue;
         }
         if line.starts_with('[') {
-            section = line.split_whitespace().collect();
-            continue;
-        }
-        if section.contains("dependencies") {
+            table = classify_header(line);
+            if table.is_none() || depth != 0 {
+                fail(out, format!("table header `{line}` is not understood"));
+                table = Some(Table::Skipped);
+                depth = 0;
+            }
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            continue;
+            fail(out, format!("`{line}` is not a `key = value` line"));
+            return;
         };
         let (key, value) = (key.trim(), value.trim());
-        let target = matches!(
-            section.as_str(),
-            "[lib]" | "[[bin]]" | "[[test]]" | "[[bench]]" | "[[example]]"
-        );
-        let names_path = key
-            .split('.')
-            .any(|part| part.trim().trim_matches('"') == "path");
-        let names_build = section == "[package]" && key == "build";
-        if !names_path && !names_build {
-            continue;
-        }
-        let literal = value
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .filter(|inner| !inner.is_empty() && !inner.contains(['\\', ':', '"']))
-            .filter(|inner| !inner.starts_with('/'));
-        let wanted = (target && key == "path") || names_build;
-        match (wanted, literal) {
-            (true, Some(inner)) => match join(directory, inner) {
-                Some(target) => out.push(Route::Resolved(target)),
-                None => out.push(Route::Unresolved(format!(
-                    "{file}: `{key}` {value} leaves the repository"
-                ))),
+        let single_line = depth == 0;
+        let first = key.split('.').next().unwrap_or("").trim();
+        let dotted_bare = key.split('.').all(|part| is_bare(part.trim()));
+        match table {
+            None => fail(out, format!("`{key}` comes before the first table header")),
+            Some(Table::Skipped) => {}
+            Some(Table::Target) if key == "path" => {
+                match quoted_path(value).filter(|_| single_line) {
+                    Some(inner) => resolved_target(out, file, directory, inner),
+                    None => fail(
+                        out,
+                        format!("`path = {value}` is not a double-quoted literal"),
+                    ),
+                }
+            }
+            Some(Table::Package) if key == "build" => match value {
+                "false" | "true" => {}
+                _ => match quoted_path(value).filter(|_| single_line) {
+                    Some(inner) => resolved_target(out, file, directory, inner),
+                    None => fail(
+                        out,
+                        format!("`build = {value}` is not a double-quoted literal"),
+                    ),
+                },
             },
-            (true, None) if names_build && matches!(value, "false" | "true") => {}
-            _ => out.push(Route::Unresolved(format!(
-                "{file}: `{key} = {value}` is not a plain target path"
-            ))),
+            Some(Table::Target) if dotted_bare && is_exact(first, key, &TARGET_KEYS) => {}
+            Some(Table::Package) if dotted_bare && PACKAGE_KEYS.contains(&first) => {}
+            Some(_) => fail(out, format!("key `{key}` is not understood")),
         }
     }
+    if depth != 0 {
+        fail(out, "an array or table is still open at the end".to_owned());
+    }
+}
+
+/// `key` is one of `names`, with no dotted tail.
+fn is_exact(first: &str, key: &str, names: &[&str]) -> bool {
+    first == key && names.contains(&key)
+}
+
+fn resolved_target(out: &mut Found, file: &RepoPath, directory: &str, inner: &str) {
+    out.routes.push(match join(directory, inner) {
+        Some(target) => Route::Resolved(target),
+        None => Route::Unresolved(format!("{file}: `{inner}` leaves the repository")),
+    });
 }
 
 #[cfg(test)]
@@ -354,9 +696,9 @@ mod tests {
     }
 
     fn routes_of(file: &str, text: &str) -> Vec<Route> {
-        let mut out = Vec::new();
+        let mut out = Found::default();
         scan_source(&path(file), text, &mut out);
-        out
+        out.routes
     }
 
     fn resolved(target: &str) -> Route {
@@ -411,6 +753,16 @@ mod tests {
             "include!(concat!(env!(\"OUT_DIR\"), env!(\"X\")));",
             "include!(concat!(env!(\"OUT_DIR\")));",
             "include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\" \"/b.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/.\", \"./witness.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/..\", \"/witness.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/../witness.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/a/../witness.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"generated.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"gen\", \"/erated.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/.\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/C:/x.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"\\\\x.rs\"));",
             "include!(NAME);",
             "include!(r#\"a.rs\"#);",
             "include!(\"/abs/a.rs\");",
@@ -467,9 +819,9 @@ mod tests {
     fn manifest_targets_resolve_against_the_manifest_directory() {
         let manifest = path("crates/k/Cargo.toml");
         let scan = |text: &str| {
-            let mut out = Vec::new();
+            let mut out = Found::default();
             scan_manifest(&manifest, text, &mut out);
-            out
+            out.routes
         };
         assert_eq!(
             scan(
@@ -491,7 +843,7 @@ mod tests {
             scan(
                 "[package]\nbuild = false\n[dependencies]\nx = { path = \"../x\" }\n\
                  [dependencies.y]\npath = \"../y\"\n[dev-dependencies]\nz = { path = \"../z\" }\n\
-                 [workspace.dependencies]\nw = { path = \"crates/w\" }\n[features]\nf = []\n"
+                 [workspace.dependencies]\nw = { path = \"crates/w\" }\n[features]\nf = []\npath = \"src/x.rs\"\n"
             ),
             []
         );
@@ -503,12 +855,91 @@ mod tests {
             "[[test]]\npath = 'src/t.rs'\n",
             "[package]\nbuild = NAME\n",
             "[package]\nbuild = [\"a.rs\"]\n",
-            "[features]\npath = \"src/x.rs\"\n",
             "lib.path = \"src/x.rs\"\n",
             "[package]\nlib.path = \"src/x.rs\"\n",
             "[target.'cfg(unix)'.lib]\npath = \"src/x.rs\"\n",
+            // Key and header syntax the scan does not read exactly.
+            "[[test]]\n'path' = \"src/t.rs\"\n",
+            "[[test]]\n\"path\" = \"src/t.rs\"\n",
+            "[[test]]\npath = \"src/t.rs\" \"x\"\n",
+            "[[test]]\npath = \"src\\\\t.rs\"\n",
+            "[[test]]\npath = [\n  \"src/t.rs\",\n]\n",
+            "[[test]]\npath\n = \"src/t.rs\"\n",
+            "[package]\n\"build\" = \"b.rs\"\n",
+            "[package]\n'build' = \"b.rs\"\n",
+            "[package]\nbuild.path = \"b.rs\"\n",
+            "[package]\nbuild = 'b.rs'\n",
+            "[package]\nbuild = { path = \"b.rs\" }\n",
+            "[package]\nbuild = \"\"\"b.rs\"\"\"\n",
+            "[package]\nname = \"k\"\nlib.path = \"x.rs\"\n",
+            "[package]\nlib = { path = \"src/x.rs\" }\n",
+            "[package]\nbin = [{ path = \"src/x.rs\" }]\n",
+            "[lib]\n\"path\" = \"src/x.rs\"\n",
+            "[lib]\nlib.path = \"src/x.rs\"\n",
+            "[lib]\npath.x = \"src/x.rs\"\n",
+            "[lib]\nunknown = true\n",
+            "[[test]]\nname.path = \"x\"\n",
+            "lib = { path = \"src/x.rs\" }\n",
+            "bin = [{ path = \"src/x.rs\" }]\n",
+            "[[lib]]\npath = \"src/x.rs\"\n",
+            "[bin]\npath = \"src/x.rs\"\n",
+            "[[package]]\nname = \"k\"\n",
+            "[\"lib\"]\npath = \"src/x.rs\"\n",
+            "['lib']\npath = \"src/x.rs\"\n",
+            "[lib.extra]\npath = \"src/x.rs\"\n",
+            "[target.\"cfg(unix)\".lib]\npath = \"src/x.rs\"\n",
+            "[target.cfg(unix).lib]\n",
+            "[unknown]\nx = 1\n",
+            "[lib\npath = \"src/x.rs\"\n",
+            "[lib] trailing\npath = \"src/x.rs\"\n",
+            "[lib]\npath = \"unterminated\n",
+            "[lib]\nname = 'open\n",
+            "[lib]\npath = \"src/x.rs\"]\n",
+            "[features]\nf = [\n  \"a\",\n",
+            "[features]\nf = \"\"\"\n[[test]]\n\"\"\"\n",
+            "[features]\nf = '''\nx\n'''\n",
+            "[lib]\nnot a key line\n",
         ] {
             assert!(unresolved(&scan(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_manifest_forms_of_the_real_tree_are_read_without_complaint() {
+        let manifest = path("crates/k/Cargo.toml");
+        let mut out = Found::default();
+        scan_manifest(
+            &manifest,
+            "# comment\n[package]\nname = \"k\" # trailing\nversion.workspace = true\n\
+             edition.workspace = true\ndescription = \"a # not a comment, a [bracket] and 'quotes'\"\n\
+             publish = false\nkeywords = [\n  \"a\",\n  \"[[test]]\",\n]\n\n\
+             [package.metadata]\ncargo-fuzz = true\n\n\
+             [features]\ndefault = []\nx = [\n  \"y\",\n]\n\n\
+             [dependencies]\na.workspace = true\nb = { path = \"../b\", features = [\"c\"] }\n\n\
+             [dependencies.d]\npath = \"../d\"\n\n\
+             [dev-dependencies]\ne = { path = \"../e\" }\n\n\
+             [build-dependencies]\nf.workspace = true\n\n\
+             [target.'cfg(unix)'.dependencies]\ng = \"1\"\n\n\
+             [target.\"cfg(windows)\".dev-dependencies]\nh = \"1\"\n\n\
+             [workspace]\nmembers = [\".\"]\n\n\
+             [lints.rust]\nunsafe_code = \"forbid\"\n\n\
+             [[bin]]\nname = \"b\"\npath = \"src/main.rs\"\ntest = false\ndoc = false\nbench = false\n\n\
+             [[bench]]\nname = \"smoke\"\nharness = false\n\n\
+             [profile.release]\nlto = true\n",
+            &mut out,
+        );
+        assert_eq!(out.routes, [resolved("crates/k/src/main.rs")]);
+    }
+
+    #[test]
+    fn a_generated_include_is_judged_on_the_joined_path() {
+        for text in [
+            "include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/sub\", \"/a.rs\",));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/a/./b.rs\"));",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/..a\", \"/b.rs\"));",
+        ] {
+            assert_eq!(routes_of(FILE, text), [], "{text}");
         }
     }
 
@@ -537,6 +968,16 @@ mod tests {
         assert!(!reach(resolved("crates/k/src/kv/adapters.rs"), file_module));
         assert!(reach(Route::Unresolved("anything".into()), dir_module));
         assert!(!reaches(&[], &path(dir_module)));
+        for target in [
+            "crates/k/src/kv/ADAPTER/lease.rs",
+            "crates/K/src/kv/adapter/Mod.rs",
+            "crates/k/SRC/kv/Adapter/deep/x.rs",
+        ] {
+            assert!(reach(resolved(target), dir_module), "{target}");
+        }
+        assert!(reach(resolved("crates/k/src/kv/ADAPTER.rs"), file_module));
+        assert!(reach(resolved("crates/k/src/kv/Adapter/x.rs"), file_module));
+        assert!(!reach(resolved("crates/k/src/kv/ADAPTERS.rs"), file_module));
     }
 
     #[test]
@@ -547,6 +988,7 @@ mod tests {
             ("crates/k/Cargo.toml", "[[test]]\npath = \"src/x.rs\"\n"),
             ("crates/k/README.md", "#[path = \"nothing.rs\"]"),
             ("bench/b/src/main.rs", "include!(\"../a.rs\");"),
+            ("bench/b/a.rs", "pub fn a() {}"),
             ("xtask/src/main.rs", "fn main() {}"),
             ("spikes/s/src/main.rs", "include!(NAME);"),
         ]
@@ -571,7 +1013,7 @@ mod tests {
             ],
             "the isolated workspace and non-code files are not read"
         );
-        assert_eq!(workspace.files.len(), 6);
+        assert_eq!(workspace.files.len(), 7);
 
         assert!(
             scan_workspace(&mut { reader }, &mut |_| Err("listing failed".to_owned())).is_err()
@@ -592,5 +1034,191 @@ mod tests {
             Ok(found)
         })
         .is_err());
+    }
+
+    #[test]
+    fn every_resolved_route_is_followed_whatever_its_suffix() {
+        let reaching = |tree: &[(&str, &str)], module: &str| -> (Vec<Route>, bool) {
+            let tree: BTreeMap<String, String> = tree
+                .iter()
+                .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+                .collect();
+            let workspace = scan_workspace(
+                &mut |file| Ok(tree.get(file.as_str()).cloned()),
+                &mut |dir| {
+                    tree.keys()
+                        .filter(|name| name.starts_with(&format!("{dir}/")))
+                        .map(|name| RepoPath::parse(name))
+                        .collect()
+                },
+            )
+            .expect("scans");
+            let reached = reaches(&workspace.routes, &path(module));
+            (workspace.routes, reached)
+        };
+        let module = "crates/k/src/kv/adapter/mod.rs";
+        let base = [
+            ("crates/k/src/kv/adapter/mod.rs", "mod lease;"),
+            ("crates/k/src/kv/adapter/lease.rs", "pub fn l() {}"),
+        ];
+        let with = |extra: &[(&str, &str)]| {
+            let mut tree = base.to_vec();
+            tree.extend_from_slice(extra);
+            reaching(&tree, module)
+        };
+
+        // A second hop through a file with another suffix, in or out of the listed roots.
+        for (name, extra) in [
+            (
+                "an .inc file includes the module",
+                vec![
+                    ("crates/k/src/lib.rs", "include!(\"a.inc\");"),
+                    ("crates/k/src/a.inc", "include!(\"kv/adapter/lease.rs\");"),
+                ],
+            ),
+            (
+                "an .inc file reaches it by path",
+                vec![
+                    ("crates/k/src/lib.rs", "include!(\"a.inc\");"),
+                    (
+                        "crates/k/src/a.inc",
+                        "#[path = \"kv/adapter/lease.rs\"] mod lease;",
+                    ),
+                ],
+            ),
+            (
+                "a chain of three hops",
+                vec![
+                    ("crates/k/src/lib.rs", "include!(\"a.inc\");"),
+                    ("crates/k/src/a.inc", "include!(\"b.txt\");"),
+                    ("crates/k/src/b.txt", "include!(\"kv/adapter/lease.rs\");"),
+                ],
+            ),
+            (
+                "a file outside the listed roots",
+                vec![
+                    ("crates/k/src/lib.rs", "include!(\"../../../docs/a.inc\");"),
+                    (
+                        "docs/a.inc",
+                        "include!(\"../crates/k/src/kv/adapter/lease.rs\");",
+                    ),
+                ],
+            ),
+            (
+                "a manifest target of another suffix",
+                vec![
+                    (
+                        "crates/k/Cargo.toml",
+                        "[[test]]\nname = \"t\"\npath = \"tests/t.inc\"\n",
+                    ),
+                    (
+                        "crates/k/tests/t.inc",
+                        "include!(\"../src/kv/adapter/lease.rs\");",
+                    ),
+                ],
+            ),
+            (
+                "a differently cased spelling",
+                vec![
+                    ("crates/k/src/lib.rs", "include!(\"a.inc\");"),
+                    ("crates/k/src/a.inc", "include!(\"kv/ADAPTER/Lease.rs\");"),
+                    ("crates/k/src/kv/ADAPTER/Lease.rs", "pub fn other() {}"),
+                ],
+            ),
+            (
+                "a route to a file that is not committed",
+                vec![("crates/k/src/lib.rs", "include!(\"missing.inc\");")],
+            ),
+            (
+                "a path attribute inside an included file",
+                vec![
+                    ("crates/k/src/lib.rs", "include!(\"a.inc\");"),
+                    ("crates/k/src/a.inc", "#[path = \"harmless.rs\"] mod h;"),
+                    ("crates/k/src/harmless.rs", "pub fn h() {}"),
+                ],
+            ),
+        ] {
+            let (routes, reached) = with(&extra);
+            assert!(reached, "{name}: {routes:?}");
+        }
+
+        // Routes that lead only to unrelated committed files, and cycles, leave the module alone.
+        for (name, extra) in [
+            (
+                "an unrelated route with no onward route",
+                vec![
+                    ("crates/k/src/lib.rs", "include!(\"a.inc\");"),
+                    ("crates/k/src/a.inc", "pub fn a() {}"),
+                ],
+            ),
+            (
+                "an unrelated route to a file with an unrelated onward route",
+                vec![
+                    ("crates/k/src/lib.rs", "include!(\"a.inc\");"),
+                    ("crates/k/src/a.inc", "include!(\"b.inc\");"),
+                    ("crates/k/src/b.inc", "pub fn b() {}"),
+                ],
+            ),
+            (
+                "a cycle",
+                vec![
+                    ("crates/k/src/lib.rs", "include!(\"a.inc\");"),
+                    ("crates/k/src/a.inc", "include!(\"b.inc\");"),
+                    ("crates/k/src/b.inc", "include!(\"a.inc\");"),
+                ],
+            ),
+            (
+                "a path attribute in a file that is not included",
+                vec![
+                    ("crates/k/src/lib.rs", "#[path = \"harmless.rs\"] mod h;"),
+                    ("crates/k/src/harmless.rs", "pub fn h() {}"),
+                ],
+            ),
+        ] {
+            let (routes, reached) = with(&extra);
+            assert!(!reached, "{name}: {routes:?}");
+        }
+
+        // The caps fail closed: a chain longer than the hop limit is unresolved.
+        let chain: Vec<(String, String)> = (0..=MAX_HOPS + 2)
+            .map(|at| {
+                (
+                    format!("crates/k/src/c{at}.inc"),
+                    format!("include!(\"c{}.inc\");", at + 1),
+                )
+            })
+            .chain([
+                (
+                    "crates/k/src/lib.rs".to_owned(),
+                    "include!(\"c0.inc\");".to_owned(),
+                ),
+                (
+                    format!("crates/k/src/c{}.inc", MAX_HOPS + 3),
+                    "pub fn end() {}".to_owned(),
+                ),
+            ])
+            .collect();
+        let tree: Vec<(&str, &str)> = base
+            .iter()
+            .copied()
+            .chain(
+                chain
+                    .iter()
+                    .map(|(name, text)| (name.as_str(), text.as_str())),
+            )
+            .collect();
+        assert!(reaching(&tree, module).1, "a chain beyond the hop limit");
+        let short: Vec<(&str, &str)> = tree
+            .iter()
+            .copied()
+            .filter(|(name, _)| {
+                name.strip_prefix("crates/k/src/c")
+                    .and_then(|rest| rest.strip_suffix(".inc"))
+                    .and_then(|number| number.parse::<usize>().ok())
+                    .is_none_or(|number| number < 5)
+            })
+            .collect();
+        let (_, reached) = reaching(&short, module);
+        assert!(reached, "the cut chain names a file that is not committed");
     }
 }

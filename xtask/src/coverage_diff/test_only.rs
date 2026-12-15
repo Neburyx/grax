@@ -93,9 +93,11 @@ pub(super) fn is_crate_root(path: &RepoPath) -> bool {
 
 /// The declaration of the module `path` defines, or `None` unless it is proven: exactly one
 /// parent file exists and parses, it holds exactly one declaration of the module, under any cfg
-/// (an inline module, or one spelled in another case, is another declaration), and that declaration is not inline
-/// and not redirected. `read` returns a file's committed text, `Ok(None)` when
-/// absent; any read error means not proven, so it can never hide a second parent candidate.
+/// (an inline module, or one spelled in another case, is another declaration), and that
+/// declaration is spelled exactly as the committed file is named, is not inline and is not
+/// redirected, and the parent holds no top-level macro other than `compile_error!`. `read` returns
+/// a file's committed text, `Ok(None)` when absent; any read error means not proven, so it can
+/// never hide a second parent candidate.
 pub(super) fn declaration(
     path: &RepoPath,
     read: &mut dyn FnMut(&RepoPath) -> Result<Option<String>, String>,
@@ -113,6 +115,14 @@ pub(super) fn declaration(
         return None;
     };
     let parent_file = syn::parse_file(text).ok()?;
+    // A macro invocation can declare modules, which no syntax proof here can see.
+    if parent_file
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Macro(call) if !call.mac.path.is_ident("compile_error")))
+    {
+        return None;
+    }
     let wanted = name.to_lowercase();
     let declarations: Vec<&syn::ItemMod> = parent_file
         .items
@@ -134,7 +144,10 @@ pub(super) fn declaration(
     let [found] = declarations.as_slice() else {
         return None;
     };
-    if found.content.is_some() || redirects(&found.attrs) {
+    if found.content.is_some()
+        || found.ident.to_string().trim_start_matches("r#") != name
+        || redirects(&found.attrs)
+    {
         return None;
     }
     Some(Declaration {
@@ -289,5 +302,25 @@ mod tests {
             ("crates/k/src/a/x.rs", leaf),
         ];
         assert!(!proven(&two_parents, "crates/k/src/a/x.rs"));
+        // A top-level macro in the parent may declare modules: nothing is proven, whatever its
+        // shape; `compile_error!` declares none.
+        for call in [
+            "macro_rules! m { ($n:ident) => { mod $n; } }\n#[cfg(test)] m!(t);",
+            "m!(t);",
+            "other::m! { t }",
+        ] {
+            let with_macro = [
+                (LIB, format!("#[cfg(test)] mod t;\n{call}")),
+                ("crates/k/src/t.rs", leaf.to_owned()),
+            ];
+            let tree: Vec<(&str, &str)> =
+                with_macro.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            assert!(!proven(&tree, "crates/k/src/t.rs"), "{call}");
+        }
+        let with_error = [
+            (LIB, "compile_error!(\"no\");\n#[cfg(test)] mod t;"),
+            ("crates/k/src/t.rs", leaf),
+        ];
+        assert!(proven(&with_error, "crates/k/src/t.rs"));
     }
 }

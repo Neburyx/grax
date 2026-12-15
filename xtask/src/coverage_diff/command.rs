@@ -148,21 +148,21 @@ mod tests {
     #[test]
     fn a_backend_gated_file_is_excluded_with_its_reason_in_the_receipt() {
         let repo = TempRepo::new("gated");
-        repo.write("crates/grax/src/lib.rs", "pub mod kv;\n");
-        repo.write("crates/grax/src/kv/mod.rs", "pub fn a() {}\n");
+        repo.write("crates/grax-storage/src/lib.rs", "pub mod kv;\n");
+        repo.write("crates/grax-storage/src/kv/mod.rs", "pub fn a() {}\n");
         let base = repo.commit("base");
         repo.write(
-            "crates/grax/src/kv/mod.rs",
-            "pub fn a() {}\n#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\npub fn b() {}\n",
+            "crates/grax-storage/src/kv/mod.rs",
+            "pub fn a() {}\n#[cfg(feature = \"backend-rocksdb\")]\nmod rocks_impl;\npub fn b() {}\n",
         );
         repo.write(
-            "crates/grax/src/kv/adapter.rs",
+            "crates/grax-storage/src/kv/rocks_impl/mod.rs",
             "pub fn x() {}\npub fn y() {}\n",
         );
         repo.commit("head");
         let root = std::fs::canonicalize(repo.path()).expect("canonical");
         let export = json!({ "data": [ { "files": [ {
-            "filename": root.join("crates/grax/src/kv/mod.rs").display().to_string(),
+            "filename": root.join("crates/grax-storage/src/kv/mod.rs").display().to_string(),
             "segments": [
                 seg(1, 1, 1, ENTRY), seg(1, 10, 0, END),
                 seg(2, 1, 1, ENTRY), seg(2, 10, 0, END),
@@ -184,13 +184,13 @@ mod tests {
         );
         assert_eq!((code, err.len()), (0, 0), "{err:?}");
         assert!(out.contains(
-            &"coverage-diff: excluded crates/grax/src/kv/adapter.rs: gated solely on feature \
+            &"coverage-diff: excluded crates/grax-storage/src/kv/rocks_impl/mod.rs: gated solely on feature \
               \"backend-rocksdb\""
                 .to_owned()
         ));
         assert!(
-            out.iter()
-                .all(|line| !line.starts_with("coverage-diff: file crates/grax/src/kv/adapter.rs")),
+            out.iter().all(|line| !line
+                .starts_with("coverage-diff: file crates/grax-storage/src/kv/rocks_impl/mod.rs")),
             "its lines are not measured: {out:?}"
         );
         assert_eq!(

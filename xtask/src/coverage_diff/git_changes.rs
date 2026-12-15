@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::backend_gated::{is_backend_gated, RouteScans};
+use super::backend_gated::is_backend_gated;
 use super::git_base::{git_stdout, resolve_commit};
 use super::path_identity::RepoPath;
 use super::scope_policy::{classify, Scope, BACKEND_GATED, DELETED, TEST_ONLY};
@@ -40,24 +40,6 @@ const DIFF: [&str; 6] = [
 pub fn read_blob(root: &Path, commit: &str, path: &RepoPath) -> Result<String, String> {
     git_stdout(root, &["cat-file", "blob", &format!("{commit}:{path}")])
         .map_err(|why| format!("cannot read `{path}` at {commit}: {why}"))
-}
-
-/// Every file committed under `dir` at `commit`, recursively. A listed entry that is not a plain
-/// file blob (a symlink or a submodule, say) is an `Err`, so the second-route scan never skips
-/// what it cannot read.
-pub fn list_blobs_under(root: &Path, commit: &str, dir: &str) -> Result<Vec<RepoPath>, String> {
-    let listing = git_stdout(root, &["ls-tree", "-r", "-z", commit, "--", &literal(dir)])?;
-    let mut found = Vec::new();
-    for entry in listing.split('\0').filter(|entry| !entry.is_empty()) {
-        let (meta, name) = entry
-            .split_once('\t')
-            .ok_or_else(|| format!("malformed `ls-tree` entry `{entry}`"))?;
-        match meta.split(' ').collect::<Vec<_>>().as_slice() {
-            ["100644" | "100755", "blob", _] => found.push(RepoPath::parse(name)?),
-            _ => return Err(format!("`{name}` is not a plain file at {commit}")),
-        }
-    }
-    Ok(found)
 }
 
 /// The committed text of `path` at `commit`: `Ok(None)` only when `ls-tree` lists nothing at that
@@ -131,7 +113,6 @@ pub fn changed_lines(root: &Path, base_rev: &str, profile: &Profile) -> Result<C
     let names = git_stdout(root, &args)?;
     let mut added = BTreeMap::new();
     let mut exclusions = Vec::new();
-    let mut routes = RouteScans::default();
     let mut fields = names.split('\0').filter(|field| !field.is_empty());
     while let Some(status) = fields.next() {
         let path = fields
@@ -146,11 +127,10 @@ pub fn changed_lines(root: &Path, base_rev: &str, profile: &Profile) -> Result<C
             "A" | "M" => match classify(&repo_path, profile) {
                 Scope::Production => {
                     let mut read = |path: &RepoPath| read_blob_if_present(root, &head, path);
-                    let mut list = |dir: &str| list_blobs_under(root, &head, dir);
-                    // Any read or listing error leaves the file unproven: it stays production.
+                    // Any read error leaves the file unproven: it stays production.
                     let reason = if is_test_only(&repo_path, &mut read) {
                         Some(TEST_ONLY)
-                    } else if is_backend_gated(&repo_path, &mut read, &mut list, &mut routes) {
+                    } else if is_backend_gated(&repo_path, &mut read) {
                         Some(BACKEND_GATED)
                     } else {
                         None
@@ -456,46 +436,55 @@ mod tests {
             .any(|e| e.path == "crates/grax/src/checks.rs" && e.reason == TEST_ONLY));
     }
 
+    const STORAGE: &str = "crates/grax-storage/src";
+
     #[test]
-    fn changed_lines_excludes_only_files_gated_solely_on_the_backend_feature() {
+    fn changed_lines_excludes_only_listed_files_gated_solely_on_the_backend_feature() {
         let engine = BACKEND_FEATURE;
         let repo = TempRepo::new("backendgate");
-        repo.write("crates/grax/src/lib.rs", "pub mod kv;\n");
-        repo.write("crates/grax/src/kv/mod.rs", "pub mod plain;\n");
-        repo.write("crates/grax/src/kv/plain.rs", "pub fn f() {}\n");
+        repo.write(&format!("{STORAGE}/lib.rs"), "pub mod kv;\n");
+        repo.write(&format!("{STORAGE}/kv/mod.rs"), "pub mod plain;\n");
+        repo.write(&format!("{STORAGE}/kv/plain.rs"), "pub fn f() {}\n");
         let base = repo.commit("base");
         repo.write(
-            "crates/grax/src/kv/mod.rs",
+            &format!("{STORAGE}/kv/mod.rs"),
             &format!(
                 "pub mod plain;\n\
-                 #[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n\
+                 #[cfg(feature = \"backend-rocksdb\")]\nmod rocks_impl;\n\
+                 #[cfg(feature = \"backend-rocksdb\")]\nmod unlisted;\n\
                  #[cfg(any(feature = \"backend-rocksdb\", unix))]\nmod mixed;\n\
                  #[cfg(feature = \"{engine}\")]\nmod other_engine;\n\
                  #[cfg(all(test, feature = \"backend-rocksdb\"))]\nmod checks;\n"
             ),
         );
         repo.write(
-            "crates/grax/src/kv/plain.rs",
+            &format!("{STORAGE}/kv/plain.rs"),
             "pub fn f() {}\npub fn g() {}\n",
         );
-        repo.write("crates/grax/src/kv/adapter/mod.rs", "mod lease;\n");
-        repo.write("crates/grax/src/kv/adapter/lease.rs", "pub fn l() {}\n");
-        repo.write("crates/grax/src/kv/mixed.rs", "pub fn m() {}\n");
-        repo.write("crates/grax/src/kv/other_engine.rs", "pub fn o() {}\n");
-        repo.write("crates/grax/src/kv/checks.rs", "fn t() {}\n");
+        repo.write(&format!("{STORAGE}/kv/rocks_impl/mod.rs"), "mod lease;\n");
+        repo.write(
+            &format!("{STORAGE}/kv/rocks_impl/lease.rs"),
+            "pub fn l() {}\n",
+        );
+        repo.write(&format!("{STORAGE}/kv/unlisted.rs"), "pub fn u() {}\n");
+        repo.write(&format!("{STORAGE}/kv/mixed.rs"), "pub fn m() {}\n");
+        repo.write(&format!("{STORAGE}/kv/other_engine.rs"), "pub fn o() {}\n");
+        repo.write(&format!("{STORAGE}/kv/checks.rs"), "fn t() {}\n");
         repo.commit("head");
 
         let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
         let added: Vec<String> = changes.added.keys().map(ToString::to_string).collect();
+        let kv = |name: &str| format!("{STORAGE}/kv/{name}");
         assert_eq!(
             added,
             [
-                "crates/grax/src/kv/mixed.rs",
-                "crates/grax/src/kv/mod.rs",
-                "crates/grax/src/kv/other_engine.rs",
-                "crates/grax/src/kv/plain.rs",
+                kv("mixed.rs"),
+                kv("mod.rs"),
+                kv("other_engine.rs"),
+                kv("plain.rs"),
+                kv("unlisted.rs"),
             ],
-            "only the proven files leave the changed set"
+            "only the listed, proven files leave the changed set"
         );
         let exclusions: Vec<(&str, &str)> = changes
             .exclusions
@@ -505,9 +494,9 @@ mod tests {
         assert_eq!(
             exclusions,
             [
-                ("crates/grax/src/kv/adapter/lease.rs", BACKEND_GATED),
-                ("crates/grax/src/kv/adapter/mod.rs", BACKEND_GATED),
-                ("crates/grax/src/kv/checks.rs", TEST_ONLY),
+                (kv("checks.rs").as_str(), TEST_ONLY),
+                (kv("rocks_impl/lease.rs").as_str(), BACKEND_GATED),
+                (kv("rocks_impl/mod.rs").as_str(), BACKEND_GATED),
             ],
             "a combined `all(test, ..)` keeps the test-only reason"
         );
@@ -515,469 +504,127 @@ mod tests {
         assert_eq!(A5.min_lines, 80, "the exclusion never moves the floor");
     }
 
+    /// Commits the adapter tree under `kv_mod` and `extra`, and returns the gated exclusions.
+    fn gated_exclusions(tag: &str, kv_mod: &str, extra: &[(&str, &str)]) -> Vec<String> {
+        let repo = TempRepo::new(tag);
+        repo.write(&format!("{STORAGE}/lib.rs"), "pub mod kv;\n");
+        repo.write(&format!("{STORAGE}/kv/mod.rs"), "pub fn base() {}\n");
+        let base = repo.commit("base");
+        repo.write(&format!("{STORAGE}/kv/mod.rs"), kv_mod);
+        repo.write(&format!("{STORAGE}/kv/rocks_impl/mod.rs"), "mod lease;\n");
+        repo.write(
+            &format!("{STORAGE}/kv/rocks_impl/lease.rs"),
+            "pub fn l() {}\n",
+        );
+        for (path, text) in extra {
+            repo.write(path, text);
+        }
+        repo.commit("head");
+        let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
+        changes
+            .exclusions
+            .iter()
+            .filter(|e| e.reason == BACKEND_GATED)
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
     #[test]
-    fn a_second_route_anywhere_in_the_package_keeps_gated_files_in_production_scope() {
-        let gate = "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n";
-        let routes = [
-            ("path", "#[path = \"kv/adapter/lease.rs\"]\nmod again;\n"),
-            (
-                "multi-line cfg_attr",
-                "#[cfg_attr(\n    unix,\n    path = \"kv/adapter/lease.rs\"\n)]\nmod again;\n",
-            ),
-            (
-                "multi-line include",
-                "include!(concat!(\n    \"adapter/\",\n    \"lease.rs\"\n));\n",
-            ),
-            ("none", "pub fn quiet() {}\n"),
+    fn a_listed_file_is_excluded_only_on_an_exact_unopposed_declaration() {
+        let both = [
+            format!("{STORAGE}/kv/rocks_impl/lease.rs"),
+            format!("{STORAGE}/kv/rocks_impl/mod.rs"),
         ];
-        for (name, sibling) in routes {
-            let repo = TempRepo::new("secondroute");
-            repo.write("crates/grax/src/lib.rs", "pub mod kv;\npub mod sibling;\n");
-            repo.write("crates/grax/src/kv/mod.rs", "pub fn base() {}\n");
-            repo.write("crates/grax/src/sibling.rs", "pub fn s() {}\n");
-            let base = repo.commit("base");
-            repo.write(
-                "crates/grax/src/kv/mod.rs",
-                &format!("{gate}pub fn base() {{}}\n"),
-            );
-            repo.write("crates/grax/src/kv/adapter/mod.rs", "mod lease;\n");
-            repo.write("crates/grax/src/kv/adapter/lease.rs", "pub fn l() {}\n");
-            repo.write("crates/grax/src/sibling.rs", sibling);
-            repo.commit("head");
-
-            let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
-            let added: Vec<String> = changes.added.keys().map(ToString::to_string).collect();
-            if name == "none" {
-                assert_eq!(
-                    added,
-                    ["crates/grax/src/kv/mod.rs", "crates/grax/src/sibling.rs"]
-                );
-                assert_eq!(
-                    changes
-                        .exclusions
-                        .iter()
-                        .map(|e| (e.path.as_str(), e.reason.as_str()))
-                        .collect::<Vec<_>>(),
-                    [
-                        ("crates/grax/src/kv/adapter/lease.rs", BACKEND_GATED),
-                        ("crates/grax/src/kv/adapter/mod.rs", BACKEND_GATED),
-                    ],
-                    "{name}"
-                );
-            } else {
-                assert_eq!(
-                    added,
-                    [
-                        "crates/grax/src/kv/adapter/lease.rs",
-                        "crates/grax/src/kv/adapter/mod.rs",
-                        "crates/grax/src/kv/mod.rs",
-                        "crates/grax/src/sibling.rs",
-                    ],
-                    "{name}: another route leaves the gated files in scope"
-                );
-                assert!(changes.exclusions.is_empty(), "{name}");
-            }
-        }
-    }
-
-    type Files<'a> = &'a [(&'a str, &'a str)];
-
-    /// Each case adds files to a repository whose head moves the adapter module behind the feature,
-    /// and says whether the gated files then stay in production scope.
-    fn assert_route_cases(tag: &str, cases: &[(&str, Files<'_>, bool)]) {
-        let gate = "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n";
-        for (name, extra, in_scope) in cases {
-            let in_scope = *in_scope;
-            let repo = TempRepo::new(tag);
-            repo.write("crates/grax/src/lib.rs", "pub mod kv;\npub mod sibling;\n");
-            repo.write("crates/grax/src/kv/mod.rs", "pub fn base() {}\n");
-            repo.write("crates/grax/src/sibling.rs", "pub fn s() {}\n");
-            let base = repo.commit("base");
-            repo.write(
-                "crates/grax/src/kv/mod.rs",
-                &format!("{gate}pub fn base() {{}}\n"),
-            );
-            repo.write("crates/grax/src/kv/adapter/mod.rs", "mod lease;\n");
-            repo.write("crates/grax/src/kv/adapter/lease.rs", "pub fn l() {}\n");
-            for (path, text) in *extra {
-                repo.write(path, text);
-            }
-            repo.commit("head");
-
-            let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
-            let gated: Vec<&str> = [
-                "crates/grax/src/kv/adapter/lease.rs",
-                "crates/grax/src/kv/adapter/mod.rs",
-            ]
-            .into_iter()
-            .filter(|path| {
-                changes
-                    .exclusions
-                    .iter()
-                    .any(|e| e.path == *path && e.reason == BACKEND_GATED)
-            })
-            .collect();
-            if in_scope {
-                assert!(gated.is_empty(), "{name}: still excluded: {gated:?}");
-                assert!(changes.added.contains_key(
-                    &RepoPath::parse("crates/grax/src/kv/adapter/lease.rs").unwrap()
-                ));
-            } else {
-                assert_eq!(gated.len(), 2, "{name}: the gated files are excluded");
-            }
-        }
-    }
-
-    #[test]
-    fn a_route_from_any_target_keeps_gated_files_in_production_scope() {
-        assert_route_cases(
-            "anyroute",
-            &[
-            ("no other route", &[], false),
-            (
-                "an integration target under tests/",
-                &[(
-                    "crates/grax/tests/it.rs",
-                    "#[path = \"../src/kv/adapter/lease.rs\"]\nmod lease;\n",
-                )],
-                true,
-            ),
-            (
-                "another package by a relative path",
-                &[(
-                    "crates/grax-index/src/lib.rs",
-                    "#[path = \"../../grax/src/kv/adapter/lease.rs\"]\nmod lease;\n",
-                )],
-                true,
-            ),
-            (
-                "an explicit test target in the manifest",
-                &[(
-                    "crates/grax/Cargo.toml",
-                    "[package]\nname = \"grax\"\n\n[[test]]\nname = \"lease\"\npath = \"src/kv/adapter/lease.rs\"\n",
-                )],
-                true,
-            ),
-            (
-                "an aliased include",
-                &[(
-                    "crates/grax/src/sibling.rs",
-                    "use std::include as inc;\ninc!(\"kv/adapter/lease.rs\");\n",
-                )],
-                true,
-            ),
-            (
-                "a multi-line include of a computed path",
-                &[(
-                    "crates/grax/src/sibling.rs",
-                    "include!(concat!(\n    \"kv/adapter/\",\n    \"lease.rs\"\n));\n",
-                )],
-                true,
-            ),
-            (
-                "an unreadable manifest target",
-                &[("crates/grax/Cargo.toml", "[[bin]]\npath = NAME\n")],
-                true,
-            ),
-            (
-                "an unrelated resolvable path",
-                &[
-                    (
-                        "crates/grax-index/src/lib.rs",
-                        "#[path = \"worker.rs\"]\nmod worker;\n",
-                    ),
-                    ("crates/grax-index/src/worker.rs", "pub fn w() {}\n"),
-                ],
-                false,
-            ),
-            (
-                "an unrelated manifest target",
-                &[
-                    (
-                        "crates/grax-index/Cargo.toml",
-                        "[[bin]]\nname = \"x\"\npath = \"src/main.rs\"\n",
-                    ),
-                    ("crates/grax-index/src/main.rs", "fn main() {}\n"),
-                ],
-                false,
-            ),
-            (
-                "the generated include",
-                &[(
-                    "crates/grax/src/sibling.rs",
-                    "mod pb {\n    include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));\n}\n",
-                )],
-                false,
-            ),
-            (
-                "a resolvable include of another file of the package",
-                &[
-                    (
-                        "crates/grax/tests/it.rs",
-                        "include!(\"../src/helper.rs\");\n",
-                    ),
-                    ("crates/grax/src/helper.rs", "pub fn h() {}\n"),
-                ],
-                false,
-            ),
-            ],
+        let gate = "#[cfg(feature = \"backend-rocksdb\")]";
+        let off = "#[cfg(not(feature = \"backend-rocksdb\"))]";
+        let excluded = |tag: &str, kv: String| {
+            let mut found = gated_exclusions(tag, &kv, &[]);
+            found.sort();
+            found
+        };
+        assert_eq!(
+            excluded("exact", format!("{gate}\nmod rocks_impl;\n")),
+            both
         );
-    }
-
-    #[test]
-    fn a_manifest_form_or_an_onward_route_the_scan_cannot_clear_keeps_gated_files_in_scope() {
-        assert_route_cases(
-            "onwardroute",
-            &[
-            (
-                "a single-quoted path key in a test target",
-                &[(
-                    "crates/grax/Cargo.toml",
-                    "[[test]]\nname = \"t\"\n'path' = \"src/kv/adapter/lease.rs\"\n",
-                )],
-                true,
+        // `compile_error!` declares nothing, as in the real parent file.
+        assert_eq!(
+            excluded(
+                "compile_error",
+                format!("compile_error!(\"no\");\n{gate}\nmod rocks_impl;\n")
             ),
-            (
-                "a quoted build key",
-                &[(
-                    "crates/grax/Cargo.toml",
-                    "[package]\nname = \"grax\"\n\"build\" = \"src/kv/adapter/lease.rs\"\n",
-                )],
-                true,
-            ),
-            (
-                "a dotted library path",
-                &[(
-                    "crates/grax/Cargo.toml",
-                    "[package]\nname = \"grax\"\nlib.path = \"src/kv/adapter/lease.rs\"\n",
-                )],
-                true,
-            ),
-            (
-                "an inline library table",
-                &[(
-                    "crates/grax/Cargo.toml",
-                    "lib = { path = \"src/kv/adapter/lease.rs\" }\n[package]\nname = \"grax\"\n",
-                )],
-                true,
-            ),
-            (
-                "an unterminated manifest string",
-                &[("crates/grax/Cargo.toml", "[package]\nname = \"grax\n")],
-                true,
-            ),
-            (
-                "an include of a file that includes the module",
-                &[
-                    ("crates/grax/src/sibling.rs", "include!(\"inner.inc\");\n"),
-                    (
-                        "crates/grax/src/inner.inc",
-                        "include!(\"kv/adapter/lease.rs\");\n",
-                    ),
-                ],
-                true,
-            ),
-            (
-                "a differently cased spelling through an included file",
-                &[
-                    ("crates/grax/src/sibling.rs", "include!(\"inner.inc\");\n"),
-                    (
-                        "crates/grax/src/inner.inc",
-                        "include!(\"kv/Adapter/LEASE.rs\");\n",
-                    ),
-                    ("crates/grax/src/kv/Adapter/LEASE.rs", "pub fn x() {}\n"),
-                ],
-                true,
-            ),
-            (
-                "a generated include that climbs out of the build directory",
-                &[(
-                    "crates/grax/src/sibling.rs",
-                    "include!(concat!(env!(\"OUT_DIR\"), \"/.\", \"./witness.rs\"));\n",
-                )],
-                true,
-            ),
-            (
-                "an include of a file that is not committed",
-                &[("crates/grax/src/sibling.rs", "include!(\"missing.inc\");\n")],
-                true,
-            ),
-            (
-                "an include of a committed file with no onward route",
-                &[
-                    ("crates/grax/src/sibling.rs", "include!(\"inner.inc\");\n"),
-                    ("crates/grax/src/inner.inc", "pub fn x() {}\n"),
-                ],
-                false,
-            ),
-            ],
+            both
         );
-    }
-
-    #[test]
-    fn a_target_file_that_declares_a_module_keeps_it_in_production_scope() {
-        let test_target =
-            "[package]\nname = \"grax\"\n\n[[test]]\nname = \"t\"\npath = \"src/kv/check.rs\"\n";
-        assert_route_cases(
-            "declares",
-            &[
-                (
-                    "a test target declaring the directory module",
-                    &[
-                        ("crates/grax/Cargo.toml", test_target),
-                        ("crates/grax/src/kv/check.rs", "mod adapter;\n"),
-                    ],
-                    true,
-                ),
-                (
-                    "a differently cased declaration of the module",
-                    &[
-                        ("crates/grax/Cargo.toml", test_target),
-                        ("crates/grax/src/kv/check.rs", "mod Adapter;\n"),
-                    ],
-                    true,
-                ),
-                (
-                    "a declaration of a name that is not committed in any case",
-                    &[
-                        ("crates/grax/Cargo.toml", test_target),
-                        ("crates/grax/src/kv/check.rs", "mod Adaptor;\n"),
-                    ],
-                    false,
-                ),
-                (
-                    "an inline fallback with the module's name beside the gated declaration",
-                    &[(
-                        "crates/grax/src/kv/mod.rs",
-                        "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n\
-                         #[cfg(not(feature = \"backend-rocksdb\"))]\nmod adapter {\n    mod lease;\n}\n",
-                    )],
-                    true,
-                ),
-                (
-                    "a differently cased inline fallback beside the gated declaration",
-                    &[(
-                        "crates/grax/src/kv/mod.rs",
-                        "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n\
-                         #[cfg(not(feature = \"backend-rocksdb\"))]\nmod Adapter {\n    mod lease;\n}\n",
-                    )],
-                    true,
-                ),
-                (
-                    "an unrelated module of a similar name beside the gated declaration",
-                    &[(
-                        "crates/grax/src/kv/mod.rs",
-                        "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\nmod Adaptor {}\n",
-                    )],
-                    false,
-                ),
-                (
-                    "a path attribute to a file that declares the module",
-                    &[
-                        (
-                            "crates/grax/src/sibling.rs",
-                            "#[path = \"kv/check.rs\"]\nmod check;\n",
-                        ),
-                        ("crates/grax/src/kv/check.rs", "mod adapter;\n"),
-                    ],
-                    true,
-                ),
-                (
-                    "a test target declaring an unrelated committed module",
-                    &[
-                        ("crates/grax/Cargo.toml", test_target),
-                        ("crates/grax/src/kv/check.rs", "mod other;\n"),
-                        ("crates/grax/src/kv/other.rs", "pub fn o() {}\n"),
-                    ],
-                    false,
-                ),
-                (
-                    "a test target declaring a module that is not committed",
-                    &[
-                        ("crates/grax/Cargo.toml", test_target),
-                        ("crates/grax/src/kv/check.rs", "mod missing;\n"),
-                    ],
-                    false,
-                ),
-                (
-                    "a test target with an inline module of the same name",
-                    &[
-                        ("crates/grax/Cargo.toml", test_target),
-                        (
-                            "crates/grax/src/kv/check.rs",
-                            "mod adapter { pub fn f() {} }\n",
-                        ),
-                    ],
-                    false,
-                ),
-            ],
+        assert_eq!(
+            excluded(
+                "unrelated",
+                format!("{gate}\nmod rocks_impl;\nmod Rocks_Implx {{}}\n")
+            ),
+            both
         );
-    }
-
-    #[test]
-    fn a_target_file_that_declares_a_file_style_module_keeps_it_in_production_scope() {
-        for (declares, in_scope) in [(true, true), (false, false)] {
-            let repo = TempRepo::new(if declares { "filestyle" } else { "filestyleno" });
-            repo.write("crates/grax/src/lib.rs", "pub mod kv;\n");
-            repo.write("crates/grax/src/kv/mod.rs", "pub fn base() {}\n");
-            let base = repo.commit("base");
-            repo.write(
-                "crates/grax/src/kv/mod.rs",
-                "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n",
-            );
-            repo.write("crates/grax/src/kv/adapter.rs", "mod lease;\n");
-            repo.write("crates/grax/src/kv/adapter/lease.rs", "pub fn l() {}\n");
-            if declares {
-                repo.write(
-                    "crates/grax/Cargo.toml",
-                    "[package]\nname = \"grax\"\n\n[[test]]\nname = \"t\"\npath = \"src/kv/check.rs\"\n",
-                );
-                repo.write("crates/grax/src/kv/check.rs", "mod adapter;\n");
-            }
-            repo.commit("head");
-            let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
-            let excluded = changes
-                .exclusions
-                .iter()
-                .filter(|e| e.reason == BACKEND_GATED)
-                .count();
-            assert_eq!(excluded == 0, in_scope, "declares: {declares}, {excluded}");
-            assert!(declares || excluded == 2);
+        for (name, kv) in [
+            (
+                "lone mixed-case declaration",
+                format!("{gate}\nmod Rocks_Impl;\n"),
+            ),
+            (
+                "mixed-case inline competitor",
+                format!("{gate}\nmod rocks_impl;\n{off}\nmod Rocks_Impl {{\n    mod lease;\n}}\n"),
+            ),
+            (
+                "exact-case inline competitor",
+                format!("{gate}\nmod rocks_impl;\n{off}\nmod rocks_impl {{\n    mod lease;\n}}\n"),
+            ),
+            (
+                "mixed gating",
+                "#[cfg(all(feature = \"backend-rocksdb\", unix))]\nmod rocks_impl;\n".to_owned(),
+            ),
+            ("no gating", "mod rocks_impl;\n".to_owned()),
+            (
+                "macro-declared competitor",
+                format!(
+                    "macro_rules! m {{ ($n:ident) => {{ mod $n; }} }}\n{gate}\nmod rocks_impl;\n{off}\nm!(rocks_impl);\n"
+                ),
+            ),
+            (
+                "macro invocation alone",
+                format!("{gate}\nmod rocks_impl;\nm!(rocks_impl);\n"),
+            ),
+            (
+                "redirected",
+                format!("{gate}\n#[path = \"rocks_impl/mod.rs\"]\nmod rocks_impl;\n"),
+            ),
+        ] {
+            assert_eq!(excluded("kept", kv), Vec::<String>::new(), "{name}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_include_of_a_symlink_outside_the_scanned_roots_keeps_gated_files_in_scope() {
-        let repo = TempRepo::new("symlinkroute");
-        repo.write("crates/grax/src/lib.rs", "pub mod kv;\n");
-        repo.write("crates/grax/src/kv/mod.rs", "pub fn base() {}\n");
+        // A manifest target naming the file keeps it in scope.
+        let manifest = "[package]\nname = \"grax-storage\"\n\n[[test]]\nname = \"t\"\npath = \"src/kv/rocks_impl/lease.rs\"\n";
+        assert_eq!(
+            gated_exclusions(
+                "manifest",
+                &format!("{gate}\nmod rocks_impl;\n"),
+                &[("crates/grax-storage/Cargo.toml", manifest)]
+            ),
+            Vec::<String>::new()
+        );
+        // A gated tree that is not listed stays in scope, whatever its chain.
+        let repo = TempRepo::new("unlisted");
+        repo.write(&format!("{STORAGE}/lib.rs"), "pub mod kv;\n");
+        repo.write(&format!("{STORAGE}/kv/mod.rs"), "pub fn base() {}\n");
         let base = repo.commit("base");
         repo.write(
-            "crates/grax/src/kv/mod.rs",
-            "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n",
+            &format!("{STORAGE}/kv/mod.rs"),
+            &format!("{gate}\nmod other_tree;\n"),
         );
-        repo.write("crates/grax/src/kv/adapter/mod.rs", "mod lease;\n");
-        repo.write("crates/grax/src/kv/adapter/lease.rs", "pub fn l() {}\n");
         repo.write(
-            "crates/grax/tests/it.rs",
-            "include!(\"../../../link.rs\");\n",
+            &format!("{STORAGE}/kv/other_tree/mod.rs"),
+            "pub fn o() {}\n",
         );
-        std::os::unix::fs::symlink(
-            "crates/grax/src/kv/adapter/lease.rs",
-            repo.path().join("link.rs"),
-        )
-        .expect("symlink");
-        let head = repo.commit("head");
-        assert!(repo
-            .git(&["ls-tree", &head, "link.rs"])
-            .starts_with("120000 blob"));
+        repo.commit("head");
         let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
-        assert!(
-            !changes.exclusions.iter().any(|e| e.reason == BACKEND_GATED),
-            "{:?}",
-            changes.exclusions
-        );
+        assert!(changes.exclusions.iter().all(|e| e.reason != BACKEND_GATED));
+        assert!(changes
+            .added
+            .contains_key(&RepoPath::parse(&format!("{STORAGE}/kv/other_tree/mod.rs")).unwrap()));
     }
 
     #[cfg(unix)]
@@ -994,61 +641,6 @@ mod tests {
         );
         let error = read_blob_if_present(repo.path(), &head, &path("link.rs")).expect_err("link");
         assert!(error.contains("120000"), "{error}");
-    }
-
-    #[test]
-    fn a_manifest_that_is_not_utf8_keeps_gated_files_in_production_scope() {
-        let repo = TempRepo::new("manifestbytes");
-        repo.write("crates/grax/src/lib.rs", "pub mod kv;\n");
-        repo.write("crates/grax/src/kv/mod.rs", "pub fn base() {}\n");
-        let base = repo.commit("base");
-        repo.write(
-            "crates/grax/src/kv/mod.rs",
-            "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n",
-        );
-        repo.write("crates/grax/src/kv/adapter/mod.rs", "pub fn l() {}\n");
-        std::fs::write(repo.root.join("crates/grax/Cargo.toml"), [0xff, 0xfe, b'[']).unwrap();
-        repo.commit("head");
-        let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
-        assert!(!changes.exclusions.iter().any(|e| e.reason == BACKEND_GATED));
-    }
-
-    #[test]
-    fn listing_a_directory_distinguishes_files_from_what_it_cannot_read() {
-        let repo = TempRepo::new("listing");
-        repo.write("crates/grax/src/lib.rs", "pub fn f() {}\n");
-        repo.write("crates/grax/src/kv/mod.rs", "pub fn g() {}\n");
-        repo.write("crates/grax/src/kv/odd name.rs", "pub fn h() {}\n");
-        repo.write("crates/grax-index/src/lib.rs", "pub fn i() {}\n");
-        let head = repo.commit("one");
-        let names = |dir: &str| -> Result<Vec<String>, String> {
-            Ok(list_blobs_under(repo.path(), &head, dir)?
-                .iter()
-                .map(ToString::to_string)
-                .collect())
-        };
-        assert_eq!(
-            names("crates/grax/src"),
-            Ok(vec![
-                "crates/grax/src/kv/mod.rs".to_owned(),
-                "crates/grax/src/kv/odd name.rs".to_owned(),
-                "crates/grax/src/lib.rs".to_owned(),
-            ])
-        );
-        assert_eq!(names("crates/grax/missing"), Ok(vec![]));
-        assert!(list_blobs_under(repo.path(), &"0".repeat(40), "crates/grax/src").is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn listing_a_directory_with_a_symlink_fails_closed() {
-        let repo = TempRepo::new("listinglink");
-        repo.write("crates/grax/src/lib.rs", "pub fn f() {}\n");
-        std::os::unix::fs::symlink("lib.rs", repo.path().join("crates/grax/src/alias.rs"))
-            .expect("symlink");
-        let head = repo.commit("one");
-        let error = list_blobs_under(repo.path(), &head, "crates/grax/src").expect_err("symlink");
-        assert!(error.contains("not a plain file"), "{error}");
     }
 
     #[test]

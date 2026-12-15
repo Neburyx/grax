@@ -8,6 +8,8 @@ mod definitions;
 mod fixtures;
 mod lease;
 mod lifecycle;
+#[cfg(test)]
+mod ordering;
 mod owner;
 mod read;
 #[cfg(test)]
@@ -32,6 +34,8 @@ use definitions::{column_family_name, NativeDb, NativeTxn};
 use lease::LeaseRegistry;
 pub(crate) use lifecycle::RocksDatabaseLifecycle;
 pub(crate) use read::RocksLocalRead;
+#[cfg(test)]
+pub(crate) use read::RocksValueGuard;
 pub(crate) use snapshot::{RocksSnapshot, RocksTraversal};
 pub(crate) use traversal::RocksBorrowingTraversal;
 pub(crate) use write::RocksWriteSession;

@@ -11,6 +11,7 @@
 //! is read from two sources: the declarations in `cargo metadata` and the resolution in `cargo tree`.
 //! The support crates' backend forwarding ([`support_forwarding`]) is read the same two ways.
 
+pub mod backend_map;
 pub mod support_forwarding;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1452,6 +1453,7 @@ fn evaluate() -> Vec<Violation> {
     violations.extend(storage_selection_violations());
     violations.extend(rocksdb_policy_violations());
     violations.extend(support_forwarding::support_forwarding_violations());
+    violations.extend(backend_map::backend_map_violations());
     violations
 }
 

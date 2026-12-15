@@ -1,12 +1,16 @@
 //! Backend-neutral storage vocabulary. See `BACKEND_ADDITION.md` (in this same directory) for the
 //! checked map from every obligation this module declares to its selected implementation.
 
+#[cfg(test)]
+mod backend_map;
 pub(crate) mod batch;
 pub(crate) mod codec;
 pub(crate) mod family;
 #[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
 pub(crate) mod fault;
 pub(crate) mod lifecycle;
+#[cfg(test)]
+mod ordering_cases;
 pub(crate) mod owner;
 pub(crate) mod point;
 #[cfg(feature = "backend-redb")]

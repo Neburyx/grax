@@ -1,0 +1,935 @@
+//! Ordering inventory and cases shared by the ordering evidence of every backend selection: the
+//! 24-family proof inventory, the fixed-width and `prop_index` key shapes with their semantic
+//! orders, and the byte-boundary cases. Nothing here depends on an engine, so each selection checks
+//! its persisted order against the same expectations.
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+
+use grax_core::{cmp::total_cmp, Value as CoreValue};
+
+use super::codec::Codec;
+use super::family::CfId;
+use crate::tables;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ScalarTextKind {
+    U32,
+    U64,
+    Utf8,
+}
+
+pub(super) const SCALAR_TEXT_FAMILIES: [(CfId, ScalarTextKind, &str); 13] = [
+    (CfId::Nodes, ScalarTextKind::U64, "nodes"),
+    (CfId::Edges, ScalarTextKind::U64, "edges"),
+    (CfId::LabelRev, ScalarTextKind::U32, "label_rev"),
+    (CfId::ReltypeRev, ScalarTextKind::U32, "reltype_rev"),
+    (CfId::PropkeyRev, ScalarTextKind::U32, "propkey_rev"),
+    (
+        CfId::StatLabelCount,
+        ScalarTextKind::U32,
+        "stat_label_count",
+    ),
+    (
+        CfId::StatReltypeCount,
+        ScalarTextKind::U32,
+        "stat_reltype_count",
+    ),
+    (
+        CfId::IndexNextGeneration,
+        ScalarTextKind::U32,
+        "index_next_generation",
+    ),
+    (CfId::IndexJobs, ScalarTextKind::U32, "index_jobs"),
+    (CfId::Meta, ScalarTextKind::Utf8, "meta"),
+    (CfId::LabelFwd, ScalarTextKind::Utf8, "label_fwd"),
+    (CfId::ReltypeFwd, ScalarTextKind::Utf8, "reltype_fwd"),
+    (CfId::PropkeyFwd, ScalarTextKind::Utf8, "propkey_fwd"),
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FixedShape {
+    Out,
+    Pair,
+    Label,
+    Degree,
+    NodeTy,
+    IndexDef,
+    Generation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FixedKey {
+    Out {
+        node: u64,
+        ty: u32,
+        edge: u64,
+    },
+    Pair {
+        src: u64,
+        dst: u64,
+        ty: u32,
+        edge: u64,
+    },
+    Label {
+        label: u32,
+        node: u64,
+    },
+    Degree {
+        node: u64,
+        dir: u8,
+        ty: u32,
+    },
+    NodeTy {
+        node: u64,
+        ty: u32,
+    },
+    IndexDef {
+        label: u32,
+        prop: u32,
+    },
+    Generation {
+        index: u32,
+        generation: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FixedBytes {
+    B8([u8; 8]),
+    B12([u8; 12]),
+    B13([u8; 13]),
+    B20([u8; 20]),
+    B28([u8; 28]),
+}
+
+pub(super) const FIXED_COMPOSITE_FAMILIES: [(CfId, FixedShape, &str); 10] = [
+    (CfId::OutAdj, FixedShape::Out, "out_adj"),
+    (CfId::InAdj, FixedShape::Out, "in_adj"),
+    (CfId::OutPair, FixedShape::Pair, "out_pair"),
+    (CfId::LabelIndex, FixedShape::Label, "label_index"),
+    (CfId::Degree, FixedShape::Degree, "degree"),
+    (CfId::SelfLoopDegree, FixedShape::NodeTy, "self_loop_degree"),
+    (
+        CfId::IndexByDefinition,
+        FixedShape::IndexDef,
+        "index_by_definition",
+    ),
+    (CfId::IndexCatalog, FixedShape::Generation, "index_catalog"),
+    (
+        CfId::StatIndexEntryCount,
+        FixedShape::Generation,
+        "stat_index_entry_count",
+    ),
+    (
+        CfId::StatIndexDistinctCount,
+        FixedShape::Generation,
+        "stat_index_distinct_count",
+    ),
+];
+
+pub(super) const EXPECTED_FAMILY_NAME_ORDER: [&str; 24] = [
+    "meta",
+    "nodes",
+    "edges",
+    "label_fwd",
+    "label_rev",
+    "reltype_fwd",
+    "reltype_rev",
+    "propkey_fwd",
+    "propkey_rev",
+    "out_adj",
+    "in_adj",
+    "out_pair",
+    "label_index",
+    "degree",
+    "stat_label_count",
+    "stat_reltype_count",
+    "self_loop_degree",
+    "index_by_definition",
+    "index_catalog",
+    "prop_index",
+    "index_next_generation",
+    "stat_index_entry_count",
+    "stat_index_distinct_count",
+    "index_jobs",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OrderingProof {
+    ScalarText(ScalarTextKind),
+    FixedComposite(FixedShape),
+    VariablePropertyIndex,
+}
+
+impl OrderingProof {
+    pub(super) const fn key_codec(self) -> Codec {
+        match self {
+            Self::ScalarText(ScalarTextKind::U32) => Codec::U32,
+            Self::ScalarText(ScalarTextKind::U64) => Codec::U64,
+            Self::ScalarText(ScalarTextKind::Utf8) => Codec::Utf8,
+            Self::FixedComposite(shape) => shape.codec(),
+            Self::VariablePropertyIndex => Codec::Bytes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct OrderingProofEntry {
+    pub(super) family: CfId,
+    pub(super) proof: OrderingProof,
+    pub(super) expected_name: &'static str,
+    pub(super) expected_codec: Codec,
+}
+
+pub(super) fn complete_ordering_proof_mapping() -> Vec<OrderingProofEntry> {
+    SCALAR_TEXT_FAMILIES
+        .into_iter()
+        .map(|(family, kind, expected_name)| OrderingProofEntry {
+            family,
+            proof: OrderingProof::ScalarText(kind),
+            expected_name,
+            expected_codec: OrderingProof::ScalarText(kind).key_codec(),
+        })
+        .chain(
+            FIXED_COMPOSITE_FAMILIES
+                .into_iter()
+                .map(|(family, shape, expected_name)| OrderingProofEntry {
+                    family,
+                    proof: OrderingProof::FixedComposite(shape),
+                    expected_name,
+                    expected_codec: OrderingProof::FixedComposite(shape).key_codec(),
+                }),
+        )
+        .chain([OrderingProofEntry {
+            family: CfId::PropIndex,
+            proof: OrderingProof::VariablePropertyIndex,
+            expected_name: "prop_index",
+            expected_codec: Codec::Bytes,
+        }])
+        .collect()
+}
+
+pub(super) fn expected_ordering_proof(family: CfId) -> Option<OrderingProof> {
+    SCALAR_TEXT_FAMILIES
+        .iter()
+        .find_map(|(candidate, kind, _name)| {
+            (*candidate == family).then_some(OrderingProof::ScalarText(*kind))
+        })
+        .or_else(|| {
+            FIXED_COMPOSITE_FAMILIES
+                .iter()
+                .find_map(|(candidate, shape, _name)| {
+                    (*candidate == family).then_some(OrderingProof::FixedComposite(*shape))
+                })
+        })
+        .or_else(|| (family == CfId::PropIndex).then_some(OrderingProof::VariablePropertyIndex))
+}
+
+pub(super) fn ordering_inventory_error(class: &str, detail: impl std::fmt::Display) -> String {
+    format!(
+        "ordering proof inventory divergence blocks Slice 2 acceptance under RD-005/RD-013; \
+         proof or family normalization is forbidden: class={class}, {detail}"
+    )
+}
+
+pub(super) fn validate_ordering_proof_mapping(
+    mapping: &[OrderingProofEntry],
+    inventory: &[CfId],
+) -> Result<(), String> {
+    let mut inventory_families = HashSet::new();
+    let mut inventory_names = HashSet::new();
+    for family in inventory {
+        if !inventory_families.insert(*family) {
+            return Err(ordering_inventory_error(
+                "duplicate-inventory-family",
+                format_args!("family={family:?}"),
+            ));
+        }
+        let name = family.descriptor().name;
+        if name.is_empty() || !inventory_names.insert(name) {
+            return Err(ordering_inventory_error(
+                "duplicate-or-empty-inventory-name",
+                format_args!("family={family:?}, name={name:?}"),
+            ));
+        }
+    }
+    let actual_name_order = inventory
+        .iter()
+        .map(|family| family.descriptor().name)
+        .collect::<Vec<_>>();
+    if inventory.len() == EXPECTED_FAMILY_NAME_ORDER.len()
+        && actual_name_order.as_slice() != EXPECTED_FAMILY_NAME_ORDER
+    {
+        return Err(ordering_inventory_error(
+            "inventory-membership-or-order-drift",
+            format_args!(
+                "expected_names={EXPECTED_FAMILY_NAME_ORDER:?}, actual_names={actual_name_order:?}"
+            ),
+        ));
+    }
+
+    let mut seen = Vec::<OrderingProofEntry>::new();
+    for entry in mapping {
+        if !inventory_families.contains(&entry.family) {
+            return Err(ordering_inventory_error(
+                "unexpected-family",
+                format_args!("entry={entry:?}"),
+            ));
+        }
+        if let Some(previous) = seen.iter().find(|prior| prior.family == entry.family) {
+            let class = if previous.proof == entry.proof {
+                "duplicate-disposition"
+            } else {
+                "conflicting-disposition"
+            };
+            return Err(ordering_inventory_error(
+                class,
+                format_args!(
+                    "family={:?}, first={:?}, next={:?}",
+                    entry.family, previous.proof, entry.proof
+                ),
+            ));
+        }
+        let descriptor = entry.family.descriptor();
+        if descriptor.name != entry.expected_name {
+            return Err(ordering_inventory_error(
+                "name-mismatch",
+                format_args!(
+                    "family={:?}, expected={:?}, actual={:?}",
+                    entry.family, entry.expected_name, descriptor.name
+                ),
+            ));
+        }
+        if descriptor.key != entry.expected_codec || entry.expected_codec != entry.proof.key_codec()
+        {
+            return Err(ordering_inventory_error(
+                "codec-mismatch",
+                format_args!(
+                    "family={:?}, proof={:?}, expected={:?}, actual={:?}",
+                    entry.family, entry.proof, entry.expected_codec, descriptor.key
+                ),
+            ));
+        }
+        let expected = expected_ordering_proof(entry.family).ok_or_else(|| {
+            ordering_inventory_error(
+                "missing-proof-definition",
+                format_args!("family={:?}", entry.family),
+            )
+        })?;
+        if entry.proof != expected {
+            return Err(ordering_inventory_error(
+                "wrong-disposition",
+                format_args!(
+                    "family={:?}, expected={expected:?}, actual={:?}",
+                    entry.family, entry.proof
+                ),
+            ));
+        }
+        seen.push(*entry);
+    }
+
+    if let Some(family) = inventory
+        .iter()
+        .find(|family| !seen.iter().any(|entry| entry.family == **family))
+    {
+        return Err(ordering_inventory_error(
+            "missing-disposition",
+            format_args!("family={family:?}"),
+        ));
+    }
+    if inventory.len() != 24 {
+        return Err(ordering_inventory_error(
+            "family-total-drift",
+            format_args!("expected=24, actual={}", inventory.len()),
+        ));
+    }
+    let scalar_count = mapping
+        .iter()
+        .filter(|entry| matches!(entry.proof, OrderingProof::ScalarText(_)))
+        .count();
+    let fixed_count = mapping
+        .iter()
+        .filter(|entry| matches!(entry.proof, OrderingProof::FixedComposite(_)))
+        .count();
+    let variable_count = mapping
+        .iter()
+        .filter(|entry| matches!(entry.proof, OrderingProof::VariablePropertyIndex))
+        .count();
+    if (scalar_count, fixed_count, variable_count, mapping.len()) != (13, 10, 1, 24) {
+        return Err(ordering_inventory_error(
+            "proof-group-arithmetic-drift",
+            format_args!(
+                "expected=13+10+1=24, actual={scalar_count}+{fixed_count}+{variable_count}={}",
+                mapping.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+impl FixedShape {
+    pub(super) const fn codec(self) -> Codec {
+        match self {
+            Self::IndexDef | Self::Generation => Codec::Fixed8,
+            Self::Label | Self::NodeTy => Codec::Fixed12,
+            Self::Degree => Codec::Fixed13,
+            Self::Out => Codec::Fixed20,
+            Self::Pair => Codec::Fixed28,
+        }
+    }
+}
+
+impl FixedKey {
+    pub(super) const fn shape(self) -> FixedShape {
+        match self {
+            Self::Out { .. } => FixedShape::Out,
+            Self::Pair { .. } => FixedShape::Pair,
+            Self::Label { .. } => FixedShape::Label,
+            Self::Degree { .. } => FixedShape::Degree,
+            Self::NodeTy { .. } => FixedShape::NodeTy,
+            Self::IndexDef { .. } => FixedShape::IndexDef,
+            Self::Generation { .. } => FixedShape::Generation,
+        }
+    }
+
+    pub(super) fn bytes(self) -> FixedBytes {
+        match self {
+            Self::Out { node, ty, edge } => FixedBytes::B20(tables::k_out(node, ty, edge)),
+            Self::Pair { src, dst, ty, edge } => {
+                FixedBytes::B28(tables::k_pair(src, dst, ty, edge))
+            }
+            Self::Label { label, node } => FixedBytes::B12(tables::k_label(label, node)),
+            Self::Degree { node, dir, ty } => FixedBytes::B13(tables::k_degree(node, dir, ty)),
+            Self::NodeTy { node, ty } => FixedBytes::B12(tables::k_node_ty(node, ty)),
+            Self::IndexDef { label, prop } => FixedBytes::B8(tables::k_index_def(label, prop)),
+            Self::Generation { index, generation } => {
+                FixedBytes::B8(tables::k_gen(index, generation))
+            }
+        }
+    }
+
+    pub(super) fn semantic_compare(self, other: Self) -> Result<Ordering, String> {
+        match (self, other) {
+            (
+                Self::Out {
+                    node: left_node,
+                    ty: left_ty,
+                    edge: left_edge,
+                },
+                Self::Out {
+                    node: right_node,
+                    ty: right_ty,
+                    edge: right_edge,
+                },
+            ) => Ok((left_node, left_ty, left_edge).cmp(&(right_node, right_ty, right_edge))),
+            (
+                Self::Pair {
+                    src: left_src,
+                    dst: left_dst,
+                    ty: left_ty,
+                    edge: left_edge,
+                },
+                Self::Pair {
+                    src: right_src,
+                    dst: right_dst,
+                    ty: right_ty,
+                    edge: right_edge,
+                },
+            ) => Ok((left_src, left_dst, left_ty, left_edge)
+                .cmp(&(right_src, right_dst, right_ty, right_edge))),
+            (
+                Self::Label {
+                    label: left_label,
+                    node: left_node,
+                },
+                Self::Label {
+                    label: right_label,
+                    node: right_node,
+                },
+            ) => Ok((left_label, left_node).cmp(&(right_label, right_node))),
+            (
+                Self::Degree {
+                    node: left_node,
+                    dir: left_dir,
+                    ty: left_ty,
+                },
+                Self::Degree {
+                    node: right_node,
+                    dir: right_dir,
+                    ty: right_ty,
+                },
+            ) => Ok((left_node, left_dir, left_ty).cmp(&(right_node, right_dir, right_ty))),
+            (
+                Self::NodeTy {
+                    node: left_node,
+                    ty: left_ty,
+                },
+                Self::NodeTy {
+                    node: right_node,
+                    ty: right_ty,
+                },
+            ) => Ok((left_node, left_ty).cmp(&(right_node, right_ty))),
+            (
+                Self::IndexDef {
+                    label: left_label,
+                    prop: left_prop,
+                },
+                Self::IndexDef {
+                    label: right_label,
+                    prop: right_prop,
+                },
+            ) => Ok((left_label, left_prop).cmp(&(right_label, right_prop))),
+            (
+                Self::Generation {
+                    index: left_index,
+                    generation: left_generation,
+                },
+                Self::Generation {
+                    index: right_index,
+                    generation: right_generation,
+                },
+            ) => Ok((left_index, left_generation).cmp(&(right_index, right_generation))),
+            pair => Err(format!(
+                "semantic comparator received mismatched key shapes: {pair:?}"
+            )),
+        }
+    }
+}
+
+impl FixedBytes {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::B8(value) => value,
+            Self::B12(value) => value,
+            Self::B13(value) => value,
+            Self::B20(value) => value,
+            Self::B28(value) => value,
+        }
+    }
+}
+
+pub(super) fn generated_fixed_key(
+    shape: FixedShape,
+    first_u64: u64,
+    second_u64: u64,
+    third_u64: u64,
+    first_u32: u32,
+    second_u32: u32,
+    dir: u8,
+) -> FixedKey {
+    match shape {
+        FixedShape::Out => FixedKey::Out {
+            node: first_u64,
+            ty: first_u32,
+            edge: third_u64,
+        },
+        FixedShape::Pair => FixedKey::Pair {
+            src: first_u64,
+            dst: second_u64,
+            ty: first_u32,
+            edge: third_u64,
+        },
+        FixedShape::Label => FixedKey::Label {
+            label: first_u32,
+            node: first_u64,
+        },
+        FixedShape::Degree => FixedKey::Degree {
+            node: first_u64,
+            dir,
+            ty: first_u32,
+        },
+        FixedShape::NodeTy => FixedKey::NodeTy {
+            node: first_u64,
+            ty: first_u32,
+        },
+        FixedShape::IndexDef => FixedKey::IndexDef {
+            label: first_u32,
+            prop: second_u32,
+        },
+        FixedShape::Generation => FixedKey::Generation {
+            index: first_u32,
+            generation: second_u32,
+        },
+    }
+}
+
+pub(super) const U32_TRANSITIONS: [(u32, u32); 4] = [
+    (0, u32::MAX),
+    (0xff, 0x100),
+    (0xffff, 0x1_0000),
+    (0xff_ffff, 0x100_0000),
+];
+
+pub(super) const U64_TRANSITIONS: [(u64, u64); 8] = [
+    (0, u64::MAX),
+    (0xff, 0x100),
+    (0xffff, 0x1_0000),
+    (0xff_ffff, 0x100_0000),
+    (0xffff_ffff, 0x1_0000_0000),
+    (0xff_ffff_ffff, 0x100_0000_0000),
+    (0xffff_ffff_ffff, 0x1_0000_0000_0000),
+    (0xff_ffff_ffff_ffff, 0x100_0000_0000_0000),
+];
+
+pub(super) fn directed_fixed_pairs(shape: FixedShape) -> Vec<(FixedKey, FixedKey)> {
+    let mut pairs = Vec::new();
+    match shape {
+        FixedShape::Out => {
+            for (left, right) in U64_TRANSITIONS {
+                pairs.push((
+                    FixedKey::Out {
+                        node: left,
+                        ty: u32::MAX,
+                        edge: u64::MAX,
+                    },
+                    FixedKey::Out {
+                        node: right,
+                        ty: 0,
+                        edge: 0,
+                    },
+                ));
+                pairs.push((
+                    FixedKey::Out {
+                        node: 7,
+                        ty: 11,
+                        edge: left,
+                    },
+                    FixedKey::Out {
+                        node: 7,
+                        ty: 11,
+                        edge: right,
+                    },
+                ));
+            }
+            for (left, right) in U32_TRANSITIONS {
+                pairs.push((
+                    FixedKey::Out {
+                        node: 7,
+                        ty: left,
+                        edge: u64::MAX,
+                    },
+                    FixedKey::Out {
+                        node: 7,
+                        ty: right,
+                        edge: 0,
+                    },
+                ));
+            }
+        }
+        FixedShape::Pair => {
+            for (left, right) in U64_TRANSITIONS {
+                pairs.push((
+                    FixedKey::Pair {
+                        src: left,
+                        dst: u64::MAX,
+                        ty: u32::MAX,
+                        edge: u64::MAX,
+                    },
+                    FixedKey::Pair {
+                        src: right,
+                        dst: 0,
+                        ty: 0,
+                        edge: 0,
+                    },
+                ));
+                pairs.push((
+                    FixedKey::Pair {
+                        src: 7,
+                        dst: left,
+                        ty: u32::MAX,
+                        edge: u64::MAX,
+                    },
+                    FixedKey::Pair {
+                        src: 7,
+                        dst: right,
+                        ty: 0,
+                        edge: 0,
+                    },
+                ));
+                pairs.push((
+                    FixedKey::Pair {
+                        src: 7,
+                        dst: 11,
+                        ty: 13,
+                        edge: left,
+                    },
+                    FixedKey::Pair {
+                        src: 7,
+                        dst: 11,
+                        ty: 13,
+                        edge: right,
+                    },
+                ));
+            }
+            for (left, right) in U32_TRANSITIONS {
+                pairs.push((
+                    FixedKey::Pair {
+                        src: 7,
+                        dst: 11,
+                        ty: left,
+                        edge: u64::MAX,
+                    },
+                    FixedKey::Pair {
+                        src: 7,
+                        dst: 11,
+                        ty: right,
+                        edge: 0,
+                    },
+                ));
+            }
+        }
+        FixedShape::Label => {
+            for (left, right) in U32_TRANSITIONS {
+                pairs.push((
+                    FixedKey::Label {
+                        label: left,
+                        node: u64::MAX,
+                    },
+                    FixedKey::Label {
+                        label: right,
+                        node: 0,
+                    },
+                ));
+            }
+            for (left, right) in U64_TRANSITIONS {
+                pairs.push((
+                    FixedKey::Label {
+                        label: 7,
+                        node: left,
+                    },
+                    FixedKey::Label {
+                        label: 7,
+                        node: right,
+                    },
+                ));
+            }
+        }
+        FixedShape::Degree => {
+            for (left, right) in U64_TRANSITIONS {
+                pairs.push((
+                    FixedKey::Degree {
+                        node: left,
+                        dir: 1,
+                        ty: u32::MAX,
+                    },
+                    FixedKey::Degree {
+                        node: right,
+                        dir: 0,
+                        ty: 0,
+                    },
+                ));
+            }
+            pairs.push((
+                FixedKey::Degree {
+                    node: 7,
+                    dir: 0,
+                    ty: u32::MAX,
+                },
+                FixedKey::Degree {
+                    node: 7,
+                    dir: 1,
+                    ty: 0,
+                },
+            ));
+            for (left, right) in U32_TRANSITIONS {
+                pairs.push((
+                    FixedKey::Degree {
+                        node: 7,
+                        dir: 1,
+                        ty: left,
+                    },
+                    FixedKey::Degree {
+                        node: 7,
+                        dir: 1,
+                        ty: right,
+                    },
+                ));
+            }
+        }
+        FixedShape::NodeTy => {
+            for (left, right) in U64_TRANSITIONS {
+                pairs.push((
+                    FixedKey::NodeTy {
+                        node: left,
+                        ty: u32::MAX,
+                    },
+                    FixedKey::NodeTy { node: right, ty: 0 },
+                ));
+            }
+            for (left, right) in U32_TRANSITIONS {
+                pairs.push((
+                    FixedKey::NodeTy { node: 7, ty: left },
+                    FixedKey::NodeTy { node: 7, ty: right },
+                ));
+            }
+        }
+        FixedShape::IndexDef => {
+            for (left, right) in U32_TRANSITIONS {
+                pairs.push((
+                    FixedKey::IndexDef {
+                        label: left,
+                        prop: u32::MAX,
+                    },
+                    FixedKey::IndexDef {
+                        label: right,
+                        prop: 0,
+                    },
+                ));
+                pairs.push((
+                    FixedKey::IndexDef {
+                        label: 7,
+                        prop: left,
+                    },
+                    FixedKey::IndexDef {
+                        label: 7,
+                        prop: right,
+                    },
+                ));
+            }
+        }
+        FixedShape::Generation => {
+            for (left, right) in U32_TRANSITIONS {
+                pairs.push((
+                    FixedKey::Generation {
+                        index: left,
+                        generation: u32::MAX,
+                    },
+                    FixedKey::Generation {
+                        index: right,
+                        generation: 0,
+                    },
+                ));
+                pairs.push((
+                    FixedKey::Generation {
+                        index: 7,
+                        generation: left,
+                    },
+                    FixedKey::Generation {
+                        index: 7,
+                        generation: right,
+                    },
+                ));
+            }
+        }
+    }
+    pairs.push((
+        generated_fixed_key(shape, 0, 0, 0, 0, 0, 0),
+        generated_fixed_key(shape, u64::MAX, u64::MAX, u64::MAX, u32::MAX, u32::MAX, 1),
+    ));
+    pairs
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct VariableKey {
+    pub(super) index: u32,
+    pub(super) generation: u32,
+    pub(super) value: CoreValue,
+    pub(super) node: u64,
+}
+
+impl VariableKey {
+    pub(super) fn bytes(&self) -> Result<Vec<u8>, String> {
+        let order_key = crate::order_key::encode(&self.value).map_err(|error| {
+            format!(
+                "canonical prop_index key rejected value {:?}: {error}",
+                self.value
+            )
+        })?;
+        Ok(tables::k_prop_index(
+            self.index,
+            self.generation,
+            &order_key,
+            self.node,
+        ))
+    }
+
+    pub(super) fn semantic_compare(&self, other: &Self) -> Ordering {
+        self.index
+            .cmp(&other.index)
+            .then_with(|| self.generation.cmp(&other.generation))
+            .then_with(|| total_cmp(&self.value, &other.value))
+            .then_with(|| self.node.cmp(&other.node))
+    }
+}
+
+/// The directed `prop_index` key pairs: each pair is ordered by its semantic comparison, across the
+/// boundaries between the index, generation, value kind, value and node positions.
+pub(super) fn directed_variable_pairs() -> Vec<(VariableKey, VariableKey)> {
+    let key = |index, generation, value, node| VariableKey {
+        index,
+        generation,
+        value,
+        node,
+    };
+    vec![
+        (
+            key(0, u32::MAX, CoreValue::Str("z".into()), u64::MAX),
+            key(1, 0, CoreValue::Bool(false), 0),
+        ),
+        (
+            key(7, 8, CoreValue::Str("z".into()), u64::MAX),
+            key(7, 9, CoreValue::Bool(false), 0),
+        ),
+        (
+            key(7, 9, CoreValue::Bool(true), u64::MAX),
+            key(7, 9, CoreValue::Int(i64::MIN), 0),
+        ),
+        (
+            key(7, 9, CoreValue::Int(i64::MAX), u64::MAX),
+            key(7, 9, CoreValue::Str(String::new()), 0),
+        ),
+        (
+            key(7, 9, CoreValue::Float(f64::NEG_INFINITY), u64::MAX),
+            key(7, 9, CoreValue::Int(i64::MIN), 0),
+        ),
+        (
+            key(7, 9, CoreValue::Int(i64::MAX), u64::MAX),
+            key(7, 9, CoreValue::Float(f64::INFINITY), 0),
+        ),
+        (
+            key(7, 9, CoreValue::Float(f64::INFINITY), u64::MAX),
+            key(7, 9, CoreValue::Float(f64::NAN), 0),
+        ),
+        (
+            key(7, 9, CoreValue::Int(1), 10),
+            key(7, 9, CoreValue::Float(1.0), 11),
+        ),
+        (
+            key(7, 9, CoreValue::Float(-0.0), 10),
+            key(7, 9, CoreValue::Int(0), 11),
+        ),
+        (
+            key(7, 9, CoreValue::Int(1), 10),
+            key(7, 9, CoreValue::Float(1.0), 10),
+        ),
+        (
+            key(7, 9, CoreValue::Float(-0.0), 10),
+            key(7, 9, CoreValue::Float(0.0), 10),
+        ),
+        (
+            key(7, 9, CoreValue::Str("a".into()), u64::MAX),
+            key(7, 9, CoreValue::Str("a\0".into()), 0),
+        ),
+        (
+            key(7, 9, CoreValue::Str("a\0".into()), u64::MAX),
+            key(7, 9, CoreValue::Str("aa".into()), 0),
+        ),
+        (
+            key(7, 9, CoreValue::Str("same".into()), u64::MAX - 1),
+            key(7, 9, CoreValue::Str("same".into()), u64::MAX),
+        ),
+        (
+            key(7, u32::MAX - 1, CoreValue::Str("z".into()), u64::MAX),
+            key(7, u32::MAX, CoreValue::Bool(false), 0),
+        ),
+        (
+            key(7, 0xff, CoreValue::Str("z".into()), u64::MAX),
+            key(7, 0x100, CoreValue::Bool(false), 0),
+        ),
+        (
+            key(7, 9, CoreValue::Str("same".into()), 0xff),
+            key(7, 9, CoreValue::Str("same".into()), 0x100),
+        ),
+    ]
+}

@@ -1222,7 +1222,7 @@ enum RedbLocalTraversalTable<'txn> {
     SelfLoopDegree(redb::Table<'txn, &'static [u8; 12], u64>),
 }
 
-struct RedbLocalTraversalOwner<'txn> {
+pub(crate) struct RedbLocalTraversalOwner<'txn> {
     table: RedbLocalTraversalTable<'txn>,
     _not_send: PhantomData<Rc<()>>,
 }

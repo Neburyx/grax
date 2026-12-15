@@ -374,9 +374,11 @@ mod tests {
                 .to_str()
                 .expect("utf-8 path")
                 .to_owned();
-            // The two support modules are declared test-only inside the gated module, and the
+            // The support modules are declared test-only inside the gated module, and the
             // test-only proof takes precedence for them; every other file must be proven gated.
-            let support = relative.ends_with("/fixtures.rs") || relative.ends_with("/scratch.rs");
+            let support = relative.ends_with("/fixtures.rs")
+                || relative.ends_with("/scratch.rs")
+                || relative.ends_with("/ordering.rs");
             if support {
                 assert!(working_tree_test_only(&root, &relative), "{relative}");
             } else {

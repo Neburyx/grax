@@ -12,6 +12,9 @@ use crate::kv::codec::{Codec, CodecError, DecodedValue, LogicalValue};
 use crate::kv::family::CfId;
 #[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
 use crate::kv::fault::FaultPlan;
+use crate::kv::identity::{
+    CompatibilityMismatch, DetectedIdentity, IntendedIdentity, LayoutFinding, RecordedEngine,
+};
 use crate::kv::lifecycle::{
     database_physical_bytes, DatabaseLifecycle, MaintenanceOutcome, MeasurementAvailability,
     SelectedDatabaseLifecycle,
@@ -811,10 +814,22 @@ impl Database {
             let snapshot = owner.begin_read()?;
             let found = crate::read::meta_u64(&snapshot, M_SCHEMA_VERSION)?;
             if found != SCHEMA_VERSION as u64 {
-                return Err(StorageError::MigrationRequired {
-                    found,
-                    expected: SCHEMA_VERSION as u64,
-                });
+                let engine = crate::read::meta_present(&snapshot, M_STORAGE_ENGINE, |bytes| {
+                    Ok(RecordedEngine::from_present(bytes))
+                })?
+                .unwrap_or(RecordedEngine::NotRecorded);
+                return Err(StorageError::migration_required(CompatibilityMismatch {
+                    intended: IntendedIdentity {
+                        engine: SelectedDatabaseLifecycle::ENGINE,
+                        schema: SCHEMA_VERSION as u64,
+                    },
+                    detected: DetectedIdentity {
+                        target_kind: admission.target().kind(),
+                        engine,
+                        schema: Some(found),
+                        layout: LayoutFinding::NotInspected,
+                    },
+                }));
             }
             let uuid = DatabaseId(
                 crate::read::meta_u128(&snapshot, M_UUID)?
@@ -2107,7 +2122,7 @@ fn intern_neutral(
 }
 
 /// Initialize a freshly created, empty database: open every family once (auto-creating it) and
-/// write the 13 fresh metadata values in one Immediate transaction, committed exactly once with
+/// write the 14 fresh metadata values in one Immediate transaction, committed exactly once with
 /// `commit_seq == 0` (`WriteSession::commit`'s own read-then-increment semantics would otherwise
 /// turn a freshly written `0` into `1`). Shared by `create_with_config` and
 /// `create_with_fault_plan_for_test` so the two constructors cannot drift.
@@ -2123,7 +2138,8 @@ fn initialize_fresh_database(
     session.commit()
 }
 
-/// Write the fresh-database `meta` scalars (schema version, UUID, all counters at 0).
+/// Write the fresh-database `meta` scalars (schema version, UUID, the selected engine's name, all
+/// counters at 0).
 fn write_fresh_meta(
     session: &impl InitializationSession,
     uuid: DatabaseId,
@@ -2137,6 +2153,15 @@ fn write_fresh_meta(
         CfId::Meta,
         LogicalValue::Utf8(M_UUID),
         LogicalValue::Bytes(&uuid.0.to_be_bytes()),
+    )?;
+    session.logical_put(
+        CfId::Meta,
+        LogicalValue::Utf8(M_STORAGE_ENGINE),
+        LogicalValue::Bytes(
+            SelectedDatabaseLifecycle::ENGINE
+                .persisted_name()
+                .as_bytes(),
+        ),
     )?;
     session.logical_put(
         CfId::Meta,

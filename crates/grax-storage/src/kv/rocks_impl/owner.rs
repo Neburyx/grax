@@ -189,7 +189,11 @@ impl RocksDatabaseOwner {
 mod tests {
     use crate::{
         kv::{
-            lifecycle::{MaintenanceOutcome, MeasurementAvailability},
+            identity::{
+                CompatibilityMismatch, DetectedIdentity, EngineIdentity, IntendedIdentity,
+                LayoutFinding, RecordedEngine,
+            },
+            lifecycle::{DatabaseTargetKind, MaintenanceOutcome, MeasurementAvailability},
             owner::DatabaseOwner,
             traversal::SnapshotDiagnostics,
         },
@@ -379,10 +383,14 @@ mod tests {
 
         let native = open_native(&path).unwrap();
         let meta = raw_rows(&native, CfId::Meta);
-        assert_eq!(meta.len(), 13);
+        assert_eq!(meta.len(), 14);
         assert!(meta.contains(&(
             tables::M_SCHEMA_VERSION.as_bytes().to_vec(),
             (SCHEMA_VERSION as u64).to_be_bytes().to_vec()
+        )));
+        assert!(meta.contains(&(
+            tables::M_STORAGE_ENGINE.as_bytes().to_vec(),
+            b"rocksdb".to_vec()
         )));
         for family in CfId::ALL.into_iter().filter(|family| *family != CfId::Meta) {
             assert!(raw_rows(&native, family).is_empty(), "{family:?}");
@@ -392,6 +400,48 @@ mod tests {
         let reopened = Database::open(&path).unwrap();
         assert_eq!(reopened.database_id(), id);
         assert_eq!(reopened.commit_seq().unwrap(), 0);
+    }
+
+    #[test]
+    fn rocks_lifecycle_names_the_rocksdb_engine() {
+        assert_eq!(RocksDatabaseLifecycle::ENGINE, EngineIdentity::RocksDb);
+    }
+
+    #[test]
+    fn schema_mismatch_reports_intended_and_detected_identity_for_a_rocksdb_store() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        let created = Database::create(&path).unwrap();
+        created.tamper_schema_version_for_test(1).unwrap();
+        drop(created);
+
+        let error = expect_err(Database::open(&path).map(drop));
+        assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
+        match error {
+            StorageError::MigrationRequired {
+                found,
+                expected,
+                compatibility,
+            } => {
+                assert_eq!((found, expected), (1, SCHEMA_VERSION as u64));
+                assert_eq!(
+                    *compatibility,
+                    CompatibilityMismatch {
+                        intended: IntendedIdentity {
+                            engine: EngineIdentity::RocksDb,
+                            schema: SCHEMA_VERSION as u64,
+                        },
+                        detected: DetectedIdentity {
+                            target_kind: Some(DatabaseTargetKind::Directory),
+                            engine: RecordedEngine::Recorded(EngineIdentity::RocksDb),
+                            schema: Some(1),
+                            layout: LayoutFinding::NotInspected,
+                        },
+                    }
+                );
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
     }
 
     #[test]
@@ -413,7 +463,7 @@ mod tests {
         let error = expect_err(Database::open(&path).map(drop));
         assert!(matches!(
             error,
-            StorageError::MigrationRequired { found: 0, expected }
+            StorageError::MigrationRequired { found: 0, expected, .. }
                 if expected == SCHEMA_VERSION as u64
         ));
 

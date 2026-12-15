@@ -22,6 +22,7 @@ use super::{
     batch::MutationBatch,
     codec::{Codec, CodecError, DecodedValue, LogicalValue},
     family::CfId,
+    identity::EngineIdentity,
     lifecycle::{
         destroy_directory_target, maintain_to_fixed_point, measure_target_physical_bytes,
         path_traverses_symlink, resolve_portable_target, DatabaseCopyAttempt, DatabaseLifecycle,
@@ -39,6 +40,8 @@ use super::{
 pub(crate) struct RedbDatabaseLifecycle;
 
 impl DatabaseLifecycle for RedbDatabaseLifecycle {
+    const ENGINE: EngineIdentity = EngineIdentity::Redb;
+
     fn resolve_target(path: &Path) -> Result<DatabaseTarget, StorageError> {
         resolve_portable_target(path)
     }
@@ -2837,7 +2840,10 @@ mod tests {
     };
     use redb::{ReadableDatabase, TableHandle};
 
-    use crate::{record::NodeRecord, Database, SnapshotRead};
+    use crate::{
+        record::NodeRecord, CompatibilityMismatch, Database, DetectedIdentity, IntendedIdentity,
+        LayoutFinding, RecordedEngine, SnapshotRead,
+    };
 
     use super::*;
 
@@ -7227,5 +7233,208 @@ mod tests {
         drop(meta);
         drop(read);
         raw_owned.close().unwrap();
+    }
+
+    #[test]
+    fn redb_lifecycle_names_the_redb_engine() {
+        assert_eq!(RedbDatabaseLifecycle::ENGINE, EngineIdentity::Redb);
+    }
+
+    /// Set (`Some`) or remove (`None`) one raw `meta` value in a closed database file.
+    fn set_raw_meta(path: &Path, key: &'static str, value: Option<&[u8]>) {
+        let raw = redb::Database::open(path).unwrap();
+        let write = raw.begin_write().unwrap();
+        {
+            let mut meta = write.open_table(definitions::META).unwrap();
+            match value {
+                Some(value) => {
+                    meta.insert(key, value).unwrap();
+                }
+                None => {
+                    meta.remove(key).unwrap();
+                }
+            }
+        }
+        write.commit().unwrap();
+    }
+
+    /// Create a database at `path`, tamper its schema to `schema` and close it.
+    fn create_with_schema(path: &Path, schema: u64) {
+        let db = Database::create(path).unwrap();
+        db.tamper_schema_version_for_test(schema).unwrap();
+    }
+
+    fn open_error(path: &Path) -> StorageError {
+        match Database::open(path) {
+            Ok(_) => panic!("open must fail"),
+            Err(error) => error,
+        }
+    }
+
+    fn assert_schema_mismatch(
+        error: StorageError,
+        found: u64,
+        engine: RecordedEngine,
+        target_kind: Option<DatabaseTargetKind>,
+    ) {
+        assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
+        match error {
+            StorageError::MigrationRequired {
+                found: reported_found,
+                expected,
+                compatibility,
+            } => {
+                assert_eq!((reported_found, expected), (found, 3));
+                assert_eq!(
+                    *compatibility,
+                    CompatibilityMismatch {
+                        intended: IntendedIdentity {
+                            engine: EngineIdentity::Redb,
+                            schema: 3,
+                        },
+                        detected: DetectedIdentity {
+                            target_kind,
+                            engine,
+                            schema: Some(found),
+                            layout: LayoutFinding::NotInspected,
+                        },
+                    }
+                );
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tampered_schema_reports_intended_and_detected_identity() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("mismatch-identity").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        create_with_schema(&path, 1);
+
+        assert_schema_mismatch(
+            open_error(&path),
+            1,
+            RecordedEngine::Recorded(EngineIdentity::Redb),
+            Some(DatabaseTargetKind::File),
+        );
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn schema_two_store_without_engine_key_reports_not_recorded() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("mismatch-no-engine").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        create_with_schema(&path, 2);
+        set_raw_meta(&path, tables::M_STORAGE_ENGINE, None);
+
+        assert_schema_mismatch(
+            open_error(&path),
+            2,
+            RecordedEngine::NotRecorded,
+            Some(DatabaseTargetKind::File),
+        );
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn schema_mismatch_reports_a_foreign_recorded_engine() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("mismatch-foreign").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        create_with_schema(&path, 1);
+        set_raw_meta(&path, tables::M_STORAGE_ENGINE, Some(b"rocksdb"));
+
+        assert_schema_mismatch(
+            open_error(&path),
+            1,
+            RecordedEngine::Recorded(EngineIdentity::RocksDb),
+            Some(DatabaseTargetKind::File),
+        );
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn schema_mismatch_reports_an_unrecognised_engine_value() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("mismatch-unrecognised").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        create_with_schema(&path, 1);
+
+        for value in [&b"RocksDB"[..], &[0xff, 0x00][..]] {
+            set_raw_meta(&path, tables::M_STORAGE_ENGINE, Some(value));
+            assert_schema_mismatch(
+                open_error(&path),
+                1,
+                RecordedEngine::Unrecognised,
+                Some(DatabaseTargetKind::File),
+            );
+        }
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn fresh_database_records_schema_three_and_the_redb_engine() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("fresh-identity").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        drop(Database::create(&path).unwrap());
+
+        let raw = redb::Database::open(&path).unwrap();
+        let read = raw.begin_read().unwrap();
+        let meta = read.open_table(definitions::META).unwrap();
+        let get = |key: &str| meta.get(key).unwrap().map(|value| value.value().to_vec());
+
+        assert_eq!(tables::M_STORAGE_ENGINE, "storage_engine");
+        assert_eq!(
+            get(tables::M_SCHEMA_VERSION),
+            Some(3u64.to_be_bytes().to_vec())
+        );
+        assert_eq!(get(tables::M_STORAGE_ENGINE), Some(b"redb".to_vec()));
+        assert_eq!(get(tables::M_COMMIT_SEQ), Some(0u64.to_be_bytes().to_vec()));
+        let uuid = get(tables::M_UUID).unwrap();
+        assert_eq!(uuid.len(), 16);
+        assert!(uuid.iter().any(|byte| *byte != 0));
+
+        let mut keys: Vec<String> = meta
+            .iter()
+            .unwrap()
+            .map(|entry| entry.unwrap().0.value().to_owned())
+            .collect();
+        keys.sort();
+        let mut expected: Vec<String> = [
+            tables::M_SCHEMA_VERSION,
+            tables::M_UUID,
+            tables::M_STORAGE_ENGINE,
+            tables::M_COMMIT_SEQ,
+            tables::M_NEXT_NODE,
+            tables::M_NEXT_EDGE,
+            tables::M_NEXT_LABEL,
+            tables::M_NEXT_RELTYPE,
+            tables::M_NEXT_PROPKEY,
+            tables::M_NEXT_INDEX,
+            tables::M_NEXT_INDEX_JOB,
+            tables::M_NODE_COUNT,
+            tables::M_EDGE_COUNT,
+            tables::M_MAX_DEGREE_UPPER_BOUND,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        expected.sort();
+        assert_eq!(expected.len(), 14);
+        assert_eq!(keys, expected);
+        assert_eq!(read.list_tables().unwrap().count(), 24);
+
+        drop(meta);
+        drop(read);
+        drop(raw);
+        authority.checked_cleanup().unwrap();
     }
 }

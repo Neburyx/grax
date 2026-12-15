@@ -150,12 +150,16 @@ hang, never forcibly invalidate a retained Rust handle.
   offline backup + free-space preflight**, then runs **registered, journaled,
   `(from,to,state,watermark,generation)`, bounded, crash-resumable** steps. Unknown/downgrade refuses
   clearly.
-  - **Current boundary:** schema version **2** removes the `in_pair` and `node_total_degree` tables.
-    Version 1 and version 2 must never be opened interchangeably: v2 rejects v1 with
-    `MigrationRequired`, while v2 metadata makes a v1 binary reject downgrade. No automatic or
-    in-place v1→v2 migration ships in this change; the explicit offline migration command remains a
-    P7 deliverable. Until then, operators must retain a verified v1 backup/export and build a fresh
-    v2 database through the supported ingest path.
+  - **Current boundary:** schema version **3** keeps the version 2 layout (no `in_pair` or
+    `node_total_degree` table) and records which storage engine created the database in the
+    `storage_engine` metadata key (the engine's name as plain UTF-8 text, `redb` or `rocksdb`,
+    written in the same commit that initialises the database). A database of an older schema is
+    never opened interchangeably: `open` returns **`MigrationRequired`**, whose diagnostic names the
+    engine and schema this build expects and the target kind, schema and recorded engine it found. A
+    build that expects an older schema likewise rejects a newer database. No automatic or in-place
+    migration ships in this change; the explicit offline migration command remains a P7
+    deliverable. Until then, operators must retain a verified backup or export of an older database
+    and build a fresh database through the supported ingest path.
 
 ## 7. Corruption / monitoring
 

@@ -1,5 +1,6 @@
 //! Backend-neutral database-target resolution and lifecycle selection.
 
+use super::identity::EngineIdentity;
 use crate::{lock::PathLock, StorageError};
 use std::path::{Path, PathBuf};
 
@@ -267,6 +268,9 @@ impl DatabaseTarget {
 
 /// The selected database lifecycle's path-resolution surface.
 pub(crate) trait DatabaseLifecycle {
+    /// The engine this lifecycle implements; created databases record it in their metadata.
+    const ENGINE: EngineIdentity;
+
     fn resolve_target(path: &Path) -> Result<DatabaseTarget, StorageError>;
     fn validate_create(target: &DatabaseTarget) -> Result<(), StorageError>;
     fn validate_open(target: &DatabaseTarget) -> Result<(), StorageError>;

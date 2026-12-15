@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use crate::kv::identity::EngineIdentity;
 use crate::kv::lifecycle::{
     measure_target_physical_bytes, path_traverses_symlink, resolve_portable_target,
     DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
@@ -16,6 +17,8 @@ use super::{busy_or_io, target_exists};
 pub(crate) struct RocksDatabaseLifecycle;
 
 impl DatabaseLifecycle for RocksDatabaseLifecycle {
+    const ENGINE: EngineIdentity = EngineIdentity::RocksDb;
+
     fn resolve_target(path: &Path) -> Result<DatabaseTarget, StorageError> {
         resolve_portable_target(path)
     }

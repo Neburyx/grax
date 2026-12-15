@@ -423,6 +423,18 @@ pub(crate) fn meta_u128(
     })
 }
 
+/// A meta value decoded by `decode`, with an absent key reported as `Ok(None)` so it stays
+/// distinct from any present value (unlike [`meta_u64`], which reads an absent key as `0`).
+pub(crate) fn meta_present<T>(
+    reader: &impl PointRead,
+    key: &'static str,
+    decode: impl FnOnce(&[u8]) -> Result<T, StorageError>,
+) -> Result<Option<T>, StorageError> {
+    reader.inspect_point(CfId::Meta, LogicalValue::Utf8(key), |bytes| {
+        bytes.map(decode).transpose()
+    })
+}
+
 pub(crate) fn read_u64(
     reader: &impl PointRead,
     family: CfId,

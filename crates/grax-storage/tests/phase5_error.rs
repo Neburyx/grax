@@ -166,10 +166,7 @@ mod phase5_error {
             ),
             (StorageError::UnsupportedFile, ErrorCode::UnsupportedFile),
             (
-                StorageError::MigrationRequired {
-                    found: 3,
-                    expected: 7,
-                },
+                StorageError::migration_required_for_test(3, 7),
                 ErrorCode::MigrationRequired,
             ),
             (

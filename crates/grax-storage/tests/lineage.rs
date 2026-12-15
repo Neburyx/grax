@@ -6,7 +6,7 @@
 #![cfg(unix)]
 
 use grax_core::{PropKeyId, RelTypeId, ResultCell, Value};
-use grax_storage::{copy_database, Database, StorageError};
+use grax_storage::{copy_database, Database, LayoutFinding, StorageError};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -153,15 +153,21 @@ fn schema_v1_requires_explicit_migration() {
         db.tamper_schema_version_for_test(1).unwrap();
     }
     let err = open_err(Database::open(&path));
-    assert!(
-        matches!(
-            err,
-            StorageError::MigrationRequired {
-                found: 1,
-                expected: 2
-            }
-        ),
-        "a version-1 database must fail open with MigrationRequired, got {err:?}"
-    );
+    assert_eq!(err.code(), grax_core::ErrorCode::MigrationRequired);
+    match err {
+        StorageError::MigrationRequired {
+            found,
+            expected,
+            compatibility,
+        } => {
+            assert_eq!((found, expected), (1, 3));
+            assert_eq!(compatibility.intended.schema, 3);
+            assert_eq!(compatibility.detected.schema, Some(1));
+            assert_eq!(compatibility.detected.layout, LayoutFinding::NotInspected);
+        }
+        other => {
+            panic!("a version-1 database must fail open with MigrationRequired, got {other:?}")
+        }
+    }
     authority.checked_cleanup().unwrap();
 }

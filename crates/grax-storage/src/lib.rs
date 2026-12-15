@@ -28,6 +28,10 @@ pub use gate::{WriteGateTurns, WriteGateWaiters};
 #[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
 #[doc(hidden)]
 pub use kv::fault::FaultPlan;
+pub use kv::identity::{
+    CompatibilityMismatch, DetectedIdentity, EngineIdentity, IntendedIdentity, LayoutFinding,
+    RecordedEngine,
+};
 pub use kv::lifecycle::{
     copy_database, database_physical_bytes, destroy_database,
     selected_database_accepts_existing_target_kind, DatabaseTargetKind, MaintenanceOutcome,
@@ -47,6 +51,7 @@ pub use stats::StoreGraphStats;
 use crate::kv::{
     codec::{DecodedValue, LogicalValue},
     family::CfId,
+    lifecycle::{DatabaseLifecycle, SelectedDatabaseLifecycle},
     traversal::{
         OwnedTraversal, SnapshotTraversal, TraversalBound, TraversalBounds, TraversalEntry,
     },
@@ -69,7 +74,13 @@ pub enum StorageError {
     #[error("hard-linked or unsupported database file (st_nlink > 1)")]
     UnsupportedFile,
     #[error("migration required: on-disk schema {found}, expected {expected}")]
-    MigrationRequired { found: u64, expected: u64 },
+    MigrationRequired {
+        found: u64,
+        expected: u64,
+        /// Both sides of the rejected open. `found` and `expected` are the schema numbers of this
+        /// value, so the two views cannot disagree.
+        compatibility: Box<CompatibilityMismatch>,
+    },
     #[error("edge endpoint {0} does not exist")]
     MissingEndpoint(NodeId),
     #[error("node {0} does not exist")]
@@ -145,6 +156,34 @@ pub enum StorageError {
 }
 
 impl StorageError {
+    /// A rejected open whose cause is a compatibility mismatch. `found` is the detected schema, or
+    /// `0` when the rejection read none; `expected` is the schema the build intended.
+    pub(crate) fn migration_required(mismatch: CompatibilityMismatch) -> Self {
+        StorageError::MigrationRequired {
+            found: mismatch.detected.schema.unwrap_or(0),
+            expected: mismatch.intended.schema,
+            compatibility: Box::new(mismatch),
+        }
+    }
+
+    /// A schema-only mismatch for the selected engine, for callers (tests in other crates) that
+    /// must build `MigrationRequired` without naming an engine.
+    #[doc(hidden)]
+    pub fn migration_required_for_test(found: u64, expected: u64) -> Self {
+        Self::migration_required(CompatibilityMismatch {
+            intended: IntendedIdentity {
+                engine: SelectedDatabaseLifecycle::ENGINE,
+                schema: expected,
+            },
+            detected: DetectedIdentity {
+                target_kind: None,
+                engine: RecordedEngine::NotRecorded,
+                schema: Some(found),
+                layout: LayoutFinding::NotInspected,
+            },
+        })
+    }
+
     /// Exhaustive, no wildcard: a future `StorageError` variant must be classified here to compile.
     /// Never inspects `Display`/payload text (e.g. `Io(String)`'s OS-provided detail) — classification
     /// is by discriminant only, per [`grax_core::ErrorCode`]'s own contract.

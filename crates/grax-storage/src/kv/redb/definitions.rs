@@ -12,7 +12,7 @@ use redb::TableDefinition;
 use crate::kv::family::CfId;
 
 // ---- meta / records / dictionaries ---------------------------------------------------------
-/// Grax-owned metadata: schema version, database UUID, `commit_seq`, id counters.
+/// Grax-owned metadata: schema version, storage engine, database UUID, `commit_seq`, id counters.
 pub(super) const META: TableDefinition<&str, &[u8]> =
     TableDefinition::new(CfId::Meta.descriptor().name);
 /// `NodeId -> postcard(NodeRecord)`.

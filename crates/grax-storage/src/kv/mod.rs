@@ -8,6 +8,7 @@ pub(crate) mod codec;
 pub(crate) mod family;
 #[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
 pub(crate) mod fault;
+pub(crate) mod identity;
 pub(crate) mod lifecycle;
 #[cfg(test)]
 mod ordering_cases;

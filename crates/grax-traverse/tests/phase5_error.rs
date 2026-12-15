@@ -58,10 +58,7 @@ fn every_storage_error() -> Vec<StorageError> {
         StorageError::Codec("codec".to_owned()),
         StorageError::Corrupt(CORRUPT_SECRET.to_owned()),
         StorageError::UnsupportedFile,
-        StorageError::MigrationRequired {
-            found: 1,
-            expected: 2,
-        },
+        StorageError::migration_required_for_test(1, 2),
         StorageError::MissingEndpoint(NodeId(1)),
         StorageError::MissingNode(NodeId(2)),
         StorageError::MissingEdge(EdgeId(3)),

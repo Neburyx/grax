@@ -1608,8 +1608,8 @@ fn real_redb_fixed_ranges_match_neutral_bounds_for_all_10_families() {
 }
 
 #[test]
-fn schema_v2_consumers_preserve_prefixes_and_one_out_pair_family() {
-    assert_eq!(tables::SCHEMA_VERSION, 2);
+fn fixed_composite_consumers_preserve_prefixes_and_one_out_pair_family() {
+    assert_eq!(tables::SCHEMA_VERSION, 3);
     assert_eq!(
         FIXED_COMPOSITE_FAMILIES
             .iter()

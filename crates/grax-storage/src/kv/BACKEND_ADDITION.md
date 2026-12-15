@@ -20,6 +20,10 @@ narrower; target measurement is a lifecycle capability, not permission to open t
 a database. Under RocksDB, copying a directory database is refused with a typed error and creates
 nothing.
 
+`DatabaseLifecycle` also names the engine it implements (`ENGINE`). Create writes that name into the
+database's metadata and an open that rejects a schema mismatch reports it. It is a trait item, not a
+new obligation, so it has no row in the map.
+
 `DatabaseOwner` includes backend measurements taken through the caller's already-admitted neutral
 `SnapshotDiagnostics` capability, and bounded semantic maintenance. Its implementation must report
 only facts the selected engine actually exposes, distinguish unsupported metrics from available

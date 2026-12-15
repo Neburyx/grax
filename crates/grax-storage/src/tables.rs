@@ -7,6 +7,8 @@
 // ---- meta keys -----------------------------------------------------------------------------
 pub const M_SCHEMA_VERSION: &str = "schema_version";
 pub const M_UUID: &str = "uuid";
+/// The name of the storage engine that created the database, as plain UTF-8 text.
+pub const M_STORAGE_ENGINE: &str = "storage_engine";
 pub const M_COMMIT_SEQ: &str = "commit_seq";
 pub const M_NEXT_NODE: &str = "next_node_id";
 pub const M_NEXT_EDGE: &str = "next_edge_id";
@@ -49,7 +51,11 @@ pub const M_MAX_DEGREE_BASELINE_EDGES: &str = "stat_max_degree_baseline_next_edg
 /// ADR-062. This is intentionally incompatible with version 1: opening across the boundary must
 /// return `MigrationRequired`, which also prevents an older binary from reading stale legacy
 /// mirrors after a version-2 writer has committed.
-pub const SCHEMA_VERSION: u32 = 2;
+///
+/// Version 3 keeps the version-2 layout and adds the `storage_engine` meta key, which records
+/// which storage engine created the database. A database of an older schema is not migrated:
+/// opening it returns `MigrationRequired`.
+pub const SCHEMA_VERSION: u32 = 3;
 
 // ---- key codecs (big-endian => byte order == numeric order) --------------------------------
 #[inline]

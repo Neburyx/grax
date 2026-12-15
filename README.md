@@ -47,7 +47,7 @@ Throwaway evaluation code lives under [`spikes/`](spikes/).
 
 ## Quick start
 
-Requirements: Rust 1.90 (pinned in [`rust-toolchain.toml`](rust-toolchain.toml); rustup installs it
+Requirements: Rust 1.100.1 (pinned in [`rust-toolchain.toml`](rust-toolchain.toml); rustup installs it
 automatically) and `protoc` on `PATH` or in `PROTOC`, which the `grax-server` build script needs to
 generate gRPC code.
 
@@ -155,7 +155,7 @@ stages ([`xtask/src/main.rs`](xtask/src/main.rs)).
 
 ## Status and invariants
 
-- Rust 1.90; every crate library sets `#![forbid(unsafe_code)]`.
+- Rust 1.100.1 (minimum supported 1.95); every crate library sets `#![forbid(unsafe_code)]`.
 - Normal (non-dev) dependencies between shipping crates flow one way only, enforced by `cargo xtask feature-policy`. Dev-dependencies, such as between `grax` and `grax-testkit`, are outside that rule.
 - Topology is dispatched by enum, not `dyn Trait`. There is no general join operator in v1.
 - In the shipping crates, tokio is used only in `grax-server`, and never with `rt-multi-thread`.

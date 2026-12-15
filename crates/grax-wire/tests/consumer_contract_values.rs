@@ -361,7 +361,7 @@ fn wire_cell_table_text(cell: &WireCell) -> Result<String, RenderError> {
             out.push(')');
             out
         }
-        WireCell::Edge(edge) => format!("[:{}]", &edge.ty),
+        WireCell::Edge(edge) => format!("[:{}]", edge.ty),
         // presentation.rs:261: `?` through `From<WireError>`.
         WireCell::Path(_) => to_json(cell)?,
     })
@@ -480,7 +480,7 @@ fn entity_literal_shapes() {
         labels: vec!["Person".to_string()],
         props,
     };
-    let row = vec![WireCell::Node(node), WireCell::Path(path)];
+    let row = [WireCell::Node(node), WireCell::Path(path)];
 
     // presentation_lifetime.rs:205-218; machine_rendering.rs:863-865.
     let WireCell::Node(node) = &row[0] else {

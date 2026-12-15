@@ -202,7 +202,7 @@ fn resolve_within(
     // Claim a resolver slot, or refuse. Refusing is the correct outcome, not a fallback: reaching the
     // cap means earlier resolutions are still wedged, so a fresh one would very likely wedge too.
     if LIVE_RESOLVERS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
             (live < MAX_LIVE_RESOLVERS).then_some(live + 1)
         })
         .is_err()

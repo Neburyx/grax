@@ -5418,7 +5418,7 @@ mod tests {
             tx.send(()).unwrap();
         });
 
-        shutdown_and_exit(&control, &mut slot, &backend, &mut captured_out);
+        let _ = shutdown_and_exit(&control, &mut slot, &backend, &mut captured_out);
 
         assert!(
             slot.take_and_join().is_none(),
@@ -6337,7 +6337,7 @@ mod tests {
 
         let target =
             PreparedTarget::Embedded(embedded_backend::open_prepared_database(&path1).unwrap());
-        run_switching_loop(target, |backend| {
+        let _ = run_switching_loop(target, |backend| {
             let tap = discard_tap();
             let mut session = shell_state::ShellSession::new(
                 &control,
@@ -6737,7 +6737,7 @@ mod tests {
 
         let target =
             PreparedTarget::Embedded(embedded_backend::open_prepared_database(&path_a).unwrap());
-        run_switching_loop(target, |backend| {
+        let _ = run_switching_loop(target, |backend| {
             let tap = discard_tap();
             let mut session = shell_state::ShellSession::new(
                 &control,

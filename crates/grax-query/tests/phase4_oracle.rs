@@ -268,10 +268,10 @@ fn oracle_match(graph: &GenGraph, shape: &Shape) -> Vec<Vec<usize>> {
             ty,
             lb,
         } => {
-            for i in 0..n {
+            for (i, score) in graph.node_scores.iter().enumerate().take(n) {
                 for j in 0..n {
                     if label_ok(i, *la)
-                        && graph.node_scores[i] == *score_a
+                        && *score == *score_a
                         && label_ok(j, *lb)
                         && has_edge(i, j, *ty)
                     {

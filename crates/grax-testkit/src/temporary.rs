@@ -287,12 +287,9 @@ pub(crate) fn run_isolated(operation: impl FnOnce()) {
     }
 }
 
-// `fetch_update` is deprecated in favour of `try_update`, which is stable only from Rust 1.95, past
-// this workspace's declared minimum of 1.90; the call can move to `try_update` with that minimum.
-#[allow(deprecated)]
 fn next_reservation() -> io::Result<u64> {
     NEXT_RESERVATION
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         })
         .map_err(|_| io::Error::other("temporary target reservation sequence exhausted"))

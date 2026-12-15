@@ -353,6 +353,47 @@ mod tests {
             ("crates/k/src/adapter.rs", LEAF),
         ];
         assert!(!gated(&twice, "crates/k/src/adapter.rs"));
+        // A same-named inline module beside the gated declaration is another declaration.
+        let fallback = [
+            (LIB, "mod kv;"),
+            (
+                KV,
+                "#[cfg(feature = \"backend-rocksdb\")] mod adapter;\n\
+                 #[cfg(not(feature = \"backend-rocksdb\"))] mod adapter { mod lease; }",
+            ),
+            (ADAPTER, "mod lease;"),
+            (LEASE, LEAF),
+        ];
+        assert!(!gated(&fallback, LEASE));
+        assert!(!gated(&fallback, ADAPTER));
+        let inline_first = [
+            (LIB, "mod kv;"),
+            (
+                KV,
+                "mod adapter { pub fn f() {} }\n#[cfg(feature = \"backend-rocksdb\")] mod adapter;",
+            ),
+            (ADAPTER, LEAF),
+        ];
+        assert!(!gated(&inline_first, ADAPTER));
+        let inline_only = [
+            (LIB, "mod kv;"),
+            (
+                KV,
+                "#[cfg(feature = \"backend-rocksdb\")] mod adapter { pub fn f() {} }",
+            ),
+            (ADAPTER, LEAF),
+        ];
+        assert!(!gated(&inline_only, ADAPTER));
+        let without_fallback = [
+            (LIB, "mod kv;"),
+            (
+                KV,
+                "#[cfg(feature = \"backend-rocksdb\")] mod adapter;\nmod other { }",
+            ),
+            (ADAPTER, "mod lease;"),
+            (LEASE, LEAF),
+        ];
+        assert!(gated(&without_fallback, LEASE));
         // An unparsable parent or leaf proves nothing.
         let broken_parent = [
             (

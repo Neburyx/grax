@@ -74,6 +74,13 @@ pub fn scan_workspace(read: Read<'_>, list: List<'_>) -> Result<Workspace, Strin
         files.extend(list(root)?);
     }
     let mut closure = Closure::default();
+    let mut inventory: BTreeMap<String, Vec<RepoPath>> = BTreeMap::new();
+    for file in &files {
+        inventory
+            .entry(file.as_str().to_lowercase())
+            .or_default()
+            .push(file.clone());
+    }
     let mut listed = Vec::new();
     for file in &files {
         let is_source = file.as_str().ends_with(".rs");
@@ -115,11 +122,23 @@ pub fn scan_workspace(read: Read<'_>, list: List<'_>) -> Result<Workspace, Strin
             closure.expanded.insert(file.clone());
             for declaration in closure.modules.get(&file).cloned().unwrap_or_default() {
                 for candidate in module_candidates(&file, &declaration) {
-                    let committed = files.contains(&candidate)
-                        || closure.scanned.contains(&candidate)
-                        || read(&candidate)?.is_some();
-                    if committed {
-                        closure.reach_module(&file, candidate, hops);
+                    let spellings = inventory.get(&candidate.as_str().to_lowercase());
+                    match spellings.map(Vec::as_slice) {
+                        Some([only]) => closure.reach_module(&file, only.clone(), hops),
+                        Some(several) => {
+                            closure.routes.push(Route::Unresolved(format!(
+                                "{file}: module candidate {candidate} matches {} committed spellings",
+                                several.len()
+                            )));
+                            for spelling in several {
+                                closure.reach_module(&file, spelling.clone(), hops);
+                            }
+                        }
+                        None => {
+                            if read(&candidate)?.is_some() {
+                                closure.reach_module(&file, candidate, hops);
+                            }
+                        }
                     }
                 }
             }
@@ -135,6 +154,10 @@ pub fn scan_workspace(read: Read<'_>, list: List<'_>) -> Result<Workspace, Strin
                 )));
             }
             Some(text) => {
+                let spellings = inventory.entry(file.as_str().to_lowercase()).or_default();
+                if !spellings.contains(&file) {
+                    spellings.push(file.clone());
+                }
                 let mut found = Found::default();
                 scan_source(&file, &text, &mut found);
                 closure.absorb(&file, found, hops);
@@ -1531,6 +1554,25 @@ mod tests {
                 ],
             ),
             (
+                "a differently cased module name on a case-insensitive checkout",
+                &directory_module[..],
+                dir_module,
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "mod Adapter;"),
+                ],
+            ),
+            (
+                "a module name that matches two committed spellings",
+                &directory_module[..],
+                dir_module,
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "mod OTHER;"),
+                    ("crates/k/src/kv/Other.rs", "pub fn o() {}"),
+                ],
+            ),
+            (
                 "a declaration inside an inline module of an alternate root",
                 &directory_module[..],
                 "crates/k/src/kv/x/adapter/mod.rs",
@@ -1550,6 +1592,20 @@ mod tests {
                 vec![
                     ("crates/k/Cargo.toml", manifest.as_str()),
                     ("crates/k/src/kv/check.rs", "mod other;"),
+                ],
+            ),
+            (
+                "a name that matches no committed file in any case",
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "mod Adaptor;"),
+                ],
+            ),
+            (
+                "a differently cased name of an unrelated module",
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "mod OTHER;"),
                 ],
             ),
             (

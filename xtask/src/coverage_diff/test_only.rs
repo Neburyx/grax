@@ -92,8 +92,9 @@ pub(super) fn is_crate_root(path: &RepoPath) -> bool {
 }
 
 /// The declaration of the module `path` defines, or `None` unless it is proven: exactly one
-/// parent file exists and parses, it holds exactly one non-inline declaration of the module, and
-/// that declaration is not redirected. `read` returns a file's committed text, `Ok(None)` when
+/// parent file exists and parses, it holds exactly one declaration of the module, under any cfg
+/// (an inline module of the same name is another declaration), and that declaration is not inline
+/// and not redirected. `read` returns a file's committed text, `Ok(None)` when
 /// absent; any read error means not proven, so it can never hide a second parent candidate.
 pub(super) fn declaration(
     path: &RepoPath,
@@ -116,10 +117,7 @@ pub(super) fn declaration(
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::Mod(module)
-                if module.content.is_none()
-                    && module.ident.to_string().trim_start_matches("r#") == name =>
-            {
+            Item::Mod(module) if module.ident.to_string().trim_start_matches("r#") == name => {
                 Some(module)
             }
             _ => None,
@@ -128,7 +126,7 @@ pub(super) fn declaration(
     let [found] = declarations.as_slice() else {
         return None;
     };
-    if redirects(&found.attrs) {
+    if found.content.is_some() || redirects(&found.attrs) {
         return None;
     }
     Some(Declaration {

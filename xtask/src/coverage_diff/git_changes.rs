@@ -830,6 +830,31 @@ mod tests {
                     true,
                 ),
                 (
+                    "a differently cased declaration of the module",
+                    &[
+                        ("crates/grax/Cargo.toml", test_target),
+                        ("crates/grax/src/kv/check.rs", "mod Adapter;\n"),
+                    ],
+                    true,
+                ),
+                (
+                    "a declaration of a name that is not committed in any case",
+                    &[
+                        ("crates/grax/Cargo.toml", test_target),
+                        ("crates/grax/src/kv/check.rs", "mod Adaptor;\n"),
+                    ],
+                    false,
+                ),
+                (
+                    "an inline fallback with the module's name beside the gated declaration",
+                    &[(
+                        "crates/grax/src/kv/mod.rs",
+                        "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n\
+                         #[cfg(not(feature = \"backend-rocksdb\"))]\nmod adapter {\n    mod lease;\n}\n",
+                    )],
+                    true,
+                ),
+                (
                     "a path attribute to a file that declares the module",
                     &[
                         (

@@ -188,6 +188,9 @@ fn resolve_socket_addr_literal(host: &str) -> Option<Vec<std::net::SocketAddr>> 
 /// The deadline is passed in rather than a duration so that thread creation itself is inside the budget
 /// (round-2 review finding: taking a `budget` and starting `recv_timeout(budget)` only after `spawn`
 /// returned meant a slow spawn could push the phase past its advertised bound).
+// `fetch_update` is deprecated in favour of `try_update`, which is stable only from Rust 1.95, past
+// this workspace's declared minimum of 1.90; the call can move to `try_update` with that minimum.
+#[allow(deprecated)]
 fn resolve_within(
     host: &str,
     deadline: std::time::Instant,

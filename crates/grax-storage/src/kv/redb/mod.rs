@@ -14,7 +14,9 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
+use redb::{
+    MultimapTableHandle, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableHandle,
+};
 
 use crate::{tables, StorageError};
 
@@ -22,7 +24,10 @@ use super::{
     batch::MutationBatch,
     codec::{Codec, CodecError, DecodedValue, LogicalValue},
     family::CfId,
-    identity::EngineIdentity,
+    identity::{
+        CompatibilityMismatch, DetectedIdentity, EngineIdentity, IntendedIdentity, LayoutFinding,
+        RecordedEngine,
+    },
     lifecycle::{
         destroy_directory_target, maintain_to_fixed_point, measure_target_physical_bytes,
         path_traverses_symlink, resolve_portable_target, DatabaseCopyAttempt, DatabaseLifecycle,
@@ -1730,131 +1735,11 @@ impl<R> RedbSnapshot<R> {
     /// Confirm `family`'s persisted table exists with the expected shape, against the private
     /// [`definitions`] this adapter alone knows about. Structurally identical to
     /// [`RedbInitializationSession::initialize_family`], but a read-only open (never creates a
-    /// table) rather than a write-mode open (which auto-creates one if absent).
+    /// table) rather than a write-mode open (which auto-creates one if absent). A missing table or
+    /// one of the wrong shape is a typed migration-required rejection; any other table error stays
+    /// an I/O error.
     pub(crate) fn validate_family(&self, family: CfId) -> Result<(), StorageError> {
-        match family {
-            CfId::Meta => drop(
-                self.txn()
-                    .open_table(definitions::META)
-                    .map_err(table_error)?,
-            ),
-            CfId::Nodes => drop(
-                self.txn()
-                    .open_table(definitions::NODES)
-                    .map_err(table_error)?,
-            ),
-            CfId::Edges => drop(
-                self.txn()
-                    .open_table(definitions::EDGES)
-                    .map_err(table_error)?,
-            ),
-            CfId::LabelFwd => drop(
-                self.txn()
-                    .open_table(definitions::LABEL_FWD)
-                    .map_err(table_error)?,
-            ),
-            CfId::LabelRev => drop(
-                self.txn()
-                    .open_table(definitions::LABEL_REV)
-                    .map_err(table_error)?,
-            ),
-            CfId::ReltypeFwd => drop(
-                self.txn()
-                    .open_table(definitions::RELTYPE_FWD)
-                    .map_err(table_error)?,
-            ),
-            CfId::ReltypeRev => drop(
-                self.txn()
-                    .open_table(definitions::RELTYPE_REV)
-                    .map_err(table_error)?,
-            ),
-            CfId::PropkeyFwd => drop(
-                self.txn()
-                    .open_table(definitions::PROPKEY_FWD)
-                    .map_err(table_error)?,
-            ),
-            CfId::PropkeyRev => drop(
-                self.txn()
-                    .open_table(definitions::PROPKEY_REV)
-                    .map_err(table_error)?,
-            ),
-            CfId::OutAdj => drop(
-                self.txn()
-                    .open_table(definitions::OUT_ADJ)
-                    .map_err(table_error)?,
-            ),
-            CfId::InAdj => drop(
-                self.txn()
-                    .open_table(definitions::IN_ADJ)
-                    .map_err(table_error)?,
-            ),
-            CfId::OutPair => drop(
-                self.txn()
-                    .open_table(definitions::OUT_PAIR)
-                    .map_err(table_error)?,
-            ),
-            CfId::LabelIndex => drop(
-                self.txn()
-                    .open_table(definitions::LABEL_INDEX)
-                    .map_err(table_error)?,
-            ),
-            CfId::Degree => drop(
-                self.txn()
-                    .open_table(definitions::DEGREE)
-                    .map_err(table_error)?,
-            ),
-            CfId::StatLabelCount => drop(
-                self.txn()
-                    .open_table(definitions::STAT_LABEL_COUNT)
-                    .map_err(table_error)?,
-            ),
-            CfId::StatReltypeCount => drop(
-                self.txn()
-                    .open_table(definitions::STAT_RELTYPE_COUNT)
-                    .map_err(table_error)?,
-            ),
-            CfId::SelfLoopDegree => drop(
-                self.txn()
-                    .open_table(definitions::SELF_LOOP_DEGREE)
-                    .map_err(table_error)?,
-            ),
-            CfId::IndexByDefinition => drop(
-                self.txn()
-                    .open_table(definitions::INDEX_BY_DEFINITION)
-                    .map_err(table_error)?,
-            ),
-            CfId::IndexCatalog => drop(
-                self.txn()
-                    .open_table(definitions::INDEX_CATALOG)
-                    .map_err(table_error)?,
-            ),
-            CfId::PropIndex => drop(
-                self.txn()
-                    .open_table(definitions::PROP_INDEX)
-                    .map_err(table_error)?,
-            ),
-            CfId::IndexNextGeneration => drop(
-                self.txn()
-                    .open_table(definitions::INDEX_NEXT_GENERATION)
-                    .map_err(table_error)?,
-            ),
-            CfId::StatIndexEntryCount => drop(
-                self.txn()
-                    .open_table(definitions::STAT_INDEX_ENTRY_COUNT)
-                    .map_err(table_error)?,
-            ),
-            CfId::StatIndexDistinctCount => drop(
-                self.txn()
-                    .open_table(definitions::STAT_INDEX_DISTINCT_COUNT)
-                    .map_err(table_error)?,
-            ),
-            CfId::IndexJobs => drop(
-                self.txn()
-                    .open_table(definitions::INDEX_JOBS)
-                    .map_err(table_error)?,
-            ),
-        }
-        Ok(())
+        open_family(self.txn(), family).map_err(|error| family_validation_error(family, error))
     }
 }
 
@@ -2531,6 +2416,19 @@ impl DatabaseOwner for RedbDatabaseOwner {
             .set_cache_size(cache_size)
             .open(path)
             .map_err(|e| busy_or_io(path, e))?;
+        let txn = inner.begin_read().map_err(io)?;
+        table_inventory(
+            || {
+                txn.list_tables()
+                    .map(|tables| tables.map(|handle| handle.name().to_owned()).collect())
+            },
+            || {
+                txn.list_multimap_tables()
+                    .map(|tables| tables.map(|handle| handle.name().to_owned()).collect())
+            },
+        )
+        .map_err(layout_rejection)?;
+        drop(txn);
         Ok(Self { inner })
     }
 
@@ -2822,6 +2720,121 @@ fn codec_error(error: CodecError) -> StorageError {
     StorageError::Codec(format!("{error:?}"))
 }
 
+/// Open `family`'s persisted table read-only with the shape this adapter expects, never creating it.
+fn open_family(txn: &redb::ReadTransaction, family: CfId) -> Result<(), redb::TableError> {
+    match family {
+        CfId::Meta => drop(txn.open_table(definitions::META)?),
+        CfId::Nodes => drop(txn.open_table(definitions::NODES)?),
+        CfId::Edges => drop(txn.open_table(definitions::EDGES)?),
+        CfId::LabelFwd => drop(txn.open_table(definitions::LABEL_FWD)?),
+        CfId::LabelRev => drop(txn.open_table(definitions::LABEL_REV)?),
+        CfId::ReltypeFwd => drop(txn.open_table(definitions::RELTYPE_FWD)?),
+        CfId::ReltypeRev => drop(txn.open_table(definitions::RELTYPE_REV)?),
+        CfId::PropkeyFwd => drop(txn.open_table(definitions::PROPKEY_FWD)?),
+        CfId::PropkeyRev => drop(txn.open_table(definitions::PROPKEY_REV)?),
+        CfId::OutAdj => drop(txn.open_table(definitions::OUT_ADJ)?),
+        CfId::InAdj => drop(txn.open_table(definitions::IN_ADJ)?),
+        CfId::OutPair => drop(txn.open_table(definitions::OUT_PAIR)?),
+        CfId::LabelIndex => drop(txn.open_table(definitions::LABEL_INDEX)?),
+        CfId::Degree => drop(txn.open_table(definitions::DEGREE)?),
+        CfId::StatLabelCount => drop(txn.open_table(definitions::STAT_LABEL_COUNT)?),
+        CfId::StatReltypeCount => drop(txn.open_table(definitions::STAT_RELTYPE_COUNT)?),
+        CfId::SelfLoopDegree => drop(txn.open_table(definitions::SELF_LOOP_DEGREE)?),
+        CfId::IndexByDefinition => drop(txn.open_table(definitions::INDEX_BY_DEFINITION)?),
+        CfId::IndexCatalog => drop(txn.open_table(definitions::INDEX_CATALOG)?),
+        CfId::PropIndex => drop(txn.open_table(definitions::PROP_INDEX)?),
+        CfId::IndexNextGeneration => drop(txn.open_table(definitions::INDEX_NEXT_GENERATION)?),
+        CfId::StatIndexEntryCount => drop(txn.open_table(definitions::STAT_INDEX_ENTRY_COUNT)?),
+        CfId::StatIndexDistinctCount => {
+            drop(txn.open_table(definitions::STAT_INDEX_DISTINCT_COUNT)?)
+        }
+        CfId::IndexJobs => drop(txn.open_table(definitions::INDEX_JOBS)?),
+    }
+    Ok(())
+}
+
+/// Compare a file's table names to the layout: exactly the required ordinary tables and nothing
+/// else. A listing failure is `Unreadable`; otherwise any required table that is absent (including
+/// one present only as a multimap table) is `Missing`, which wins over `Extra`, the count of listed
+/// names the layout does not define. Names are compared exactly, and on-disk names are never
+/// carried in the finding.
+fn table_inventory(
+    list_tables: impl FnOnce() -> Result<Vec<String>, redb::StorageError>,
+    list_multimap_tables: impl FnOnce() -> Result<Vec<String>, redb::StorageError>,
+) -> Result<(), LayoutFinding> {
+    let tables = list_tables().map_err(|_| LayoutFinding::Unreadable)?;
+    let multimaps = list_multimap_tables().map_err(|_| LayoutFinding::Unreadable)?;
+
+    let mut missing = 0u32;
+    let mut first = None;
+    for family in CfId::ALL {
+        let name = family.descriptor().name;
+        if !tables.iter().any(|listed| listed == name) {
+            missing += 1;
+            first.get_or_insert(name);
+        }
+    }
+    if let Some(first) = first {
+        return Err(LayoutFinding::Missing {
+            count: missing,
+            first,
+        });
+    }
+
+    let unknown_tables = tables
+        .iter()
+        .filter(|listed| {
+            !CfId::ALL
+                .iter()
+                .any(|family| family.descriptor().name == listed.as_str())
+        })
+        .count();
+    let extra = unknown_tables.saturating_add(multimaps.len());
+    if extra > 0 {
+        return Err(LayoutFinding::Extra {
+            count: u32::try_from(extra).unwrap_or(u32::MAX),
+        });
+    }
+    Ok(())
+}
+
+/// The one error a layout finding becomes: a migration-required rejection of a redb file that
+/// names this build's identity and the finding, with no schema or engine observation because the
+/// metadata was not read.
+fn layout_rejection(finding: LayoutFinding) -> StorageError {
+    StorageError::migration_required(CompatibilityMismatch {
+        intended: IntendedIdentity {
+            engine: RedbDatabaseLifecycle::ENGINE,
+            schema: u64::from(tables::SCHEMA_VERSION),
+        },
+        detected: DetectedIdentity {
+            target_kind: Some(DatabaseTargetKind::File),
+            engine: RecordedEngine::NotRead,
+            schema: None,
+            layout: finding,
+        },
+    })
+}
+
+/// Map a failure to open `family`'s table read-only: a table of the wrong shape is a layout
+/// finding, a nonexistent one is a missing table, and anything else is an engine failure.
+fn family_validation_error(family: CfId, error: redb::TableError) -> StorageError {
+    let name = family.descriptor().name;
+    match error {
+        redb::TableError::TableTypeMismatch { .. }
+        | redb::TableError::TableIsMultimap(_)
+        | redb::TableError::TableIsNotMultimap(_)
+        | redb::TableError::TypeDefinitionChanged { .. } => {
+            layout_rejection(LayoutFinding::Mistyped { family: name })
+        }
+        redb::TableError::TableDoesNotExist(_) => layout_rejection(LayoutFinding::Missing {
+            count: 1,
+            first: name,
+        }),
+        other => table_error(other),
+    }
+}
+
 fn table_error(error: redb::TableError) -> StorageError {
     StorageError::Io(error.to_string())
 }
@@ -2836,7 +2849,8 @@ mod tests {
 
     use grax_core::{DatabaseId, LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
     use grax_testkit::{
-        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryConstructionError,
+        TemporaryDatabaseTarget,
     };
     use redb::{MultimapTableHandle, ReadableDatabase, TableHandle};
 
@@ -3002,7 +3016,18 @@ mod tests {
         MissingEngine,
         /// The engine key names the other engine.
         WrongEngine,
+        /// The `meta` table does not exist.
+        MissingMeta,
+        /// One ordinary table the layout does not define.
+        ExtraTable,
+        /// One multimap table the layout does not define.
+        ExtraMultimapTable,
     }
+
+    const EXTRA_TABLE: redb::TableDefinition<&str, &[u8]> =
+        redb::TableDefinition::new("extra_table");
+    const EXTRA_MULTIMAP: redb::MultimapTableDefinition<&str, &str> =
+        redb::MultimapTableDefinition::new("extra_multimap");
 
     fn node_record() -> NodeRecord {
         NodeRecord {
@@ -3015,7 +3040,7 @@ mod tests {
         let db = redb::Database::create(path).unwrap();
         let w = db.begin_write().unwrap();
 
-        {
+        if !matches!(drift, FixtureDrift::MissingMeta) {
             let mut table = w.open_table(definitions::META).unwrap();
             let schema = match drift {
                 FixtureDrift::SchemaTwo => 2,
@@ -3051,7 +3076,10 @@ mod tests {
             | FixtureDrift::MissingIndexJobs
             | FixtureDrift::SchemaTwo
             | FixtureDrift::MissingEngine
-            | FixtureDrift::WrongEngine => {
+            | FixtureDrift::WrongEngine
+            | FixtureDrift::MissingMeta
+            | FixtureDrift::ExtraTable
+            | FixtureDrift::ExtraMultimapTable => {
                 let mut table = w.open_table(definitions::NODES).unwrap();
                 let record = crate::record::encode(&node_record()).unwrap();
                 table.insert(7, &record[..]).unwrap();
@@ -3146,6 +3174,17 @@ mod tests {
         if !matches!(drift, FixtureDrift::MissingIndexJobs) {
             let mut table = w.open_table(definitions::INDEX_JOBS).unwrap();
             table.insert(5, &b"job"[..]).unwrap();
+        }
+        match drift {
+            FixtureDrift::ExtraTable => {
+                let mut table = w.open_table(EXTRA_TABLE).unwrap();
+                table.insert("key", &b"value"[..]).unwrap();
+            }
+            FixtureDrift::ExtraMultimapTable => {
+                let mut table = w.open_multimap_table(EXTRA_MULTIMAP).unwrap();
+                table.insert("key", "value").unwrap();
+            }
+            _ => {}
         }
 
         w.commit().unwrap();
@@ -7202,7 +7241,13 @@ mod tests {
             OwnedTemporaryDatabase::<Database>::create(&authority, |path| Database::open(path))
                 .err()
                 .expect("missing family must fail");
-        assert!(error.to_string().contains("index_jobs"));
+        assert_layout_rejection(
+            &constructor_failure(error),
+            LayoutFinding::Missing {
+                count: 1,
+                first: "index_jobs",
+            },
+        );
 
         let raw_owned =
             OwnedTemporaryDatabase::create(&authority, |path| redb::Database::open(path)).unwrap();
@@ -7236,7 +7281,10 @@ mod tests {
             OwnedTemporaryDatabase::<Database>::create(&authority, |path| Database::open(path))
                 .err()
                 .expect("wrong type must fail");
-        assert!(error.to_string().contains("nodes"));
+        assert_layout_rejection(
+            &constructor_failure(error),
+            LayoutFinding::Mistyped { family: "nodes" },
+        );
 
         let raw_owned =
             OwnedTemporaryDatabase::create(&authority, |path| redb::Database::open(path)).unwrap();
@@ -7464,10 +7512,44 @@ mod tests {
         authority.checked_cleanup().unwrap();
     }
 
-    /// The identity-relevant state of a closed redb file: its table names (ordinary and multimap)
-    /// and every `meta` row, or `None` when there is no `meta` table. Never the file's bytes, which
-    /// redb rewrites on every close.
-    type RedbFingerprint = (Vec<String>, Vec<String>, Option<Vec<(String, Vec<u8>)>>);
+    /// Every row of one table as raw key and value bytes.
+    type TableRows = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// The logical state of a closed redb file: its table names (ordinary and multimap) and every
+    /// row of each of the 24 layout tables. A table that is absent or has another shape reads as
+    /// `None`. Never the file's bytes, which redb rewrites on every close.
+    #[derive(Debug, PartialEq)]
+    struct RedbFingerprint {
+        tables: Vec<String>,
+        multimaps: Vec<String>,
+        rows: Vec<(String, Option<TableRows>)>,
+    }
+
+    fn table_rows<K: redb::Key + 'static, V: redb::Value + 'static>(
+        read: &redb::ReadTransaction,
+        definition: redb::TableDefinition<K, V>,
+    ) -> (String, Option<TableRows>) {
+        let name = definition.name().to_owned();
+        let rows = match read.open_table(definition) {
+            Ok(table) => Some(
+                table
+                    .iter()
+                    .unwrap()
+                    .map(|entry| {
+                        let (key, value) = entry.unwrap();
+                        let key_bytes = K::as_bytes(&key.value()).as_ref().to_vec();
+                        let value_bytes = V::as_bytes(&value.value()).as_ref().to_vec();
+                        (key_bytes, value_bytes)
+                    })
+                    .collect(),
+            ),
+            Err(
+                redb::TableError::TableDoesNotExist(_) | redb::TableError::TableTypeMismatch { .. },
+            ) => None,
+            Err(other) => panic!("unexpected table error {other:?}"),
+        };
+        (name, rows)
+    }
 
     fn redb_fingerprint(path: &Path) -> RedbFingerprint {
         let raw = redb::Database::open(path).unwrap();
@@ -7484,20 +7566,37 @@ mod tests {
             .map(|handle| handle.name().to_owned())
             .collect();
         multimaps.sort();
-        let meta = match read.open_table(definitions::META) {
-            Ok(meta) => Some(
-                meta.iter()
-                    .unwrap()
-                    .map(|entry| {
-                        let (key, value) = entry.unwrap();
-                        (key.value().to_owned(), value.value().to_vec())
-                    })
-                    .collect(),
-            ),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
-            Err(other) => panic!("unexpected meta table error {other:?}"),
-        };
-        (tables, multimaps, meta)
+        let rows = vec![
+            table_rows(&read, definitions::META),
+            table_rows(&read, definitions::NODES),
+            table_rows(&read, definitions::EDGES),
+            table_rows(&read, definitions::LABEL_FWD),
+            table_rows(&read, definitions::LABEL_REV),
+            table_rows(&read, definitions::RELTYPE_FWD),
+            table_rows(&read, definitions::RELTYPE_REV),
+            table_rows(&read, definitions::PROPKEY_FWD),
+            table_rows(&read, definitions::PROPKEY_REV),
+            table_rows(&read, definitions::OUT_ADJ),
+            table_rows(&read, definitions::IN_ADJ),
+            table_rows(&read, definitions::OUT_PAIR),
+            table_rows(&read, definitions::LABEL_INDEX),
+            table_rows(&read, definitions::DEGREE),
+            table_rows(&read, definitions::STAT_LABEL_COUNT),
+            table_rows(&read, definitions::STAT_RELTYPE_COUNT),
+            table_rows(&read, definitions::SELF_LOOP_DEGREE),
+            table_rows(&read, definitions::INDEX_BY_DEFINITION),
+            table_rows(&read, definitions::INDEX_CATALOG),
+            table_rows(&read, definitions::PROP_INDEX),
+            table_rows(&read, definitions::INDEX_NEXT_GENERATION),
+            table_rows(&read, definitions::STAT_INDEX_ENTRY_COUNT),
+            table_rows(&read, definitions::STAT_INDEX_DISTINCT_COUNT),
+            table_rows(&read, definitions::INDEX_JOBS),
+        ];
+        RedbFingerprint {
+            tables,
+            multimaps,
+            rows,
+        }
     }
 
     /// Assert a rejection that names this build's intended identity and the given observations.
@@ -7527,6 +7626,45 @@ mod tests {
                             engine,
                             schema,
                             layout: LayoutFinding::NotInspected,
+                        },
+                    }
+                );
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    /// The engine error a temporary-database constructor failed with.
+    fn constructor_failure(error: TemporaryConstructionError<StorageError>) -> StorageError {
+        match error {
+            TemporaryConstructionError::ConstructorFailed { source, .. } => source,
+            other => panic!("unexpected construction error {other:?}"),
+        }
+    }
+
+    /// Assert a layout rejection: this build's intended identity, the finding, and no observation
+    /// of the metadata (no schema, engine not read).
+    fn assert_layout_rejection(error: &StorageError, finding: LayoutFinding) {
+        assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
+        match error {
+            StorageError::MigrationRequired {
+                found,
+                expected,
+                compatibility,
+            } => {
+                assert_eq!((*found, *expected), (0, 3));
+                assert_eq!(
+                    **compatibility,
+                    CompatibilityMismatch {
+                        intended: IntendedIdentity {
+                            engine: EngineIdentity::Redb,
+                            schema: 3,
+                        },
+                        detected: DetectedIdentity {
+                            target_kind: Some(DatabaseTargetKind::File),
+                            engine: RecordedEngine::NotRead,
+                            schema: None,
+                            layout: finding,
                         },
                     }
                 );
@@ -7760,5 +7898,318 @@ mod tests {
     fn rejection_helper_fails_when_the_open_succeeds() {
         let (_authority, path) = fixture_path("helper-succeeds", FixtureDrift::None);
         assert_rejected_open_is_inert(&path, |_| (), |_| {});
+    }
+
+    fn descriptor_names() -> Vec<String> {
+        CfId::ALL
+            .iter()
+            .map(|family| family.descriptor().name.to_owned())
+            .collect()
+    }
+
+    fn inventory(tables: &[String], multimaps: &[&str]) -> Result<(), LayoutFinding> {
+        table_inventory(
+            || Ok(tables.to_vec()),
+            || Ok(multimaps.iter().map(|name| (*name).to_owned()).collect()),
+        )
+    }
+
+    fn without(names: &[&str]) -> Vec<String> {
+        descriptor_names()
+            .into_iter()
+            .filter(|name| !names.contains(&name.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn table_inventory_accepts_exactly_the_descriptor_names() {
+        let mut names = descriptor_names();
+        assert_eq!(names.len(), 24);
+        assert_eq!(inventory(&names, &[]), Ok(()));
+        names.reverse();
+        assert_eq!(inventory(&names, &[]), Ok(()));
+    }
+
+    #[test]
+    fn table_inventory_reports_missing_tables_with_a_count_and_the_first_by_layout_order() {
+        // Several absent: the first is the first in layout order, whatever the listing order.
+        let mut names = without(&["index_jobs", "nodes", "degree"]);
+        names.reverse();
+        assert_eq!(
+            inventory(&names, &[]),
+            Err(LayoutFinding::Missing {
+                count: 3,
+                first: "nodes"
+            })
+        );
+        assert_eq!(
+            inventory(&[], &[]),
+            Err(LayoutFinding::Missing {
+                count: 24,
+                first: "meta"
+            })
+        );
+
+        // One table renamed: 24 names are still listed, but the required one is gone.
+        let mut renamed = without(&["edges"]);
+        renamed.push("edges_renamed".to_owned());
+        assert_eq!(renamed.len(), 24);
+        assert_eq!(
+            inventory(&renamed, &[]),
+            Err(LayoutFinding::Missing {
+                count: 1,
+                first: "edges"
+            })
+        );
+
+        // Near misses of a required name never match it.
+        for near in ["node", "nodes_x", "Nodes", "nodes ", "xnodes"] {
+            let mut names = without(&["nodes"]);
+            names.push(near.to_owned());
+            assert_eq!(
+                inventory(&names, &[]),
+                Err(LayoutFinding::Missing {
+                    count: 1,
+                    first: "nodes"
+                }),
+                "{near}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_inventory_reports_extra_tables_by_count_only() {
+        let mut names = descriptor_names();
+        names.push("extra_one".to_owned());
+        assert_eq!(
+            inventory(&names, &[]),
+            Err(LayoutFinding::Extra { count: 1 })
+        );
+        names.push("nodes_x".to_owned());
+        names.push("Nodes".to_owned());
+        assert_eq!(
+            inventory(&names, &[]),
+            Err(LayoutFinding::Extra { count: 3 })
+        );
+
+        // Multimap tables are never part of the layout.
+        assert_eq!(
+            inventory(&descriptor_names(), &["extra_multimap"]),
+            Err(LayoutFinding::Extra { count: 1 })
+        );
+        assert_eq!(
+            inventory(&names, &["m_one", "m_two"]),
+            Err(LayoutFinding::Extra { count: 5 })
+        );
+
+        // A required name that exists only as a multimap table is a missing table.
+        assert_eq!(
+            inventory(&without(&["edges"]), &["edges"]),
+            Err(LayoutFinding::Missing {
+                count: 1,
+                first: "edges"
+            })
+        );
+    }
+
+    #[test]
+    fn table_inventory_prefers_missing_over_extra() {
+        let mut names = without(&["edges"]);
+        names.push("extra_one".to_owned());
+        names.push("extra_two".to_owned());
+        assert_eq!(
+            inventory(&names, &["extra_multimap"]),
+            Err(LayoutFinding::Missing {
+                count: 1,
+                first: "edges"
+            })
+        );
+    }
+
+    #[test]
+    fn table_inventory_maps_a_listing_failure_to_unreadable_layout() {
+        let broken = || Err(redb::StorageError::Corrupted("listing failed".to_owned()));
+        assert_eq!(
+            table_inventory(broken, || Ok(Vec::new())),
+            Err(LayoutFinding::Unreadable)
+        );
+        assert_eq!(
+            table_inventory(|| Ok(descriptor_names()), broken),
+            Err(LayoutFinding::Unreadable)
+        );
+        assert_eq!(
+            table_inventory(broken, broken),
+            Err(LayoutFinding::Unreadable)
+        );
+
+        let error = layout_rejection(LayoutFinding::Unreadable);
+        assert_layout_rejection(&error, LayoutFinding::Unreadable);
+    }
+
+    #[test]
+    fn family_validation_errors_map_to_typed_layout_findings() {
+        // A real wrong-shape table.
+        let (authority, path) = fixture_path("family-errors", FixtureDrift::WrongNodesValue);
+        let raw = redb::Database::open(&path).unwrap();
+        let read = raw.begin_read().unwrap();
+        let real = read.open_table(definitions::NODES).unwrap_err();
+        assert!(matches!(real, redb::TableError::TableTypeMismatch { .. }));
+        assert_layout_rejection(
+            &family_validation_error(CfId::Nodes, real),
+            LayoutFinding::Mistyped { family: "nodes" },
+        );
+        drop(read);
+        drop(raw);
+        authority.checked_cleanup().unwrap();
+
+        let name = || "table".to_owned();
+        assert_layout_rejection(
+            &family_validation_error(CfId::Edges, redb::TableError::TableIsMultimap(name())),
+            LayoutFinding::Mistyped { family: "edges" },
+        );
+        assert_layout_rejection(
+            &family_validation_error(CfId::Degree, redb::TableError::TableIsNotMultimap(name())),
+            LayoutFinding::Mistyped { family: "degree" },
+        );
+        assert_layout_rejection(
+            &family_validation_error(
+                CfId::OutAdj,
+                redb::TableError::TypeDefinitionChanged {
+                    name: redb::TypeName::new("changed"),
+                    alignment: 1,
+                    width: None,
+                },
+            ),
+            LayoutFinding::Mistyped { family: "out_adj" },
+        );
+        assert_layout_rejection(
+            &family_validation_error(CfId::IndexJobs, redb::TableError::TableDoesNotExist(name())),
+            LayoutFinding::Missing {
+                count: 1,
+                first: "index_jobs",
+            },
+        );
+
+        // An engine failure is not a layout finding.
+        let storage = redb::TableError::Storage(redb::StorageError::Corrupted("damaged".into()));
+        let text = storage.to_string();
+        match family_validation_error(CfId::Meta, storage) {
+            StorageError::Io(reported) => assert_eq!(reported, text),
+            other => panic!("unexpected error {other:?}"),
+        }
+        let exists = redb::TableError::TableExists(name());
+        let text = exists.to_string();
+        match family_validation_error(CfId::Meta, exists) {
+            StorageError::Io(reported) => assert_eq!(reported, text),
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extra_table_fails_open_without_changing_the_file() {
+        let (authority, path) = fixture_path("extra-table", FixtureDrift::ExtraTable);
+        assert_rejected_open_is_inert(&path, redb_fingerprint, |error| {
+            assert_layout_rejection(error, LayoutFinding::Extra { count: 1 })
+        });
+
+        // The test, never Grax, removes the table; then the file opens with its identity.
+        let raw = redb::Database::open(&path).unwrap();
+        let write = raw.begin_write().unwrap();
+        assert!(write.delete_table(EXTRA_TABLE).unwrap());
+        write.commit().unwrap();
+        drop(raw);
+        assert_reopens_with_id(&path, DatabaseId(0x0102));
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn extra_multimap_table_fails_open_without_changing_the_file() {
+        let (authority, path) = fixture_path("extra-multimap", FixtureDrift::ExtraMultimapTable);
+        assert_rejected_open_is_inert(&path, redb_fingerprint, |error| {
+            assert_layout_rejection(error, LayoutFinding::Extra { count: 1 })
+        });
+
+        let raw = redb::Database::open(&path).unwrap();
+        let write = raw.begin_write().unwrap();
+        assert!(write.delete_multimap_table(EXTRA_MULTIMAP).unwrap());
+        write.commit().unwrap();
+        drop(raw);
+        assert_reopens_with_id(&path, DatabaseId(0x0102));
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn file_without_a_meta_table_fails_open_with_a_missing_finding() {
+        // A file whose other 23 tables exist.
+        let (authority, path) = fixture_path("no-meta", FixtureDrift::MissingMeta);
+        assert_eq!(redb_fingerprint(&path).tables.len(), 23);
+        assert_rejected_open_is_inert(&path, redb_fingerprint, |error| {
+            assert_layout_rejection(
+                error,
+                LayoutFinding::Missing {
+                    count: 1,
+                    first: "meta",
+                },
+            )
+        });
+        authority.checked_cleanup().unwrap();
+
+        // A file with no tables at all.
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("no-tables").unwrap());
+        let path = authority.path().unwrap();
+        drop(redb::Database::create(&path).unwrap());
+        assert_rejected_open_is_inert(&path, redb_fingerprint, |error| {
+            assert_layout_rejection(
+                error,
+                LayoutFinding::Missing {
+                    count: 24,
+                    first: "meta",
+                },
+            )
+        });
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn inventory_runs_before_the_metadata_identity_check() {
+        let missing_index_jobs = LayoutFinding::Missing {
+            count: 1,
+            first: "index_jobs",
+        };
+
+        // A missing table on a store with a wrong schema reports the layout, not the schema.
+        let (authority, path) = fixture_path("order-schema", FixtureDrift::MissingIndexJobs);
+        set_raw_meta(&path, tables::M_SCHEMA_VERSION, Some(&2u64.to_be_bytes()));
+        assert_layout_rejection(&open_error(&path), missing_index_jobs);
+
+        // The same with the engine key absent and with another engine recorded.
+        set_raw_meta(&path, tables::M_STORAGE_ENGINE, None);
+        assert_layout_rejection(&open_error(&path), missing_index_jobs);
+        set_raw_meta(&path, tables::M_STORAGE_ENGINE, Some(b"rocksdb"));
+        assert_layout_rejection(&open_error(&path), missing_index_jobs);
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn complete_store_passes_the_inventory_and_reopens_with_the_same_database_id() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("inventory-complete").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        let id = {
+            let database = Database::create(&path).unwrap();
+            database.database_id()
+        };
+
+        let fingerprint = redb_fingerprint(&path);
+        let mut expected = descriptor_names();
+        expected.sort();
+        assert_eq!(fingerprint.tables, expected);
+        assert!(fingerprint.multimaps.is_empty());
+
+        assert_reopens_with_id(&path, id);
+        assert_reopens_with_id(&path, id);
+        authority.checked_cleanup().unwrap();
     }
 }

@@ -44,8 +44,11 @@ impl EngineIdentity {
 pub enum RecordedEngine {
     /// The stored value is exactly a known engine's persisted name.
     Recorded(EngineIdentity),
-    /// The metadata has no engine value.
+    /// The metadata was read and has no engine value.
     NotRecorded,
+    /// The rejection was decided before the metadata was read, or without reading it, so the
+    /// recorded engine is not known.
+    NotRead,
     /// A value is stored but is not a known persisted name (an unknown name, a different case,
     /// extra bytes, or bytes that are not UTF-8).
     Unrecognised,
@@ -75,6 +78,25 @@ pub struct IntendedIdentity {
 pub enum LayoutFinding {
     /// The layout was not examined: the rejection came from the metadata.
     NotInspected,
+    /// Required parts of the layout are absent.
+    Missing {
+        /// How many required parts are absent.
+        count: u32,
+        /// The first absent part, in layout order.
+        first: &'static str,
+    },
+    /// The target holds parts the layout does not define.
+    Extra {
+        /// How many such parts there are. Their names are never carried.
+        count: u32,
+    },
+    /// A required part exists with the wrong shape.
+    Mistyped {
+        /// The layout's name for that part.
+        family: &'static str,
+    },
+    /// The layout could not be listed or read.
+    Unreadable,
 }
 
 /// What was observed about a rejected target.
@@ -84,7 +106,8 @@ pub struct DetectedIdentity {
     pub target_kind: Option<DatabaseTargetKind>,
     /// The engine recorded in the target's metadata.
     pub engine: RecordedEngine,
-    /// The schema version found, or `None` when the rejection read no schema.
+    /// The schema version found, or `None` when the rejection read no schema. A layout rejection
+    /// carries no schema.
     pub schema: Option<u64>,
     pub layout: LayoutFinding,
 }

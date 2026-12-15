@@ -10,7 +10,11 @@ use crate::{
         batch::MutationBatch,
         codec::LogicalValue,
         family::CfId,
-        lifecycle::{DatabaseLifecycle, DatabaseTarget},
+        identity::{
+            CompatibilityMismatch, DetectedIdentity, EngineIdentity, IntendedIdentity,
+            LayoutFinding, RecordedEngine,
+        },
+        lifecycle::{DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind},
         owner::{DatabaseOwner, InitializationSession},
         traversal::OwnedTraversal,
         write::WriteSession,
@@ -181,6 +185,38 @@ pub(super) fn resolve(path: &Path) -> DatabaseTarget {
     RocksDatabaseLifecycle::resolve_target(path).unwrap()
 }
 
+/// Asserts that `error` is the migration-required rejection of a layout finding: the RocksDB
+/// build's intended identity, a directory target, no engine or schema observation, and exactly
+/// `finding`.
+pub(super) fn assert_layout_rejection(error: &StorageError, finding: LayoutFinding) {
+    assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
+    match error {
+        StorageError::MigrationRequired {
+            found,
+            expected,
+            compatibility,
+        } => {
+            assert_eq!((*found, *expected), (0, u64::from(tables::SCHEMA_VERSION)));
+            assert_eq!(
+                **compatibility,
+                CompatibilityMismatch {
+                    intended: IntendedIdentity {
+                        engine: EngineIdentity::RocksDb,
+                        schema: u64::from(tables::SCHEMA_VERSION),
+                    },
+                    detected: DetectedIdentity {
+                        target_kind: Some(DatabaseTargetKind::Directory),
+                        engine: RecordedEngine::NotRead,
+                        schema: None,
+                        layout: finding,
+                    },
+                }
+            );
+        }
+        other => panic!("expected a migration-required rejection, found {other:?}"),
+    }
+}
+
 pub(super) fn expect_err<T>(result: Result<T, StorageError>) -> StorageError {
     match result {
         Ok(_) => panic!("expected an error"),
@@ -279,6 +315,21 @@ pub(super) fn raw_get(db: &NativeDb, family: CfId, key: &[u8]) -> Option<Vec<u8>
 pub(super) fn raw_put(db: &NativeDb, family: CfId, key: &[u8], value: &[u8]) {
     let handle = db.cf_handle(column_family_name(family)).unwrap();
     db.put_cf(&handle, key, value).unwrap();
+}
+
+/// Writes one row into the `default` family, which Grax itself never writes.
+pub(super) fn raw_default_put(db: &NativeDb, key: &[u8], value: &[u8]) {
+    db.put(key, value).unwrap();
+}
+
+/// Every row of the `default` family.
+pub(super) fn raw_default_rows(db: &NativeDb) -> Vec<(Vec<u8>, Vec<u8>)> {
+    db.iterator(rocksdb::IteratorMode::Start)
+        .map(|row| {
+            let (key, value) = row.unwrap();
+            (key.to_vec(), value.to_vec())
+        })
+        .collect()
 }
 
 pub(super) fn raw_delete(db: &NativeDb, family: CfId, key: &[u8]) {

@@ -9,7 +9,7 @@ use rocksdb::{
     DEFAULT_COLUMN_FAMILY_NAME,
 };
 
-use crate::kv::family::CfId;
+use crate::kv::{family::CfId, identity::LayoutFinding};
 use crate::StorageError;
 
 use super::{busy_or_io, target_exists};
@@ -41,6 +41,51 @@ pub(super) fn first_missing_family(listed: &[String]) -> Option<&'static str> {
 /// Whether `listed` is exactly the expected set: nothing missing and nothing extra.
 pub(super) fn is_complete_family_set(listed: &[String]) -> bool {
     first_missing_family(listed).is_none() && listed.len() == family_names().count()
+}
+
+/// Compare the listed family names to the layout: exactly `default` and the 24 Grax families and
+/// nothing else. Any required name that is absent is `Missing`, with the first in inventory order
+/// (`default` first), and wins over `Extra`, the count of listed names the layout does not define.
+/// Names are compared whole and case-sensitively, and on-disk names are never carried in the
+/// finding.
+pub(super) fn family_inventory(listed: &[String]) -> Result<(), LayoutFinding> {
+    let mut missing = 0u32;
+    let mut first = None;
+    for name in family_names() {
+        if !listed.iter().any(|found| found == name) {
+            missing += 1;
+            first.get_or_insert(name);
+        }
+    }
+    if let Some(first) = first {
+        return Err(LayoutFinding::Missing {
+            count: missing,
+            first,
+        });
+    }
+    let extra = listed
+        .iter()
+        .filter(|found| !family_names().any(|name| name == found.as_str()))
+        .count();
+    if extra > 0 {
+        return Err(LayoutFinding::Extra {
+            count: u32::try_from(extra).unwrap_or(u32::MAX),
+        });
+    }
+    Ok(())
+}
+
+/// The finding for the answer to "is the `default` family empty": the family Grax never writes
+/// must hold no row, and a failure to ask is an unreadable layout. Generic over the error so the
+/// failing arm can be exercised without building an engine error.
+pub(super) fn default_family_finding<E>(emptiness: Result<bool, E>) -> Result<(), LayoutFinding> {
+    match emptiness {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(LayoutFinding::ReservedNotEmpty {
+            family: DEFAULT_COLUMN_FAMILY_NAME,
+        }),
+        Err(_) => Err(LayoutFinding::Unreadable),
+    }
 }
 
 /// The families recorded in the store's manifest. Reads metadata only and creates nothing.
@@ -161,7 +206,6 @@ pub(super) fn open_or_create_native(path: &Path) -> Result<NativeDb, rocksdb::Er
 }
 
 /// Whether the `default` family holds no row.
-#[cfg(test)]
 pub(super) fn default_family_is_empty(db: &NativeDb) -> Result<bool, rocksdb::Error> {
     match db.iterator(rocksdb::IteratorMode::Start).next() {
         None => Ok(true),
@@ -329,6 +373,138 @@ mod tests {
         assert_eq!(first_missing_family(&listed), Some("edges"));
         assert!(!is_complete_family_set(&listed));
         assert_eq!(first_missing_family(&[]), Some(DEFAULT_COLUMN_FAMILY_NAME));
+    }
+
+    fn names_without(skip: &[&str]) -> Vec<String> {
+        family_names()
+            .filter(|name| !skip.contains(name))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn family_inventory_accepts_exactly_the_expected_set() {
+        let listed: Vec<String> = family_names().map(str::to_owned).collect();
+        assert_eq!(listed.len(), 25);
+        assert_eq!(family_inventory(&listed), Ok(()));
+        // The order the engine lists them in does not matter.
+        let mut reversed = listed;
+        reversed.reverse();
+        assert_eq!(family_inventory(&reversed), Ok(()));
+    }
+
+    #[test]
+    fn family_inventory_reports_missing_families_with_a_count_and_the_first_in_inventory_order() {
+        assert_eq!(
+            family_inventory(&names_without(&["index_jobs"])),
+            Err(LayoutFinding::Missing {
+                count: 1,
+                first: "index_jobs"
+            })
+        );
+        // `default` comes first in inventory order, whatever else is absent.
+        assert_eq!(
+            family_inventory(&names_without(&[DEFAULT_COLUMN_FAMILY_NAME])),
+            Err(LayoutFinding::Missing {
+                count: 1,
+                first: DEFAULT_COLUMN_FAMILY_NAME
+            })
+        );
+        assert_eq!(
+            family_inventory(&names_without(&[
+                DEFAULT_COLUMN_FAMILY_NAME,
+                "meta",
+                "nodes"
+            ])),
+            Err(LayoutFinding::Missing {
+                count: 3,
+                first: DEFAULT_COLUMN_FAMILY_NAME
+            })
+        );
+        // Two absent: the first is the earlier one in inventory order, not the later.
+        assert_eq!(
+            family_inventory(&names_without(&["edges", "nodes"])),
+            Err(LayoutFinding::Missing {
+                count: 2,
+                first: "nodes"
+            })
+        );
+        assert_eq!(
+            family_inventory(&[]),
+            Err(LayoutFinding::Missing {
+                count: 25,
+                first: DEFAULT_COLUMN_FAMILY_NAME
+            })
+        );
+
+        // A near miss does not stand in for the family it resembles, and a renamed family keeps
+        // the total at 25 without making the set right.
+        for near_miss in ["node", "nodes_x", "Nodes", "nodes ", " nodes", "Default"] {
+            let mut listed = names_without(&["nodes"]);
+            listed.push(near_miss.to_owned());
+            assert_eq!(
+                family_inventory(&listed),
+                Err(LayoutFinding::Missing {
+                    count: 1,
+                    first: "nodes"
+                }),
+                "{near_miss}"
+            );
+        }
+        let mut renamed = names_without(&["edges"]);
+        renamed.push("edges_renamed".to_owned());
+        assert_eq!(renamed.len(), 25);
+        assert_eq!(
+            family_inventory(&renamed),
+            Err(LayoutFinding::Missing {
+                count: 1,
+                first: "edges"
+            })
+        );
+    }
+
+    #[test]
+    fn family_inventory_reports_extra_families_by_count_only() {
+        let mut one = names_without(&[]);
+        one.push("extra".to_owned());
+        assert_eq!(
+            family_inventory(&one),
+            Err(LayoutFinding::Extra { count: 1 })
+        );
+
+        let mut three = names_without(&[]);
+        three.extend(["extra_a", "Nodes", "default2"].map(str::to_owned));
+        assert_eq!(
+            family_inventory(&three),
+            Err(LayoutFinding::Extra { count: 3 })
+        );
+    }
+
+    #[test]
+    fn family_inventory_prefers_missing_over_extra() {
+        let mut listed = names_without(&["label_index"]);
+        listed.push("extra".to_owned());
+        listed.push("another".to_owned());
+        assert_eq!(
+            family_inventory(&listed),
+            Err(LayoutFinding::Missing {
+                count: 1,
+                first: "label_index"
+            })
+        );
+    }
+
+    #[test]
+    fn default_family_finding_maps_rows_and_failures() {
+        assert_eq!(default_family_finding::<()>(Ok(true)), Ok(()));
+        assert_eq!(
+            default_family_finding::<()>(Ok(false)),
+            Err(LayoutFinding::ReservedNotEmpty { family: "default" })
+        );
+        assert_eq!(
+            default_family_finding(Err(())),
+            Err(LayoutFinding::Unreadable)
+        );
     }
 
     fn text_of(error: StorageError) -> String {

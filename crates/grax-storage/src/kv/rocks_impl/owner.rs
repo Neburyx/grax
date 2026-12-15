@@ -6,19 +6,26 @@ use rocksdb::{properties::ESTIMATE_LIVE_DATA_SIZE, WaitForCompactOptions};
 use crate::{
     kv::{
         family::CfId,
+        identity::{
+            shaped_engine, CompatibilityMismatch, DetectedIdentity, IntendedIdentity,
+            LayoutFinding, RecordedEngine,
+        },
         lifecycle::{
-            maintain_to_fixed_point, DatabaseLifecycle, DatabaseTarget, MaintenanceOutcome,
-            MeasurementAvailability,
+            maintain_to_fixed_point, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
+            MaintenanceOutcome, MeasurementAvailability,
         },
         owner::{BackendMeasurements, DatabaseOwner},
         traversal::SnapshotDiagnostics,
     },
-    StorageError,
+    tables, StorageError,
 };
 
 use super::{
     bound_family,
-    definitions::{create_reserved, first_missing_family, listed_families, open_native},
+    definitions::{
+        create_reserved, default_family_finding, default_family_is_empty, family_inventory,
+        listed_families, open_native,
+    },
     io, RocksDatabaseLifecycle, RocksDatabaseOwner, RocksSnapshot, RocksWriteSession,
 };
 
@@ -52,27 +59,37 @@ impl DatabaseOwner for RocksDatabaseOwner {
     }
 
     /// Opens an existing complete store and nothing else: it does not create a store or a column
-    /// family, and it does not repair one. Every rejection that is decided before the native open
-    /// leaves the directory untouched, and the directory is re-checked immediately before the
-    /// native open. The path must keep naming the same directory for the duration of the call: a
-    /// directory removed inside that last window can be recreated empty by the binding, and the
-    /// open then fails on its empty family list.
+    /// family, and it does not repair one. The listed families must be exactly `default` and the
+    /// Grax families, and `default` must hold no row. Every rejection that is decided before the
+    /// native open leaves the directory untouched, and the directory is re-checked immediately
+    /// before the native open. A rejection that follows the native open closes the handle and
+    /// releases the engine's lock, and leaves every family and row as it was. The path must keep
+    /// naming the same directory for the duration of the call: a directory removed inside that
+    /// last window can be recreated empty by the binding, and the open then fails on its empty
+    /// family list.
     fn open(target: &DatabaseTarget, _cache_size: usize) -> Result<Self, StorageError> {
         RocksDatabaseLifecycle::validate_open(target)?;
         let path = target.path();
-        let listed = listed_families(path).map_err(|error| {
-            StorageError::Io(format!(
-                "not a Grax column-family store: {}: {error}",
-                path.display()
-            ))
-        })?;
-        if let Some(missing) = first_missing_family(&listed) {
-            return Err(StorageError::Io(format!(
-                "column family {missing} is missing from {}",
-                path.display()
-            )));
-        }
+        let listed = match listed_families(path) {
+            Ok(listed) => listed,
+            Err(error) => {
+                // A directory this build recognises as a store whose layout cannot be read is a
+                // layout finding. Any other directory is not claimed and keeps its refusal.
+                return Err(
+                    if shaped_engine(target) == Some(RocksDatabaseLifecycle::ENGINE) {
+                        layout_rejection(LayoutFinding::Unreadable)
+                    } else {
+                        StorageError::Io(format!(
+                            "not a Grax column-family store: {}: {error}",
+                            path.display()
+                        ))
+                    },
+                );
+            }
+        };
+        family_inventory(&listed).map_err(layout_rejection)?;
         let inner = open_native(path)?;
+        default_family_finding(default_family_is_empty(&inner)).map_err(layout_rejection)?;
         Ok(Self::from_native(inner))
     }
 
@@ -144,6 +161,24 @@ impl DatabaseOwner for RocksDatabaseOwner {
     }
 }
 
+/// The one error a layout finding becomes: a migration-required rejection of a RocksDB store that
+/// names this build's identity and the finding, with no schema or engine observation because the
+/// metadata was not read.
+fn layout_rejection(finding: LayoutFinding) -> StorageError {
+    StorageError::migration_required(CompatibilityMismatch {
+        intended: IntendedIdentity {
+            engine: RocksDatabaseLifecycle::ENGINE,
+            schema: u64::from(tables::SCHEMA_VERSION),
+        },
+        detected: DetectedIdentity {
+            target_kind: Some(DatabaseTargetKind::Directory),
+            engine: RecordedEngine::NotRead,
+            schema: None,
+            layout: finding,
+        },
+    })
+}
+
 impl RocksDatabaseOwner {
     /// One flush and one full-range compaction of every family. Whether the pass changed anything
     /// is read from the engine's table-file list before and after, never assumed.
@@ -189,7 +224,9 @@ impl RocksDatabaseOwner {
 mod tests {
     use crate::{
         kv::{
-            identity::rejection_support::{assert_rejected_open_is_inert, assert_reopens_with_id},
+            identity::rejection_support::{
+                assert_rejected_open_is_inert, assert_reopens_with_id, marker_directory,
+            },
             identity::{
                 CompatibilityMismatch, DetectedIdentity, EngineIdentity, IntendedIdentity,
                 LayoutFinding, RecordedEngine,
@@ -204,8 +241,11 @@ mod tests {
 
     use super::super::{
         definitions::{family_names, is_complete_family_set, listed_families, open_native},
-        fixtures::{expect_err, fresh_owner, raw_delete, raw_put, raw_rows, write_all_samples},
-        scratch::{fabricate_store, ScratchDir},
+        fixtures::{
+            assert_layout_rejection, expect_err, fresh_owner, raw_default_put, raw_default_rows,
+            raw_delete, raw_put, raw_rows, write_all_samples,
+        },
+        scratch::{fabricate_store, tree_contents, ScratchDir},
     };
     use super::*;
 
@@ -498,19 +538,30 @@ mod tests {
         assert!(raw_rows(&native, CfId::Meta).is_empty());
     }
 
-    /// The identity-relevant state of a closed store: its listed families and every row of every
-    /// family. Never the tree's bytes, since the engine writes housekeeping files on every open.
-    type RocksFingerprint = (Vec<String>, Vec<Vec<(Vec<u8>, Vec<u8>)>>);
+    /// The identity-relevant state of a closed store: its listed families, every row of every
+    /// family, and the rows of `default`. Never the tree's bytes, since the engine writes
+    /// housekeeping files on every open.
+    #[derive(Debug, PartialEq)]
+    struct RocksFingerprint {
+        families: Vec<String>,
+        rows: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+        default_rows: Vec<(Vec<u8>, Vec<u8>)>,
+    }
 
     fn rocks_fingerprint(path: &std::path::Path) -> RocksFingerprint {
-        let mut listed = listed_families(path).unwrap();
-        listed.sort();
+        let mut families = listed_families(path).unwrap();
+        families.sort();
         let native = open_native(path).unwrap();
         let rows = CfId::ALL
             .into_iter()
             .map(|family| raw_rows(&native, family))
             .collect();
-        (listed, rows)
+        let default_rows = raw_default_rows(&native);
+        RocksFingerprint {
+            families,
+            rows,
+            default_rows,
+        }
     }
 
     #[test]
@@ -592,11 +643,180 @@ mod tests {
         let mut listed_before = listed_families(&path).unwrap();
         listed_before.sort();
 
-        let error = expect_err(Database::open(&path).map(drop));
-        assert!(matches!(&error, StorageError::Io(text)
-            if text.starts_with("column family index_jobs is missing")));
+        assert_rejected_open_is_inert(&path, tree_contents, |error| {
+            assert_layout_rejection(
+                error,
+                LayoutFinding::Missing {
+                    count: 1,
+                    first: "index_jobs",
+                },
+            );
+        });
         let mut listed_after = listed_families(&path).unwrap();
         listed_after.sort();
         assert_eq!(listed_after, listed_before);
+    }
+
+    #[test]
+    fn database_open_of_a_store_with_an_extra_family_is_rejected_before_the_native_open() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        fabricate_store(&path, None, Some("extra_family"));
+        let mut listed_before = listed_families(&path).unwrap();
+        listed_before.sort();
+        assert_eq!(listed_before.len(), 26);
+
+        // Byte-for-byte: the native open, which writes housekeeping files, is never reached.
+        assert_rejected_open_is_inert(&path, tree_contents, |error| {
+            assert_layout_rejection(error, LayoutFinding::Extra { count: 1 });
+        });
+        let mut listed_after = listed_families(&path).unwrap();
+        listed_after.sort();
+        assert_eq!(listed_after, listed_before);
+    }
+
+    #[test]
+    fn database_open_reports_a_missing_family_before_an_extra_one() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        fabricate_store(&path, Some("index_jobs"), Some("extra_family"));
+
+        assert_rejected_open_is_inert(&path, tree_contents, |error| {
+            assert_layout_rejection(
+                error,
+                LayoutFinding::Missing {
+                    count: 1,
+                    first: "index_jobs",
+                },
+            );
+        });
+    }
+
+    #[test]
+    fn database_open_of_a_store_with_a_nonempty_default_family_is_rejected_and_releases_the_lock() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        let created = Database::create(&path).unwrap();
+        let id = created.database_id();
+        drop(created);
+
+        let native = open_native(&path).unwrap();
+        raw_default_put(&native, b"reserved-key", b"reserved-value");
+        drop(native);
+        let before = rocks_fingerprint(&path);
+        assert_eq!(
+            before.default_rows,
+            vec![(b"reserved-key".to_vec(), b"reserved-value".to_vec())]
+        );
+
+        // The second attempt is not busy, so the first released the engine's lock; the families
+        // and every row are as they were.
+        assert_rejected_open_is_inert(&path, rocks_fingerprint, |error| {
+            assert_layout_rejection(error, LayoutFinding::ReservedNotEmpty { family: "default" });
+        });
+
+        let native = open_native(&path).unwrap();
+        native.delete(b"reserved-key").unwrap();
+        drop(native);
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn database_open_of_a_directory_with_a_marker_and_no_manifest_is_an_unreadable_layout() {
+        // A hand-built directory whose marker names a manifest that is not there.
+        let dir = ScratchDir::new();
+        marker_directory(&dir.store());
+        assert_rejected_open_is_inert(&dir.store(), tree_contents, |error| {
+            assert_layout_rejection(error, LayoutFinding::Unreadable);
+        });
+
+        // A real store whose manifest files were removed.
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        drop(Database::create(&path).unwrap());
+        let mut removed = 0;
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().starts_with("MANIFEST-") {
+                std::fs::remove_file(entry.path()).unwrap();
+                removed += 1;
+            }
+        }
+        assert!(removed > 0);
+        assert!(path.join("CURRENT").is_file());
+        assert_rejected_open_is_inert(&path, tree_contents, |error| {
+            assert_layout_rejection(error, LayoutFinding::Unreadable);
+        });
+    }
+
+    #[test]
+    fn database_open_of_an_unrecognised_directory_keeps_its_untyped_refusal() {
+        let dir = ScratchDir::new();
+        let empty = dir.root().join("empty-directory");
+        std::fs::create_dir(&empty).unwrap();
+        let engine_files = dir.root().join("engine-files-without-the-marker");
+        std::fs::create_dir(&engine_files).unwrap();
+        std::fs::write(engine_files.join("LOCK"), b"").unwrap();
+        std::fs::write(engine_files.join("MANIFEST-000001"), b"manifest").unwrap();
+
+        for path in [&empty, &engine_files] {
+            assert_rejected_open_is_inert(path, tree_contents, |error| {
+                assert!(
+                    matches!(error, StorageError::Io(text)
+                        if text.starts_with("not a Grax column-family store: ")),
+                    "{path:?}: {error:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn family_findings_are_reported_before_the_metadata_identity_check() {
+        // A missing family and an empty `meta`: the layout is reported, not the absent schema.
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        fabricate_store(&path, Some("edges"), None);
+        assert_rejected_open_is_inert(&path, tree_contents, |error| {
+            assert_layout_rejection(
+                error,
+                LayoutFinding::Missing {
+                    count: 1,
+                    first: "edges",
+                },
+            );
+        });
+
+        // Every family present, an empty `meta` and a row in `default`: `default` is reported.
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        fabricate_store(&path, None, None);
+        let native = open_native(&path).unwrap();
+        raw_default_put(&native, b"reserved-key", b"reserved-value");
+        drop(native);
+        assert_rejected_open_is_inert(&path, rocks_fingerprint, |error| {
+            assert_layout_rejection(error, LayoutFinding::ReservedNotEmpty { family: "default" });
+        });
+    }
+
+    #[test]
+    fn complete_store_passes_the_inventory_and_reopens_with_the_same_database_id() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        let created = Database::create(&path).unwrap();
+        let id = created.database_id();
+        drop(created);
+
+        let first = Database::open(&path).unwrap();
+        assert_eq!(first.database_id(), id);
+        drop(first);
+        let second = Database::open(&path).unwrap();
+        assert_eq!(second.database_id(), id);
+        drop(second);
+
+        let listed = listed_families(&path).unwrap();
+        assert_eq!(listed.len(), 25);
+        assert!(is_complete_family_set(&listed));
+        let native = open_native(&path).unwrap();
+        assert!(raw_default_rows(&native).is_empty());
     }
 }

@@ -162,7 +162,10 @@ hang, never forcibly invalidate a retained Rust handle.
     also refuses one shaped like another engine's database (a file with the redb header where
     RocksDB is selected, a directory holding the RocksDB `CURRENT` file where redb is selected)
     with the same diagnostic, which carries no schema in that case; a target it does not recognise
-    keeps its existing refusal. No automatic or in-place
+    keeps its existing refusal. Under RocksDB, `open` also rejects, with the same diagnostic, a store
+    whose column families are not exactly the ones Grax defines (a missing or an extra one, or a
+    family listing that cannot be read, for a directory holding `CURRENT`) and a store whose reserved `default` column family holds
+    data. No automatic or in-place
     migration ships in this change; the explicit offline migration command remains a P7
     deliverable. Until then, operators must retain a verified backup or export of an older database
     and build a fresh database through the supported ingest path.

@@ -184,9 +184,10 @@ mod tests {
         create_native, default_family_is_empty, first_missing_family, listed_families,
         open_or_create_native,
     };
-    use super::fixtures::{expect_err, owner_without, raw_rows, resolve};
+    use super::fixtures::{assert_layout_rejection, expect_err, owner_without, raw_rows, resolve};
     use super::scratch::{fabricate_store, tree_contents, ScratchDir};
     use super::*;
+    use crate::kv::identity::LayoutFinding;
     use crate::kv::lifecycle::DatabaseLifecycle;
     use crate::kv::owner::DatabaseOwner;
     use crate::tables;
@@ -334,10 +335,12 @@ mod tests {
             let listed_before = sorted_listing(&dir.store());
 
             let error = expect_err(RocksDatabaseOwner::open(&resolve(&dir.store()), 0));
-            assert!(
-                matches!(&error, StorageError::Io(text)
-                    if text.starts_with(&format!("column family {name} is missing"))),
-                "{name}: {error:?}"
+            assert_layout_rejection(
+                &error,
+                LayoutFinding::Missing {
+                    count: 1,
+                    first: name,
+                },
             );
             assert_eq!(tree_contents(dir.root()), before, "{name}");
             assert_eq!(sorted_listing(&dir.store()), listed_before, "{name}");

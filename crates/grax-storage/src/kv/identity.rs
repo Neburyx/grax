@@ -112,6 +112,11 @@ pub enum LayoutFinding {
     },
     /// The layout could not be listed or read.
     Unreadable,
+    /// A part the layout reserves, and requires to stay empty, holds data.
+    ReservedNotEmpty {
+        /// The layout's name for that part.
+        family: &'static str,
+    },
 }
 
 /// What was observed about a rejected target.
@@ -714,6 +719,7 @@ mod tests {
             LayoutFinding::Extra { count: 1 },
             LayoutFinding::Mistyped { family: "nodes" },
             LayoutFinding::Unreadable,
+            LayoutFinding::ReservedNotEmpty { family: "reserved" },
         ];
         for engine in [
             RecordedEngine::NotRecorded,
@@ -730,6 +736,58 @@ mod tests {
                     assert!(!rendered.contains("this build opens"), "{rendered}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn reserved_family_finding_is_a_distinct_typed_layout_finding() {
+        let reserved = LayoutFinding::ReservedNotEmpty { family: "reserved" };
+        let others = [
+            LayoutFinding::NotInspected,
+            LayoutFinding::Missing {
+                count: 1,
+                first: "reserved",
+            },
+            LayoutFinding::Extra { count: 1 },
+            LayoutFinding::Mistyped { family: "reserved" },
+            LayoutFinding::Unreadable,
+        ];
+        for other in others {
+            assert_ne!(reserved, other);
+        }
+        assert_ne!(
+            reserved,
+            LayoutFinding::ReservedNotEmpty { family: "other" }
+        );
+        assert!(matches!(
+            reserved,
+            LayoutFinding::ReservedNotEmpty { family: "reserved" }
+        ));
+
+        let mismatch = CompatibilityMismatch {
+            intended: IntendedIdentity {
+                engine: EngineIdentity::Redb,
+                schema: 3,
+            },
+            detected: DetectedIdentity {
+                target_kind: Some(DatabaseTargetKind::Directory),
+                engine: RecordedEngine::NotRead,
+                schema: None,
+                layout: reserved,
+            },
+        };
+        let error = StorageError::migration_required(mismatch);
+        assert_eq!(error.code(), ErrorCode::MigrationRequired);
+        match error {
+            StorageError::MigrationRequired {
+                found,
+                expected,
+                compatibility,
+            } => {
+                assert_eq!((found, expected), (0, 3));
+                assert_eq!(*compatibility, mismatch);
+            }
+            other => panic!("unexpected error {other:?}"),
         }
     }
 }

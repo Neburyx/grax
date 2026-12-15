@@ -8,7 +8,7 @@
 //! Sources are lexed, not parsed as items, so comments and string contents are not code and line
 //! layout does not matter.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use proc_macro2::{Delimiter, Literal, TokenStream, TokenTree};
 
@@ -45,6 +45,17 @@ struct Found {
     included: Vec<RepoPath>,
     /// Whether it holds a `path` attribute, in any form.
     path_attribute: bool,
+    /// Its out-of-line `mod name;` declarations.
+    modules: Vec<ModuleDeclaration>,
+    /// The resolved routes whose target is compiled as a crate root or an included file of its own.
+    alternate: Vec<RepoPath>,
+}
+
+/// An out-of-line `mod name;` and the names of the inline `mod x { }` blocks around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModuleDeclaration {
+    name: String,
+    inline: Vec<String>,
 }
 
 /// Hops from a listed file that are followed before the scan gives up, the files followed that
@@ -83,7 +94,7 @@ pub fn scan_workspace(read: Read<'_>, list: List<'_>) -> Result<Workspace, Strin
         closure.absorb(&file, found, 0);
     }
     let mut followed = 0;
-    while let Some((file, hops)) = closure.pending.pop_front() {
+    loop {
         followed += 1;
         if followed > MAX_FOLLOWED {
             closure.routes.push(Route::Unresolved(format!(
@@ -91,6 +102,29 @@ pub fn scan_workspace(read: Read<'_>, list: List<'_>) -> Result<Workspace, Strin
             )));
             break;
         }
+        let Some((file, hops)) = closure.pending.pop_front() else {
+            // Every file queued so far is scanned: expand the alternate roots, one at a time.
+            let next = closure
+                .alternate
+                .iter()
+                .find(|(file, _)| !closure.expanded.contains(*file))
+                .map(|(file, hops)| (file.clone(), *hops));
+            let Some((file, hops)) = next else {
+                break;
+            };
+            closure.expanded.insert(file.clone());
+            for declaration in closure.modules.get(&file).cloned().unwrap_or_default() {
+                for candidate in module_candidates(&file, &declaration) {
+                    let committed = files.contains(&candidate)
+                        || closure.scanned.contains(&candidate)
+                        || read(&candidate)?.is_some();
+                    if committed {
+                        closure.reach_module(&file, candidate, hops);
+                    }
+                }
+            }
+            continue;
+        };
         match read(&file)? {
             None => closure.routes.push(Route::Unresolved(format!(
                 "a route names {file}, which is not a committed file"
@@ -109,9 +143,15 @@ pub fn scan_workspace(read: Read<'_>, list: List<'_>) -> Result<Workspace, Strin
     }
     // A `#[path]` in code that `include!` pulls into another file resolves against that file's
     // directory, which cannot be known from the included file alone.
-    for file in closure.included.intersection(&closure.with_path_attribute) {
+    // The same holds for an out-of-line `mod name;`.
+    let ambiguous: BTreeSet<RepoPath> = closure
+        .with_path_attribute
+        .union(&closure.with_modules)
+        .cloned()
+        .collect();
+    for file in closure.included.intersection(&ambiguous) {
         closure.routes.push(Route::Unresolved(format!(
-            "{file} is included by `include!` and holds a `path` attribute"
+            "{file} is included by `include!` and holds a `path` attribute or a module declaration"
         )));
     }
     Ok(Workspace {
@@ -129,6 +169,11 @@ struct Closure {
     pending: VecDeque<(RepoPath, usize)>,
     included: BTreeSet<RepoPath>,
     with_path_attribute: BTreeSet<RepoPath>,
+    with_modules: BTreeSet<RepoPath>,
+    /// The alternate crate roots and the files they declare, with their distance from a listed file.
+    alternate: BTreeMap<RepoPath, usize>,
+    expanded: BTreeSet<RepoPath>,
+    modules: BTreeMap<RepoPath, Vec<ModuleDeclaration>>,
 }
 
 impl Closure {
@@ -136,6 +181,13 @@ impl Closure {
         self.included.extend(found.included);
         if found.path_attribute {
             self.with_path_attribute.insert(file.clone());
+        }
+        if !found.modules.is_empty() {
+            self.with_modules.insert(file.clone());
+            self.modules.insert(file.clone(), found.modules);
+        }
+        for target in found.alternate {
+            self.alternate.entry(target).or_insert(hops + 1);
         }
         for route in found.routes {
             if let Route::Resolved(target) = &route {
@@ -152,6 +204,44 @@ impl Closure {
             self.routes.push(route);
         }
     }
+
+    /// A module `file` declares resolves to the committed file `target`: a route like any other,
+    /// scanned if it was not, and expanded in its turn.
+    fn reach_module(&mut self, file: &RepoPath, target: RepoPath, hops: usize) {
+        if hops + 1 > MAX_HOPS {
+            self.routes.push(Route::Unresolved(format!(
+                "{file}: module {target} is more than {MAX_HOPS} hops from a listed file"
+            )));
+            return;
+        }
+        self.alternate.entry(target.clone()).or_insert(hops + 1);
+        if self.scanned.insert(target.clone()) {
+            self.pending.push_back((target.clone(), hops + 1));
+        }
+        self.routes.push(Route::Resolved(target));
+    }
+}
+
+/// Where `mod name;` can resolve for a declaration in `file`: beside the file or below a directory
+/// named like it, as `name.rs` or `name/mod.rs`, inside the directories of the inline modules around
+/// the declaration. Both styles are tried for every file, because one reached by a route can be either.
+fn module_candidates(file: &RepoPath, declaration: &ModuleDeclaration) -> Vec<RepoPath> {
+    let directory = directory_of(file);
+    let name = file.as_str().rsplit('/').next().unwrap_or("");
+    let stem = name.strip_suffix(".rs").unwrap_or(name);
+    let inline = declaration.inline.join("/");
+    let module = &declaration.name;
+    let mut found = Vec::new();
+    for base in [directory.to_owned(), format!("{directory}/{stem}")] {
+        for tail in [format!("{module}.rs"), format!("{module}/mod.rs")] {
+            let joined: Vec<&str> = [base.as_str(), inline.as_str(), tail.as_str()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect();
+            found.extend(RepoPath::parse(&joined.join("/")).ok());
+        }
+    }
+    found
 }
 
 /// The module file's subtree: the file itself and, for `mod.rs`, `lib.rs` or `main.rs`, its
@@ -234,7 +324,7 @@ fn unraw(name: &str) -> &str {
 
 fn scan_source(file: &RepoPath, text: &str, out: &mut Found) {
     match text.parse::<TokenStream>() {
-        Ok(stream) => walk(stream, 0, file, out),
+        Ok(stream) => walk(stream, 0, &[], file, out),
         Err(error) => out.routes.push(Route::Unresolved(format!(
             "{file}: cannot be lexed: {error}"
         ))),
@@ -242,7 +332,7 @@ fn scan_source(file: &RepoPath, text: &str, out: &mut Found) {
 }
 
 /// `depth` counts the enclosing delimiter groups: zero is the file's own item list.
-fn walk(stream: TokenStream, depth: usize, file: &RepoPath, out: &mut Found) {
+fn walk(stream: TokenStream, depth: usize, inline: &[String], file: &RepoPath, out: &mut Found) {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     let mut at = 0;
     while at < trees.len() {
@@ -274,7 +364,29 @@ fn walk(stream: TokenStream, depth: usize, file: &RepoPath, out: &mut Found) {
                     }
                 }
             }
-            TokenTree::Group(group) => walk(group.stream(), depth + 1, file, out),
+            TokenTree::Ident(keyword) if unraw(&keyword.to_string()) == "mod" => {
+                if let Some(TokenTree::Ident(name)) = trees.get(at + 1) {
+                    let name = unraw(&name.to_string()).to_owned();
+                    match trees.get(at + 2) {
+                        Some(TokenTree::Punct(end)) if end.as_char() == ';' => {
+                            out.modules.push(ModuleDeclaration {
+                                name,
+                                inline: inline.to_vec(),
+                            });
+                            at += 3;
+                            continue;
+                        }
+                        Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace => {
+                            let inside = [inline, &[name][..]].concat();
+                            walk(body.stream(), depth + 1, &inside, file, out);
+                            at += 3;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TokenTree::Group(group) => walk(group.stream(), depth + 1, inline, file, out),
             _ => {}
         }
         at += 1;
@@ -290,6 +402,7 @@ fn include_arguments(file: &RepoPath, arguments: TokenStream, out: &mut Found) {
         let route = resolve(file, directory_of(file), literal, "`include!` argument");
         if let Route::Resolved(target) = &route {
             out.included.push(target.clone());
+            out.alternate.push(target.clone());
         }
         out.routes.push(route);
         return;
@@ -376,8 +489,11 @@ fn path_attributes(file: &RepoPath, trees: &[TokenTree], depth: usize, out: &mut
                     (Some(TokenTree::Punct(equals)), Some(TokenTree::Literal(literal)))
                         if equals.as_char() == '=' && depth == 0 =>
                     {
-                        out.routes
-                            .push(resolve(file, directory_of(file), literal, "`#[path]`"));
+                        let route = resolve(file, directory_of(file), literal, "`#[path]`");
+                        if let Route::Resolved(target) = &route {
+                            out.alternate.push(target.clone());
+                        }
+                        out.routes.push(route);
                     }
                     _ => out.routes.push(Route::Unresolved(format!(
                         "{file}: `path` attribute is not `= \"literal\"` at the top of the file"
@@ -681,9 +797,35 @@ fn is_exact(first: &str, key: &str, names: &[&str]) -> bool {
 
 fn resolved_target(out: &mut Found, file: &RepoPath, directory: &str, inner: &str) {
     out.routes.push(match join(directory, inner) {
-        Some(target) => Route::Resolved(target),
+        Some(target) => {
+            if !is_conventional_root(directory, &target) {
+                out.alternate.push(target.clone());
+            }
+            Route::Resolved(target)
+        }
         None => Route::Unresolved(format!("{file}: `{inner}` leaves the repository")),
     });
+}
+
+/// Whether `target` is one of the package's default crate roots: `src/lib.rs`, `src/main.rs`,
+/// `build.rs`, and a file or a `main.rs` in a directory directly under `src/bin`, `tests`,
+/// `benches` or `examples`. The library tree below `src/lib.rs` is compiled by its own
+/// declarations, which the module chain proves, so it is not an alternate root.
+fn is_conventional_root(directory: &str, target: &RepoPath) -> bool {
+    let Some(relative) = target
+        .as_str()
+        .strip_prefix(directory)
+        .map(|rest| rest.trim_start_matches('/'))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = relative.split('/').collect();
+    match parts.as_slice() {
+        ["src", "lib.rs" | "main.rs"] | ["build.rs"] => true,
+        ["src", "bin", file] | ["tests" | "benches" | "examples", file] => file.ends_with(".rs"),
+        ["src", "bin", _, "main.rs"] | ["tests" | "benches" | "examples", _, "main.rs"] => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1220,5 +1362,220 @@ mod tests {
             .collect();
         let (_, reached) = reaching(&short, module);
         assert!(reached, "the cut chain names a file that is not committed");
+    }
+
+    #[test]
+    fn out_of_line_module_declarations_are_recorded_with_their_inline_context() {
+        let declared = |text: &str| {
+            let mut out = Found::default();
+            scan_source(&path(FILE), text, &mut out);
+            out.modules
+                .into_iter()
+                .map(|module| (module.name, module.inline.join("/")))
+                .collect::<Vec<_>>()
+        };
+        let pair = |name: &str, inline: &str| (name.to_owned(), inline.to_owned());
+        assert_eq!(
+            declared(
+                "mod a;\npub mod b;\npub(crate) mod c;\n#[cfg(unix)] mod d;\nmod r#e;\n\
+                 mod outer { mod f; mod inner { pub mod g; } }\nmod h { fn x() {} }\n"
+            ),
+            [
+                pair("a", ""),
+                pair("b", ""),
+                pair("c", ""),
+                pair("d", ""),
+                pair("e", ""),
+                pair("f", "outer"),
+                pair("g", "outer/inner"),
+            ]
+        );
+        assert_eq!(
+            declared(
+                "// mod x;\nconst S: &str = \"mod y;\";\nfn f() { let module = 1; }\n\
+                 mod inline_only { pub fn z() {} }\n"
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn only_the_unconventional_target_files_of_a_manifest_are_alternate_roots() {
+        let alternate = |text: &str| {
+            let mut out = Found::default();
+            scan_manifest(&path("crates/k/Cargo.toml"), text, &mut out);
+            out.alternate
+        };
+        assert_eq!(
+            alternate(
+                "[package]\nname = \"k\"\nbuild = \"build.rs\"\n[lib]\npath = \"src/lib.rs\"\n\
+                 [[bin]]\npath = \"src/main.rs\"\n[[bin]]\npath = \"src/bin/a.rs\"\n\
+                 [[bin]]\npath = \"src/bin/b/main.rs\"\n[[test]]\npath = \"tests/t.rs\"\n\
+                 [[bench]]\npath = \"benches/b.rs\"\n[[example]]\npath = \"examples/e/main.rs\"\n"
+            ),
+            []
+        );
+        assert_eq!(
+            alternate(
+                "[[test]]\npath = \"src/kv/check.rs\"\n[[bin]]\npath = \"fuzz_targets/p.rs\"\n\
+                 [[test]]\npath = \"tests/deep/x.rs\"\n[[bin]]\npath = \"src/other.rs\"\n\
+                 [lib]\npath = \"../other/src/lib.rs\"\n"
+            ),
+            [
+                path("crates/k/src/kv/check.rs"),
+                path("crates/k/fuzz_targets/p.rs"),
+                path("crates/k/tests/deep/x.rs"),
+                path("crates/k/src/other.rs"),
+                path("crates/other/src/lib.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_alternate_root_resolves_its_ordinary_module_declarations() {
+        let reached = |tree: &[(&str, &str)], module: &str| -> bool {
+            let tree: BTreeMap<String, String> = tree
+                .iter()
+                .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+                .collect();
+            let workspace = scan_workspace(
+                &mut |file| Ok(tree.get(file.as_str()).cloned()),
+                &mut |dir| {
+                    tree.keys()
+                        .filter(|name| name.starts_with(&format!("{dir}/")))
+                        .map(|name| RepoPath::parse(name))
+                        .collect()
+                },
+            )
+            .expect("scans");
+            reaches(&workspace.routes, &path(module))
+        };
+        let gate = "#[cfg(feature = \"backend-rocksdb\")] mod adapter;";
+        let test_target = |target: &str| {
+            format!("[package]\nname = \"k\"\n[[test]]\nname = \"t\"\npath = \"{target}\"\n")
+        };
+        let directory_module = [
+            ("crates/k/src/lib.rs", "mod kv;"),
+            ("crates/k/src/kv/mod.rs", gate),
+            ("crates/k/src/kv/adapter/mod.rs", "mod lease;"),
+            ("crates/k/src/kv/adapter/lease.rs", "pub fn l() {}"),
+            ("crates/k/src/kv/other.rs", "pub fn o() {}"),
+            ("crates/k/src/kv/x/deeper.rs", "pub fn d() {}"),
+        ];
+        let file_module = [
+            ("crates/k/src/lib.rs", "mod kv;"),
+            ("crates/k/src/kv/mod.rs", gate),
+            ("crates/k/src/kv/adapter.rs", "mod lease;"),
+            ("crates/k/src/kv/adapter/lease.rs", "pub fn l() {}"),
+        ];
+        let dir_module = "crates/k/src/kv/adapter/mod.rs";
+        let file_style = "crates/k/src/kv/adapter.rs";
+        let manifest = test_target("src/kv/check.rs");
+        let alternate_manifest = test_target("src/alt.rs");
+        let with = |base: &[(&'static str, &'static str)], extra: &[(&str, &str)], module: &str| {
+            let mut tree = base.to_vec();
+            tree.extend_from_slice(extra);
+            let unique: BTreeMap<&str, &str> = tree.into_iter().collect();
+            reached(&unique.into_iter().collect::<Vec<_>>(), module)
+        };
+
+        assert!(!with(&directory_module, &[], dir_module));
+        for (name, base, module, extra) in [
+            (
+                "a test target declaring the directory module",
+                &directory_module[..],
+                dir_module,
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "mod adapter;"),
+                ],
+            ),
+            (
+                "a test target declaring the file module",
+                &file_module[..],
+                file_style,
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "pub mod adapter;"),
+                ],
+            ),
+            (
+                "a declaration deeper in the modules of an alternate root",
+                &directory_module[..],
+                dir_module,
+                vec![
+                    ("crates/k/Cargo.toml", alternate_manifest.as_str()),
+                    ("crates/k/src/alt.rs", "mod kv;"),
+                ],
+            ),
+            (
+                "a path attribute to a file that declares the module",
+                &directory_module[..],
+                dir_module,
+                vec![
+                    (
+                        "crates/k/src/lib.rs",
+                        "mod kv;\n#[path = \"kv/check.rs\"] mod check;",
+                    ),
+                    ("crates/k/src/kv/check.rs", "mod adapter;"),
+                ],
+            ),
+            (
+                "a module below a directory named like the alternate root",
+                &directory_module[..],
+                "crates/k/src/kv/check/adapter.rs",
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "mod adapter;"),
+                    ("crates/k/src/kv/check/adapter.rs", "pub fn a() {}"),
+                ],
+            ),
+            (
+                "a declaration inside an inline module of an alternate root",
+                &directory_module[..],
+                "crates/k/src/kv/x/adapter/mod.rs",
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "mod x { mod adapter; }"),
+                    ("crates/k/src/kv/x/adapter/mod.rs", "pub fn a() {}"),
+                ],
+            ),
+        ] {
+            assert!(with(base, &extra, module), "{name}");
+        }
+
+        for (name, extra) in [
+            (
+                "a declaration that resolves to an unrelated file",
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "mod other;"),
+                ],
+            ),
+            (
+                "a declaration that resolves to nothing",
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "mod missing;"),
+                ],
+            ),
+            (
+                "an inline module of the same name",
+                vec![
+                    ("crates/k/Cargo.toml", manifest.as_str()),
+                    ("crates/k/src/kv/check.rs", "mod adapter { pub fn f() {} }"),
+                ],
+            ),
+            (
+                "a conventional integration test root",
+                vec![("crates/k/tests/it.rs", "mod adapter;\nmod kv;")],
+            ),
+            (
+                "a declaration in a file the library already declares",
+                vec![("crates/k/src/kv/x/mod.rs", "mod deeper;")],
+            ),
+        ] {
+            assert!(!with(&directory_module, &extra, dir_module), "{name}");
+        }
     }
 }

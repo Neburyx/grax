@@ -61,8 +61,9 @@ pub fn list_blobs_under(root: &Path, commit: &str, dir: &str) -> Result<Vec<Repo
 }
 
 /// The committed text of `path` at `commit`: `Ok(None)` only when `ls-tree` lists nothing at that
-/// path; a non-blob entry, an unexpected listing or any git failure is an `Err`, so the test-only
-/// proof can never mistake a failed read for an absent file.
+/// path; an entry that is not a regular file blob (a symlink, a submodule or a tree), an unexpected
+/// listing or any git failure is an `Err`, so the test-only proof can never mistake a failed read
+/// for an absent file.
 pub fn read_blob_if_present(
     root: &Path,
     commit: &str,
@@ -86,12 +87,12 @@ pub fn read_blob_if_present(
     if name != path.as_str() {
         return Err(format!("`ls-tree` listed `{name}` for `{path}`"));
     }
-    match meta.split(' ').nth(1) {
-        Some("blob") => read_blob(root, commit, path).map(Some),
-        other => Err(format!(
-            "`{path}` is a {} at {commit}, not a blob",
-            other.unwrap_or("?")
+    match meta.split(' ').collect::<Vec<_>>().as_slice() {
+        ["100644" | "100755", "blob", _] => read_blob(root, commit, path).map(Some),
+        [mode, kind, ..] => Err(format!(
+            "`{path}` is a {kind} of mode {mode} at {commit}, not a regular file blob"
         )),
+        _ => Err(format!("malformed `ls-tree` entry `{entry}`")),
     }
 }
 
@@ -710,7 +711,13 @@ mod tests {
             ),
             (
                 "a resolvable include of another file of the package",
-                &[("crates/grax/tests/it.rs", "include!(\"../src/lib.rs\");\n")],
+                &[
+                    (
+                        "crates/grax/tests/it.rs",
+                        "include!(\"../src/helper.rs\");\n",
+                    ),
+                    ("crates/grax/src/helper.rs", "pub fn h() {}\n"),
+                ],
                 false,
             ),
             ],
@@ -808,6 +815,146 @@ mod tests {
     }
 
     #[test]
+    fn a_target_file_that_declares_a_module_keeps_it_in_production_scope() {
+        let test_target =
+            "[package]\nname = \"grax\"\n\n[[test]]\nname = \"t\"\npath = \"src/kv/check.rs\"\n";
+        assert_route_cases(
+            "declares",
+            &[
+                (
+                    "a test target declaring the directory module",
+                    &[
+                        ("crates/grax/Cargo.toml", test_target),
+                        ("crates/grax/src/kv/check.rs", "mod adapter;\n"),
+                    ],
+                    true,
+                ),
+                (
+                    "a path attribute to a file that declares the module",
+                    &[
+                        (
+                            "crates/grax/src/sibling.rs",
+                            "#[path = \"kv/check.rs\"]\nmod check;\n",
+                        ),
+                        ("crates/grax/src/kv/check.rs", "mod adapter;\n"),
+                    ],
+                    true,
+                ),
+                (
+                    "a test target declaring an unrelated committed module",
+                    &[
+                        ("crates/grax/Cargo.toml", test_target),
+                        ("crates/grax/src/kv/check.rs", "mod other;\n"),
+                        ("crates/grax/src/kv/other.rs", "pub fn o() {}\n"),
+                    ],
+                    false,
+                ),
+                (
+                    "a test target declaring a module that is not committed",
+                    &[
+                        ("crates/grax/Cargo.toml", test_target),
+                        ("crates/grax/src/kv/check.rs", "mod missing;\n"),
+                    ],
+                    false,
+                ),
+                (
+                    "a test target with an inline module of the same name",
+                    &[
+                        ("crates/grax/Cargo.toml", test_target),
+                        (
+                            "crates/grax/src/kv/check.rs",
+                            "mod adapter { pub fn f() {} }\n",
+                        ),
+                    ],
+                    false,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_target_file_that_declares_a_file_style_module_keeps_it_in_production_scope() {
+        for (declares, in_scope) in [(true, true), (false, false)] {
+            let repo = TempRepo::new(if declares { "filestyle" } else { "filestyleno" });
+            repo.write("crates/grax/src/lib.rs", "pub mod kv;\n");
+            repo.write("crates/grax/src/kv/mod.rs", "pub fn base() {}\n");
+            let base = repo.commit("base");
+            repo.write(
+                "crates/grax/src/kv/mod.rs",
+                "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n",
+            );
+            repo.write("crates/grax/src/kv/adapter.rs", "mod lease;\n");
+            repo.write("crates/grax/src/kv/adapter/lease.rs", "pub fn l() {}\n");
+            if declares {
+                repo.write(
+                    "crates/grax/Cargo.toml",
+                    "[package]\nname = \"grax\"\n\n[[test]]\nname = \"t\"\npath = \"src/kv/check.rs\"\n",
+                );
+                repo.write("crates/grax/src/kv/check.rs", "mod adapter;\n");
+            }
+            repo.commit("head");
+            let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
+            let excluded = changes
+                .exclusions
+                .iter()
+                .filter(|e| e.reason == BACKEND_GATED)
+                .count();
+            assert_eq!(excluded == 0, in_scope, "declares: {declares}, {excluded}");
+            assert!(declares || excluded == 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_include_of_a_symlink_outside_the_scanned_roots_keeps_gated_files_in_scope() {
+        let repo = TempRepo::new("symlinkroute");
+        repo.write("crates/grax/src/lib.rs", "pub mod kv;\n");
+        repo.write("crates/grax/src/kv/mod.rs", "pub fn base() {}\n");
+        let base = repo.commit("base");
+        repo.write(
+            "crates/grax/src/kv/mod.rs",
+            "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n",
+        );
+        repo.write("crates/grax/src/kv/adapter/mod.rs", "mod lease;\n");
+        repo.write("crates/grax/src/kv/adapter/lease.rs", "pub fn l() {}\n");
+        repo.write(
+            "crates/grax/tests/it.rs",
+            "include!(\"../../../link.rs\");\n",
+        );
+        std::os::unix::fs::symlink(
+            "crates/grax/src/kv/adapter/lease.rs",
+            repo.path().join("link.rs"),
+        )
+        .expect("symlink");
+        let head = repo.commit("head");
+        assert!(repo
+            .git(&["ls-tree", &head, "link.rs"])
+            .starts_with("120000 blob"));
+        let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
+        assert!(
+            !changes.exclusions.iter().any(|e| e.reason == BACKEND_GATED),
+            "{:?}",
+            changes.exclusions
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_not_read_as_a_regular_file() {
+        let repo = TempRepo::new("symlinkread");
+        repo.write("crates/grax/src/target.rs", "pub fn t() {}\n");
+        std::os::unix::fs::symlink("crates/grax/src/target.rs", repo.path().join("link.rs"))
+            .expect("symlink");
+        let head = repo.commit("one");
+        let path = |p: &str| RepoPath::parse(p).expect("path");
+        assert!(
+            read_blob_if_present(repo.path(), &head, &path("crates/grax/src/target.rs")).is_ok()
+        );
+        let error = read_blob_if_present(repo.path(), &head, &path("link.rs")).expect_err("link");
+        assert!(error.contains("120000"), "{error}");
+    }
+
+    #[test]
     fn a_manifest_that_is_not_utf8_keeps_gated_files_in_production_scope() {
         let repo = TempRepo::new("manifestbytes");
         repo.write("crates/grax/src/lib.rs", "pub mod kv;\n");
@@ -877,7 +1024,7 @@ mod tests {
             Ok(None)
         );
         let tree = read_blob_if_present(repo.path(), &head, &path("crates/grax/src"));
-        assert!(tree.expect_err("tree").contains("not a blob"));
+        assert!(tree.expect_err("tree").contains("not a regular file blob"));
         assert!(read_blob_if_present(
             repo.path(),
             &"0".repeat(40),

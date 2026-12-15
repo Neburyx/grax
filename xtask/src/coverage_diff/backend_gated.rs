@@ -575,7 +575,10 @@ mod tests {
             ),
             (
                 "a file of the same package outside the module",
-                &[("crates/k/tests/it.rs", "include!(\"../src/lib.rs\");")],
+                &[
+                    ("crates/k/tests/it.rs", "include!(\"../src/helper.rs\");"),
+                    ("crates/k/src/helper.rs", LEAF),
+                ],
             ),
             (
                 "the generated include",

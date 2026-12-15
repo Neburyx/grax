@@ -1,7 +1,7 @@
 //! The neutral owner contract for the RocksDB database owner. The trait impl is compiled out when
 //! both backends are selected, so that the selection error stands alone.
 
-use rocksdb::properties::ESTIMATE_LIVE_DATA_SIZE;
+use rocksdb::{properties::ESTIMATE_LIVE_DATA_SIZE, WaitForCompactOptions};
 
 use crate::{
     kv::{
@@ -17,8 +17,8 @@ use crate::{
 };
 
 use super::{
-    bound_family, busy_or_io,
-    definitions::{create_native, first_missing_family, listed_families, open_native},
+    bound_family,
+    definitions::{create_reserved, first_missing_family, listed_families, open_native},
     io, RocksDatabaseLifecycle, RocksDatabaseOwner, RocksSnapshot, RocksWriteSession,
 };
 
@@ -45,7 +45,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
     fn create(target: &DatabaseTarget, _cache_size: usize) -> Result<Self, StorageError> {
         RocksDatabaseLifecycle::validate_create(target)?;
         let path = target.path();
-        let inner = create_native(path).map_err(|error| busy_or_io(path, &error))?;
+        let inner = create_reserved(path)?;
         Ok(Self::from_native(inner))
     }
 
@@ -67,7 +67,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
                 path.display()
             )));
         }
-        let inner = open_native(path).map_err(|error| busy_or_io(path, &error))?;
+        let inner = open_native(path)?;
         Ok(Self::from_native(inner))
     }
 
@@ -80,7 +80,8 @@ impl DatabaseOwner for RocksDatabaseOwner {
     }
 
     /// Flushes and compacts every family until a pass leaves the table-file layout as it found
-    /// it, in at most eight passes. Refused while a snapshot lease is alive.
+    /// it, in at most eight passes. A flush error, and a compaction failure the engine records as
+    /// a background error, are returned. Refused while a snapshot lease is alive.
     fn maintain(&mut self) -> Result<MaintenanceOutcome, StorageError> {
         if self.leases.live() > 0 {
             return Err(StorageError::Busy {
@@ -135,6 +136,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
 impl RocksDatabaseOwner {
     /// One flush and one full-range compaction of every family. Whether the pass changed anything
     /// is read from the engine's table-file list before and after, never assumed.
+    ///
+    /// The binding's compaction call returns nothing, so a compaction that fails is seen only
+    /// through the engine's background error, which the wait after each family reports. A failed
+    /// pass is therefore an error even when it left the table-file list unchanged.
     fn maintenance_pass(&self) -> Result<bool, StorageError> {
         let before = self.table_files()?;
         for family in CfId::ALL {
@@ -142,6 +147,14 @@ impl RocksDatabaseOwner {
             self.inner.flush_cf(&handle).map_err(io)?;
             self.inner
                 .compact_range_cf(&handle, None::<&[u8]>, None::<&[u8]>);
+            self.inner
+                .wait_for_compact(&WaitForCompactOptions::default())
+                .map_err(|error| {
+                    StorageError::Io(format!(
+                        "compaction of column family {} failed: {error}",
+                        family.descriptor().name
+                    ))
+                })?;
         }
         Ok(before != self.table_files()?)
     }
@@ -173,7 +186,7 @@ mod tests {
     };
 
     use super::super::{
-        definitions::{is_complete_family_set, listed_families, open_or_create_native},
+        definitions::{family_names, is_complete_family_set, listed_families, open_native},
         fixtures::{expect_err, fresh_owner, raw_rows, write_all_samples},
         scratch::{fabricate_store, ScratchDir},
     };
@@ -218,6 +231,65 @@ mod tests {
             MaintenanceOutcome::AlreadyAtFixedPoint
         );
         assert_eq!(all_rows(&reopened), before);
+    }
+
+    /// Every family holds two overlapping table files, so a compaction has to write a new one.
+    fn two_overlapping_table_files(owner: &RocksDatabaseOwner) {
+        for _ in 0..2 {
+            write_all_samples(owner);
+            for family in CfId::ALL {
+                let handle = bound_family(&owner.inner, family).unwrap();
+                owner.inner.flush_cf(&handle).unwrap();
+            }
+        }
+    }
+
+    /// Makes every table file number the engine may allocate next a directory, so the engine's
+    /// attempt to create that table file fails.
+    fn block_the_next_table_files(store: &std::path::Path) {
+        let highest = std::fs::read_dir(store)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                let digits: String = name
+                    .trim_start_matches("MANIFEST-")
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse::<u64>().ok()
+            })
+            .max()
+            .unwrap();
+        for number in highest + 1..highest + 64 {
+            std::fs::create_dir(store.join(format!("{number:06}.sst"))).unwrap();
+        }
+    }
+
+    #[test]
+    fn maintain_returns_the_error_of_a_compaction_that_fails() {
+        let dir = ScratchDir::new();
+        let mut owner = fresh_owner(&dir);
+        two_overlapping_table_files(&owner);
+        let files_before = owner.table_files().unwrap();
+        block_the_next_table_files(&dir.store());
+
+        let error = expect_err(owner.maintain());
+        assert!(
+            matches!(&error, StorageError::Io(text) if text.starts_with("compaction of column family ")),
+            "{error:?}"
+        );
+        assert_eq!(owner.table_files().unwrap(), files_before);
+    }
+
+    #[test]
+    fn maintain_compacts_overlapping_table_files_when_nothing_blocks_it() {
+        let dir = ScratchDir::new();
+        let mut owner = fresh_owner(&dir);
+        two_overlapping_table_files(&owner);
+        let files_before = owner.table_files().unwrap();
+
+        assert_eq!(owner.maintain().unwrap(), MaintenanceOutcome::WorkPerformed);
+        assert_ne!(owner.table_files().unwrap(), files_before);
     }
 
     #[test]
@@ -286,8 +358,14 @@ mod tests {
         assert_eq!(created.commit_seq().unwrap(), 0);
         drop(created);
 
-        let native = open_or_create_native(&path).unwrap();
-        assert!(is_complete_family_set(&listed_families(&path).unwrap()));
+        let mut listed = listed_families(&path).unwrap();
+        listed.sort();
+        let mut expected: Vec<String> = family_names().map(str::to_owned).collect();
+        expected.sort();
+        assert_eq!(listed, expected);
+        assert!(is_complete_family_set(&listed));
+
+        let native = open_native(&path).unwrap();
         let meta = raw_rows(&native, CfId::Meta);
         assert_eq!(meta.len(), 13);
         assert!(meta.contains(&(
@@ -327,14 +405,14 @@ mod tests {
                 if expected == SCHEMA_VERSION as u64
         ));
 
-        let native = open_or_create_native(&path).unwrap();
-        assert!(raw_rows(&native, CfId::Meta).is_empty());
-        drop(native);
         let mut listed_after = listed_families(&path).unwrap();
         let mut listed_before = listed_before;
         listed_before.sort();
         listed_after.sort();
         assert_eq!(listed_after, listed_before);
+
+        let native = open_native(&path).unwrap();
+        assert!(raw_rows(&native, CfId::Meta).is_empty());
     }
 
     #[test]

@@ -4,11 +4,24 @@
 //! or ambiguous parent or declaration, a `#[path]` redirect, a declaration inside an inline `mod`,
 //! a parse or read failure, any other, mixed or negated predicate) leaves the file in production
 //! scope. Only the exact predicate and the one feature name count; nothing else can widen it.
+//!
+//! The chain above proves one route to the file. Another route (a `#[path]` or an `include!` in
+//! some other file) could compile the same file without the feature, and the chain cannot see it,
+//! so a file is also left in scope when any file under its package's `src/` holds a path redirect,
+//! a `cfg_attr` that mentions `path`, or an `include!`, or when any of those files cannot be listed,
+//! read or lexed.
 
+use std::collections::BTreeMap;
+
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::{Attribute, Expr, ExprLit, Lit, Meta};
 
 use super::path_identity::RepoPath;
 use super::test_only::{declaration, is_crate_root};
+
+type Read<'a> = &'a mut dyn FnMut(&RepoPath) -> Result<Option<String>, String>;
+/// Every committed file under a directory, recursively; any error means not proven.
+type List<'a> = &'a mut dyn FnMut(&str) -> Result<Vec<RepoPath>, String>;
 
 const FEATURE: &str = "backend-rocksdb";
 
@@ -58,14 +71,108 @@ fn admit(attrs: &[Attribute], gated: &mut bool) -> bool {
     }
 }
 
+/// Whether `stream` holds an `include!` invocation, a `#[path ..]` or `#![path ..]` attribute, or a
+/// `cfg_attr` attribute that mentions `path` at any depth. Comments and string contents are not
+/// tokens, so only code counts.
+fn may_route(stream: TokenStream) -> bool {
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    trees.iter().enumerate().any(|(at, tree)| match tree {
+        TokenTree::Ident(name) => {
+            *name == "include"
+                && matches!(trees.get(at + 1), Some(TokenTree::Punct(bang)) if bang.as_char() == '!')
+        }
+        TokenTree::Punct(hash) if hash.as_char() == '#' => attribute_may_route(&trees[at + 1..]),
+        TokenTree::Group(group) => may_route(group.stream()),
+        _ => false,
+    })
+}
+
+/// The attribute that starts at `rest`, after a `#`: whether it is `path` or a `cfg_attr` that
+/// mentions `path`.
+fn attribute_may_route(rest: &[TokenTree]) -> bool {
+    let body = match rest {
+        [TokenTree::Punct(bang), TokenTree::Group(group), ..] if bang.as_char() == '!' => group,
+        [TokenTree::Group(group), ..] => group,
+        _ => return false,
+    };
+    if body.delimiter() != Delimiter::Bracket {
+        return false;
+    }
+    let inner = body.stream();
+    match inner.clone().into_iter().next() {
+        Some(TokenTree::Ident(name)) if name == "path" => true,
+        Some(TokenTree::Ident(name)) if name == "cfg_attr" => mentions_path(inner),
+        _ => false,
+    }
+}
+
+fn mentions_path(stream: TokenStream) -> bool {
+    stream.into_iter().any(|tree| match tree {
+        TokenTree::Ident(name) => name == "path",
+        TokenTree::Group(group) => mentions_path(group.stream()),
+        _ => false,
+    })
+}
+
+/// Per package, whether another route to one of its files cannot be ruled out. A package is
+/// scanned once, however many of its files are asked about.
+#[derive(Default)]
+pub struct RouteScans(BTreeMap<String, bool>);
+
+impl RouteScans {
+    /// Whether some `.rs` file under the package's `src/` may reach another file through a path
+    /// redirect or an `include!`. `member` is a file of that package; every failure answers yes.
+    fn another_route_possible(
+        &mut self,
+        member: &RepoPath,
+        read: Read<'_>,
+        list: List<'_>,
+    ) -> bool {
+        let parts: Vec<&str> = member.as_str().split('/').collect();
+        let ["crates", package, "src", ..] = parts.as_slice() else {
+            return true;
+        };
+        let src = format!("crates/{package}/src");
+        if let Some(known) = self.0.get(&src) {
+            return *known;
+        }
+        let possible = match list(&src) {
+            Ok(files) => {
+                !files.contains(member)
+                    || files
+                        .iter()
+                        .filter(|file| file.as_str().ends_with(".rs"))
+                        .any(|file| match read(file) {
+                            Ok(Some(text)) => match text.parse::<TokenStream>() {
+                                Ok(stream) => may_route(stream),
+                                Err(_) => true,
+                            },
+                            _ => true,
+                        })
+            }
+            Err(_) => true,
+        };
+        self.0.insert(src, possible);
+        possible
+    }
+}
+
 /// Whether `path` is proven to be compiled only under `feature = "backend-rocksdb"`: some file
-/// or declaration on its way up to the crate root carries exactly that predicate, and no other
-/// element carries any conditional attribute. `read` returns a file's committed text, `Ok(None)`
-/// when absent; any read error means not proven.
+/// or declaration on its way up to the crate root carries exactly that predicate, no other
+/// element carries any conditional attribute, and no other route to the file can exist. `read`
+/// returns a file's committed text, `Ok(None)` when absent; any read error means not proven.
+/// `list` returns every committed file under a directory.
 pub fn is_backend_gated(
     path: &RepoPath,
-    read: &mut dyn FnMut(&RepoPath) -> Result<Option<String>, String>,
+    read: Read<'_>,
+    list: List<'_>,
+    scans: &mut RouteScans,
 ) -> bool {
+    chain_is_gated(path, read) && !scans.another_route_possible(path, read, list)
+}
+
+/// The module chain from `path` up to the crate root, proven to carry the feature alone.
+fn chain_is_gated(path: &RepoPath, read: Read<'_>) -> bool {
     let Ok(Some(text)) = read(path) else {
         return false;
     };
@@ -101,12 +208,25 @@ mod tests {
             .iter()
             .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
             .collect();
-        is_backend_gated(&RepoPath::parse(path).expect("path"), &mut |p| {
-            if p.as_str().ends_with("unreadable.rs") {
-                return Err("read failed".to_owned());
-            }
-            Ok(files.get(p.as_str()).cloned())
-        })
+        is_backend_gated(
+            &RepoPath::parse(path).expect("path"),
+            &mut |p| {
+                if p.as_str().ends_with("unreadable.rs") {
+                    return Err("read failed".to_owned());
+                }
+                Ok(files.get(p.as_str()).cloned())
+            },
+            &mut |dir| listed_under(&files, dir),
+            &mut RouteScans::default(),
+        )
+    }
+
+    fn listed_under(files: &BTreeMap<String, String>, dir: &str) -> Result<Vec<RepoPath>, String> {
+        files
+            .keys()
+            .filter(|name| name.starts_with(&format!("{dir}/")))
+            .map(|name| RepoPath::parse(name))
+            .collect()
     }
 
     const LIB: &str = "crates/k/src/lib.rs";
@@ -324,6 +444,163 @@ mod tests {
         assert!(!gated(&failed, "crates/k/src/unreadable/x.rs"));
     }
 
+    #[test]
+    fn a_second_route_to_the_file_anywhere_in_the_package_keeps_it_in_production_scope() {
+        let gate = "#[cfg(feature = \"backend-rocksdb\")]";
+        let gated_tree = |sibling: &str| {
+            let lib = format!("mod kv;\n{sibling}");
+            [
+                ("crates/k/src/lib.rs".to_owned(), lib),
+                (
+                    "crates/k/src/kv/mod.rs".to_owned(),
+                    format!("{gate} mod adapter;"),
+                ),
+                (
+                    "crates/k/src/kv/adapter/mod.rs".to_owned(),
+                    "mod lease;".to_owned(),
+                ),
+                (
+                    "crates/k/src/kv/adapter/lease.rs".to_owned(),
+                    LEAF.to_owned(),
+                ),
+            ]
+        };
+        let proven = |sibling: &str| {
+            let owned = gated_tree(sibling);
+            let tree: Vec<(&str, &str)> = owned
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            gated(&tree, LEASE)
+        };
+
+        // The unrelated sibling forms that leave the proof standing.
+        for sibling in [
+            "",
+            "fn plain() {}",
+            "mod elsewhere;",
+            "const NOTE: &str = \"#[path = \\\"x.rs\\\"] include!(\\\"x.rs\\\")\";",
+            "// #[path = \"lease.rs\"] include!(\"lease.rs\")\nfn commented() {}",
+            "const INCLUDED: &str = include_str!(\"lib.rs\");",
+            "#[cfg_attr(unix, allow(dead_code))]\nfn attributed() {}",
+            "#[cfg_attr(\n    not(test),\n    expect(dead_code, reason = \"a path mentioned in text\")\n)]\nfn multi_line() {}",
+            "fn path() {}\nfn call() { path() }",
+        ] {
+            assert!(proven(sibling), "{sibling}");
+        }
+
+        // Each of these could make the same file compile without the feature.
+        for sibling in [
+            "#[path = \"kv/adapter/lease.rs\"]\nmod again;",
+            "#[path\n=\n\"kv/adapter/lease.rs\"] mod again;",
+            "#[ path = \"kv/adapter/lease.rs\" ] mod again;",
+            "mod inline { #[path = \"../kv/adapter/lease.rs\"] mod again; }",
+            "#![path = \"kv/adapter/lease.rs\"]",
+            "include!(\"kv/adapter/lease.rs\");",
+            "include!(concat!(\n    \"kv/\",\n    \"adapter/lease.rs\"\n));",
+            "fn f() { include ! (\"kv/adapter/lease.rs\"); }",
+            "macro_rules! m { () => { include!(\"kv/adapter/lease.rs\") } }",
+            "#[cfg_attr(unix, path = \"kv/adapter/lease.rs\")]\nmod again;",
+            "#[cfg_attr(\n    unix,\n    path = \"kv/adapter/lease.rs\"\n)]\nmod again;",
+            "#[cfg_attr(unix, cfg_attr(not(test), path = \"kv/adapter/lease.rs\"))]\nmod again;",
+            "#[cfg_attr(\n    unix,\n    allow(dead_code),\n    path = \"kv/adapter/lease.rs\"\n)]\nmod again;",
+            "mod broken { fn { }",
+        ] {
+            assert!(!proven(sibling), "{sibling}");
+        }
+    }
+
+    #[test]
+    fn a_route_in_another_package_does_not_matter_and_an_unlistable_package_is_not_proven() {
+        let gate = "#[cfg(feature = \"backend-rocksdb\")]";
+        let tree = [
+            ("crates/k/src/lib.rs", "mod kv;"),
+            (
+                "crates/k/src/kv/mod.rs",
+                "#[cfg(feature = \"backend-rocksdb\")] mod adapter;",
+            ),
+            ("crates/k/src/kv/adapter.rs", LEAF),
+            (
+                "crates/other/src/lib.rs",
+                "#[path = \"moved.rs\"] mod moved;\ninclude!(\"x.rs\");",
+            ),
+        ];
+        assert!(gated(&tree, "crates/k/src/kv/adapter.rs"));
+        assert_eq!(gate, "#[cfg(feature = \"backend-rocksdb\")]");
+
+        let files: BTreeMap<String, String> = tree
+            .iter()
+            .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
+            .collect();
+        let target = RepoPath::parse("crates/k/src/kv/adapter.rs").expect("path");
+        let mut read = |path: &RepoPath| Ok(files.get(path.as_str()).cloned());
+        let proven = |list: List<'_>, read: Read<'_>| {
+            is_backend_gated(&target, read, list, &mut RouteScans::default())
+        };
+        assert!(proven(&mut |dir| listed_under(&files, dir), &mut read));
+        assert!(!proven(
+            &mut |_| Err("listing failed".to_owned()),
+            &mut read
+        ));
+        assert!(!proven(&mut |_| Ok(Vec::new()), &mut read));
+        assert!(!proven(
+            &mut |dir| {
+                let mut found = listed_under(&files, dir)?;
+                found.push(RepoPath::parse("crates/k/src/kv/unreadable.rs").expect("path"));
+                Ok(found)
+            },
+            &mut |path| {
+                if path.as_str().ends_with("unreadable.rs") {
+                    return Err("read failed".to_owned());
+                }
+                Ok(files.get(path.as_str()).cloned())
+            }
+        ));
+        assert!(!proven(
+            &mut |dir| {
+                let mut found = listed_under(&files, dir)?;
+                found.push(RepoPath::parse("crates/k/src/kv/vanished.rs").expect("path"));
+                Ok(found)
+            },
+            &mut read
+        ));
+    }
+
+    #[test]
+    fn a_package_is_scanned_once_for_every_file_asked_about() {
+        let files: BTreeMap<String, String> = [
+            (
+                "crates/k/src/lib.rs",
+                "#[cfg(feature = \"backend-rocksdb\")] mod adapter;",
+            ),
+            ("crates/k/src/adapter.rs", LEAF),
+            ("crates/k/src/unrelated.rs", LEAF),
+        ]
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
+        .collect();
+        let mut scans = RouteScans::default();
+        let (mut unrelated_reads, mut listings) = (0, 0);
+        let target = RepoPath::parse("crates/k/src/adapter.rs").expect("path");
+        for _ in 0..3 {
+            assert!(is_backend_gated(
+                &target,
+                &mut |path| {
+                    if path.as_str().ends_with("unrelated.rs") {
+                        unrelated_reads += 1;
+                    }
+                    Ok(files.get(path.as_str()).cloned())
+                },
+                &mut |dir| {
+                    listings += 1;
+                    listed_under(&files, dir)
+                },
+                &mut scans,
+            ));
+        }
+        assert_eq!((listings, unrelated_reads), (1, 1));
+    }
+
     const STORAGE_SRC: &str = "crates/grax-storage/src";
     const GATED_DIR: &str = "crates/grax-storage/src/kv/rocks_impl";
 
@@ -350,9 +627,22 @@ mod tests {
     }
 
     fn working_tree_gated(root: &std::path::Path, relative: &str) -> bool {
-        is_backend_gated(&RepoPath::parse(relative).expect("path"), &mut |path| {
-            read_working_tree(root, path)
-        })
+        is_backend_gated(
+            &RepoPath::parse(relative).expect("path"),
+            &mut |path| read_working_tree(root, path),
+            &mut |dir| {
+                let mut found = Vec::new();
+                rust_files(&root.join(dir), &mut found);
+                found
+                    .iter()
+                    .map(|file| {
+                        let relative = file.strip_prefix(root).expect("under the root");
+                        RepoPath::parse(relative.to_str().expect("utf-8 path"))
+                    })
+                    .collect()
+            },
+            &mut RouteScans::default(),
+        )
     }
 
     fn working_tree_test_only(root: &std::path::Path, relative: &str) -> bool {

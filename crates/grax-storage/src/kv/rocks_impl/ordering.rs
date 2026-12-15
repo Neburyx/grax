@@ -11,8 +11,9 @@ use crate::kv::{
     batch::MutationBatch,
     family::CfId,
     ordering_cases::{
-        complete_ordering_proof_mapping, directed_fixed_pairs, directed_variable_pairs,
-        expected_ordering_proof, validate_ordering_proof_mapping, FixedKey, FixedShape,
+        check_frozen_order_keys, check_frozen_prop_index_keys, complete_ordering_proof_mapping,
+        directed_fixed_pairs, directed_variable_pairs, expected_ordering_proof, frozen_order_keys,
+        frozen_prop_index_keys, validate_ordering_proof_mapping, FixedKey, FixedShape,
         OrderingProof, ScalarTextKind, VariableKey, FIXED_COMPOSITE_FAMILIES, U32_TRANSITIONS,
         U64_TRANSITIONS,
     },
@@ -205,29 +206,41 @@ fn prop_index_case() -> Case {
     let mut keys: Vec<VariableKey> = directed_variable_pairs()
         .into_iter()
         .flat_map(|(left, right)| [left, right])
+        .chain(frozen_prop_index_keys().into_iter().map(|(key, _)| key))
         .collect();
     keys.sort_by(VariableKey::semantic_compare);
-    let mut rows: Vec<Row> = Vec::new();
-    for key in keys {
-        let order_key = crate::order_key::encode(&key.value).unwrap();
-        let bytes: Vec<u8> = [
-            be(key.index.into(), 4),
-            be(key.generation.into(), 4),
-            order_key,
-            be(key.node, 8),
-        ]
-        .concat();
-        assert_eq!(
-            key.bytes().unwrap(),
-            bytes,
-            "prop_index: the shared layout function disagrees with the field-wise bytes for {key:?}"
-        );
-        if rows.last().is_none_or(|last| last.key != bytes) {
-            rows.push(Row {
+    keys.dedup_by(|left, right| left.semantic_compare(right) == Ordering::Equal);
+    let rows: Vec<Row> = keys
+        .into_iter()
+        .map(|key| {
+            let order_key = crate::order_key::encode(&key.value).unwrap();
+            let bytes: Vec<u8> = [
+                be(key.index.into(), 4),
+                be(key.generation.into(), 4),
+                order_key,
+                be(key.node, 8),
+            ]
+            .concat();
+            assert_eq!(
+                key.bytes().unwrap(),
+                bytes,
+                "prop_index: the shared layout function disagrees with the field-wise bytes for {key:?}"
+            );
+            Row {
                 logical: Some(Owned::Bytes(bytes.clone())),
                 key: bytes,
-            });
-        }
+            }
+        })
+        .collect();
+    assert!(
+        rows.windows(2).all(|pair| pair[0].key < pair[1].key),
+        "prop_index: semantically distinct keys must have strictly ascending distinct bytes"
+    );
+    for (key, frozen) in frozen_prop_index_keys() {
+        assert!(
+            rows.iter().any(|row| row.key == frozen),
+            "prop_index: the frozen bytes for {key:?} are not among the expected rows"
+        );
     }
     Case {
         family: CfId::PropIndex,
@@ -467,6 +480,18 @@ fn ordering_fixed_composite_families_match_field_order_and_the_shared_layout() {
 
 #[test]
 fn ordering_prop_index_follows_value_order_and_the_shared_layout() {
+    prove(&[CfId::PropIndex]);
+}
+
+#[test]
+fn ordering_prop_index_frozen_bytes_are_the_persisted_keys() {
+    check_frozen_order_keys(&frozen_order_keys()).unwrap();
+    check_frozen_prop_index_keys(&frozen_prop_index_keys()).unwrap();
+
+    let persisted_case = case(CfId::PropIndex);
+    for (_, frozen) in frozen_prop_index_keys() {
+        assert!(persisted_case.rows.iter().any(|row| row.key == frozen));
+    }
     prove(&[CfId::PropIndex]);
 }
 

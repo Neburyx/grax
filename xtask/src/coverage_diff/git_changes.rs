@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::backend_gated::is_backend_gated;
+use super::backend_gated::{is_backend_gated, RouteScans};
 use super::git_base::{git_stdout, resolve_commit};
 use super::path_identity::RepoPath;
 use super::scope_policy::{classify, Scope, BACKEND_GATED, DELETED, TEST_ONLY};
@@ -40,6 +40,24 @@ const DIFF: [&str; 6] = [
 pub fn read_blob(root: &Path, commit: &str, path: &RepoPath) -> Result<String, String> {
     git_stdout(root, &["cat-file", "blob", &format!("{commit}:{path}")])
         .map_err(|why| format!("cannot read `{path}` at {commit}: {why}"))
+}
+
+/// Every file committed under `dir` at `commit`, recursively. A listed entry that is not a plain
+/// file blob (a symlink or a submodule, say) is an `Err`, so the second-route scan never skips
+/// what it cannot read.
+pub fn list_blobs_under(root: &Path, commit: &str, dir: &str) -> Result<Vec<RepoPath>, String> {
+    let listing = git_stdout(root, &["ls-tree", "-r", "-z", commit, "--", &literal(dir)])?;
+    let mut found = Vec::new();
+    for entry in listing.split('\0').filter(|entry| !entry.is_empty()) {
+        let (meta, name) = entry
+            .split_once('\t')
+            .ok_or_else(|| format!("malformed `ls-tree` entry `{entry}`"))?;
+        match meta.split(' ').collect::<Vec<_>>().as_slice() {
+            ["100644" | "100755", "blob", _] => found.push(RepoPath::parse(name)?),
+            _ => return Err(format!("`{name}` is not a plain file at {commit}")),
+        }
+    }
+    Ok(found)
 }
 
 /// The committed text of `path` at `commit`: `Ok(None)` only when `ls-tree` lists nothing at that
@@ -112,6 +130,7 @@ pub fn changed_lines(root: &Path, base_rev: &str, profile: &Profile) -> Result<C
     let names = git_stdout(root, &args)?;
     let mut added = BTreeMap::new();
     let mut exclusions = Vec::new();
+    let mut routes = RouteScans::default();
     let mut fields = names.split('\0').filter(|field| !field.is_empty());
     while let Some(status) = fields.next() {
         let path = fields
@@ -126,10 +145,11 @@ pub fn changed_lines(root: &Path, base_rev: &str, profile: &Profile) -> Result<C
             "A" | "M" => match classify(&repo_path, profile) {
                 Scope::Production => {
                     let mut read = |path: &RepoPath| read_blob_if_present(root, &head, path);
-                    // Any read error leaves the file unproven: it stays production.
+                    let mut list = |dir: &str| list_blobs_under(root, &head, dir);
+                    // Any read or listing error leaves the file unproven: it stays production.
                     let reason = if is_test_only(&repo_path, &mut read) {
                         Some(TEST_ONLY)
-                    } else if is_backend_gated(&repo_path, &mut read) {
+                    } else if is_backend_gated(&repo_path, &mut read, &mut list, &mut routes) {
                         Some(BACKEND_GATED)
                     } else {
                         None
@@ -450,8 +470,7 @@ mod tests {
                  #[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n\
                  #[cfg(any(feature = \"backend-rocksdb\", unix))]\nmod mixed;\n\
                  #[cfg(feature = \"{engine}\")]\nmod other_engine;\n\
-                 #[cfg(all(test, feature = \"backend-rocksdb\"))]\nmod checks;\n\
-                 #[cfg(feature = \"backend-rocksdb\")]\n#[path = \"moved.rs\"]\nmod redirected;\n"
+                 #[cfg(all(test, feature = \"backend-rocksdb\"))]\nmod checks;\n"
             ),
         );
         repo.write(
@@ -463,8 +482,6 @@ mod tests {
         repo.write("crates/grax/src/kv/mixed.rs", "pub fn m() {}\n");
         repo.write("crates/grax/src/kv/other_engine.rs", "pub fn o() {}\n");
         repo.write("crates/grax/src/kv/checks.rs", "fn t() {}\n");
-        repo.write("crates/grax/src/kv/moved.rs", "pub fn r() {}\n");
-        repo.write("crates/grax/src/kv/redirected.rs", "pub fn r() {}\n");
         repo.commit("head");
 
         let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
@@ -474,10 +491,8 @@ mod tests {
             [
                 "crates/grax/src/kv/mixed.rs",
                 "crates/grax/src/kv/mod.rs",
-                "crates/grax/src/kv/moved.rs",
                 "crates/grax/src/kv/other_engine.rs",
                 "crates/grax/src/kv/plain.rs",
-                "crates/grax/src/kv/redirected.rs",
             ],
             "only the proven files leave the changed set"
         );
@@ -497,6 +512,109 @@ mod tests {
         );
         assert_eq!(BACKEND_GATED, "gated solely on feature \"backend-rocksdb\"");
         assert_eq!(A5.min_lines, 80, "the exclusion never moves the floor");
+    }
+
+    #[test]
+    fn a_second_route_anywhere_in_the_package_keeps_gated_files_in_production_scope() {
+        let gate = "#[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n";
+        let routes = [
+            ("path", "#[path = \"kv/adapter/lease.rs\"]\nmod again;\n"),
+            (
+                "multi-line cfg_attr",
+                "#[cfg_attr(\n    unix,\n    path = \"kv/adapter/lease.rs\"\n)]\nmod again;\n",
+            ),
+            (
+                "multi-line include",
+                "include!(concat!(\n    \"adapter/\",\n    \"lease.rs\"\n));\n",
+            ),
+            ("none", "pub fn quiet() {}\n"),
+        ];
+        for (name, sibling) in routes {
+            let repo = TempRepo::new("secondroute");
+            repo.write("crates/grax/src/lib.rs", "pub mod kv;\npub mod sibling;\n");
+            repo.write("crates/grax/src/kv/mod.rs", "pub fn base() {}\n");
+            repo.write("crates/grax/src/sibling.rs", "pub fn s() {}\n");
+            let base = repo.commit("base");
+            repo.write(
+                "crates/grax/src/kv/mod.rs",
+                &format!("{gate}pub fn base() {{}}\n"),
+            );
+            repo.write("crates/grax/src/kv/adapter/mod.rs", "mod lease;\n");
+            repo.write("crates/grax/src/kv/adapter/lease.rs", "pub fn l() {}\n");
+            repo.write("crates/grax/src/sibling.rs", sibling);
+            repo.commit("head");
+
+            let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
+            let added: Vec<String> = changes.added.keys().map(ToString::to_string).collect();
+            if name == "none" {
+                assert_eq!(
+                    added,
+                    ["crates/grax/src/kv/mod.rs", "crates/grax/src/sibling.rs"]
+                );
+                assert_eq!(
+                    changes
+                        .exclusions
+                        .iter()
+                        .map(|e| (e.path.as_str(), e.reason.as_str()))
+                        .collect::<Vec<_>>(),
+                    [
+                        ("crates/grax/src/kv/adapter/lease.rs", BACKEND_GATED),
+                        ("crates/grax/src/kv/adapter/mod.rs", BACKEND_GATED),
+                    ],
+                    "{name}"
+                );
+            } else {
+                assert_eq!(
+                    added,
+                    [
+                        "crates/grax/src/kv/adapter/lease.rs",
+                        "crates/grax/src/kv/adapter/mod.rs",
+                        "crates/grax/src/kv/mod.rs",
+                        "crates/grax/src/sibling.rs",
+                    ],
+                    "{name}: another route leaves the gated files in scope"
+                );
+                assert!(changes.exclusions.is_empty(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn listing_a_directory_distinguishes_files_from_what_it_cannot_read() {
+        let repo = TempRepo::new("listing");
+        repo.write("crates/grax/src/lib.rs", "pub fn f() {}\n");
+        repo.write("crates/grax/src/kv/mod.rs", "pub fn g() {}\n");
+        repo.write("crates/grax/src/kv/odd name.rs", "pub fn h() {}\n");
+        repo.write("crates/grax-index/src/lib.rs", "pub fn i() {}\n");
+        let head = repo.commit("one");
+        let names = |dir: &str| -> Result<Vec<String>, String> {
+            Ok(list_blobs_under(repo.path(), &head, dir)?
+                .iter()
+                .map(ToString::to_string)
+                .collect())
+        };
+        assert_eq!(
+            names("crates/grax/src"),
+            Ok(vec![
+                "crates/grax/src/kv/mod.rs".to_owned(),
+                "crates/grax/src/kv/odd name.rs".to_owned(),
+                "crates/grax/src/lib.rs".to_owned(),
+            ])
+        );
+        assert_eq!(names("crates/grax/missing"), Ok(vec![]));
+        assert!(list_blobs_under(repo.path(), &"0".repeat(40), "crates/grax/src").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_a_directory_with_a_symlink_fails_closed() {
+        let repo = TempRepo::new("listinglink");
+        repo.write("crates/grax/src/lib.rs", "pub fn f() {}\n");
+        std::os::unix::fs::symlink("lib.rs", repo.path().join("crates/grax/src/alias.rs"))
+            .expect("symlink");
+        let head = repo.commit("one");
+        let error = list_blobs_under(repo.path(), &head, "crates/grax/src").expect_err("symlink");
+        assert!(error.contains("not a plain file"), "{error}");
     }
 
     #[test]

@@ -11,7 +11,8 @@ use super::definitions;
 use crate::kv::codec::{Codec, LogicalValue};
 use crate::kv::family::CfId;
 use crate::kv::ordering_cases::{
-    complete_ordering_proof_mapping, directed_fixed_pairs, directed_variable_pairs,
+    check_frozen_order_keys, check_frozen_prop_index_keys, complete_ordering_proof_mapping,
+    directed_fixed_pairs, directed_variable_pairs, frozen_order_keys, frozen_prop_index_keys,
     generated_fixed_key, validate_ordering_proof_mapping, FixedBytes, FixedKey, FixedShape,
     OrderingProof, OrderingProofEntry, ScalarTextKind, VariableKey, EXPECTED_FAMILY_NAME_ORDER,
     FIXED_COMPOSITE_FAMILIES, SCALAR_TEXT_FAMILIES,
@@ -1084,6 +1085,23 @@ fn directed_prop_index_keys_match_semantic_redb_and_neutral_ordering() {
     for (left, right) in directed_variable_pairs() {
         compare_all_variable_relations(&left, &right)
             .unwrap_or_else(|error| panic!("directed prop_index proof failed: {error}"));
+    }
+}
+
+#[test]
+fn frozen_prop_index_bytes_are_ordered_by_redb_as_by_the_semantic_order() {
+    check_frozen_order_keys(&frozen_order_keys()).unwrap();
+    check_frozen_prop_index_keys(&frozen_prop_index_keys()).unwrap();
+
+    let frozen = frozen_prop_index_keys();
+    for (left, left_bytes) in &frozen {
+        for (right, right_bytes) in &frozen {
+            assert_eq!(
+                <&[u8] as Key>::compare(left_bytes, right_bytes),
+                left.semantic_compare(right),
+                "{left:?} against {right:?}"
+            );
+        }
     }
 }
 

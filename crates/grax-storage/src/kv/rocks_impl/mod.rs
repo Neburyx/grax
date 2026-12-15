@@ -145,6 +145,14 @@ fn busy_or_io(path: &Path, error: &rocksdb::Error) -> StorageError {
     }
 }
 
+/// The refusal of a create whose target is already there.
+fn target_exists(path: &Path) -> StorageError {
+    StorageError::Io(format!(
+        "database target already exists: {}",
+        path.display()
+    ))
+}
+
 /// Whether an engine error says the store's `LOCK` file is held. The binding exposes only the
 /// message, so this matches the two lock-acquisition contexts of the pinned engine at the start of
 /// the message (the rest carries the file path): a second open in this process, and a lock the
@@ -267,6 +275,28 @@ mod tests {
             let error = expect_err(RocksDatabaseOwner::create(&resolve(path), 0));
             assert!(
                 matches!(&error, StorageError::Io(text) if text.contains("already exists")),
+                "{error:?}"
+            );
+        }
+        assert_eq!(tree_contents(dir.root()), before);
+    }
+
+    #[test]
+    fn create_refuses_a_directory_that_appears_after_the_check() {
+        let dir = ScratchDir::new();
+        let empty = dir.root().join("empty-directory");
+        let foreign = dir.root().join("foreign-directory");
+        let targets = [resolve(&empty), resolve(&foreign)];
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(foreign.join("keep"), b"foreign bytes").unwrap();
+        let before = tree_contents(dir.root());
+
+        for target in &targets {
+            let error = expect_err(RocksDatabaseOwner::create(target, 0));
+            assert!(
+                matches!(&error, StorageError::Io(text)
+                    if text.starts_with("database target already exists: ")),
                 "{error:?}"
             );
         }

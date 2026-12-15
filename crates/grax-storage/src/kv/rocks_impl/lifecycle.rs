@@ -10,8 +10,8 @@ use crate::kv::lifecycle::{
 };
 use crate::StorageError;
 
-use super::busy_or_io;
 use super::definitions::{destroy_native, is_complete_family_set, listed_families};
+use super::{busy_or_io, target_exists};
 
 pub(crate) struct RocksDatabaseLifecycle;
 
@@ -23,10 +23,7 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
     fn validate_create(target: &DatabaseTarget) -> Result<(), StorageError> {
         match target {
             DatabaseTarget::Missing { .. } => Ok(()),
-            _ => Err(StorageError::Io(format!(
-                "database target already exists: {}",
-                target.path().display()
-            ))),
+            _ => Err(target_exists(target.path())),
         }
     }
 
@@ -100,6 +97,12 @@ fn copy_unsupported(path: &Path) -> StorageError {
 /// engine's own destroy takes the store's `LOCK` and removes only files it recognises, and the
 /// directory is then removed without recursion, so a file the engine does not own is never
 /// deleted.
+///
+/// The list is read before the engine takes its lock, and both act on the path, not on a handle to
+/// the directory that was checked. The path must therefore keep naming the same directory for the
+/// duration of the call: a process that can swap the path in that window already controls its
+/// parent. The redb file lifecycle makes the same assumption, resolving the target and removing it
+/// by path after a symlink check.
 fn destroy_complete_store(path: &Path) -> Result<(), StorageError> {
     let listed = listed_families(path).map_err(|error| {
         StorageError::Io(format!(

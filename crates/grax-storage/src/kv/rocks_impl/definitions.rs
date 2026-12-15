@@ -10,6 +10,9 @@ use rocksdb::{
 };
 
 use crate::kv::family::CfId;
+use crate::StorageError;
+
+use super::{busy_or_io, target_exists};
 
 pub(super) type NativeDb = OptimisticTransactionDB<MultiThreaded>;
 pub(super) type NativeTxn<'a> = Transaction<'a, NativeDb>;
@@ -54,13 +57,47 @@ pub(super) fn create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
     NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
 }
 
-/// Strict open: neither the store nor a family may be created. The caller rejects a missing
-/// directory first, because the binding creates the directory itself before the engine looks.
-pub(super) fn open_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
+/// Creates a store at a leaf that did not exist: the leaf directory is reserved first with a
+/// create that fails if anything is there, so a directory that appeared after the caller's check
+/// is refused rather than adopted. The parent must already exist. A failed create removes the
+/// reservation only while it is still empty.
+pub(super) fn create_reserved(path: &Path) -> Result<NativeDb, StorageError> {
+    create_reserved_with(path, create_native)
+}
+
+fn create_reserved_with(
+    path: &Path,
+    native: impl FnOnce(&Path) -> Result<NativeDb, rocksdb::Error>,
+) -> Result<NativeDb, StorageError> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(target_exists(path));
+        }
+        Err(error) => return Err(StorageError::Io(error.to_string())),
+    }
+    native(path).map_err(|error| {
+        let _ = std::fs::remove_dir(path);
+        busy_or_io(path, &error)
+    })
+}
+
+/// Strict open: neither the store nor a family may be created. The binding would create a missing
+/// directory itself before the engine looks, so the directory is checked again here, immediately
+/// before the native open. The remaining window between that check and the binding's own directory
+/// creation is not closed: the path must stay in place for the duration of the open.
+pub(super) fn open_native(path: &Path) -> Result<NativeDb, StorageError> {
+    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(StorageError::Io(format!(
+            "database directory does not exist: {}",
+            path.display()
+        )));
+    }
     let mut options = Options::default();
     options.create_if_missing(false);
     options.create_missing_column_families(false);
     NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
+        .map_err(|error| busy_or_io(path, &error))
 }
 
 /// Removes the files the engine itself recognises as its own; refuses a store that is open
@@ -92,7 +129,7 @@ pub(super) fn default_family_is_empty(db: &NativeDb) -> Result<bool, rocksdb::Er
 mod tests {
     use std::collections::{BTreeSet, HashMap};
 
-    use super::super::scratch::ScratchDir;
+    use super::super::scratch::{tree_contents, ScratchDir};
     use super::*;
 
     const EXPECTED_NAMES: [&str; 24] = [
@@ -247,5 +284,107 @@ mod tests {
         assert_eq!(first_missing_family(&listed), Some("edges"));
         assert!(!is_complete_family_set(&listed));
         assert_eq!(first_missing_family(&[]), Some(DEFAULT_COLUMN_FAMILY_NAME));
+    }
+
+    fn text_of(error: StorageError) -> String {
+        match error {
+            StorageError::Io(text) => text,
+            other => panic!("expected an I/O error, found {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_reserved_builds_a_complete_store_at_a_missing_leaf() {
+        let dir = ScratchDir::new();
+        drop(create_reserved(&dir.store()).unwrap());
+        assert_eq!(
+            listed(&dir.store()).into_iter().collect::<BTreeSet<_>>(),
+            expected_with_default()
+        );
+    }
+
+    #[test]
+    fn create_reserved_refuses_an_empty_directory_that_is_already_there_and_leaves_it() {
+        let dir = ScratchDir::new();
+        std::fs::create_dir(dir.store()).unwrap();
+        let before = tree_contents(dir.root());
+
+        let text = text_of(create_reserved(&dir.store()).err().unwrap());
+        assert!(
+            text.starts_with("database target already exists: "),
+            "{text}"
+        );
+        assert!(dir.store().is_dir());
+        assert_eq!(tree_contents(dir.root()), before);
+        assert!(std::fs::read_dir(dir.store()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn create_reserved_refuses_a_foreign_directory_and_a_file_and_leaves_them() {
+        let dir = ScratchDir::new();
+        let foreign = dir.root().join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(foreign.join("keep"), b"foreign bytes").unwrap();
+        let file = dir.root().join("file");
+        std::fs::write(&file, b"not a store").unwrap();
+        let before = tree_contents(dir.root());
+
+        for path in [&foreign, &file] {
+            let text = text_of(create_reserved(path).err().unwrap());
+            assert!(
+                text.starts_with("database target already exists: "),
+                "{text}"
+            );
+        }
+        assert_eq!(tree_contents(dir.root()), before);
+    }
+
+    #[test]
+    fn a_failed_create_removes_its_own_empty_reservation_only() {
+        let dir = ScratchDir::new();
+        let blocker = dir.root().join("blocker");
+        std::fs::write(&blocker, b"a file, not a directory").unwrap();
+
+        let store = dir.root().join("empty-reservation");
+        let failing = |_: &Path| create_native(&blocker.join("child"));
+        assert!(create_reserved_with(&store, failing).is_err());
+        assert!(!store.exists());
+
+        let kept = dir.root().join("reservation-with-a-file");
+        let failing = |path: &Path| {
+            std::fs::write(path.join("foreign"), b"foreign bytes").unwrap();
+            create_native(&blocker.join("child"))
+        };
+        assert!(create_reserved_with(&kept, failing).is_err());
+        assert_eq!(
+            std::fs::read(kept.join("foreign")).unwrap(),
+            b"foreign bytes"
+        );
+        assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"a file, not a directory");
+    }
+
+    #[test]
+    fn a_failed_create_in_a_missing_parent_creates_no_directory() {
+        let dir = ScratchDir::new();
+        let store = dir.root().join("missing-parent").join("store");
+        assert!(create_reserved(&store).is_err());
+        assert!(!dir.root().join("missing-parent").exists());
+    }
+
+    #[test]
+    fn strict_open_of_a_directory_that_is_gone_creates_nothing() {
+        let dir = ScratchDir::new();
+        let text = text_of(open_native(&dir.store()).err().unwrap());
+        assert!(
+            text.starts_with("database directory does not exist: "),
+            "{text}"
+        );
+        assert!(!dir.store().exists());
+
+        let file = dir.root().join("file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        assert!(open_native(&file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"not a directory");
     }
 }

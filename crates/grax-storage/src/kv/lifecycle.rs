@@ -85,8 +85,8 @@ pub(crate) enum TargetIdentity {
 }
 
 pub(crate) enum DatabaseCopyAttempt {
-    // Only the redb engine builds file attempts; the unit tests below build them too.
-    #[cfg(any(test, feature = "backend-redb"))]
+    // Only the redb engine builds file attempts.
+    #[cfg(feature = "backend-redb")]
     File {
         staging_path: PathBuf,
         file: Option<std::fs::File>,
@@ -97,7 +97,7 @@ pub(crate) enum DatabaseCopyAttempt {
 }
 
 impl DatabaseCopyAttempt {
-    #[cfg(any(test, feature = "backend-redb"))]
+    #[cfg(feature = "backend-redb")]
     pub(super) fn create_file(destination: &Path) -> Result<Self, StorageError> {
         let (staging_path, file) = create_staging_file(destination)?;
         Ok(Self::File {
@@ -112,7 +112,7 @@ impl DatabaseCopyAttempt {
         })
     }
 
-    #[cfg(any(test, feature = "backend-redb"))]
+    #[cfg(feature = "backend-redb")]
     pub(super) fn file_mut(&mut self) -> Result<&mut std::fs::File, StorageError> {
         match self {
             Self::File {
@@ -129,7 +129,7 @@ impl DatabaseCopyAttempt {
 
     fn finish_payload(&mut self) -> Result<(), StorageError> {
         match self {
-            #[cfg(any(test, feature = "backend-redb"))]
+            #[cfg(feature = "backend-redb")]
             Self::File { file, .. } => {
                 let open = file.as_mut().ok_or_else(|| {
                     StorageError::Io("copy attempt payload is already finalized".to_owned())
@@ -148,7 +148,7 @@ impl DatabaseCopyAttempt {
         destination_lock_identity: &Path,
     ) -> Result<(), StorageError> {
         match self {
-            #[cfg(any(test, feature = "backend-redb"))]
+            #[cfg(feature = "backend-redb")]
             Self::File { staging_path, file } => {
                 if file.is_some() {
                     return Err(StorageError::Io(
@@ -172,7 +172,7 @@ impl DatabaseCopyAttempt {
 
     fn cleanup(&mut self) -> Result<(), StorageError> {
         match self {
-            #[cfg(any(test, feature = "backend-redb"))]
+            #[cfg(feature = "backend-redb")]
             Self::File { staging_path, file } => {
                 file.take();
                 std::fs::remove_file(staging_path).map_err(io_error)
@@ -186,7 +186,7 @@ impl DatabaseCopyAttempt {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "backend-redb"))]
     fn staging_path(&self) -> &Path {
         match self {
             Self::File { staging_path, .. } => staging_path,
@@ -207,7 +207,7 @@ impl DatabaseCopyAttempt {
             Self::Directory { ownership: None } => Err(StorageError::Io(
                 "directory copy attempt was already consumed".to_owned(),
             )),
-            #[cfg(any(test, feature = "backend-redb"))]
+            #[cfg(feature = "backend-redb")]
             Self::File { .. } => Err(StorageError::Io(
                 "selected copy attempt is not directory-backed".to_owned(),
             )),
@@ -219,7 +219,7 @@ impl DatabaseCopyAttempt {
             Self::Directory { ownership } => ownership.take().ok_or_else(|| {
                 StorageError::Io("directory copy attempt was already consumed".to_owned())
             }),
-            #[cfg(any(test, feature = "backend-redb"))]
+            #[cfg(feature = "backend-redb")]
             Self::File { .. } => Err(StorageError::Io(
                 "selected copy attempt is not directory-backed".to_owned(),
             )),
@@ -1314,7 +1314,7 @@ fn validate_locked_copy_target(
     Ok(())
 }
 
-#[cfg(any(test, feature = "backend-redb"))]
+#[cfg(feature = "backend-redb")]
 fn create_staging_file(destination: &Path) -> Result<(PathBuf, std::fs::File), StorageError> {
     let parent = destination
         .parent()
@@ -1435,12 +1435,12 @@ fn combine_allocation_failure(
     }
 }
 
-#[cfg(all(not(windows), any(test, feature = "backend-redb")))]
+#[cfg(all(not(windows), feature = "backend-redb"))]
 fn publish_file_no_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
     rename_no_replace(source, destination)
 }
 
-#[cfg(all(windows, any(test, feature = "backend-redb")))]
+#[cfg(all(windows, feature = "backend-redb"))]
 fn publish_file_no_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
     publish_link_no_replace_with(
         source,
@@ -2642,10 +2642,13 @@ mod tests {
             ))
         };
         let mut cleanup = |attempt: &mut DatabaseCopyAttempt| {
-            let DatabaseCopyAttempt::Directory { ownership } = attempt else {
-                panic!("directory fixture must own a directory attempt")
-            };
-            retained = ownership.take();
+            match attempt {
+                DatabaseCopyAttempt::Directory { ownership } => retained = ownership.take(),
+                #[cfg(feature = "backend-redb")]
+                DatabaseCopyAttempt::File { .. } => {
+                    panic!("directory fixture must own a directory attempt")
+                }
+            }
             Err(StorageError::Io(
                 "injected directory cleanup failure".to_owned(),
             ))
@@ -3037,6 +3040,7 @@ mod tests {
             DatabaseTarget::Missing { .. }
         ));
 
+        std::fs::remove_file(&file).unwrap();
         file_authority.checked_cleanup().unwrap();
         std::fs::remove_dir(directory).unwrap();
     }
@@ -3069,6 +3073,7 @@ mod tests {
         assert_eq!(direct.lock_identity(), linked.lock_identity());
 
         std::fs::remove_file(alias).unwrap();
+        std::fs::remove_file(&target).unwrap();
         target_authority.checked_cleanup().unwrap();
     }
 
@@ -3089,6 +3094,7 @@ mod tests {
         assert_eq!(target.lock_identity(), Path::new("/"));
     }
 
+    #[cfg(feature = "backend-redb")]
     #[test]
     fn selected_existing_target_kind_is_redb_file_only() {
         assert!(selected_database_accepts_existing_target_kind(
@@ -3102,6 +3108,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "backend-redb")]
     #[test]
     fn failed_partial_file_copy_removes_only_its_staging_file_and_releases_locks() {
         let source_authority = TemporaryCleanupAuthority::new(
@@ -3136,6 +3143,7 @@ mod tests {
         destination_authority.checked_cleanup().unwrap();
     }
 
+    #[cfg(feature = "backend-redb")]
     #[test]
     fn cleanup_failure_never_publishes_or_removes_the_requested_destination() {
         let source_authority = TemporaryCleanupAuthority::new(
@@ -3185,6 +3193,7 @@ mod tests {
         destination_authority.checked_cleanup().unwrap();
     }
 
+    #[cfg(feature = "backend-redb")]
     #[test]
     fn deterministic_staging_failure_preserves_source_destination_and_lock_reuse() {
         let source_authority = TemporaryCleanupAuthority::new(
@@ -3227,6 +3236,7 @@ mod tests {
         destination_authority.checked_cleanup().unwrap();
     }
 
+    #[cfg(feature = "backend-redb")]
     #[test]
     fn destination_created_during_payload_is_preserved_and_staging_is_cleaned() {
         let parent = temp_path("copy-publication-race-parent");
@@ -3298,6 +3308,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(feature = "backend-redb")]
     #[test]
     fn rejected_hardlink_source_is_preflighted_before_staging_allocation() {
         let source = temp_path("copy-preflight-hardlink-source");

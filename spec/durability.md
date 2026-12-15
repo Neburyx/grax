@@ -158,7 +158,11 @@ hang, never forcibly invalidate a retained Rust handle.
     engine and schema this build expects and the target kind, schema and recorded engine it found. A
     build that expects an older schema likewise rejects a newer database. `open` also rejects, with
     the same diagnostic, a database whose recorded engine is absent, is another engine's, or is not
-    recognised, even when its schema is the current one. No automatic or in-place
+    recognised, even when its schema is the current one. Before it opens a target at all, `open`
+    also refuses one shaped like another engine's database (a file with the redb header where
+    RocksDB is selected, a directory holding the RocksDB `CURRENT` file where redb is selected)
+    with the same diagnostic, which carries no schema in that case; a target it does not recognise
+    keeps its existing refusal. No automatic or in-place
     migration ships in this change; the explicit offline migration command remains a P7
     deliverable. Until then, operators must retain a verified backup or export of an older database
     and build a fresh database through the supported ingest path.

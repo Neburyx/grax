@@ -1,11 +1,16 @@
 mod rejected_open {
-    //! A store whose recorded schema version is not this build's is rejected by every facade open
-    //! shape, hands back no database handle, and leaves the path free to be opened again.
+    //! A store whose recorded schema version is not this build's, and a directory shaped like another
+    //! engine's database, are rejected by every facade open shape, hand back no database handle, and
+    //! leave the path free to be opened again.
     #![forbid(unsafe_code)]
 
     use grax::{Error, SchedulerConfig, WriteLimits};
     use grax_core::ErrorCode;
-    use grax_storage::{tables::SCHEMA_VERSION, Database as StorageDatabase, StorageError};
+    use grax_storage::{
+        tables::SCHEMA_VERSION, CompatibilityMismatch, Database as StorageDatabase,
+        DatabaseTargetKind, DetectedIdentity, EngineIdentity, IntendedIdentity, LayoutFinding,
+        RecordedEngine, StorageError,
+    };
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
@@ -69,5 +74,84 @@ mod rejected_open {
             "{error:?}"
         );
         authority.checked_cleanup().unwrap();
+    }
+
+    fn assert_foreign_shape(error: &StorageError) {
+        assert_eq!(error.code(), ErrorCode::MigrationRequired);
+        match error {
+            StorageError::MigrationRequired {
+                found,
+                expected,
+                compatibility,
+            } => {
+                assert_eq!((*found, *expected), (0, SCHEMA_VERSION as u64));
+                assert_eq!(
+                    **compatibility,
+                    CompatibilityMismatch {
+                        intended: IntendedIdentity {
+                            engine: EngineIdentity::Redb,
+                            schema: SCHEMA_VERSION as u64,
+                        },
+                        detected: DetectedIdentity {
+                            target_kind: Some(DatabaseTargetKind::Directory),
+                            engine: RecordedEngine::FromShape(EngineIdentity::RocksDb),
+                            schema: None,
+                            layout: LayoutFinding::NotInspected,
+                        },
+                    }
+                );
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    fn assert_facade_foreign_shape(error: &Error) {
+        assert_eq!(error.code(), ErrorCode::MigrationRequired);
+        match error {
+            Error::Storage(storage) => assert_foreign_shape(storage),
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rocksdb_shaped_directory_is_rejected_by_every_facade_open_path_and_releases_the_path() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("facade-shaped-open").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+
+        // Each open shape, twice: a rejection hands back no handle and leaves no lock behind.
+        for _ in 0..2 {
+            assert_facade_foreign_shape(&expect_rejected(grax::Database::open(&path)));
+            assert_facade_foreign_shape(&expect_rejected(grax::Database::open_with_limits(
+                &path,
+                WriteLimits::default(),
+            )));
+            assert_facade_foreign_shape(&expect_rejected(
+                grax::Database::open_with_scheduler_config(&path, SchedulerConfig::default()),
+            ));
+        }
+        let error = match StorageDatabase::open(&path) {
+            Ok(_) => panic!("open must be rejected"),
+            Err(error) => error,
+        };
+        assert_foreign_shape(&error);
+
+        // The directory still holds exactly what it did.
+        let names: Vec<_> = std::fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["CURRENT"]);
+
+        // The test, never Grax, removes the directory; a real store can then take its place.
+        std::fs::remove_file(path.join("CURRENT")).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| StorageDatabase::create(path))
+                .unwrap();
+        owned.close().unwrap();
     }
 }

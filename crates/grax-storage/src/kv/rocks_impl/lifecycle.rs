@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use crate::kv::identity::EngineIdentity;
+use crate::kv::identity::{reject_foreign_shape, EngineIdentity};
 use crate::kv::lifecycle::{
     measure_target_physical_bytes, path_traverses_symlink, resolve_portable_target,
     DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
@@ -31,6 +31,7 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
     }
 
     fn validate_open(target: &DatabaseTarget) -> Result<(), StorageError> {
+        reject_foreign_shape(target, Self::ENGINE)?;
         match target {
             DatabaseTarget::ExistingDirectory { .. } => Ok(()),
             DatabaseTarget::Missing { .. } => Err(StorageError::Io(format!(
@@ -135,9 +136,17 @@ mod tests {
     use super::super::definitions::open_or_create_native;
     use super::super::scratch::{fabricate_store, tree_contents, ScratchDir};
     use super::*;
+    use crate::kv::identity::rejection_support::{
+        assert_rejected_open_is_inert, assert_reopens_with_id, tree_bytes, REDB_HEADER,
+    };
+    use crate::kv::identity::{
+        shaped_engine, CompatibilityMismatch, DetectedIdentity, IntendedIdentity, LayoutFinding,
+        RecordedEngine,
+    };
     use crate::kv::owner::DatabaseOwner;
     use crate::kv::rocks_impl::RocksDatabaseOwner;
     use crate::lock::PathLock;
+    use crate::Database;
 
     fn resolve(path: &Path) -> DatabaseTarget {
         RocksDatabaseLifecycle::resolve_target(path).unwrap()
@@ -290,5 +299,87 @@ mod tests {
 
         assert!(!destination.exists());
         assert_eq!(tree_contents(dir.root()), before);
+    }
+
+    fn open_error(path: &Path) -> StorageError {
+        match Database::open(path) {
+            Ok(_) => panic!("open must be rejected"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn a_file_with_the_redb_header_is_rejected_at_open_with_the_typed_identity_and_left_unchanged()
+    {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        std::fs::write(&path, REDB_HEADER).unwrap();
+
+        assert_rejected_open_is_inert(&path, tree_bytes, |error| {
+            assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
+            match error {
+                StorageError::MigrationRequired {
+                    found,
+                    expected,
+                    compatibility,
+                } => {
+                    assert_eq!((*found, *expected), (0, 3));
+                    assert_eq!(
+                        **compatibility,
+                        CompatibilityMismatch {
+                            intended: IntendedIdentity {
+                                engine: EngineIdentity::RocksDb,
+                                schema: 3,
+                            },
+                            detected: DetectedIdentity {
+                                target_kind: Some(DatabaseTargetKind::File),
+                                engine: RecordedEngine::FromShape(EngineIdentity::Redb),
+                                schema: None,
+                                layout: LayoutFinding::NotInspected,
+                            },
+                        }
+                    );
+                }
+                other => panic!("unexpected error {other:?}"),
+            }
+        });
+
+        // The test, never Grax, removes the file; a real store then takes its place.
+        std::fs::remove_file(&path).unwrap();
+        let id = Database::create(&path).unwrap().database_id();
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn unclaimed_targets_keep_their_untyped_open_refusals() {
+        let dir = ScratchDir::new();
+        let garbage = dir.root().join("garbage");
+        std::fs::write(&garbage, b"not a database").unwrap();
+        let empty = dir.root().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let before = tree_bytes(dir.root());
+
+        let error = open_error(&garbage);
+        assert!(
+            matches!(&error, StorageError::Io(text) if text.starts_with("database target is not a directory")),
+            "{error:?}"
+        );
+        let error = open_error(&empty);
+        assert!(
+            matches!(&error, StorageError::Io(text) if text.starts_with("not a Grax column-family store")),
+            "{error:?}"
+        );
+        assert_eq!(tree_bytes(dir.root()), before);
+    }
+
+    #[test]
+    fn a_created_store_is_recognised_by_its_marker_and_admitted() {
+        let dir = ScratchDir::new();
+        drop(Database::create(dir.store()).unwrap());
+
+        assert!(dir.store().join("CURRENT").is_file());
+        let target = resolve(&dir.store());
+        assert_eq!(shaped_engine(&target), Some(EngineIdentity::RocksDb));
+        RocksDatabaseLifecycle::validate_open(&target).unwrap();
     }
 }

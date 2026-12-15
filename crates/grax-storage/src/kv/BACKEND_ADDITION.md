@@ -22,7 +22,10 @@ nothing.
 
 `DatabaseLifecycle` also names the engine it implements (`ENGINE`). Create writes that name into the
 database's metadata and an open rejects a schema or engine mismatch and reports both. It is a
-trait item, not a new obligation, so it has no row in the map.
+trait item, not a new obligation, so it has no row in the map. A lifecycle's `validate_open` must
+begin by calling the neutral shape rejection (`reject_foreign_shape`) with its own `ENGINE`, so a
+target that looks like another engine's database is refused with the typed diagnostic before the
+backend's own checks or its native open run.
 
 `DatabaseOwner` includes backend measurements taken through the caller's already-admitted neutral
 `SnapshotDiagnostics` capability, and bounded semantic maintenance. Its implementation must report

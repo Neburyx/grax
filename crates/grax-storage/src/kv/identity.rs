@@ -1,13 +1,24 @@
 //! Backend-neutral database identity vocabulary: which engine a database belongs to, what a build
 //! expects of a database, what was found on disk, and the value an open rejection carries.
 //!
-//! These types hold names and numbers only. They never carry on-disk strings, so a rejection can be
-//! inspected structurally and never needs the engine's own error text.
+//! These types hold names and numbers only, and so does the shape probe, which reads at most nine
+//! bytes or one directory entry and carries no on-disk string. A rejection can be inspected
+//! structurally and never needs the engine's own error text.
 
-use super::lifecycle::DatabaseTargetKind;
+use std::{fmt, io::Read};
+
+use super::lifecycle::{DatabaseTarget, DatabaseTargetKind};
+use crate::{tables, StorageError};
 
 const REDB_NAME: &str = "redb";
 const ROCKSDB_NAME: &str = "rocksdb";
+
+/// The first nine bytes of a redb database file. A copy: the engine's own constant is private, so
+/// a test compares it with a real file's header.
+const FILE_MAGIC: [u8; 9] = [0x72, 0x65, 0x64, 0x62, 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
+
+/// The file a RocksDB database directory always holds, written last when the engine creates it.
+const DIRECTORY_MARKER: &str = "CURRENT";
 
 /// A storage engine a Grax database can belong to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,13 +53,16 @@ impl EngineIdentity {
 /// What a database's metadata says about the engine that created it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecordedEngine {
-    /// The stored value is exactly a known engine's persisted name.
+    /// The stored metadata value is exactly a known engine's persisted name.
     Recorded(EngineIdentity),
     /// The metadata was read and has no engine value.
     NotRecorded,
     /// The rejection was decided before the metadata was read, or without reading it, so the
     /// recorded engine is not known.
     NotRead,
+    /// No metadata was read: the shape of the target (a file with one engine's header, or a
+    /// directory with the other's marker file) names this engine.
+    FromShape(EngineIdentity),
     /// A value is stored but is not a known persisted name (an unknown name, a different case,
     /// extra bytes, or bytes that are not UTF-8).
     Unrecognised,
@@ -76,7 +90,8 @@ pub struct IntendedIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum LayoutFinding {
-    /// The layout was not examined: the rejection came from the metadata.
+    /// The layout was not examined: the rejection came from the metadata or from the target's
+    /// shape.
     NotInspected,
     /// Required parts of the layout are absent.
     Missing {
@@ -104,7 +119,7 @@ pub enum LayoutFinding {
 pub struct DetectedIdentity {
     /// The kind of the existing target, or `None` when no target exists or none was observed (a schema-only mismatch).
     pub target_kind: Option<DatabaseTargetKind>,
-    /// The engine recorded in the target's metadata.
+    /// The engine the rejection learned about the target: from its metadata, or from its shape.
     pub engine: RecordedEngine,
     /// The schema version found, or `None` when the rejection read no schema. A layout rejection
     /// carries no schema.
@@ -119,15 +134,157 @@ pub struct CompatibilityMismatch {
     pub detected: DetectedIdentity,
 }
 
+impl fmt::Display for CompatibilityMismatch {
+    /// The schema clause, then, only when the target is known to belong to another engine, which
+    /// engine it is. Every other detail is in the structured fields.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let expected = self.intended.schema;
+        match self.detected.schema {
+            Some(found) => write!(f, "on-disk schema {found}, expected {expected}")?,
+            None => write!(f, "no on-disk schema found, expected {expected}")?,
+        }
+        match self.detected.engine {
+            RecordedEngine::Recorded(other) | RecordedEngine::FromShape(other)
+                if other != self.intended.engine =>
+            {
+                write!(
+                    f,
+                    " ({} database; this build opens {})",
+                    other.persisted_name(),
+                    self.intended.engine.persisted_name()
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Name the engine a target looks like, from its shape alone: a regular file starting with the
+/// redb header, or a directory holding a regular file named `CURRENT`. Anything else, and any
+/// failure to read, is unrecognised: the engine then reports its own outcome. A missing target and
+/// one that is neither a file nor a directory are never opened.
+pub(crate) fn shaped_engine(target: &DatabaseTarget) -> Option<EngineIdentity> {
+    match target {
+        DatabaseTarget::ExistingFile { path, .. } => {
+            let mut header = [0u8; FILE_MAGIC.len()];
+            std::fs::File::open(path)
+                .and_then(|mut file| file.read_exact(&mut header))
+                .ok()?;
+            (header == FILE_MAGIC).then_some(EngineIdentity::Redb)
+        }
+        DatabaseTarget::ExistingDirectory { path, .. } => {
+            std::fs::metadata(path.join(DIRECTORY_MARKER))
+                .is_ok_and(|marker| marker.is_file())
+                .then_some(EngineIdentity::RocksDb)
+        }
+        DatabaseTarget::Missing { .. } | DatabaseTarget::ExistingOther { .. } => None,
+    }
+}
+
+/// Refuse a target whose shape belongs to an engine other than `intended`, before that engine
+/// touches it. The rejection reads no schema and no metadata.
+pub(crate) fn reject_foreign_shape(
+    target: &DatabaseTarget,
+    intended: EngineIdentity,
+) -> Result<(), StorageError> {
+    match shaped_engine(target) {
+        Some(found) if found != intended => {
+            Err(StorageError::migration_required(CompatibilityMismatch {
+                intended: IntendedIdentity {
+                    engine: intended,
+                    schema: u64::from(tables::SCHEMA_VERSION),
+                },
+                detected: DetectedIdentity {
+                    target_kind: target.kind(),
+                    engine: RecordedEngine::FromShape(found),
+                    schema: None,
+                    layout: LayoutFinding::NotInspected,
+                },
+            }))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Shared checks for tests that reject an open: the rejection is typed, leaves the target's
 /// logical state alone, and releases the admission lock so the same path can be tried again.
 #[cfg(test)]
 pub(crate) mod rejection_support {
-    use std::{fmt::Debug, path::Path};
+    use std::{
+        collections::BTreeMap,
+        fmt::Debug,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use grax_core::DatabaseId;
 
     use crate::{Database, StorageError};
+
+    /// The nine header bytes of a redb file, written out independently of the production constant
+    /// so a change to either side is caught.
+    pub(crate) const REDB_HEADER: [u8; 9] = [0x72, 0x65, 0x64, 0x62, 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
+
+    static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    /// A unique, canonical scratch directory removed with everything under it on drop, so a
+    /// failing test leaves nothing behind. The path is canonical because the system temporary
+    /// directory is a symlink on some platforms.
+    pub(crate) struct ScratchRoot(PathBuf);
+
+    impl ScratchRoot {
+        pub(crate) fn new() -> Self {
+            let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "grax-shape-{}-{}",
+                std::process::id(),
+                NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        /// A child path that does not exist yet.
+        pub(crate) fn child(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for ScratchRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Create a directory holding only a file named `CURRENT`, which is all the shape probe needs
+    /// to name it a RocksDB directory.
+    pub(crate) fn marker_directory(path: &Path) {
+        std::fs::create_dir(path).unwrap();
+        std::fs::write(path.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    }
+
+    /// Every entry under `path`, or the one file itself: `None` for a directory, the full bytes for
+    /// a file. Two equal results mean the target is byte-for-byte the same.
+    pub(crate) fn tree_bytes(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let relative = entry.path().strip_prefix(root).unwrap().to_path_buf();
+                if entry.file_type().unwrap().is_dir() {
+                    out.insert(relative, None);
+                    walk(root, &entry.path(), out);
+                } else {
+                    out.insert(relative, Some(std::fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        if path.is_dir() {
+            walk(path, path, &mut out);
+        } else {
+            out.insert(PathBuf::new(), Some(std::fs::read(path).unwrap()));
+        }
+        out
+    }
 
     fn open_rejection(path: &Path) -> StorageError {
         match Database::open(path) {
@@ -139,8 +296,9 @@ pub(crate) mod rejection_support {
     /// Assert that opening `path` is rejected, twice, with the same typed error, and that neither
     /// attempt changes the target.
     ///
-    /// `fingerprint` captures the closed target's logical state (never its bytes: an engine may
-    /// rewrite housekeeping data on every open). `assert_rejection` checks the error class the
+    /// `fingerprint` captures the closed target's state: its logical content when an engine may
+    /// have opened it (an engine may rewrite housekeeping data on every open), and its exact bytes
+    /// when the rejection comes before any engine opens. `assert_rejection` checks the error class the
     /// caller expects; a lock-conflict error is refused here whatever it says, because a second
     /// attempt that finds the path busy means the first rejection leaked its admission lock.
     pub(crate) fn assert_rejected_open_is_inert<S: PartialEq + Debug>(
@@ -183,6 +341,7 @@ pub(crate) mod rejection_support {
 
 #[cfg(test)]
 mod tests {
+    use super::rejection_support::{marker_directory, ScratchRoot, REDB_HEADER};
     use super::*;
     use crate::kv::lifecycle::{DatabaseLifecycle, SelectedDatabaseLifecycle};
     use crate::StorageError;
@@ -312,6 +471,265 @@ mod tests {
                 );
             }
             other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    fn resolve(path: &std::path::Path) -> DatabaseTarget {
+        SelectedDatabaseLifecycle::resolve_target(path).unwrap()
+    }
+
+    fn write_file(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn shape_probe_names_a_file_with_the_header_magic_as_redb() {
+        let root = ScratchRoot::new();
+        let exact = root.child("exact");
+        write_file(&exact, &REDB_HEADER);
+        assert_eq!(shaped_engine(&resolve(&exact)), Some(EngineIdentity::Redb));
+
+        let long = root.child("long");
+        let mut bytes = REDB_HEADER.to_vec();
+        bytes.extend_from_slice(&[0xAB; 4096]);
+        write_file(&long, &bytes);
+        assert_eq!(shaped_engine(&resolve(&long)), Some(EngineIdentity::Redb));
+    }
+
+    #[test]
+    fn shape_probe_requires_every_header_byte_and_the_full_length() {
+        let root = ScratchRoot::new();
+        let path = root.child("candidate");
+        for index in 0..REDB_HEADER.len() {
+            let mut bytes = REDB_HEADER;
+            bytes[index] ^= 0xFF;
+            write_file(&path, &bytes);
+            assert_eq!(shaped_engine(&resolve(&path)), None, "byte {index}");
+        }
+        write_file(&path, &REDB_HEADER[..8]);
+        assert_eq!(shaped_engine(&resolve(&path)), None);
+        write_file(&path, &[]);
+        assert_eq!(shaped_engine(&resolve(&path)), None);
+        write_file(&path, &REDB_HEADER);
+        assert_eq!(shaped_engine(&resolve(&path)), Some(EngineIdentity::Redb));
+    }
+
+    #[test]
+    fn shape_probe_names_a_directory_with_the_marker_file_as_rocksdb() {
+        let root = ScratchRoot::new();
+        let marked = root.child("marked");
+        marker_directory(&marked);
+        assert_eq!(
+            shaped_engine(&resolve(&marked)),
+            Some(EngineIdentity::RocksDb)
+        );
+
+        // The marker's contents do not matter.
+        let empty_marker = root.child("empty-marker");
+        std::fs::create_dir(&empty_marker).unwrap();
+        write_file(&empty_marker.join("CURRENT"), &[]);
+        write_file(&empty_marker.join("LOCK"), b"x");
+        assert_eq!(
+            shaped_engine(&resolve(&empty_marker)),
+            Some(EngineIdentity::RocksDb)
+        );
+    }
+
+    #[test]
+    fn shape_probe_leaves_other_targets_unclaimed() {
+        let root = ScratchRoot::new();
+
+        assert_eq!(shaped_engine(&resolve(&root.child("missing"))), None);
+
+        let empty = root.child("empty-directory");
+        std::fs::create_dir(&empty).unwrap();
+        assert_eq!(shaped_engine(&resolve(&empty)), None);
+
+        let engine_files = root.child("engine-files-without-the-marker");
+        std::fs::create_dir(&engine_files).unwrap();
+        write_file(&engine_files.join("LOCK"), b"");
+        write_file(&engine_files.join("MANIFEST-000001"), b"manifest");
+        write_file(&engine_files.join("OPTIONS-000007"), b"options");
+        write_file(&engine_files.join("000004.log"), b"log");
+        assert_eq!(shaped_engine(&resolve(&engine_files)), None);
+
+        let nested_marker = root.child("marker-is-a-directory");
+        std::fs::create_dir_all(nested_marker.join("CURRENT")).unwrap();
+        assert_eq!(shaped_engine(&resolve(&nested_marker)), None);
+
+        let other_header = root.child("other-header");
+        write_file(&other_header, b"SQLite format 3\0");
+        assert_eq!(shaped_engine(&resolve(&other_header)), None);
+
+        let text = root.child("text-only");
+        write_file(&text, b"CURRENT");
+        assert_eq!(shaped_engine(&resolve(&text)), None);
+
+        let empty_file = root.child("empty-file");
+        write_file(&empty_file, &[]);
+        assert_eq!(shaped_engine(&resolve(&empty_file)), None);
+    }
+
+    #[test]
+    fn foreign_shape_is_rejected_with_the_typed_diagnostic_naming_both_engines() {
+        let root = ScratchRoot::new();
+        let redb_file = root.child("redb-file");
+        write_file(&redb_file, &REDB_HEADER);
+        let rocks_directory = root.child("rocks-directory");
+        marker_directory(&rocks_directory);
+
+        let cases = [
+            (
+                redb_file,
+                EngineIdentity::RocksDb,
+                EngineIdentity::Redb,
+                DatabaseTargetKind::File,
+            ),
+            (
+                rocks_directory,
+                EngineIdentity::Redb,
+                EngineIdentity::RocksDb,
+                DatabaseTargetKind::Directory,
+            ),
+        ];
+        for (path, intended, found, kind) in cases {
+            let error = reject_foreign_shape(&resolve(&path), intended).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::MigrationRequired);
+            match error {
+                StorageError::MigrationRequired {
+                    found: reported,
+                    expected,
+                    compatibility,
+                } => {
+                    assert_eq!((reported, expected), (0, 3));
+                    assert_eq!(
+                        *compatibility,
+                        CompatibilityMismatch {
+                            intended: IntendedIdentity {
+                                engine: intended,
+                                schema: 3,
+                            },
+                            detected: DetectedIdentity {
+                                target_kind: Some(kind),
+                                engine: RecordedEngine::FromShape(found),
+                                schema: None,
+                                layout: LayoutFinding::NotInspected,
+                            },
+                        }
+                    );
+                }
+                other => panic!("unexpected error {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn own_and_unrecognised_shapes_are_not_rejected() {
+        let root = ScratchRoot::new();
+        let redb_file = root.child("redb-file");
+        write_file(&redb_file, &REDB_HEADER);
+        let rocks_directory = root.child("rocks-directory");
+        marker_directory(&rocks_directory);
+        assert!(reject_foreign_shape(&resolve(&redb_file), EngineIdentity::Redb).is_ok());
+        assert!(reject_foreign_shape(&resolve(&rocks_directory), EngineIdentity::RocksDb).is_ok());
+
+        let garbage = root.child("garbage");
+        write_file(&garbage, b"not a database");
+        let unclaimed = root.child("unclaimed");
+        std::fs::create_dir(&unclaimed).unwrap();
+        write_file(&unclaimed.join("LOCK"), b"");
+        for intended in [EngineIdentity::Redb, EngineIdentity::RocksDb] {
+            for path in [&root.child("missing"), &garbage, &unclaimed] {
+                assert!(
+                    reject_foreign_shape(&resolve(path), intended).is_ok(),
+                    "{path:?} for {intended:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compatibility_text_names_the_other_engine_only_when_one_was_detected() {
+        fn text(
+            intended: EngineIdentity,
+            engine: RecordedEngine,
+            schema: Option<u64>,
+            layout: LayoutFinding,
+        ) -> String {
+            StorageError::migration_required(CompatibilityMismatch {
+                intended: IntendedIdentity {
+                    engine: intended,
+                    schema: 3,
+                },
+                detected: DetectedIdentity {
+                    target_kind: Some(DatabaseTargetKind::File),
+                    engine,
+                    schema,
+                    layout,
+                },
+            })
+            .to_string()
+        }
+
+        const PREFIX: &str = "migration required: ";
+        let redb = EngineIdentity::Redb;
+        let rocks = EngineIdentity::RocksDb;
+        let none = LayoutFinding::NotInspected;
+
+        // A schema mismatch reads as it always did.
+        assert_eq!(
+            text(redb, RecordedEngine::Recorded(redb), Some(2), none),
+            "migration required: on-disk schema 2, expected 3"
+        );
+        assert_eq!(
+            text(redb, RecordedEngine::NotRecorded, Some(1), none),
+            "migration required: on-disk schema 1, expected 3"
+        );
+        // No schema was read.
+        assert_eq!(
+            text(redb, RecordedEngine::NotRead, None, none),
+            "migration required: no on-disk schema found, expected 3"
+        );
+        // Another engine is named when it is known, from the metadata or from the shape.
+        assert_eq!(
+            text(redb, RecordedEngine::FromShape(rocks), None, none),
+            "migration required: no on-disk schema found, expected 3 (rocksdb database; this build opens redb)"
+        );
+        assert_eq!(
+            text(redb, RecordedEngine::Recorded(rocks), Some(3), none),
+            "migration required: on-disk schema 3, expected 3 (rocksdb database; this build opens redb)"
+        );
+        assert_eq!(
+            text(rocks, RecordedEngine::FromShape(redb), None, none),
+            "migration required: no on-disk schema found, expected 3 (redb database; this build opens rocksdb)"
+        );
+
+        // No clause when no other engine is known.
+        let findings = [
+            LayoutFinding::NotInspected,
+            LayoutFinding::Missing {
+                count: 2,
+                first: "meta",
+            },
+            LayoutFinding::Extra { count: 1 },
+            LayoutFinding::Mistyped { family: "nodes" },
+            LayoutFinding::Unreadable,
+        ];
+        for engine in [
+            RecordedEngine::NotRecorded,
+            RecordedEngine::Unrecognised,
+            RecordedEngine::NotRead,
+            RecordedEngine::Recorded(redb),
+            RecordedEngine::FromShape(redb),
+        ] {
+            for layout in findings {
+                for schema in [None, Some(3)] {
+                    let rendered = text(redb, engine, schema, layout);
+                    assert!(rendered.starts_with(PREFIX), "{rendered}");
+                    assert!(!rendered.contains("database;"), "{rendered}");
+                    assert!(!rendered.contains("this build opens"), "{rendered}");
+                }
+            }
         }
     }
 }

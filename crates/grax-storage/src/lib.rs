@@ -73,8 +73,10 @@ pub enum StorageError {
     Corrupt(String),
     #[error("hard-linked or unsupported database file (st_nlink > 1)")]
     UnsupportedFile,
-    #[error("migration required: on-disk schema {found}, expected {expected}")]
+    #[error("migration required: {compatibility}")]
     MigrationRequired {
+        /// The detected schema, or `0` when the rejection read none (a target rejected by its
+        /// shape or its layout); `compatibility.detected.schema` tells the two apart.
         found: u64,
         expected: u64,
         /// Both sides of the rejected open. `found` and `expected` are the schema numbers of this

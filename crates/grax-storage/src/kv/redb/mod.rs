@@ -25,8 +25,8 @@ use super::{
     codec::{Codec, CodecError, DecodedValue, LogicalValue},
     family::CfId,
     identity::{
-        CompatibilityMismatch, DetectedIdentity, EngineIdentity, IntendedIdentity, LayoutFinding,
-        RecordedEngine,
+        reject_foreign_shape, CompatibilityMismatch, DetectedIdentity, EngineIdentity,
+        IntendedIdentity, LayoutFinding, RecordedEngine,
     },
     lifecycle::{
         destroy_directory_target, maintain_to_fixed_point, measure_target_physical_bytes,
@@ -61,6 +61,7 @@ impl DatabaseLifecycle for RedbDatabaseLifecycle {
     }
 
     fn validate_open(target: &DatabaseTarget) -> Result<(), StorageError> {
+        reject_foreign_shape(target, Self::ENGINE)?;
         reject_hardlink(target)?;
         match target {
             DatabaseTarget::ExistingFile { .. } => Ok(()),
@@ -2855,7 +2856,14 @@ mod tests {
     use redb::{MultimapTableHandle, ReadableDatabase, TableHandle};
 
     use crate::{
-        kv::identity::rejection_support::{assert_rejected_open_is_inert, assert_reopens_with_id},
+        kv::identity::{
+            rejection_support::{
+                assert_rejected_open_is_inert, assert_reopens_with_id, marker_directory,
+                tree_bytes, ScratchRoot, REDB_HEADER,
+            },
+            shaped_engine,
+        },
+        kv::lifecycle::SelectedDatabaseLifecycle,
         record::NodeRecord,
         CompatibilityMismatch, Database, DetectedIdentity, IntendedIdentity, LayoutFinding,
         RecordedEngine, SnapshotRead,
@@ -8211,5 +8219,94 @@ mod tests {
         assert_reopens_with_id(&path, id);
         assert_reopens_with_id(&path, id);
         authority.checked_cleanup().unwrap();
+    }
+
+    fn assert_foreign_shape_rejection(error: &StorageError) {
+        assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
+        match error {
+            StorageError::MigrationRequired {
+                found,
+                expected,
+                compatibility,
+            } => {
+                assert_eq!((*found, *expected), (0, 3));
+                assert_eq!(
+                    **compatibility,
+                    CompatibilityMismatch {
+                        intended: IntendedIdentity {
+                            engine: EngineIdentity::Redb,
+                            schema: 3,
+                        },
+                        detected: DetectedIdentity {
+                            target_kind: Some(DatabaseTargetKind::Directory),
+                            engine: RecordedEngine::FromShape(EngineIdentity::RocksDb),
+                            schema: None,
+                            layout: LayoutFinding::NotInspected,
+                        },
+                    }
+                );
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn redb_header_magic_matches_a_real_database_file() {
+        let root = ScratchRoot::new();
+        let path = root.child("real.redb");
+        drop(Database::create(&path).unwrap());
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes[..REDB_HEADER.len()], REDB_HEADER);
+        let target = SelectedDatabaseLifecycle::resolve_target(&path).unwrap();
+        assert_eq!(shaped_engine(&target), Some(EngineIdentity::Redb));
+    }
+
+    #[test]
+    fn rocksdb_shaped_directory_is_rejected_at_open_with_the_typed_identity_and_left_unchanged() {
+        let root = ScratchRoot::new();
+        let path = root.child("store");
+        marker_directory(&path);
+
+        // Typed, on every platform: the shape check precedes the hard-link check, which would
+        // otherwise report a directory as an unsupported file on unix.
+        assert_rejected_open_is_inert(&path, tree_bytes, assert_foreign_shape_rejection);
+
+        // The test, never Grax, removes the directory; a real store then takes its place.
+        std::fs::remove_dir_all(&path).unwrap();
+        let id = Database::create(&path).unwrap().database_id();
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn directory_without_the_marker_keeps_the_existing_open_outcome() {
+        let root = ScratchRoot::new();
+        let path = root.child("store");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("LOCK"), b"").unwrap();
+        std::fs::write(path.join("MANIFEST-000001"), b"manifest").unwrap();
+        let before = tree_bytes(&path);
+
+        let error = open_error(&path);
+        #[cfg(unix)]
+        assert!(matches!(error, StorageError::UnsupportedFile), "{error:?}");
+        #[cfg(not(unix))]
+        assert!(matches!(error, StorageError::Io(_)), "{error:?}");
+        assert_eq!(tree_bytes(&path), before);
+    }
+
+    #[test]
+    fn redb_lifecycle_admits_its_own_shape_and_refuses_the_other_engines_at_validate_open() {
+        let root = ScratchRoot::new();
+        let file = root.child("real.redb");
+        drop(Database::create(&file).unwrap());
+        let target = RedbDatabaseLifecycle::resolve_target(&file).unwrap();
+        RedbDatabaseLifecycle::validate_open(&target).unwrap();
+
+        let directory = root.child("rocksdb-shaped");
+        marker_directory(&directory);
+        let target = RedbDatabaseLifecycle::resolve_target(&directory).unwrap();
+        let error = RedbDatabaseLifecycle::validate_open(&target).unwrap_err();
+        assert_foreign_shape_rejection(&error);
     }
 }

@@ -2101,4 +2101,64 @@ mod tests {
         }
         authority.checked_cleanup().unwrap();
     }
+
+    /// A directory shaped like another engine's database is rejected by both open functions with
+    /// the typed diagnostic, hands back no database, and leaves the path free for the next attempt.
+    #[test]
+    fn rocksdb_shaped_directory_is_rejected_by_the_cli_open_paths_and_releases_the_path() {
+        fn assert_foreign_shape(error: &grax::Error) {
+            assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
+            match error {
+                grax::Error::Storage(grax_storage::StorageError::MigrationRequired {
+                    found,
+                    expected,
+                    compatibility,
+                }) => {
+                    assert_eq!(
+                        (*found, *expected),
+                        (0, grax_storage::tables::SCHEMA_VERSION as u64)
+                    );
+                    assert_eq!(
+                        compatibility.detected,
+                        grax_storage::DetectedIdentity {
+                            target_kind: Some(grax_storage::DatabaseTargetKind::Directory),
+                            engine: grax_storage::RecordedEngine::FromShape(
+                                grax_storage::EngineIdentity::RocksDb
+                            ),
+                            schema: None,
+                            layout: grax_storage::LayoutFinding::NotInspected,
+                        }
+                    );
+                }
+                other => panic!("unexpected error {other:?}"),
+            }
+        }
+
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("cli-shaped-open").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+
+        for _ in 0..2 {
+            match open_database(&path) {
+                Ok(_) => panic!("open_database must be rejected"),
+                Err(error) => assert_foreign_shape(&error),
+            }
+            match open_prepared_database(&path) {
+                Ok(_) => panic!("open_prepared_database must be rejected"),
+                Err(error) => assert_foreign_shape(&error),
+            }
+        }
+        assert!(path.join("CURRENT").is_file());
+
+        // The test, never Grax, removes the directory; a real store can then take its place.
+        std::fs::remove_file(path.join("CURRENT")).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| grax_storage::Database::create(path))
+                .unwrap();
+        owned.close().unwrap();
+    }
 }

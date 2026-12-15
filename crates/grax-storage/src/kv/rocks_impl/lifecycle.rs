@@ -129,6 +129,7 @@ mod tests {
     use super::super::definitions::open_or_create_native;
     use super::super::scratch::{fabricate_store, tree_contents, ScratchDir};
     use super::*;
+    use crate::kv::owner::DatabaseOwner;
     use crate::kv::rocks_impl::RocksDatabaseOwner;
     use crate::lock::PathLock;
 

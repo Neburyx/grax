@@ -86,17 +86,6 @@ fn stored_bytes_supported(family: CfId) -> bool {
     )
 }
 
-impl RocksDatabaseOwner {
-    /// Takes one native snapshot. The neutral `DatabaseOwner` trait is not implemented for this
-    /// owner yet; this has the trait method's shape.
-    pub(crate) fn begin_read(&self) -> Result<RocksSnapshot<()>, StorageError> {
-        Ok(RocksSnapshot::new(
-            RocksSnapshotHandle::register(&self.inner, &self.leases),
-            (),
-        ))
-    }
-}
-
 /// A snapshot lease plus an opaque retention token `R` that every cursor it yields carries a clone
 /// of, so the token stays alive for as long as any of them does. Dropping it gives up this share
 /// of the lease and then the token; the native snapshot is released by whoever holds the last
@@ -104,6 +93,16 @@ impl RocksDatabaseOwner {
 pub(crate) struct RocksSnapshot<R> {
     handle: Option<RocksSnapshotHandle>,
     retention: Option<R>,
+}
+
+impl RocksSnapshot<()> {
+    /// Takes one native snapshot of `owner`'s database.
+    pub(super) fn begin(owner: &RocksDatabaseOwner) -> Self {
+        Self::new(
+            RocksSnapshotHandle::register(&owner.inner, &owner.leases),
+            (),
+        )
+    }
 }
 
 impl<R> RocksSnapshot<R> {
@@ -259,6 +258,7 @@ impl<R> SnapshotDiagnostics for RocksSnapshot<R> {
 
 #[cfg(test)]
 mod tests {
+    use crate::kv::owner::DatabaseOwner;
     use crate::kv::{
         batch::MutationBatch,
         point::ValueGuard,

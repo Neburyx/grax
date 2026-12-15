@@ -18,6 +18,8 @@ use crate::StorageError;
 
 #[cfg(feature = "backend-redb")]
 pub(crate) type SelectedSnapshot<R> = super::redb::RedbSnapshot<R>;
+#[cfg(all(feature = "backend-rocksdb", not(feature = "backend-redb")))]
+pub(crate) type SelectedSnapshot<R> = super::rocks_impl::RocksSnapshot<R>;
 
 /// One Immediate raw write transaction used only to bring a freshly created database into its
 /// initial, all-families-open, fresh-metadata state, deliberately distinct from [`WriteSession`]
@@ -42,6 +44,9 @@ pub(crate) trait InitializationSession {
 
 #[cfg(feature = "backend-redb")]
 pub(crate) type SelectedInitializationSession = super::redb::RedbInitializationSession;
+#[cfg(all(feature = "backend-rocksdb", not(feature = "backend-redb")))]
+pub(crate) type SelectedInitializationSession<'db> =
+    super::rocks_impl::RocksInitializationSession<'db>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BackendMeasurements {
@@ -72,3 +77,5 @@ pub(crate) trait DatabaseOwner: Sized {
 
 #[cfg(feature = "backend-redb")]
 pub(crate) type SelectedDatabaseOwner = super::redb::RedbDatabaseOwner;
+#[cfg(all(feature = "backend-rocksdb", not(feature = "backend-redb")))]
+pub(crate) type SelectedDatabaseOwner = super::rocks_impl::RocksDatabaseOwner;

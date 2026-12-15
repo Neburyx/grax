@@ -23,9 +23,9 @@ use super::{
     codec::{Codec, CodecError, DecodedValue, LogicalValue},
     family::CfId,
     lifecycle::{
-        destroy_directory_target, measure_target_physical_bytes, path_traverses_symlink,
-        resolve_portable_target, DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget,
-        DatabaseTargetKind, MaintenanceOutcome, MeasurementAvailability,
+        destroy_directory_target, maintain_to_fixed_point, measure_target_physical_bytes,
+        path_traverses_symlink, resolve_portable_target, DatabaseCopyAttempt, DatabaseLifecycle,
+        DatabaseTarget, DatabaseTargetKind, MaintenanceOutcome, MeasurementAvailability,
     },
     owner::{BackendMeasurements, DatabaseOwner, InitializationSession, SelectedSnapshot},
     point::{PointRead, ValueGuard},
@@ -2512,24 +2512,6 @@ pub(crate) struct RedbDatabaseOwner {
     inner: redb::Database,
 }
 
-fn maintain_to_fixed_point(
-    mut compact_once: impl FnMut() -> Result<bool, StorageError>,
-) -> Result<MaintenanceOutcome, StorageError> {
-    let mut work_performed = false;
-    for _ in 0..8 {
-        if compact_once()? {
-            work_performed = true;
-        } else {
-            break;
-        }
-    }
-    Ok(if work_performed {
-        MaintenanceOutcome::WorkPerformed
-    } else {
-        MaintenanceOutcome::AlreadyAtFixedPoint
-    })
-}
-
 impl DatabaseOwner for RedbDatabaseOwner {
     fn create(target: &DatabaseTarget, cache_size: usize) -> Result<Self, StorageError> {
         let path = target.path();
@@ -3531,7 +3513,7 @@ mod tests {
         assert!(!batch_contract.contains("prop_index_value_exists"));
         for contract in [batch_contract, write_contract, traversal_contract] {
             assert!(!contract.contains("dyn "));
-            assert!(!contract.contains("rocksdb"));
+            assert!(!contract.contains("rocksdb::"));
         }
     }
 
@@ -4768,7 +4750,7 @@ mod tests {
             "SnapshotLease",
             "SnapshotPin",
             "unsafe",
-            "rocksdb",
+            "rocksdb::",
             "dyn ",
         ] {
             assert!(!source.contains(forbidden), "found {forbidden}");

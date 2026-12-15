@@ -133,6 +133,7 @@ mod tests {
         scratch::ScratchDir,
     };
     use super::*;
+    use crate::kv::owner::DatabaseOwner;
     use crate::kv::write::WriteSession;
 
     #[test]

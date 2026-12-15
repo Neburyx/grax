@@ -8,6 +8,7 @@ mod definitions;
 mod fixtures;
 mod lease;
 mod lifecycle;
+mod owner;
 mod read;
 #[cfg(test)]
 mod scratch;
@@ -24,18 +25,18 @@ use crate::StorageError;
 use super::{
     codec::{CodecError, LogicalValue},
     family::CfId,
-    lifecycle::{DatabaseLifecycle, DatabaseTarget},
     owner::InitializationSession,
 };
-use definitions::{
-    column_family_name, create_native, first_missing_family, listed_families, open_native,
-    NativeDb, NativeTxn,
-};
+pub(crate) use batch::RocksMutationBatch;
+use definitions::{column_family_name, NativeDb, NativeTxn};
 use lease::LeaseRegistry;
-use lifecycle::RocksDatabaseLifecycle;
+pub(crate) use lifecycle::RocksDatabaseLifecycle;
+pub(crate) use read::RocksLocalRead;
+pub(crate) use snapshot::{RocksSnapshot, RocksTraversal};
+pub(crate) use traversal::RocksBorrowingTraversal;
+pub(crate) use write::RocksWriteSession;
 
-/// The RocksDB database owner. Its `create` and `open` take the shape of the neutral owner
-/// contract; the cache size is accepted and not applied.
+/// The RocksDB database owner. Its neutral owner contract is implemented in `owner`.
 pub(crate) struct RocksDatabaseOwner {
     /// Shared so that a snapshot lease and its cursors keep the engine open after the owner is gone.
     inner: Arc<NativeDb>,
@@ -43,39 +44,6 @@ pub(crate) struct RocksDatabaseOwner {
 }
 
 impl RocksDatabaseOwner {
-    /// Creates a store at a target that does not exist. The engine also refuses an existing store.
-    pub(crate) fn create(
-        target: &DatabaseTarget,
-        _cache_size: usize,
-    ) -> Result<Self, StorageError> {
-        RocksDatabaseLifecycle::validate_create(target)?;
-        let path = target.path();
-        let inner = create_native(path).map_err(|error| busy_or_io(path, &error))?;
-        Ok(Self::from_native(inner))
-    }
-
-    /// Opens an existing complete store and nothing else: never creates a directory, a store or
-    /// a column family, and never repairs one. Every rejection that is decided before the native
-    /// open leaves the directory untouched.
-    pub(crate) fn open(target: &DatabaseTarget, _cache_size: usize) -> Result<Self, StorageError> {
-        RocksDatabaseLifecycle::validate_open(target)?;
-        let path = target.path();
-        let listed = listed_families(path).map_err(|error| {
-            StorageError::Io(format!(
-                "not a Grax column-family store: {}: {error}",
-                path.display()
-            ))
-        })?;
-        if let Some(missing) = first_missing_family(&listed) {
-            return Err(StorageError::Io(format!(
-                "column family {missing} is missing from {}",
-                path.display()
-            )));
-        }
-        let inner = open_native(path).map_err(|error| busy_or_io(path, &error))?;
-        Ok(Self::from_native(inner))
-    }
-
     fn from_native(inner: NativeDb) -> Self {
         Self {
             inner: Arc::new(inner),
@@ -201,11 +169,14 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::definitions::{
-        create_native, default_family_is_empty, listed_families, open_or_create_native,
+        create_native, default_family_is_empty, first_missing_family, listed_families,
+        open_or_create_native,
     };
     use super::fixtures::{expect_err, owner_without, raw_rows, resolve};
     use super::scratch::{fabricate_store, tree_contents, ScratchDir};
     use super::*;
+    use crate::kv::lifecycle::DatabaseLifecycle;
+    use crate::kv::owner::DatabaseOwner;
     use crate::tables;
 
     const HOLDER_STORE_ENV: &str = "GRAX_ROCKS_LOCK_HOLDER_STORE";

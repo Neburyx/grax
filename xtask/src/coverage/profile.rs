@@ -123,13 +123,23 @@ pub const A5_PACKAGES: [&str; 6] = [
     "grax-traverse",
 ];
 
-/// Every feature the A5 packages declare, `default` aside; a test holds this to the manifests.
+/// Every feature the A5 packages declare, `default` aside, less [`A5_EXCLUDED_FEATURES`]; a test holds
+/// this to the manifests.
 pub const A5_FEATURES: [&str; 4] = [
     BACKEND_FEATURE,
     "control-test",
     "fault-injection",
     "occupier-hold",
 ];
+
+/// Declared features the A5 selection deliberately leaves out, each with its reason. A5 measures the
+/// default backend; the other backend is mutually exclusive with it, so selecting both fails to
+/// compile, and its adapter is kept out of the changed-line scope by the gating proof instead.
+pub const A5_EXCLUDED_FEATURES: [(&str, &str); 1] = [(
+    "backend-rocksdb",
+    "selecting it with the default backend is a compile error, and the adapter it enables has no \
+     coverage selection of its own",
+)];
 
 pub const A5: Profile = Profile {
     id: ProfileId::A5,
@@ -227,6 +237,9 @@ mod tests {
         );
         assert_eq!((A5.min_lines, A5.min_branches), (80, None));
         assert_eq!(A5.features, Features::Listed(&A5_FEATURES));
+        assert!(A5_EXCLUDED_FEATURES
+            .iter()
+            .all(|(name, reason)| !A5_FEATURES.contains(name) && !reason.is_empty()));
         assert_eq!(A6.features, Features::All);
         assert_eq!(
             (A6.packages, A6.scope_crates),
@@ -315,9 +328,11 @@ mod tests {
         Ok(declared)
     }
 
-    /// What an explicit list gets wrong against the manifests; nothing for `--all-features`.
+    /// What an explicit list gets wrong against the manifests, given the declared features it leaves
+    /// out on purpose; nothing for `--all-features`.
     fn feature_drift(
         profile: &Profile,
+        excluded: &[&str],
         metadata: &serde_json::Value,
     ) -> Result<Vec<String>, String> {
         let Features::Listed(names) = profile.features else {
@@ -325,15 +340,35 @@ mod tests {
         };
         let declared = declared_features(metadata, profile.packages)?;
         let listed: BTreeSet<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let excluded: BTreeSet<String> = excluded.iter().map(|name| (*name).to_owned()).collect();
         Ok(declared
             .difference(&listed)
+            .filter(|name| !excluded.contains(*name))
             .map(|name| format!("declared but not listed: {name}"))
             .chain(
                 listed
                     .difference(&declared)
                     .map(|name| format!("listed but not declared: {name}")),
             )
+            .chain(
+                excluded
+                    .intersection(&listed)
+                    .map(|name| format!("excluded but listed: {name}")),
+            )
+            .chain(
+                excluded
+                    .difference(&declared)
+                    .map(|name| format!("excluded but not declared: {name}")),
+            )
             .collect())
+    }
+
+    fn excluded_names(profile: &Profile) -> Vec<&'static str> {
+        if profile.id == ProfileId::A5 {
+            A5_EXCLUDED_FEATURES.iter().map(|(name, _)| *name).collect()
+        } else {
+            Vec::new()
+        }
     }
 
     #[test]
@@ -349,7 +384,7 @@ mod tests {
         let metadata: serde_json::Value = serde_json::from_str(&text).expect("metadata is JSON");
         for profile in [&A5, &A6] {
             assert_eq!(
-                feature_drift(profile, &metadata),
+                feature_drift(profile, &excluded_names(profile), &metadata),
                 Ok(Vec::new()),
                 "{}",
                 profile.id.name()
@@ -363,15 +398,21 @@ mod tests {
             { "name": "p", "features": { "default": ["a"], "a": [], "b": [] } },
             { "name": "q", "features": {} },
         ] });
-        let drift = |names: &'static [&'static str], packages: &'static [&'static str]| {
+        let drift_excluding = |names: &'static [&'static str],
+                               excluded: &[&str],
+                               packages: &'static [&'static str]| {
             feature_drift(
                 &Profile {
                     packages,
                     features: Features::Listed(names),
                     ..A5
                 },
+                excluded,
                 &metadata,
             )
+        };
+        let drift = |names: &'static [&'static str], packages: &'static [&'static str]| {
+            drift_excluding(names, &[], packages)
         };
         assert_eq!(drift(&["a", "b"], &["p", "q"]), Ok(Vec::new()));
         assert_eq!(
@@ -383,13 +424,22 @@ mod tests {
             Ok(vec!["listed but not declared: c".to_owned()])
         );
         assert!(drift(&["a", "b"], &["p", "absent"]).is_err());
+        assert_eq!(drift_excluding(&["a"], &["b"], &["p", "q"]), Ok(Vec::new()));
+        assert_eq!(
+            drift_excluding(&["a", "b"], &["b"], &["p"]),
+            Ok(vec!["excluded but listed: b".to_owned()])
+        );
+        assert_eq!(
+            drift_excluding(&["a", "b"], &["z"], &["p"]),
+            Ok(vec!["excluded but not declared: z".to_owned()])
+        );
         assert!(declared_features(&serde_json::json!({}), &["p"]).is_err());
         let all = Profile {
             packages: &["p"],
             features: Features::All,
             ..A5
         };
-        assert_eq!(feature_drift(&all, &metadata), Ok(Vec::new()));
+        assert_eq!(feature_drift(&all, &[], &metadata), Ok(Vec::new()));
     }
 
     #[test]

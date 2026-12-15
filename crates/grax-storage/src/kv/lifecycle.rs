@@ -28,6 +28,26 @@ pub enum MaintenanceOutcome {
     AlreadyAtFixedPoint,
 }
 
+/// Runs `compact_once` until it reports no work, in at most eight passes. An error from any pass
+/// propagates even after an earlier pass performed work.
+pub(crate) fn maintain_to_fixed_point(
+    mut compact_once: impl FnMut() -> Result<bool, StorageError>,
+) -> Result<MaintenanceOutcome, StorageError> {
+    let mut work_performed = false;
+    for _ in 0..8 {
+        if compact_once()? {
+            work_performed = true;
+        } else {
+            break;
+        }
+    }
+    Ok(if work_performed {
+        MaintenanceOutcome::WorkPerformed
+    } else {
+        MaintenanceOutcome::AlreadyAtFixedPoint
+    })
+}
+
 /// One resolved database target and the canonical identity used by the process-local path lock.
 ///
 /// The variants retain target kind without making create/open policy part of resolution. The
@@ -65,6 +85,8 @@ pub(crate) enum TargetIdentity {
 }
 
 pub(crate) enum DatabaseCopyAttempt {
+    // Only the redb engine builds file attempts; the unit tests below build them too.
+    #[cfg(any(test, feature = "backend-redb"))]
     File {
         staging_path: PathBuf,
         file: Option<std::fs::File>,
@@ -75,6 +97,7 @@ pub(crate) enum DatabaseCopyAttempt {
 }
 
 impl DatabaseCopyAttempt {
+    #[cfg(any(test, feature = "backend-redb"))]
     pub(super) fn create_file(destination: &Path) -> Result<Self, StorageError> {
         let (staging_path, file) = create_staging_file(destination)?;
         Ok(Self::File {
@@ -89,6 +112,7 @@ impl DatabaseCopyAttempt {
         })
     }
 
+    #[cfg(any(test, feature = "backend-redb"))]
     pub(super) fn file_mut(&mut self) -> Result<&mut std::fs::File, StorageError> {
         match self {
             Self::File {
@@ -105,6 +129,7 @@ impl DatabaseCopyAttempt {
 
     fn finish_payload(&mut self) -> Result<(), StorageError> {
         match self {
+            #[cfg(any(test, feature = "backend-redb"))]
             Self::File { file, .. } => {
                 let open = file.as_mut().ok_or_else(|| {
                     StorageError::Io("copy attempt payload is already finalized".to_owned())
@@ -123,6 +148,7 @@ impl DatabaseCopyAttempt {
         destination_lock_identity: &Path,
     ) -> Result<(), StorageError> {
         match self {
+            #[cfg(any(test, feature = "backend-redb"))]
             Self::File { staging_path, file } => {
                 if file.is_some() {
                     return Err(StorageError::Io(
@@ -146,6 +172,7 @@ impl DatabaseCopyAttempt {
 
     fn cleanup(&mut self) -> Result<(), StorageError> {
         match self {
+            #[cfg(any(test, feature = "backend-redb"))]
             Self::File { staging_path, file } => {
                 file.take();
                 std::fs::remove_file(staging_path).map_err(io_error)
@@ -180,6 +207,7 @@ impl DatabaseCopyAttempt {
             Self::Directory { ownership: None } => Err(StorageError::Io(
                 "directory copy attempt was already consumed".to_owned(),
             )),
+            #[cfg(any(test, feature = "backend-redb"))]
             Self::File { .. } => Err(StorageError::Io(
                 "selected copy attempt is not directory-backed".to_owned(),
             )),
@@ -191,6 +219,7 @@ impl DatabaseCopyAttempt {
             Self::Directory { ownership } => ownership.take().ok_or_else(|| {
                 StorageError::Io("directory copy attempt was already consumed".to_owned())
             }),
+            #[cfg(any(test, feature = "backend-redb"))]
             Self::File { .. } => Err(StorageError::Io(
                 "selected copy attempt is not directory-backed".to_owned(),
             )),
@@ -256,6 +285,8 @@ pub(crate) trait DatabaseLifecycle {
 
 #[cfg(feature = "backend-redb")]
 pub(crate) type SelectedDatabaseLifecycle = super::redb::RedbDatabaseLifecycle;
+#[cfg(all(feature = "backend-rocksdb", not(feature = "backend-redb")))]
+pub(crate) type SelectedDatabaseLifecycle = super::rocks_impl::RocksDatabaseLifecycle;
 
 pub struct OwnedDirectoryTarget {
     path: PathBuf,
@@ -1283,6 +1314,7 @@ fn validate_locked_copy_target(
     Ok(())
 }
 
+#[cfg(any(test, feature = "backend-redb"))]
 fn create_staging_file(destination: &Path) -> Result<(PathBuf, std::fs::File), StorageError> {
     let parent = destination
         .parent()
@@ -1403,12 +1435,12 @@ fn combine_allocation_failure(
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), any(test, feature = "backend-redb")))]
 fn publish_file_no_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
     rename_no_replace(source, destination)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, any(test, feature = "backend-redb")))]
 fn publish_file_no_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
     publish_link_no_replace_with(
         source,
@@ -1418,7 +1450,7 @@ fn publish_file_no_replace(source: &Path, destination: &Path) -> Result<(), Stor
     )
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(test, all(windows, feature = "backend-redb")))]
 fn publish_link_no_replace_with(
     source: &Path,
     destination: &Path,
@@ -1556,6 +1588,7 @@ pub(super) fn path_traverses_symlink(path: &Path) -> Result<bool, StorageError> 
     Ok(false)
 }
 
+#[cfg(any(test, feature = "backend-redb"))]
 pub(super) fn destroy_directory_target(
     target: &DatabaseTarget,
     ownership: Option<&OwnedDirectoryTarget>,

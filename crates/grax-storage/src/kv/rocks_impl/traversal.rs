@@ -218,6 +218,7 @@ impl BorrowingCursor for RocksBorrowingTraversal<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::kv::owner::DatabaseOwner;
     use crate::{
         kv::{
             batch::MutationBatch, codec::LogicalValue, point::PointRead,

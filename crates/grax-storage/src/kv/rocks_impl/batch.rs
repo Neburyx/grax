@@ -217,6 +217,7 @@ impl BorrowingTraversal for RocksMutationBatch<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::kv::owner::DatabaseOwner;
     use crate::kv::{
         codec::{Codec, CodecError, LogicalKind},
         point::ValueGuard,

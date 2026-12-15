@@ -13,15 +13,18 @@ description = "Grax storage seams: Catalog/Storage traits, ReadView, WriteGate."
 # non-default feature is the real gate; grax-storage's own `[dev-dependencies]` self-reference below
 # turns it on for this crate's own integration tests under any `--workspace` build.
 fault-injection = []
-# The storage engine is an explicit default. Opting out of defaults selects nothing and fails to
-# compile; `fault-injection` is a test capability and selects no backend.
+# Exactly one storage backend is compiled in. The engine is an explicit default; opting out of defaults
+# selects nothing and fails to compile, and so does selecting both. `fault-injection` is a test
+# capability and selects no backend.
 default = ["backend-redb"]
 backend-redb = ["dep:redb"]
+backend-rocksdb = ["dep:rocksdb"]
 
 [dependencies]
 grax-core.workspace = true
 thiserror.workspace = true
 redb = { workspace = true, optional = true }
+rocksdb = { workspace = true, optional = true, features = ["lz4", "zstd", "multi-threaded-cf", "bindgen-runtime"] }
 postcard.workspace = true
 serde.workspace = true
 getrandom.workspace = true
@@ -41,7 +44,6 @@ grax-index = { path = "../grax-index", default-features = false }
 grax-topology = { path = "../grax-topology", default-features = false }
 proptest.workspace = true
 criterion.workspace = true
-rocksdb = { workspace = true, features = ["lz4", "zstd", "multi-threaded-cf", "bindgen-runtime"] }
 # Self-reference (mirrors grax-query's identical self-dependency-style enabling of
 # grax-traverse/control-test): unifies `fault-injection` on for this crate's own `tests/*.rs`
 # integration targets under `cargo nextest run --workspace`, with no xtask/CI wiring needed. It enables no

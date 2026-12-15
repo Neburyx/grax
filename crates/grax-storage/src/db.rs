@@ -10,7 +10,7 @@ use crate::gate::{WriteGate, WriterClass};
 use crate::kv::batch::{MutationBatch, SelectedMutationBatch};
 use crate::kv::codec::{Codec, CodecError, DecodedValue, LogicalValue};
 use crate::kv::family::CfId;
-#[cfg(any(test, feature = "fault-injection"))]
+#[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
 use crate::kv::fault::FaultPlan;
 use crate::kv::lifecycle::{
     database_physical_bytes, DatabaseLifecycle, MaintenanceOutcome, MeasurementAvailability,

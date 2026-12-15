@@ -1,24 +1,27 @@
 //! Backend-neutral storage vocabulary. See `BACKEND_ADDITION.md` (in this same directory) for the
-//! checked map from every obligation this module declares to its currently selected `redb`
-//! implementation.
+//! checked map from every obligation this module declares to its selected implementation.
 
 pub(crate) mod batch;
 pub(crate) mod codec;
 pub(crate) mod family;
-#[cfg(any(test, feature = "fault-injection"))]
+#[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
 pub(crate) mod fault;
 pub(crate) mod lifecycle;
 pub(crate) mod owner;
 pub(crate) mod point;
 #[cfg(feature = "backend-redb")]
 pub(crate) mod redb;
-#[cfg(test)]
+#[cfg(feature = "backend-rocksdb")]
 mod rocks_impl;
 pub(crate) mod traversal;
 pub(crate) mod write;
 
-#[cfg(not(feature = "backend-redb"))]
-compile_error!("grax-storage: no storage backend selected; enable feature `backend-redb`");
+#[cfg(not(any(feature = "backend-redb", feature = "backend-rocksdb")))]
+compile_error!(
+    "grax-storage: no storage backend selected; enable `backend-redb` or `backend-rocksdb`"
+);
+#[cfg(all(feature = "backend-redb", feature = "backend-rocksdb"))]
+compile_error!("grax-storage: more than one storage backend selected; enable only one");
 
 #[cfg(feature = "backend-redb")]
 pub(crate) type SelectedLocalRead<'txn> = redb::RedbLocalRead<'txn>;
@@ -27,3 +30,13 @@ pub(crate) type SelectedLocalTraversal<'txn> = redb::RedbLocalTraversal<'txn>;
 #[cfg(feature = "backend-redb")]
 pub(crate) type SelectedOwnedTraversal =
     redb::RedbTraversal<std::sync::Arc<crate::db::SnapshotPin>>;
+
+// The RocksDB arms also require the other backend to be absent, so selecting both reports only
+// the selection error above.
+#[cfg(all(feature = "backend-rocksdb", not(feature = "backend-redb")))]
+pub(crate) type SelectedLocalRead<'txn> = rocks_impl::RocksLocalRead<'txn>;
+#[cfg(all(feature = "backend-rocksdb", not(feature = "backend-redb")))]
+pub(crate) type SelectedLocalTraversal<'txn> = rocks_impl::RocksBorrowingTraversal<'txn>;
+#[cfg(all(feature = "backend-rocksdb", not(feature = "backend-redb")))]
+pub(crate) type SelectedOwnedTraversal =
+    rocks_impl::RocksTraversal<std::sync::Arc<crate::db::SnapshotPin>>;

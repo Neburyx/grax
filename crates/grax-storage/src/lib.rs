@@ -25,7 +25,7 @@ pub use db::{
     SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
-#[cfg(any(test, feature = "fault-injection"))]
+#[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
 #[doc(hidden)]
 pub use kv::fault::FaultPlan;
 pub use kv::lifecycle::{

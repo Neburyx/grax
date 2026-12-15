@@ -92,6 +92,7 @@ pub fn is_backend_gated(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coverage_diff::test_only::is_test_only;
     use crate::feature_policy::BACKEND_FEATURE;
     use std::collections::BTreeMap;
 
@@ -321,5 +322,125 @@ mod tests {
             ("crates/k/src/unreadable/x.rs", LEAF),
         ];
         assert!(!gated(&failed, "crates/k/src/unreadable/x.rs"));
+    }
+
+    const STORAGE_SRC: &str = "crates/grax-storage/src";
+    const GATED_DIR: &str = "crates/grax-storage/src/kv/rocks_impl";
+
+    fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("directory readable") {
+            let path = entry.expect("entry readable").path();
+            if path.is_dir() {
+                rust_files(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    fn read_working_tree(
+        root: &std::path::Path,
+        path: &RepoPath,
+    ) -> Result<Option<String>, String> {
+        match std::fs::read_to_string(root.join(path.as_str())) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn working_tree_gated(root: &std::path::Path, relative: &str) -> bool {
+        is_backend_gated(&RepoPath::parse(relative).expect("path"), &mut |path| {
+            read_working_tree(root, path)
+        })
+    }
+
+    fn working_tree_test_only(root: &std::path::Path, relative: &str) -> bool {
+        is_test_only(&RepoPath::parse(relative).expect("path"), &mut |path| {
+            read_working_tree(root, path)
+        })
+    }
+
+    #[test]
+    fn every_file_of_the_real_adapter_module_is_proven_gated_or_test_only_and_nothing_else_is() {
+        let root = crate::feature_policy::workspace_root();
+        let mut files = Vec::new();
+        rust_files(&root.join(GATED_DIR), &mut files);
+        assert!(files.len() >= 10, "the adapter module has files: {files:?}");
+        for file in files {
+            let relative = file
+                .strip_prefix(&root)
+                .expect("under the root")
+                .to_str()
+                .expect("utf-8 path")
+                .to_owned();
+            // The two support modules are declared test-only inside the gated module, and the
+            // test-only proof takes precedence for them; every other file must be proven gated.
+            let support = relative.ends_with("/fixtures.rs") || relative.ends_with("/scratch.rs");
+            if support {
+                assert!(working_tree_test_only(&root, &relative), "{relative}");
+            } else {
+                assert!(working_tree_gated(&root, &relative), "{relative}");
+                assert!(!working_tree_test_only(&root, &relative), "{relative}");
+            }
+        }
+        // The crate root and the module file carry no inner conditional attribute that would hide a
+        // sibling from the proof, and no ordinary file is proven by accident.
+        for ordinary in [
+            "lib.rs",
+            "db.rs",
+            "kv/mod.rs",
+            "kv/lifecycle.rs",
+            "kv/owner.rs",
+        ] {
+            let relative = format!("{STORAGE_SRC}/{ordinary}");
+            assert!(!working_tree_gated(&root, &relative), "{relative}");
+        }
+        for header in ["lib.rs", "kv/mod.rs"] {
+            let text = std::fs::read_to_string(root.join(STORAGE_SRC).join(header))
+                .expect("source readable");
+            let file = syn::parse_file(&text).expect("source parses");
+            assert!(
+                !file
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr")),
+                "{header} has an inner conditional attribute"
+            );
+        }
+    }
+
+    #[test]
+    fn no_path_redirect_or_include_reaches_the_gated_module() {
+        let root = crate::feature_policy::workspace_root();
+        let mut files = Vec::new();
+        for member in std::fs::read_dir(root.join("crates")).expect("crates readable") {
+            let member = member.expect("entry readable").path();
+            for part in ["src", "tests", "benches", "examples"] {
+                if member.join(part).is_dir() {
+                    rust_files(&member.join(part), &mut files);
+                }
+            }
+        }
+        assert!(!files.is_empty());
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("source readable");
+            let redirects = text.lines().filter(|line| {
+                let line = line.trim_start();
+                line.starts_with("#[path")
+                    || line.starts_with("#![path")
+                    || line.contains("include")
+            });
+            for line in redirects {
+                assert!(
+                    !line.contains("rocks_impl"),
+                    "{} redirects into the gated module: {line}",
+                    file.display()
+                );
+            }
+        }
+        let storage_lib = std::fs::read_to_string(root.join(STORAGE_SRC).join("kv/mod.rs"))
+            .expect("source readable");
+        assert!(!storage_lib.contains("#[path"));
     }
 }

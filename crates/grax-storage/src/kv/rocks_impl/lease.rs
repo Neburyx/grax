@@ -39,7 +39,6 @@ pub(super) struct LeaseRegistry {
 }
 
 impl LeaseRegistry {
-    #[cfg(test)]
     pub(super) fn live(&self) -> usize {
         self.live.load(Ordering::SeqCst)
     }
@@ -67,38 +66,48 @@ impl Drop for Registration {
     }
 }
 
-/// The one native snapshot, the database it was taken on, and the registration.
-///
-/// Fields drop in reverse declaration order: the snapshot, then the database share, then the
-/// registration, so the count reads zero only after the engine has released the snapshot. The
-/// snapshot sits behind a mutex so that the lease stays `Sync` if the binding stopped declaring
-/// the snapshot `Sync`; today the lease's `Send` and `Sync` rest on the binding's declarations for
-/// the database and the snapshot.
+/// The database share and the native snapshot taken on it. The snapshot is dropped first. It
+/// sits behind a mutex so that the lease stays `Sync` if the binding stopped declaring the
+/// snapshot `Sync`; today the lease's `Send` and `Sync` rest on the binding's declarations for the
+/// database and the snapshot.
 #[self_referencing]
-struct Lease {
-    registration: Registration,
+struct LeaseCore {
     db: Arc<NativeDb>,
     #[borrows(db)]
     #[not_covariant]
     snapshot: Mutex<SnapshotWithThreadMode<'this, NativeDb>>,
 }
 
+/// The one native snapshot and the registration that counts it. The snapshot goes first, then the
+/// database share, then the registration, so the count reads zero only after the engine has
+/// released the snapshot.
+struct Lease {
+    core: LeaseCore,
+    _registration: Registration,
+}
+
 impl Lease {
     fn register(db: Arc<NativeDb>, registry: &Arc<LeaseRegistry>) -> Arc<Self> {
-        Arc::new(
-            LeaseBuilder {
-                registration: Registration::new(registry),
+        // Counted before the snapshot exists, so the count is never zero while one is held.
+        let registration = Registration::new(registry);
+        Arc::new(Self {
+            core: LeaseCoreBuilder {
                 db,
                 snapshot_builder: |db: &Arc<NativeDb>| Mutex::new(db.snapshot()),
             }
             .build(),
-        )
+            _registration: registration,
+        })
+    }
+
+    fn db(&self) -> &Arc<NativeDb> {
+        self.core.borrow_db()
     }
 
     /// Read options that read at this lease's snapshot. They hold a raw pointer to it with no
     /// lifetime, so they must not outlive the lease that built them.
     fn read_options(&self) -> ReadOptions {
-        self.with_snapshot(|snapshot| {
+        self.core.with_snapshot(|snapshot| {
             let mut options = ReadOptions::default();
             options.set_snapshot(&*lock(snapshot));
             options
@@ -125,7 +134,7 @@ impl RocksSnapshotHandle {
     }
 
     pub(super) fn db(&self) -> &NativeDb {
-        self.lease.borrow_db()
+        self.lease.db()
     }
 
     /// The value stored under `key` in `family` at this lease's snapshot. The read options that
@@ -178,7 +187,7 @@ pub(super) struct LeasedIter {
 impl LeasedIter {
     pub(super) fn open(handle: &RocksSnapshotHandle, family: CfId) -> Result<Self, StorageError> {
         let lease = Arc::clone(&handle.lease);
-        let db = Arc::clone(lease.borrow_db());
+        let db = Arc::clone(lease.db());
         let read_options = lease.read_options();
         let inner = CursorInnerTryBuilder {
             lease,
@@ -214,12 +223,7 @@ impl Drop for LeasedIter {
             // only after both are gone, whatever order the fields are declared in.
             let heads = inner.into_heads();
             #[cfg(test)]
-            heads
-                .lease
-                .borrow_registration()
-                .registry
-                .trace
-                .iterator_gone();
+            heads.lease._registration.registry.trace.iterator_gone();
             drop(heads.db);
             drop(heads.lease);
         }
@@ -288,6 +292,7 @@ impl Trace {
 
 #[cfg(test)]
 mod tests {
+    use crate::kv::owner::DatabaseOwner;
     use std::sync::Barrier;
 
     use rocksdb::{BoundColumnFamily, DBRawIteratorWithThreadMode, SnapshotWithThreadMode};

@@ -11,7 +11,7 @@ use crate::{
         codec::LogicalValue,
         family::CfId,
         lifecycle::{DatabaseLifecycle, DatabaseTarget},
-        owner::InitializationSession,
+        owner::{DatabaseOwner, InitializationSession},
         traversal::OwnedTraversal,
         write::WriteSession,
     },

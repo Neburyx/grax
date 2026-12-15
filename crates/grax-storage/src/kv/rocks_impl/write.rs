@@ -24,15 +24,14 @@ use super::{
     RocksDatabaseOwner,
 };
 
-impl RocksDatabaseOwner {
-    /// Begins one write session. The neutral `DatabaseOwner` trait is not implemented for this
-    /// owner yet; this has the trait method's shape.
-    pub(crate) fn begin_write(&self) -> Result<RocksWriteSession<'_>, StorageError> {
-        Ok(RocksWriteSession {
-            owner: self,
-            txn: self.native_txn(),
+impl<'db> RocksWriteSession<'db> {
+    /// Begins one write session over `owner`'s database.
+    pub(super) fn begin(owner: &'db RocksDatabaseOwner) -> Self {
+        Self {
+            owner,
+            txn: owner.native_txn(),
             live: LiveReads::default(),
-        })
+        }
     }
 }
 
@@ -207,6 +206,7 @@ fn commit_error(error: rocksdb::Error) -> StorageError {
 
 #[cfg(test)]
 mod tests {
+    use crate::kv::owner::DatabaseOwner;
     use crate::{
         kv::{codec::LogicalKind, point::ValueGuard},
         prop_index::{CatalogRow, JobRecord},

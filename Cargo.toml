@@ -27,7 +27,7 @@ fence-windows = { path = "crates/fence-windows" }
 
 # Storage / serialization
 redb = "=4.2.0"
-# Test-only until the second backend is selected; the exact pin and features are policed by `xtask feature-policy`.
+# Optional behind `grax-storage`'s `backend-rocksdb`; the exact pin and features are policed by `xtask feature-policy`.
 rocksdb = { version = "=0.25.0", default-features = false }
 postcard = { version = "1.1.3", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }

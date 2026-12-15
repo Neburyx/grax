@@ -21,8 +21,8 @@ a database. Under RocksDB, copying a directory database is refused with a typed 
 nothing.
 
 `DatabaseLifecycle` also names the engine it implements (`ENGINE`). Create writes that name into the
-database's metadata and an open that rejects a schema mismatch reports it. It is a trait item, not a
-new obligation, so it has no row in the map.
+database's metadata and an open rejects a schema or engine mismatch and reports both. It is a
+trait item, not a new obligation, so it has no row in the map.
 
 `DatabaseOwner` includes backend measurements taken through the caller's already-admitted neutral
 `SnapshotDiagnostics` capability, and bounded semantic maintenance. Its implementation must report

@@ -393,17 +393,30 @@ pub(crate) fn meta_u64(reader: &impl PointRead, key: &'static str) -> Result<u64
         let Some(bytes) = bytes else {
             return Ok(0);
         };
-        match Codec::U64.decode(bytes) {
-            Ok(DecodedValue::U64(value)) => Ok(value),
-            Ok(_) => Err(StorageError::Codec(
-                "u64 family decoded another logical kind".to_owned(),
-            )),
-            Err(CodecError::InvalidWidth { .. }) => {
-                Err(StorageError::Corrupt(format!("meta[{key}] not 8 bytes")))
-            }
-            Err(error) => Err(StorageError::Codec(format!("{error:?}"))),
-        }
+        decode_meta_u64(key, bytes)
     })
+}
+
+/// Like [`meta_u64`], but an absent key is `Ok(None)` so it stays distinct from a stored `0`; the
+/// open-time identity check needs to tell a missing schema version from a recorded zero.
+pub(crate) fn meta_u64_optional(
+    reader: &impl PointRead,
+    key: &'static str,
+) -> Result<Option<u64>, StorageError> {
+    meta_present(reader, key, |bytes| decode_meta_u64(key, bytes))
+}
+
+fn decode_meta_u64(key: &'static str, bytes: &[u8]) -> Result<u64, StorageError> {
+    match Codec::U64.decode(bytes) {
+        Ok(DecodedValue::U64(value)) => Ok(value),
+        Ok(_) => Err(StorageError::Codec(
+            "u64 family decoded another logical kind".to_owned(),
+        )),
+        Err(CodecError::InvalidWidth { .. }) => {
+            Err(StorageError::Corrupt(format!("meta[{key}] not 8 bytes")))
+        }
+        Err(error) => Err(StorageError::Codec(format!("{error:?}"))),
+    }
 }
 
 /// Unlike [`meta_u64`], a missing key is `Ok(None)` rather than defaulting to `0` -- callers (the

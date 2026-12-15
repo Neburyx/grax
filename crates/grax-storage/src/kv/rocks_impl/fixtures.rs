@@ -281,6 +281,11 @@ pub(super) fn raw_put(db: &NativeDb, family: CfId, key: &[u8], value: &[u8]) {
     db.put_cf(&handle, key, value).unwrap();
 }
 
+pub(super) fn raw_delete(db: &NativeDb, family: CfId, key: &[u8]) {
+    let handle = db.cf_handle(column_family_name(family)).unwrap();
+    db.delete_cf(&handle, key).unwrap();
+}
+
 pub(super) fn stored_commit_seq(db: &NativeDb) -> Option<u64> {
     raw_get(db, CfId::Meta, tables::M_COMMIT_SEQ.as_bytes())
         .map(|bytes| u64::from_be_bytes(bytes.try_into().unwrap()))

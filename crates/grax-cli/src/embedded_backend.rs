@@ -2063,4 +2063,42 @@ mod tests {
         );
         reopened.close().unwrap();
     }
+
+    /// A store whose recorded schema version is not this build's is rejected by both open
+    /// functions, hands back no database, and leaves the path free for the next attempt.
+    #[test]
+    fn schema_tampered_store_is_rejected_by_the_cli_open_paths_and_releases_the_path() {
+        fn assert_migration_required(error: &grax::Error) {
+            assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
+            assert!(
+                matches!(
+                    error,
+                    grax::Error::Storage(grax_storage::StorageError::MigrationRequired {
+                        found: 1,
+                        expected,
+                        ..
+                    }) if *expected == grax_storage::tables::SCHEMA_VERSION as u64
+                ),
+                "{error:?}"
+            );
+        }
+
+        let (authority, database, path) = storage_database("cli-rejected-open");
+        database.handle().tamper_schema_version_for_test(1).unwrap();
+        drop(database);
+
+        // Each open function, twice: a rejection leaves no handle and no lock behind, so the next
+        // attempt reports the same typed error and never a busy path.
+        for _ in 0..2 {
+            match open_database(&path) {
+                Ok(_) => panic!("open_database must be rejected"),
+                Err(error) => assert_migration_required(&error),
+            }
+            match open_prepared_database(&path) {
+                Ok(_) => panic!("open_prepared_database must be rejected"),
+                Err(error) => assert_migration_required(&error),
+            }
+        }
+        authority.checked_cleanup().unwrap();
+    }
 }

@@ -16,8 +16,8 @@ use crate::kv::identity::{
     CompatibilityMismatch, DetectedIdentity, IntendedIdentity, LayoutFinding, RecordedEngine,
 };
 use crate::kv::lifecycle::{
-    database_physical_bytes, DatabaseLifecycle, MaintenanceOutcome, MeasurementAvailability,
-    SelectedDatabaseLifecycle,
+    database_physical_bytes, DatabaseLifecycle, DatabaseTargetKind, MaintenanceOutcome,
+    MeasurementAvailability, SelectedDatabaseLifecycle,
 };
 use crate::kv::owner::{
     DatabaseOwner, InitializationSession, SelectedDatabaseOwner, SelectedInitializationSession,
@@ -810,27 +810,10 @@ impl Database {
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_open(admission.target())?;
         let owner = SelectedDatabaseOwner::open(admission.target(), memory.store_cache)?;
+        let target_kind = admission.target().kind();
         let uuid = {
             let snapshot = owner.begin_read()?;
-            let found = crate::read::meta_u64(&snapshot, M_SCHEMA_VERSION)?;
-            if found != SCHEMA_VERSION as u64 {
-                let engine = crate::read::meta_present(&snapshot, M_STORAGE_ENGINE, |bytes| {
-                    Ok(RecordedEngine::from_present(bytes))
-                })?
-                .unwrap_or(RecordedEngine::NotRecorded);
-                return Err(StorageError::migration_required(CompatibilityMismatch {
-                    intended: IntendedIdentity {
-                        engine: SelectedDatabaseLifecycle::ENGINE,
-                        schema: SCHEMA_VERSION as u64,
-                    },
-                    detected: DetectedIdentity {
-                        target_kind: admission.target().kind(),
-                        engine,
-                        schema: Some(found),
-                        layout: LayoutFinding::NotInspected,
-                    },
-                }));
-            }
+            validate_metadata_identity(&snapshot, target_kind)?;
             let uuid = DatabaseId(
                 crate::read::meta_u128(&snapshot, M_UUID)?
                     .ok_or(StorageError::Corrupt("missing uuid".into()))?,
@@ -2136,6 +2119,39 @@ fn initialize_fresh_database(
     }
     write_fresh_meta(&session, uuid)?;
     session.commit()
+}
+
+/// Check, on the snapshot an open already holds, that the stored schema version and engine name
+/// are the ones this build writes. This is the reading counterpart of [`write_fresh_meta`].
+///
+/// Both values are always read, so a rejection reports both facts. A missing schema is reported as
+/// `None` (and as `found: 0`); a stored schema that is not 8 bytes stays a corruption error. The
+/// function only reads, never opens another store, and repairs nothing.
+fn validate_metadata_identity(
+    reader: &impl PointRead,
+    target_kind: Option<DatabaseTargetKind>,
+) -> Result<(), StorageError> {
+    let schema = crate::read::meta_u64_optional(reader, M_SCHEMA_VERSION)?;
+    let engine = crate::read::meta_present(reader, M_STORAGE_ENGINE, |bytes| {
+        Ok(RecordedEngine::from_present(bytes))
+    })?
+    .unwrap_or(RecordedEngine::NotRecorded);
+    let intended = IntendedIdentity {
+        engine: SelectedDatabaseLifecycle::ENGINE,
+        schema: SCHEMA_VERSION as u64,
+    };
+    if schema == Some(intended.schema) && engine == RecordedEngine::Recorded(intended.engine) {
+        return Ok(());
+    }
+    Err(StorageError::migration_required(CompatibilityMismatch {
+        intended,
+        detected: DetectedIdentity {
+            target_kind,
+            engine,
+            schema,
+            layout: LayoutFinding::NotInspected,
+        },
+    }))
 }
 
 /// Write the fresh-database `meta` scalars (schema version, UUID, the selected engine's name, all
@@ -7558,5 +7574,272 @@ mod phase5_tests {
         );
         drop(view);
         owned.close().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod identity_validator_tests {
+    use super::*;
+    use crate::kv::identity::EngineIdentity;
+    use grax_core::ErrorCode;
+    use std::cell::RefCell;
+
+    impl ValueGuard for Vec<u8> {
+        fn as_bytes(&self) -> &[u8] {
+            self
+        }
+    }
+
+    /// A metadata reader holding only a schema value and an engine value, recording every read.
+    struct FakeMeta {
+        schema: Option<Vec<u8>>,
+        engine: Option<Vec<u8>>,
+        reads: RefCell<Vec<(CfId, String)>>,
+    }
+
+    impl FakeMeta {
+        fn new(schema: Option<&[u8]>, engine: Option<&[u8]>) -> Self {
+            Self {
+                schema: schema.map(<[u8]>::to_vec),
+                engine: engine.map(<[u8]>::to_vec),
+                reads: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn with_schema(schema: Option<u64>, engine: Option<&[u8]>) -> Self {
+            Self::new(
+                schema
+                    .map(|value| value.to_be_bytes())
+                    .as_ref()
+                    .map(|b| &b[..]),
+                engine,
+            )
+        }
+    }
+
+    impl PointRead for FakeMeta {
+        type Guard = Vec<u8>;
+
+        fn point_get(
+            &self,
+            family: CfId,
+            key: LogicalValue<'_>,
+        ) -> Result<Option<Self::Guard>, StorageError> {
+            let LogicalValue::Utf8(key) = key else {
+                panic!("the validator reads only text keys");
+            };
+            self.reads.borrow_mut().push((family, key.to_owned()));
+            Ok(match (family, key) {
+                (CfId::Meta, M_SCHEMA_VERSION) => self.schema.clone(),
+                (CfId::Meta, M_STORAGE_ENGINE) => self.engine.clone(),
+                _ => None,
+            })
+        }
+    }
+
+    fn selected() -> EngineIdentity {
+        SelectedDatabaseLifecycle::ENGINE
+    }
+
+    fn other() -> EngineIdentity {
+        match selected() {
+            EngineIdentity::Redb => EngineIdentity::RocksDb,
+            EngineIdentity::RocksDb => EngineIdentity::Redb,
+        }
+    }
+
+    fn current() -> u64 {
+        SCHEMA_VERSION as u64
+    }
+
+    fn mismatch_of(error: StorageError) -> (u64, u64, CompatibilityMismatch) {
+        assert_eq!(error.code(), ErrorCode::MigrationRequired);
+        match error {
+            StorageError::MigrationRequired {
+                found,
+                expected,
+                compatibility,
+            } => (found, expected, *compatibility),
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    fn expected_mismatch(
+        target_kind: Option<DatabaseTargetKind>,
+        engine: RecordedEngine,
+        schema: Option<u64>,
+    ) -> CompatibilityMismatch {
+        CompatibilityMismatch {
+            intended: IntendedIdentity {
+                engine: selected(),
+                schema: current(),
+            },
+            detected: DetectedIdentity {
+                target_kind,
+                engine,
+                schema,
+                layout: LayoutFinding::NotInspected,
+            },
+        }
+    }
+
+    #[test]
+    fn validator_accepts_the_selected_engine_at_the_current_schema() {
+        let meta = FakeMeta::with_schema(
+            Some(current()),
+            Some(selected().persisted_name().as_bytes()),
+        );
+        for kind in [
+            None,
+            Some(DatabaseTargetKind::File),
+            Some(DatabaseTargetKind::Directory),
+        ] {
+            validate_metadata_identity(&meta, kind).unwrap();
+        }
+    }
+
+    #[test]
+    fn validator_reads_only_the_schema_and_engine_keys() {
+        let wanted = vec![
+            (CfId::Meta, M_SCHEMA_VERSION.to_owned()),
+            (CfId::Meta, M_STORAGE_ENGINE.to_owned()),
+        ];
+
+        let meta = FakeMeta::with_schema(
+            Some(current()),
+            Some(selected().persisted_name().as_bytes()),
+        );
+        validate_metadata_identity(&meta, None).unwrap();
+        assert_eq!(*meta.reads.borrow(), wanted);
+
+        // A rejection reads both facts too, so it can report both.
+        let meta = FakeMeta::with_schema(Some(1), None);
+        validate_metadata_identity(&meta, None).unwrap_err();
+        assert_eq!(*meta.reads.borrow(), wanted);
+    }
+
+    #[test]
+    fn validator_rejects_every_schema_and_engine_class_with_both_identities() {
+        let name = selected().persisted_name().as_bytes();
+        let mut extra_byte = name.to_vec();
+        extra_byte.push(b'x');
+        let short = name[..name.len() - 1].to_vec();
+        let other_name = other().persisted_name().as_bytes();
+
+        let engines: [(Option<&[u8]>, RecordedEngine); 7] = [
+            (None, RecordedEngine::NotRecorded),
+            (Some(name), RecordedEngine::Recorded(selected())),
+            (Some(other_name), RecordedEngine::Recorded(other())),
+            (Some(&extra_byte), RecordedEngine::Unrecognised),
+            (Some(&short), RecordedEngine::Unrecognised),
+            (Some(b""), RecordedEngine::Unrecognised),
+            (Some(&[0xff]), RecordedEngine::Unrecognised),
+        ];
+        let kinds = [
+            None,
+            Some(DatabaseTargetKind::File),
+            Some(DatabaseTargetKind::Directory),
+        ];
+
+        let mut rejected = 0;
+        for schema in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+            for (stored, recorded) in &engines {
+                for kind in kinds {
+                    let meta = FakeMeta::with_schema(schema, *stored);
+                    let result = validate_metadata_identity(&meta, kind);
+                    let accepted = schema == Some(current())
+                        && *recorded == RecordedEngine::Recorded(selected());
+                    if accepted {
+                        result.unwrap();
+                        continue;
+                    }
+                    rejected += 1;
+                    let (found, expected, compatibility) = mismatch_of(result.unwrap_err());
+                    assert_eq!(found, schema.unwrap_or(0), "{schema:?} {stored:?}");
+                    assert_eq!(expected, current());
+                    assert_eq!(
+                        compatibility,
+                        expected_mismatch(kind, *recorded, schema),
+                        "{schema:?} {stored:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(rejected, (6 * 7 - 1) * 3);
+    }
+
+    #[test]
+    fn validator_reports_both_facts_when_schema_and_engine_are_wrong() {
+        let other_name = other().persisted_name().as_bytes();
+        let meta = FakeMeta::with_schema(Some(2), Some(other_name));
+        let (found, expected, compatibility) =
+            mismatch_of(validate_metadata_identity(&meta, None).unwrap_err());
+        assert_eq!((found, expected), (2, current()));
+        assert_eq!(
+            compatibility,
+            expected_mismatch(None, RecordedEngine::Recorded(other()), Some(2))
+        );
+
+        let meta = FakeMeta::with_schema(None, None);
+        let (found, _, compatibility) = mismatch_of(
+            validate_metadata_identity(&meta, Some(DatabaseTargetKind::File)).unwrap_err(),
+        );
+        assert_eq!(found, 0);
+        assert_eq!(
+            compatibility,
+            expected_mismatch(
+                Some(DatabaseTargetKind::File),
+                RecordedEngine::NotRecorded,
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn validator_treats_a_malformed_schema_as_corruption_not_migration() {
+        let other_name = other().persisted_name().as_bytes();
+        let meta = FakeMeta::new(Some(&[0; 7]), Some(other_name));
+        let error = validate_metadata_identity(&meta, None).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Corrupt(text) if text == "meta[schema_version] not 8 bytes"),
+            "{error:?}"
+        );
+        // The schema read fails first, so the engine value is never read.
+        assert_eq!(
+            *meta.reads.borrow(),
+            vec![(CfId::Meta, M_SCHEMA_VERSION.to_owned())]
+        );
+    }
+
+    #[test]
+    fn validator_source_names_no_engine_and_opens_nothing() {
+        let source = include_str!("db.rs");
+        let signature = concat!("fn validate_metadata", "_identity(");
+        assert_eq!(source.matches(signature).count(), 1);
+        let body = source
+            .split(signature)
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(body.contains("selecteddatabaselifecycle::engine"));
+        for forbidden in [
+            concat!("re", "db"),
+            concat!("rocks", "db"),
+            "open",
+            "create",
+            "path",
+            "owner",
+            "begin_",
+            "write",
+            "insert",
+            "put",
+            "remove",
+            "delete",
+        ] {
+            assert!(!body.contains(forbidden), "found {forbidden}");
+        }
     }
 }

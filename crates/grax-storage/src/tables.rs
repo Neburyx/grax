@@ -54,7 +54,8 @@ pub const M_MAX_DEGREE_BASELINE_EDGES: &str = "stat_max_degree_baseline_next_edg
 ///
 /// Version 3 keeps the version-2 layout and adds the `storage_engine` meta key, which records
 /// which storage engine created the database. A database of an older schema is not migrated:
-/// opening it returns `MigrationRequired`.
+/// opening it returns `MigrationRequired`. So does opening a database whose recorded engine is
+/// missing, is another engine's, or is not recognised, whatever its schema.
 pub const SCHEMA_VERSION: u32 = 3;
 
 // ---- key codecs (big-endian => byte order == numeric order) --------------------------------

@@ -96,6 +96,68 @@ pub struct CompatibilityMismatch {
     pub detected: DetectedIdentity,
 }
 
+/// Shared checks for tests that reject an open: the rejection is typed, leaves the target's
+/// logical state alone, and releases the admission lock so the same path can be tried again.
+#[cfg(test)]
+pub(crate) mod rejection_support {
+    use std::{fmt::Debug, path::Path};
+
+    use grax_core::DatabaseId;
+
+    use crate::{Database, StorageError};
+
+    fn open_rejection(path: &Path) -> StorageError {
+        match Database::open(path) {
+            Ok(_) => panic!("open must be rejected"),
+            Err(error) => error,
+        }
+    }
+
+    /// Assert that opening `path` is rejected, twice, with the same typed error, and that neither
+    /// attempt changes the target.
+    ///
+    /// `fingerprint` captures the closed target's logical state (never its bytes: an engine may
+    /// rewrite housekeeping data on every open). `assert_rejection` checks the error class the
+    /// caller expects; a lock-conflict error is refused here whatever it says, because a second
+    /// attempt that finds the path busy means the first rejection leaked its admission lock.
+    pub(crate) fn assert_rejected_open_is_inert<S: PartialEq + Debug>(
+        path: &Path,
+        fingerprint: impl Fn(&Path) -> S,
+        assert_rejection: impl Fn(&StorageError),
+    ) {
+        let before = fingerprint(path);
+
+        let first = open_rejection(path);
+        assert!(
+            !matches!(first, StorageError::DatabaseBusy { .. }),
+            "a rejected open reported a busy path: {first:?}"
+        );
+        assert_rejection(&first);
+        assert!(
+            fingerprint(path) == before,
+            "a rejected open changed the target"
+        );
+
+        let second = open_rejection(path);
+        assert!(
+            !matches!(second, StorageError::DatabaseBusy { .. }),
+            "the path was still locked after a rejected open: {second:?}"
+        );
+        assert_rejection(&second);
+        assert_eq!(second.code(), first.code());
+        assert!(
+            fingerprint(path) == before,
+            "a rejected open changed the target"
+        );
+    }
+
+    /// Assert that `path` now opens and carries the database id `expected`, then close it.
+    pub(crate) fn assert_reopens_with_id(path: &Path, expected: DatabaseId) {
+        let database = Database::open(path).expect("the restored store must open");
+        assert_eq!(database.database_id(), expected);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

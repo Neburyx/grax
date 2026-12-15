@@ -156,7 +156,9 @@ hang, never forcibly invalidate a retained Rust handle.
     written in the same commit that initialises the database). A database of an older schema is
     never opened interchangeably: `open` returns **`MigrationRequired`**, whose diagnostic names the
     engine and schema this build expects and the target kind, schema and recorded engine it found. A
-    build that expects an older schema likewise rejects a newer database. No automatic or in-place
+    build that expects an older schema likewise rejects a newer database. `open` also rejects, with
+    the same diagnostic, a database whose recorded engine is absent, is another engine's, or is not
+    recognised, even when its schema is the current one. No automatic or in-place
     migration ships in this change; the explicit offline migration command remains a P7
     deliverable. Until then, operators must retain a verified backup or export of an older database
     and build a fresh database through the supported ingest path.

@@ -189,6 +189,7 @@ impl RocksDatabaseOwner {
 mod tests {
     use crate::{
         kv::{
+            identity::rejection_support::{assert_rejected_open_is_inert, assert_reopens_with_id},
             identity::{
                 CompatibilityMismatch, DetectedIdentity, EngineIdentity, IntendedIdentity,
                 LayoutFinding, RecordedEngine,
@@ -203,7 +204,7 @@ mod tests {
 
     use super::super::{
         definitions::{family_names, is_complete_family_set, listed_families, open_native},
-        fixtures::{expect_err, fresh_owner, raw_rows, write_all_samples},
+        fixtures::{expect_err, fresh_owner, raw_delete, raw_put, raw_rows, write_all_samples},
         scratch::{fabricate_store, ScratchDir},
     };
     use super::*;
@@ -461,11 +462,31 @@ mod tests {
         let listed_before = listed_families(&path).unwrap();
 
         let error = expect_err(Database::open(&path).map(drop));
-        assert!(matches!(
-            error,
-            StorageError::MigrationRequired { found: 0, expected, .. }
-                if expected == SCHEMA_VERSION as u64
-        ));
+        match error {
+            StorageError::MigrationRequired {
+                found,
+                expected,
+                compatibility,
+            } => {
+                assert_eq!((found, expected), (0, SCHEMA_VERSION as u64));
+                assert_eq!(
+                    *compatibility,
+                    CompatibilityMismatch {
+                        intended: IntendedIdentity {
+                            engine: EngineIdentity::RocksDb,
+                            schema: SCHEMA_VERSION as u64,
+                        },
+                        detected: DetectedIdentity {
+                            target_kind: Some(DatabaseTargetKind::Directory),
+                            engine: RecordedEngine::NotRecorded,
+                            schema: None,
+                            layout: LayoutFinding::NotInspected,
+                        },
+                    }
+                );
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
 
         let mut listed_after = listed_families(&path).unwrap();
         let mut listed_before = listed_before;
@@ -475,6 +496,92 @@ mod tests {
 
         let native = open_native(&path).unwrap();
         assert!(raw_rows(&native, CfId::Meta).is_empty());
+    }
+
+    /// The identity-relevant state of a closed store: its listed families and every row of every
+    /// family. Never the tree's bytes, since the engine writes housekeeping files on every open.
+    type RocksFingerprint = (Vec<String>, Vec<Vec<(Vec<u8>, Vec<u8>)>>);
+
+    fn rocks_fingerprint(path: &std::path::Path) -> RocksFingerprint {
+        let mut listed = listed_families(path).unwrap();
+        listed.sort();
+        let native = open_native(path).unwrap();
+        let rows = CfId::ALL
+            .into_iter()
+            .map(|family| raw_rows(&native, family))
+            .collect();
+        (listed, rows)
+    }
+
+    #[test]
+    fn engine_key_classes_are_rejected_for_a_rocksdb_store() {
+        let classes: [(Option<&[u8]>, RecordedEngine); 4] = [
+            (None, RecordedEngine::NotRecorded),
+            (
+                Some(b"redb"),
+                RecordedEngine::Recorded(EngineIdentity::Redb),
+            ),
+            (Some(b"RocksDB"), RecordedEngine::Unrecognised),
+            (Some(&[0xff]), RecordedEngine::Unrecognised),
+        ];
+        for (stored, recorded) in classes {
+            let dir = ScratchDir::new();
+            let path = dir.store();
+            let created = Database::create(&path).unwrap();
+            let id = created.database_id();
+            drop(created);
+
+            let native = open_native(&path).unwrap();
+            match stored {
+                Some(value) => raw_put(
+                    &native,
+                    CfId::Meta,
+                    tables::M_STORAGE_ENGINE.as_bytes(),
+                    value,
+                ),
+                None => raw_delete(&native, CfId::Meta, tables::M_STORAGE_ENGINE.as_bytes()),
+            }
+            drop(native);
+
+            assert_rejected_open_is_inert(&path, rocks_fingerprint, |error| {
+                assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
+                match error {
+                    StorageError::MigrationRequired {
+                        found,
+                        expected,
+                        compatibility,
+                    } => {
+                        assert_eq!((*found, *expected), (3, SCHEMA_VERSION as u64));
+                        assert_eq!(
+                            **compatibility,
+                            CompatibilityMismatch {
+                                intended: IntendedIdentity {
+                                    engine: EngineIdentity::RocksDb,
+                                    schema: SCHEMA_VERSION as u64,
+                                },
+                                detected: DetectedIdentity {
+                                    target_kind: Some(DatabaseTargetKind::Directory),
+                                    engine: recorded,
+                                    schema: Some(SCHEMA_VERSION as u64),
+                                    layout: LayoutFinding::NotInspected,
+                                },
+                            }
+                        );
+                    }
+                    other => panic!("unexpected error {other:?}"),
+                }
+            });
+
+            let native = open_native(&path).unwrap();
+            raw_put(
+                &native,
+                CfId::Meta,
+                tables::M_STORAGE_ENGINE.as_bytes(),
+                b"rocksdb",
+            );
+            drop(native);
+            assert_reopens_with_id(&path, id);
+        }
     }
 
     #[test]

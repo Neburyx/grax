@@ -2834,15 +2834,17 @@ fn io(error: impl std::fmt::Display) -> StorageError {
 mod tests {
     use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-    use grax_core::{LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
+    use grax_core::{DatabaseId, LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
-    use redb::{ReadableDatabase, TableHandle};
+    use redb::{MultimapTableHandle, ReadableDatabase, TableHandle};
 
     use crate::{
-        record::NodeRecord, CompatibilityMismatch, Database, DetectedIdentity, IntendedIdentity,
-        LayoutFinding, RecordedEngine, SnapshotRead,
+        kv::identity::rejection_support::{assert_rejected_open_is_inert, assert_reopens_with_id},
+        record::NodeRecord,
+        CompatibilityMismatch, Database, DetectedIdentity, IntendedIdentity, LayoutFinding,
+        RecordedEngine, SnapshotRead,
     };
 
     use super::*;
@@ -2994,6 +2996,12 @@ mod tests {
         None,
         MissingIndexJobs,
         WrongNodesValue,
+        /// The schema version is 2, with the engine recorded.
+        SchemaTwo,
+        /// The engine key is absent.
+        MissingEngine,
+        /// The engine key names the other engine.
+        WrongEngine,
     }
 
     fn node_record() -> NodeRecord {
@@ -3009,15 +3017,29 @@ mod tests {
 
         {
             let mut table = w.open_table(definitions::META).unwrap();
+            let schema = match drift {
+                FixtureDrift::SchemaTwo => 2,
+                _ => tables::SCHEMA_VERSION as u64,
+            };
             table
-                .insert(
-                    tables::M_SCHEMA_VERSION,
-                    &(tables::SCHEMA_VERSION as u64).to_be_bytes()[..],
-                )
+                .insert(tables::M_SCHEMA_VERSION, &schema.to_be_bytes()[..])
                 .unwrap();
             table
                 .insert(tables::M_UUID, &0x0102_u128.to_be_bytes()[..])
                 .unwrap();
+            match drift {
+                FixtureDrift::MissingEngine => {}
+                FixtureDrift::WrongEngine => {
+                    table
+                        .insert(tables::M_STORAGE_ENGINE, &b"rocksdb"[..])
+                        .unwrap();
+                }
+                _ => {
+                    table
+                        .insert(tables::M_STORAGE_ENGINE, &b"redb"[..])
+                        .unwrap();
+                }
+            }
             table.insert("blob", &b"meta"[..]).unwrap();
         }
         match drift {
@@ -3025,7 +3047,11 @@ mod tests {
                 let wrong = redb::TableDefinition::<u64, u64>::new("nodes");
                 w.open_table(wrong).unwrap();
             }
-            FixtureDrift::None | FixtureDrift::MissingIndexJobs => {
+            FixtureDrift::None
+            | FixtureDrift::MissingIndexJobs
+            | FixtureDrift::SchemaTwo
+            | FixtureDrift::MissingEngine
+            | FixtureDrift::WrongEngine => {
                 let mut table = w.open_table(definitions::NODES).unwrap();
                 let record = crate::record::encode(&node_record()).unwrap();
                 table.insert(7, &record[..]).unwrap();
@@ -7436,5 +7462,303 @@ mod tests {
         drop(read);
         drop(raw);
         authority.checked_cleanup().unwrap();
+    }
+
+    /// The identity-relevant state of a closed redb file: its table names (ordinary and multimap)
+    /// and every `meta` row, or `None` when there is no `meta` table. Never the file's bytes, which
+    /// redb rewrites on every close.
+    type RedbFingerprint = (Vec<String>, Vec<String>, Option<Vec<(String, Vec<u8>)>>);
+
+    fn redb_fingerprint(path: &Path) -> RedbFingerprint {
+        let raw = redb::Database::open(path).unwrap();
+        let read = raw.begin_read().unwrap();
+        let mut tables: Vec<String> = read
+            .list_tables()
+            .unwrap()
+            .map(|handle| handle.name().to_owned())
+            .collect();
+        tables.sort();
+        let mut multimaps: Vec<String> = read
+            .list_multimap_tables()
+            .unwrap()
+            .map(|handle| handle.name().to_owned())
+            .collect();
+        multimaps.sort();
+        let meta = match read.open_table(definitions::META) {
+            Ok(meta) => Some(
+                meta.iter()
+                    .unwrap()
+                    .map(|entry| {
+                        let (key, value) = entry.unwrap();
+                        (key.value().to_owned(), value.value().to_vec())
+                    })
+                    .collect(),
+            ),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(other) => panic!("unexpected meta table error {other:?}"),
+        };
+        (tables, multimaps, meta)
+    }
+
+    /// Assert a rejection that names this build's intended identity and the given observations.
+    fn assert_identity_rejection(
+        error: &StorageError,
+        found: u64,
+        engine: RecordedEngine,
+        schema: Option<u64>,
+    ) {
+        assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
+        match error {
+            StorageError::MigrationRequired {
+                found: reported_found,
+                expected,
+                compatibility,
+            } => {
+                assert_eq!((*reported_found, *expected), (found, 3));
+                assert_eq!(
+                    **compatibility,
+                    CompatibilityMismatch {
+                        intended: IntendedIdentity {
+                            engine: EngineIdentity::Redb,
+                            schema: 3,
+                        },
+                        detected: DetectedIdentity {
+                            target_kind: Some(DatabaseTargetKind::File),
+                            engine,
+                            schema,
+                            layout: LayoutFinding::NotInspected,
+                        },
+                    }
+                );
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    fn fixture_path(
+        tag: &str,
+        drift: FixtureDrift,
+    ) -> (TemporaryCleanupAuthority, std::path::PathBuf) {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        let path = authority.path().unwrap();
+        create_exact_fixture(&path, drift);
+        (authority, path)
+    }
+
+    #[test]
+    fn engine_key_absent_is_rejected_with_not_recorded() {
+        let (authority, path) = fixture_path("identity-no-engine", FixtureDrift::MissingEngine);
+        assert_identity_rejection(&open_error(&path), 3, RecordedEngine::NotRecorded, Some(3));
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn other_engine_recorded_is_rejected() {
+        let (authority, path) = fixture_path("identity-other-engine", FixtureDrift::WrongEngine);
+        assert_identity_rejection(
+            &open_error(&path),
+            3,
+            RecordedEngine::Recorded(EngineIdentity::RocksDb),
+            Some(3),
+        );
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn unrecognised_engine_values_are_rejected_at_the_current_schema() {
+        let (authority, path) = fixture_path("identity-unrecognised", FixtureDrift::None);
+        for value in [
+            &b"RocksDB"[..],
+            &b"redb "[..],
+            &b"redbx"[..],
+            &b""[..],
+            &[0xff, 0x00][..],
+        ] {
+            set_raw_meta(&path, tables::M_STORAGE_ENGINE, Some(value));
+            assert_identity_rejection(&open_error(&path), 3, RecordedEngine::Unrecognised, Some(3));
+        }
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn absent_schema_value_is_rejected_with_found_zero_and_no_detected_schema() {
+        let (authority, path) = fixture_path("identity-no-schema", FixtureDrift::None);
+        set_raw_meta(&path, tables::M_SCHEMA_VERSION, None);
+        assert_identity_rejection(
+            &open_error(&path),
+            0,
+            RecordedEngine::Recorded(EngineIdentity::Redb),
+            None,
+        );
+
+        // A stored zero is a schema, not an absent one.
+        set_raw_meta(&path, tables::M_SCHEMA_VERSION, Some(&0u64.to_be_bytes()));
+        assert_identity_rejection(
+            &open_error(&path),
+            0,
+            RecordedEngine::Recorded(EngineIdentity::Redb),
+            Some(0),
+        );
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn schema_two_with_the_selected_engine_is_rejected_with_the_typed_diagnostic() {
+        let (authority, path) = fixture_path("identity-schema-two", FixtureDrift::SchemaTwo);
+        assert_identity_rejection(
+            &open_error(&path),
+            2,
+            RecordedEngine::Recorded(EngineIdentity::Redb),
+            Some(2),
+        );
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn schema_and_engine_both_wrong_report_both() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("both-wrong").unwrap());
+        let path = authority.path().unwrap();
+        drop(Database::create(&path).unwrap());
+
+        set_raw_meta(&path, tables::M_SCHEMA_VERSION, None);
+        set_raw_meta(&path, tables::M_STORAGE_ENGINE, Some(b"rocksdb"));
+        assert_identity_rejection(
+            &open_error(&path),
+            0,
+            RecordedEngine::Recorded(EngineIdentity::RocksDb),
+            None,
+        );
+
+        set_raw_meta(&path, tables::M_SCHEMA_VERSION, Some(&4u64.to_be_bytes()));
+        set_raw_meta(&path, tables::M_STORAGE_ENGINE, None);
+        assert_identity_rejection(&open_error(&path), 4, RecordedEngine::NotRecorded, Some(4));
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn malformed_schema_width_stays_corrupt() {
+        let (authority, path) = fixture_path("identity-bad-width", FixtureDrift::WrongEngine);
+        set_raw_meta(&path, tables::M_SCHEMA_VERSION, Some(&[0; 7]));
+        let error = open_error(&path);
+        assert!(
+            matches!(&error, StorageError::Corrupt(text) if text == "meta[schema_version] not 8 bytes"),
+            "{error:?}"
+        );
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn missing_uuid_is_corrupt_only_after_identity_passes() {
+        let (authority, path) = fixture_path("identity-no-uuid", FixtureDrift::None);
+        set_raw_meta(&path, tables::M_UUID, None);
+        let error = open_error(&path);
+        assert!(
+            matches!(&error, StorageError::Corrupt(text) if text == "missing uuid"),
+            "{error:?}"
+        );
+
+        // With the identity wrong as well, the identity rejection wins.
+        set_raw_meta(&path, tables::M_STORAGE_ENGINE, Some(b"rocksdb"));
+        assert_identity_rejection(
+            &open_error(&path),
+            3,
+            RecordedEngine::Recorded(EngineIdentity::RocksDb),
+            Some(3),
+        );
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn rejected_identity_opens_are_inert_and_retryable() {
+        struct Case {
+            tag: &'static str,
+            drift: FixtureDrift,
+            found: u64,
+            engine: RecordedEngine,
+            schema: Option<u64>,
+            restore: fn(&Path),
+        }
+
+        let cases = [
+            Case {
+                tag: "inert-no-engine",
+                drift: FixtureDrift::MissingEngine,
+                found: 3,
+                engine: RecordedEngine::NotRecorded,
+                schema: Some(3),
+                restore: |path| set_raw_meta(path, tables::M_STORAGE_ENGINE, Some(b"redb")),
+            },
+            Case {
+                tag: "inert-other-engine",
+                drift: FixtureDrift::WrongEngine,
+                found: 3,
+                engine: RecordedEngine::Recorded(EngineIdentity::RocksDb),
+                schema: Some(3),
+                restore: |path| set_raw_meta(path, tables::M_STORAGE_ENGINE, Some(b"redb")),
+            },
+            Case {
+                tag: "inert-schema-two",
+                drift: FixtureDrift::SchemaTwo,
+                found: 2,
+                engine: RecordedEngine::Recorded(EngineIdentity::Redb),
+                schema: Some(2),
+                restore: |path| {
+                    set_raw_meta(
+                        path,
+                        tables::M_SCHEMA_VERSION,
+                        Some(&(tables::SCHEMA_VERSION as u64).to_be_bytes()),
+                    )
+                },
+            },
+        ];
+        for case in cases {
+            let (authority, path) = fixture_path(case.tag, case.drift);
+            assert_rejected_open_is_inert(&path, redb_fingerprint, |error| {
+                assert_identity_rejection(error, case.found, case.engine, case.schema)
+            });
+            (case.restore)(&path);
+            assert_reopens_with_id(&path, DatabaseId(0x0102));
+            authority.checked_cleanup().unwrap();
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a rejected open changed the target")]
+    fn rejection_helper_fails_when_the_fingerprint_changes() {
+        let (_authority, path) = fixture_path("helper-changes", FixtureDrift::MissingEngine);
+        let calls = std::cell::Cell::new(0u32);
+        assert_rejected_open_is_inert(
+            &path,
+            |_| {
+                calls.set(calls.get() + 1);
+                calls.get()
+            },
+            |_| {},
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a rejected open changed the target")]
+    fn rejection_helper_fails_when_the_second_attempt_changes_the_target() {
+        let (_authority, path) = fixture_path("helper-second", FixtureDrift::MissingEngine);
+        let calls = std::cell::Cell::new(0u32);
+        // The state is the same before and after the first attempt and differs after the second.
+        assert_rejected_open_is_inert(
+            &path,
+            |_| {
+                calls.set(calls.get() + 1);
+                u32::from(calls.get() > 2)
+            },
+            |_| {},
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "open must be rejected")]
+    fn rejection_helper_fails_when_the_open_succeeds() {
+        let (_authority, path) = fixture_path("helper-succeeds", FixtureDrift::None);
+        assert_rejected_open_is_inert(&path, |_| (), |_| {});
     }
 }

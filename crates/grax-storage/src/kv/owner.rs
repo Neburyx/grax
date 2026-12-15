@@ -16,6 +16,7 @@ use super::traversal::SnapshotDiagnostics;
 use super::write::SelectedWriteSession;
 use crate::StorageError;
 
+#[cfg(feature = "backend-redb")]
 pub(crate) type SelectedSnapshot<R> = super::redb::RedbSnapshot<R>;
 
 /// One Immediate raw write transaction used only to bring a freshly created database into its
@@ -39,6 +40,7 @@ pub(crate) trait InitializationSession {
     fn commit(self) -> Result<(), StorageError>;
 }
 
+#[cfg(feature = "backend-redb")]
 pub(crate) type SelectedInitializationSession = super::redb::RedbInitializationSession;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,4 +70,5 @@ pub(crate) trait DatabaseOwner: Sized {
     ) -> Result<BackendMeasurements, StorageError>;
 }
 
+#[cfg(feature = "backend-redb")]
 pub(crate) type SelectedDatabaseOwner = super::redb::RedbDatabaseOwner;

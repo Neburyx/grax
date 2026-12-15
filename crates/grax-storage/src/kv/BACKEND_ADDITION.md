@@ -11,7 +11,8 @@ concrete type realizes each obligation below) is limited to the `Selected*` type
 `kv/lifecycle.rs`/`kv/owner.rs`/`kv/write.rs`/`kv/batch.rs`/`kv/mod.rs`, plus adding the new
 implementation module and its dependency. There is no runtime multi-backend dispatch anywhere in
 this crate -- exactly one backend is compiled in and selected at a time, by these fixed type
-aliases.
+aliases. They and `mod redb` sit behind the `backend-redb` feature, which is a default; a build with
+no backend selected fails to compile (`xtask feature-policy` checks that it does).
 
 `DatabaseLifecycle` includes the selected physical-byte observation. Its implementation must accept
 both neutral file and directory targets even when the selected backend's create/open admission is

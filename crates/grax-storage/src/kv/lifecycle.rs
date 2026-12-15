@@ -254,6 +254,7 @@ pub(crate) trait DatabaseLifecycle {
     fn physical_bytes(target: &DatabaseTarget) -> Result<u64, StorageError>;
 }
 
+#[cfg(feature = "backend-redb")]
 pub(crate) type SelectedDatabaseLifecycle = super::redb::RedbDatabaseLifecycle;
 
 pub struct OwnedDirectoryTarget {

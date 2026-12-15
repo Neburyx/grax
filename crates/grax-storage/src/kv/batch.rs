@@ -5,6 +5,7 @@ use crate::StorageError;
 use super::{codec::LogicalValue, family::CfId, point::PointRead, traversal::BorrowingTraversal};
 
 /// Compile-time-selected borrowing mutation batch.
+#[cfg(feature = "backend-redb")]
 pub(crate) type SelectedMutationBatch<'session> = super::redb::RedbMutationBatch<'session>;
 
 /// Point reads and mutations over table handles borrowed from one live write session.

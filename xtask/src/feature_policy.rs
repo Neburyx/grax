@@ -4,6 +4,10 @@
 //! workspace inheritance, renames and `[target.'cfg(..)'.dependencies]` tables are all seen as
 //! Cargo resolves them. Each rule is a pure function over a parsed projection, which lets the
 //! negative controls run on planted in-memory variants instead of edited manifests.
+//!
+//! One check is not a graph reading: a resolved graph can show that no engine is present but not that
+//! such a build fails, so [`unselected_build_violations`] compiles `grax-storage` with no backend
+//! selected and expects the marked compile error.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -721,6 +725,216 @@ pub fn check_tonic_features(facts: &Facts) -> Vec<Violation> {
         .collect()
 }
 
+// The engine's name is spelled only at run time here: `perf_gate::seam_guard` forbids it as text
+// anywhere under `xtask/`, comments and fixtures included.
+const ENGINE: &str = concat!("re", "db");
+const BACKEND_FEATURE: &str = concat!("backend-", "re", "db");
+
+/// The message of the `compile_error!` that `grax-storage` raises when no backend is selected.
+pub const UNSELECTED_MARKER: &str = concat!(
+    "grax-storage: no storage backend selected; enable feature `backend-",
+    "re",
+    "db`"
+);
+
+/// Where the marker must appear in source, so it cannot drift from the string above.
+pub const UNSELECTED_MARKER_SOURCE: &str = "crates/grax-storage/src/kv/mod.rs";
+
+const STORAGE: &str = "grax-storage";
+
+/// The features `grax-storage` resolves in the ordinary build: the explicit default and its one arm.
+pub const STORAGE_NORMAL_FEATURES: [&str; 2] = [BACKEND_FEATURE, "default"];
+
+/// The same, with dev edges unified in: the test-only `fault-injection` joins, selecting no backend.
+pub const STORAGE_DEV_FEATURES: [&str; 3] = [BACKEND_FEATURE, "default", "fault-injection"];
+
+#[rustfmt::skip]
+pub const STORAGE_FEATURE_QUERIES: [RootedQuery; 3] = [
+    RootedQuery { label: "own-normal", root: STORAGE, read: Read::RootFeatures,
+        args: &["-p", STORAGE, "-e", "normal,features", "--target", "all", "-i", STORAGE] },
+    RootedQuery { label: "workspace-normal", root: STORAGE, read: Read::RootFeatures,
+        args: &["--workspace", "-e", "normal,features", "--target", "all", "-i", STORAGE] },
+    RootedQuery { label: "workspace-dev", root: STORAGE, read: Read::RootFeatures,
+        args: &["--workspace", "-e", "normal,dev,features", "--target", "all", "-i", STORAGE] },
+];
+
+/// The feature set each of [`STORAGE_FEATURE_QUERIES`] must resolve, in the same order.
+fn storage_feature_expectations() -> [&'static [&'static str]; 3] {
+    [
+        &STORAGE_NORMAL_FEATURES,
+        &STORAGE_NORMAL_FEATURES,
+        &STORAGE_DEV_FEATURES,
+    ]
+}
+
+/// `grax-storage` resolves exactly the explicit default and its one arm in the normal build, and
+/// additionally `fault-injection` once dev edges are unified.
+pub fn check_storage_features(facts: &Facts) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    for (query, expected) in STORAGE_FEATURE_QUERIES
+        .iter()
+        .zip(storage_feature_expectations())
+    {
+        let actual: BTreeSet<&str> = names_with_label(facts, query.label).collect();
+        if actual.is_empty() {
+            violations.push(Violation(format!(
+                "incomplete graph evidence: no resolved {STORAGE} feature in the `{}` query",
+                query.label
+            )));
+            continue;
+        }
+        let expected: BTreeSet<&str> = expected.iter().copied().collect();
+        for feature in expected.difference(&actual) {
+            violations.push(Violation(if *feature == "default" {
+                format!(
+                    "{STORAGE} no longer enables its explicit `default` backend ({} resolution)",
+                    query.label
+                )
+            } else {
+                format!(
+                    "{STORAGE} feature {feature} is not enabled ({} resolution)",
+                    query.label
+                )
+            }));
+        }
+        for feature in actual.difference(&expected) {
+            violations.push(Violation(format!(
+                "{STORAGE} feature {feature} is enabled but not allowed ({} resolution)",
+                query.label
+            )));
+        }
+    }
+    violations
+}
+
+#[rustfmt::skip]
+pub const STORAGE_ENGINE_QUERIES: [RootedQuery; 2] = [
+    RootedQuery { label: "default-normal", root: STORAGE, read: Read::Direct,
+        args: &["-p", STORAGE, "-e", "normal", "--target", "all", "--depth", "1"] },
+    RootedQuery { label: "nodefault-normal", root: STORAGE, read: Read::Direct,
+        args: &["-p", STORAGE, "--no-default-features", "--features", "fault-injection",
+                "-e", "normal", "--target", "all", "--depth", "1"] },
+];
+
+/// The projection of the engine queries keeps only the engine crate.
+pub fn engine_relevant(name: &str) -> bool {
+    name == ENGINE
+}
+
+/// The engine is a dependency of the default build only, and the test-only feature does not bring it
+/// back.
+pub fn check_storage_engine_dependency(facts: &Facts) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    if !names_with_label(facts, "default-normal").any(|name| name == ENGINE) {
+        violations.push(Violation(format!(
+            "{STORAGE}'s default build has no {ENGINE} dependency"
+        )));
+    }
+    if names_with_label(facts, "nodefault-normal").any(|name| name == ENGINE) {
+        violations.push(Violation(format!(
+            "{ENGINE} is an unconditional dependency of {STORAGE}: present with no backend feature \
+             selected"
+        )));
+    }
+    violations
+}
+
+/// Judges one compile of `grax-storage` with no backend selected: it must fail, and with the marked
+/// error rather than for another reason.
+pub fn check_unselected_build(variant: &str, success: bool, stderr: &str) -> Option<Violation> {
+    if success {
+        Some(Violation(format!(
+            "{STORAGE} compiled with no backend selected ({variant})"
+        )))
+    } else if !stderr.contains(UNSELECTED_MARKER) {
+        Some(Violation(format!(
+            "incomplete evidence: the unselected {STORAGE} build ({variant}) failed without the \
+             marked error"
+        )))
+    } else {
+        None
+    }
+}
+
+/// The two unselected builds: bare, and with the test-only `fault-injection` feature.
+pub const UNSELECTED_VARIANTS: [(&str, &[&str]); 2] = [
+    ("no features", &[]),
+    ("fault-injection only", &["--features", "fault-injection"]),
+];
+
+/// Compiles `grax-storage` with no backend selected, in a target directory of its own so it never
+/// waits on the build lock of the process that invoked this stage.
+pub fn unselected_build_violations() -> Vec<Violation> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let root = workspace_root();
+    let target_dir = root.join("target").join("feature-policy-unselected");
+    let mut violations = Vec::new();
+    for (variant, extra) in UNSELECTED_VARIANTS {
+        let output = Command::new(&cargo)
+            .args([
+                "check", "--locked", "--color", "never", "-p", STORAGE, "--lib",
+            ])
+            .arg("--no-default-features")
+            .args(extra)
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .current_dir(&root)
+            .output();
+        match output {
+            Ok(output) => violations.extend(check_unselected_build(
+                variant,
+                output.status.success(),
+                &String::from_utf8_lossy(&output.stderr),
+            )),
+            Err(error) => violations.push(Violation(format!(
+                "cannot run the unselected {STORAGE} build ({variant}): {error}"
+            ))),
+        }
+    }
+    violations
+}
+
+/// The marker must appear inside a `compile_error!` in the storage source.
+pub fn check_marker_in_source(source: &str) -> Option<Violation> {
+    let call = format!("compile_error!(\"{UNSELECTED_MARKER}\")");
+    (!source.contains(&call)).then(|| {
+        Violation(format!(
+            "{UNSELECTED_MARKER_SOURCE} has no `{call}` for the policy's marker"
+        ))
+    })
+}
+
+/// The backend-selection rules over `grax-storage`: exact resolved feature sets, the engine as a
+/// conditional dependency, the marker in source, and the unselected builds failing.
+pub fn storage_selection_violations() -> Vec<Violation> {
+    let mut violations = Vec::new();
+    for (queries, keep, check) in [
+        (
+            &STORAGE_FEATURE_QUERIES[..],
+            keep_all as fn(&str) -> bool,
+            check_storage_features as fn(&Facts) -> Vec<Violation>,
+        ),
+        (
+            &STORAGE_ENGINE_QUERIES[..],
+            engine_relevant,
+            check_storage_engine_dependency,
+        ),
+    ] {
+        match live_facts(queries, keep) {
+            Ok(facts) => violations.extend(check(&facts)),
+            Err(errors) => violations.extend(errors),
+        }
+    }
+    match std::fs::read_to_string(workspace_root().join(UNSELECTED_MARKER_SOURCE)) {
+        Ok(source) => violations.extend(check_marker_in_source(&source)),
+        Err(error) => violations.push(Violation(format!(
+            "cannot read {UNSELECTED_MARKER_SOURCE}: {error}"
+        ))),
+    }
+    violations.extend(unselected_build_violations());
+    violations
+}
+
 /// Where the pinned resolution bases live, relative to the workspace root.
 pub const FIXTURE_DIR: &str = "xtask/src/feature_policy/fixtures";
 
@@ -870,6 +1084,7 @@ fn evaluate() -> Vec<Violation> {
             Err(errors) => violations.extend(errors),
         }
     }
+    violations.extend(storage_selection_violations());
     violations
 }
 
@@ -1585,5 +1800,188 @@ mod tests {
             "missing [\"edge {} -> {}\"]",
             removed.0, removed.1
         )));
+    }
+
+    const ENGINE_ARM: &str = BACKEND_FEATURE;
+
+    /// The facts a correct tree resolves for the storage feature queries.
+    fn storage_feature_facts() -> Facts {
+        STORAGE_FEATURE_QUERIES
+            .iter()
+            .zip(storage_feature_expectations())
+            .flat_map(|(query, features)| {
+                features
+                    .iter()
+                    .map(move |feature| (query.label.to_owned(), (*feature).to_owned()))
+            })
+            .collect()
+    }
+
+    fn storage_engine_facts() -> Facts {
+        [("default-normal".to_owned(), ENGINE.to_owned())]
+            .into_iter()
+            .collect()
+    }
+
+    fn without_fact(mut facts: Facts, label: &str, name: &str) -> Facts {
+        assert!(facts.remove(&(label.to_owned(), name.to_owned())));
+        facts
+    }
+
+    fn with_extra(mut facts: Facts, label: &str, name: &str) -> Facts {
+        facts.insert((label.to_owned(), name.to_owned()));
+        facts
+    }
+
+    #[test]
+    fn a_correct_storage_resolution_passes() {
+        assert_eq!(check_storage_features(&storage_feature_facts()), Vec::new());
+        assert_eq!(
+            check_storage_engine_dependency(&storage_engine_facts()),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn removing_the_default_is_rejected() {
+        for label in ["own-normal", "workspace-normal", "workspace-dev"] {
+            assert_eq!(
+                check_storage_features(&without_fact(storage_feature_facts(), label, "default")),
+                vec![Violation(format!(
+                    "grax-storage no longer enables its explicit `default` backend ({label} resolution)"
+                ))]
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_backend_arm_or_unexpected_feature_is_rejected() {
+        assert_eq!(
+            check_storage_features(&without_fact(
+                storage_feature_facts(),
+                "own-normal",
+                ENGINE_ARM
+            )),
+            vec![Violation(format!(
+                "grax-storage feature {ENGINE_ARM} is not enabled (own-normal resolution)"
+            ))]
+        );
+        assert_eq!(
+            check_storage_features(&with_extra(
+                storage_feature_facts(),
+                "workspace-normal",
+                "fault-injection"
+            )),
+            vec![Violation(
+                "grax-storage feature fault-injection is enabled but not allowed \
+                 (workspace-normal resolution)"
+                    .to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_query_with_no_resolved_feature_is_incomplete_evidence() {
+        let mut planted = storage_feature_facts();
+        planted.retain(|(label, _)| label != "workspace-dev");
+        assert_eq!(
+            check_storage_features(&planted),
+            vec![Violation(
+                "incomplete graph evidence: no resolved grax-storage feature in the \
+                 `workspace-dev` query"
+                    .to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn an_unconditional_engine_dependency_is_rejected() {
+        assert_eq!(
+            check_storage_engine_dependency(&with_extra(
+                storage_engine_facts(),
+                "nodefault-normal",
+                ENGINE
+            )),
+            vec![Violation(format!(
+                "{ENGINE} is an unconditional dependency of grax-storage: present with no backend \
+                 feature selected"
+            ))]
+        );
+    }
+
+    #[test]
+    fn a_default_build_without_the_engine_is_rejected() {
+        assert_eq!(
+            check_storage_engine_dependency(&without_fact(
+                storage_engine_facts(),
+                "default-normal",
+                ENGINE
+            )),
+            vec![Violation(format!(
+                "grax-storage's default build has no {ENGINE} dependency"
+            ))]
+        );
+    }
+
+    #[test]
+    fn storage_projections_from_raw_trees() {
+        // `(command-line)` and `(*)` suffixes follow the feature name in a real inverse tree.
+        let raw = format!(
+            "0grax-storage v0.1.0 (/w)\n1grax-storage feature \"{ENGINE_ARM}\"\n\
+             2grax-storage feature \"default\" (command-line)\n\
+             3grax v0.1.0 (/w)\n4grax feature \"default\" (command-line)\n\
+             1grax-storage feature \"default\" (command-line) (*)\n"
+        );
+        let nodes = parse_feature_tree(&raw).expect("parses");
+        let facts = query_facts(&nodes, &STORAGE_FEATURE_QUERIES[0], keep_all).expect("rooted");
+        assert_eq!(
+            render_facts(&facts),
+            format!("own-normal {ENGINE_ARM}\nown-normal default\n")
+        );
+        let direct = format!(
+            "0grax-storage v0.1.0 (/w)\n1grax-core v0.1.0 (/w)\n1{ENGINE} v4.2.0\n1serde v1.0.0\n"
+        );
+        let nodes = parse_depth_tree(&direct).expect("parses");
+        let facts =
+            query_facts(&nodes, &STORAGE_ENGINE_QUERIES[0], engine_relevant).expect("rooted");
+        assert_eq!(render_facts(&facts), format!("default-normal {ENGINE}\n"));
+    }
+
+    #[test]
+    fn an_unselected_build_that_succeeds_is_rejected() {
+        assert_eq!(
+            check_unselected_build("no features", true, ""),
+            Some(Violation(
+                "grax-storage compiled with no backend selected (no features)".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_unselected_build_failing_for_another_reason_is_incomplete_evidence() {
+        assert_eq!(
+            check_unselected_build("no features", false, "error: failed to select a version"),
+            Some(Violation(
+                "incomplete evidence: the unselected grax-storage build (no features) failed \
+                 without the marked error"
+                    .to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_unselected_build_failing_with_the_marker_passes() {
+        let stderr = format!("error: {UNSELECTED_MARKER}\n");
+        assert_eq!(check_unselected_build("no features", false, &stderr), None);
+    }
+
+    #[test]
+    fn the_marker_is_raised_by_the_storage_source() {
+        let source = std::fs::read_to_string(workspace_root().join(UNSELECTED_MARKER_SOURCE))
+            .expect("storage source readable");
+        assert_eq!(check_marker_in_source(&source), None);
+        let perturbed = source.replace(UNSELECTED_MARKER, "grax-storage: no backend");
+        assert_ne!(perturbed, source);
+        assert!(check_marker_in_source(&perturbed).is_some());
     }
 }

@@ -13,11 +13,15 @@ description = "Grax storage seams: Catalog/Storage traits, ReadView, WriteGate."
 # non-default feature is the real gate; grax-storage's own `[dev-dependencies]` self-reference below
 # turns it on for this crate's own integration tests under any `--workspace` build.
 fault-injection = []
+# The storage engine is an explicit default. Opting out of defaults selects nothing and fails to
+# compile; `fault-injection` is a test capability and selects no backend.
+default = ["backend-redb"]
+backend-redb = ["dep:redb"]
 
 [dependencies]
 grax-core.workspace = true
 thiserror.workspace = true
-redb.workspace = true
+redb = { workspace = true, optional = true }
 postcard.workspace = true
 serde.workspace = true
 getrandom.workspace = true

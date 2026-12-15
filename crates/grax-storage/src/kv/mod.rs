@@ -10,11 +10,18 @@ pub(crate) mod fault;
 pub(crate) mod lifecycle;
 pub(crate) mod owner;
 pub(crate) mod point;
+#[cfg(feature = "backend-redb")]
 pub(crate) mod redb;
 pub(crate) mod traversal;
 pub(crate) mod write;
 
+#[cfg(not(feature = "backend-redb"))]
+compile_error!("grax-storage: no storage backend selected; enable feature `backend-redb`");
+
+#[cfg(feature = "backend-redb")]
 pub(crate) type SelectedLocalRead<'txn> = redb::RedbLocalRead<'txn>;
+#[cfg(feature = "backend-redb")]
 pub(crate) type SelectedLocalTraversal<'txn> = redb::RedbLocalTraversal<'txn>;
+#[cfg(feature = "backend-redb")]
 pub(crate) type SelectedOwnedTraversal =
     redb::RedbTraversal<std::sync::Arc<crate::db::SnapshotPin>>;

@@ -7,7 +7,8 @@
 //!
 //! One check is not a graph reading: a resolved graph can show that no engine is present but not that
 //! such a build fails, so [`unselected_build_violations`] compiles `grax-storage` with no backend
-//! selected and expects the marked compile error.
+//! selected and expects the marked compile error. The RocksDB pin is read from two sources: the
+//! declarations in `cargo metadata` and the resolution in `cargo tree`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -375,6 +376,9 @@ pub enum Read {
     /// Every `<root> feature` line of a `-e features` tree, at any depth. Each enabled feature also
     /// appears at depth 1, possibly marked `(*)`, so scanning all depths is a fail-safe superset.
     RootFeatures,
+    /// Every package that depends on the root. In an inverse `-e features` tree a dependent hangs
+    /// under the root feature it enables, or directly under the root when it enables none.
+    RootDependents,
 }
 
 /// One `cargo tree` query over a single root, identified by a stable label (several queries may
@@ -502,7 +506,21 @@ pub fn names_below_root(
             .filter(|node| node.name == query.root)
             .filter_map(|node| node.feature.clone())
             .collect(),
+        Read::RootDependents => root_dependents(nodes, query.root),
     })
+}
+
+fn root_dependents(nodes: &[TreeNode], root: &str) -> BTreeSet<String> {
+    let mut path: Vec<&str> = Vec::new();
+    let mut dependents = BTreeSet::new();
+    for node in nodes {
+        path.truncate(node.depth);
+        if node.feature.is_none() && path.last() == Some(&root) {
+            dependents.insert(node.name.clone());
+        }
+        path.push(&node.name);
+    }
+    dependents
 }
 
 /// A rule's projection: sorted `<label> <name>` facts, the committed fixture form.
@@ -935,6 +953,261 @@ pub fn storage_selection_violations() -> Vec<Violation> {
     violations
 }
 
+const ROCKSDB: &str = "rocksdb";
+
+/// The only version requirement the RocksDB dependency may declare.
+pub const ROCKSDB_REQUIREMENT: &str = "=0.25.0";
+
+/// The exact RocksDB features, declared and resolved. None of them enables another `rocksdb` feature
+/// (they forward to the sys crate only), so the resolved set is the declared set.
+pub const ROCKSDB_FEATURES: [&str; 4] = ["bindgen-runtime", "lz4", "multi-threaded-cf", "zstd"];
+
+/// One declaration of the RocksDB dependency, as `cargo metadata` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyDeclaration {
+    pub package: String,
+    pub requirement: String,
+    pub kind: DependencyKind,
+    pub optional: bool,
+    pub default_features: bool,
+    pub features: BTreeSet<String>,
+    pub target: Option<String>,
+    pub renamed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyKind {
+    Normal,
+    Dev,
+    Build,
+}
+
+/// The workspace packages and every RocksDB declaration among their dependency tables.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeclarationEvidence {
+    pub packages: BTreeSet<String>,
+    pub declarations: Vec<DependencyDeclaration>,
+}
+
+/// Read `cargo metadata --no-deps` output. Anything missing or ill-typed is a violation, never an
+/// empty result.
+pub fn parse_declarations(json: &str) -> Result<DeclarationEvidence, Violation> {
+    let malformed = |what: &str| Violation(format!("malformed cargo metadata: {what}"));
+    let document: serde_json::Value =
+        serde_json::from_str(json).map_err(|error| malformed(&error.to_string()))?;
+    let packages = document["packages"]
+        .as_array()
+        .ok_or_else(|| malformed("no `packages` array"))?;
+    let mut evidence = DeclarationEvidence::default();
+    for package in packages {
+        let package_name = package["name"]
+            .as_str()
+            .ok_or_else(|| malformed("a package has no name"))?;
+        evidence.packages.insert(package_name.to_owned());
+        let dependencies = package["dependencies"]
+            .as_array()
+            .ok_or_else(|| malformed(&format!("`{package_name}` has no `dependencies` array")))?;
+        for dependency in dependencies {
+            if dependency["name"].as_str() != Some(ROCKSDB) {
+                continue;
+            }
+            let field = |key: &str| malformed(&format!("`{package_name}` {ROCKSDB} lacks `{key}`"));
+            // A key Cargo always emits must be present: a missing one is not the same as `null`.
+            let nullable = |key: &str| match dependency.get(key) {
+                Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(text)) => Ok(Some(text.as_str())),
+                _ => Err(field(key)),
+            };
+            let kind = match nullable("kind")? {
+                None => DependencyKind::Normal,
+                Some("dev") => DependencyKind::Dev,
+                Some("build") => DependencyKind::Build,
+                Some(_) => return Err(field("kind")),
+            };
+            let features = dependency["features"]
+                .as_array()
+                .ok_or_else(|| field("features"))?
+                .iter()
+                .map(|feature| {
+                    feature
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| field("features"))
+                })
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            evidence.declarations.push(DependencyDeclaration {
+                package: package_name.to_owned(),
+                requirement: dependency["req"]
+                    .as_str()
+                    .ok_or_else(|| field("req"))?
+                    .to_owned(),
+                kind,
+                optional: dependency["optional"]
+                    .as_bool()
+                    .ok_or_else(|| field("optional"))?,
+                default_features: dependency["uses_default_features"]
+                    .as_bool()
+                    .ok_or_else(|| field("uses_default_features"))?,
+                features,
+                target: nullable("target")?.map(str::to_owned),
+                renamed: nullable("rename")?.is_some(),
+            });
+        }
+    }
+    Ok(evidence)
+}
+
+/// The RocksDB dependency is declared once, by `grax-storage` alone, as a dev dependency or as an
+/// optional normal one, with the exact requirement, default features off and exactly the four features.
+pub fn check_rocksdb_declaration(evidence: &DeclarationEvidence) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    if !evidence.packages.contains(STORAGE) {
+        violations.push(Violation(format!(
+            "incomplete graph evidence: {STORAGE} is not in the cargo metadata packages"
+        )));
+    }
+    for declaration in &evidence.declarations {
+        if declaration.package != STORAGE {
+            violations.push(Violation(format!(
+                "{} declares {ROCKSDB}, which only {STORAGE} may",
+                declaration.package
+            )));
+        }
+    }
+    let own: Vec<&DependencyDeclaration> = evidence
+        .declarations
+        .iter()
+        .filter(|declaration| declaration.package == STORAGE)
+        .collect();
+    let declaration = match own.as_slice() {
+        [declaration] => *declaration,
+        [] => {
+            violations.push(Violation(format!(
+                "incomplete graph evidence: {STORAGE} does not declare {ROCKSDB}"
+            )));
+            return violations;
+        }
+        _ => {
+            violations.push(Violation(format!(
+                "{STORAGE} declares {ROCKSDB} {} times (exactly once is allowed)",
+                own.len()
+            )));
+            return violations;
+        }
+    };
+    let form_ok = declaration.target.is_none()
+        && !declaration.renamed
+        && matches!(
+            (declaration.kind, declaration.optional),
+            (DependencyKind::Dev, false) | (DependencyKind::Normal, true)
+        );
+    if !form_ok {
+        violations.push(Violation(format!(
+            "{STORAGE} declares {ROCKSDB} as {:?} (optional: {}, target: {:?}, renamed: {}); only a \
+             plain dev or optional normal dependency is allowed",
+            declaration.kind, declaration.optional, declaration.target, declaration.renamed
+        )));
+    }
+    if declaration.requirement != ROCKSDB_REQUIREMENT {
+        violations.push(Violation(format!(
+            "{STORAGE} requires {ROCKSDB} `{}`, not `{ROCKSDB_REQUIREMENT}`",
+            declaration.requirement
+        )));
+    }
+    if declaration.default_features {
+        violations.push(Violation(format!(
+            "{STORAGE} enables the default features of {ROCKSDB}"
+        )));
+    }
+    violations.extend(feature_set_violations(
+        &format!("{STORAGE}'s {ROCKSDB} declaration"),
+        &declaration.features,
+    ));
+    violations
+}
+
+fn feature_set_violations(subject: &str, actual: &BTreeSet<String>) -> Vec<Violation> {
+    let expected: BTreeSet<&str> = ROCKSDB_FEATURES.into_iter().collect();
+    let actual: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+    expected
+        .difference(&actual)
+        .map(|feature| Violation(format!("{subject} lacks feature {feature}")))
+        .chain(actual.difference(&expected).map(|feature| {
+            Violation(format!(
+                "{subject} has feature {feature}, which is not allowed"
+            ))
+        }))
+        .collect()
+}
+
+/// The shared arguments of the two resolution queries: every package, kind, target and feature of the
+/// workspace, inverted onto the RocksDB node. `cargo tree` resolves without compiling.
+const ROCKSDB_TREE_ARGS: &[&str] = &[
+    "--workspace",
+    "--all-features",
+    "--target",
+    "all",
+    "-e",
+    "features,normal,dev,build",
+    "-i",
+    ROCKSDB,
+];
+
+#[rustfmt::skip]
+pub const ROCKSDB_RESOLUTION_QUERIES: [RootedQuery; 2] = [
+    RootedQuery { label: "rocksdb-feature", root: ROCKSDB, read: Read::RootFeatures,
+        args: ROCKSDB_TREE_ARGS },
+    RootedQuery { label: "rocksdb-dependent", root: ROCKSDB, read: Read::RootDependents,
+        args: ROCKSDB_TREE_ARGS },
+];
+
+/// Cargo resolves exactly the four features, and `grax-storage` is the only package that depends on
+/// RocksDB, in any kind.
+pub fn check_rocksdb_resolution(facts: &Facts) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    let features: BTreeSet<String> = names_with_label(facts, "rocksdb-feature")
+        .map(str::to_owned)
+        .collect();
+    if features.is_empty() {
+        violations.push(Violation(format!(
+            "incomplete graph evidence: no resolved {ROCKSDB} feature"
+        )));
+    } else {
+        violations.extend(feature_set_violations(
+            &format!("the resolved {ROCKSDB}"),
+            &features,
+        ));
+    }
+    let dependents: BTreeSet<&str> = names_with_label(facts, "rocksdb-dependent").collect();
+    if dependents.is_empty() {
+        violations.push(Violation(format!(
+            "incomplete graph evidence: no package depends on {ROCKSDB}"
+        )));
+    }
+    for name in dependents.iter().filter(|name| **name != STORAGE) {
+        violations.push(Violation(format!(
+            "{name} depends on {ROCKSDB}, which only {STORAGE} may"
+        )));
+    }
+    violations
+}
+
+/// The RocksDB pin over live evidence: the declarations, then the resolution.
+pub fn rocksdb_policy_violations() -> Vec<Violation> {
+    let mut violations = Vec::new();
+    match cargo_stdout(&["metadata", "--locked", "--no-deps", "--format-version", "1"])
+        .and_then(|json| parse_declarations(&json))
+    {
+        Ok(evidence) => violations.extend(check_rocksdb_declaration(&evidence)),
+        Err(error) => violations.push(error),
+    }
+    match live_facts(&ROCKSDB_RESOLUTION_QUERIES, keep_all) {
+        Ok(facts) => violations.extend(check_rocksdb_resolution(&facts)),
+        Err(errors) => violations.extend(errors),
+    }
+    violations
+}
+
 /// Where the pinned resolution bases live, relative to the workspace root.
 pub const FIXTURE_DIR: &str = "xtask/src/feature_policy/fixtures";
 
@@ -1037,7 +1310,7 @@ fn live_facts(
     for query in queries {
         let result = cargo_stdout(&query.command_args())
             .and_then(|text| match query.read {
-                Read::RootFeatures => parse_feature_tree(&text),
+                Read::RootFeatures | Read::RootDependents => parse_feature_tree(&text),
                 Read::Direct | Read::All => parse_depth_tree(&text),
             })
             .and_then(|nodes| query_facts(&nodes, query, &keep));
@@ -1085,6 +1358,7 @@ fn evaluate() -> Vec<Violation> {
         }
     }
     violations.extend(storage_selection_violations());
+    violations.extend(rocksdb_policy_violations());
     violations
 }
 
@@ -1983,5 +2257,393 @@ mod tests {
         let perturbed = source.replace(UNSELECTED_MARKER, "grax-storage: no backend");
         assert_ne!(perturbed, source);
         assert!(check_marker_in_source(&perturbed).is_some());
+    }
+
+    fn declaration(package: &str) -> DependencyDeclaration {
+        DependencyDeclaration {
+            package: package.to_owned(),
+            requirement: ROCKSDB_REQUIREMENT.to_owned(),
+            kind: DependencyKind::Dev,
+            optional: false,
+            default_features: false,
+            features: ROCKSDB_FEATURES.map(str::to_owned).into_iter().collect(),
+            target: None,
+            renamed: false,
+        }
+    }
+
+    fn evidence(declarations: Vec<DependencyDeclaration>) -> DeclarationEvidence {
+        DeclarationEvidence {
+            packages: ["grax-storage", "grax-index", "xtask"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+            declarations,
+        }
+    }
+
+    fn storage_declaration_with(change: impl FnOnce(&mut DependencyDeclaration)) -> Vec<Violation> {
+        let mut planted = declaration(STORAGE);
+        change(&mut planted);
+        check_rocksdb_declaration(&evidence(vec![planted]))
+    }
+
+    #[test]
+    fn a_correct_rocksdb_declaration_passes_in_both_accepted_forms() {
+        assert_eq!(
+            check_rocksdb_declaration(&evidence(vec![declaration(STORAGE)])),
+            Vec::new()
+        );
+        assert_eq!(
+            storage_declaration_with(|planted| {
+                planted.kind = DependencyKind::Normal;
+                planted.optional = true;
+            }),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn an_extra_or_missing_rocksdb_feature_is_rejected() {
+        assert_eq!(
+            storage_declaration_with(|planted| {
+                planted.features.insert("snappy".to_owned());
+            }),
+            vec![Violation(
+                "grax-storage's rocksdb declaration has feature snappy, which is not allowed"
+                    .to_owned()
+            )]
+        );
+        assert_eq!(
+            storage_declaration_with(|planted| {
+                planted.features.remove("zstd");
+            }),
+            vec![Violation(
+                "grax-storage's rocksdb declaration lacks feature zstd".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn rocksdb_default_features_are_rejected() {
+        assert_eq!(
+            storage_declaration_with(|planted| planted.default_features = true),
+            vec![Violation(
+                "grax-storage enables the default features of rocksdb".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn rocksdb_version_drift_is_rejected() {
+        for requirement in ["=0.25.1", "^0.25.0", "=0.24.0", ">=0.25.0"] {
+            assert_eq!(
+                storage_declaration_with(|planted| planted.requirement = requirement.to_owned()),
+                vec![Violation(format!(
+                    "grax-storage requires rocksdb `{requirement}`, not `=0.25.0`"
+                ))]
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_declaring_package_is_rejected_in_every_kind_and_target() {
+        for change in [
+            (|_: &mut DependencyDeclaration| {}) as fn(&mut DependencyDeclaration),
+            |planted| planted.kind = DependencyKind::Normal,
+            |planted| planted.kind = DependencyKind::Build,
+            |planted| planted.target = Some("cfg(windows)".to_owned()),
+        ] {
+            let mut other = declaration("grax-index");
+            change(&mut other);
+            assert_eq!(
+                check_rocksdb_declaration(&evidence(vec![declaration(STORAGE), other])),
+                vec![Violation(
+                    "grax-index declares rocksdb, which only grax-storage may".to_owned()
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_declaration_only_in_another_package_is_rejected() {
+        assert_eq!(
+            check_rocksdb_declaration(&evidence(vec![declaration("grax-index")])),
+            vec![
+                Violation("grax-index declares rocksdb, which only grax-storage may".to_owned()),
+                Violation(
+                    "incomplete graph evidence: grax-storage does not declare rocksdb".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            check_rocksdb_declaration(&evidence(Vec::new())),
+            vec![Violation(
+                "incomplete graph evidence: grax-storage does not declare rocksdb".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_second_declaration_inside_the_storage_package_is_rejected() {
+        let mut normal = declaration(STORAGE);
+        normal.kind = DependencyKind::Normal;
+        normal.optional = true;
+        assert_eq!(
+            check_rocksdb_declaration(&evidence(vec![declaration(STORAGE), normal])),
+            vec![Violation(
+                "grax-storage declares rocksdb 2 times (exactly once is allowed)".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn every_other_declaration_form_is_rejected() {
+        for change in [
+            (|planted: &mut DependencyDeclaration| {
+                planted.kind = DependencyKind::Normal;
+            }) as fn(&mut DependencyDeclaration),
+            |planted| planted.kind = DependencyKind::Build,
+            |planted| planted.target = Some("cfg(unix)".to_owned()),
+            |planted| planted.renamed = true,
+            |planted| planted.optional = true,
+        ] {
+            let violations = storage_declaration_with(change);
+            assert_eq!(violations.len(), 1, "{violations:?}");
+            assert!(violations[0]
+                .0
+                .contains("only a plain dev or optional normal dependency is allowed"));
+        }
+    }
+
+    #[test]
+    fn metadata_without_the_storage_package_is_incomplete_evidence() {
+        let mut planted = evidence(vec![declaration(STORAGE)]);
+        planted.packages.remove(STORAGE);
+        assert_eq!(
+            check_rocksdb_declaration(&planted),
+            vec![Violation(
+                "incomplete graph evidence: grax-storage is not in the cargo metadata packages"
+                    .to_owned()
+            )]
+        );
+    }
+
+    fn metadata_json(storage_dependency: serde_json::Value) -> String {
+        serde_json::json!({"packages": [
+            {"name": "grax-storage", "dependencies": [
+                {"name": "serde", "kind": null},
+                storage_dependency,
+            ]},
+            {"name": "grax-index", "dependencies": []},
+        ]})
+        .to_string()
+    }
+
+    fn metadata_dependency() -> serde_json::Value {
+        serde_json::json!({
+            "name": "rocksdb", "req": "=0.25.0", "kind": "dev", "rename": null,
+            "optional": false, "uses_default_features": false,
+            "features": ["lz4", "zstd", "multi-threaded-cf", "bindgen-runtime"],
+            "target": null,
+        })
+    }
+
+    #[test]
+    fn declarations_parse_from_the_cargo_metadata_shape() {
+        let parsed = parse_declarations(&metadata_json(metadata_dependency())).expect("parses");
+        assert_eq!(
+            parsed
+                .packages
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["grax-index", "grax-storage"]
+        );
+        assert_eq!(parsed.declarations, vec![declaration(STORAGE)]);
+        assert_eq!(check_rocksdb_declaration(&parsed), Vec::new());
+        let mut gated = metadata_dependency();
+        gated["kind"] = serde_json::Value::Null;
+        gated["optional"] = serde_json::Value::Bool(true);
+        gated["target"] = serde_json::json!("cfg(windows)");
+        gated["rename"] = serde_json::json!("engine");
+        let parsed = parse_declarations(&metadata_json(gated)).expect("parses");
+        assert_eq!(parsed.declarations[0].kind, DependencyKind::Normal);
+        assert_eq!(
+            parsed.declarations[0].target.as_deref(),
+            Some("cfg(windows)")
+        );
+        assert!(parsed.declarations[0].renamed);
+        assert!(!check_rocksdb_declaration(&parsed).is_empty());
+    }
+
+    #[test]
+    fn malformed_cargo_metadata_is_rejected() {
+        assert!(parse_declarations("not json").is_err());
+        assert!(parse_declarations("{}").is_err());
+        assert!(parse_declarations(r#"{"packages": [{"name": "grax-storage"}]}"#).is_err());
+        assert!(parse_declarations(r#"{"packages": [{"dependencies": []}]}"#).is_err());
+        for key in [
+            "req",
+            "kind",
+            "optional",
+            "uses_default_features",
+            "features",
+            "target",
+            "rename",
+        ] {
+            let mut planted = metadata_dependency();
+            planted[key] = serde_json::json!(7);
+            assert!(
+                parse_declarations(&metadata_json(planted)).is_err(),
+                "ill-typed `{key}`"
+            );
+        }
+        for key in ["kind", "target", "rename"] {
+            let mut planted = metadata_dependency();
+            planted
+                .as_object_mut()
+                .expect("an object")
+                .remove(key)
+                .expect("the key is present");
+            assert!(
+                parse_declarations(&metadata_json(planted)).is_err(),
+                "missing `{key}`"
+            );
+        }
+        let mut unknown_kind = metadata_dependency();
+        unknown_kind["kind"] = serde_json::json!("other");
+        assert!(parse_declarations(&metadata_json(unknown_kind)).is_err());
+    }
+
+    fn rocksdb_facts() -> Facts {
+        ROCKSDB_FEATURES
+            .iter()
+            .map(|feature| ("rocksdb-feature".to_owned(), (*feature).to_owned()))
+            .chain([("rocksdb-dependent".to_owned(), STORAGE.to_owned())])
+            .collect()
+    }
+
+    #[test]
+    fn a_correct_rocksdb_resolution_passes() {
+        assert_eq!(check_rocksdb_resolution(&rocksdb_facts()), Vec::new());
+    }
+
+    #[test]
+    fn an_extra_or_missing_resolved_rocksdb_feature_is_rejected() {
+        for feature in ["snappy", "default"] {
+            assert_eq!(
+                check_rocksdb_resolution(&with_extra(rocksdb_facts(), "rocksdb-feature", feature)),
+                vec![Violation(format!(
+                    "the resolved rocksdb has feature {feature}, which is not allowed"
+                ))]
+            );
+        }
+        assert_eq!(
+            check_rocksdb_resolution(&without_fact(rocksdb_facts(), "rocksdb-feature", "lz4")),
+            vec![Violation(
+                "the resolved rocksdb lacks feature lz4".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_second_direct_rocksdb_dependent_is_rejected() {
+        assert_eq!(
+            check_rocksdb_resolution(&with_extra(
+                rocksdb_facts(),
+                "rocksdb-dependent",
+                "grax-index"
+            )),
+            vec![Violation(
+                "grax-index depends on rocksdb, which only grax-storage may".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn empty_rocksdb_resolution_evidence_is_incomplete() {
+        assert_eq!(
+            check_rocksdb_resolution(&Facts::new()),
+            vec![
+                Violation("incomplete graph evidence: no resolved rocksdb feature".to_owned()),
+                Violation("incomplete graph evidence: no package depends on rocksdb".to_owned()),
+            ]
+        );
+    }
+
+    /// The shape Cargo prints for the inverse feature query: a dependent hangs under each root
+    /// feature it enables, and one that enables none hangs directly under the root.
+    fn rocksdb_tree(second_dependent: &str) -> String {
+        format!(
+            "0rocksdb v0.25.0\n\
+             1rocksdb feature \"bindgen-runtime\"\n\
+             2grax-storage v0.1.0 (/w/crates/grax-storage)\n\
+             3grax-storage feature \"default\" (command-line)\n\
+             1rocksdb feature \"lz4\"\n\
+             2grax-storage v0.1.0 (/w/crates/grax-storage) (*)\n\
+             1rocksdb feature \"multi-threaded-cf\"\n\
+             2grax-storage v0.1.0 (/w/crates/grax-storage) (*)\n\
+             1rocksdb feature \"zstd\"\n\
+             2grax-storage v0.1.0 (/w/crates/grax-storage) (*)\n\
+             {second_dependent}"
+        )
+    }
+
+    fn rocksdb_projection(raw: &str) -> Result<Facts, Violation> {
+        let nodes = parse_feature_tree(raw)?;
+        let mut facts = Facts::new();
+        for query in &ROCKSDB_RESOLUTION_QUERIES {
+            facts.extend(query_facts(&nodes, query, keep_all)?);
+        }
+        Ok(facts)
+    }
+
+    #[test]
+    fn the_rocksdb_projection_reads_a_raw_inverse_tree() {
+        let facts = rocksdb_projection(&rocksdb_tree("")).expect("rooted");
+        assert_eq!(facts, rocksdb_facts());
+        assert_eq!(check_rocksdb_resolution(&facts), Vec::new());
+    }
+
+    #[test]
+    fn a_second_dependent_in_a_raw_tree_is_seen_under_a_feature_or_the_root() {
+        for second in [
+            "1rocksdb feature \"snappy\"\n2grax-index v0.1.0 (/w/crates/grax-index)\n",
+            "1grax-index v0.1.0 (/w/crates/grax-index)\n",
+            "1rocksdb feature \"zstd\"\n2grax-index v0.1.0 (/w/crates/grax-index)\n3grax-index feature \"default\"\n",
+        ] {
+            let facts = rocksdb_projection(&rocksdb_tree(second)).expect("rooted");
+            assert!(
+                check_rocksdb_resolution(&facts)
+                    .contains(&Violation(
+                        "grax-index depends on rocksdb, which only grax-storage may".to_owned()
+                    )),
+                "{second}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tree_without_the_rocksdb_root_is_incomplete_evidence() {
+        let other = "0grax-storage v0.1.0 (/w)\n1grax-storage feature \"default\"\n";
+        let error = rocksdb_projection(other).expect_err("rootless");
+        assert!(error
+            .0
+            .starts_with("incomplete graph evidence: `rocksdb-feature` query"));
+    }
+
+    #[test]
+    fn the_rocksdb_resolution_queries_pin_their_arguments() {
+        let command = "tree --locked --prefix depth --color never --workspace --all-features \
+                       --target all -e features,normal,dev,build -i rocksdb";
+        for query in &ROCKSDB_RESOLUTION_QUERIES {
+            assert_eq!(query.command_args().join(" "), command);
+        }
+    }
+
+    #[test]
+    fn the_live_workspace_satisfies_the_rocksdb_policy() {
+        assert_eq!(rocksdb_policy_violations(), Vec::new());
     }
 }

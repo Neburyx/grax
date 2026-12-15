@@ -12,6 +12,8 @@ pub(crate) mod owner;
 pub(crate) mod point;
 #[cfg(feature = "backend-redb")]
 pub(crate) mod redb;
+#[cfg(test)]
+mod rocks_impl;
 pub(crate) mod traversal;
 pub(crate) mod write;
 

@@ -38,6 +38,7 @@ grax-index.workspace = true
 grax-topology.workspace = true
 proptest.workspace = true
 criterion.workspace = true
+rocksdb = { workspace = true, features = ["lz4", "zstd", "multi-threaded-cf", "bindgen-runtime"] }
 # Self-reference (mirrors grax-query's identical self-dependency-style enabling of
 # grax-traverse/control-test): unifies `fault-injection` on for this crate's own `tests/*.rs`
 # integration targets under `cargo nextest run --workspace`, with no xtask/CI wiring needed.

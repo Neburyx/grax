@@ -2,9 +2,11 @@
 //! The changed production lines come from git (S14); their coverage from the export's own line
 //! segments (S15); a changed file absent from the export is exempt only when its syntax proves it
 //! declaration-only (S16), and otherwise counts its executable added lines as uncovered (S23). A
-//! file proven `#[cfg(test)]`-only is excluded from the changed set (S22).
+//! file proven `#[cfg(test)]`-only is excluded from the changed set (S22), and so is one proven
+//! compiled only under `feature = "backend-rocksdb"`.
 
 pub mod args;
+pub mod backend_gated;
 pub mod command;
 pub mod git_base;
 pub mod git_changes;

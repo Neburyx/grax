@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use super::backend_gated::is_backend_gated;
 use super::git_base::{git_stdout, resolve_commit};
 use super::path_identity::RepoPath;
-use super::scope_policy::{classify, Scope, DELETED, TEST_ONLY};
+use super::scope_policy::{classify, Scope, BACKEND_GATED, DELETED, TEST_ONLY};
 use super::test_only::is_test_only;
 use crate::coverage::profile::Profile;
 
@@ -126,13 +127,21 @@ pub fn changed_lines(root: &Path, base_rev: &str, profile: &Profile) -> Result<C
                 Scope::Production => {
                     let mut read = |path: &RepoPath| read_blob_if_present(root, &head, path);
                     // Any read error leaves the file unproven: it stays production.
-                    if is_test_only(&repo_path, &mut read) {
-                        exclusions.push(Exclusion {
-                            path: path.to_owned(),
-                            reason: TEST_ONLY.to_owned(),
-                        });
+                    let reason = if is_test_only(&repo_path, &mut read) {
+                        Some(TEST_ONLY)
+                    } else if is_backend_gated(&repo_path, &mut read) {
+                        Some(BACKEND_GATED)
                     } else {
-                        added.insert(repo_path, BTreeSet::new());
+                        None
+                    };
+                    match reason {
+                        Some(reason) => exclusions.push(Exclusion {
+                            path: path.to_owned(),
+                            reason: reason.to_owned(),
+                        }),
+                        None => {
+                            added.insert(repo_path, BTreeSet::new());
+                        }
                     }
                 }
                 Scope::Excluded(reason) => exclusions.push(Exclusion {
@@ -266,6 +275,7 @@ mod tests {
     use crate::coverage::profile::A5;
     use crate::coverage_diff::scope_policy::{NOT_RUST, OUTSIDE_PACKAGES, OUTSIDE_SRC};
     use crate::coverage_diff::test_repo::TempRepo;
+    use crate::feature_policy::BACKEND_FEATURE;
 
     fn lines(set: &BTreeSet<u32>) -> Vec<u32> {
         set.iter().copied().collect()
@@ -423,6 +433,70 @@ mod tests {
             .exclusions
             .iter()
             .any(|e| e.path == "crates/grax/src/checks.rs" && e.reason == TEST_ONLY));
+    }
+
+    #[test]
+    fn changed_lines_excludes_only_files_gated_solely_on_the_backend_feature() {
+        let engine = BACKEND_FEATURE;
+        let repo = TempRepo::new("backendgate");
+        repo.write("crates/grax/src/lib.rs", "pub mod kv;\n");
+        repo.write("crates/grax/src/kv/mod.rs", "pub mod plain;\n");
+        repo.write("crates/grax/src/kv/plain.rs", "pub fn f() {}\n");
+        let base = repo.commit("base");
+        repo.write(
+            "crates/grax/src/kv/mod.rs",
+            &format!(
+                "pub mod plain;\n\
+                 #[cfg(feature = \"backend-rocksdb\")]\nmod adapter;\n\
+                 #[cfg(any(feature = \"backend-rocksdb\", unix))]\nmod mixed;\n\
+                 #[cfg(feature = \"{engine}\")]\nmod other_engine;\n\
+                 #[cfg(all(test, feature = \"backend-rocksdb\"))]\nmod checks;\n\
+                 #[cfg(feature = \"backend-rocksdb\")]\n#[path = \"moved.rs\"]\nmod redirected;\n"
+            ),
+        );
+        repo.write(
+            "crates/grax/src/kv/plain.rs",
+            "pub fn f() {}\npub fn g() {}\n",
+        );
+        repo.write("crates/grax/src/kv/adapter/mod.rs", "mod lease;\n");
+        repo.write("crates/grax/src/kv/adapter/lease.rs", "pub fn l() {}\n");
+        repo.write("crates/grax/src/kv/mixed.rs", "pub fn m() {}\n");
+        repo.write("crates/grax/src/kv/other_engine.rs", "pub fn o() {}\n");
+        repo.write("crates/grax/src/kv/checks.rs", "fn t() {}\n");
+        repo.write("crates/grax/src/kv/moved.rs", "pub fn r() {}\n");
+        repo.write("crates/grax/src/kv/redirected.rs", "pub fn r() {}\n");
+        repo.commit("head");
+
+        let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
+        let added: Vec<String> = changes.added.keys().map(ToString::to_string).collect();
+        assert_eq!(
+            added,
+            [
+                "crates/grax/src/kv/mixed.rs",
+                "crates/grax/src/kv/mod.rs",
+                "crates/grax/src/kv/moved.rs",
+                "crates/grax/src/kv/other_engine.rs",
+                "crates/grax/src/kv/plain.rs",
+                "crates/grax/src/kv/redirected.rs",
+            ],
+            "only the proven files leave the changed set"
+        );
+        let exclusions: Vec<(&str, &str)> = changes
+            .exclusions
+            .iter()
+            .map(|e| (e.path.as_str(), e.reason.as_str()))
+            .collect();
+        assert_eq!(
+            exclusions,
+            [
+                ("crates/grax/src/kv/adapter/lease.rs", BACKEND_GATED),
+                ("crates/grax/src/kv/adapter/mod.rs", BACKEND_GATED),
+                ("crates/grax/src/kv/checks.rs", TEST_ONLY),
+            ],
+            "a combined `all(test, ..)` keeps the test-only reason"
+        );
+        assert_eq!(BACKEND_GATED, "gated solely on feature \"backend-rocksdb\"");
+        assert_eq!(A5.min_lines, 80, "the exclusion never moves the floor");
     }
 
     #[test]

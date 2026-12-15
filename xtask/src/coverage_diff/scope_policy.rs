@@ -9,6 +9,7 @@ pub const OUTSIDE_SRC: &str = "outside src/ (tests, benches, examples, build scr
 pub const NOT_RUST: &str = "not a Rust source";
 pub const DELETED: &str = "deleted";
 pub const TEST_ONLY: &str = "test-only (#[cfg(test)])";
+pub const BACKEND_GATED: &str = "gated solely on feature \"backend-rocksdb\"";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {

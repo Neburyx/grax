@@ -746,7 +746,7 @@ pub fn check_tonic_features(facts: &Facts) -> Vec<Violation> {
 // The engine's name is spelled only at run time here: `perf_gate::seam_guard` forbids it as text
 // anywhere under `xtask/`, comments and fixtures included.
 const ENGINE: &str = concat!("re", "db");
-const BACKEND_FEATURE: &str = concat!("backend-", "re", "db");
+pub const BACKEND_FEATURE: &str = concat!("backend-", "re", "db");
 
 /// The message of the `compile_error!` that `grax-storage` raises when no backend is selected.
 pub const UNSELECTED_MARKER: &str = concat!(

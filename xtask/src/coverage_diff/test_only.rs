@@ -76,38 +76,42 @@ fn parent_candidates(path: &RepoPath) -> Option<(String, Vec<RepoPath>)> {
     Some((name.to_owned(), candidates))
 }
 
-/// Whether `path` is proven test-only. `read` returns a file's committed text, `Ok(None)` when
+/// The one declaration of the module a file defines, with the parent file that holds it.
+pub(super) struct Declaration {
+    pub parent: RepoPath,
+    pub parent_file: syn::File,
+    pub attrs: Vec<Attribute>,
+}
+
+/// Whether `path` is a crate root: `crates/<pkg>/src/lib.rs` or `main.rs`.
+pub(super) fn is_crate_root(path: &RepoPath) -> bool {
+    matches!(
+        path.as_str().split('/').collect::<Vec<_>>().as_slice(),
+        ["crates", _, "src", "lib.rs" | "main.rs"]
+    )
+}
+
+/// The declaration of the module `path` defines, or `None` unless it is proven: exactly one
+/// parent file exists and parses, it holds exactly one non-inline declaration of the module, and
+/// that declaration is not redirected. `read` returns a file's committed text, `Ok(None)` when
 /// absent; any read error means not proven, so it can never hide a second parent candidate.
-pub fn is_test_only(
+pub(super) fn declaration(
     path: &RepoPath,
     read: &mut dyn FnMut(&RepoPath) -> Result<Option<String>, String>,
-) -> bool {
-    let Ok(Some(text)) = read(path) else {
-        return false;
-    };
-    let Ok(file) = syn::parse_file(&text) else {
-        return false;
-    };
-    if cfg_requires_test(&file.attrs) {
-        return true;
-    }
-    let Some((name, candidates)) = parent_candidates(path) else {
-        return false;
-    };
+) -> Option<Declaration> {
+    let (name, candidates) = parent_candidates(path)?;
     let mut present: Vec<(RepoPath, String)> = Vec::new();
     for candidate in candidates {
         match read(&candidate) {
             Ok(Some(text)) => present.push((candidate, text)),
             Ok(None) => {}
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
     let [(parent, text)] = present.as_slice() else {
-        return false;
+        return None;
     };
-    let Ok(parent_file) = syn::parse_file(text) else {
-        return false;
-    };
+    let parent_file = syn::parse_file(text).ok()?;
     let declarations: Vec<&syn::ItemMod> = parent_file
         .items
         .iter()
@@ -121,13 +125,38 @@ pub fn is_test_only(
             _ => None,
         })
         .collect();
-    let [declaration] = declarations.as_slice() else {
+    let [found] = declarations.as_slice() else {
+        return None;
+    };
+    if redirects(&found.attrs) {
+        return None;
+    }
+    Some(Declaration {
+        parent: parent.clone(),
+        attrs: found.attrs.clone(),
+        parent_file,
+    })
+}
+
+/// Whether `path` is proven test-only. `read` returns a file's committed text, `Ok(None)` when
+/// absent; any read error means not proven.
+pub fn is_test_only(
+    path: &RepoPath,
+    read: &mut dyn FnMut(&RepoPath) -> Result<Option<String>, String>,
+) -> bool {
+    let Ok(Some(text)) = read(path) else {
         return false;
     };
-    if redirects(&declaration.attrs) {
+    let Ok(file) = syn::parse_file(&text) else {
         return false;
+    };
+    if cfg_requires_test(&file.attrs) {
+        return true;
     }
-    cfg_requires_test(&declaration.attrs) || is_test_only(parent, read)
+    let Some(found) = declaration(path, read) else {
+        return false;
+    };
+    cfg_requires_test(&found.attrs) || is_test_only(&found.parent, read)
 }
 
 #[cfg(test)]

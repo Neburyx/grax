@@ -2,6 +2,8 @@
 //! constant here, never a command-line argument, so a shell invocation cannot relax it (ADR-072).
 //! The A6 residue budget (ADR-074) is read only by qualification; the strict command ignores it.
 
+use crate::feature_policy::BACKEND_FEATURE;
+
 /// Which acceptance criterion a run measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileId {
@@ -58,6 +60,35 @@ pub enum CompileScope {
     AllPackageTargets,
 }
 
+/// How a profile selects cargo features.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Features {
+    /// Every feature of the selected packages (`--all-features`).
+    All,
+    /// Exactly these names, each enabled on every selected package that declares it, with default
+    /// features left on. Plain names, not `package/feature`: cargo resolves that form against the
+    /// dependencies of the selected packages, so outside dev builds it does not reach a selected
+    /// package that no other selected package depends on.
+    Listed(&'static [&'static str]),
+}
+
+impl Features {
+    /// The arguments that select them; never empty.
+    pub fn cargo_args(self) -> Vec<String> {
+        match self {
+            Self::All => vec!["--all-features".to_owned()],
+            Self::Listed(names) => vec!["--features".to_owned(), names.join(",")],
+        }
+    }
+
+    fn identity(self) -> String {
+        match self {
+            Self::All => "all".to_owned(),
+            Self::Listed(names) => names.join(","),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Profile {
     pub id: ProfileId,
@@ -69,6 +100,7 @@ pub struct Profile {
     /// The crates whose `src` files are measured; linked dependencies are excluded.
     pub scope_crates: &'static [&'static str],
     pub compile: CompileScope,
+    pub features: Features,
     pub instrumentation: Instrumentation,
     pub channel: Channel,
     /// Raw floor, percent of lines.
@@ -91,6 +123,14 @@ pub const A5_PACKAGES: [&str; 6] = [
     "grax-traverse",
 ];
 
+/// Every feature the A5 packages declare, `default` aside; a test holds this to the manifests.
+pub const A5_FEATURES: [&str; 4] = [
+    BACKEND_FEATURE,
+    "control-test",
+    "fault-injection",
+    "occupier-hold",
+];
+
 pub const A5: Profile = Profile {
     id: ProfileId::A5,
     packages: &A5_PACKAGES,
@@ -98,6 +138,7 @@ pub const A5: Profile = Profile {
     representative_test: "phase5_gate::grpc_surface_is_run_schema_health_only",
     scope_crates: &A5_PACKAGES,
     compile: CompileScope::AllPackageTargets,
+    features: Features::Listed(&A5_FEATURES),
     instrumentation: Instrumentation::Lines,
     channel: Channel::Default,
     min_lines: 80,
@@ -114,6 +155,7 @@ pub const A6: Profile = Profile {
     representative_test: "wire_parity_embedded_json_protobuf",
     scope_crates: &["grax-wire"],
     compile: CompileScope::AllPackageTargets,
+    features: Features::All,
     instrumentation: Instrumentation::LinesAndBranches,
     channel: Channel::Nightly,
     min_lines: 100,
@@ -136,10 +178,11 @@ pub fn selection_identity(profile: &Profile) -> String {
         CompileScope::AllPackageTargets => "all-package-targets",
     };
     format!(
-        "profile={} packages={} filter={} compile={compile} features=all",
+        "profile={} packages={} filter={} compile={compile} features={}",
         profile.id.name(),
         profile.packages.join(","),
         profile.filter,
+        profile.features.identity(),
     )
 }
 
@@ -151,6 +194,7 @@ pub fn crate_dir(package: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn profiles_pin_every_acceptance_parameter() {
@@ -182,6 +226,8 @@ mod tests {
             )
         );
         assert_eq!((A5.min_lines, A5.min_branches), (80, None));
+        assert_eq!(A5.features, Features::Listed(&A5_FEATURES));
+        assert_eq!(A6.features, Features::All);
         assert_eq!(
             (A6.packages, A6.scope_crates),
             (&["grax-wire"][..], &["grax-wire"][..])
@@ -218,13 +264,132 @@ mod tests {
     fn selection_identity_is_stable() {
         assert_eq!(
             selection_identity(&A5),
-            "profile=a5 packages=grax,grax-index,grax-query,grax-server,grax-storage,grax-traverse \
-             filter=kind(test) compile=all-package-targets features=all"
+            format!(
+                "profile=a5 packages=grax,grax-index,grax-query,grax-server,grax-storage,grax-traverse \
+                 filter=kind(test) compile=all-package-targets \
+                 features={BACKEND_FEATURE},control-test,fault-injection,occupier-hold"
+            )
         );
         assert_eq!(
             selection_identity(&A6),
             "profile=a6 packages=grax-wire filter=all() compile=all-package-targets features=all"
         );
+    }
+
+    #[test]
+    fn feature_selection_words_are_pinned() {
+        assert_eq!(Features::All.cargo_args(), ["--all-features"]);
+        assert_eq!(Features::All.identity(), "all");
+        let listed = Features::Listed(&["x", "y"]);
+        assert_eq!(listed.cargo_args(), ["--features", "x,y"]);
+        assert_eq!(listed.identity(), "x,y");
+        let mut ordered = A5_FEATURES.to_vec();
+        ordered.sort_unstable();
+        ordered.dedup();
+        assert_eq!(ordered, A5_FEATURES, "sorted and unique");
+        assert_eq!(
+            A5.features.cargo_args(),
+            ["--features".to_owned(), A5_FEATURES.join(",")]
+        );
+    }
+
+    /// The feature names `packages` declare in `cargo metadata --no-deps` output, `default` aside.
+    fn declared_features(
+        metadata: &serde_json::Value,
+        packages: &[&str],
+    ) -> Result<BTreeSet<String>, String> {
+        let listed = metadata["packages"]
+            .as_array()
+            .ok_or("the metadata has no `packages` array")?;
+        let mut declared = BTreeSet::new();
+        for package in packages {
+            let entry = listed
+                .iter()
+                .find(|entry| entry["name"] == *package)
+                .ok_or_else(|| format!("`{package}` is not in the metadata"))?;
+            let features = entry["features"]
+                .as_object()
+                .ok_or_else(|| format!("`{package}` has no `features` table"))?;
+            declared.extend(features.keys().filter(|name| *name != "default").cloned());
+        }
+        Ok(declared)
+    }
+
+    /// What an explicit list gets wrong against the manifests; nothing for `--all-features`.
+    fn feature_drift(
+        profile: &Profile,
+        metadata: &serde_json::Value,
+    ) -> Result<Vec<String>, String> {
+        let Features::Listed(names) = profile.features else {
+            return Ok(Vec::new());
+        };
+        let declared = declared_features(metadata, profile.packages)?;
+        let listed: BTreeSet<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        Ok(declared
+            .difference(&listed)
+            .map(|name| format!("declared but not listed: {name}"))
+            .chain(
+                listed
+                    .difference(&declared)
+                    .map(|name| format!("listed but not declared: {name}")),
+            )
+            .collect())
+    }
+
+    #[test]
+    fn explicit_features_cover_every_declared_feature() {
+        let text = crate::feature_policy::cargo_stdout(&[
+            "metadata",
+            "--locked",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ])
+        .unwrap_or_else(|violation| panic!("{}", violation.0));
+        let metadata: serde_json::Value = serde_json::from_str(&text).expect("metadata is JSON");
+        for profile in [&A5, &A6] {
+            assert_eq!(
+                feature_drift(profile, &metadata),
+                Ok(Vec::new()),
+                "{}",
+                profile.id.name()
+            );
+        }
+    }
+
+    #[test]
+    fn feature_drift_names_what_the_list_gets_wrong() {
+        let metadata = serde_json::json!({ "packages": [
+            { "name": "p", "features": { "default": ["a"], "a": [], "b": [] } },
+            { "name": "q", "features": {} },
+        ] });
+        let drift = |names: &'static [&'static str], packages: &'static [&'static str]| {
+            feature_drift(
+                &Profile {
+                    packages,
+                    features: Features::Listed(names),
+                    ..A5
+                },
+                &metadata,
+            )
+        };
+        assert_eq!(drift(&["a", "b"], &["p", "q"]), Ok(Vec::new()));
+        assert_eq!(
+            drift(&["a"], &["p", "q"]),
+            Ok(vec!["declared but not listed: b".to_owned()])
+        );
+        assert_eq!(
+            drift(&["a", "b", "c"], &["p"]),
+            Ok(vec!["listed but not declared: c".to_owned()])
+        );
+        assert!(drift(&["a", "b"], &["p", "absent"]).is_err());
+        assert!(declared_features(&serde_json::json!({}), &["p"]).is_err());
+        let all = Profile {
+            packages: &["p"],
+            features: Features::All,
+            ..A5
+        };
+        assert_eq!(feature_drift(&all, &metadata), Ok(Vec::new()));
     }
 
     #[test]

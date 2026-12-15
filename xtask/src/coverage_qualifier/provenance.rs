@@ -325,6 +325,21 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn an_artifact_of_the_previous_a5_selection_is_stale() {
+        let expected = expected(&mut good(), &A5).expect("resolves");
+        let mut previous = artifact(&A5, measurements(), Vec::new());
+        let (head, _) = previous
+            .selection
+            .split_once(" features=")
+            .expect("the identity ends in its features");
+        previous.selection = format!("{head} features=all");
+        let error = check(&previous, &A5, &expected).expect_err("stale");
+        assert!(error.starts_with("selection "), "{error}");
+        let current = artifact(&A5, measurements(), Vec::new());
+        assert_eq!(check(&current, &A5, &expected), Ok(()));
+    }
+
     type Edit = Box<dyn Fn(&mut Artifact)>;
 
     #[test]

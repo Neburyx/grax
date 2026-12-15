@@ -141,9 +141,10 @@ impl ProfilePaths {
 
 /// The selection arguments shared by `nextest list` and `nextest run`.
 pub fn selection_args(profile: &Profile) -> Vec<String> {
-    let mut args: Vec<String> = ["--locked", "--profile", "default", "--all-features"]
+    let mut args: Vec<String> = ["--locked", "--profile", "default"]
         .map(String::from)
         .to_vec();
+    args.extend(profile.features.cargo_args());
     for package in profile.packages {
         args.extend(["-p".to_owned(), (*package).to_owned()]);
     }
@@ -766,7 +767,18 @@ mod tests {
             .collect();
         assert_eq!(packages, A5.packages);
         assert_eq!(run.args[run.args.len() - 2..], ["-E", "kind(test)"]);
-        assert!(run.args.contains(&"--all-features".to_owned()));
+        let mut selection = strings(&["--locked", "--profile", "default", "--features"]);
+        selection.push(profile::A5_FEATURES.join(","));
+        for package in A5.packages {
+            selection.extend(strings(&["-p", package]));
+        }
+        selection.extend(strings(&["-E", "kind(test)"]));
+        assert_eq!(
+            run.args[run.args.len() - selection.len()..],
+            selection,
+            "the A5 selection names its features and no longer takes them all"
+        );
+        assert!(!run.args.contains(&"--all-features".to_owned()));
         assert!(run
             .env
             .contains(&("RUSTFLAGS".to_owned(), "-C instrument-coverage".to_owned())));

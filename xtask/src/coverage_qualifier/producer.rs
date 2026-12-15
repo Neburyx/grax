@@ -24,7 +24,7 @@ use super::snapshot::artifact_path;
 use crate::coverage::args::{self as coverage_args, CoverageArgs};
 use crate::coverage::command::{cargo_step, list_args, run_args, ProfilePaths, Runner};
 use crate::coverage::nextest_list;
-use crate::coverage::profile::{selection_identity, Profile, ProfileId, A5, A6};
+use crate::coverage::profile::{selection_identity, Features, Profile, ProfileId, A5, A6};
 use crate::coverage::summary::{self, RawVerdict, Summary};
 use crate::coverage::toolchain::Tools;
 use crate::coverage_diff::args::{self as diff_args, DiffArgs};
@@ -172,8 +172,9 @@ const LIST_PREFIX: [&str; 4] = ["nextest", "list", "--message-format", "json"];
 const RUN_PREFIX: [&str; 4] = ["nextest", "run", "--no-fail-fast", "--no-tests=fail"];
 
 /// The producer's `nextest list` and the command's `nextest run` select the same tests: the same
-/// arguments after their fixed prefixes, `--all-features` among them.
-pub fn selection_agrees(list: &[String], run: &[String]) -> Result<(), String> {
+/// arguments after their fixed prefixes, carrying the profile's feature selection and, for an
+/// explicit list, not widened by `--all-features`.
+pub fn selection_agrees(profile: &Profile, list: &[String], run: &[String]) -> Result<(), String> {
     let strip = |args: &[String], prefix: &[&str]| -> Option<Vec<String>> {
         let head: Vec<&str> = args.iter().take(prefix.len()).map(String::as_str).collect();
         (head == prefix).then(|| args[prefix.len()..].to_vec())
@@ -192,9 +193,22 @@ pub fn selection_agrees(list: &[String], run: &[String]) -> Result<(), String> {
             ran.join(" ")
         ));
     }
-    if !listed.iter().any(|arg| arg == "--all-features") {
+    let features = profile.features.cargo_args();
+    if !listed
+        .windows(features.len())
+        .any(|words| words == features)
+    {
         return Err(format!(
-            "the selection `{}` lacks `--all-features`",
+            "the selection `{}` lacks `{}`",
+            listed.join(" "),
+            features.join(" ")
+        ));
+    }
+    if matches!(profile.features, Features::Listed(_))
+        && listed.iter().any(|arg| arg == "--all-features")
+    {
+        return Err(format!(
+            "the selection `{}` widens the explicit feature list with `--all-features`",
             listed.join(" ")
         ));
     }
@@ -284,7 +298,7 @@ fn selected_tests(
     profile: &Profile,
 ) -> Result<Vec<String>, String> {
     let list = list_args(profile);
-    selection_agrees(&list, &run_args(profile)).map_err(|why| format!("list: {why}"))?;
+    selection_agrees(profile, &list, &run_args(profile)).map_err(|why| format!("list: {why}"))?;
     let step = cargo_step(profile, tools, &ProfilePaths::new(root, profile.id), list);
     let listing = runner
         .capture(&step)
@@ -900,14 +914,18 @@ mod tests {
         // The policy reads it: a measured line-floor miss with every receipt complete.
         let qualification = a5_policy::qualify(&artifact);
         assert!(qualification.measured.is_some());
-        // The A5 selection is the command's own, with `--all-features`.
+        // The A5 selection is the command's own, with its explicit features.
         let paths = ProfilePaths::new(&root, ProfileId::A5);
         let list = runner.steps.last().expect("listed");
         assert_eq!(
             *list,
             cargo_step(&A5, &tools(Channel::Default), &paths, list_args(&A5))
         );
-        assert!(list.args.iter().any(|arg| arg == "--all-features"));
+        assert!(list
+            .args
+            .windows(2)
+            .any(|pair| pair == A5.features.cargo_args()));
+        assert!(!list.args.iter().any(|arg| arg == "--all-features"));
     }
 
     #[test]
@@ -1091,23 +1109,85 @@ mod tests {
     #[test]
     fn the_listed_selection_is_the_run_selection() {
         for profile in [&A5, &A6] {
-            selection_agrees(&list_args(profile), &run_args(profile))
+            selection_agrees(profile, &list_args(profile), &run_args(profile))
                 .expect("the command's own args agree");
         }
         let list = list_args(&A5);
         let run = run_args(&A5);
-        let without = |args: &[String], drop: &str| -> Vec<String> {
-            args.iter().filter(|arg| *arg != drop).cloned().collect()
+        let pair = A5.features.cargo_args();
+        let without_pair = |args: &[String]| -> Vec<String> {
+            let at = args
+                .windows(2)
+                .position(|words| words == pair)
+                .expect("the pair is present");
+            [&args[..at], &args[at + 2..]].concat()
         };
-        assert!(selection_agrees(
-            &without(&list, "--all-features"),
-            &without(&run, "--all-features")
+        let with = |args: &[String], word: &str| -> Vec<String> {
+            args.iter()
+                .cloned()
+                .chain(std::iter::once(word.to_owned()))
+                .collect()
+        };
+        // The explicit features are required, on both sides.
+        let missing = selection_agrees(&A5, &without_pair(&list), &without_pair(&run))
+            .expect_err("no features");
+        assert!(missing.contains("lacks `--features"), "{missing}");
+        assert!(selection_agrees(&A5, &list, &without_pair(&run)).is_err());
+        // One name dropped from both sides is not the profile's list.
+        let drop_name = |args: &[String]| -> Vec<String> {
+            args.iter()
+                .map(|arg| {
+                    if *arg == pair[1] {
+                        pair[1].replacen("control-test,", "", 1)
+                    } else {
+                        arg.clone()
+                    }
+                })
+                .collect()
+        };
+        assert!(selection_agrees(&A5, &drop_name(&list), &drop_name(&run))
+            .expect_err("a name dropped")
+            .contains("lacks `--features"));
+        // An explicit list widened by `--all-features`, or replaced by it, is not the list.
+        let widened = selection_agrees(
+            &A5,
+            &with(&list, "--all-features"),
+            &with(&run, "--all-features"),
         )
-        .expect_err("no --all-features")
-        .contains("--all-features"));
-        assert!(selection_agrees(&list, &without(&run, "--all-features")).is_err());
-        assert!(selection_agrees(&list, &run_args(&A6)).is_err());
-        assert!(selection_agrees(&run, &list).is_err());
+        .expect_err("widened");
+        assert!(
+            widened.contains("widens the explicit feature list"),
+            "{widened}"
+        );
+        let replaced = |args: &[String]| -> Vec<String> {
+            let at = args
+                .windows(2)
+                .position(|words| words == pair)
+                .expect("pair");
+            [
+                &args[..at],
+                &["--all-features".to_owned()][..],
+                &args[at + 2..],
+            ]
+            .concat()
+        };
+        assert!(selection_agrees(&A5, &replaced(&list), &replaced(&run)).is_err());
+        // `--all-features` is what A6 selects, and it is required there.
+        let all = |args: &[String]| -> Vec<String> {
+            args.iter()
+                .filter(|arg| *arg != "--all-features")
+                .cloned()
+                .collect()
+        };
+        let a6_missing =
+            selection_agrees(&A6, &all(&list_args(&A6)), &all(&run_args(&A6))).expect_err("a6");
+        assert!(
+            a6_missing.contains("lacks `--all-features`"),
+            "{a6_missing}"
+        );
+        // Different profiles, or the roles reversed, never agree.
+        assert!(selection_agrees(&A5, &list, &run_args(&A6)).is_err());
+        assert!(selection_agrees(&A5, &run, &list).is_err());
     }
 
     // -- the system receipts --

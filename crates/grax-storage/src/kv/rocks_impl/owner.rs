@@ -41,7 +41,9 @@ const STORED_BYTES_FAMILIES: [CfId; 11] = [
 #[cfg(not(feature = "backend-redb"))]
 impl DatabaseOwner for RocksDatabaseOwner {
     /// Creates a store at a target that does not exist. The engine also refuses an existing store.
-    /// The cache size is accepted and not applied.
+    /// The cache size is accepted and not applied. The path must keep naming the same directory
+    /// for the duration of the call: the leaf is reserved atomically, but the native create and the
+    /// cleanup of a failed one act on the path by name.
     fn create(target: &DatabaseTarget, _cache_size: usize) -> Result<Self, StorageError> {
         RocksDatabaseLifecycle::validate_create(target)?;
         let path = target.path();
@@ -49,9 +51,12 @@ impl DatabaseOwner for RocksDatabaseOwner {
         Ok(Self::from_native(inner))
     }
 
-    /// Opens an existing complete store and nothing else: never creates a directory, a store or
-    /// a column family, and never repairs one. Every rejection that is decided before the native
-    /// open leaves the directory untouched.
+    /// Opens an existing complete store and nothing else: it does not create a store or a column
+    /// family, and it does not repair one. Every rejection that is decided before the native open
+    /// leaves the directory untouched, and the directory is re-checked immediately before the
+    /// native open. The path must keep naming the same directory for the duration of the call: a
+    /// directory removed inside that last window can be recreated empty by the binding, and the
+    /// open then fails on its empty family list.
     fn open(target: &DatabaseTarget, _cache_size: usize) -> Result<Self, StorageError> {
         RocksDatabaseLifecycle::validate_open(target)?;
         let path = target.path();
@@ -82,6 +87,12 @@ impl DatabaseOwner for RocksDatabaseOwner {
     /// Flushes and compacts every family until a pass leaves the table-file layout as it found
     /// it, in at most eight passes. A flush error, and a compaction failure the engine records as
     /// a background error, are returned. Refused while a snapshot lease is alive.
+    ///
+    /// `AlreadyAtFixedPoint` here means that a flush and a manual compaction pass of every family
+    /// completed with no recorded background error and no change in the live table-file list. It
+    /// is weaker than a proof that nothing was left to compact: the engine can decline or abort a
+    /// manual compaction without recording an error, and the pinned binding does not expose the
+    /// status of a compaction call.
     fn maintain(&mut self) -> Result<MaintenanceOutcome, StorageError> {
         if self.leases.live() > 0 {
             return Err(StorageError::Busy {
@@ -139,7 +150,8 @@ impl RocksDatabaseOwner {
     ///
     /// The binding's compaction call returns nothing, so a compaction that fails is seen only
     /// through the engine's background error, which the wait after each family reports. A failed
-    /// pass is therefore an error even when it left the table-file list unchanged.
+    /// pass is therefore an error even when it left the table-file list unchanged. A compaction
+    /// the engine declines or aborts without recording an error is not seen at all.
     fn maintenance_pass(&self) -> Result<bool, StorageError> {
         let before = self.table_files()?;
         for family in CfId::ALL {

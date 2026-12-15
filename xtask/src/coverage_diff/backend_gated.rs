@@ -6,22 +6,18 @@
 //! scope. Only the exact predicate and the one feature name count; nothing else can widen it.
 //!
 //! The chain above proves one route to the file. Another route (a `#[path]` or an `include!` in
-//! some other file) could compile the same file without the feature, and the chain cannot see it,
-//! so a file is also left in scope when any file under its package's `src/` holds a path redirect,
-//! a `cfg_attr` that mentions `path`, or an `include!`, or when any of those files cannot be listed,
-//! read or lexed.
+//! some other file, a manifest target path) could compile the same file without the feature, from
+//! any target A5 builds, and the chain cannot see it. So the whole workspace is scanned for routes
+//! (`source_routes`), and a file stays in scope when any route could reach the gated module that
+//! holds it: one that resolves into the module's file or directory, or one that cannot be resolved,
+//! or when the workspace cannot be listed, read or lexed. A literal route that resolves elsewhere
+//! does not matter.
 
-use std::collections::BTreeMap;
-
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::{Attribute, Expr, ExprLit, Lit, Meta};
 
 use super::path_identity::RepoPath;
+use super::source_routes::{reaches, scan_workspace, List, Read, Workspace};
 use super::test_only::{declaration, is_crate_root};
-
-type Read<'a> = &'a mut dyn FnMut(&RepoPath) -> Result<Option<String>, String>;
-/// Every committed file under a directory, recursively; any error means not proven.
-type List<'a> = &'a mut dyn FnMut(&str) -> Result<Vec<RepoPath>, String>;
 
 const FEATURE: &str = "backend-rocksdb";
 
@@ -59,137 +55,76 @@ fn condition(attrs: &[Attribute]) -> Condition {
     }
 }
 
-/// Record the gate of one element of the chain; `false` when it is not provably the feature alone.
-fn admit(attrs: &[Attribute], gated: &mut bool) -> bool {
-    match condition(attrs) {
-        Condition::Unconditional => true,
-        Condition::OnlyFeature => {
-            *gated = true;
-            true
-        }
-        Condition::Other => false,
-    }
-}
-
-/// Whether `stream` holds an `include!` invocation, a `#[path ..]` or `#![path ..]` attribute, or a
-/// `cfg_attr` attribute that mentions `path` at any depth. Comments and string contents are not
-/// tokens, so only code counts.
-fn may_route(stream: TokenStream) -> bool {
-    let trees: Vec<TokenTree> = stream.into_iter().collect();
-    trees.iter().enumerate().any(|(at, tree)| match tree {
-        TokenTree::Ident(name) => {
-            *name == "include"
-                && matches!(trees.get(at + 1), Some(TokenTree::Punct(bang)) if bang.as_char() == '!')
-        }
-        TokenTree::Punct(hash) if hash.as_char() == '#' => attribute_may_route(&trees[at + 1..]),
-        TokenTree::Group(group) => may_route(group.stream()),
-        _ => false,
-    })
-}
-
-/// The attribute that starts at `rest`, after a `#`: whether it is `path` or a `cfg_attr` that
-/// mentions `path`.
-fn attribute_may_route(rest: &[TokenTree]) -> bool {
-    let body = match rest {
-        [TokenTree::Punct(bang), TokenTree::Group(group), ..] if bang.as_char() == '!' => group,
-        [TokenTree::Group(group), ..] => group,
-        _ => return false,
-    };
-    if body.delimiter() != Delimiter::Bracket {
-        return false;
-    }
-    let inner = body.stream();
-    match inner.clone().into_iter().next() {
-        Some(TokenTree::Ident(name)) if name == "path" => true,
-        Some(TokenTree::Ident(name)) if name == "cfg_attr" => mentions_path(inner),
-        _ => false,
-    }
-}
-
-fn mentions_path(stream: TokenStream) -> bool {
-    stream.into_iter().any(|tree| match tree {
-        TokenTree::Ident(name) => name == "path",
-        TokenTree::Group(group) => mentions_path(group.stream()),
-        _ => false,
-    })
-}
-
-/// Per package, whether another route to one of its files cannot be ruled out. A package is
-/// scanned once, however many of its files are asked about.
+/// The workspace's routes, scanned at most once for a run of questions.
 #[derive(Default)]
-pub struct RouteScans(BTreeMap<String, bool>);
+pub struct RouteScans(Option<Result<Workspace, String>>);
 
 impl RouteScans {
-    /// Whether some `.rs` file under the package's `src/` may reach another file through a path
-    /// redirect or an `include!`. `member` is a file of that package; every failure answers yes.
+    /// Whether another route to `module` (the gated module's file) or to any file below it cannot
+    /// be ruled out. Every failure, and a candidate the listing does not hold, answers yes.
     fn another_route_possible(
         &mut self,
-        member: &RepoPath,
+        candidate: &RepoPath,
+        module: &RepoPath,
         read: Read<'_>,
         list: List<'_>,
     ) -> bool {
-        let parts: Vec<&str> = member.as_str().split('/').collect();
-        let ["crates", package, "src", ..] = parts.as_slice() else {
-            return true;
-        };
-        let src = format!("crates/{package}/src");
-        if let Some(known) = self.0.get(&src) {
-            return *known;
-        }
-        let possible = match list(&src) {
-            Ok(files) => {
-                !files.contains(member)
-                    || files
-                        .iter()
-                        .filter(|file| file.as_str().ends_with(".rs"))
-                        .any(|file| match read(file) {
-                            Ok(Some(text)) => match text.parse::<TokenStream>() {
-                                Ok(stream) => may_route(stream),
-                                Err(_) => true,
-                            },
-                            _ => true,
-                        })
+        match self.0.get_or_insert_with(|| scan_workspace(read, list)) {
+            Ok(workspace) => {
+                !workspace.files.contains(candidate)
+                    || !workspace.files.contains(module)
+                    || reaches(&workspace.routes, module)
             }
             Err(_) => true,
-        };
-        self.0.insert(src, possible);
-        possible
+        }
     }
 }
 
 /// Whether `path` is proven to be compiled only under `feature = "backend-rocksdb"`: some file
 /// or declaration on its way up to the crate root carries exactly that predicate, no other
-/// element carries any conditional attribute, and no other route to the file can exist. `read`
-/// returns a file's committed text, `Ok(None)` when absent; any read error means not proven.
-/// `list` returns every committed file under a directory.
+/// element carries any conditional attribute, and no other route can reach the gated module.
+/// `read` returns a file's committed text, `Ok(None)` when absent; any read error means not
+/// proven. `list` returns every committed file under a directory.
 pub fn is_backend_gated(
     path: &RepoPath,
     read: Read<'_>,
     list: List<'_>,
     scans: &mut RouteScans,
 ) -> bool {
-    chain_is_gated(path, read) && !scans.another_route_possible(path, read, list)
+    match gated_module(path, read) {
+        Some(module) => !scans.another_route_possible(path, &module, read, list),
+        None => false,
+    }
 }
 
-/// The module chain from `path` up to the crate root, proven to carry the feature alone.
-fn chain_is_gated(path: &RepoPath, read: Read<'_>) -> bool {
+/// The module chain from `path` up to the crate root, proven to carry the feature alone: the
+/// outermost file or declaration that carries it, as the file that defines that module.
+fn gated_module(path: &RepoPath, read: Read<'_>) -> Option<RepoPath> {
     let Ok(Some(text)) = read(path) else {
-        return false;
+        return None;
     };
     let Ok(mut file) = syn::parse_file(&text) else {
-        return false;
+        return None;
     };
     let mut current = path.clone();
-    let mut gated = false;
+    let mut module = None;
     loop {
-        if !admit(&file.attrs, &mut gated) {
-            return false;
+        match condition(&file.attrs) {
+            Condition::Other => return None,
+            Condition::OnlyFeature => module = Some(current.clone()),
+            Condition::Unconditional => {}
         }
         let Some(found) = declaration(&current, read) else {
-            return gated && is_crate_root(&current);
+            return if is_crate_root(&current) {
+                module
+            } else {
+                None
+            };
         };
-        if !admit(&found.attrs, &mut gated) {
-            return false;
+        match condition(&found.attrs) {
+            Condition::Other => return None,
+            Condition::OnlyFeature => module = Some(current.clone()),
+            Condition::Unconditional => {}
         }
         current = found.parent;
         file = found.parent_file;
@@ -485,6 +420,11 @@ mod tests {
             "#[cfg_attr(unix, allow(dead_code))]\nfn attributed() {}",
             "#[cfg_attr(\n    not(test),\n    expect(dead_code, reason = \"a path mentioned in text\")\n)]\nfn multi_line() {}",
             "fn path() {}\nfn call() { path() }",
+            // Routes that resolve to files outside the gated module do not matter.
+            "#[path = \"elsewhere.rs\"]\nmod elsewhere;",
+            "include!(\"kv/other.rs\");",
+            "#[cfg_attr(unix, path = \"../../k2/src/lease.rs\")]\nmod other;",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));",
         ] {
             assert!(proven(sibling), "{sibling}");
         }
@@ -505,8 +445,137 @@ mod tests {
             "#[cfg_attr(unix, cfg_attr(not(test), path = \"kv/adapter/lease.rs\"))]\nmod again;",
             "#[cfg_attr(\n    unix,\n    allow(dead_code),\n    path = \"kv/adapter/lease.rs\"\n)]\nmod again;",
             "mod broken { fn { }",
+            // Forms that cannot be resolved with confidence.
+            "use std::include as inc;\ninc!(\"kv/adapter/lease.rs\");",
+            "use core::include;",
+            "use std::{include};",
+            "macro_rules! include { () => {} }",
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/kv/adapter/lease.rs\"));",
+            "include!(NAME);",
+            "#[path = NAME]\nmod again;",
+            "macro_rules! m { ($p:literal) => { #[path = $p] mod again; } }",
+            "include!(\"/abs/lease.rs\");",
+            // A route to the gated module's own file or directory, by any spelling.
+            "#[path = \"kv/adapter/mod.rs\"]\nmod again;",
+            "include!(\"./kv/../kv/adapter/lease.rs\");",
         ] {
             assert!(!proven(sibling), "{sibling}");
+        }
+    }
+
+    #[test]
+    fn a_route_from_another_target_package_or_manifest_keeps_it_in_production_scope() {
+        let gate = "#[cfg(feature = \"backend-rocksdb\")] mod adapter;";
+        let base: [(&str, &str); 5] = [
+            ("crates/k/src/lib.rs", "mod kv;"),
+            ("crates/k/src/kv/mod.rs", gate),
+            ("crates/k/src/kv/adapter/mod.rs", "mod lease;"),
+            ("crates/k/src/kv/adapter/lease.rs", LEAF),
+            ("crates/k/Cargo.toml", "[package]\nname = \"k\"\n"),
+        ];
+        let with = |extra: &[(&str, &str)]| {
+            let mut tree = base.to_vec();
+            tree.extend_from_slice(extra);
+            // A later entry replaces an earlier one of the same name.
+            let unique: BTreeMap<&str, &str> = tree.into_iter().collect();
+            let tree: Vec<(&str, &str)> = unique.into_iter().collect();
+            (gated(&tree, LEASE), gated(&tree, ADAPTER))
+        };
+        assert_eq!(with(&[]), (true, true));
+
+        for (name, extra) in [
+            (
+                "an integration target",
+                [(
+                    "crates/k/tests/it.rs",
+                    "#[path = \"../src/kv/adapter/lease.rs\"]\nmod lease;",
+                )],
+            ),
+            (
+                "an integration target reaching the module file",
+                [(
+                    "crates/k/tests/it.rs",
+                    "#[path = \"../src/kv/adapter/mod.rs\"]\nmod adapter;",
+                )],
+            ),
+            (
+                "another package by a relative path",
+                [(
+                    "crates/other/src/lib.rs",
+                    "#[path = \"../../k/src/kv/adapter/lease.rs\"]\nmod lease;",
+                )],
+            ),
+            (
+                "an explicit test target",
+                [(
+                    "crates/k/Cargo.toml",
+                    "[package]\nname = \"k\"\n\n[[test]]\nname = \"t\"\npath = \"src/kv/adapter/lease.rs\"\n",
+                )],
+            ),
+            (
+                "an explicit library target",
+                [(
+                    "crates/other/Cargo.toml",
+                    "[lib]\npath = \"../k/src/kv/adapter/lease.rs\"\n",
+                )],
+            ),
+            (
+                "a benchmark file",
+                [(
+                    "crates/k/benches/b.rs",
+                    "include!(\"../src/kv/adapter/lease.rs\");",
+                )],
+            ),
+            (
+                "an aliased include in an example",
+                [(
+                    "crates/k/examples/e.rs",
+                    "use std::include as inc;\ninc!(\"../src/kv/adapter/lease.rs\");",
+                )],
+            ),
+            (
+                "a multi-line include in a build script",
+                [(
+                    "crates/k/build.rs",
+                    "include!(concat!(\n    \"src/kv/\",\n    \"adapter/lease.rs\"\n));",
+                )],
+            ),
+            (
+                "an unreadable manifest form",
+                [("crates/k/Cargo.toml", "[lib]\npath = NAME\n")],
+            ),
+        ] {
+            assert_eq!(with(&extra), (false, false), "{name}");
+        }
+
+        for (name, extra) in [
+            (
+                "an unrelated resolvable path",
+                [(
+                    "crates/cli/src/main.rs",
+                    "#[path = \"worker.rs\"]\nmod worker;",
+                )],
+            ),
+            (
+                "an unrelated manifest target",
+                [(
+                    "crates/cli/Cargo.toml",
+                    "[[bin]]\nname = \"cli\"\npath = \"src/main.rs\"\n",
+                )],
+            ),
+            (
+                "a file of the same package outside the module",
+                [("crates/k/tests/it.rs", "include!(\"../src/lib.rs\");")],
+            ),
+            (
+                "the generated include",
+                [(
+                    "crates/server/src/grpc.rs",
+                    "mod pb { include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\")); }",
+                )],
+            ),
+        ] {
+            assert_eq!(with(&extra), (true, true), "{name}");
         }
     }
 
@@ -598,7 +667,10 @@ mod tests {
                 &mut scans,
             ));
         }
-        assert_eq!((listings, unrelated_reads), (1, 1));
+        assert_eq!(
+            (listings, unrelated_reads),
+            (super::super::source_routes::WORKSPACE_ROOTS.len(), 1)
+        );
     }
 
     const STORAGE_SRC: &str = "crates/grax-storage/src";
@@ -613,6 +685,37 @@ mod tests {
                 found.push(path);
             }
         }
+    }
+
+    /// The `.rs` files and manifests under `dir` that the repository tracks: build output
+    /// directories are not part of the committed tree.
+    fn tracked_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("directory readable") {
+            let path = entry.expect("entry readable").path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name != "target") {
+                    tracked_files(&path, found);
+                }
+            } else if path.extension().is_some_and(|extension| extension == "rs")
+                || path.file_name().is_some_and(|name| name == "Cargo.toml")
+            {
+                found.push(path);
+            }
+        }
+    }
+
+    fn working_tree_list(root: &std::path::Path, dir: &str) -> Result<Vec<RepoPath>, String> {
+        let mut found = Vec::new();
+        if root.join(dir).is_dir() {
+            tracked_files(&root.join(dir), &mut found);
+        }
+        found
+            .iter()
+            .map(|file| {
+                let relative = file.strip_prefix(root).expect("under the root");
+                RepoPath::parse(relative.to_str().expect("utf-8 path"))
+            })
+            .collect()
     }
 
     fn read_working_tree(
@@ -630,17 +733,7 @@ mod tests {
         is_backend_gated(
             &RepoPath::parse(relative).expect("path"),
             &mut |path| read_working_tree(root, path),
-            &mut |dir| {
-                let mut found = Vec::new();
-                rust_files(&root.join(dir), &mut found);
-                found
-                    .iter()
-                    .map(|file| {
-                        let relative = file.strip_prefix(root).expect("under the root");
-                        RepoPath::parse(relative.to_str().expect("utf-8 path"))
-                    })
-                    .collect()
-            },
+            &mut |dir| working_tree_list(root, dir),
             &mut RouteScans::default(),
         )
     }
@@ -704,35 +797,51 @@ mod tests {
 
     #[test]
     fn no_path_redirect_or_include_reaches_the_gated_module() {
+        use crate::coverage_diff::source_routes::{reaches, scan_workspace, Route};
+
         let root = crate::feature_policy::workspace_root();
-        let mut files = Vec::new();
-        for member in std::fs::read_dir(root.join("crates")).expect("crates readable") {
-            let member = member.expect("entry readable").path();
-            for part in ["src", "tests", "benches", "examples"] {
-                if member.join(part).is_dir() {
-                    rust_files(&member.join(part), &mut files);
-                }
-            }
+        let workspace = scan_workspace(&mut |path| read_working_tree(&root, path), &mut |dir| {
+            working_tree_list(&root, dir)
+        })
+        .expect("the workspace scans");
+        assert!(workspace.files.len() > 100, "{}", workspace.files.len());
+
+        // Every member of the workspace lives under a scanned root.
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("manifest");
+        let members = manifest
+            .split("members = [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("members list");
+        for member in members
+            .split(',')
+            .map(|member| member.trim().trim_matches('"'))
+        {
+            assert!(
+                crate::coverage_diff::source_routes::WORKSPACE_ROOTS
+                    .iter()
+                    .any(|scanned| member == *scanned || member.starts_with(&format!("{scanned}/"))),
+                "member {member} is outside the scanned roots"
+            );
         }
-        assert!(!files.is_empty());
-        for file in files {
-            let text = std::fs::read_to_string(&file).expect("source readable");
-            let redirects = text.lines().filter(|line| {
-                let line = line.trim_start();
-                line.starts_with("#[path")
-                    || line.starts_with("#![path")
-                    || line.contains("include")
-            });
-            for line in redirects {
-                assert!(
-                    !line.contains("rocks_impl"),
-                    "{} redirects into the gated module: {line}",
-                    file.display()
-                );
-            }
-        }
-        let storage_lib = std::fs::read_to_string(root.join(STORAGE_SRC).join("kv/mod.rs"))
-            .expect("source readable");
-        assert!(!storage_lib.contains("#[path"));
+
+        // Nothing is unresolved, and the module's file and directory are not named by any route.
+        let unresolved: Vec<&Route> = workspace
+            .routes
+            .iter()
+            .filter(|route| matches!(route, Route::Unresolved(_)))
+            .collect();
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        let module = RepoPath::parse(&format!("{GATED_DIR}/mod.rs")).expect("path");
+        assert!(workspace.files.contains(&module));
+        assert!(!reaches(&workspace.routes, &module));
+        assert!(
+            workspace
+                .routes
+                .iter()
+                .any(|route| matches!(route, Route::Resolved(target)
+                    if target.as_str() == "crates/grax-cli/src/statement_worker.rs")),
+            "the scan sees the existing unrelated redirect"
+        );
     }
 }

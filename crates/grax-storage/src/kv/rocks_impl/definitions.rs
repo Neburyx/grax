@@ -60,7 +60,12 @@ pub(super) fn create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
 /// Creates a store at a leaf that did not exist: the leaf directory is reserved first with a
 /// create that fails if anything is there, so a directory that appeared after the caller's check
 /// is refused rather than adopted. The parent must already exist. A failed create removes the
-/// reservation only while it is still empty.
+/// reservation, but only while the path still names the directory that was reserved (see
+/// [`Reservation`]) and only while it is empty.
+///
+/// The native create acts on the path by name. Like [`open_native`] and the lifecycle's destroy,
+/// this assumes the path keeps naming the same directory for the duration of the call; a process
+/// that can swap the path in that window already controls its parent.
 pub(super) fn create_reserved(path: &Path) -> Result<NativeDb, StorageError> {
     create_reserved_with(path, create_native)
 }
@@ -76,16 +81,56 @@ fn create_reserved_with(
         }
         Err(error) => return Err(StorageError::Io(error.to_string())),
     }
+    let reservation = Reservation::of(path);
     native(path).map_err(|error| {
-        let _ = std::fs::remove_dir(path);
+        reservation.release(path);
         busy_or_io(path, &error)
     })
+}
+
+/// The identity of the directory a create reserved, so that cleanup removes only that directory.
+/// On unix it is the device and inode read without following a link. Elsewhere no identity is
+/// read and cleanup removes the path if it is empty, as it did before the identity existed.
+struct Reservation(#[cfg(unix)] Option<(u64, u64)>);
+
+impl Reservation {
+    fn of(path: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            Self(directory_identity(path))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Self()
+        }
+    }
+
+    /// Removes the reserved directory if the path still names it and it is empty. A directory that
+    /// replaced it is left alone, and `remove_dir` never removes a non-empty one. The identity is
+    /// checked before the removal, not atomically with it: a replacement inside that window is the
+    /// stable-path precondition of [`create_reserved`].
+    fn release(&self, path: &Path) {
+        #[cfg(unix)]
+        if self.0.is_none() || directory_identity(path) != self.0 {
+            return;
+        }
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
+#[cfg(unix)]
+fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
 }
 
 /// Strict open: neither the store nor a family may be created. The binding would create a missing
 /// directory itself before the engine looks, so the directory is checked again here, immediately
 /// before the native open. The remaining window between that check and the binding's own directory
-/// creation is not closed: the path must stay in place for the duration of the open.
+/// creation is not closed: the path must keep naming the same directory for the duration of the
+/// open, the same stable-path precondition as create and destroy.
 pub(super) fn open_native(path: &Path) -> Result<NativeDb, StorageError> {
     if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(StorageError::Io(format!(
@@ -362,6 +407,38 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
         assert_eq!(std::fs::read(&blocker).unwrap(), b"a file, not a directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_create_leaves_a_directory_that_replaced_its_reservation() {
+        let dir = ScratchDir::new();
+        let blocker = dir.root().join("blocker");
+        std::fs::write(&blocker, b"a file, not a directory").unwrap();
+
+        let store = dir.root().join("store");
+        let moved = dir.root().join("moved-reservation");
+        let replace_then_fail = |path: &Path| {
+            std::fs::rename(path, &moved).unwrap();
+            std::fs::create_dir(path).unwrap();
+            create_native(&blocker.join("child"))
+        };
+        assert!(create_reserved_with(&store, replace_then_fail).is_err());
+        assert!(store.is_dir(), "the replacement was removed");
+        assert!(std::fs::read_dir(&store).unwrap().next().is_none());
+        assert!(moved.is_dir(), "the original reservation was touched");
+
+        let linked = dir.root().join("linked");
+        let target = dir.root().join("link-target");
+        std::fs::create_dir(&target).unwrap();
+        let link_then_fail = |path: &Path| {
+            std::fs::remove_dir(path).unwrap();
+            std::os::unix::fs::symlink(&target, path).unwrap();
+            create_native(&blocker.join("child"))
+        };
+        assert!(create_reserved_with(&linked, link_then_fail).is_err());
+        assert!(std::fs::symlink_metadata(&linked).unwrap().is_symlink());
+        assert!(target.is_dir());
     }
 
     #[test]

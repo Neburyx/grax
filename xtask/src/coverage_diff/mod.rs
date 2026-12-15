@@ -16,6 +16,7 @@ pub mod path_identity;
 pub mod region_free;
 pub mod report;
 pub mod scope_policy;
+pub mod source_routes;
 pub mod test_only;
 
 #[cfg(test)]

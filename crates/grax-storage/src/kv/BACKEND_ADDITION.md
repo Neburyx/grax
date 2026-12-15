@@ -27,8 +27,17 @@ zeroes, propagate attempted measurement failures, and never open a second transa
 Maintenance must distinguish work from an already-reached fixed point and must propagate an error
 even when an earlier bounded pass performed work. Under RocksDB the binding's compaction call
 returns no status, so a compaction failure is observed through the engine's background error, which
-maintenance checks after each family; a flush error is returned directly. The fixed-point outcome
-reflects a change in the table-file list only when no such error was reported.
+maintenance checks after each family; a flush error is returned directly. The engine can also decline
+or abort a manual compaction without recording any error, and the binding does not expose a
+compaction call's status. For RocksDB, `AlreadyAtFixedPoint` therefore means only that a flush and a
+manual compaction pass of every family completed with no recorded background error and no change in
+the live table-file list; it is a narrower outcome than redb's and not a proof that nothing was left
+to compact.
+
+A directory-backed backend's create, open and destroy act on the target path by name. They assume the
+path keeps naming the same directory for the duration of the call; the checks made just before the
+native call, and the cleanup of a failed create (which removes only the directory it reserved, and
+only while it is empty), narrow the window and do not close it.
 
 The RocksDB `family_stored_bytes` is a figure of the live store, not of the snapshot's sequence. The
 neutral `SnapshotDiagnostics` trait describes its figure as snapshot-scoped, which holds for redb and

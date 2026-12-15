@@ -9,6 +9,9 @@
 //! such a build fails, so [`unselected_build_violations`] compiles `grax-storage` with no backend
 //! selected and expects the marked compile error. The RocksDB pin is read from two sources: the
 //! declarations in `cargo metadata` and the resolution in `cargo tree`.
+//! The support crates' backend forwarding ([`support_forwarding`]) is read the same two ways.
+
+pub mod support_forwarding;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1359,6 +1362,7 @@ fn evaluate() -> Vec<Violation> {
     }
     violations.extend(storage_selection_violations());
     violations.extend(rocksdb_policy_violations());
+    violations.extend(support_forwarding::support_forwarding_violations());
     violations
 }
 

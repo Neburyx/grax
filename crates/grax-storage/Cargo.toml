@@ -32,17 +32,21 @@ rustix.workspace = true
 fence-windows.workspace = true
 
 [dev-dependencies]
-grax-testkit.workspace = true
+# The edges that reach back into the support crates and into this crate are written out instead of
+# inherited: a member's `default-features = false` on a `workspace = true` inherit is ignored, and an
+# edge that enables defaults would select the default backend in every build of this crate's tests.
+grax-testkit = { path = "../grax-testkit", default-features = false }
 grax-core.workspace = true
-grax-index.workspace = true
-grax-topology.workspace = true
+grax-index = { path = "../grax-index", default-features = false }
+grax-topology = { path = "../grax-topology", default-features = false }
 proptest.workspace = true
 criterion.workspace = true
 rocksdb = { workspace = true, features = ["lz4", "zstd", "multi-threaded-cf", "bindgen-runtime"] }
 # Self-reference (mirrors grax-query's identical self-dependency-style enabling of
 # grax-traverse/control-test): unifies `fault-injection` on for this crate's own `tests/*.rs`
-# integration targets under `cargo nextest run --workspace`, with no xtask/CI wiring needed.
-grax-storage = { workspace = true, features = ["fault-injection"] }
+# integration targets under `cargo nextest run --workspace`, with no xtask/CI wiring needed. It enables no
+# default features, so it never selects a backend.
+grax-storage = { path = ".", default-features = false, features = ["fault-injection"] }
 
 [[bench]]
 name = "phase1_perf"

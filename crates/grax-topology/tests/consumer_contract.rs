@@ -448,6 +448,16 @@ fn engine_tokens() -> [String; 3] {
     ]
 }
 
+/// The manifest lines that may name the engine: the feature that forwards the backend selection to
+/// `grax-storage`. Nothing else in the crate may.
+fn allowed_manifest_lines() -> [String; 2] {
+    let feature = ["backend-", "re", "db"].concat();
+    [
+        format!("default = [\"{feature}\"]"),
+        format!("{feature} = [\"grax-storage/{feature}\"]"),
+    ]
+}
+
 fn crate_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -471,7 +481,15 @@ fn source_text_contract() {
     crate_files(Path::new(env!("CARGO_MANIFEST_DIR")), &mut files);
     assert!(files.len() >= 5, "scan found too few files: {files:?}");
     for file in files {
-        let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+        let mut text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+        if file.file_name().is_some_and(|name| name == "Cargo.toml") {
+            let allowed = allowed_manifest_lines();
+            text = text
+                .lines()
+                .filter(|line| !allowed.iter().any(|allowed| allowed == line.trim()))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         for token in engine_tokens() {
             assert!(
                 !text.contains(&token),

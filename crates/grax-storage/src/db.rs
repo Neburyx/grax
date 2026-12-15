@@ -523,8 +523,9 @@ impl Database {
     /// Otherwise identical to [`Database::create`] (default limits/memory/`NoopEffectsSink`).
     /// Portable -- see `kv::redb::fault::RedbFaultBackend`. Gated by the non-default
     /// `fault-injection` feature (or `cfg(test)`): this is test-only surface, not part of the
-    /// ordinary product build.
-    #[cfg(any(test, feature = "fault-injection"))]
+    /// ordinary product build. It needs the selected owner's fault-plan constructor, which only the
+    /// redb owner provides.
+    #[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
     #[doc(hidden)]
     pub fn create_with_fault_plan_for_test(
         path: impl AsRef<Path>,
@@ -5157,6 +5158,7 @@ mod phase5_tests {
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
+    #[cfg(feature = "backend-redb")]
     use redb::ReadableDatabase;
     use std::sync::atomic::AtomicUsize;
 
@@ -5356,6 +5358,7 @@ mod phase5_tests {
         );
     }
 
+    #[cfg(feature = "backend-redb")]
     #[test]
     fn lease_snapshot_with_malformed_commit_seq_releases_the_provisional_slot_exactly_once() {
         // `WriteSession::commit` re-derives `commit_seq` on every commit, so a malformed value can
@@ -5445,6 +5448,7 @@ mod phase5_tests {
         owned.close().unwrap();
     }
 
+    #[cfg(feature = "backend-redb")]
     #[test]
     fn create_validates_every_family_and_starts_at_commit_seq_zero() {
         let authority = TemporaryCleanupAuthority::new(

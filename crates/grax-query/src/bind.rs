@@ -33,6 +33,7 @@ use grax_core::{Diagnostic, DiagnosticIdentity, DiagnosticSpan, LabelId, PropKey
 use grax_storage::{Catalog, StorageError};
 
 use crate::ast::{BinaryOp, Expr, ExprKind};
+use crate::logical::first_aggregate;
 use crate::pattern::{Direction, NodePattern, PatternPath, VarLength};
 use crate::span::Span;
 use crate::statement::{
@@ -126,6 +127,11 @@ pub enum BindError {
     UnknownFunction { name: String, span: Span },
     #[error("'*' is only valid as count's argument, at {span}")]
     WildcardOnlyValidForCount { span: Span },
+    /// An aggregate call inside a `WHERE`. A `WHERE` keeps or drops one row, so there is nothing
+    /// for an aggregate to range over; a `WITH` aggregate is filtered through its alias instead.
+    /// `span` is the aggregate call.
+    #[error("aggregate function is not allowed in WHERE at {span}")]
+    AggregateInWhere { span: Span },
     /// ADR-066: a `MATCH`-derived pattern graph, within one query part, has more than one
     /// connected component (carried-free part) or a component touching no carried variable
     /// (carried part) — a disjoint-pattern join, rejected rather than silently executed as a
@@ -172,6 +178,7 @@ impl BindError {
             BindError::UndefinedVariable { .. } => grax_core::ErrorCode::UndefinedVariable,
             BindError::UnknownFunction { .. } => grax_core::ErrorCode::UnknownFunction,
             BindError::WildcardOnlyValidForCount { .. } => grax_core::ErrorCode::InvalidQuery,
+            BindError::AggregateInWhere { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::PatternNotConnected { .. } => grax_core::ErrorCode::UnsupportedStatement,
             BindError::WithItemNeedsAlias { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::VariableAlreadyBound { .. } => grax_core::ErrorCode::InvalidQuery,
@@ -710,6 +717,15 @@ impl<'c, C: Catalog> Binder<'c, C> {
     // rewrites the tree -- see this module's top doc.
     // ============================================================================================
 
+    /// [`Self::validate_expr`] for a `WHERE` predicate, which also may not call an aggregate.
+    fn validate_where(expr: &Expr, scope: &Scope) -> Result<(), BindError> {
+        Self::validate_expr(expr, scope)?;
+        match first_aggregate(expr) {
+            Some(span) => Err(BindError::AggregateInWhere { span }),
+            None => Ok(()),
+        }
+    }
+
     fn validate_expr(expr: &Expr, scope: &Scope) -> Result<(), BindError> {
         match &expr.kind {
             ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Wildcard => Ok(()),
@@ -872,7 +888,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             // part, avoiding a forward-reference reading that no rule calls for.
             let where_clause = match &m.where_clause {
                 Some(w) => {
-                    Self::validate_expr(w, &working)?;
+                    Self::validate_where(w, &working)?;
                     owned_where_clauses.push((w.clone(), own_slots));
                     Some(w.clone())
                 }
@@ -1347,7 +1363,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         }
         let where_clause = match &w.where_clause {
             Some(expr) => {
-                Self::validate_expr(expr, &next)?;
+                Self::validate_where(expr, &next)?;
                 Some(expr.clone())
             }
             None => None,

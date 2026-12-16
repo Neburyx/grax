@@ -1060,25 +1060,30 @@ fn wrap_write(input: LogicalPlan, write: &BoundWriteClause) -> LogicalPlan {
 }
 
 pub(crate) fn expr_contains_aggregate(expr: &Expr) -> bool {
+    first_aggregate(expr).is_some()
+}
+
+/// The span of the leftmost aggregate call in `expr`, or `None` if it calls none.
+pub(crate) fn first_aggregate(expr: &Expr) -> Option<Span> {
     match &expr.kind {
         ExprKind::Literal(_)
         | ExprKind::Parameter(_)
         | ExprKind::Variable(_)
-        | ExprKind::Wildcard => false,
-        ExprKind::PropertyAccess(base, _) => expr_contains_aggregate(base),
-        ExprKind::LabelTest(base, _) => expr_contains_aggregate(base),
-        ExprKind::ListLiteral(items) => items.iter().any(expr_contains_aggregate),
+        | ExprKind::Wildcard => None,
+        ExprKind::PropertyAccess(base, _) => first_aggregate(base),
+        ExprKind::LabelTest(base, _) => first_aggregate(base),
+        ExprKind::ListLiteral(items) => items.iter().find_map(first_aggregate),
         ExprKind::FunctionCall { name, args } => {
-            AGGREGATE_FUNCTIONS.contains(&name.as_str()) || args.iter().any(expr_contains_aggregate)
+            if AGGREGATE_FUNCTIONS.contains(&name.as_str()) {
+                Some(expr.span)
+            } else {
+                args.iter().find_map(first_aggregate)
+            }
         }
-        ExprKind::Unary { expr, .. } => expr_contains_aggregate(expr),
-        ExprKind::Binary { lhs, rhs, .. } => {
-            expr_contains_aggregate(lhs) || expr_contains_aggregate(rhs)
-        }
-        ExprKind::IsNull { expr, .. } => expr_contains_aggregate(expr),
-        ExprKind::InList { expr, list } => {
-            expr_contains_aggregate(expr) || expr_contains_aggregate(list)
-        }
+        ExprKind::Unary { expr, .. } => first_aggregate(expr),
+        ExprKind::Binary { lhs, rhs, .. } => first_aggregate(lhs).or_else(|| first_aggregate(rhs)),
+        ExprKind::IsNull { expr, .. } => first_aggregate(expr),
+        ExprKind::InList { expr, list } => first_aggregate(expr).or_else(|| first_aggregate(list)),
     }
 }
 

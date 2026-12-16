@@ -457,3 +457,75 @@ fn unknown_function_in_a_prop_map_value() {
     insta::assert_debug_snapshot!(err);
     insta::assert_snapshot!(err.to_string());
 }
+
+// ============================================================================================
+// An aggregate has no value for a single row, so a `WHERE` may not call one.
+// ============================================================================================
+
+#[test]
+fn an_aggregate_in_where_is_rejected() {
+    // Each statement, with the aggregate call the error must point at.
+    let cases = [
+        ("MATCH (a:Person) WHERE count(a) > 0 RETURN a", "count(a)"),
+        ("MATCH (a:Person) WHERE count(*) > 0 RETURN a", "count(*)"),
+        (
+            "MATCH (a:Person) WHERE sum(a.age) > 0 RETURN a",
+            "sum(a.age)",
+        ),
+        (
+            "MATCH (a:Person) WHERE avg(a.age) > 0 RETURN a",
+            "avg(a.age)",
+        ),
+        (
+            "MATCH (a:Person) WHERE min(a.age) > 0 RETURN a",
+            "min(a.age)",
+        ),
+        (
+            "MATCH (a:Person) WHERE max(a.age) > 0 RETURN a",
+            "max(a.age)",
+        ),
+        (
+            "MATCH (a:Person) WHERE a.age IN collect(a.age) RETURN a",
+            "collect(a.age)",
+        ),
+        (
+            "MATCH (a:Person) WHERE a.age > 1 AND NOT count(a) IS NULL RETURN a",
+            "count(a)",
+        ),
+        (
+            "MATCH (a:Person) WHERE coalesce(min(a.age), 0) = 1 RETURN a",
+            "min(a.age)",
+        ),
+        (
+            "MATCH (a:Person) WITH a WHERE count(*) > 0 RETURN a",
+            "count(*)",
+        ),
+        (
+            "MATCH (a:Person) WITH a, count(a) AS c WHERE count(c) > 0 RETURN a",
+            "count(c)",
+        ),
+        (
+            "MATCH (a:Person) WITH a MATCH (a)-[:KNOWS]->(b) WHERE max(b.age) > 0 RETURN a",
+            "max(b.age)",
+        ),
+    ];
+    for (src, call) in cases {
+        match bind(src) {
+            Err(BindError::AggregateInWhere { span }) => {
+                assert_eq!(&src[span.start..span.end], call, "{src}");
+            }
+            other => panic!("{src}: expected AggregateInWhere, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_aggregate_outside_where_and_its_alias_inside_where_bind() {
+    for src in [
+        "MATCH (a:Person) WHERE a.age > 0 RETURN count(a)",
+        "MATCH (a:Person) WITH count(a) AS c WHERE c > 0 RETURN c",
+        "MATCH (a:Person) WITH a, count(*) AS c WHERE c > 0 AND a.age > 0 RETURN a",
+    ] {
+        bind(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+}

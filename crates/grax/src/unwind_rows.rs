@@ -161,6 +161,9 @@ fn shift_bind_error(error: BindError, prefix_len: usize) -> BindError {
         BindError::WildcardOnlyValidForCount { span } => BindError::WildcardOnlyValidForCount {
             span: shift_span(span, prefix_len),
         },
+        BindError::AggregateInWhere { span } => BindError::AggregateInWhere {
+            span: shift_span(span, prefix_len),
+        },
         BindError::PatternNotConnected { span } => BindError::PatternNotConnected {
             span: shift_span(span, prefix_len),
         },

@@ -127,11 +127,12 @@ pub enum BindError {
     UnknownFunction { name: String, span: Span },
     #[error("'*' is only valid as count's argument, at {span}")]
     WildcardOnlyValidForCount { span: Span },
-    /// An aggregate call inside a `WHERE`. A `WHERE` keeps or drops one row, so there is nothing
-    /// for an aggregate to range over; a `WITH` aggregate is filtered through its alias instead.
-    /// `span` is the aggregate call.
-    #[error("aggregate function is not allowed in WHERE at {span}")]
-    AggregateInWhere { span: Span },
+    /// An aggregate call in an expression that is evaluated for one row, where there is nothing
+    /// for it to range over: `WHERE`, a property map, `SET` or `DELETE`. An aggregate computed by
+    /// a `WITH` is used there through its alias. `place` names the construct and `span` is the
+    /// aggregate call.
+    #[error("aggregate function is not allowed in {place} at {span}")]
+    AggregateNotAllowed { place: &'static str, span: Span },
     /// ADR-066: a `MATCH`-derived pattern graph, within one query part, has more than one
     /// connected component (carried-free part) or a component touching no carried variable
     /// (carried part) — a disjoint-pattern join, rejected rather than silently executed as a
@@ -178,7 +179,7 @@ impl BindError {
             BindError::UndefinedVariable { .. } => grax_core::ErrorCode::UndefinedVariable,
             BindError::UnknownFunction { .. } => grax_core::ErrorCode::UnknownFunction,
             BindError::WildcardOnlyValidForCount { .. } => grax_core::ErrorCode::InvalidQuery,
-            BindError::AggregateInWhere { .. } => grax_core::ErrorCode::InvalidQuery,
+            BindError::AggregateNotAllowed { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::PatternNotConnected { .. } => grax_core::ErrorCode::UnsupportedStatement,
             BindError::WithItemNeedsAlias { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::VariableAlreadyBound { .. } => grax_core::ErrorCode::InvalidQuery,
@@ -706,7 +707,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         props
             .iter()
             .map(|(k, v)| {
-                Self::validate_expr(v, scope)?;
+                Self::validate_per_row(v, scope, "a property map")?;
                 Ok((self.resolve_propkey(k)?, v.clone()))
             })
             .collect()
@@ -717,11 +718,13 @@ impl<'c, C: Catalog> Binder<'c, C> {
     // rewrites the tree -- see this module's top doc.
     // ============================================================================================
 
-    /// [`Self::validate_expr`] for a `WHERE` predicate, which also may not call an aggregate.
-    fn validate_where(expr: &Expr, scope: &Scope) -> Result<(), BindError> {
+    /// [`Self::validate_expr`] for an expression evaluated for one row, which also may not call
+    /// an aggregate: it would have no rows to range over and would evaluate to `NULL`. `place`
+    /// names the construct in the error.
+    fn validate_per_row(expr: &Expr, scope: &Scope, place: &'static str) -> Result<(), BindError> {
         Self::validate_expr(expr, scope)?;
         match first_aggregate(expr) {
-            Some(span) => Err(BindError::AggregateInWhere { span }),
+            Some(span) => Err(BindError::AggregateNotAllowed { place, span }),
             None => Ok(()),
         }
     }
@@ -888,7 +891,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             // part, avoiding a forward-reference reading that no rule calls for.
             let where_clause = match &m.where_clause {
                 Some(w) => {
-                    Self::validate_where(w, &working)?;
+                    Self::validate_per_row(w, &working, "WHERE")?;
                     owned_where_clauses.push((w.clone(), own_slots));
                     Some(w.clone())
                 }
@@ -1171,7 +1174,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 span,
             } => {
                 let slot = self.lookup_bound_variable(variable, scope, *span)?;
-                Self::validate_expr(value, scope)?;
+                Self::validate_per_row(value, scope, "SET")?;
                 BoundSetItem::Property {
                     slot,
                     key: self.resolve_propkey(key)?,
@@ -1281,7 +1284,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         scope: &Scope,
     ) -> Result<BoundDeleteClause, BindError> {
         for item in &d.items {
-            Self::validate_expr(item, scope)?;
+            Self::validate_per_row(item, scope, "DELETE")?;
         }
         Ok(BoundDeleteClause {
             detach: d.detach,
@@ -1363,7 +1366,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         }
         let where_clause = match &w.where_clause {
             Some(expr) => {
-                Self::validate_where(expr, &next)?;
+                Self::validate_per_row(expr, &next, "WHERE")?;
                 Some(expr.clone())
             }
             None => None,

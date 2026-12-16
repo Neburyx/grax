@@ -1039,7 +1039,7 @@ mod phase5_error {
         UndefinedVariable,
         UnknownFunction,
         WildcardOnlyValidForCount,
-        AggregateInWhere,
+        AggregateNotAllowed,
         PatternNotConnected,
         WithItemNeedsAlias,
         VariableAlreadyBound,
@@ -1055,7 +1055,7 @@ mod phase5_error {
             BindError::WildcardOnlyValidForCount { .. } => {
                 BindVariantTag::WildcardOnlyValidForCount
             }
-            BindError::AggregateInWhere { .. } => BindVariantTag::AggregateInWhere,
+            BindError::AggregateNotAllowed { .. } => BindVariantTag::AggregateNotAllowed,
             BindError::PatternNotConnected { .. } => BindVariantTag::PatternNotConnected,
             BindError::WithItemNeedsAlias { .. } => BindVariantTag::WithItemNeedsAlias,
             BindError::VariableAlreadyBound { .. } => BindVariantTag::VariableAlreadyBound,
@@ -1086,7 +1086,7 @@ mod phase5_error {
 
     const BIND_UUS_SPAN: Span = Span::new(871, 878);
 
-    const BIND_AIW_SPAN: Span = Span::new(881, 889);
+    const BIND_ANA_SPAN: Span = Span::new(881, 889);
 
     const BIND_STORAGE_BUSY_SECRET: &str = "SECRET-05e3c-storage-busy-7a8b";
 
@@ -1114,8 +1114,9 @@ mod phase5_error {
             span: BIND_UF_SPAN,
         };
         let wildcard_only = BindError::WildcardOnlyValidForCount { span: BIND_WC_SPAN };
-        let aggregate_in_where = BindError::AggregateInWhere {
-            span: BIND_AIW_SPAN,
+        let aggregate_not_allowed = BindError::AggregateNotAllowed {
+            place: "WHERE",
+            span: BIND_ANA_SPAN,
         };
         let pattern_not_connected = BindError::PatternNotConnected {
             span: BIND_PNC_SPAN,
@@ -1174,11 +1175,11 @@ mod phase5_error {
                 vec![BIND_WC_SPAN.to_string()],
             ),
             (
-                "AggregateInWhere",
-                &aggregate_in_where,
-                BindVariantTag::AggregateInWhere,
+                "AggregateNotAllowed",
+                &aggregate_not_allowed,
+                BindVariantTag::AggregateNotAllowed,
                 ErrorCode::InvalidQuery,
-                vec![BIND_AIW_SPAN.to_string()],
+                vec![BIND_ANA_SPAN.to_string()],
             ),
             (
                 "PatternNotConnected",
@@ -1262,7 +1263,7 @@ mod phase5_error {
             ("UndefinedVariable", &undefined_variable as &BindError),
             ("UnknownFunction", &unknown_function),
             ("WildcardOnlyValidForCount", &wildcard_only),
-            ("AggregateInWhere", &aggregate_in_where),
+            ("AggregateNotAllowed", &aggregate_not_allowed),
             ("PatternNotConnected", &pattern_not_connected),
             ("WithItemNeedsAlias", &with_item_needs_alias),
             ("VariableAlreadyBound", &variable_already_bound),
@@ -1295,7 +1296,7 @@ mod phase5_error {
         assert_eq!(
             code_counts.get(&ErrorCode::InvalidQuery).copied(),
             Some(5),
-            "WildcardOnlyValidForCount, AggregateInWhere, WithItemNeedsAlias, VariableAlreadyBound, \
+            "WildcardOnlyValidForCount, AggregateNotAllowed, WithItemNeedsAlias, VariableAlreadyBound, \
          and VarLengthNotAllowedInCreate must all collapse to InvalidQuery"
         );
         assert_eq!(

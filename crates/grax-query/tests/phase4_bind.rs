@@ -511,10 +511,11 @@ fn an_aggregate_in_where_is_rejected() {
     ];
     for (src, call) in cases {
         match bind(src) {
-            Err(BindError::AggregateInWhere { span }) => {
+            Err(BindError::AggregateNotAllowed { place, span }) => {
+                assert_eq!(place, "WHERE", "{src}");
                 assert_eq!(&src[span.start..span.end], call, "{src}");
             }
-            other => panic!("{src}: expected AggregateInWhere, got {other:?}"),
+            other => panic!("{src}: expected AggregateNotAllowed, got {other:?}"),
         }
     }
 }
@@ -525,6 +526,76 @@ fn an_aggregate_outside_where_and_its_alias_inside_where_bind() {
         "MATCH (a:Person) WHERE a.age > 0 RETURN count(a)",
         "MATCH (a:Person) WITH count(a) AS c WHERE c > 0 RETURN c",
         "MATCH (a:Person) WITH a, count(*) AS c WHERE c > 0 AND a.age > 0 RETURN a",
+    ] {
+        bind(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+}
+
+#[test]
+fn an_aggregate_in_a_property_map_set_or_delete_is_rejected() {
+    // Each statement, with the construct the error must name and the call it must point at.
+    let map = "a property map";
+    let cases = [
+        ("MATCH (a:Person {age: count(a)}) RETURN a", map, "count(a)"),
+        (
+            "MATCH (a:Person)-[:KNOWS {age: max(a.age)}]->(b) RETURN a",
+            map,
+            "max(a.age)",
+        ),
+        ("CREATE (:Person {age: count(*)})", map, "count(*)"),
+        (
+            "MATCH (a:Person) CREATE (a)-[:KNOWS {age: sum(a.age)}]->(:Person)",
+            map,
+            "sum(a.age)",
+        ),
+        (
+            "MATCH (a:Person) SET a = {age: avg(a.age)}",
+            map,
+            "avg(a.age)",
+        ),
+        (
+            "MATCH (a:Person) SET a += {age: min(a.age)}",
+            map,
+            "min(a.age)",
+        ),
+        ("MATCH (a:Person) SET a.age = count(a)", "SET", "count(a)"),
+        (
+            "MATCH (a:Person) SET a.age = coalesce(max(a.age), 1)",
+            "SET",
+            "max(a.age)",
+        ),
+        ("MATCH (a:Person) DELETE count(a)", "DELETE", "count(a)"),
+        (
+            "MATCH (a:Person) DETACH DELETE a, collect(a)",
+            "DELETE",
+            "collect(a)",
+        ),
+        (
+            "MATCH (a:Person) SET a.age = count(a) WITH a RETURN a",
+            "SET",
+            "count(a)",
+        ),
+    ];
+    for (src, expected_place, call) in cases {
+        match bind(src) {
+            Err(BindError::AggregateNotAllowed { place, span }) => {
+                assert_eq!(place, expected_place, "{src}");
+                assert_eq!(&src[span.start..span.end], call, "{src}");
+            }
+            other => panic!("{src}: expected AggregateNotAllowed, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_aggregate_alias_can_be_written_and_an_aggregating_projection_still_binds() {
+    for src in [
+        "MATCH (a:Person) WITH a, count(*) AS c SET a.age = c",
+        "MATCH (a:Person) WITH count(a) AS c CREATE (:Person {age: c})",
+        "MATCH (a:Person {age: 1}) SET a.age = 2 RETURN count(a)",
+        "CREATE (a:Person) RETURN count(a)",
+        "MATCH (a:Person) RETURN a.name, count(*) ORDER BY count(*)",
+        "MATCH (a:Person) WITH a.name AS n, count(*) AS c ORDER BY count(*) RETURN n, c",
     ] {
         bind(src).unwrap_or_else(|e| panic!("{src}: {e}"));
     }

@@ -79,8 +79,8 @@ pub enum StorageError {
         /// shape or its layout); `compatibility.detected.schema` tells the two apart.
         found: u64,
         expected: u64,
-        /// Both sides of the rejected open. `found` and `expected` are the schema numbers of this
-        /// value, so the two views cannot disagree.
+        /// Both sides of the rejected open or create. `found` and `expected` are the schema numbers
+        /// of this value, so the two views cannot disagree.
         compatibility: Box<CompatibilityMismatch>,
     },
     /// `create` met a target that already exists. Create never replaces, truncates, re-keys or
@@ -167,8 +167,8 @@ pub enum StorageError {
 }
 
 impl StorageError {
-    /// A rejected open whose cause is a compatibility mismatch. `found` is the detected schema, or
-    /// `0` when the rejection read none; `expected` is the schema the build intended.
+    /// A rejected open or create whose cause is a compatibility mismatch. `found` is the detected
+    /// schema, or `0` when the rejection read none; `expected` is the schema the build intended.
     pub(crate) fn migration_required(mismatch: CompatibilityMismatch) -> Self {
         StorageError::MigrationRequired {
             found: mismatch.detected.schema.unwrap_or(0),

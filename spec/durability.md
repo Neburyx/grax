@@ -164,17 +164,18 @@ hang, never forcibly invalidate a retained Rust handle.
     with the same diagnostic, which carries no schema in that case; a target it does not recognise
     keeps its existing refusal. Under RocksDB, `open` also rejects, with the same diagnostic, a store
     whose column families are not exactly the ones Grax defines (a missing or an extra one, or a
-    family listing that cannot be read, for a directory holding `CURRENT`) and a store whose reserved `default` column family holds
-    data. `create` never replaces, truncates, re-keys or adopts an existing target. A target
-    shaped like another engine's database is refused with the same migration-required diagnostic
-    (no schema); any other existing target (complete, incomplete, empty or unrecognised) is
-    refused with an invalid-argument refusal carrying the intended identity and the target's kind.
-    Under redb, an unrecognised directory (an unsupported file) and a FIFO keep their existing
-    refusals. No
-    automatic or in-place
-    migration ships in this change; the explicit offline migration command remains a P7
-    deliverable. Until then, operators must retain a verified backup or export of an older database
-    and build a fresh database through the supported ingest path.
+    family listing that cannot be read, for a directory holding `CURRENT`) and a store whose reserved
+    `default` column family holds data. Under redb, `open` likewise rejects, with the same
+    diagnostic, a database whose tables are not exactly the ones Grax defines (a missing, an extra
+    or a wrongly typed table). `create` never replaces, truncates, re-keys or adopts an existing
+    target. A target shaped like another engine's database is refused with the same
+    migration-required diagnostic (no schema); any other existing target (complete, incomplete,
+    empty or unrecognised) is refused with an invalid-argument refusal carrying the intended
+    identity and the target's kind. Under redb, an unrecognised directory (an unsupported file) and
+    a FIFO keep their existing refusals. No automatic or in-place migration ships in this change;
+    the explicit offline migration command remains a later deliverable. Until then, operators must
+    retain a verified backup or export of an older database and build a fresh database through the
+    supported ingest path.
 
 ## 7. Corruption / monitoring
 

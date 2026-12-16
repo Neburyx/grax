@@ -2435,6 +2435,10 @@ impl DatabaseOwner for RedbDatabaseOwner {
             },
         )
         .map_err(layout_rejection)?;
+        // The metadata table is read before any other family is validated, so a wrongly typed one
+        // is a typed layout finding here and not an engine error from the metadata read.
+        open_family(&txn, CfId::Meta)
+            .map_err(|error| family_validation_error(CfId::Meta, error))?;
         drop(txn);
         Ok(Self { inner })
     }
@@ -3033,6 +3037,8 @@ mod tests {
         WrongEngine,
         /// The `meta` table does not exist.
         MissingMeta,
+        /// The `meta` table exists with a value type other than the one the layout defines.
+        WrongMetaValue,
         /// One ordinary table the layout does not define.
         ExtraTable,
         /// One multimap table the layout does not define.
@@ -3055,7 +3061,11 @@ mod tests {
         let db = redb::Database::create(path).unwrap();
         let w = db.begin_write().unwrap();
 
-        if !matches!(drift, FixtureDrift::MissingMeta) {
+        if matches!(drift, FixtureDrift::WrongMetaValue) {
+            let wrong = redb::TableDefinition::<&str, u64>::new("meta");
+            let mut table = w.open_table(wrong).unwrap();
+            table.insert(tables::M_SCHEMA_VERSION, 3).unwrap();
+        } else if !matches!(drift, FixtureDrift::MissingMeta) {
             let mut table = w.open_table(definitions::META).unwrap();
             let schema = match drift {
                 FixtureDrift::SchemaTwo => 2,
@@ -3093,6 +3103,7 @@ mod tests {
             | FixtureDrift::MissingEngine
             | FixtureDrift::WrongEngine
             | FixtureDrift::MissingMeta
+            | FixtureDrift::WrongMetaValue
             | FixtureDrift::ExtraTable
             | FixtureDrift::ExtraMultimapTable => {
                 let mut table = w.open_table(definitions::NODES).unwrap();
@@ -8118,6 +8129,16 @@ mod tests {
             StorageError::Io(reported) => assert_eq!(reported, text),
             other => panic!("unexpected error {other:?}"),
         }
+    }
+
+    #[test]
+    fn wrongly_typed_meta_table_fails_open_with_a_mistyped_finding() {
+        let (authority, path) = fixture_path("wrong-meta", FixtureDrift::WrongMetaValue);
+        assert_eq!(redb_fingerprint(&path).tables.len(), 24);
+        assert_rejected_open_is_inert(&path, redb_fingerprint, |error| {
+            assert_layout_rejection(error, LayoutFinding::Mistyped { family: "meta" })
+        });
+        authority.checked_cleanup().unwrap();
     }
 
     #[test]

@@ -127,9 +127,8 @@ pub enum BindError {
     UnknownFunction { name: String, span: Span },
     #[error("'*' is only valid as count's argument, at {span}")]
     WildcardOnlyValidForCount { span: Span },
-    /// An aggregate call in an expression that is evaluated for one row, where there is nothing
-    /// for it to range over: `WHERE`, a property map, `SET` or `DELETE`. An aggregate computed by
-    /// a `WITH` is used there through its alias. `place` names the construct and `span` is the
+    /// An aggregate call where there is nothing for it to range over: `WHERE`, a property map,
+    /// `SET`, `DELETE`, `SKIP` or `LIMIT`. `place` names the construct and `span` is the
     /// aggregate call.
     #[error("aggregate function is not allowed in {place} at {span}")]
     AggregateNotAllowed { place: &'static str, span: Span },
@@ -707,7 +706,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         props
             .iter()
             .map(|(k, v)| {
-                Self::validate_per_row(v, scope, "a property map")?;
+                Self::validate_non_aggregating(v, scope, "a property map")?;
                 Ok((self.resolve_propkey(k)?, v.clone()))
             })
             .collect()
@@ -718,10 +717,14 @@ impl<'c, C: Catalog> Binder<'c, C> {
     // rewrites the tree -- see this module's top doc.
     // ============================================================================================
 
-    /// [`Self::validate_expr`] for an expression evaluated for one row, which also may not call
-    /// an aggregate: it would have no rows to range over and would evaluate to `NULL`. `place`
-    /// names the construct in the error.
-    fn validate_per_row(expr: &Expr, scope: &Scope, place: &'static str) -> Result<(), BindError> {
+    /// [`Self::validate_expr`] for an expression outside a projection body and its `ORDER BY`,
+    /// which also may not call an aggregate: it would have no rows to range over and would
+    /// evaluate to `NULL`. `place` names the construct in the error.
+    fn validate_non_aggregating(
+        expr: &Expr,
+        scope: &Scope,
+        place: &'static str,
+    ) -> Result<(), BindError> {
         Self::validate_expr(expr, scope)?;
         match first_aggregate(expr) {
             Some(span) => Err(BindError::AggregateNotAllowed { place, span }),
@@ -891,7 +894,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             // part, avoiding a forward-reference reading that no rule calls for.
             let where_clause = match &m.where_clause {
                 Some(w) => {
-                    Self::validate_per_row(w, &working, "WHERE")?;
+                    Self::validate_non_aggregating(w, &working, "WHERE")?;
                     owned_where_clauses.push((w.clone(), own_slots));
                     Some(w.clone())
                 }
@@ -1174,7 +1177,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 span,
             } => {
                 let slot = self.lookup_bound_variable(variable, scope, *span)?;
-                Self::validate_per_row(value, scope, "SET")?;
+                Self::validate_non_aggregating(value, scope, "SET")?;
                 BoundSetItem::Property {
                     slot,
                     key: self.resolve_propkey(key)?,
@@ -1284,7 +1287,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         scope: &Scope,
     ) -> Result<BoundDeleteClause, BindError> {
         for item in &d.items {
-            Self::validate_per_row(item, scope, "DELETE")?;
+            Self::validate_non_aggregating(item, scope, "DELETE")?;
         }
         Ok(BoundDeleteClause {
             detach: d.detach,
@@ -1359,14 +1362,14 @@ impl<'c, C: Catalog> Binder<'c, C> {
             Self::validate_expr(&oi.expr, &next)?;
         }
         if let Some(skip) = &w.skip {
-            Self::validate_expr(skip, &next)?;
+            Self::validate_non_aggregating(skip, &next, "SKIP")?;
         }
         if let Some(limit) = &w.limit {
-            Self::validate_expr(limit, &next)?;
+            Self::validate_non_aggregating(limit, &next, "LIMIT")?;
         }
         let where_clause = match &w.where_clause {
             Some(expr) => {
-                Self::validate_per_row(expr, &next, "WHERE")?;
+                Self::validate_non_aggregating(expr, &next, "WHERE")?;
                 Some(expr.clone())
             }
             None => None,
@@ -1438,10 +1441,10 @@ impl<'c, C: Catalog> Binder<'c, C> {
             Self::validate_expr(&oi.expr, &combined)?;
         }
         if let Some(skip) = &r.skip {
-            Self::validate_expr(skip, &combined)?;
+            Self::validate_non_aggregating(skip, &combined, "SKIP")?;
         }
         if let Some(limit) = &r.limit {
-            Self::validate_expr(limit, &combined)?;
+            Self::validate_non_aggregating(limit, &combined, "LIMIT")?;
         }
 
         Ok(BoundProjection {

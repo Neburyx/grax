@@ -600,3 +600,44 @@ fn an_aggregate_alias_can_be_written_and_an_aggregating_projection_still_binds()
         bind(src).unwrap_or_else(|e| panic!("{src}: {e}"));
     }
 }
+
+#[test]
+fn an_aggregate_in_skip_or_limit_is_rejected() {
+    // `coalesce` would otherwise swallow the aggregate's NULL and run with the fallback.
+    let cases = [
+        (
+            "MATCH (a:Person) RETURN a LIMIT coalesce(count(*), 1)",
+            "LIMIT",
+            "count(*)",
+        ),
+        (
+            "MATCH (a:Person) RETURN a SKIP coalesce(count(a), 0)",
+            "SKIP",
+            "count(a)",
+        ),
+        (
+            "MATCH (a:Person) RETURN a LIMIT count(a)",
+            "LIMIT",
+            "count(a)",
+        ),
+        (
+            "MATCH (a:Person) WITH a SKIP max(a.age) RETURN a",
+            "SKIP",
+            "max(a.age)",
+        ),
+        (
+            "MATCH (a:Person) WITH a.age AS n LIMIT coalesce(min(n), 1) RETURN n",
+            "LIMIT",
+            "min(n)",
+        ),
+    ];
+    for (src, expected_place, call) in cases {
+        match bind(src) {
+            Err(BindError::AggregateNotAllowed { place, span }) => {
+                assert_eq!(place, expected_place, "{src}");
+                assert_eq!(&src[span.start..span.end], call, "{src}");
+            }
+            other => panic!("{src}: expected AggregateNotAllowed, got {other:?}"),
+        }
+    }
+}

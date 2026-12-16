@@ -750,6 +750,12 @@ mod tests {
                     let latch = Arc::new(CapLatch::new(arrived_tx));
                     let mut hook = TestHook::default();
                     hook.latch = Some(Arc::clone(&latch));
+                    // A second gate, ahead of `Columns`. `latch` alone parks a drive only after it
+                    // has published `Columns`, which a fast producer can do before its offer is
+                    // first polled, resolving that offer at once.
+                    let (held_tx, _held_rx) = std::sync::mpsc::channel::<()>();
+                    let pre_columns = Arc::new(CapLatch::new(held_tx));
+                    hook.pre_columns_hold = Some(Arc::clone(&pre_columns));
                     let exec = ServerReadExecutor::new_with_hook(
                         db.clone(),
                         &read_cfg(concurrency, inflight, 8),
@@ -757,13 +763,15 @@ mod tests {
                         hook,
                     );
                     let _latch_release = CapLatchRelease(Arc::clone(&latch));
+                    let _pre_columns_release = CapLatchRelease(Arc::clone(&pre_columns));
 
                     let src = "MATCH (p:Person) RETURN p.name";
                     let expected_running = concurrency.min(wave);
 
-                    // Offer all `wave` reads; each must poll to Pending immediately (parked
-                    // in-drive if it got a permit, waiting on the permit semaphore otherwise --
-                    // `wave <= inflight` above rules out an immediate `AdmissionFull` here).
+                    // Offer all `wave` reads; each must poll to Pending immediately (held before
+                    // publishing `Columns` if it got a permit, waiting on the permit semaphore
+                    // otherwise -- `wave <= inflight` above rules out an immediate `AdmissionFull`
+                    // here).
                     let mut offers = Vec::new();
                     for _ in 0..wave {
                         let mut fut = Box::pin(exec.execute_read(
@@ -778,6 +786,8 @@ mod tests {
                         );
                         offers.push(fut);
                     }
+                    // Every offer has been polled, so drives may now publish `Columns`.
+                    pre_columns.open();
 
                     // Exactly `expected_running` reach the shared latch (the rest wait on the
                     // permit semaphore, signaling nothing).

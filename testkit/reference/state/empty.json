@@ -1,0 +1,22 @@
+{
+  "provenance": {
+    "target": "reference_state",
+    "family": "state",
+    "row": "empty",
+    "redb": "4.2.0",
+    "grax_commit": "a51c406934fb07db17f2f71f2b3dcdc4f1540ed6",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:17db81db997b7258",
+  "lines": [
+    "commit_seq 0",
+    "node_count 0",
+    "edge_count 0",
+    "max_degree_upper_bound 0",
+    "all_nodes []",
+    "label 0 cardinality=0 nodes=[]",
+    "reltype 0 count=0",
+    "node 0 absent",
+    "edge 0 absent"
+  ]
+}

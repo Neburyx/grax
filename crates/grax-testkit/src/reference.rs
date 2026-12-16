@@ -1,0 +1,646 @@
+//! Committed reference outputs recorded from the redb engine, and the check that compares the
+//! selected engine with them.
+//!
+//! A row is one named test and one file under `testkit/reference/`. A row test compares what the
+//! selected engine produces with that file. With `GRAX_RECORD_REFERENCE=1` and
+//! `GRAX_REFERENCE_COMMIT=$(git rev-parse HEAD)` it writes the file and then fails.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use grax_core::{PropMap, Value};
+use grax_storage::{EngineIdentity, StorageError};
+use serde_json::Value as Json;
+
+pub mod state;
+
+/// Pinned directory of the committed reference outputs (repo-root `testkit/reference/`).
+pub const REFERENCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testkit/reference");
+
+const LOCKFILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
+const RECORD_VAR: &str = "GRAX_RECORD_REFERENCE";
+const COMMIT_VAR: &str = "GRAX_REFERENCE_COMMIT";
+
+/// One reference output: the file `<family>/<row>.json`, checked by the test `test` of the test
+/// binary `target`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Row {
+    pub family: &'static str,
+    pub row: &'static str,
+    pub target: &'static str,
+    pub test: &'static str,
+}
+
+impl Row {
+    pub fn path(&self, dir: &Path) -> PathBuf {
+        dir.join(self.family).join(format!("{}.json", self.row))
+    }
+}
+
+const fn state_row(row: &'static str, test: &'static str) -> Row {
+    Row {
+        family: "state",
+        row,
+        target: "reference_state",
+        test,
+    }
+}
+
+/// Every reference output. It does not depend on the engine, so a row whose test is compiled out or
+/// deleted is still listed here.
+pub const ROWS: &[Row] = &[
+    state_row("empty", "empty_matches_reference"),
+    state_row("chain", "chain_matches_reference"),
+    state_row("wide_properties", "wide_properties_matches_reference"),
+    state_row("supernode", "supernode_matches_reference"),
+    state_row("tree", "tree_matches_reference"),
+    state_row("complete_graph", "complete_graph_matches_reference"),
+    state_row(
+        "parallel_edges_and_self_loops",
+        "parallel_edges_and_self_loops_matches_reference",
+    ),
+];
+
+pub fn row(family: &str, row: &str) -> &'static Row {
+    ROWS.iter()
+        .find(|r| r.family == family && r.row == row)
+        .unwrap_or_else(|| panic!("reference row {family}/{row} is not registered"))
+}
+
+/// The engine this build selects.
+pub fn selected_engine() -> EngineIdentity {
+    match StorageError::target_exists_for_test() {
+        StorageError::TargetExists { compatibility } => compatibility.intended.engine,
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+/// One line per value. Floats are written as their bits, so `-0.0` and NaN payloads stay distinct.
+pub fn render_value(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(b) => format!("bool:{b}"),
+        Value::Int(i) => format!("int:{i}"),
+        Value::Float(f) => format!("float:{:016x}", f.to_bits()),
+        Value::Str(s) => format!("str:{}", quote(s)),
+        Value::Bytes(bytes) => {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("bytes:{hex}")
+        }
+        Value::List(items) => {
+            let items: Vec<String> = items.iter().map(render_value).collect();
+            format!("list:[{}]", items.join(","))
+        }
+        Value::Map(map) => {
+            let entries: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{}={}", quote(k), render_value(v)))
+                .collect();
+            format!("map:{{{}}}", entries.join(","))
+        }
+    }
+}
+
+pub fn render_props(props: &PropMap) -> String {
+    let entries: Vec<String> = props
+        .iter()
+        .map(|(k, v)| format!("{}={}", k.get(), render_value(v)))
+        .collect();
+    format!("{{{}}}", entries.join(","))
+}
+
+fn quote(text: &str) -> String {
+    Json::String(text.to_owned()).to_string()
+}
+
+/// FNV-1a 64 over every line and its newline.
+pub fn digest(lines: &[String]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in lines.iter().flat_map(|l| l.bytes().chain(*b"\n")) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("fnv1a64:{hash:016x}")
+}
+
+/// Why a row did not pass.
+#[derive(Debug)]
+pub enum Refusal {
+    Missing(PathBuf),
+    Malformed(String),
+    Provenance(String),
+    EmptyBody,
+    Digest {
+        stored: String,
+        computed: String,
+    },
+    /// The first differing line, numbered from 1. `None` is a line one side does not have.
+    Differs {
+        line: usize,
+        expected: Option<String>,
+        actual: Option<String>,
+        expected_lines: usize,
+        actual_lines: usize,
+    },
+    NotRedb(EngineIdentity),
+    Write(String),
+    /// The file was written. A recording run never passes.
+    Recorded(PathBuf),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(path) => write!(f, "no reference file at {}", path.display()),
+            Self::Malformed(why) => write!(f, "unreadable reference file: {why}"),
+            Self::Provenance(why) => write!(f, "bad provenance: {why}"),
+            Self::EmptyBody => write!(f, "the reference body is empty"),
+            Self::Digest { stored, computed } => {
+                write!(f, "digest {stored} does not match the lines ({computed})")
+            }
+            Self::Differs {
+                line,
+                expected,
+                actual,
+                expected_lines,
+                actual_lines,
+            } => write!(
+                f,
+                "differs from the reference at line {line}\n  expected: {expected:?}\n  actual:   \
+                 {actual:?}\n  ({expected_lines} expected lines, {actual_lines} produced)"
+            ),
+            Self::NotRedb(engine) => write!(f, "only redb records references, not {engine:?}"),
+            Self::Write(why) => write!(f, "could not write the reference file: {why}"),
+            Self::Recorded(path) => write!(
+                f,
+                "recorded {}; unset {RECORD_VAR} to compare",
+                path.display()
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Provenance {
+    pub target: String,
+    pub family: String,
+    pub row: String,
+    pub redb: String,
+    pub grax_commit: String,
+    /// `none` or the decimal seed of the operations that built the state.
+    pub seed: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Fixture {
+    pub provenance: Provenance,
+    pub digest: String,
+    pub lines: Vec<String>,
+}
+
+impl Fixture {
+    pub fn read(dir: &Path, row: &Row) -> Result<Self, Refusal> {
+        let path = row.path(dir);
+        let text = std::fs::read_to_string(&path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => Refusal::Missing(path.clone()),
+            _ => Refusal::Malformed(error.to_string()),
+        })?;
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Result<Self, Refusal> {
+        let json: Json =
+            serde_json::from_str(text).map_err(|error| Refusal::Malformed(error.to_string()))?;
+        let field = |name: &str| {
+            json["provenance"][name]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Refusal::Provenance(format!("no {name}")))
+        };
+        let provenance = Provenance {
+            target: field("target")?,
+            family: field("family")?,
+            row: field("row")?,
+            redb: field("redb")?,
+            grax_commit: field("grax_commit")?,
+            seed: field("seed")?,
+        };
+        let digest = json["digest"]
+            .as_str()
+            .ok_or_else(|| Refusal::Malformed("no digest".to_owned()))?
+            .to_owned();
+        let lines = json["lines"]
+            .as_array()
+            .and_then(|a| a.iter().map(|l| l.as_str().map(str::to_owned)).collect())
+            .ok_or_else(|| Refusal::Malformed("lines is not a list of strings".to_owned()))?;
+        Ok(Self {
+            provenance,
+            digest,
+            lines,
+        })
+    }
+
+    /// Written by hand so the field order, and so the file's bytes, do not depend on how
+    /// `serde_json` was built.
+    fn to_text(&self) -> String {
+        let p = &self.provenance;
+        let provenance: Vec<String> = [
+            ("target", &p.target),
+            ("family", &p.family),
+            ("row", &p.row),
+            ("redb", &p.redb),
+            ("grax_commit", &p.grax_commit),
+            ("seed", &p.seed),
+        ]
+        .iter()
+        .map(|(name, value)| format!("    \"{name}\": {}", quote(value)))
+        .collect();
+        let lines: Vec<String> = self
+            .lines
+            .iter()
+            .map(|l| format!("    {}", quote(l)))
+            .collect();
+        format!(
+            "{{\n  \"provenance\": {{\n{}\n  }},\n  \"digest\": {},\n  \"lines\": [\n{}\n  ]\n}}\n",
+            provenance.join(",\n"),
+            quote(&self.digest),
+            lines.join(",\n")
+        )
+    }
+
+    /// Make the digest match the lines again, so that an altered fixture fails on its values.
+    pub fn reseal(&mut self) {
+        self.digest = digest(&self.lines);
+    }
+
+    pub fn verify(&self, row: &Row, seed: Option<u64>, produced: &[String]) -> Result<(), Refusal> {
+        self.verify_provenance(row, seed)?;
+        if self.lines.is_empty() {
+            return Err(Refusal::EmptyBody);
+        }
+        let computed = digest(&self.lines);
+        if computed != self.digest {
+            return Err(Refusal::Digest {
+                stored: self.digest.clone(),
+                computed,
+            });
+        }
+        let longest = self.lines.len().max(produced.len());
+        match (0..longest).find(|&i| self.lines.get(i) != produced.get(i)) {
+            None => Ok(()),
+            Some(i) => Err(Refusal::Differs {
+                line: i + 1,
+                expected: self.lines.get(i).cloned(),
+                actual: produced.get(i).cloned(),
+                expected_lines: self.lines.len(),
+                actual_lines: produced.len(),
+            }),
+        }
+    }
+
+    fn verify_provenance(&self, row: &Row, seed: Option<u64>) -> Result<(), Refusal> {
+        let p = &self.provenance;
+        let seed = seed.map_or_else(|| "none".to_owned(), |s| s.to_string());
+        for (name, found, wanted) in [
+            ("target", &p.target, row.target),
+            ("family", &p.family, row.family),
+            ("row", &p.row, row.row),
+            ("seed", &p.seed, seed.as_str()),
+        ] {
+            if found != wanted {
+                return Err(Refusal::Provenance(format!(
+                    "{name} is {found:?}, expected {wanted:?}"
+                )));
+            }
+        }
+        let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if p.redb.split('.').count() != 3 || !p.redb.split('.').all(numeric) {
+            return Err(Refusal::Provenance(format!(
+                "redb version {:?} is not x.y.z",
+                p.redb
+            )));
+        }
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        if p.grax_commit.len() != 40 || !p.grax_commit.bytes().all(hex) {
+            return Err(Refusal::Provenance(format!(
+                "grax_commit {:?} is not a full commit hash",
+                p.grax_commit
+            )));
+        }
+        Ok(())
+    }
+}
+
+enum Mode {
+    Compare,
+    Record {
+        engine: EngineIdentity,
+        commit: String,
+        redb: String,
+    },
+}
+
+fn run_row(
+    dir: &Path,
+    row: &Row,
+    seed: Option<u64>,
+    produced: &[String],
+    mode: Mode,
+) -> Result<(), Refusal> {
+    let (engine, commit, redb) = match mode {
+        Mode::Compare => return Fixture::read(dir, row)?.verify(row, seed, produced),
+        Mode::Record {
+            engine,
+            commit,
+            redb,
+        } => (engine, commit, redb),
+    };
+    if engine != EngineIdentity::Redb {
+        return Err(Refusal::NotRedb(engine));
+    }
+    let fixture = Fixture {
+        provenance: Provenance {
+            target: row.target.to_owned(),
+            family: row.family.to_owned(),
+            row: row.row.to_owned(),
+            redb,
+            grax_commit: commit,
+            seed: seed.map_or_else(|| "none".to_owned(), |s| s.to_string()),
+        },
+        digest: digest(produced),
+        lines: produced.to_vec(),
+    };
+    // Nothing is written that compare mode would refuse.
+    fixture.verify(row, seed, produced)?;
+    let path = row.path(dir);
+    std::fs::create_dir_all(path.parent().expect("a row path has a parent"))
+        .and_then(|()| std::fs::write(&path, fixture.to_text()))
+        .map_err(|error| Refusal::Write(error.to_string()))?;
+    Err(Refusal::Recorded(path))
+}
+
+fn redb_version(lockfile: &str) -> Option<String> {
+    let mut versions = lockfile
+        .split("[[package]]")
+        .filter(|package| package.lines().any(|l| l == "name = \"redb\""))
+        .filter_map(|package| {
+            package
+                .lines()
+                .find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"'))
+        });
+    let version = versions.next()?;
+    versions.next().is_none().then(|| version.to_owned())
+}
+
+fn mode_from_environment() -> Mode {
+    if std::env::var(RECORD_VAR).as_deref() != Ok("1") {
+        return Mode::Compare;
+    }
+    let commit = std::env::var(COMMIT_VAR)
+        .unwrap_or_else(|_| panic!("{RECORD_VAR}=1 also needs {COMMIT_VAR}"));
+    let lockfile = std::fs::read_to_string(LOCKFILE).expect("read Cargo.lock");
+    Mode::Record {
+        engine: selected_engine(),
+        commit,
+        redb: redb_version(&lockfile).expect("exactly one redb package in Cargo.lock"),
+    }
+}
+
+/// The body of a row test: compare `produced` with the row's reference, or record it. It panics on
+/// an unregistered row, on a caller that is not the registered test, and on any [`Refusal`].
+pub fn check_row(family: &str, name: &str, target: &str, seed: Option<u64>, produced: &[String]) {
+    let row = row(family, name);
+    assert_eq!(target, row.target, "{family}/{name}: wrong test binary");
+    // The test harness names each test's thread after the test.
+    assert_eq!(
+        std::thread::current().name(),
+        Some(row.test),
+        "{family}/{name}: wrong test"
+    );
+    let dir = Path::new(REFERENCE_DIR);
+    if let Err(refusal) = run_row(dir, row, seed, produced, mode_from_environment()) {
+        panic!("reference {family}/{name}: {refusal}");
+    }
+}
+
+fn listing_difference(listed: &BTreeSet<&str>, expected: &BTreeSet<&str>) -> Option<String> {
+    if listed == expected {
+        return None;
+    }
+    let missing: Vec<_> = expected.difference(listed).collect();
+    let unregistered: Vec<_> = listed.difference(expected).collect();
+    Some(format!(
+        "missing tests {missing:?}, unregistered tests {unregistered:?}"
+    ))
+}
+
+/// Require the running test binary to list exactly the registered row tests of `target` plus
+/// `others`, its tests that are not rows.
+pub fn assert_listing(target: &str, others: &[&str]) {
+    let binary = std::env::current_exe().expect("path of the test binary");
+    let output = Command::new(binary)
+        .args(["--list", "--format", "terse"])
+        .output()
+        .expect("list the test binary");
+    assert!(output.status.success(), "listing failed: {output:?}");
+    let text = String::from_utf8(output.stdout).expect("test names are UTF-8");
+    let listed = text
+        .lines()
+        .filter_map(|l| l.strip_suffix(": test"))
+        .collect();
+    let expected = ROWS
+        .iter()
+        .filter(|r| r.target == target)
+        .map(|r| r.test)
+        .chain(others.iter().copied())
+        .collect();
+    if let Some(difference) = listing_difference(&listed, &expected) {
+        panic!("{target}: {difference}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grax_core::PropKeyId;
+    use std::collections::BTreeMap;
+
+    const ROW: Row = state_row("sample", "sample_matches_reference");
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let name = format!("grax-reference-{}-{tag}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn body() -> Vec<String> {
+        vec!["commit_seq 1".to_owned(), "node_count 2".to_owned()]
+    }
+
+    fn record_as(dir: &Path, engine: EngineIdentity) -> Result<(), Refusal> {
+        let mode = Mode::Record {
+            engine,
+            commit: COMMIT.to_owned(),
+            redb: "4.2.0".to_owned(),
+        };
+        run_row(dir, &ROW, None, &body(), mode)
+    }
+
+    fn recorded(dir: &Path) -> Fixture {
+        assert!(matches!(
+            record_as(dir, EngineIdentity::Redb),
+            Err(Refusal::Recorded(_))
+        ));
+        Fixture::read(dir, &ROW).unwrap()
+    }
+
+    #[test]
+    fn recording_writes_a_file_that_then_compares() {
+        let dir = Scratch::new("record");
+        let fixture = recorded(&dir.0);
+        assert_eq!(fixture.lines, body());
+        run_row(&dir.0, &ROW, None, &body(), Mode::Compare).unwrap();
+    }
+
+    #[test]
+    fn recording_is_refused_on_another_engine() {
+        let dir = Scratch::new("engine");
+        assert!(matches!(
+            record_as(&dir.0, EngineIdentity::RocksDb),
+            Err(Refusal::NotRedb(EngineIdentity::RocksDb))
+        ));
+        assert!(!ROW.path(&dir.0).exists());
+    }
+
+    #[test]
+    fn an_altered_value_is_reported_after_the_digest_is_recomputed() {
+        let dir = Scratch::new("altered");
+        let mut fixture = recorded(&dir.0);
+        fixture.lines[1] = "node_count 3".to_owned();
+        assert!(matches!(
+            fixture.verify(&ROW, None, &body()),
+            Err(Refusal::Digest { .. })
+        ));
+        fixture.reseal();
+        assert!(matches!(
+            fixture.verify(&ROW, None, &body()),
+            Err(Refusal::Differs { line: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn a_shorter_or_longer_body_is_a_difference() {
+        let dir = Scratch::new("length");
+        let fixture = recorded(&dir.0);
+        let mut longer = body();
+        longer.push("edge_count 0".to_owned());
+        for produced in [&body()[..1], &longer[..]] {
+            assert!(matches!(
+                fixture.verify(&ROW, None, produced),
+                Err(Refusal::Differs { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_refused() {
+        let dir = Scratch::new("missing");
+        assert!(matches!(
+            run_row(&dir.0, &ROW, None, &body(), Mode::Compare),
+            Err(Refusal::Missing(_))
+        ));
+    }
+
+    #[test]
+    fn missing_or_wrong_provenance_is_refused() {
+        let dir = Scratch::new("provenance");
+        let fixture = recorded(&dir.0);
+        let without_commit = fixture.to_text().replace("\"grax_commit\"", "\"other\"");
+        assert!(matches!(
+            Fixture::parse(&without_commit),
+            Err(Refusal::Provenance(_))
+        ));
+        let alterations: [fn(&mut Provenance); 6] = [
+            |p| p.target = "another_target".to_owned(),
+            |p| p.family = "another_family".to_owned(),
+            |p| p.row = "another_row".to_owned(),
+            |p| p.seed = "7".to_owned(),
+            |p| p.redb = "4".to_owned(),
+            |p| p.grax_commit = "HEAD".to_owned(),
+        ];
+        for alter in alterations {
+            let mut altered = fixture.clone();
+            alter(&mut altered.provenance);
+            assert!(matches!(
+                altered.verify(&ROW, None, &body()),
+                Err(Refusal::Provenance(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn an_empty_body_is_refused() {
+        let dir = Scratch::new("empty");
+        let mut fixture = recorded(&dir.0);
+        fixture.lines.clear();
+        fixture.reseal();
+        assert!(matches!(
+            fixture.verify(&ROW, None, &[]),
+            Err(Refusal::EmptyBody)
+        ));
+    }
+
+    #[test]
+    fn values_render_to_distinct_text() {
+        let map = BTreeMap::from([(
+            "k".to_owned(),
+            Value::List(vec![Value::Null, Value::Bool(true)]),
+        )]);
+        let props = PropMap::from([
+            (PropKeyId(0), Value::Float(-0.0)),
+            (PropKeyId(1), Value::Float(0.0)),
+            (PropKeyId(2), Value::Int(i64::MIN)),
+            (PropKeyId(3), Value::Str("a\n\"é".to_owned())),
+            (PropKeyId(4), Value::Bytes(vec![0, 255])),
+            (PropKeyId(5), Value::Map(map)),
+        ]);
+        assert_eq!(
+            render_props(&props),
+            "{0=float:8000000000000000,1=float:0000000000000000,2=int:-9223372036854775808,\
+             3=str:\"a\\n\\\"é\",4=bytes:00ff,5=map:{\"k\"=list:[null,bool:true]}}"
+        );
+    }
+
+    #[test]
+    fn a_listing_difference_names_both_sides() {
+        let listed = BTreeSet::from(["a", "b"]);
+        assert_eq!(listing_difference(&listed, &listed), None);
+        let difference = listing_difference(&listed, &BTreeSet::from(["a", "c"])).unwrap();
+        assert_eq!(
+            difference,
+            "missing tests [\"c\"], unregistered tests [\"b\"]"
+        );
+    }
+
+    #[test]
+    fn the_redb_version_needs_exactly_one_package() {
+        let package = "[[package]]\nname = \"redb\"\nversion = \"4.2.0\"\n";
+        assert_eq!(redb_version(package).as_deref(), Some("4.2.0"));
+        assert_eq!(redb_version(""), None);
+        assert_eq!(redb_version(&package.repeat(2)), None);
+    }
+}

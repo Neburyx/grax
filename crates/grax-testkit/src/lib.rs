@@ -11,6 +11,7 @@ pub mod gen;
 pub mod oracle;
 pub mod owned;
 pub mod process;
+pub mod reference;
 pub mod temporary;
 pub mod unwind;
 pub mod vectors;

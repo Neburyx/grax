@@ -736,7 +736,6 @@ dependencies = [
  "grax-traverse",
  "insta",
  "proptest",
- "redb",
  "thiserror",
  "tracing",
  "tracing-subscriber",

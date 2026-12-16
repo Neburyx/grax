@@ -5172,6 +5172,7 @@ mod phase5_statement {
     /// than once" -- either would let a failed durable commit still reach effects consumption, or publish
     /// one commit's effects twice -- without adding any production hook: it reads and reasons about the
     /// real source text, never instruments it.
+    #[cfg(feature = "backend-redb")]
     fn assert_write_txn_commit_publishes_in_order() {
         const DB_SRC: &str = include_str!("../../grax-storage/src/db.rs");
         const REDB_SRC: &str = include_str!("../../grax-storage/src/kv/redb/mod.rs");
@@ -5256,22 +5257,21 @@ mod phase5_statement {
         );
     }
 
-    /// Slice 05f5 review correction, finding 1: a private, test-local raw `redb` enumeration proving
-    /// **total** table cardinality for `index_by_definition`/`index_jobs` after one successful `CREATE
-    /// INDEX` (or a rejected duplicate that must leave that exact state unchanged) -- not merely that the
-    /// intended definition/job exists, and not merely that `due_index_jobs()`/the next densely-allocated
-    /// id are clean. Neither of those typed proofs would catch a real extra durable row that bypasses
-    /// both: an `Online` terminal orphan job at a non-adjacent id (never returned by `due_index_jobs()`,
-    /// whose state filter is `Building`/`Dropping` only) or an unrelated `index_by_definition` row for a
-    /// different `(label, prop)` pair. Opens the file directly with `redb` -- never through
-    /// `grax_storage`, and adding no storage production API -- so the caller must drop its
-    /// `grax_storage::Database` first, releasing the Grax path lock and redb handle, before calling this.
-    /// Table names/key-value shapes are the exact durable schema (`grax-storage/src/tables.rs`):
+    /// Total table cardinality for `index_by_definition`/`index_jobs` after one successful `CREATE
+    /// INDEX` (or a rejected duplicate that must leave that exact state unchanged) -- not merely that
+    /// the intended definition/job exists, and not merely that `due_index_jobs()`/the next
+    /// densely-allocated id are clean. Neither of those typed proofs would catch a real extra durable
+    /// row that bypasses both: an `Online` terminal orphan job at a non-adjacent id (never returned by
+    /// `due_index_jobs()`, whose state filter is `Building`/`Dropping` only) or an unrelated
+    /// `index_by_definition` row for a different `(label, prop)` pair. Reads both families, unfiltered,
+    /// through the neutral `Database::index_ddl_rows_for_test` seam from a fresh snapshot of the
+    /// committed state; the caller must hold no open read view.
+    /// Key/value shapes are the exact durable schema (`grax-storage/src/tables.rs`):
     /// `index_by_definition: (LabelId,PropKeyId) -> (IndexId,Generation)`, both `[u8;8]` big-endian pairs;
-    /// `index_jobs: IndexJobId(u32) -> postcard(JobRecord)` (only the raw `u32` key is inspected here --
-    /// the existing typed read-product/`JobRecord` assertions already cover value contents).
+    /// `index_jobs: IndexJobId(u32) -> postcard(JobRecord)` (only the job id is inspected here -- the
+    /// existing typed read-product/`JobRecord` assertions already cover value contents).
     fn assert_exact_ddl_table_contents(
-        authority: &TemporaryCleanupAuthority,
+        db: &Database,
         expected_label: u32,
         expected_prop: u32,
         expected_index_id: u32,
@@ -5279,54 +5279,11 @@ mod phase5_statement {
         expected_job_id: u32,
         context: &str,
     ) {
-        use redb::ReadableDatabase as _;
-        use redb::ReadableTable as _;
-
-        const RAW_INDEX_BY_DEFINITION: redb::TableDefinition<&[u8; 8], &[u8; 8]> =
-            redb::TableDefinition::new("index_by_definition");
-        const RAW_INDEX_JOBS: redb::TableDefinition<u32, &[u8]> =
-            redb::TableDefinition::new("index_jobs");
-
-        let raw_owned =
-            OwnedTemporaryDatabase::create(authority, |path| redb::Database::open(path))
-                .unwrap_or_else(|e| panic!("{context}: raw redb open failed: {e}"));
-        let raw_db = raw_owned.handle();
-        let txn = raw_db
-            .begin_read()
-            .unwrap_or_else(|e| panic!("{context}: raw redb begin_read failed: {e}"));
-
-        let definitions: Vec<([u8; 8], [u8; 8])> = {
-            let table = txn.open_table(RAW_INDEX_BY_DEFINITION).unwrap_or_else(|e| {
-                panic!("{context}: opening raw index_by_definition failed: {e}")
-            });
-            table
-                .iter()
-                .unwrap_or_else(|e| {
-                    panic!("{context}: iterating raw index_by_definition failed: {e}")
-                })
-                .map(|row| {
-                    let (k, v) = row.unwrap_or_else(|e| {
-                        panic!("{context}: reading a raw index_by_definition row failed: {e}")
-                    });
-                    (*k.value(), *v.value())
-                })
-                .collect()
-        };
-        let job_ids: Vec<u32> = {
-            let table = txn
-                .open_table(RAW_INDEX_JOBS)
-                .unwrap_or_else(|e| panic!("{context}: opening raw index_jobs failed: {e}"));
-            table
-                .iter()
-                .unwrap_or_else(|e| panic!("{context}: iterating raw index_jobs failed: {e}"))
-                .map(|row| {
-                    let (k, _v) = row.unwrap_or_else(|e| {
-                        panic!("{context}: reading a raw index_jobs row failed: {e}")
-                    });
-                    k.value()
-                })
-                .collect()
-        };
+        let rows = db
+            .index_ddl_rows_for_test()
+            .unwrap_or_else(|e| panic!("{context}: listing the DDL table rows failed: {e}"));
+        let definitions = rows.definitions;
+        let job_ids: Vec<u32> = rows.jobs.iter().map(|(id, _)| *id).collect();
 
         let expected_key = {
             let mut k = [0u8; 8];
@@ -5344,18 +5301,16 @@ mod phase5_statement {
         assert_eq!(
             definitions,
             vec![(expected_key, expected_value)],
-            "{context}: raw index_by_definition must contain exactly one row -- the intended \
+            "{context}: index_by_definition must contain exactly one row -- the intended \
          (label,prop)->(index_id,generation) mapping and nothing else (no unrelated definition, no \
          orphan)"
         );
         assert_eq!(
         job_ids,
         vec![expected_job_id],
-        "{context}: raw index_jobs must contain exactly one row -- the intended job_id and nothing \
+        "{context}: index_jobs must contain exactly one row -- the intended job_id and nothing \
          else (no terminal orphan, no adjacent or non-adjacent extra row)"
     );
-        drop(txn);
-        raw_owned.close().unwrap();
     }
 
     /// Slice 05f5 review correction, finding 2: a structural, test-local source proof over the real
@@ -5502,6 +5457,7 @@ mod phase5_statement {
         // Slice 05f5 review correction, finding 2B: prove `WriteTxn::commit` durably commits before
         // ever publishing dictionary entries, consuming effects, or waking the scheduler, structurally,
         // before any behavioral assertion below.
+        #[cfg(feature = "backend-redb")]
         assert_write_txn_commit_publishes_in_order();
 
         // Slice 05f5 review correction, finding 2: prove the read lane's `EXPLAIN` arm is exactly
@@ -5793,13 +5749,11 @@ mod phase5_statement {
             );
             drop(view);
 
-            drop(borrowed);
-            drop(owned);
-            // Slice 05f5 review correction, finding 1: total raw-table cardinality, not merely "the
-            // intended row exists" -- exactly one index_by_definition row and one index_jobs row, and
-            // nothing else, immediately after one successful CREATE INDEX.
+            // Total table cardinality, not merely "the intended row exists" -- exactly one
+            // index_by_definition row and one index_jobs row, and nothing else, immediately after one
+            // successful CREATE INDEX.
             assert_exact_ddl_table_contents(
-                &authority,
+                db,
                 label_id.get(),
                 prop_id.get(),
                 index_id,
@@ -5807,6 +5761,8 @@ mod phase5_statement {
                 job_id,
                 "05f5 success-ddl",
             );
+            drop(borrowed);
+            drop(owned);
         }
 
         // ---- Success 4: EXPLAIN over a read, a write, and DDL -> unprofiled Plan, never mutating ------
@@ -7084,13 +7040,11 @@ mod phase5_statement {
         );
             drop(view);
 
-            drop(borrowed);
-            drop(owned);
-            // Slice 05f5 review correction, finding 1: the rejected duplicate must leave *exactly* the
-            // original complete raw-table contents unchanged -- one index_by_definition row, one
-            // index_jobs row, and nothing else (no extra job/definition of any kind).
+            // The rejected duplicate must leave *exactly* the original complete table contents
+            // unchanged -- one index_by_definition row, one index_jobs row, and nothing else (no extra
+            // job/definition of any kind).
             assert_exact_ddl_table_contents(
-                &authority,
+                db,
                 label_id.get(),
                 prop_id.get(),
                 orig_index_id,
@@ -7098,6 +7052,8 @@ mod phase5_statement {
                 orig_job_id,
                 "05f5 fail-duplicate-ddl",
             );
+            drop(borrowed);
+            drop(owned);
         }
     }
 

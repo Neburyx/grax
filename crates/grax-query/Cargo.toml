@@ -8,28 +8,27 @@ description = "Grax query engine: lexer, parser, AST, planner, executor (P4)."
 
 [dependencies]
 grax-core.workspace = true
-grax-traverse.workspace = true
-grax-index.workspace = true
-grax-topology.workspace = true
-grax-storage.workspace = true
+grax-traverse = { path = "../grax-traverse", default-features = false }
+grax-index = { path = "../grax-index", default-features = false }
+grax-topology = { path = "../grax-topology", default-features = false }
+grax-storage = { path = "../grax-storage", default-features = false }
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
-grax-testkit.workspace = true
-grax-traverse = { workspace = true, features = ["control-test"] }
-# Phase R Slice 6 sub-slice 6b: unifies the `fault-injection` feature on for this crate's own test
-# targets (`phase6d_slice1.rs` and `phase5_statement.rs`, both converted onto the neutral `FaultPlan`
-# seam) under a `--workspace` build -- mirrors this same file's own `grax-traverse`/`control-test`
-# self-reference and `grax/Cargo.toml`'s identical treatment.
-grax-storage = { workspace = true, features = ["fault-injection"] }
+grax-testkit = { path = "../grax-testkit", default-features = false }
+grax-traverse = { path = "../grax-traverse", default-features = false, features = ["control-test"] }
+# Unifies the `fault-injection` feature on for this crate's own test targets (`phase6d_slice1.rs` and
+# `phase5_statement.rs`, both on the neutral `FaultPlan` seam) under a `--workspace` build. Mirrors
+# this same file's `grax-traverse`/`control-test` dev edge above.
+grax-storage = { path = "../grax-storage", default-features = false, features = ["fault-injection"] }
 tracing-subscriber.workspace = true
-# Phase R Slice 6 sub-slice 6b: retained dev-only, never a production dependency, exclusively for
-# `phase5_statement.rs`'s unrelated raw `TableDefinition`/`redb::Database::open` DDL-cardinality
-# diagnostic (out of Slice 6 scope). Its prior reason -- `phase5_statement.rs`'s own
-# `redb::StorageBackend` commit-failure seam (`CommitFailBackend05f4`) -- was removed by FI-04's
-# conversion onto the neutral `FaultPlan` seam in this pass; no fault-seam use of `redb` remains
-# anywhere in this crate.
-redb.workspace = true
+
+[features]
+default = ["backend-redb"]
+# Forward the storage backend selection; the edges above enable no `grax-storage` default, so these
+# features are how a build of this crate selects a backend.
+backend-redb = ["grax-storage/backend-redb"]
+backend-rocksdb = ["grax-storage/backend-rocksdb"]

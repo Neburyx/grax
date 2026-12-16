@@ -335,6 +335,18 @@ impl Default for MemoryConfig {
     }
 }
 
+/// Every durable row of the index-definition and index-job families, as returned by
+/// [`Database::index_ddl_rows_for_test`]. Plain bytes and integers: the key and value encodings are
+/// the stored ones, with no engine type involved.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDdlRowsForTest {
+    /// `index_by_definition` rows, ascending by key: `([label BE][prop BE], [index_id BE][generation BE])`.
+    pub definitions: Vec<([u8; 8], [u8; 8])>,
+    /// `index_jobs` rows, ascending by job id: the id and the stored record bytes.
+    pub jobs: Vec<(u32, Vec<u8>)>,
+}
+
 /// A durable Grax database over the selected storage engine (single writer / many snapshot
 /// readers): a cheap, cloneable handle over one shared database core (Phase 5 Slice 01,
 /// ADR-002/018/043/045). Cloning does **not** reopen the backend, reacquire the path lock, or create
@@ -635,6 +647,40 @@ impl Database {
         }
         check("reltype_count sum vs edges", rc_sum, edges)?;
         Ok(())
+    }
+
+    /// **Test seam** (index DDL cardinality proofs): every durable row of the `index_by_definition`
+    /// and `index_jobs` families from one fresh snapshot, unfiltered. A typed read (`due_index_jobs`,
+    /// `index_job`, `index_definition`) cannot show an extra row it never looks up, such as a terminal
+    /// job at a non-adjacent id or a definition for an unrelated `(label, prop)` pair; this lists
+    /// everything, so a caller can assert the exact contents of both families.
+    #[doc(hidden)]
+    pub fn index_ddl_rows_for_test(&self) -> Result<IndexDdlRowsForTest, StorageError> {
+        let snapshot = self.snapshot_read()?;
+        let lease = snapshot.lease();
+
+        let mut definitions = Vec::new();
+        let mut cursor = lease.traverse(CfId::IndexByDefinition, TraversalBounds::UNBOUNDED)?;
+        while let Some(entry) = cursor.next_entry()? {
+            let key: [u8; 8] = entry.key().try_into().map_err(|_| {
+                StorageError::Codec("index_by_definition key not 8 bytes".to_owned())
+            })?;
+            let value: [u8; 8] = entry.value().try_into().map_err(|_| {
+                StorageError::Codec("index_by_definition value not 8 bytes".to_owned())
+            })?;
+            definitions.push((key, value));
+        }
+
+        let mut jobs = Vec::new();
+        let mut cursor = lease.traverse(CfId::IndexJobs, TraversalBounds::UNBOUNDED)?;
+        while let Some(entry) = cursor.next_entry()? {
+            let key: [u8; 4] = entry
+                .key()
+                .try_into()
+                .map_err(|_| StorageError::Codec("index_jobs key not 4 bytes".to_owned()))?;
+            jobs.push((u32::from_be_bytes(key), entry.value().to_vec()));
+        }
+        Ok(IndexDdlRowsForTest { definitions, jobs })
     }
 
     /// **Test seam** (recovery gate): overwrite the persisted schema version so a subsequent
@@ -7575,6 +7621,122 @@ mod phase5_tests {
         );
         drop(view);
         owned.close().unwrap();
+    }
+
+    /// `index_ddl_rows_for_test` lists every row of both families, unfiltered, in the stored
+    /// encodings: it agrees with what the typed reads report for each registered index, shows
+    /// nothing before any registration, and is unchanged by a rejected duplicate registration.
+    #[test]
+    fn index_ddl_rows_for_test_reports_every_definition_and_job_row() {
+        let owned = owned_db("index-ddl-rows-seam");
+        let db = owned.handle();
+
+        let empty = db.index_ddl_rows_for_test().unwrap();
+        assert!(empty.definitions.is_empty());
+        assert!(empty.jobs.is_empty());
+
+        let first = db.create_index_named("Person", "email").unwrap();
+        let second = db.create_index_named("Person", "age").unwrap();
+        let before_duplicate = db.index_ddl_rows_for_test().unwrap();
+        assert!(db.create_index_named("Person", "email").is_err());
+        let rows = db.index_ddl_rows_for_test().unwrap();
+        assert_eq!(rows, before_duplicate, "a rejected duplicate adds no row");
+
+        let mut expected_definitions = Vec::new();
+        for reg in [&first, &second] {
+            let rec = &reg.record;
+            let mut key = [0u8; 8];
+            key[0..4].copy_from_slice(&rec.label.get().to_be_bytes());
+            key[4..8].copy_from_slice(&rec.prop.get().to_be_bytes());
+            let mut value = [0u8; 8];
+            value[0..4].copy_from_slice(&rec.index_id.get().to_be_bytes());
+            value[4..8].copy_from_slice(&rec.generation.get().to_be_bytes());
+            expected_definitions.push((key, value));
+        }
+        expected_definitions.sort();
+        assert_eq!(rows.definitions, expected_definitions);
+
+        let view = db.snapshot_read().unwrap();
+        for reg in [&first, &second] {
+            let rec = &reg.record;
+            assert_eq!(
+                view.index_definition(rec.label.get(), rec.prop.get())
+                    .unwrap(),
+                Some((rec.index_id, rec.generation)),
+                "the typed read and the listed row describe the same definition"
+            );
+        }
+        drop(view);
+
+        let mut expected_jobs = vec![
+            (first.job_id.get(), &first.record),
+            (second.job_id.get(), &second.record),
+        ];
+        expected_jobs.sort_by_key(|(id, _)| *id);
+        assert_eq!(rows.jobs.len(), expected_jobs.len());
+        for ((id, bytes), (expected_id, expected_record)) in rows.jobs.iter().zip(&expected_jobs) {
+            assert_eq!(id, expected_id);
+            let decoded: JobRecord = decode(bytes).unwrap();
+            assert_eq!(&decoded, *expected_record);
+        }
+        owned.close().unwrap();
+    }
+
+    /// Under the redb selection the seam reports exactly what the persisted `index_by_definition` and
+    /// `index_jobs` tables hold when opened through the engine's own raw interface.
+    #[cfg(feature = "backend-redb")]
+    #[test]
+    fn index_ddl_rows_for_test_matches_the_raw_table_view() {
+        use redb::ReadableTable as _;
+
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("index-ddl-rows-raw-view").unwrap(),
+        );
+        let path = authority.path().unwrap();
+        let rows = {
+            let owned =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+            let db = owned.handle();
+            db.create_index_named("Person", "email").unwrap();
+            db.create_index_named("Person", "age").unwrap();
+            db.create_index_named("Movie", "title").unwrap();
+            db.index_ddl_rows_for_test().unwrap()
+        };
+        assert_eq!(rows.definitions.len(), 3);
+        assert_eq!(rows.jobs.len(), 3);
+
+        let definitions_table: redb::TableDefinition<&[u8; 8], &[u8; 8]> =
+            redb::TableDefinition::new("index_by_definition");
+        let jobs_table: redb::TableDefinition<u32, &[u8]> =
+            redb::TableDefinition::new("index_jobs");
+        let raw = redb::Database::open(&path).unwrap();
+        let read = raw.begin_read().unwrap();
+        let raw_definitions: Vec<([u8; 8], [u8; 8])> = read
+            .open_table(definitions_table)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| {
+                let (k, v) = row.unwrap();
+                (*k.value(), *v.value())
+            })
+            .collect();
+        let raw_jobs: Vec<(u32, Vec<u8>)> = read
+            .open_table(jobs_table)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| {
+                let (k, v) = row.unwrap();
+                (k.value(), v.value().to_vec())
+            })
+            .collect();
+        drop(read);
+        drop(raw);
+
+        assert_eq!(rows.definitions, raw_definitions);
+        assert_eq!(rows.jobs, raw_jobs);
+        authority.checked_cleanup().unwrap();
     }
 }
 

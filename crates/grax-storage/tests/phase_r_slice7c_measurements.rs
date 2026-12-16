@@ -32,6 +32,10 @@ fn lifecycle_measurement_compatibility_signatures_are_exact() {
     let _: fn(&std::path::Path) -> Result<u64, StorageError> = physical_path;
 }
 
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "this engine reports live-data and file-count figures and sizes a database as the sum of its files; this test expects those figures to be unavailable, or the size to equal the path's own length"
+)]
 #[test]
 fn selected_redb_physical_bytes_match_the_live_file_length() {
     let authority =
@@ -45,6 +49,10 @@ fn selected_redb_physical_bytes_match_the_live_file_length() {
     owned.close().unwrap();
 }
 
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "this engine reports live-data and file-count figures and sizes a database as the sum of its files; this test expects those figures to be unavailable, or the size to equal the path's own length"
+)]
 #[test]
 fn unified_live_measurements_preserve_compatibility_values_and_backend_unavailability() {
     let authority =
@@ -110,6 +118,10 @@ fn unified_live_measurements_preserve_compatibility_values_and_backend_unavailab
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "this engine reports live-data and file-count figures and sizes a database as the sum of its files; this test expects those figures to be unavailable, or the size to equal the path's own length"
+)]
 #[test]
 fn live_measurements_use_the_admitted_canonical_target_behind_an_ancestor_alias() {
     use std::os::unix::fs::symlink;

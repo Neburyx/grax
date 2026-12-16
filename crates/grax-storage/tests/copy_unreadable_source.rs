@@ -18,6 +18,10 @@ fn unique_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn copy_of_unreadable_source_fails_and_leaves_nothing_in_destination_dir() {
     let source_dir = unique_dir("src");

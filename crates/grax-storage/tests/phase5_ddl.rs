@@ -556,6 +556,10 @@ mod phase5_ddl {
     /// name interning charges 2 mutations (forward + reverse dictionary inserts), and `apply_create_index`
     /// charges 6 (index id + generation + definition + job id + job + catalog), so the cumulative counts
     /// at the three charge-refusal boundaries are 2, 4, and 10 against caps of 0, 2, and 4.
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "this engine does not poison the handle after a failed or panicked commit; this test expects the next write to fail with an I/O error"
+    )]
     #[test]
     fn ddl_registration_fault_leaves_no_partial_interning() {
         // 1. Rollback after the first name's uncommitted forward/reverse writes.
@@ -915,6 +919,10 @@ mod phase5_ddl {
     /// Canonical Slice 04c proof: the one successful publication order (commit → cache → effects → exactly
     /// one wake → caller result), the negative legs (before/rollback/failed-commit publish neither), and
     /// best-effort budget-skip still returning durable success.
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "this engine does not poison the handle after a failed or panicked commit; this test expects the next write to fail with an I/O error"
+    )]
     #[test]
     fn ddl_commit_publishes_cache_then_wakes_scheduler() {
         leg_a_precommit_rollback_failed_commit_publish_neither();

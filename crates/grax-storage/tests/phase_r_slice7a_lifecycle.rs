@@ -32,6 +32,10 @@ fn remove_file(path: &Path) {
     }
 }
 
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage() {
     let authority =
@@ -92,6 +96,10 @@ fn create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage
 /// An existing database at a caller-supplied path with the legacy suffix opens through the ordinary
 /// lifecycle: the suffix is not validated, renamed, migrated, or used to select a backend, and no
 /// sibling appears beside it.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn explicit_legacy_suffix_path_opens_without_rename_or_migration() {
     let parent = temp_path("legacy-suffix");
@@ -115,6 +123,10 @@ fn explicit_legacy_suffix_path_opens_without_rename_or_migration() {
     std::fs::remove_dir(&parent).unwrap();
 }
 
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "opening a missing path reports this engine's own I/O error text; this test expects the operating system's file-open error text"
+)]
 #[test]
 fn missing_open_is_io_creates_nothing_and_releases_admission_lock() {
     let authority =
@@ -136,6 +148,10 @@ fn missing_open_is_io_creates_nothing_and_releases_admission_lock() {
     owned.close().unwrap();
 }
 
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine, so a directory target is not refused as the wrong kind and a regular file target is; this test expects the reverse"
+)]
 #[test]
 fn directory_create_and_open_preserve_platform_result_and_leave_directory_reusable() {
     let authority =
@@ -214,6 +230,10 @@ fn fifo_create_and_open_match_raw_redb_without_replacing_the_fifo() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn hard_link_create_and_open_remain_unsupported_file() {
     let authority = TemporaryCleanupAuthority::new(

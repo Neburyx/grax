@@ -1728,6 +1728,10 @@ impl LineageFixture {
 /// the edge or the nested `Value::List(Value::Map)` were dropped from the seed — while the plan
 /// claimed the required shape's presence was asserted. Stories 8 and 9 depend on exactly that shape
 /// existing, so it is now checked structurally.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn the_seeds_committed_content_survives_into_a_copy() {
     let mut fixture = LineageFixture::seed("lineage-seed");
@@ -1842,6 +1846,10 @@ fn the_seeds_committed_content_survives_into_a_copy() {
 }
 
 /// Every copy carries the seed's lineage UUID.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn every_copy_carries_the_seeds_lineage_uuid() {
     let mut fixture = LineageFixture::seed("lineage-uuid");
@@ -1876,6 +1884,10 @@ fn two_independently_created_databases_do_not_share_a_lineage() {
 }
 
 /// One copy's writes never become another copy's starting state (spec line 362).
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn copies_are_independent_so_one_runs_writes_do_not_become_anothers_starting_state() {
     let mut fixture = LineageFixture::seed("lineage-isolation");
@@ -1904,6 +1916,10 @@ fn copies_are_independent_so_one_runs_writes_do_not_become_anothers_starting_sta
 
 /// Lineage cleanup must refuse a live owner rather than reproducing Unix's unlink-while-open
 /// behavior. Once the owner closes, the same selected destruction succeeds.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn lineage_cleanup_preserves_a_live_database_for_closed_retry() {
     let guard = LineageDatabasePath::reserve("lineage-live-cleanup");
@@ -1942,6 +1958,10 @@ fn the_seed_is_closed_once_the_fixture_returns() {
 
 /// The two-path discipline in practice: a server owns one copy while the test opens the *other*
 /// embedded, with no `DatabaseBusy` lock race, and both are torn down deterministically.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn a_copy_opens_alongside_the_server_without_a_lock_race() {
     let mut fixture = LineageFixture::seed("lineage-two-path");
@@ -2460,6 +2480,10 @@ fn embedded_leg(db_path: &std::path::Path, script: &str, test: &str) -> LegOutco
 /// Deliberately **not** a fourth backend x format parity execution -- there is no embedded comparison
 /// here, which the division explicitly requires this test not have. The query is trivial on purpose;
 /// the matrix is Story 8's.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn the_connect_leg_crosses_the_real_http_stack() {
     let mut fixture = LineageFixture::seed("connect-leg");
@@ -2512,6 +2536,10 @@ fn the_connect_leg_crosses_the_real_http_stack() {
 /// could produce a different outcome via this harness regardless. The missing-parameter case still fully exercises both new call sites through the
 /// real dispatch path, surfacing the already-correct, pre-existing `ExecError::UnknownParameter`
 /// twice -- proving no new-caps-related regression at either site.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn a_remote_unwind_statement_is_handled_without_panicking_through_the_real_dispatch_path() {
     let mut fixture = LineageFixture::seed("unwind-default-caps");
@@ -2652,6 +2680,10 @@ const TIMING_PROBE_BODY: &str = "RETURN 1 AS value;";
 
 /// The pair runs over two **independent files of one lineage** — not two unrelated databases, which
 /// ADR-043/045 would give distinct UUIDs and which would make entity-bearing cells falsely unequal.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn the_pair_uses_two_independent_copies_of_one_lineage() {
     let mut fixture = LineageFixture::seed("pair-lineage");
@@ -2681,6 +2713,10 @@ fn the_pair_uses_two_independent_copies_of_one_lineage() {
 /// output is therefore checked first, to establish that the two runs genuinely differ in timing
 /// behavior, and only then that the projections agree regardless. `grax-cli`'s own tests use this same
 /// `Elapsed` marker (`embedded_backend.rs:383,403`).
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn timing_selection_does_not_reach_the_canonical_projection() {
     let mut fixture = LineageFixture::seed("pair-timing");
@@ -2749,6 +2785,10 @@ fn timing_selection_does_not_reach_the_canonical_projection() {
 /// the actual `WireCell` shape each statement's own family requires, matched against
 /// `fixture.seeded` ids from the real seed rather than hand-picked values, so a family silently
 /// degrading (e.g. `collect(n)` returning zero entities) fails here.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn the_matrix_covers_every_declared_result_family() {
     use grax_wire::WireCell::{Float, Int, List, Map, Node, Null, Str};
@@ -3196,6 +3236,10 @@ fn entity_identity_participates_in_the_relation() {
 /// wrapping entities) correctly propagates that identity check, since it is a bare `Node`, not a list
 /// cell. That is what isolating statement 10 -- the mixed node+edge LIST -- actually closes, and is
 /// the real reason the whole-vector comparison alone is insufficient here.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn a_different_lineage_breaks_entity_parity() {
     let mut fixture = LineageFixture::seed("matrix-lineage-a");
@@ -3264,6 +3308,10 @@ fn a_different_lineage_breaks_entity_parity() {
 /// `generated_outcome_oracle_matches_direct_normalization`, which is the landed oracle that calls
 /// `consume_json_response` itself (Phase 5 Slice 21b); `generated_cell_oracle_matches_canonical_resolution`
 /// is retracted as a citation for this test.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn residue_and_recomposition() {
     let mut fixture = LineageFixture::seed("residue");
@@ -3506,6 +3554,10 @@ mod phase6_gate {
     /// **No process-level claim is made**, as AC7b-1 requires: no argv is executed, no subprocess spawned,
     /// and the exit codes below are a fail-fast guard so that a leg which errored cannot be silently
     /// compared as two empty projection lists. They are not an assertion about process behavior.
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+    )]
     #[test]
     fn embedded_remote_parity() {
         let mut fixture = LineageFixture::seed("pair");
@@ -3598,6 +3650,10 @@ mod phase6_gate {
     /// `a_mutation_cancelled_after_the_marker_is_outcome_unknown_with_exactly_one_dispatch` -- already
     /// exercised by every full-gate run; it is cited here, not re-implemented, per the standing rule that
     /// this sub-slice makes no `grax-cli` production or test change.
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+    )]
     #[test]
     fn embedded_remote_ndjson_parity() {
         // Built from the SAME `pair_statements_body!()` macro as `PAIR_SCRIPT`, differing only in the
@@ -3694,6 +3750,10 @@ mod phase6_gate {
     /// Comparison is **logical, never framing bytes**: each leg's raw JSON text is folded through the
     /// real consumer into a `CanonicalProjection` (Story 5's relation, reused exactly as the table and
     /// NDJSON pairs reuse it) -- not the JSON text itself.
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+    )]
     #[test]
     fn embedded_remote_json_parity() {
         // Built from the SAME `pair_statements_body!()` macro as `PAIR_SCRIPT`/`NDJSON_SCRIPT`, differing

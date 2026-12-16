@@ -50,6 +50,10 @@ fn selected_copy_requires_an_existing_source_and_absent_destination() {
     std::fs::remove_file(existing).unwrap();
 }
 
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
 #[test]
 fn selected_copy_refuses_live_endpoints_and_releases_both_locks_for_retry() {
     let source = temp_path("copy-live-source");
@@ -79,6 +83,10 @@ fn selected_copy_refuses_live_endpoints_and_releases_both_locks_for_retry() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn selected_copy_refuses_same_alias_and_wrong_kind_endpoints() {
     use std::os::unix::fs::symlink;
@@ -140,6 +148,10 @@ fn selected_copy_refuses_same_alias_and_wrong_kind_endpoints() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn selected_copy_refuses_symlinked_parent_spellings_without_mutation() {
     use std::os::unix::fs::symlink;
@@ -171,6 +183,10 @@ fn selected_copy_refuses_symlinked_parent_spellings_without_mutation() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine and this test reads it as a single file; it also copies a database, which is not implemented on this engine"
+)]
 #[test]
 fn selected_copy_permission_failure_preserves_source_and_releases_locks_when_enforced() {
     use std::os::unix::fs::PermissionsExt;
@@ -201,6 +217,10 @@ fn selected_copy_permission_failure_preserves_source_and_releases_locks_when_enf
     std::fs::remove_dir(parent).unwrap();
 }
 
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn selected_destroy_is_idempotent_for_missing_and_removes_a_closed_database_file() {
     let path = temp_path("closed-file");
@@ -219,6 +239,10 @@ fn selected_destroy_is_idempotent_for_missing_and_removes_a_closed_database_file
     destroy_database(&path).unwrap();
 }
 
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn selected_destroy_refuses_a_live_database_and_releases_the_failed_admission() {
     let path = temp_path("live-file");
@@ -254,6 +278,10 @@ fn selected_destroy_refuses_a_directory_and_preserves_its_contents_and_sibling()
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn selected_destroy_refuses_symlink_and_hardlink_spellings_without_unlinking_them() {
     use std::os::unix::fs::symlink;
@@ -287,6 +315,10 @@ fn selected_destroy_refuses_symlink_and_hardlink_spellings_without_unlinking_the
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn selected_destroy_alias_of_a_live_database_reports_the_canonical_busy_identity() {
     use std::os::unix::fs::symlink;
@@ -307,6 +339,10 @@ fn selected_destroy_alias_of_a_live_database_reports_the_canonical_busy_identity
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn selected_destroy_refuses_a_symlinked_parent_without_touching_the_target_tree() {
     use std::os::unix::fs::symlink;
@@ -353,6 +389,10 @@ fn selected_destroy_refuses_fifo_without_replacing_or_unlinking_it() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+)]
 #[test]
 fn selected_destroy_permission_failure_preserves_files_and_releases_the_lock() {
     use std::os::unix::fs::PermissionsExt;

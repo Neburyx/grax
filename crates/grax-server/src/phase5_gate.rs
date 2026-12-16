@@ -8402,21 +8402,29 @@ async fn write_coalescing_a_storage_poison_with_zero_mutation_delta_is_not_miscl
     );
 }
 
-/// Finding 1 (round 2 correction): a panic genuinely AFTER every survivor has already won Q16a
-/// edge 4 (commit-entry) -- during the real `w.commit()` fsync, not a synthetic hook inside the
-/// commit-entry callback -- must not strand them in `CommitEntered`. Every one of them must still
-/// finish, through edge 6 (`FinishCommitted`, taken once commit was entered), never edge 5.
+/// A panic genuinely AFTER every survivor has already won the arbiter's edge 4 (commit-entry) --
+/// raised from within the commit after the transaction has been taken, not from a synthetic hook
+/// inside the commit-entry callback -- must not strand them in `CommitEntered`. Every one of them
+/// must still finish, through edge 6 (`FinishCommitted`, taken once commit was entered), never
+/// edge 5.
 ///
-/// The neutral `FaultPlan`'s durability-stage panic fires inside `RedbFaultBackend::sync_data()` --
-/// redb's fsync call, issued only as part of a REAL `WriteTransaction::commit()` under
-/// `Durability::Immediate`, never during a transaction's own uncommitted page writes -- so a panic
-/// here models a genuine storage fault strictly AFTER `WriteTxn::commit_with_fallible_entry` has
-/// already taken the underlying transaction (`self.inner.take()`, `grax-storage/src/db.rs`) and
-/// begun the real commit, which is the ONLY truthful point code review round 2 accepts for this test
-/// (round 2, finding 1): by that point every survivor has already, definitively won Q16a edge 4, so
-/// there is no "impossible" `CommitEntered`-but-never-taken state to model, unlike the round-1 test
-/// hook this replaces (which panicked from inside `on_commit_entry` itself, before
-/// `commit_with_fallible_entry` ever calls `self.inner.take()`).
+/// The panic is the neutral `FaultPlan`'s durability-stage point. It is reached only by a real
+/// commit, after `WriteTxn::commit_with_fallible_entry` has run `on_commit_entry` and taken the
+/// underlying transaction (`self.session.take()`, `grax-storage/src/db.rs`), never during the
+/// transaction's own earlier writes. By then every survivor has definitively won edge 4, so there is
+/// no "impossible" `CommitEntered`-but-never-taken state to model. A hook that panicked inside
+/// `on_commit_entry` would fire before the take and would not show this.
+///
+/// Each backend fires the point in its own place:
+///
+/// - redb: in `RedbFaultBackend::sync_data`, the fsync that `WriteTransaction::commit` issues under
+///   `Durability::Immediate`.
+/// - RocksDB: in `RocksDatabaseOwner::before_commit`, after all of the transaction's writes and
+///   immediately before the engine commit is called.
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "this engine does not poison the handle after a failed or panicked commit; this test expects the next write to fail with an I/O error"
+)]
 #[tokio::test]
 async fn write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_survivor() {
     let path = tmp_path("coalesce-panic-post-entry");

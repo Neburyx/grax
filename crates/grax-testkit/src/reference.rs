@@ -207,6 +207,7 @@ pub const ROWS: &[Row] = &[
     error_row!("index_job_not_found"),
     error_row!("unencodable_indexed_value"),
     error_row!("second_scheduler"),
+    error_row!("referential_corruption"),
     no_reference_row("capacity_error"),
     no_reference_row("codec_error"),
     no_reference_row("corrupt_content"),

@@ -15,8 +15,8 @@ use grax_core::{
 };
 use grax_storage::{
     selected_database_accepts_existing_target_kind, tables::SCHEMA_VERSION, CommitEffects,
-    Database, DatabaseTargetKind, EffectsSink, IndexJobId, IndexScheduler, MemoryConfig,
-    RecordedEngine, SegmentOutcome, StorageError, WriteLimits, WriteTxn,
+    Database, DatabaseTargetKind, EffectsSink, Generation, IndexId, IndexJobId, IndexScheduler,
+    MemoryConfig, RecordedEngine, SegmentOutcome, StorageError, WriteLimits, WriteTxn,
 };
 use grax_testkit::reference::{self, Fixture, Refusal, REFERENCE_DIR};
 use grax_testkit::TemporaryDatabaseTarget;
@@ -76,6 +76,7 @@ rows! {
     index_job_not_found: index_job_not_found_matches_reference;
     unencodable_indexed_value: unencodable_indexed_value_matches_reference;
     second_scheduler: second_scheduler_matches_reference;
+    referential_corruption: referential_corruption_matches_reference;
 }
 
 // ---- what a line says ----
@@ -558,6 +559,19 @@ fn second_scheduler() -> Vec<String> {
     first.close();
     let third = outcome("spawn after close", IndexScheduler::spawn(Arc::clone(&db)));
     vec![second, third]
+}
+
+// ---- stored data ----
+
+/// An index definition that points to no catalog row, which only a raw definition write leaves.
+fn referential_corruption() -> Vec<String> {
+    let (_sandbox, db) = fresh(WriteLimits::default());
+    let w = db.begin_write().expect("begin");
+    w.set_index_definition(LABEL, PROP, IndexId(1), Generation(1))
+        .expect("write the definition");
+    w.commit().expect("commit");
+    let created = outcome("create index", db.create_index(LABEL, PROP));
+    vec![created, counts(&db)]
 }
 
 // ---- proofs that the comparison is not vacuous ----

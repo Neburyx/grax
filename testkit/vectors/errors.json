@@ -3,7 +3,7 @@
   "kind": "errors",
   "errors": [
     {"condition": "open a database whose meta schema/codec version is an older supported Grax version", "error": "MigrationRequired", "behavior": "ordinary open refuses; explicit grax migrate / open_with_migrate required (backup + free-space preflight, journaled resumable steps)", "phase": "P1/P7"},
-    {"condition": "open a database version that is unknown or newer (downgrade)", "error": "UnsupportedVersion", "behavior": "refuse clearly; no automatic migration", "phase": "P1/P7"},
+    {"condition": "open a database version that is unknown or newer (downgrade)", "error": "MigrationRequired", "behavior": "ordinary open refuses clearly, with a diagnostic naming the expected and found schema; nothing is migrated or downgraded", "phase": "P1/P7"},
     {"condition": "second process, or independent same-process, opens an already-open database", "error": "DatabaseBusy", "behavior": "lock held even while maintenance drops the inner storage handle", "phase": "P1"},
     {"condition": "open a hard-linked database file (st_nlink > 1)", "error": "UnsupportedFile", "behavior": "rejected at open; blunt st_nlink check", "phase": "P1"},
     {"condition": "open-snapshot admission would exceed max_open_read_txns", "error": "Busy", "behavior": "returned before opening another read snapshot; shared across embedded + server", "phase": "P1/P5"},

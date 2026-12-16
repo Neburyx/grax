@@ -1,0 +1,15 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "referential_corruption",
+    "redb": "4.2.0",
+    "grax_commit": "64403845783c46aecc20b36e1a98245130dc1484",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:e94248d71116dce5",
+  "lines": [
+    "create index Corrupt code=Corruption",
+    "commit_seq=1 nodes=0 edges=0"
+  ]
+}

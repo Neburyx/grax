@@ -204,8 +204,8 @@ run the families in the same order. They act at different physical points:
   panic fires at the sync.
 - **RocksDB** (`kv/rocks_impl/fault.rs`) acts once per commit, initialization included, after the
   commit's writes are pending and before the engine commit. The no-space budget counts the pending
-  write batch, and the durability-stage panic fires before anything reaches the engine. It cannot
-  model a failure after the engine applied a commit, or a partial sync.
+  write batch, and the durability-stage panic fires before the engine commit. It cannot model a
+  failure after the engine applied a commit, or a partial sync.
 
 So a byte budget or a stored state after the durability-stage panic need not match between the two.
 
@@ -218,7 +218,7 @@ So a byte budget or a stored state after the durability-stage panic need not mat
 | `commit_panic` | `arm_commit_panic` | `configure_panic_on_commit_for_named_thread` | (none) |
 | `durability_stage_panic` | `arm_panic_at_durability_stage` | `configure_panic_at_durability_stage` | (none) |
 
-The decorator is gated by `grax-storage`'s own non-default `fault-injection` Cargo feature. Every
+Each decorator is gated by `grax-storage`'s own non-default `fault-injection` Cargo feature. Every
 edge that requests it is a reviewed dev-only edge: `grax-storage`'s own `[dev-dependencies]`
 self-reference (unifying the feature on for this crate's own integration tests), plus `grax-server`,
 `grax-query`, and `grax`'s own identical `[dev-dependencies]` self-references. No normal/product

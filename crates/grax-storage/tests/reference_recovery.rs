@@ -3,7 +3,6 @@
 //!
 //! redb refuses further writes on a handle whose commit failed or panicked, so those rows take the
 //! next transaction on a reopened database. No line holds message text, a path or a database id.
-#![cfg(feature = "backend-redb")]
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;

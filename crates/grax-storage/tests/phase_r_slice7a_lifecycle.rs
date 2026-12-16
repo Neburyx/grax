@@ -162,7 +162,7 @@ fn directory_create_and_open_preserve_platform_result_and_leave_directory_reusab
     owned.close().unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "backend-redb"))]
 #[test]
 fn fifo_create_and_open_match_raw_redb_without_replacing_the_fifo() {
     use std::os::unix::fs::FileTypeExt;

@@ -26,6 +26,8 @@ pub const REFERENCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test
 const LOCKFILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
 const RECORD_VAR: &str = "GRAX_RECORD_REFERENCE";
 const COMMIT_VAR: &str = "GRAX_REFERENCE_COMMIT";
+/// Starts the line that heads one outcome's section in a two-outcome fixture.
+const OUTCOME: &str = "outcome ";
 
 /// One reference output: the fixture `<family>/<fixture>.json`, checked by the test `test` of the
 /// test binary `target`. Without a `test` there is no reference to check.
@@ -113,6 +115,21 @@ macro_rules! query_row {
             fixture: $row,
             binary: false,
             target: "reference_queries",
+            test: Some(concat!($row, "_matches_reference")),
+            unix_only: false,
+        }
+    };
+}
+
+/// A row of the `recovery` family, checked by the test `<row>_matches_reference`.
+macro_rules! recovery_row {
+    ($row:literal) => {
+        Row {
+            family: "recovery",
+            row: $row,
+            fixture: $row,
+            binary: false,
+            target: "reference_recovery",
             test: Some(concat!($row, "_matches_reference")),
             unix_only: false,
         }
@@ -214,6 +231,16 @@ pub const ROWS: &[Row] = &[
     query_row!("create_then_read"),
     query_row!("set_remove_then_read"),
     query_row!("delete_detach_then_read"),
+    recovery_row!("one_shot_single_commit"),
+    recovery_row!("one_shot_index_registration"),
+    recovery_row!("one_shot_ingest_batch"),
+    recovery_row!("intermittent_foreground_write"),
+    recovery_row!("intermittent_index_backfill"),
+    recovery_row!("no_space_write_rejected"),
+    recovery_row!("blocked_commit_released"),
+    recovery_row!("blocked_commit_cancelled"),
+    recovery_row!("named_thread_commit_panic"),
+    recovery_row!("durability_stage_panic"),
 ];
 
 pub fn row(family: &str, row: &str) -> &'static Row {
@@ -360,6 +387,8 @@ pub struct Provenance {
 #[derive(Clone, Debug)]
 pub struct Fixture {
     pub provenance: Provenance,
+    /// The outcome redb reached when it recorded a two-outcome row. It is never compared.
+    pub redb_outcome: Option<String>,
     pub digest: String,
     pub lines: Vec<String>,
 }
@@ -399,8 +428,10 @@ impl Fixture {
             .as_array()
             .and_then(|a| a.iter().map(|l| l.as_str().map(str::to_owned)).collect())
             .ok_or_else(|| Refusal::Malformed("lines is not a list of strings".to_owned()))?;
+        let redb_outcome = json["redb_outcome"].as_str().map(str::to_owned);
         Ok(Self {
             provenance,
+            redb_outcome,
             digest,
             lines,
         })
@@ -426,8 +457,11 @@ impl Fixture {
             .iter()
             .map(|l| format!("    {}", quote(l)))
             .collect();
+        let redb_outcome = self.redb_outcome.as_ref().map_or_else(String::new, |name| {
+            format!("  \"redb_outcome\": {},\n", quote(name))
+        });
         format!(
-            "{{\n  \"provenance\": {{\n{}\n  }},\n  \"digest\": {},\n  \"lines\": [\n{}\n  ]\n}}\n",
+            "{{\n  \"provenance\": {{\n{}\n  }},\n{redb_outcome}  \"digest\": {},\n  \"lines\": [\n{}\n  ]\n}}\n",
             provenance.join(",\n"),
             quote(&self.digest),
             lines.join(",\n")
@@ -439,7 +473,48 @@ impl Fixture {
         self.digest = digest(&self.lines);
     }
 
+    /// Compare every line. A two-outcome fixture is refused: [`Self::verify_outcome`] reads it.
     pub fn verify(&self, row: &Row, seed: Option<u64>, produced: &[String]) -> Result<(), Refusal> {
+        self.verify_seal(row, seed)?;
+        if self.redb_outcome.is_some() {
+            return Err(Refusal::Malformed(
+                "redb_outcome on a single-outcome row".to_owned(),
+            ));
+        }
+        let expected = self.lines.iter().enumerate().collect();
+        self.compare(expected, self.lines.len() + 1, produced)
+    }
+
+    /// [`Self::verify`] for a two-outcome fixture: `produced` is compared with the lines before the
+    /// first section and with the section of the outcome `taken`, and with no other section.
+    pub fn verify_outcome(
+        &self,
+        row: &Row,
+        taken: &str,
+        produced: &[String],
+    ) -> Result<(), Refusal> {
+        self.verify_seal(row, None)?;
+        if self.redb_outcome.is_none() {
+            return Err(Refusal::Malformed("no redb_outcome".to_owned()));
+        }
+        let mut selected = true;
+        let expected: Vec<_> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                if let Some(name) = line.strip_prefix(OUTCOME) {
+                    selected = name == taken;
+                }
+                selected
+            })
+            .collect();
+        // Lines produced beyond the section are reported at its last line, not in the next one.
+        let past_end = expected.last().map_or(1, |&(at, _)| at + 1);
+        self.compare(expected, past_end, produced)
+    }
+
+    fn verify_seal(&self, row: &Row, seed: Option<u64>) -> Result<(), Refusal> {
         self.verify_provenance(row, seed)?;
         if self.lines.is_empty() {
             return Err(Refusal::EmptyBody);
@@ -451,14 +526,26 @@ impl Fixture {
                 computed,
             });
         }
-        let longest = self.lines.len().max(produced.len());
-        match (0..longest).find(|&i| self.lines.get(i) != produced.get(i)) {
+        Ok(())
+    }
+
+    /// `expected` holds the compared lines, each with its index in the fixture. `past_end` is the
+    /// line number reported when `produced` goes on after them.
+    fn compare(
+        &self,
+        expected: Vec<(usize, &String)>,
+        past_end: usize,
+        produced: &[String],
+    ) -> Result<(), Refusal> {
+        let line = |i: usize| expected.get(i).map(|&(_, line)| line);
+        let longest = expected.len().max(produced.len());
+        match (0..longest).find(|&i| line(i) != produced.get(i)) {
             None => Ok(()),
             Some(i) => Err(Refusal::Differs {
-                line: i + 1,
-                expected: self.lines.get(i).cloned(),
+                line: expected.get(i).map_or(past_end, |&(at, _)| at + 1),
+                expected: line(i).cloned(),
                 actual: produced.get(i).cloned(),
-                expected_lines: self.lines.len(),
+                expected_lines: expected.len(),
                 actual_lines: produced.len(),
             }),
         }
@@ -497,6 +584,26 @@ impl Fixture {
     }
 }
 
+/// What one run of a two-outcome row reached.
+struct Taken<'a> {
+    name: &'a str,
+    /// The lines the outcome does not change, then the outcome's section.
+    lines: Vec<String>,
+}
+
+fn verify_run(
+    fixture: &Fixture,
+    row: &Row,
+    seed: Option<u64>,
+    produced: &[String],
+    taken: Option<&Taken>,
+) -> Result<(), Refusal> {
+    match taken {
+        None => fixture.verify(row, seed, produced),
+        Some(taken) => fixture.verify_outcome(row, taken.name, &taken.lines),
+    }
+}
+
 enum Mode {
     Compare,
     Record {
@@ -512,6 +619,7 @@ fn run_row(
     seed: Option<u64>,
     produced: &[String],
     bytes: Option<&[u8]>,
+    taken: Option<&Taken>,
     mode: Mode,
 ) -> Result<(), Refusal> {
     assert_eq!(
@@ -524,7 +632,7 @@ fn run_row(
     let binary = row.binary_path(dir).zip(bytes);
     let (engine, commit, redb) = match mode {
         Mode::Compare => {
-            Fixture::read(dir, row)?.verify(row, seed, produced)?;
+            verify_run(&Fixture::read(dir, row)?, row, seed, produced, taken)?;
             return binary.map_or(Ok(()), |(path, bytes)| verify_binary(path, bytes));
         }
         Mode::Record {
@@ -545,11 +653,12 @@ fn run_row(
             grax_commit: commit,
             seed: seed.map_or_else(|| "none".to_owned(), |s| s.to_string()),
         },
+        redb_outcome: taken.map(|taken| taken.name.to_owned()),
         digest: digest(produced),
         lines: produced.to_vec(),
     };
     // Nothing is written that compare mode would refuse.
-    fixture.verify(row, seed, produced)?;
+    verify_run(&fixture, row, seed, produced, taken)?;
     let path = row.path(dir);
     let write = || {
         std::fs::create_dir_all(path.parent().expect("a row path has a parent"))?;
@@ -640,6 +749,7 @@ fn check(
     seed: Option<u64>,
     produced: &[String],
     bytes: Option<&[u8]>,
+    taken: Option<&Taken>,
 ) {
     let row = row(family, name);
     assert_eq!(target, row.target, "{family}/{name}: wrong test binary");
@@ -653,7 +763,8 @@ fn check(
         "{family}/{name}: wrong test"
     );
     let dir = Path::new(REFERENCE_DIR);
-    if let Err(refusal) = run_row(dir, row, seed, produced, bytes, mode_from_environment()) {
+    let mode = mode_from_environment();
+    if let Err(refusal) = run_row(dir, row, seed, produced, bytes, taken, mode) {
         panic!("reference {family}/{name}: {refusal}");
     }
 }
@@ -661,13 +772,66 @@ fn check(
 /// The body of a row test: compare `produced` with the row's reference, or record it. It panics on
 /// an unregistered row, on a caller that is not the registered test, and on any [`Refusal`].
 pub fn check_row(family: &str, name: &str, target: &str, seed: Option<u64>, produced: &[String]) {
-    check(family, name, target, seed, produced, None);
+    check(family, name, target, seed, produced, None, None);
 }
 
 /// [`check_row`] for a binary row: the sidecar's lines and the `.bin` file must both hold `produced`.
 pub fn check_bytes(family: &str, name: &str, target: &str, produced: &[u8]) {
     let lines = byte_lines(produced);
-    check(family, name, target, None, &lines, Some(produced));
+    check(family, name, target, None, &lines, Some(produced), None);
+}
+
+/// A row whose fault may legally leave either of two states.
+pub struct Outcomes {
+    /// The lines that hold whichever state is left.
+    pub common: Vec<String>,
+    /// Each legal outcome's name and lines. Only a recording run reads them.
+    pub states: [(&'static str, Vec<String>); 2],
+    /// The outcome this run reached, and the lines read there.
+    pub taken: &'static str,
+    pub produced: Vec<String>,
+}
+
+impl Outcomes {
+    fn section(&self, name: &str, lines: &[String]) -> Vec<String> {
+        let mut section = vec![format!("{OUTCOME}{name}")];
+        section.extend_from_slice(lines);
+        section
+    }
+
+    /// What a recording run writes: the shared lines and both sections.
+    pub fn recorded_lines(&self) -> Vec<String> {
+        let mut lines = self.common.clone();
+        for (name, state) in &self.states {
+            lines.extend(self.section(name, state));
+        }
+        lines
+    }
+
+    /// What this run is compared as: the shared lines and the section it reached.
+    pub fn produced_lines(&self) -> Vec<String> {
+        let mut lines = self.common.clone();
+        lines.extend(self.section(self.taken, &self.produced));
+        lines
+    }
+}
+
+/// [`check_row`] for a two-outcome row. It prints the outcome this run reached next to the one redb
+/// recorded, whether or not the row passes.
+pub fn check_outcomes(family: &str, name: &str, target: &str, outcomes: &Outcomes) {
+    let stored = Fixture::read(Path::new(REFERENCE_DIR), row(family, name))
+        .ok()
+        .and_then(|fixture| fixture.redb_outcome);
+    println!(
+        "reference {family}/{name}: this run reached outcome {:?}, redb recorded {stored:?}",
+        outcomes.taken
+    );
+    let taken = Taken {
+        name: outcomes.taken,
+        lines: outcomes.produced_lines(),
+    };
+    let recorded = outcomes.recorded_lines();
+    check(family, name, target, None, &recorded, None, Some(&taken));
 }
 
 fn listing_difference(listed: &BTreeSet<&str>, expected: &BTreeSet<&str>) -> Option<String> {
@@ -767,7 +931,7 @@ mod tests {
             commit: COMMIT.to_owned(),
             redb: "4.2.0".to_owned(),
         };
-        run_row(dir, &ROW, None, &body(), None, mode)
+        run_row(dir, &ROW, None, &body(), None, None, mode)
     }
 
     fn recorded(dir: &Path) -> Fixture {
@@ -783,7 +947,7 @@ mod tests {
         let dir = Scratch::new("record");
         let fixture = recorded(&dir.0);
         assert_eq!(fixture.lines, body());
-        run_row(&dir.0, &ROW, None, &body(), None, Mode::Compare).unwrap();
+        run_row(&dir.0, &ROW, None, &body(), None, None, Mode::Compare).unwrap();
     }
 
     #[test]
@@ -832,7 +996,7 @@ mod tests {
         let row = header_row("sample", "sample_matches_reference");
         let bytes = [0x72, 0x0d, 0x0a];
         let lines = byte_lines(&bytes);
-        let run = |mode| run_row(&dir.0, &row, None, &lines, Some(&bytes), mode);
+        let run = |mode| run_row(&dir.0, &row, None, &lines, Some(&bytes), None, mode);
         let record = Mode::Record {
             engine: EngineIdentity::Redb,
             commit: COMMIT.to_owned(),
@@ -849,10 +1013,86 @@ mod tests {
     }
 
     #[test]
+    fn a_two_outcome_fixture_compares_only_the_section_reached() {
+        let dir = Scratch::new("outcomes");
+        let outcomes = |taken, produced: &str| Outcomes {
+            common: vec!["lane released".to_owned()],
+            states: [
+                ("first", vec!["node_count 1".to_owned()]),
+                ("second", vec!["node_count 2".to_owned()]),
+            ],
+            taken,
+            produced: vec![produced.to_owned()],
+        };
+        let run = |outcomes: &Outcomes, mode| {
+            let taken = Taken {
+                name: outcomes.taken,
+                lines: outcomes.produced_lines(),
+            };
+            let lines = outcomes.recorded_lines();
+            run_row(&dir.0, &ROW, None, &lines, None, Some(&taken), mode)
+        };
+        let record = || Mode::Record {
+            engine: EngineIdentity::Redb,
+            commit: COMMIT.to_owned(),
+            redb: "4.2.0".to_owned(),
+        };
+        // A state that is neither of the two is not recorded.
+        assert!(matches!(
+            run(&outcomes("second", "node_count 3"), record()),
+            Err(Refusal::Differs { .. })
+        ));
+        assert!(!ROW.path(&dir.0).exists());
+
+        let second = outcomes("second", "node_count 2");
+        assert!(matches!(run(&second, record()), Err(Refusal::Recorded(_))));
+        run(&second, Mode::Compare).unwrap();
+        run(&outcomes("first", "node_count 1"), Mode::Compare).unwrap();
+        assert!(matches!(
+            run(&outcomes("first", "node_count 2"), Mode::Compare),
+            Err(Refusal::Differs { line: 3, .. })
+        ));
+
+        let mut fixture = Fixture::read(&dir.0, &ROW).unwrap();
+        assert_eq!(fixture.redb_outcome.as_deref(), Some("second"));
+        // More lines than the first section holds are reported inside it.
+        let mut longer = outcomes("first", "node_count 1").produced_lines();
+        longer.push("edge_count 0".to_owned());
+        assert!(matches!(
+            fixture.verify_outcome(&ROW, "first", &longer),
+            Err(Refusal::Differs {
+                line: 3,
+                expected: None,
+                ..
+            })
+        ));
+        let produced = second.produced_lines();
+        fixture.redb_outcome = Some("first".to_owned());
+        fixture.verify_outcome(&ROW, "second", &produced).unwrap();
+        fixture.redb_outcome = None;
+        assert!(matches!(
+            fixture.verify_outcome(&ROW, "second", &produced),
+            Err(Refusal::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_single_outcome_comparison_refuses_an_outcome_field() {
+        let dir = Scratch::new("outcome-field");
+        let mut fixture = recorded(&dir.0);
+        fixture.verify(&ROW, None, &body()).unwrap();
+        fixture.redb_outcome = Some("first".to_owned());
+        assert!(matches!(
+            fixture.verify(&ROW, None, &body()),
+            Err(Refusal::Malformed(_))
+        ));
+    }
+
+    #[test]
     fn a_missing_file_is_refused() {
         let dir = Scratch::new("missing");
         assert!(matches!(
-            run_row(&dir.0, &ROW, None, &body(), None, Mode::Compare),
+            run_row(&dir.0, &ROW, None, &body(), None, None, Mode::Compare),
             Err(Refusal::Missing(_))
         ));
     }

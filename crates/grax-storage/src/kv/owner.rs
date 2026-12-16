@@ -58,7 +58,7 @@ pub(crate) struct BackendMeasurements {
 
 /// The selected database owner's create/open/acquisition surface (Phase R Slice 5 sub-slice 5f
 /// Stories 6a-6b). `create_with_fault_plan_for_test`'s own neutral `FaultPlan` parameter is a
-/// `RedbDatabaseOwner`-only inherent method, not a trait method, since the wider fault-injection
+/// per-backend inherent method of the owner, not a trait method, since the wider fault-injection
 /// surface it belongs to (Phase R Slice 6) is test-only, gated behind `cfg(test)`/`fault-injection`.
 /// `begin_read`/`begin_write` name only already-neutral types
 /// (`SelectedSnapshot<()>`/`SelectedWriteSession<'_>`), matching every other contract in this file's

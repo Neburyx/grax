@@ -139,6 +139,8 @@ impl WriteSession for RocksWriteSession<'_> {
         self.txn
             .put_cf(&meta, tables::M_COMMIT_SEQ, next.to_be_bytes())
             .map_err(io)?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.owner.before_commit(&self.txn)?;
         self.txn.commit().map_err(commit_error)?;
         Ok(next)
     }

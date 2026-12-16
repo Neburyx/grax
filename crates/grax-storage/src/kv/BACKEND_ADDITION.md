@@ -191,13 +191,23 @@ type and these are all its own methods (`reclaim_failed_generations_inner`,
 `prune_index_job_history_inner`, the DDL `create_index`/`apply_drop_index` family, and ordinary
 mutation/recovery paths); this is the expected shape, not a modeling gap.
 
-## Fault injection decorator (redb selection only)
+## Fault injection decorators
 
-`kv::fault::FaultPlan`, decorating the redb implementation through `RedbFaultBackend` in
-`kv/redb/fault.rs`, is a test-only decorator, not a neutral obligation: it is compiled only for the
-`redb` backend (in test builds or with the `fault-injection` feature), and the RocksDB selection has
-no counterpart and no binding for it. It states semantic commit and durability outcomes, never a
-physical crash.
+`kv::fault::FaultPlan` is the backend-neutral vocabulary; each backend consumes it through its own
+test-only decorator, built by that backend's inherent fault-plan constructor (compiled in test builds
+or with the `fault-injection` feature). Neither decorator is a neutral obligation, so neither has a
+row in the map. Both state semantic commit and durability outcomes, never a physical crash, and both
+run the families in the same order. They act at different physical points:
+
+- **redb** (`RedbFaultBackend` in `kv/redb/fault.rs`) wraps the storage backend inside the engine's
+  own commit flush. The no-space budget counts the bytes of each write, and the durability-stage
+  panic fires at the sync.
+- **RocksDB** (`kv/rocks_impl/fault.rs`) acts once per commit, initialization included, after the
+  commit's writes are pending and before the engine commit. The no-space budget counts the pending
+  write batch, and the durability-stage panic fires before anything reaches the engine. It cannot
+  model a failure after the engine applied a commit, or a partial sync.
+
+So a byte budget or a stored state after the durability-stage panic need not match between the two.
 
 | Family | Construction/arm method(s) | Configuration method | Release/notification/observation control(s) |
 |---|---|---|---|

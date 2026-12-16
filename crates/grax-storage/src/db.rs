@@ -10,7 +10,10 @@ use crate::gate::{WriteGate, WriterClass};
 use crate::kv::batch::{MutationBatch, SelectedMutationBatch};
 use crate::kv::codec::{Codec, CodecError, DecodedValue, LogicalValue};
 use crate::kv::family::CfId;
-#[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
+#[cfg(all(
+    any(test, feature = "fault-injection"),
+    any(feature = "backend-redb", feature = "backend-rocksdb")
+))]
 use crate::kv::fault::FaultPlan;
 use crate::kv::identity::{
     CompatibilityMismatch, DetectedIdentity, IntendedIdentity, LayoutFinding, RecordedEngine,
@@ -537,11 +540,14 @@ impl Database {
     /// **Test/fault-injection seam** (Phase R Slice 6): create a fresh database whose commits can be
     /// armed to fail via a backend-neutral [`FaultPlan`], with no caller-supplied backend type.
     /// Otherwise identical to [`Database::create`] (default limits/memory/`NoopEffectsSink`).
-    /// Portable -- see `kv::redb::fault::RedbFaultBackend`. Gated by the non-default
+    /// Portable: the selected owner's fault-plan constructor hands the plan to that backend's
+    /// decorator (`kv::redb::fault` or `kv::rocks_impl::fault`). Gated by the non-default
     /// `fault-injection` feature (or `cfg(test)`): this is test-only surface, not part of the
-    /// ordinary product build. It needs the selected owner's fault-plan constructor, which only the
-    /// redb owner provides.
-    #[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
+    /// ordinary product build.
+    #[cfg(all(
+        any(test, feature = "fault-injection"),
+        any(feature = "backend-redb", feature = "backend-rocksdb")
+    ))]
     #[doc(hidden)]
     pub fn create_with_fault_plan_for_test(
         path: impl AsRef<Path>,

@@ -4,6 +4,7 @@
 
 mod batch;
 mod definitions;
+mod fault;
 #[cfg(test)]
 mod fixtures;
 mod lease;
@@ -45,6 +46,8 @@ pub(crate) struct RocksDatabaseOwner {
     /// Shared so that a snapshot lease and its cursors keep the engine open after the owner is gone.
     inner: Arc<NativeDb>,
     leases: Arc<LeaseRegistry>,
+    #[cfg(any(test, feature = "fault-injection"))]
+    faults: Option<crate::kv::fault::FaultPlan>,
 }
 
 impl RocksDatabaseOwner {
@@ -52,6 +55,8 @@ impl RocksDatabaseOwner {
         Self {
             inner: Arc::new(inner),
             leases: Arc::default(),
+            #[cfg(any(test, feature = "fault-injection"))]
+            faults: None,
         }
     }
 
@@ -128,6 +133,8 @@ impl InitializationSession for RocksInitializationSession<'_> {
     }
 
     fn commit(self) -> Result<(), StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.owner.before_commit(&self.txn)?;
         self.txn.commit().map_err(io)
     }
 }

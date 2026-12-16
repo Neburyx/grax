@@ -6,7 +6,10 @@ mod backend_map;
 pub(crate) mod batch;
 pub(crate) mod codec;
 pub(crate) mod family;
-#[cfg(all(any(test, feature = "fault-injection"), feature = "backend-redb"))]
+#[cfg(all(
+    any(test, feature = "fault-injection"),
+    any(feature = "backend-redb", feature = "backend-rocksdb")
+))]
 pub(crate) mod fault;
 pub(crate) mod identity;
 pub(crate) mod lifecycle;

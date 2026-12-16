@@ -2,6 +2,8 @@
 //!
 //! Every accepted form runs one recipe. The phase is only a label: [`stages`] takes no phase, so
 //! no form can run a different check. Anything else is a usage error that runs nothing.
+//!
+//! The runtime legs and doctests run twice, on the default storage backend and on RocksDB.
 
 pub mod census;
 pub mod coverage;
@@ -18,7 +20,7 @@ use std::process::Command;
 use crate::coverage_qualifier::provenance::GIT_LOCATION_ENV;
 use crate::feature_policy::workspace_root;
 use crate::wire_contract::CORPUS_DIR;
-use runtime::RuntimeLeg;
+use runtime::{Backend, RuntimeLeg};
 use targets::{Leg, Selection};
 
 pub const USAGE: &str = "usage: cargo xtask gate [0c|6|all]";
@@ -66,10 +68,10 @@ pub enum Action {
     Targets,
     /// One warnings-denied Clippy leg over the validated selection.
     Clippy(Leg),
-    /// One nextest leg.
-    Runtime(RuntimeLeg),
-    /// `cargo test --doc`, one library package per invocation.
-    Doctests,
+    /// One nextest leg on one backend.
+    Runtime(RuntimeLeg, Backend),
+    /// `cargo test --doc` on one backend, one library package per invocation.
+    Doctests(Backend),
     /// `coverage-produce` in process; both A6 and A5 must be `pass`.
     Coverage,
     FeaturePolicy,
@@ -131,23 +133,43 @@ pub fn stages(release: bool) -> Vec<Stage> {
         },
         Stage {
             name: "runtime-workspace",
-            action: Action::Runtime(RuntimeLeg::Workspace),
+            action: Action::Runtime(RuntimeLeg::Workspace, Backend::Default),
         },
         Stage {
             name: "runtime-bench",
-            action: Action::Runtime(RuntimeLeg::Bench),
+            action: Action::Runtime(RuntimeLeg::Bench, Backend::Default),
         },
         Stage {
             name: "runtime-query",
-            action: Action::Runtime(RuntimeLeg::Query),
+            action: Action::Runtime(RuntimeLeg::Query, Backend::Default),
         },
         Stage {
             name: "runtime-control-test",
-            action: Action::Runtime(RuntimeLeg::ControlTest),
+            action: Action::Runtime(RuntimeLeg::ControlTest, Backend::Default),
         },
         Stage {
             name: "doctests",
-            action: Action::Doctests,
+            action: Action::Doctests(Backend::Default),
+        },
+        Stage {
+            name: "runtime-workspace-rocksdb",
+            action: Action::Runtime(RuntimeLeg::Workspace, Backend::Rocksdb),
+        },
+        Stage {
+            name: "runtime-bench-rocksdb",
+            action: Action::Runtime(RuntimeLeg::Bench, Backend::Rocksdb),
+        },
+        Stage {
+            name: "runtime-query-rocksdb",
+            action: Action::Runtime(RuntimeLeg::Query, Backend::Rocksdb),
+        },
+        Stage {
+            name: "runtime-control-test-rocksdb",
+            action: Action::Runtime(RuntimeLeg::ControlTest, Backend::Rocksdb),
+        },
+        Stage {
+            name: "doctests-rocksdb",
+            action: Action::Doctests(Backend::Rocksdb),
         },
         Stage {
             name: "coverage",
@@ -225,13 +247,13 @@ fn cargo() -> Command {
     cargo
 }
 
-fn runtime_leg(leg: RuntimeLeg) -> bool {
+fn runtime_leg(leg: RuntimeLeg, backend: Backend) -> bool {
     let prepared = selection().and_then(|selection| {
         if leg == RuntimeLeg::ControlTest {
-            control_test_selection(&selection)?;
+            control_test_selection(backend, &selection)?;
         }
-        ignored_preflight(leg, &selection)?;
-        Ok(runtime::nextest_args(leg, &selection))
+        ignored_preflight(leg, backend, &selection)?;
+        Ok(runtime::nextest_args(leg, backend, &selection))
     });
     match prepared {
         Ok(args) => {
@@ -244,19 +266,28 @@ fn runtime_leg(leg: RuntimeLeg) -> bool {
 }
 
 /// The leg's preflight: the ignored tests nextest lists with the leg's own selection equal the
-/// recorded set, and (once, with the workspace leg) the workspace-wide skip-marker scan passes.
-fn ignored_preflight(leg: RuntimeLeg, selection: &Selection) -> Result<(), String> {
-    let listing = listing(&ignores::ignored_list_args(leg, selection))?;
-    let name = match leg {
+/// recorded set, and (once, with the default workspace leg) the workspace-wide skip-marker scan
+/// passes.
+fn ignored_preflight(
+    leg: RuntimeLeg,
+    backend: Backend,
+    selection: &Selection,
+) -> Result<(), String> {
+    let listing = listing(&ignores::ignored_list_args(leg, backend, selection))?;
+    let mut name = match leg {
         RuntimeLeg::ControlTest => "control-test".to_owned(),
         other => format!("{other:?}").to_lowercase(),
     };
-    ignores::check_ignored(&name, ignores::expected_ignored(leg), &listing)?;
+    if backend == Backend::Rocksdb {
+        name.push_str("-rocksdb");
+    }
+    let expected = ignores::expected_ignored(leg, backend);
+    ignores::check_ignored(&name, &expected, &listing)?;
     println!(
         "gate: {name} leg: {} ignored test(s), equal to the recorded set",
-        ignores::expected_ignored(leg).len()
+        expected.len()
     );
-    if leg == RuntimeLeg::Workspace {
+    if leg == RuntimeLeg::Workspace && backend == Backend::Default {
         ignores::scan(&workspace_root())?;
         println!(
             "gate: no skip marker beyond the one allowed assertion; the conditional pass is pinned"
@@ -283,10 +314,11 @@ fn listing(args: &[String]) -> Result<String, String> {
 }
 
 /// The `control-test` leg's listing must hold tests the default listing lacks.
-fn control_test_selection(selection: &Selection) -> Result<(), String> {
+fn control_test_selection(backend: Backend, selection: &Selection) -> Result<(), String> {
     let list = |features| {
         listing(&runtime::list_args(
             RuntimeLeg::ControlTest,
+            backend,
             selection,
             features,
         ))
@@ -333,11 +365,11 @@ fn metadata() -> Result<serde_json::Value, String> {
 }
 
 /// Runs every library package's doctests, then fails if any package failed.
-fn doctests() -> Result<(), String> {
-    let packages = doctest::packages(&metadata()?)?;
+fn doctests(backend: Backend) -> Result<(), String> {
+    let packages = doctest::packages(&metadata()?, backend)?;
     let mut failed = Vec::new();
     for package in &packages {
-        let args = doctest::args(package);
+        let args = doctest::args(package, backend);
         let mut cargo = cargo();
         cargo.args(&args);
         if !succeeds(cargo, &format!("cargo {}", args.join(" "))) {
@@ -476,8 +508,8 @@ impl Runner for SystemRunner {
             Action::FeaturePolicy => crate::feature_policy::run(),
             Action::WireContract => crate::wire_contract::run(),
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
-            Action::Runtime(leg) => runtime_leg(*leg),
-            Action::Doctests => reported(doctests()),
+            Action::Runtime(leg, backend) => runtime_leg(*leg, *backend),
+            Action::Doctests(backend) => reported(doctests(*backend)),
             Action::Coverage => reported(coverage()),
         }
     }
@@ -607,6 +639,11 @@ mod tests {
                 "runtime-query",
                 "runtime-control-test",
                 "doctests",
+                "runtime-workspace-rocksdb",
+                "runtime-bench-rocksdb",
+                "runtime-query-rocksdb",
+                "runtime-control-test-rocksdb",
+                "doctests-rocksdb",
                 "coverage"
             ]
         );
@@ -615,6 +652,22 @@ mod tests {
             stages(false)[2].action,
             Action::Cargo(vec!["build", "--locked", "--workspace"])
         );
+    }
+
+    #[test]
+    fn the_recipe_runs_every_runtime_leg_and_the_doctests_on_both_backends() {
+        let recipe = stages(false);
+        let count = |wanted: Action| recipe.iter().filter(|stage| stage.action == wanted).count();
+        for backend in Backend::ALL {
+            for leg in RuntimeLeg::ALL {
+                assert_eq!(
+                    count(Action::Runtime(leg, backend)),
+                    1,
+                    "{leg:?} {backend:?}"
+                );
+            }
+            assert_eq!(count(Action::Doctests(backend)), 1, "{backend:?}");
+        }
     }
 
     #[test]

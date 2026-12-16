@@ -3,8 +3,12 @@
 
 use serde_json::Value;
 
-/// Every workspace package with a library target, in metadata order. None is an empty selection.
-pub fn packages(metadata: &Value) -> Result<Vec<String>, String> {
+use super::runtime::Backend;
+
+/// Every workspace package with a library target, in metadata order; on RocksDB, only those that
+/// declare the backend's feature, since the rest depend on no backend and cargo rejects the flag
+/// on them. None is an empty selection.
+pub fn packages(metadata: &Value, backend: Backend) -> Result<Vec<String>, String> {
     let packages = metadata["packages"]
         .as_array()
         .ok_or("cargo metadata has no packages array")?;
@@ -21,7 +25,9 @@ pub fn packages(metadata: &Value) -> Result<Vec<String>, String> {
                     .any(|kind| matches!(kind.as_str(), Some("lib" | "rlib" | "proc-macro")))
             })
         });
-        if has_library {
+        let selectable =
+            backend == Backend::Default || package["features"].get(backend.backend()).is_some();
+        if has_library && selectable {
             libraries.push(name.to_owned());
         }
     }
@@ -31,10 +37,12 @@ pub fn packages(metadata: &Value) -> Result<Vec<String>, String> {
     Ok(libraries)
 }
 
-pub fn args(package: &str) -> Vec<String> {
-    ["test", "--locked", "--doc", "-p", package]
+pub fn args(package: &str, backend: Backend) -> Vec<String> {
+    let mut args = ["test", "--locked", "--doc", "-p", package]
         .map(String::from)
-        .to_vec()
+        .to_vec();
+    args.extend(backend.args().iter().map(|arg| (*arg).to_owned()));
+    args
 }
 
 #[cfg(test)]
@@ -53,11 +61,31 @@ mod tests {
             ]},
             { "name": "derive", "targets": [{ "kind": ["proc-macro"], "name": "derive" }] },
         ]});
-        let packages = packages(&metadata).unwrap();
+        let packages = packages(&metadata, Backend::Default).unwrap();
         assert_eq!(packages, ["grax-core", "grax-traverse", "derive"]);
         assert_eq!(
-            args("grax-traverse").join(" "),
+            args("grax-traverse", Backend::Default).join(" "),
             "test --locked --doc -p grax-traverse"
+        );
+    }
+
+    #[test]
+    fn rocksdb_doctests_take_the_library_packages_that_have_the_feature() {
+        let lib = json!([{ "kind": ["lib"], "name": "l" }]);
+        let metadata = json!({ "packages": [
+            { "name": "grax-core", "targets": lib, "features": {} },
+            { "name": "grax-storage", "targets": lib,
+              "features": { "backend-rocksdb": ["dep:rocksdb"] } },
+            { "name": "tool", "targets": [{ "kind": ["bin"], "name": "tool" }],
+              "features": { "backend-rocksdb": [] } },
+        ]});
+        assert_eq!(
+            packages(&metadata, Backend::Rocksdb).unwrap(),
+            ["grax-storage"]
+        );
+        assert_eq!(
+            args("grax-storage", Backend::Rocksdb).join(" "),
+            "test --locked --doc -p grax-storage --no-default-features --features backend-rocksdb"
         );
     }
 
@@ -66,10 +94,12 @@ mod tests {
         let metadata = json!({ "packages": [
             { "name": "tool", "targets": [{ "kind": ["bin"], "name": "tool" }] },
         ]});
-        assert_eq!(
-            packages(&metadata).unwrap_err(),
-            "empty selection: no library package for doctests"
-        );
-        assert!(packages(&json!({})).is_err());
+        for backend in Backend::ALL {
+            assert_eq!(
+                packages(&metadata, backend).unwrap_err(),
+                "empty selection: no library package for doctests"
+            );
+            assert!(packages(&json!({}), backend).is_err());
+        }
     }
 }

@@ -267,14 +267,14 @@ pub fn unrecorded_exclusions(
 /// The legs the unrecorded-exclusion check covers: clippy argument lists and nextest argument
 /// lists, as the gate builds them.
 fn checked_legs(selection: &Selection) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
-    use super::runtime::{nextest_args, RuntimeLeg};
+    use super::runtime::{nextest_args, Backend, RuntimeLeg};
     let clippy = [Leg::Query, Leg::Bench]
         .into_iter()
         .map(|leg| clippy_args(leg, selection))
         .collect();
     let nextest = [RuntimeLeg::Query, RuntimeLeg::Bench]
         .into_iter()
-        .map(|leg| nextest_args(leg, selection))
+        .map(|leg| nextest_args(leg, Backend::Default, selection))
         .collect();
     (clippy, nextest)
 }

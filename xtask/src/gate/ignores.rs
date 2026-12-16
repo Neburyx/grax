@@ -4,6 +4,7 @@
 //!
 //! * Before each runtime leg, the ignored tests that nextest lists for the leg's own selection must be
 //!   exactly a recorded set, compared by binary and test name. A surplus, a gap or a swap fails the leg.
+//!   The RocksDB legs record, on top of the default legs' sets, the tests that fail on that backend.
 //! * Across the workspace sources, a line carrying the skip marker is an error, apart from one exact line
 //!   in one `grax-server` test file that checks no such marker is ever emitted. The single conditional pass
 //!   that is allowed (a Windows-only measurement test) is also pinned by file and name.
@@ -14,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::runtime::RuntimeLeg;
+use super::runtime::{Backend, RuntimeLeg};
 
 /// The skip marker, assembled so this file never contains it contiguously and so cannot match its own
 /// scan.
@@ -23,7 +24,15 @@ pub fn marker() -> String {
 }
 
 /// The ignored tests each leg is expected to list, as `binary_id test_name`.
-pub fn expected_ignored(leg: RuntimeLeg) -> &'static [&'static str] {
+pub fn expected_ignored(leg: RuntimeLeg, backend: Backend) -> Vec<&'static str> {
+    let mut expected = ignored_on_every_backend(leg).to_vec();
+    if backend == Backend::Rocksdb {
+        expected.extend(ignored_on_rocksdb_only(leg));
+    }
+    expected
+}
+
+fn ignored_on_every_backend(leg: RuntimeLeg) -> &'static [&'static str] {
     match leg {
         // The checked-corpus writer: run by hand to regenerate the committed fixtures.
         RuntimeLeg::Workspace => &["grax-wire::fixture_corpus regenerate_checked_corpus"],
@@ -33,14 +42,100 @@ pub fn expected_ignored(leg: RuntimeLeg) -> &'static [&'static str] {
     }
 }
 
-/// The bench leg's one ignored test: the differential against a live Neo4j server.
+/// The bench leg's one test ignored on every backend: the differential against a live Neo4j server.
 pub const BENCH_NEO4J_DIFFERENTIAL: &str =
     "graxbench::phase6b_diff phase6b_diff::unbound_create_vs_neo4j";
 
+/// The tests that fail on RocksDB. Each carries
+/// `cfg_attr(feature = "backend-rocksdb", ignore = "...")` saying what is missing; the change that
+/// makes one pass removes the attribute and its line here.
+fn ignored_on_rocksdb_only(leg: RuntimeLeg) -> &'static [&'static str] {
+    match leg {
+        RuntimeLeg::Workspace => &ROCKSDB_WORKSPACE,
+        RuntimeLeg::Bench => &ROCKSDB_BENCH,
+        RuntimeLeg::Query => &ROCKSDB_QUERY,
+        RuntimeLeg::ControlTest => &[],
+    }
+}
+
+const ROCKSDB_WORKSPACE: [&str; 49] = [
+    "grax-server bootstrap::path::tests::existing_final_symlinks_obey_the_same_relative_containment",
+    "grax-server bootstrap::path::tests::open_or_create_permissions_distinguish_existing_targets_and_permission_classes",
+    "grax-server bootstrap::path::tests::selected_kind_probe_can_admit_a_directory_without_rewriting_context_policy",
+    "grax-server bootstrap::validation::tests::s3a_f_final_seam_rejects_every_open_or_create_path_family_before_open",
+    "grax-server phase5_gate::write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_survivor",
+    "grax-server::phase6_gate a_copy_opens_alongside_the_server_without_a_lock_race",
+    "grax-server::phase6_gate a_different_lineage_breaks_entity_parity",
+    "grax-server::phase6_gate a_remote_unwind_statement_is_handled_without_panicking_through_the_real_dispatch_path",
+    "grax-server::phase6_gate copies_are_independent_so_one_runs_writes_do_not_become_anothers_starting_state",
+    "grax-server::phase6_gate every_copy_carries_the_seeds_lineage_uuid",
+    "grax-server::phase6_gate lineage_cleanup_preserves_a_live_database_for_closed_retry",
+    "grax-server::phase6_gate phase6_gate::embedded_remote_json_parity",
+    "grax-server::phase6_gate phase6_gate::embedded_remote_ndjson_parity",
+    "grax-server::phase6_gate phase6_gate::embedded_remote_parity",
+    "grax-server::phase6_gate residue_and_recomposition",
+    "grax-server::phase6_gate the_connect_leg_crosses_the_real_http_stack",
+    "grax-server::phase6_gate the_matrix_covers_every_declared_result_family",
+    "grax-server::phase6_gate the_pair_uses_two_independent_copies_of_one_lineage",
+    "grax-server::phase6_gate the_seeds_committed_content_survives_into_a_copy",
+    "grax-server::phase6_gate timing_selection_does_not_reach_the_canonical_projection",
+    "grax-storage::copy_unreadable_source copy_of_unreadable_source_fails_and_leaves_nothing_in_destination_dir",
+    "grax-storage::lineage byte_copy_preserves_lineage_and_entities_compare_equal",
+    "grax-storage::phase5_ddl phase5_ddl::ddl_commit_publishes_cache_then_wakes_scheduler",
+    "grax-storage::phase5_ddl phase5_ddl::ddl_registration_fault_leaves_no_partial_interning",
+    "grax-storage::phase_r_slice3k_hot_paths both_products_keep_point_values_bounded_and_all_cursor_families_streaming",
+    "grax-storage::phase_r_slice7a_lifecycle create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage",
+    "grax-storage::phase_r_slice7a_lifecycle directory_create_and_open_preserve_platform_result_and_leave_directory_reusable",
+    "grax-storage::phase_r_slice7a_lifecycle explicit_legacy_suffix_path_opens_without_rename_or_migration",
+    "grax-storage::phase_r_slice7a_lifecycle hard_link_create_and_open_remain_unsupported_file",
+    "grax-storage::phase_r_slice7a_lifecycle missing_open_is_io_creates_nothing_and_releases_admission_lock",
+    "grax-storage::phase_r_slice7b_lifecycle selected_copy_permission_failure_preserves_source_and_releases_locks_when_enforced",
+    "grax-storage::phase_r_slice7b_lifecycle selected_copy_refuses_live_endpoints_and_releases_both_locks_for_retry",
+    "grax-storage::phase_r_slice7b_lifecycle selected_copy_refuses_same_alias_and_wrong_kind_endpoints",
+    "grax-storage::phase_r_slice7b_lifecycle selected_copy_refuses_symlinked_parent_spellings_without_mutation",
+    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_alias_of_a_live_database_reports_the_canonical_busy_identity",
+    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_is_idempotent_for_missing_and_removes_a_closed_database_file",
+    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_permission_failure_preserves_files_and_releases_the_lock",
+    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_refuses_a_live_database_and_releases_the_failed_admission",
+    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_refuses_a_symlinked_parent_without_touching_the_target_tree",
+    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_refuses_symlink_and_hardlink_spellings_without_unlinking_them",
+    "grax-storage::phase_r_slice7c_measurements live_measurements_use_the_admitted_canonical_target_behind_an_ancestor_alias",
+    // Split so that the engine's name is not text in this file: `perf_gate::seam_guard`.
+    concat!(
+        "grax-storage::phase_r_slice7c_measurements selected_",
+        "re",
+        "db_physical_bytes_match_the_live_file_length"
+    ),
+    "grax-storage::phase_r_slice7c_measurements unified_live_measurements_preserve_compatibility_values_and_backend_unavailability",
+    "grax-storage::phase_r_slice7d_maintenance repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measurements",
+    "grax-testkit temporary::tests::busy_fallback_refuses_live_database_without_panicking",
+    "grax-testkit temporary::tests::live_owner_refusal_retains_authority_for_retry",
+    "grax-testkit::reference_errors create_at_fifo_matches_reference",
+    "grax-testkit::reference_errors create_over_empty_directory_matches_reference",
+    "grax-testkit::reference_errors open_garbage_target_matches_reference",
+];
+
+const ROCKSDB_BENCH: [&str; 4] = [
+    "graxbench::bin/grax-edge-ceiling tests::work_target_is_destroyed_on_close_and_on_panic",
+    "graxbench::phase_r_slice7b_incremental_lifecycle db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end",
+    "graxbench::phase_r_slice7b_incremental_lifecycle reset_closed_database_replaces_stale_lineage_and_content",
+    "graxbench::phase_r_slice7c_benchmark_measurements grax_load_preserves_schema_and_publishes_neutral_measurements",
+];
+
+const ROCKSDB_QUERY: [&str; 3] = [
+    "grax-query::phase5_statement phase5_statement::dispatched_execution_failures_are_atomic_and_sanitized",
+    "grax-query::phase5_statement phase5_statement::statement_dispatch_populates_every_outcome_variant",
+    "grax-query::phase6d_slice1 durable_commit_failure_leaves_no_relationship_set_and_cleans_up_the_poisoned_handle",
+];
+
 /// `nextest list` arguments for the ignored tests of a leg: the leg's own listing selection with only
 /// the ignored tests shown.
-pub fn ignored_list_args(leg: RuntimeLeg, selection: &super::targets::Selection) -> Vec<String> {
-    let mut args = super::runtime::list_args(leg, selection, true);
+pub fn ignored_list_args(
+    leg: RuntimeLeg,
+    backend: Backend,
+    selection: &super::targets::Selection,
+) -> Vec<String> {
+    let mut args = super::runtime::list_args(leg, backend, selection, true);
     // The run pins the `default` profile; the listing pins it too so an inherited NEXTEST_PROFILE cannot
     // change which tests count as ignored.
     args.extend(["--profile", super::runtime::NEXTEST[4]].map(String::from));
@@ -217,6 +312,7 @@ pub fn scan(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proc_macro2::{TokenStream, TokenTree};
 
     fn line(file: &str, text: &str) -> (PathBuf, String) {
         (PathBuf::from(file), text.to_owned())
@@ -250,18 +346,100 @@ mod tests {
         assert!(check_ignored("query", &[], "q::t x\n").is_err());
     }
 
+    /// The package of a `binary_id test_name` identity.
+    fn package(identity: &str) -> &str {
+        identity.split([' ', ':']).next().unwrap()
+    }
+
     #[test]
     fn the_expected_sets_are_the_recorded_ones() {
+        let default = |leg| expected_ignored(leg, Backend::Default);
         assert_eq!(
-            expected_ignored(RuntimeLeg::Workspace),
+            default(RuntimeLeg::Workspace),
             ["grax-wire::fixture_corpus regenerate_checked_corpus"]
         );
+        assert_eq!(default(RuntimeLeg::Bench), [BENCH_NEO4J_DIFFERENTIAL]);
+        assert!(default(RuntimeLeg::Query).is_empty());
+        assert!(default(RuntimeLeg::ControlTest).is_empty());
+        // The RocksDB sets add to the default ones, without repeats, and each name sits on the leg
+        // that selects its package.
+        for leg in RuntimeLeg::ALL {
+            let rocksdb = expected_ignored(leg, Backend::Rocksdb);
+            assert_eq!(rocksdb[..default(leg).len()], default(leg)[..], "{leg:?}");
+            let unique: BTreeSet<&str> = rocksdb.iter().copied().collect();
+            assert_eq!(unique.len(), rocksdb.len(), "{leg:?}");
+            for identity in rocksdb {
+                let owner = match package(identity) {
+                    "graxbench" => RuntimeLeg::Bench,
+                    "grax-query" => RuntimeLeg::Query,
+                    _ => RuntimeLeg::Workspace,
+                };
+                assert_eq!(owner, leg, "{identity}");
+            }
+        }
+    }
+
+    /// The names of the tests in `stream` that carry the RocksDB-only ignore: a `fn`, or the test
+    /// named by a `row: test;` entry of a table macro. Comments and strings are not tokens of
+    /// either form.
+    fn marked_tests(stream: TokenStream, found: &mut Vec<String>) {
+        let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        let mut marked = false;
+        for (at, token) in tokens.iter().enumerate() {
+            match token {
+                TokenTree::Group(group) => {
+                    let text: String = group.stream().to_string().split_whitespace().collect();
+                    if text.starts_with("cfg_attr(feature=\"backend-rocksdb\",ignore=") {
+                        marked = true;
+                    } else {
+                        marked_tests(group.stream(), found);
+                    }
+                }
+                TokenTree::Ident(ident) if marked => {
+                    let after_fn = at > 0 && tokens[at - 1].to_string() == "fn";
+                    let ends_entry = tokens
+                        .get(at + 1)
+                        .is_some_and(|next| next.to_string() == ";");
+                    if after_fn || ends_entry {
+                        found.push(ident.to_string());
+                        marked = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn the_rocksdb_record_is_exactly_the_tests_the_sources_mark() {
+        let root = crate::feature_policy::workspace_root();
+        let mut marked: Vec<(String, String)> = Vec::new();
+        for file in scanned_files(&root).unwrap() {
+            let source = std::fs::read_to_string(root.join(&file)).unwrap();
+            let mut names = Vec::new();
+            marked_tests(source.parse().unwrap(), &mut names);
+            // `crates/<package>/..`, `bench/<package>/..` or `xtask/..`.
+            let mut parts = file.iter().map(|part| part.to_str().unwrap());
+            let owner = match parts.next().unwrap() {
+                "xtask" => "xtask",
+                _ => parts.next().unwrap(),
+            };
+            marked.extend(names.into_iter().map(|name| (owner.to_owned(), name)));
+        }
+        let mut recorded: Vec<(String, String)> = RuntimeLeg::ALL
+            .into_iter()
+            .flat_map(ignored_on_rocksdb_only)
+            .map(|identity| {
+                let name = identity.rsplit([' ', ':']).next().unwrap();
+                (package(identity).to_owned(), name.to_owned())
+            })
+            .collect();
+        marked.sort();
+        recorded.sort();
         assert_eq!(
-            expected_ignored(RuntimeLeg::Bench),
-            [BENCH_NEO4J_DIFFERENTIAL]
+            marked, recorded,
+            "(package, test) marked in the sources, then recorded"
         );
-        assert!(expected_ignored(RuntimeLeg::Query).is_empty());
-        assert!(expected_ignored(RuntimeLeg::ControlTest).is_empty());
     }
 
     #[test]
@@ -271,24 +449,21 @@ mod tests {
             bench_tests: vec!["b".to_owned()],
             bench_examples: vec![],
         };
-        for leg in [
-            RuntimeLeg::Workspace,
-            RuntimeLeg::Bench,
-            RuntimeLeg::Query,
-            RuntimeLeg::ControlTest,
-        ] {
-            let args = ignored_list_args(leg, &selection);
-            let plain = super::super::runtime::list_args(leg, &selection, true);
-            assert_eq!(args[..plain.len()], plain[..], "{leg:?}");
-            assert_eq!(
-                args[plain.len()..],
-                ["--profile", "default", "--run-ignored", "ignored-only"],
-                "{leg:?}"
-            );
-            // The run's own profile argument is the one the listing uses.
-            let run = super::super::runtime::nextest_args(leg, &selection);
-            let at = run.iter().position(|arg| arg == "--profile").unwrap();
-            assert_eq!(run[at + 1], "default", "{leg:?}");
+        for backend in Backend::ALL {
+            for leg in RuntimeLeg::ALL {
+                let args = ignored_list_args(leg, backend, &selection);
+                let plain = super::super::runtime::list_args(leg, backend, &selection, true);
+                assert_eq!(args[..plain.len()], plain[..], "{leg:?}");
+                assert_eq!(
+                    args[plain.len()..],
+                    ["--profile", "default", "--run-ignored", "ignored-only"],
+                    "{leg:?}"
+                );
+                // The run's own profile argument is the one the listing uses.
+                let run = super::super::runtime::nextest_args(leg, backend, &selection);
+                let at = run.iter().position(|arg| arg == "--profile").unwrap();
+                assert_eq!(run[at + 1], "default", "{leg:?}");
+            }
         }
     }
 

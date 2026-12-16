@@ -1,18 +1,20 @@
 //! The storage-backend forwarding of the support crates (`grax-testkit`, `grax-index`,
-//! `grax-topology`) and of `grax-storage`'s own dev edges.
+//! `grax-topology`), of `grax-traverse`'s edges, and of `grax-storage`'s own dev edges.
 //!
 //! These edges are written out as path dependencies with `default-features = false`, because a
 //! member's `default-features = false` on a `workspace = true` inherit is ignored. Each support crate
 //! then selects the backend through its own `default` feature, which forwards `grax-storage`'s
-//! backend feature. Two readings keep that true: the declarations in `cargo metadata` (an edge that
-//! enables defaults, or a feature table that drifts, is visible there) and the resolution in
-//! `cargo tree` (what `grax-storage` actually resolves in the per-package builds).
+//! backend feature, and through one non-default feature per further backend, which forwards that
+//! backend's feature the same way. Two readings keep that true: the declarations in
+//! `cargo metadata` (an edge that enables defaults, or a feature table that drifts, is visible
+//! there) and the resolution in `cargo tree` (what `grax-storage` actually resolves in the
+//! per-package builds).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     cargo_stdout, keep_all, live_facts, names_with_label, DependencyKind, Facts, Read, RootedQuery,
-    Violation, BACKEND_FEATURE, STORAGE,
+    Violation, BACKEND_FEATURE, ROCKSDB_BACKEND_FEATURE, STORAGE,
 };
 
 /// The crates that forward the backend selection to `grax-storage`.
@@ -38,9 +40,10 @@ const fn edge(from: &'static str, to: &'static str, kind: DependencyKind) -> Edg
 }
 
 /// `grax-storage`'s dev edges (including its self-reference, which enables the test-only
-/// `fault-injection` feature), the support crates' edges to each other, and the three normal edges
-/// back to `grax-storage`.
-pub const EDGES: [Edge; 10] = [
+/// `fault-injection` feature), the support crates' edges to each other, the three normal edges back
+/// to `grax-storage`, and the edges `grax-traverse` takes on `grax-storage`, `grax-topology` and
+/// `grax-testkit`.
+pub const EDGES: [Edge; 13] = [
     edge(STORAGE, "grax-testkit", DependencyKind::Dev),
     edge(STORAGE, "grax-index", DependencyKind::Dev),
     edge(STORAGE, "grax-topology", DependencyKind::Dev),
@@ -56,6 +59,9 @@ pub const EDGES: [Edge; 10] = [
     edge("grax-index", "grax-topology", DependencyKind::Normal),
     edge("grax-index", STORAGE, DependencyKind::Normal),
     edge("grax-topology", STORAGE, DependencyKind::Normal),
+    edge("grax-traverse", STORAGE, DependencyKind::Normal),
+    edge("grax-traverse", "grax-topology", DependencyKind::Normal),
+    edge("grax-traverse", "grax-testkit", DependencyKind::Dev),
 ];
 
 /// One dependency declaration between the packages this rule covers, as `cargo metadata` reports it.
@@ -181,12 +187,16 @@ fn expected_feature_table() -> BTreeMap<String, BTreeSet<String>> {
             BACKEND_FEATURE.to_owned(),
             BTreeSet::from([format!("{STORAGE}/{BACKEND_FEATURE}")]),
         ),
+        (
+            ROCKSDB_BACKEND_FEATURE.to_owned(),
+            BTreeSet::from([format!("{STORAGE}/{ROCKSDB_BACKEND_FEATURE}")]),
+        ),
     ])
 }
 
-/// Each support crate has exactly the `default` and backend features, the backend one forwarding
-/// `grax-storage`'s, and every covered edge is declared once, plainly, without defaults and with
-/// only the features it is allowed.
+/// Each support crate has exactly the `default` feature and the two backend features, each backend
+/// feature forwarding `grax-storage`'s, and every covered edge is declared once, plainly, without
+/// defaults and with only the features it is allowed.
 pub fn check_support_forwarding(evidence: &ManifestEvidence) -> Vec<Violation> {
     let mut violations = Vec::new();
     let expected = expected_feature_table();
@@ -353,6 +363,7 @@ mod tests {
             json!({
                 "default": [BACKEND_FEATURE],
                 BACKEND_FEATURE: [format!("{STORAGE}/{BACKEND_FEATURE}")],
+                ROCKSDB_BACKEND_FEATURE: [format!("{STORAGE}/{ROCKSDB_BACKEND_FEATURE}")],
             })
         } else {
             json!({})
@@ -366,7 +377,13 @@ mod tests {
     }
 
     fn correct() -> Value {
-        let names = [STORAGE, "grax-testkit", "grax-index", "grax-topology"];
+        let names = [
+            STORAGE,
+            "grax-testkit",
+            "grax-index",
+            "grax-topology",
+            "grax-traverse",
+        ];
         json!({ "packages": names.map(package) })
     }
 
@@ -526,6 +543,45 @@ mod tests {
         let found = messages(violations(&document));
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].starts_with(&format!("grax-testkit feature `{BACKEND_FEATURE}` is")));
+    }
+
+    #[test]
+    fn a_missing_second_backend_forward_is_rejected() {
+        for name in SUPPORT_CRATES {
+            let mut document = correct();
+            package_mut(&mut document, name)["features"]
+                .as_object_mut()
+                .unwrap()
+                .remove(ROCKSDB_BACKEND_FEATURE);
+            assert_eq!(
+                messages(violations(&document)),
+                [format!("{name} lacks feature `{ROCKSDB_BACKEND_FEATURE}`")]
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_backend_forward_to_the_wrong_member_is_rejected() {
+        for wrong in [
+            json!(["grax-index/other"]),
+            json!([format!("{STORAGE}/{BACKEND_FEATURE}")]),
+            json!([
+                format!("{STORAGE}/{ROCKSDB_BACKEND_FEATURE}"),
+                format!("{STORAGE}/{BACKEND_FEATURE}")
+            ]),
+        ] {
+            let mut document = correct();
+            package_mut(&mut document, "grax-index")["features"][ROCKSDB_BACKEND_FEATURE] =
+                wrong.clone();
+            let found = messages(violations(&document));
+            assert_eq!(found.len(), 1, "{wrong}: {found:?}");
+            assert!(
+                found[0].starts_with(&format!(
+                    "grax-index feature `{ROCKSDB_BACKEND_FEATURE}` is"
+                )),
+                "{found:?}"
+            );
+        }
     }
 
     #[test]

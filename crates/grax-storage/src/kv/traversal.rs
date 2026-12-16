@@ -102,14 +102,20 @@ pub(crate) trait SnapshotTraversal {
     fn entry_count(&self, family: CfId) -> Result<u64, StorageError>;
 }
 
-/// An explicitly backend-specific, snapshot-scoped physical-storage diagnostic (Phase R Slice 5
-/// sub-slice 5a Story 6). Unlike [`SnapshotTraversal`]/[`OwnedTraversal`], this capability makes no
-/// claim of being meaningful across a future engine -- "bytes actually stored in the B-trees" is a
-/// concept the selected backend's own storage layout defines, not a logical property of the graph
-/// data. It exists only to let space/compaction test diagnostics keep reading a real backend
-/// statistic without holding a raw engine handle outside the storage boundary.
+/// An explicitly backend-specific physical-storage diagnostic. Unlike [`SnapshotTraversal`] and
+/// [`OwnedTraversal`], this capability makes no claim of being meaningful across engines: "bytes
+/// actually stored" is a concept the selected backend's own storage layout defines, not a logical
+/// property of the graph data. It exists only to let space and compaction test diagnostics keep
+/// reading a real backend statistic without holding a raw engine handle outside the storage
+/// boundary.
 pub(crate) trait SnapshotDiagnostics {
-    /// Bytes the selected backend reports as actually stored (its own definition -- e.g. redb's
-    /// `stored_bytes + metadata_bytes`) for `family`.
+    /// Bytes the selected backend reports as actually stored for `family`, by its own definition.
+    ///
+    /// The scope of the figure differs by backend. redb reports the family's table statistics
+    /// (stored bytes plus metadata bytes) as of this snapshot, so the figure is snapshot-scoped.
+    /// RocksDB reports the family's table-file bytes plus its memtable bytes, read from the live
+    /// store, so the figure is not snapshot-scoped: it also reflects writes committed after the
+    /// snapshot was taken, and changes when the engine flushes or compacts. Compare a figure only
+    /// with another figure of the same backend.
     fn family_stored_bytes(&self, family: CfId) -> Result<u64, StorageError>;
 }

@@ -310,13 +310,34 @@ fn module_graph_mismatch(src: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// `(file, needle)` for every engine spelling found, ASCII-case-insensitively, under `root`.
+/// The only manifest lines that may name the engine: the feature that forwards the backend
+/// selection to `grax-storage`, and the `default` feature that enables it.
+fn allowed_manifest_lines() -> [String; 2] {
+    let feature = concat!("backend-", "re", "db");
+    [
+        format!("default = [\"{feature}\"]"),
+        format!("{feature} = [\"grax-storage/{feature}\"]"),
+    ]
+}
+
+/// `(file, needle)` for every engine spelling found, ASCII-case-insensitively, under `root`. The
+/// crate's own `Cargo.toml` is read without its two allowed forwarding lines; every other line of
+/// it, and every other file, is scanned in full.
 fn engine_spellings(root: &Path) -> Vec<(String, &'static str)> {
     let mut hits = Vec::new();
     for file in sorted_files(root) {
-        let bytes = std::fs::read(&file)
-            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", file.display()))
-            .to_ascii_lowercase();
+        let mut bytes = std::fs::read(&file)
+            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", file.display()));
+        if relative(root, &file) == "Cargo.toml" {
+            let allowed = allowed_manifest_lines();
+            bytes = String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter(|line| !allowed.iter().any(|allowed| allowed == line.trim()))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes();
+        }
+        let bytes = bytes.to_ascii_lowercase();
         for needle in ENGINE_NEEDLES {
             if bytes
                 .windows(needle.len())
@@ -776,7 +797,20 @@ fn j5_manifest_is_exactly_the_ov3_manifest() {
     syn_features.sort();
     assert_eq!(syn_features, ["full", "visit"]);
 
-    assert_eq!(features, [("control-test".to_owned(), Vec::new())]);
+    let feature = concat!("backend-", "re", "db");
+    let expected_features: BTreeMap<String, Vec<String>> = BTreeMap::from([
+        ("control-test".to_owned(), Vec::new()),
+        ("default".to_owned(), vec![feature.to_owned()]),
+        (feature.to_owned(), vec![format!("grax-storage/{feature}")]),
+        (
+            "backend-rocksdb".to_owned(),
+            vec!["grax-storage/backend-rocksdb".to_owned()],
+        ),
+    ]);
+    assert_eq!(
+        features.into_iter().collect::<BTreeMap<_, _>>(),
+        expected_features
+    );
 
     for dependency in &dependencies {
         assert!(
@@ -886,6 +920,37 @@ fn j3_self_test() {
             ("key.rs".to_owned(), ENGINE_NEEDLES[1]),
             ("planted.toml".to_owned(), ENGINE_NEEDLES[0]),
         ]
+    );
+}
+
+#[test]
+fn j3_manifest_allows_only_the_two_forwarding_lines() {
+    let [default_line, forward_line] = allowed_manifest_lines();
+    let manifest = |extra: &str| format!("[features]\n{default_line}\n{forward_line}\n{extra}");
+
+    let allowed = TempTree::new("manifest-allowed");
+    allowed.write("Cargo.toml", &manifest(""));
+    assert!(engine_spellings(&allowed.0).is_empty());
+
+    for extra in [
+        concat!("# selects Re", "dB\n"),
+        concat!("other = [\"grax-storage/backend-re", "db\"]\n"),
+    ] {
+        let planted = TempTree::new("manifest-planted");
+        planted.write("Cargo.toml", &manifest(extra));
+        assert_eq!(
+            engine_spellings(&planted.0),
+            [("Cargo.toml".to_owned(), ENGINE_NEEDLES[0])],
+            "{extra}"
+        );
+    }
+
+    // Only the crate's own manifest is exempt: the same lines elsewhere are still a hit.
+    let nested = TempTree::new("manifest-nested");
+    nested.write("sub/Cargo.toml", &manifest(""));
+    assert_eq!(
+        engine_spellings(&nested.0),
+        [("sub/Cargo.toml".to_owned(), ENGINE_NEEDLES[0])]
     );
 }
 

@@ -53,10 +53,10 @@ path keeps naming the same directory for the duration of the call; the checks ma
 native call, and the cleanup of a failed create (which removes only the directory it reserved, and
 only while it is empty), narrow the window and do not close it.
 
-The RocksDB `family_stored_bytes` is a figure of the live store, not of the snapshot's sequence. The
-neutral `SnapshotDiagnostics` trait describes its figure as snapshot-scoped, which holds for redb and
-not for RocksDB; the two stay different until the owner decides whether the trait's wording or the
-RocksDB figure changes.
+`family_stored_bytes` is a figure each backend defines for itself, and its scope differs. The redb
+figure is snapshot-scoped. The RocksDB figure is a figure of the live store (table-file bytes plus
+memtable bytes read from the engine), not of the snapshot's sequence. The `SnapshotDiagnostics`
+documentation says so, and a figure is comparable only with another figure of the same backend.
 
 ## What checks the table
 

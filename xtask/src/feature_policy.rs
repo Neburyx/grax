@@ -11,9 +11,14 @@
 //! is read from two sources: the declarations in `cargo metadata` and the resolution in `cargo tree`.
 //! The backend forwarding of every consumer is pinned from its declarations ([`support_forwarding`]), and
 //! how every consumer, and the whole workspace, resolves under each backend selection is read from the
-//! resolved graph ([`propagation`], on the evidence in [`resolved_graph`]).
+//! resolved graph ([`propagation`], on the evidence in [`resolved_graph`]). Who may depend on an engine crate
+//! is read in [`engine_ownership`], from the declarations and from the same resolved graph, and the benchmark
+//! harness is compiled with the second backend selected in [`graxbench_selected_build`], a second compile in a
+//! target directory of its own, like the refused builds.
 
 pub mod backend_map;
+pub mod engine_ownership;
+pub mod graxbench_selected_build;
 pub mod graxbench_shape;
 pub mod propagation;
 pub mod resolved_graph;
@@ -1456,9 +1461,11 @@ fn evaluate() -> Vec<Violation> {
         }
     }
     violations.extend(storage_selection_violations());
+    violations.extend(graxbench_selected_build::graxbench_selected_build_violations());
     violations.extend(rocksdb_policy_violations());
     violations.extend(support_forwarding::support_forwarding_violations());
     violations.extend(propagation::propagation_violations());
+    violations.extend(engine_ownership::engine_ownership_violations());
     violations.extend(graxbench_shape::graxbench_shape_violations());
     violations.extend(backend_map::backend_map_violations());
     violations

@@ -277,6 +277,10 @@ fn dump_indexes(
             jobs.insert(id, job);
         }
     }
+    assert!(
+        !jobs.contains_key(&(JOB_PROBE - 1)),
+        "index job ids reach the probe bound {JOB_PROBE}"
+    );
     if definitions.is_empty() && jobs.is_empty() {
         return Ok(());
     }

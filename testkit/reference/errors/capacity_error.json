@@ -1,0 +1,4 @@
+{
+  "row": "capacity_error",
+  "no_reference": "It is raised when a persisted identifier or counter reaches the top of its range. No public call sets one near its limit, and reaching it by use is not feasible."
+}

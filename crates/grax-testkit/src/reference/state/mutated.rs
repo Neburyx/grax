@@ -115,7 +115,8 @@ fn every_value() -> Vec<Value> {
     ]
 }
 
-/// Every value written both ways: with the entity, and by a later property set.
+/// Every value written both ways: with the entity, and by a later property set. The top-level
+/// `Null` is written too and is not stored, so the reference holds `Null` only inside containers.
 fn build_all_value_types(db: &Database) -> Result<(), StorageError> {
     let all: PropMap = (0..).map(PropKeyId).zip(every_value()).collect();
     let w = db.begin_write()?;

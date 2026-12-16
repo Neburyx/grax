@@ -5,6 +5,9 @@
 //! test compares what the selected engine produces with that fixture. With
 //! `GRAX_RECORD_REFERENCE=1` and `GRAX_REFERENCE_COMMIT=$(git rev-parse HEAD)` it writes the
 //! fixture and then fails.
+//!
+//! A condition that redb cannot raise through the public surface has a row too, with no test: its
+//! fixture states why there is no reference.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -25,7 +28,7 @@ const RECORD_VAR: &str = "GRAX_RECORD_REFERENCE";
 const COMMIT_VAR: &str = "GRAX_REFERENCE_COMMIT";
 
 /// One reference output: the fixture `<family>/<fixture>.json`, checked by the test `test` of the
-/// test binary `target`.
+/// test binary `target`. Without a `test` there is no reference to check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Row {
     pub family: &'static str,
@@ -35,7 +38,9 @@ pub struct Row {
     /// Whether the value is also committed as bytes, in `<fixture>.bin`.
     pub binary: bool,
     pub target: &'static str,
-    pub test: &'static str,
+    pub test: Option<&'static str>,
+    /// The test is compiled on unix only.
+    pub unix_only: bool,
 }
 
 impl Row {
@@ -60,7 +65,8 @@ const fn state_row(row: &'static str, test: &'static str) -> Row {
         fixture: row,
         binary: false,
         target: "reference_state",
-        test,
+        test: Some(test),
+        unix_only: false,
     }
 }
 
@@ -71,7 +77,37 @@ const fn header_row(row: &'static str, test: &'static str) -> Row {
         fixture: "redb-magic",
         binary: true,
         target: "reference_header",
-        test,
+        test: Some(test),
+        unix_only: false,
+    }
+}
+
+const fn no_reference_row(row: &'static str) -> Row {
+    Row {
+        family: "errors",
+        row,
+        fixture: row,
+        binary: false,
+        target: "reference_errors",
+        test: None,
+        unix_only: false,
+    }
+}
+
+/// A compared row of the `errors` family, checked by the test `<row>_matches_reference`.
+macro_rules! error_row {
+    ($row:literal) => {
+        Row {
+            test: Some(concat!($row, "_matches_reference")),
+            ..no_reference_row($row)
+        }
+    };
+}
+
+const fn unix(row: Row) -> Row {
+    Row {
+        unix_only: true,
+        ..row
     }
 }
 
@@ -109,6 +145,40 @@ pub const ROWS: &[Row] = &[
     ),
     header_row("open", "open_matches_reference"),
     header_row("create", "create_matches_reference"),
+    error_row!("create_over_database"),
+    error_row!("create_over_foreign_file"),
+    unix(error_row!("create_over_empty_directory")),
+    unix(error_row!("create_through_symlink_to_database")),
+    unix(error_row!("create_at_fifo")),
+    unix(error_row!("open_fifo")),
+    error_row!("open_missing_path"),
+    error_row!("open_while_already_open"),
+    error_row!("open_older_schema"),
+    error_row!("open_newer_schema"),
+    error_row!("open_empty_target"),
+    error_row!("open_garbage_target"),
+    error_row!("open_non_database_target"),
+    error_row!("invalid_memory_config"),
+    error_row!("memory_governor_refusal"),
+    error_row!("read_transaction_limit"),
+    error_row!("write_waiter_limit"),
+    error_row!("nested_ingest"),
+    error_row!("cancelled_write"),
+    error_row!("deadline_exceeded"),
+    error_row!("write_too_large"),
+    error_row!("missing_endpoint"),
+    error_row!("missing_node"),
+    error_row!("missing_edge"),
+    error_row!("node_has_edges"),
+    error_row!("index_already_exists"),
+    error_row!("index_not_found"),
+    error_row!("index_job_not_found"),
+    error_row!("unencodable_indexed_value"),
+    error_row!("second_scheduler"),
+    no_reference_row("capacity_error"),
+    no_reference_row("codec_error"),
+    no_reference_row("corrupt_content"),
+    no_reference_row("write_stop"),
 ];
 
 pub fn row(family: &str, row: &str) -> &'static Row {
@@ -538,10 +608,13 @@ fn check(
 ) {
     let row = row(family, name);
     assert_eq!(target, row.target, "{family}/{name}: wrong test binary");
+    let test = row
+        .test
+        .unwrap_or_else(|| panic!("{family}/{name} has no reference to check"));
     // The test harness names each test's thread after the test.
     assert_eq!(
         std::thread::current().name(),
-        Some(row.test),
+        Some(test),
         "{family}/{name}: wrong test"
     );
     let dir = Path::new(REFERENCE_DIR);
@@ -573,6 +646,32 @@ fn listing_difference(listed: &BTreeSet<&str>, expected: &BTreeSet<&str>) -> Opt
     ))
 }
 
+/// The reason a no-reference row's fixture, `{"row": ..., "no_reference": ...}`, gives. Such a file
+/// is written by hand and holds nothing recorded.
+pub fn no_reference_reason(dir: &Path, row: &Row) -> Result<String, Refusal> {
+    let json: Json = serde_json::from_slice(&read_binary(&row.path(dir))?)
+        .map_err(|error| Refusal::Malformed(error.to_string()))?;
+    if json["row"].as_str() != Some(row.fixture) {
+        return Err(Refusal::Malformed(format!("row is not {:?}", row.fixture)));
+    }
+    json["no_reference"]
+        .as_str()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| Refusal::Malformed("no reason for having no reference".to_owned()))
+}
+
+/// The tests that `rows` gives the binary `target` on a unix or other platform.
+fn row_tests<'a>(
+    rows: &'a [Row],
+    target: &'a str,
+    unix: bool,
+) -> impl Iterator<Item = &'static str> + 'a {
+    rows.iter()
+        .filter(move |r| r.target == target && (unix || !r.unix_only))
+        .filter_map(|r| r.test)
+}
+
 /// Require the running test binary to list exactly the registered row tests of `target` plus
 /// `others`, its tests that are not rows.
 pub fn assert_listing(target: &str, others: &[&str]) {
@@ -587,10 +686,8 @@ pub fn assert_listing(target: &str, others: &[&str]) {
         .lines()
         .filter_map(|l| l.strip_suffix(": test"))
         .collect();
-    let expected = ROWS
-        .iter()
-        .filter(|r| r.target == target)
-        .map(|r| r.test)
+    let expected = row_tests(ROWS, target, cfg!(unix))
+        .map(|test| -> &str { test })
         .chain(others.iter().copied())
         .collect();
     if let Some(difference) = listing_difference(&listed, &expected) {
@@ -794,6 +891,45 @@ mod tests {
             difference,
             "missing tests [\"c\"], unregistered tests [\"b\"]"
         );
+    }
+
+    #[test]
+    fn a_no_reference_file_needs_its_row_and_a_reason() {
+        let dir = Scratch::new("no-reference");
+        let row = no_reference_row("sample");
+        let read = || no_reference_reason(&dir.0, &row);
+        assert!(matches!(read(), Err(Refusal::Missing(_))));
+        std::fs::create_dir(dir.0.join("errors")).unwrap();
+        let write = |text: &str| std::fs::write(row.path(&dir.0), text).unwrap();
+        write(r#"{"row": "sample", "no_reference": "nothing raises it"}"#);
+        assert_eq!(read().unwrap(), "nothing raises it");
+        for text in [
+            r#"{"row": "another", "no_reference": "nothing raises it"}"#,
+            r#"{"row": "sample", "no_reference": " "}"#,
+            r#"{"row": "sample"}"#,
+            "not json",
+        ] {
+            write(text);
+            assert!(matches!(read(), Err(Refusal::Malformed(_))), "{text}");
+        }
+    }
+
+    #[test]
+    fn listed_tests_skip_no_reference_and_other_platform_rows() {
+        let rows = [
+            error_row!("everywhere"),
+            unix(error_row!("unix_only")),
+            no_reference_row("never"),
+        ];
+        let listed = |unix| row_tests(&rows, "reference_errors", unix).collect::<Vec<_>>();
+        assert_eq!(
+            listed(true),
+            [
+                "everywhere_matches_reference",
+                "unix_only_matches_reference"
+            ]
+        );
+        assert_eq!(listed(false), ["everywhere_matches_reference"]);
     }
 
     #[test]

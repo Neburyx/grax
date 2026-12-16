@@ -1,0 +1,15 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "create_over_foreign_file",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:b9b339557e4894ad",
+  "lines": [
+    "create TargetExists code=InvalidArgument engine=not-read schema=not-read",
+    "target unchanged"
+  ]
+}

@@ -1,9 +1,9 @@
 //! The registry of reference rows and the files under `testkit/reference/` name the same set.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use grax_testkit::reference::{REFERENCE_DIR, ROWS};
+use grax_testkit::reference::{self, REFERENCE_DIR, ROWS};
 
 fn files(dir: &Path, found: &mut BTreeSet<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read the reference directory") {
@@ -31,7 +31,27 @@ fn registry_equals_the_fixture_files() {
     );
 
     let rows: BTreeSet<_> = ROWS.iter().map(|r| (r.family, r.row)).collect();
-    let tests: BTreeSet<_> = ROWS.iter().map(|r| (r.target, r.test)).collect();
     assert_eq!(rows.len(), ROWS.len(), "a row is registered twice");
-    assert_eq!(tests.len(), ROWS.len(), "a test checks two rows");
+    let checked: Vec<_> = ROWS
+        .iter()
+        .filter_map(|r| Some((r.target, r.test?)))
+        .collect();
+    let tests: BTreeSet<_> = checked.iter().collect();
+    assert_eq!(tests.len(), checked.len(), "a test checks two rows");
+
+    let mut shared = BTreeMap::new();
+    for row in ROWS {
+        let kind = (row.family, row.target, row.binary, row.test.is_some());
+        let first = shared.entry(row.path(root)).or_insert(kind);
+        assert_eq!(*first, kind, "{}: rows sharing a fixture differ", row.row);
+    }
+}
+
+#[test]
+fn every_row_without_a_test_says_why() {
+    for row in ROWS.iter().filter(|r| r.test.is_none()) {
+        if let Err(refusal) = reference::no_reference_reason(Path::new(REFERENCE_DIR), row) {
+            panic!("{}/{}: {refusal}", row.family, row.row);
+        }
+    }
 }

@@ -1,0 +1,4 @@
+{
+  "row": "corrupt_content",
+  "no_reference": "It is about damaged stored content. No public call damages stored bytes; doing so needs raw writes to the engine's own files, which differ by engine."
+}

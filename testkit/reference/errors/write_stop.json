@@ -1,0 +1,4 @@
+{
+  "row": "write_stop",
+  "no_reference": "It is an engine refusing further writes after a background failure of its own. redb does no background work, and no public call brings an engine into that state."
+}

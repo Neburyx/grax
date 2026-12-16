@@ -1,0 +1,15 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "memory_governor_refusal",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:1def2f151f761033",
+  "lines": [
+    "begin write Resource code=ResourceLimit owner=WriteWaiter",
+    "next write ok"
+  ]
+}

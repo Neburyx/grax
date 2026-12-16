@@ -1,0 +1,17 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "nested_ingest",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:c9749982f0612e08",
+  "lines": [
+    "nested ingest BulkIngestActive code=Busy",
+    "outer ingest ok",
+    "commit ok",
+    "commit_seq=1 nodes=1 edges=0"
+  ]
+}

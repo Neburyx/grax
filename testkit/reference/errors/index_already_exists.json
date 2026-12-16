@@ -1,0 +1,15 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "index_already_exists",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:4b0a93266dd55a27",
+  "lines": [
+    "create index IndexAlreadyExists code=IndexAlreadyExists",
+    "commit_seq=1 nodes=0 edges=0"
+  ]
+}

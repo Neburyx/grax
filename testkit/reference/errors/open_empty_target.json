@@ -1,0 +1,15 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "open_empty_target",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:44bd800c76a2796b",
+  "lines": [
+    "open Io code=IoError",
+    "target unchanged"
+  ]
+}

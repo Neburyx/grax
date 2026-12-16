@@ -1,0 +1,16 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "open_while_already_open",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:8783a2c247a54392",
+  "lines": [
+    "open DatabaseBusy code=DatabaseBusy",
+    "write through the first handle ok",
+    "reopen ok, same database"
+  ]
+}

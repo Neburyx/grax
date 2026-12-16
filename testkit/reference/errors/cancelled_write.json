@@ -1,0 +1,16 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "cancelled_write",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:f7b563fa3038919b",
+  "lines": [
+    "begin write Cancelled code=Cancelled",
+    "commit Cancelled code=Cancelled",
+    "commit_seq=0 nodes=0 edges=0"
+  ]
+}

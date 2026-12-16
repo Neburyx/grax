@@ -1,0 +1,16 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "write_too_large",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:6683ddc5fd65c831",
+  "lines": [
+    "create node WriteTooLarge code=WriteTooLarge",
+    "commit WriteTooLarge code=WriteTooLarge",
+    "commit_seq=0 nodes=0 edges=0"
+  ]
+}

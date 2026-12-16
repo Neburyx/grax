@@ -1,0 +1,15 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "deadline_exceeded",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:db925e74f9947791",
+  "lines": [
+    "begin write DeadlineExceeded code=DeadlineExceeded",
+    "next write ok"
+  ]
+}

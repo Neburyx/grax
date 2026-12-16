@@ -1,0 +1,4 @@
+{
+  "row": "codec_error",
+  "no_reference": "It is raised when stored bytes do not decode. No public call writes undecodable bytes; doing so needs raw writes to the engine's own files, which differ by engine."
+}

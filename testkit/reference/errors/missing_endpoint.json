@@ -1,0 +1,15 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "missing_endpoint",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:5ac3cd1c3e5765c5",
+  "lines": [
+    "create edge MissingEndpoint code=MissingEndpoint",
+    "commit_seq=3 nodes=2 edges=1"
+  ]
+}

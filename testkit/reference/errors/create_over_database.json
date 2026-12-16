@@ -1,0 +1,16 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "create_over_database",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:20952506ca34b907",
+  "lines": [
+    "create TargetExists code=InvalidArgument engine=own schema=not-read",
+    "target unchanged",
+    "reopen ok, same database"
+  ]
+}

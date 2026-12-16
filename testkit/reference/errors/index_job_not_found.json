@@ -1,0 +1,15 @@
+{
+  "provenance": {
+    "target": "reference_errors",
+    "family": "errors",
+    "row": "index_job_not_found",
+    "redb": "4.2.0",
+    "grax_commit": "e4aba5b1a90a3b0305a996c6bf05f6d7ebe18ad4",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:bf4346d03910e115",
+  "lines": [
+    "run job segment IndexJobNotFound code=IndexJobNotFound",
+    "commit_seq=0 nodes=0 edges=0"
+  ]
+}

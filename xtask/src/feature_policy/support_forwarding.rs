@@ -1,24 +1,76 @@
-//! The storage-backend forwarding of the support crates (`grax-testkit`, `grax-index`,
-//! `grax-topology`), of `grax-traverse`'s edges, and of `grax-storage`'s own dev edges.
+//! The storage-backend forwarding of every package that reaches `grax-storage`: the consumers
+//! (`grax-testkit`, `grax-index`, `grax-topology`, `grax-traverse`, `grax-query`, `grax`, `grax-cli`,
+//! `grax-server` and the benchmark harness), and `grax-storage`'s own dev edges.
 //!
 //! These edges are written out as path dependencies with `default-features = false`, because a
-//! member's `default-features = false` on a `workspace = true` inherit is ignored. Each support crate
+//! member's `default-features = false` on a `workspace = true` inherit is ignored. Each consumer
 //! then selects the backend through its own `default` feature, which forwards `grax-storage`'s
 //! backend feature, and through one non-default feature per further backend, which forwards that
-//! backend's feature the same way. Two readings keep that true: the declarations in
-//! `cargo metadata` (an edge that enables defaults, or a feature table that drifts, is visible
-//! there) and the resolution in `cargo tree` (what `grax-storage` actually resolves in the
-//! per-package builds).
+//! backend's feature the same way. Every consumer's forwarding is pinned from its declarations in
+//! `cargo metadata` (an edge that enables defaults, an edge that is not pinned, or a feature table
+//! that drifts, is visible there). The support crates' forwarding is also read from the resolved
+//! graph in `cargo tree` (what `grax-storage` actually resolves in their per-package builds).
+//!
+//! Naming an engine crate as a dependency is not compared here. The one consumer that makes its
+//! engine dependency optional (the benchmark harness) may carry a `dep:<engine>` entry in its
+//! backend feature; every other consumer's members are compared exactly.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     cargo_stdout, keep_all, live_facts, names_with_label, DependencyKind, Facts, Read, RootedQuery,
-    Violation, BACKEND_FEATURE, ROCKSDB_BACKEND_FEATURE, STORAGE,
+    Violation, BACKEND_FEATURE, ENGINE, ROCKSDB, ROCKSDB_BACKEND_FEATURE, STORAGE,
 };
 
-/// The crates that forward the backend selection to `grax-storage`.
-pub const SUPPORT_CRATES: [&str; 3] = ["grax-testkit", "grax-index", "grax-topology"];
+/// A package that forwards the backend selection to `grax-storage`, with the features it may
+/// carry besides `default` and the two backend features. Each extra is test-only and must forward
+/// nothing, so it can never re-enable a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Consumer {
+    pub name: &'static str,
+    pub extras: &'static [&'static str],
+    /// Whether a backend feature may also enable an optional engine dependency (`dep:<engine>`).
+    pub engine_entry: bool,
+}
+
+const fn consumer(name: &'static str) -> Consumer {
+    Consumer {
+        name,
+        extras: &[],
+        engine_entry: false,
+    }
+}
+
+/// The packages that forward the backend selection to `grax-storage`.
+pub const CONSUMERS: [Consumer; 9] = [
+    consumer("grax-testkit"),
+    consumer("grax-index"),
+    consumer("grax-topology"),
+    Consumer {
+        name: "grax-traverse",
+        extras: &["control-test"],
+        engine_entry: false,
+    },
+    consumer("grax-query"),
+    consumer("grax"),
+    consumer("grax-cli"),
+    Consumer {
+        name: "grax-server",
+        extras: &["occupier-hold"],
+        engine_entry: false,
+    },
+    Consumer {
+        name: "graxbench",
+        extras: &[],
+        engine_entry: true,
+    },
+];
+
+/// Whether a dependency on `name` makes the dependent backend-aware: `grax-storage` and every
+/// consumer.
+fn backend_aware(name: &str) -> bool {
+    name == STORAGE || CONSUMERS.iter().any(|consumer| consumer.name == name)
+}
 
 /// One dependency edge that must be written out without `grax-storage`'s defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,29 +83,32 @@ pub struct Edge {
 }
 
 const fn edge(from: &'static str, to: &'static str, kind: DependencyKind) -> Edge {
+    with_features(from, to, kind, &[])
+}
+
+const fn with_features(
+    from: &'static str,
+    to: &'static str,
+    kind: DependencyKind,
+    features: &'static [&'static str],
+) -> Edge {
     Edge {
         from,
         to,
         kind,
-        features: &[],
+        features,
     }
 }
 
-/// `grax-storage`'s dev edges (including its self-reference, which enables the test-only
-/// `fault-injection` feature), the support crates' edges to each other, the three normal edges back
-/// to `grax-storage`, the edges `grax-traverse` takes on `grax-storage`, `grax-topology` and
-/// `grax-testkit`, and the two dev edges that close the support crates' test graphs
-/// (`grax-index` on `grax-testkit`, `grax-testkit` on `grax`).
-pub const EDGES: [Edge; 15] = [
+/// Every dependency edge to a backend-aware package, pinned: `grax-storage`'s dev edges (including
+/// its self-reference, which enables the test-only `fault-injection` feature), and each consumer's
+/// edges to `grax-storage` and to the other consumers. An edge that is not listed fails the rule, so
+/// a new one is a reviewed change.
+pub const EDGES: [Edge; 47] = [
     edge(STORAGE, "grax-testkit", DependencyKind::Dev),
     edge(STORAGE, "grax-index", DependencyKind::Dev),
     edge(STORAGE, "grax-topology", DependencyKind::Dev),
-    Edge {
-        from: STORAGE,
-        to: STORAGE,
-        kind: DependencyKind::Dev,
-        features: &["fault-injection"],
-    },
+    with_features(STORAGE, STORAGE, DependencyKind::Dev, &["fault-injection"]),
     edge("grax-testkit", "grax-index", DependencyKind::Normal),
     edge("grax-testkit", "grax-topology", DependencyKind::Normal),
     edge("grax-testkit", STORAGE, DependencyKind::Normal),
@@ -65,6 +120,58 @@ pub const EDGES: [Edge; 15] = [
     edge("grax-traverse", STORAGE, DependencyKind::Normal),
     edge("grax-traverse", "grax-topology", DependencyKind::Normal),
     edge("grax-traverse", "grax-testkit", DependencyKind::Dev),
+    edge("grax-query", "grax-index", DependencyKind::Normal),
+    edge("grax-query", STORAGE, DependencyKind::Normal),
+    edge("grax-query", "grax-topology", DependencyKind::Normal),
+    edge("grax-query", "grax-traverse", DependencyKind::Normal),
+    with_features(
+        "grax-query",
+        STORAGE,
+        DependencyKind::Dev,
+        &["fault-injection"],
+    ),
+    edge("grax-query", "grax-testkit", DependencyKind::Dev),
+    with_features(
+        "grax-query",
+        "grax-traverse",
+        DependencyKind::Dev,
+        &["control-test"],
+    ),
+    edge("grax", "grax-index", DependencyKind::Normal),
+    edge("grax", "grax-query", DependencyKind::Normal),
+    edge("grax", STORAGE, DependencyKind::Normal),
+    edge("grax", "grax-topology", DependencyKind::Normal),
+    edge("grax", "grax-traverse", DependencyKind::Normal),
+    with_features("grax", STORAGE, DependencyKind::Dev, &["fault-injection"]),
+    edge("grax", "grax-testkit", DependencyKind::Dev),
+    edge("grax-cli", "grax", DependencyKind::Normal),
+    edge("grax-cli", "grax-query", DependencyKind::Normal),
+    edge("grax-cli", STORAGE, DependencyKind::Normal),
+    edge("grax-cli", "grax-testkit", DependencyKind::Dev),
+    edge("grax-server", "grax", DependencyKind::Normal),
+    edge("grax-server", "grax-query", DependencyKind::Normal),
+    edge("grax-server", STORAGE, DependencyKind::Normal),
+    edge("grax-server", "grax-cli", DependencyKind::Dev),
+    with_features(
+        "grax-server",
+        "grax-server",
+        DependencyKind::Dev,
+        &["occupier-hold"],
+    ),
+    with_features(
+        "grax-server",
+        STORAGE,
+        DependencyKind::Dev,
+        &["fault-injection"],
+    ),
+    edge("grax-server", "grax-testkit", DependencyKind::Dev),
+    edge("graxbench", "grax", DependencyKind::Normal),
+    edge("graxbench", "grax-index", DependencyKind::Normal),
+    edge("graxbench", "grax-query", DependencyKind::Normal),
+    edge("graxbench", "grax-server", DependencyKind::Normal),
+    edge("graxbench", STORAGE, DependencyKind::Normal),
+    edge("graxbench", "grax-traverse", DependencyKind::Normal),
+    edge("graxbench", "grax-testkit", DependencyKind::Dev),
 ];
 
 /// One dependency declaration between the packages this rule covers, as `cargo metadata` reports it.
@@ -85,12 +192,6 @@ pub struct DeclaredEdge {
 pub struct ManifestEvidence {
     pub features: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     pub edges: Vec<DeclaredEdge>,
-}
-
-fn covered(name: &str) -> bool {
-    EDGES
-        .iter()
-        .any(|edge| edge.from == name || edge.to == name)
 }
 
 /// Read `cargo metadata --no-deps` output. Anything missing or ill-typed is a violation, never an
@@ -134,7 +235,7 @@ pub fn parse_manifest_evidence(json: &str) -> Result<ManifestEvidence, Violation
             let to = dependency["name"]
                 .as_str()
                 .ok_or_else(|| malformed(&format!("`{from}` has a dependency with no name")))?;
-            if !(covered(from) && covered(to)) {
+            if !backend_aware(to) {
                 continue;
             }
             let field = |key: &str| malformed(&format!("`{from}` -> `{to}` lacks `{key}`"));
@@ -180,8 +281,8 @@ pub fn parse_manifest_evidence(json: &str) -> Result<ManifestEvidence, Violation
     Ok(evidence)
 }
 
-fn expected_feature_table() -> BTreeMap<String, BTreeSet<String>> {
-    BTreeMap::from([
+fn expected_feature_table(consumer: &Consumer) -> BTreeMap<String, BTreeSet<String>> {
+    let mut table = BTreeMap::from([
         (
             "default".to_owned(),
             BTreeSet::from([BACKEND_FEATURE.to_owned()]),
@@ -194,26 +295,50 @@ fn expected_feature_table() -> BTreeMap<String, BTreeSet<String>> {
             ROCKSDB_BACKEND_FEATURE.to_owned(),
             BTreeSet::from([format!("{STORAGE}/{ROCKSDB_BACKEND_FEATURE}")]),
         ),
-    ])
+    ]);
+    for extra in consumer.extras {
+        table.insert((*extra).to_owned(), BTreeSet::new());
+    }
+    table
 }
 
-/// Each support crate has exactly the `default` feature and the two backend features, each backend
-/// feature forwarding `grax-storage`'s, and every covered edge is declared once, plainly, without
-/// defaults and with only the features it is allowed.
+/// A feature's members, without the entries that only enable an engine dependency when the
+/// consumer may carry them.
+fn comparable_members(consumer: &Consumer, members: &BTreeSet<String>) -> BTreeSet<String> {
+    members
+        .iter()
+        .filter(|member| {
+            !(consumer.engine_entry
+                && [ENGINE, ROCKSDB]
+                    .iter()
+                    .any(|engine| **member == format!("dep:{engine}")))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Each consumer has exactly the `default` feature, the two backend features and its named
+/// test-only extras, each backend feature forwarding `grax-storage`'s and each extra forwarding
+/// nothing. Every pinned edge is declared once, plainly, without defaults and with only the features
+/// it is allowed, and no other edge reaches a backend-aware package.
 pub fn check_support_forwarding(evidence: &ManifestEvidence) -> Vec<Violation> {
     let mut violations = Vec::new();
-    let expected = expected_feature_table();
-    for name in SUPPORT_CRATES {
+    for consumer in &CONSUMERS {
+        let name = consumer.name;
         let Some(table) = evidence.features.get(name) else {
             violations.push(Violation(format!(
                 "incomplete graph evidence: {name} is not in the cargo metadata packages"
             )));
             continue;
         };
+        let expected = expected_feature_table(consumer);
         for (feature, members) in &expected {
-            match table.get(feature) {
+            match table
+                .get(feature)
+                .map(|members| comparable_members(consumer, members))
+            {
                 None => violations.push(Violation(format!("{name} lacks feature `{feature}`"))),
-                Some(actual) if actual != members => violations.push(Violation(format!(
+                Some(actual) if actual != *members => violations.push(Violation(format!(
                     "{name} feature `{feature}` is {actual:?}, not {members:?}"
                 ))),
                 Some(_) => {}
@@ -271,6 +396,18 @@ pub fn check_support_forwarding(evidence: &ManifestEvidence) -> Vec<Violation> {
             violations.push(Violation(format!(
                 "{subject} enables features {:?}, not {allowed:?}",
                 declared.features
+            )));
+        }
+    }
+    for declared in &evidence.edges {
+        let pinned = EDGES.iter().any(|edge| {
+            edge.from == declared.from && edge.to == declared.to && edge.kind == declared.kind
+        });
+        if !pinned {
+            violations.push(Violation(format!(
+                "{} -> {} ({:?}) is an edge to a backend-aware package that is not pinned; pin it in a \
+                 reviewed change, written as a path dependency with `default-features = false`",
+                declared.from, declared.to, declared.kind
             )));
         }
     }
@@ -364,14 +501,19 @@ mod tests {
     }
 
     fn package(name: &str) -> Value {
-        let features = if SUPPORT_CRATES.contains(&name) {
-            json!({
-                "default": [BACKEND_FEATURE],
-                BACKEND_FEATURE: [format!("{STORAGE}/{BACKEND_FEATURE}")],
-                ROCKSDB_BACKEND_FEATURE: [format!("{STORAGE}/{ROCKSDB_BACKEND_FEATURE}")],
-            })
-        } else {
-            json!({})
+        let features = match CONSUMERS.iter().find(|consumer| consumer.name == name) {
+            Some(consumer) => {
+                let mut features = json!({
+                    "default": [BACKEND_FEATURE],
+                    BACKEND_FEATURE: [format!("{STORAGE}/{BACKEND_FEATURE}")],
+                    ROCKSDB_BACKEND_FEATURE: [format!("{STORAGE}/{ROCKSDB_BACKEND_FEATURE}")],
+                });
+                for extra in consumer.extras {
+                    features[*extra] = json!([]);
+                }
+                features
+            }
+            None => json!({}),
         };
         let dependencies: Vec<Value> = EDGES
             .iter()
@@ -382,15 +524,11 @@ mod tests {
     }
 
     fn correct() -> Value {
-        let names = [
-            STORAGE,
-            "grax-testkit",
-            "grax-index",
-            "grax-topology",
-            "grax-traverse",
-            "grax",
-        ];
-        json!({ "packages": names.map(package) })
+        let packages: Vec<Value> = std::iter::once(STORAGE)
+            .chain(CONSUMERS.iter().map(|consumer| consumer.name))
+            .map(package)
+            .collect();
+        json!({ "packages": packages })
     }
 
     fn parse(document: &Value) -> Result<ManifestEvidence, Violation> {
@@ -521,24 +659,20 @@ mod tests {
 
     #[test]
     fn a_missing_default_or_forward_is_rejected() {
-        let mut no_default = correct();
-        package_mut(&mut no_default, "grax-topology")["features"]
-            .as_object_mut()
-            .unwrap()
-            .remove("default");
-        assert_eq!(
-            messages(violations(&no_default)),
-            ["grax-topology lacks feature `default`"]
-        );
-        let mut no_forward = correct();
-        package_mut(&mut no_forward, "grax-index")["features"]
-            .as_object_mut()
-            .unwrap()
-            .remove(BACKEND_FEATURE);
-        assert_eq!(
-            messages(violations(&no_forward)),
-            [format!("grax-index lacks feature `{BACKEND_FEATURE}`")]
-        );
+        for consumer in CONSUMERS {
+            let name = consumer.name;
+            for feature in ["default", BACKEND_FEATURE] {
+                let mut document = correct();
+                package_mut(&mut document, name)["features"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(feature);
+                assert_eq!(
+                    messages(violations(&document)),
+                    [format!("{name} lacks feature `{feature}`")]
+                );
+            }
+        }
     }
 
     #[test]
@@ -553,7 +687,7 @@ mod tests {
 
     #[test]
     fn a_missing_second_backend_forward_is_rejected() {
-        for name in SUPPORT_CRATES {
+        for name in CONSUMERS.iter().map(|consumer| consumer.name) {
             let mut document = correct();
             package_mut(&mut document, name)["features"]
                 .as_object_mut()
@@ -591,13 +725,133 @@ mod tests {
     }
 
     #[test]
-    fn an_extra_feature_in_a_support_crate_is_rejected() {
+    fn an_extra_feature_in_a_consumer_is_rejected() {
+        for consumer in CONSUMERS {
+            let name = consumer.name;
+            let mut document = correct();
+            package_mut(&mut document, name)["features"]["extra"] = json!([]);
+            assert_eq!(
+                messages(violations(&document)),
+                [format!(
+                    "{name} declares feature `extra`, which is not allowed"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_extra_must_exist_and_forward_nothing() {
+        for consumer in CONSUMERS
+            .iter()
+            .filter(|consumer| !consumer.extras.is_empty())
+        {
+            let name = consumer.name;
+            for extra in consumer.extras {
+                let mut missing = correct();
+                package_mut(&mut missing, name)["features"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(*extra);
+                assert_eq!(
+                    messages(violations(&missing)),
+                    [format!("{name} lacks feature `{extra}`")]
+                );
+                for backend in [BACKEND_FEATURE, ROCKSDB_BACKEND_FEATURE] {
+                    let mut forwarding = correct();
+                    package_mut(&mut forwarding, name)["features"][*extra] =
+                        json!([format!("{STORAGE}/{backend}")]);
+                    let found = messages(violations(&forwarding));
+                    assert_eq!(found.len(), 1, "{name} {extra}: {found:?}");
+                    assert!(
+                        found[0].starts_with(&format!("{name} feature `{extra}` is")),
+                        "{found:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_engine_dependency_entry_in_a_forward_is_not_compared_for_the_benchmark_crate_only() {
+        for entry in [ENGINE, ROCKSDB] {
+            let mut document = correct();
+            package_mut(&mut document, "graxbench")["features"][BACKEND_FEATURE] = json!([
+                format!("dep:{entry}"),
+                format!("{STORAGE}/{BACKEND_FEATURE}")
+            ]);
+            assert_eq!(violations(&document), Vec::new());
+
+            let mut other = correct();
+            package_mut(&mut other, "grax-query")["features"][BACKEND_FEATURE] = json!([
+                format!("dep:{entry}"),
+                format!("{STORAGE}/{BACKEND_FEATURE}")
+            ]);
+            let found = messages(violations(&other));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].starts_with(&format!("grax-query feature `{BACKEND_FEATURE}` is")));
+        }
+    }
+
+    #[test]
+    fn an_unpinned_edge_to_a_backend_aware_package_is_rejected() {
+        let inherited = |to: &str| {
+            json!({
+                "name": to, "req": "*", "kind": null, "optional": false,
+                "uses_default_features": true, "features": [], "target": null, "rename": null,
+            })
+        };
+        let mut from_a_consumer = correct();
+        package_mut(&mut from_a_consumer, "grax-topology")["dependencies"]
+            .as_array_mut()
+            .unwrap()
+            .push(inherited("grax-query"));
+        let mut from_a_stranger = correct();
+        from_a_stranger["packages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "stray", "features": {}, "dependencies": [inherited(STORAGE)],
+            }));
+        for (document, edge) in [
+            (from_a_consumer, "grax-topology -> grax-query (Normal)"),
+            (from_a_stranger, "stray -> grax-storage (Normal)"),
+        ] {
+            assert_eq!(
+                messages(violations(&document)),
+                [format!(
+                    "{edge} is an edge to a backend-aware package that is not pinned; pin it in a \
+                     reviewed change, written as a path dependency with `default-features = false`"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn an_edge_to_a_package_that_is_not_backend_aware_is_ignored() {
         let mut document = correct();
-        package_mut(&mut document, "grax-index")["features"]["extra"] = json!([]);
-        assert_eq!(
-            messages(violations(&document)),
-            ["grax-index declares feature `extra`, which is not allowed"]
-        );
+        package_mut(&mut document, "grax-query")["dependencies"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "grax-core", "req": "*", "kind": null, "optional": false,
+                "uses_default_features": true, "features": [], "target": null, "rename": null,
+            }));
+        assert_eq!(violations(&document), Vec::new());
+    }
+
+    #[test]
+    fn the_pinned_edges_join_only_backend_aware_packages_and_are_unique() {
+        let mut seen = BTreeSet::new();
+        for edge in &EDGES {
+            assert!(
+                backend_aware(edge.from) && backend_aware(edge.to),
+                "{edge:?}"
+            );
+            assert!(
+                seen.insert((edge.from, edge.to, edge.kind as u8)),
+                "{edge:?}"
+            );
+        }
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //! such a build fails, so [`refused_build_violations`] compiles `grax-storage` with no backend
 //! selected and with both selected and expects the marked compile error each time. The RocksDB pin
 //! is read from two sources: the declarations in `cargo metadata` and the resolution in `cargo tree`.
-//! The support crates' backend forwarding ([`support_forwarding`]) is read the same two ways.
+//! The backend forwarding of every consumer is pinned from its declarations ([`support_forwarding`]); the
+//! support crates' forwarding is also read from the resolved graph.
 
 pub mod backend_map;
 pub mod graxbench_shape;

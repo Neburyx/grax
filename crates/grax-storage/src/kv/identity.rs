@@ -1,5 +1,5 @@
 //! Backend-neutral database identity vocabulary: which engine a database belongs to, what a build
-//! expects of a database, what was found on disk, and the value an open rejection carries.
+//! expects of a database, what was found on disk, and the value an open or create rejection carries.
 //!
 //! These types hold names and numbers only, and so does the shape probe, which reads at most nine
 //! bytes or one directory entry and carries no on-disk string. A rejection can be inspected
@@ -132,7 +132,7 @@ pub struct DetectedIdentity {
     pub layout: LayoutFinding,
 }
 
-/// Both sides of a rejected open: what the build intended and what it found.
+/// Both sides of a rejected open or create: what the build intended and what it found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CompatibilityMismatch {
     pub intended: IntendedIdentity,
@@ -186,6 +186,28 @@ pub(crate) fn shaped_engine(target: &DatabaseTarget) -> Option<EngineIdentity> {
     }
 }
 
+/// The value a rejection from the target's shape alone carries: `intended` against what the shape
+/// named, with no schema, no metadata and no layout examined. Both shape rejections build it here
+/// so they cannot drift apart.
+fn shape_mismatch(
+    target: &DatabaseTarget,
+    intended: EngineIdentity,
+    engine: RecordedEngine,
+) -> CompatibilityMismatch {
+    CompatibilityMismatch {
+        intended: IntendedIdentity {
+            engine: intended,
+            schema: u64::from(tables::SCHEMA_VERSION),
+        },
+        detected: DetectedIdentity {
+            target_kind: target.kind(),
+            engine,
+            schema: None,
+            layout: LayoutFinding::NotInspected,
+        },
+    }
+}
+
 /// Refuse a target whose shape belongs to an engine other than `intended`, before that engine
 /// touches it. The rejection reads no schema and no metadata.
 pub(crate) fn reject_foreign_shape(
@@ -193,21 +215,36 @@ pub(crate) fn reject_foreign_shape(
     intended: EngineIdentity,
 ) -> Result<(), StorageError> {
     match shaped_engine(target) {
-        Some(found) if found != intended => {
-            Err(StorageError::migration_required(CompatibilityMismatch {
-                intended: IntendedIdentity {
-                    engine: intended,
-                    schema: u64::from(tables::SCHEMA_VERSION),
-                },
-                detected: DetectedIdentity {
-                    target_kind: target.kind(),
-                    engine: RecordedEngine::FromShape(found),
-                    schema: None,
-                    layout: LayoutFinding::NotInspected,
-                },
-            }))
-        }
+        Some(found) if found != intended => Err(StorageError::migration_required(shape_mismatch(
+            target,
+            intended,
+            RecordedEngine::FromShape(found),
+        ))),
         _ => Ok(()),
+    }
+}
+
+/// The refusal for a create that met an existing target; `target` must exist. It is never opened:
+/// opening would take the engine's lock and may run its recovery on a store the caller only asked
+/// to create. A target shaped like another engine's database is `MigrationRequired`, with the same
+/// value an open of it reports; every other existing target is `TargetExists`, carrying the
+/// target's kind and, when its shape names `intended`, that engine. No schema is read.
+pub(crate) fn refuse_existing_target(
+    target: &DatabaseTarget,
+    intended: EngineIdentity,
+) -> StorageError {
+    let shaped = shaped_engine(target);
+    match shaped {
+        Some(found) if found != intended => StorageError::migration_required(shape_mismatch(
+            target,
+            intended,
+            RecordedEngine::FromShape(found),
+        )),
+        _ => StorageError::target_exists(shape_mismatch(
+            target,
+            intended,
+            shaped.map_or(RecordedEngine::NotRead, RecordedEngine::FromShape),
+        )),
     }
 }
 
@@ -222,9 +259,13 @@ pub(crate) mod rejection_support {
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    use grax_core::DatabaseId;
+    use grax_core::{DatabaseId, ErrorCode};
 
-    use crate::{Database, StorageError};
+    use super::{
+        CompatibilityMismatch, DatabaseTargetKind, DetectedIdentity, EngineIdentity,
+        IntendedIdentity, LayoutFinding, RecordedEngine,
+    };
+    use crate::{tables, Database, StorageError};
 
     /// The nine header bytes of a redb file, written out independently of the production constant
     /// so a change to either side is caught.
@@ -298,6 +339,49 @@ pub(crate) mod rejection_support {
         }
     }
 
+    fn create_rejection(path: &Path) -> StorageError {
+        match Database::create(path) {
+            Ok(_) => panic!("create must be rejected"),
+            Err(error) => error,
+        }
+    }
+
+    /// The body shared by the open and create wrappers: `attempt` is run twice and must return a
+    /// rejection that is not a busy path, that `assert_rejection` accepts, and that leaves
+    /// `fingerprint` unchanged.
+    fn assert_rejected_twice<S: PartialEq + Debug>(
+        path: &Path,
+        operation: &str,
+        attempt: impl Fn(&Path) -> StorageError,
+        fingerprint: impl Fn(&Path) -> S,
+        assert_rejection: impl Fn(&StorageError),
+    ) {
+        let before = fingerprint(path);
+
+        let first = attempt(path);
+        assert!(
+            !matches!(first, StorageError::DatabaseBusy { .. }),
+            "a rejected {operation} reported a busy path: {first:?}"
+        );
+        assert_rejection(&first);
+        assert!(
+            fingerprint(path) == before,
+            "a rejected {operation} changed the target"
+        );
+
+        let second = attempt(path);
+        assert!(
+            !matches!(second, StorageError::DatabaseBusy { .. }),
+            "the path was still locked after a rejected {operation}: {second:?}"
+        );
+        assert_rejection(&second);
+        assert_eq!(second.code(), first.code());
+        assert!(
+            fingerprint(path) == before,
+            "a rejected {operation} changed the target"
+        );
+    }
+
     /// Assert that opening `path` is rejected, twice, with the same typed error, and that neither
     /// attempt changes the target.
     ///
@@ -311,30 +395,90 @@ pub(crate) mod rejection_support {
         fingerprint: impl Fn(&Path) -> S,
         assert_rejection: impl Fn(&StorageError),
     ) {
-        let before = fingerprint(path);
+        assert_rejected_twice(path, "open", open_rejection, fingerprint, assert_rejection);
+    }
 
-        let first = open_rejection(path);
-        assert!(
-            !matches!(first, StorageError::DatabaseBusy { .. }),
-            "a rejected open reported a busy path: {first:?}"
+    /// The same checks for a create: it is rejected twice with the same typed error, a path that
+    /// still exists is never reported busy, and neither attempt changes the target. A create
+    /// refusal comes before any engine opens the target, so the fingerprint is normally its exact
+    /// bytes.
+    pub(crate) fn assert_rejected_create_is_inert<S: PartialEq + Debug>(
+        path: &Path,
+        fingerprint: impl Fn(&Path) -> S,
+        assert_rejection: impl Fn(&StorageError),
+    ) {
+        assert_rejected_twice(
+            path,
+            "create",
+            create_rejection,
+            fingerprint,
+            assert_rejection,
         );
-        assert_rejection(&first);
-        assert!(
-            fingerprint(path) == before,
-            "a rejected open changed the target"
-        );
+    }
 
-        let second = open_rejection(path);
-        assert!(
-            !matches!(second, StorageError::DatabaseBusy { .. }),
-            "the path was still locked after a rejected open: {second:?}"
-        );
-        assert_rejection(&second);
-        assert_eq!(second.code(), first.code());
-        assert!(
-            fingerprint(path) == before,
-            "a rejected open changed the target"
-        );
+    fn shape_only_value(
+        intended: EngineIdentity,
+        kind: DatabaseTargetKind,
+        engine: RecordedEngine,
+    ) -> CompatibilityMismatch {
+        CompatibilityMismatch {
+            intended: IntendedIdentity {
+                engine: intended,
+                schema: u64::from(tables::SCHEMA_VERSION),
+            },
+            detected: DetectedIdentity {
+                target_kind: Some(kind),
+                engine,
+                schema: None,
+                layout: LayoutFinding::NotInspected,
+            },
+        }
+    }
+
+    /// Assert a create refusal for an existing target that is not another engine's database: the
+    /// build's `intended` identity, the target's `kind` and what its shape named, with no schema
+    /// and nothing inspected.
+    pub(crate) fn assert_target_exists(
+        error: &StorageError,
+        intended: EngineIdentity,
+        kind: DatabaseTargetKind,
+        engine: RecordedEngine,
+    ) {
+        assert_eq!(error.code(), ErrorCode::InvalidArgument, "{error:?}");
+        match error {
+            StorageError::TargetExists { compatibility } => {
+                assert_eq!(**compatibility, shape_only_value(intended, kind, engine));
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    /// Assert a rejection of a target shaped like the engine `found`: migration required, no
+    /// schema read, `intended` against the shape alone.
+    pub(crate) fn assert_shape_migration_required(
+        error: &StorageError,
+        intended: EngineIdentity,
+        kind: DatabaseTargetKind,
+        found: EngineIdentity,
+    ) {
+        assert_eq!(error.code(), ErrorCode::MigrationRequired, "{error:?}");
+        match error {
+            StorageError::MigrationRequired {
+                found: reported,
+                expected,
+                compatibility,
+            } => {
+                assert_eq!(
+                    (*reported, *expected),
+                    (0, u64::from(tables::SCHEMA_VERSION))
+                );
+                assert_eq!(
+                    **compatibility,
+                    shape_only_value(intended, kind, RecordedEngine::FromShape(found))
+                );
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
     }
 
     /// Assert that `path` now opens and carries the database id `expected`, then close it.
@@ -651,6 +795,239 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The compatibility value inside a `TargetExists` or `MigrationRequired` refusal.
+    fn compatibility_of(error: StorageError) -> CompatibilityMismatch {
+        match error {
+            StorageError::TargetExists { compatibility }
+            | StorageError::MigrationRequired { compatibility, .. } => *compatibility,
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    fn shaped_value(
+        intended: EngineIdentity,
+        kind: DatabaseTargetKind,
+        engine: RecordedEngine,
+    ) -> CompatibilityMismatch {
+        CompatibilityMismatch {
+            intended: IntendedIdentity {
+                engine: intended,
+                schema: 3,
+            },
+            detected: DetectedIdentity {
+                target_kind: Some(kind),
+                engine,
+                schema: None,
+                layout: LayoutFinding::NotInspected,
+            },
+        }
+    }
+
+    #[test]
+    fn existing_target_that_looks_like_this_engine_or_nothing_is_refused_with_both_identities() {
+        let root = ScratchRoot::new();
+        let redb_file = root.child("redb-file");
+        write_file(&redb_file, &REDB_HEADER);
+        let rocks_directory = root.child("rocks-directory");
+        marker_directory(&rocks_directory);
+        let empty_file = root.child("empty-file");
+        write_file(&empty_file, &[]);
+        let garbage = root.child("garbage");
+        write_file(&garbage, b"not a database");
+        let short_header = root.child("short-header");
+        write_file(&short_header, &REDB_HEADER[..8]);
+        let empty_directory = root.child("empty-directory");
+        std::fs::create_dir(&empty_directory).unwrap();
+        let unclaimed = root.child("unclaimed");
+        std::fs::create_dir(&unclaimed).unwrap();
+        write_file(&unclaimed.join("LOCK"), b"");
+
+        let file = DatabaseTargetKind::File;
+        let directory = DatabaseTargetKind::Directory;
+        let cases = [
+            // A target shaped like the build's own engine names that engine.
+            (
+                &redb_file,
+                EngineIdentity::Redb,
+                file,
+                RecordedEngine::FromShape(EngineIdentity::Redb),
+            ),
+            (
+                &rocks_directory,
+                EngineIdentity::RocksDb,
+                directory,
+                RecordedEngine::FromShape(EngineIdentity::RocksDb),
+            ),
+            // Anything else that exists reports that no metadata was read, whichever engine asks.
+            (
+                &empty_file,
+                EngineIdentity::Redb,
+                file,
+                RecordedEngine::NotRead,
+            ),
+            (
+                &empty_file,
+                EngineIdentity::RocksDb,
+                file,
+                RecordedEngine::NotRead,
+            ),
+            (
+                &garbage,
+                EngineIdentity::Redb,
+                file,
+                RecordedEngine::NotRead,
+            ),
+            (
+                &garbage,
+                EngineIdentity::RocksDb,
+                file,
+                RecordedEngine::NotRead,
+            ),
+            (
+                &short_header,
+                EngineIdentity::Redb,
+                file,
+                RecordedEngine::NotRead,
+            ),
+            (
+                &short_header,
+                EngineIdentity::RocksDb,
+                file,
+                RecordedEngine::NotRead,
+            ),
+            (
+                &empty_directory,
+                EngineIdentity::Redb,
+                directory,
+                RecordedEngine::NotRead,
+            ),
+            (
+                &empty_directory,
+                EngineIdentity::RocksDb,
+                directory,
+                RecordedEngine::NotRead,
+            ),
+            (
+                &unclaimed,
+                EngineIdentity::Redb,
+                directory,
+                RecordedEngine::NotRead,
+            ),
+            (
+                &unclaimed,
+                EngineIdentity::RocksDb,
+                directory,
+                RecordedEngine::NotRead,
+            ),
+        ];
+        for (path, intended, kind, engine) in cases {
+            let error = refuse_existing_target(&resolve(path), intended);
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{path:?}");
+            assert!(
+                matches!(error, StorageError::TargetExists { .. }),
+                "{path:?} for {intended:?}: {error:?}"
+            );
+            assert_eq!(
+                compatibility_of(error),
+                shaped_value(intended, kind, engine),
+                "{path:?} for {intended:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_target_shaped_like_another_engine_is_migration_required_in_both_directions() {
+        let root = ScratchRoot::new();
+        let redb_file = root.child("redb-file");
+        write_file(&redb_file, &REDB_HEADER);
+        let rocks_directory = root.child("rocks-directory");
+        marker_directory(&rocks_directory);
+
+        let cases = [
+            (
+                redb_file,
+                EngineIdentity::RocksDb,
+                EngineIdentity::Redb,
+                DatabaseTargetKind::File,
+            ),
+            (
+                rocks_directory,
+                EngineIdentity::Redb,
+                EngineIdentity::RocksDb,
+                DatabaseTargetKind::Directory,
+            ),
+        ];
+        for (path, intended, found, kind) in cases {
+            let target = resolve(&path);
+            let error = refuse_existing_target(&target, intended);
+            assert_eq!(error.code(), ErrorCode::MigrationRequired);
+            match &error {
+                StorageError::MigrationRequired {
+                    found: reported,
+                    expected,
+                    ..
+                } => assert_eq!((*reported, *expected), (0, 3)),
+                other => panic!("unexpected error {other:?}"),
+            }
+            let value = compatibility_of(error);
+            assert_eq!(
+                value,
+                shaped_value(intended, kind, RecordedEngine::FromShape(found))
+            );
+
+            // The same value an open of the same target reports.
+            let rejected_open = reject_foreign_shape(&target, intended).unwrap_err();
+            assert_eq!(compatibility_of(rejected_open), value);
+        }
+    }
+
+    #[test]
+    fn target_exists_text_names_no_engine_and_no_path_and_classifies_as_invalid_argument() {
+        let root = ScratchRoot::new();
+        let redb_file = root.child("redb-rocksdb-named-file");
+        write_file(&redb_file, &REDB_HEADER);
+        let directory = root.child("rocksdb-redb-named-directory");
+        std::fs::create_dir(&directory).unwrap();
+
+        let from_own_shape = refuse_existing_target(&resolve(&redb_file), EngineIdentity::Redb);
+        let from_unrecognised =
+            refuse_existing_target(&resolve(&directory), EngineIdentity::RocksDb);
+        let from_constructor = StorageError::target_exists_for_test();
+
+        let texts: Vec<String> = [&from_own_shape, &from_unrecognised, &from_constructor]
+            .iter()
+            .map(|error| error.to_string())
+            .collect();
+        for error in [&from_own_shape, &from_unrecognised, &from_constructor] {
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        }
+        // One fixed sentence, whatever the payload: no engine, no path, no on-disk string.
+        assert_eq!(texts[0], texts[1]);
+        assert_eq!(texts[1], texts[2]);
+        let lowered = texts[0].to_lowercase();
+        assert!(!lowered.contains("redb"), "{lowered}");
+        assert!(!lowered.contains("rocksdb"), "{lowered}");
+        assert!(
+            !lowered.contains(&root.child("").display().to_string().to_lowercase()),
+            "{lowered}"
+        );
+        assert!(!lowered.contains("named"), "{lowered}");
+    }
+
+    #[test]
+    fn target_exists_constructor_names_the_selected_engine() {
+        let error = StorageError::target_exists_for_test();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert_eq!(
+            compatibility_of(error),
+            shaped_value(
+                SelectedDatabaseLifecycle::ENGINE,
+                DatabaseTargetKind::File,
+                RecordedEngine::NotRead
+            )
+        );
     }
 
     #[test]

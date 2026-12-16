@@ -143,8 +143,8 @@ pub enum Error {
     /// Call [`WriteTxn::rollback`].
     #[error("write transaction is rollback-only after an earlier error; call rollback()")]
     RollbackOnly,
-    /// [`Database::create`] was called on a path that already exists. `create` is exclusive (it
-    /// would otherwise re-key and corrupt an existing database); use [`Database::open`] instead.
+    /// [`Database::create`] was called on a path that already exists. `create` is exclusive: it
+    /// never replaces or adopts an existing database; use [`Database::open`] instead.
     #[error("database already exists at {0:?}; use Database::open")]
     AlreadyExists(std::path::PathBuf),
     /// A statement form submitted to a particular row-only entry point returns this typed outcome.

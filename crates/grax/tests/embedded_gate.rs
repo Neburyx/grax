@@ -590,8 +590,7 @@ mod embedded_gate {
             assert_eq!(person_count(db), 3);
         } // drop the handle (releases the file lock) — the populated database stays on disk
 
-        // `create` on the existing path must refuse (it would otherwise re-key/reset the file and
-        // corrupt it) rather than silently open-and-reset.
+        // `create` on the existing path must refuse rather than replace or reopen it.
         let again = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path));
         assert!(matches!(
             again,

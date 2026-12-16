@@ -83,6 +83,15 @@ pub enum StorageError {
         /// value, so the two views cannot disagree.
         compatibility: Box<CompatibilityMismatch>,
     },
+    /// `create` met a target that already exists. Create never replaces, truncates, re-keys or
+    /// adopts one. A target shaped like another engine's database is
+    /// [`StorageError::MigrationRequired`] instead; this is every other existing target.
+    /// `compatibility.detected` carries the target's kind and, when its shape names this build's
+    /// engine, that engine; no schema is read.
+    #[error("database target already exists; create never replaces or adopts an existing target")]
+    TargetExists {
+        compatibility: Box<CompatibilityMismatch>,
+    },
     #[error("edge endpoint {0} does not exist")]
     MissingEndpoint(NodeId),
     #[error("node {0} does not exist")]
@@ -168,6 +177,31 @@ impl StorageError {
         }
     }
 
+    /// A rejected create whose target already exists and is not another engine's database.
+    pub(crate) fn target_exists(mismatch: CompatibilityMismatch) -> Self {
+        StorageError::TargetExists {
+            compatibility: Box::new(mismatch),
+        }
+    }
+
+    /// An existing-target refusal for the selected engine, for callers (tests in other crates)
+    /// that must build `TargetExists` without naming an engine.
+    #[doc(hidden)]
+    pub fn target_exists_for_test() -> Self {
+        Self::target_exists(CompatibilityMismatch {
+            intended: IntendedIdentity {
+                engine: SelectedDatabaseLifecycle::ENGINE,
+                schema: u64::from(tables::SCHEMA_VERSION),
+            },
+            detected: DetectedIdentity {
+                target_kind: Some(DatabaseTargetKind::File),
+                engine: RecordedEngine::NotRead,
+                schema: None,
+                layout: LayoutFinding::NotInspected,
+            },
+        })
+    }
+
     /// A schema-only mismatch for the selected engine, for callers (tests in other crates) that
     /// must build `MigrationRequired` without naming an engine.
     #[doc(hidden)]
@@ -196,6 +230,7 @@ impl StorageError {
             StorageError::Corrupt(_) => grax_core::ErrorCode::Corruption,
             StorageError::UnsupportedFile => grax_core::ErrorCode::UnsupportedFile,
             StorageError::MigrationRequired { .. } => grax_core::ErrorCode::MigrationRequired,
+            StorageError::TargetExists { .. } => grax_core::ErrorCode::InvalidArgument,
             StorageError::MissingEndpoint(_) => grax_core::ErrorCode::MissingEndpoint,
             StorageError::MissingNode(_) => grax_core::ErrorCode::NodeNotFound,
             StorageError::MissingEdge(_) => grax_core::ErrorCode::EdgeNotFound,

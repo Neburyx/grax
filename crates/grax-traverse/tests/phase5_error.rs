@@ -31,6 +31,7 @@ fn storage_variant(e: &StorageError) -> &'static str {
         StorageError::Corrupt(_) => "Corrupt",
         StorageError::UnsupportedFile => "UnsupportedFile",
         StorageError::MigrationRequired { .. } => "MigrationRequired",
+        StorageError::TargetExists { .. } => "TargetExists",
         StorageError::MissingEndpoint(_) => "MissingEndpoint",
         StorageError::MissingNode(_) => "MissingNode",
         StorageError::MissingEdge(_) => "MissingEdge",
@@ -59,6 +60,7 @@ fn every_storage_error() -> Vec<StorageError> {
         StorageError::Corrupt(CORRUPT_SECRET.to_owned()),
         StorageError::UnsupportedFile,
         StorageError::migration_required_for_test(1, 2),
+        StorageError::target_exists_for_test(),
         StorageError::MissingEndpoint(NodeId(1)),
         StorageError::MissingNode(NodeId(2)),
         StorageError::MissingEdge(EdgeId(3)),
@@ -460,7 +462,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
     let names: BTreeSet<_> = all.iter().map(storage_variant).collect();
     assert_eq!(
         names.len(),
-        23,
+        24,
         "every StorageError variant is constructed once"
     );
 
@@ -480,7 +482,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
         }
         wrapped += 1;
     }
-    assert_eq!(wrapped, 22);
+    assert_eq!(wrapped, 23);
 }
 
 #[test]

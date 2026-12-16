@@ -475,7 +475,8 @@ impl DatabaseInner {
 }
 
 impl Database {
-    /// Create a new database, generating and persisting a fresh lineage UUID.
+    /// Create a new database, generating and persisting a fresh lineage UUID. It refuses a target
+    /// that already exists: it never replaces, truncates, re-keys or adopts one.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::create_with_limits(path, WriteLimits::default())
     }

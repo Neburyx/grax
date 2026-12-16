@@ -170,6 +170,10 @@ mod phase5_error {
                 ErrorCode::MigrationRequired,
             ),
             (
+                StorageError::target_exists_for_test(),
+                ErrorCode::InvalidArgument,
+            ),
+            (
                 StorageError::MissingEndpoint(NodeId(42)),
                 ErrorCode::MissingEndpoint,
             ),

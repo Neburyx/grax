@@ -103,10 +103,11 @@ pub struct Database {
 }
 
 impl Database {
-    /// Create a brand-new database at `path`. **Fails if anything already exists at `path`** — the
-    /// underlying storage open-or-create would otherwise re-key an existing populated file (new
-    /// lineage UUID, allocators/counters reset) while leaving its graph tables in place, corrupting
-    /// it. The existence check makes `create` exclusive; use [`Database::open`] for an existing db.
+    /// Create a brand-new database at `path`. **Fails with [`Error::AlreadyExists`] if anything
+    /// already exists at `path`**, checked here before the storage layer is reached. The storage
+    /// create also refuses an existing target (it never replaces, truncates, re-keys or adopts
+    /// one), so a path that appears between the check and the create is refused too. Use
+    /// [`Database::open`] for an existing db.
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if path.exists() {
@@ -137,11 +138,11 @@ impl Database {
     /// every explicit [`WriteTxn`] and auto-commit write on this handle (and every clone of it).
     ///
     /// **Exclusive** like [`Database::create`]: it errors with [`Error::AlreadyExists`] if anything
-    /// already exists at `path`. The existence check is mandatory (not stylistic) — the underlying
-    /// [`StorageDatabase::create_with_limits`](grax_storage::Database::create_with_limits) would
-    /// otherwise re-key a populated file (new lineage UUID, reset allocators/counters) while leaving
-    /// its graph tables in place, corrupting it. Use [`Database::open_with_limits`] for an existing
-    /// database.
+    /// already exists at `path`, checked here before the storage layer is reached. The underlying
+    /// [`StorageDatabase::create_with_limits`](grax_storage::Database::create_with_limits) also
+    /// refuses an existing target (it never replaces, truncates, re-keys or adopts one), so a path
+    /// that appears between the check and the create is refused too. Use
+    /// [`Database::open_with_limits`] for an existing database.
     pub fn create_with_limits(path: impl AsRef<Path>, limits: WriteLimits) -> Result<Self> {
         let path = path.as_ref();
         if path.exists() {

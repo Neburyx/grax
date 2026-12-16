@@ -4,15 +4,15 @@
 
 use std::path::Path;
 
-use crate::kv::identity::{reject_foreign_shape, EngineIdentity};
+use crate::kv::identity::{refuse_existing_target, reject_foreign_shape, EngineIdentity};
 use crate::kv::lifecycle::{
     measure_target_physical_bytes, path_traverses_symlink, resolve_portable_target,
     DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
 };
 use crate::StorageError;
 
+use super::busy_or_io;
 use super::definitions::{destroy_native, is_complete_family_set, listed_families};
-use super::{busy_or_io, target_exists};
 
 pub(crate) struct RocksDatabaseLifecycle;
 
@@ -26,7 +26,7 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
     fn validate_create(target: &DatabaseTarget) -> Result<(), StorageError> {
         match target {
             DatabaseTarget::Missing { .. } => Ok(()),
-            _ => Err(target_exists(target.path())),
+            _ => Err(refuse_existing_target(target, Self::ENGINE)),
         }
     }
 
@@ -137,7 +137,8 @@ mod tests {
     use super::super::scratch::{fabricate_store, tree_contents, ScratchDir};
     use super::*;
     use crate::kv::identity::rejection_support::{
-        assert_rejected_open_is_inert, assert_reopens_with_id, tree_bytes, REDB_HEADER,
+        assert_rejected_open_is_inert, assert_reopens_with_id, assert_shape_migration_required,
+        assert_target_exists, tree_bytes, REDB_HEADER,
     };
     use crate::kv::identity::{
         shaped_engine, CompatibilityMismatch, DetectedIdentity, IntendedIdentity, LayoutFinding,
@@ -185,13 +186,97 @@ mod tests {
 
         let directory = resolve(dir.root());
         assert_eq!(directory.kind(), Some(DatabaseTargetKind::Directory));
-        assert!(RocksDatabaseLifecycle::validate_create(&directory).is_err());
+        assert!(matches!(
+            RocksDatabaseLifecycle::validate_create(&directory),
+            Err(StorageError::TargetExists { .. })
+        ));
         assert!(RocksDatabaseLifecycle::validate_open(&directory).is_ok());
 
         let file = resolve(&file);
         assert_eq!(file.kind(), Some(DatabaseTargetKind::File));
-        assert!(RocksDatabaseLifecycle::validate_create(&file).is_err());
+        assert!(matches!(
+            RocksDatabaseLifecycle::validate_create(&file),
+            Err(StorageError::TargetExists { .. })
+        ));
         assert!(RocksDatabaseLifecycle::validate_open(&file).is_err());
+    }
+
+    #[test]
+    fn create_refuses_every_existing_target_with_the_typed_identity() {
+        let dir = ScratchDir::new();
+        let rocks = EngineIdentity::RocksDb;
+        let directory = DatabaseTargetKind::Directory;
+
+        let missing = resolve(&dir.store());
+        assert!(RocksDatabaseLifecycle::validate_create(&missing).is_ok());
+
+        let store = dir.root().join("complete-store");
+        drop(open_or_create_native(&store).unwrap());
+        let empty = dir.root().join("empty-directory");
+        std::fs::create_dir(&empty).unwrap();
+        let unmarked = dir.root().join("directory-without-current");
+        std::fs::create_dir(&unmarked).unwrap();
+        std::fs::write(unmarked.join("LOCK"), b"").unwrap();
+        std::fs::write(unmarked.join("MANIFEST-000001"), b"manifest").unwrap();
+        let garbage = dir.root().join("garbage");
+        std::fs::write(&garbage, b"not a database").unwrap();
+        let redb_file = dir.root().join("redb-file");
+        std::fs::write(&redb_file, REDB_HEADER).unwrap();
+        let before = tree_bytes(dir.root());
+
+        let refused = |path: &std::path::Path| {
+            RocksDatabaseLifecycle::validate_create(&resolve(path)).unwrap_err()
+        };
+        assert_target_exists(
+            &refused(&store),
+            rocks,
+            directory,
+            RecordedEngine::FromShape(rocks),
+        );
+        assert_target_exists(&refused(&empty), rocks, directory, RecordedEngine::NotRead);
+        assert_target_exists(
+            &refused(&unmarked),
+            rocks,
+            directory,
+            RecordedEngine::NotRead,
+        );
+        assert_target_exists(
+            &refused(&garbage),
+            rocks,
+            DatabaseTargetKind::File,
+            RecordedEngine::NotRead,
+        );
+        assert_shape_migration_required(
+            &refused(&redb_file),
+            rocks,
+            DatabaseTargetKind::File,
+            EngineIdentity::Redb,
+        );
+
+        assert_eq!(tree_bytes(dir.root()), before);
+
+        // A FIFO is refused too and is never opened (opening one for reading would block).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+
+            let fifo = dir.root().join("fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert_target_exists(
+                &refused(&fifo),
+                rocks,
+                DatabaseTargetKind::Other,
+                RecordedEngine::NotRead,
+            );
+            assert!(std::fs::symlink_metadata(&fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo());
+        }
     }
 
     #[test]

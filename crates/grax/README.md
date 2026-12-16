@@ -22,7 +22,7 @@ impl Database {
 ```
 
 `Database::create` is **exclusive** — it fails with `Error::AlreadyExists` if anything already
-exists at `path`, since re-keying an existing populated file would corrupt it. `Database::open`
+exists at `path`; it never replaces or adopts an existing database. `Database::open`
 opens an existing database and starts its index scheduler. `Database` is cheaply cloneable — every
 clone shares the same storage backend, governor, and scheduler.
 

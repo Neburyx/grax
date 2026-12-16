@@ -187,8 +187,9 @@ mod tests {
     use super::fixtures::{assert_layout_rejection, expect_err, owner_without, raw_rows, resolve};
     use super::scratch::{fabricate_store, tree_contents, ScratchDir};
     use super::*;
-    use crate::kv::identity::LayoutFinding;
-    use crate::kv::lifecycle::DatabaseLifecycle;
+    use crate::kv::identity::rejection_support::assert_target_exists;
+    use crate::kv::identity::{EngineIdentity, LayoutFinding, RecordedEngine};
+    use crate::kv::lifecycle::{DatabaseLifecycle, DatabaseTargetKind};
     use crate::kv::owner::DatabaseOwner;
     use crate::tables;
 
@@ -272,12 +273,22 @@ mod tests {
         drop(open_or_create_native(&store).unwrap());
 
         let before = tree_contents(dir.root());
-        for path in [&empty, &file, &store] {
+        let cases = [
+            (
+                &empty,
+                DatabaseTargetKind::Directory,
+                RecordedEngine::NotRead,
+            ),
+            (&file, DatabaseTargetKind::File, RecordedEngine::NotRead),
+            (
+                &store,
+                DatabaseTargetKind::Directory,
+                RecordedEngine::FromShape(EngineIdentity::RocksDb),
+            ),
+        ];
+        for (path, kind, engine) in cases {
             let error = expect_err(RocksDatabaseOwner::create(&resolve(path), 0));
-            assert!(
-                matches!(&error, StorageError::Io(text) if text.contains("already exists")),
-                "{error:?}"
-            );
+            assert_target_exists(&error, EngineIdentity::RocksDb, kind, engine);
         }
         assert_eq!(tree_contents(dir.root()), before);
     }

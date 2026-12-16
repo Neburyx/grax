@@ -27,6 +27,13 @@ begin by calling the neutral shape rejection (`reject_foreign_shape`) with its o
 target that looks like another engine's database is refused with the typed diagnostic before the
 backend's own checks or its native open run.
 
+A lifecycle's `validate_create` must refuse every existing target through `refuse_existing_target`,
+with its own `ENGINE`, so create never replaces, truncates or adopts one: a target shaped like another
+engine's database is refused with the typed migration diagnostic, and any other existing target with
+the typed existing-target refusal. An outcome that a platform contract pins (for the redb build, the
+hard-link, directory and FIFO results) keeps its own refusal, and the call comes before the native
+create.
+
 `DatabaseOwner` includes backend measurements taken through the caller's already-admitted neutral
 `SnapshotDiagnostics` capability, and bounded semantic maintenance. Its implementation must report
 only facts the selected engine actually exposes, distinguish unsupported metrics from available

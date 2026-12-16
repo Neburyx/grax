@@ -1,5 +1,11 @@
-use grax_storage::{Database, StorageError};
-use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use grax_storage::{
+    tables::SCHEMA_VERSION, CompatibilityMismatch, Database, DatabaseTargetKind, DetectedIdentity,
+    EngineIdentity, IntendedIdentity, LayoutFinding, RecordedEngine, StorageError,
+};
+use grax_testkit::{
+    OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryConstructionError,
+    TemporaryDatabaseTarget,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,9 +33,10 @@ fn remove_file(path: &Path) {
 }
 
 #[test]
-fn create_reopen_and_existing_file_recreate_retain_redb_results() {
+fn create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage() {
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("file-matrix").unwrap());
+    let path = authority.path().unwrap();
 
     let first = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
     let first_id = first.handle().database_id();
@@ -39,15 +46,46 @@ fn create_reopen_and_existing_file_recreate_retain_redb_results() {
     assert_eq!(reopened.handle().database_id(), first_id);
     drop(reopened);
 
-    let recreated =
-        OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
-    let recreated_id = recreated.handle().database_id();
-    assert_ne!(recreated_id, first_id);
-    drop(recreated);
+    let before = std::fs::read(&path).unwrap();
+    for _ in 0..2 {
+        match OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)) {
+            Err(TemporaryConstructionError::ConstructorFailed {
+                source: error @ StorageError::TargetExists { .. },
+                ..
+            }) => {
+                assert_eq!(error.code(), grax_core::ErrorCode::InvalidArgument);
+                let StorageError::TargetExists { compatibility } = error else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    *compatibility,
+                    CompatibilityMismatch {
+                        intended: IntendedIdentity {
+                            engine: EngineIdentity::Redb,
+                            schema: u64::from(SCHEMA_VERSION),
+                        },
+                        detected: DetectedIdentity {
+                            target_kind: Some(DatabaseTargetKind::File),
+                            engine: RecordedEngine::FromShape(EngineIdentity::Redb),
+                            schema: None,
+                            layout: LayoutFinding::NotInspected,
+                        },
+                    }
+                );
+            }
+            Err(other) => panic!("create over an existing file must be refused, got {other:?}"),
+            Ok(_) => panic!("create over an existing file must be refused"),
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the refused create changed the file"
+        );
+    }
 
     let final_open =
         OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
-    assert_eq!(final_open.handle().database_id(), recreated_id);
+    assert_eq!(final_open.handle().database_id(), first_id);
     final_open.close().unwrap();
 }
 

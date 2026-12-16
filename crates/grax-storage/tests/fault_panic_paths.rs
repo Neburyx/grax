@@ -99,8 +99,11 @@ fn commit_panic_is_one_shot_and_ignores_other_thread_names() {
 
     // The fired state lives in the plan, not the database; reusing the plan on a fresh database shows
     // the arm is spent: the matching thread name now commits normally.
-    drop(owned);
-    let owned2 = OwnedTemporaryDatabase::create(&authority, |path| {
+    owned.close().unwrap();
+    let fresh_authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("commit-panic-one-shot-fresh").unwrap(),
+    );
+    let owned2 = OwnedTemporaryDatabase::create(&fresh_authority, |path| {
         Database::create_with_fault_plan_for_test(path, plan.clone())
     })
     .unwrap();

@@ -225,7 +225,9 @@ mod tests {
     use crate::{
         kv::{
             identity::rejection_support::{
-                assert_rejected_open_is_inert, assert_reopens_with_id, marker_directory,
+                assert_rejected_create_is_inert, assert_rejected_open_is_inert,
+                assert_reopens_with_id, assert_shape_migration_required, assert_target_exists,
+                marker_directory, tree_bytes, REDB_HEADER,
             },
             identity::{
                 CompatibilityMismatch, DetectedIdentity, EngineIdentity, IntendedIdentity,
@@ -489,9 +491,76 @@ mod tests {
     fn database_create_refuses_an_existing_store() {
         let dir = ScratchDir::new();
         let path = dir.store();
-        drop(Database::create(&path).unwrap());
-        let error = expect_err(Database::create(&path).map(drop));
-        assert!(matches!(&error, StorageError::Io(text) if text.contains("already exists")));
+        let id = Database::create(&path).unwrap().database_id();
+
+        // A pre-open refusal: the store is byte-for-byte as it was, and the path is not busy.
+        assert_rejected_create_is_inert(&path, tree_bytes, |error| {
+            assert_target_exists(
+                error,
+                EngineIdentity::RocksDb,
+                DatabaseTargetKind::Directory,
+                RecordedEngine::FromShape(EngineIdentity::RocksDb),
+            );
+        });
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn database_create_refuses_an_incomplete_store_and_changes_nothing() {
+        let dir = ScratchDir::new();
+        let missing_family = dir.root().join("one-family-missing");
+        fabricate_store(&missing_family, Some("index_jobs"), None);
+        // The shape an initialisation interrupted before its commit leaves: every family, no meta.
+        let interrupted = dir.root().join("interrupted-initialization");
+        fabricate_store(&interrupted, None, None);
+
+        for path in [&missing_family, &interrupted] {
+            assert_rejected_create_is_inert(path, tree_bytes, |error| {
+                assert_target_exists(
+                    error,
+                    EngineIdentity::RocksDb,
+                    DatabaseTargetKind::Directory,
+                    RecordedEngine::FromShape(EngineIdentity::RocksDb),
+                );
+            });
+        }
+
+        // Open still rejects both, with its own findings.
+        assert_layout_rejection(
+            &expect_err(Database::open(&missing_family).map(drop)),
+            LayoutFinding::Missing {
+                count: 1,
+                first: "index_jobs",
+            },
+        );
+        match expect_err(Database::open(&interrupted).map(drop)) {
+            StorageError::MigrationRequired {
+                found,
+                compatibility,
+                ..
+            } => {
+                assert_eq!(found, 0);
+                assert_eq!(compatibility.detected.engine, RecordedEngine::NotRecorded);
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn database_create_over_a_redb_file_is_migration_required_and_leaves_it_unchanged() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        std::fs::write(&path, REDB_HEADER).unwrap();
+
+        assert_rejected_create_is_inert(&path, tree_bytes, |error| {
+            assert_shape_migration_required(
+                error,
+                EngineIdentity::RocksDb,
+                DatabaseTargetKind::File,
+                EngineIdentity::Redb,
+            );
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), REDB_HEADER);
     }
 
     #[test]

@@ -25,8 +25,8 @@ use super::{
     codec::{Codec, CodecError, DecodedValue, LogicalValue},
     family::CfId,
     identity::{
-        reject_foreign_shape, CompatibilityMismatch, DetectedIdentity, EngineIdentity,
-        IntendedIdentity, LayoutFinding, RecordedEngine,
+        refuse_existing_target, reject_foreign_shape, CompatibilityMismatch, DetectedIdentity,
+        EngineIdentity, IntendedIdentity, LayoutFinding, RecordedEngine,
     },
     lifecycle::{
         destroy_directory_target, maintain_to_fixed_point, measure_target_physical_bytes,
@@ -52,10 +52,16 @@ impl DatabaseLifecycle for RedbDatabaseLifecycle {
     }
 
     fn validate_create(target: &DatabaseTarget) -> Result<(), StorageError> {
+        reject_foreign_shape(target, Self::ENGINE)?;
         reject_hardlink(target)?;
         match target {
-            DatabaseTarget::Missing { .. } | DatabaseTarget::ExistingFile { .. } => Ok(()),
+            DatabaseTarget::Missing { .. } => Ok(()),
+            DatabaseTarget::ExistingFile { .. } => {
+                Err(refuse_existing_target(target, Self::ENGINE))
+            }
             DatabaseTarget::ExistingDirectory { .. } => validate_redb_file_open(target, true),
+            // A FIFO or device cannot hold a database; the engine's own create refuses it and
+            // never replaces it.
             DatabaseTarget::ExistingOther { .. } => Ok(()),
         }
     }
@@ -2858,8 +2864,9 @@ mod tests {
     use crate::{
         kv::identity::{
             rejection_support::{
-                assert_rejected_open_is_inert, assert_reopens_with_id, marker_directory,
-                tree_bytes, ScratchRoot, REDB_HEADER,
+                assert_rejected_create_is_inert, assert_rejected_open_is_inert,
+                assert_reopens_with_id, assert_shape_migration_required, assert_target_exists,
+                marker_directory, tree_bytes, ScratchRoot, REDB_HEADER,
             },
             shaped_engine,
         },
@@ -8222,32 +8229,12 @@ mod tests {
     }
 
     fn assert_foreign_shape_rejection(error: &StorageError) {
-        assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
-        match error {
-            StorageError::MigrationRequired {
-                found,
-                expected,
-                compatibility,
-            } => {
-                assert_eq!((*found, *expected), (0, 3));
-                assert_eq!(
-                    **compatibility,
-                    CompatibilityMismatch {
-                        intended: IntendedIdentity {
-                            engine: EngineIdentity::Redb,
-                            schema: 3,
-                        },
-                        detected: DetectedIdentity {
-                            target_kind: Some(DatabaseTargetKind::Directory),
-                            engine: RecordedEngine::FromShape(EngineIdentity::RocksDb),
-                            schema: None,
-                            layout: LayoutFinding::NotInspected,
-                        },
-                    }
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
+        assert_shape_migration_required(
+            error,
+            EngineIdentity::Redb,
+            DatabaseTargetKind::Directory,
+            EngineIdentity::RocksDb,
+        );
     }
 
     #[test]
@@ -8308,5 +8295,225 @@ mod tests {
         let target = RedbDatabaseLifecycle::resolve_target(&directory).unwrap();
         let error = RedbDatabaseLifecycle::validate_open(&target).unwrap_err();
         assert_foreign_shape_rejection(&error);
+    }
+
+    fn assert_own_file_exists(error: &StorageError) {
+        assert_target_exists(
+            error,
+            EngineIdentity::Redb,
+            DatabaseTargetKind::File,
+            RecordedEngine::FromShape(EngineIdentity::Redb),
+        );
+    }
+
+    fn assert_unrecognised_file_exists(error: &StorageError) {
+        assert_target_exists(
+            error,
+            EngineIdentity::Redb,
+            DatabaseTargetKind::File,
+            RecordedEngine::NotRead,
+        );
+    }
+
+    #[test]
+    fn create_refuses_a_complete_redb_file_whatever_its_schema_and_leaves_it_unchanged() {
+        let root = ScratchRoot::new();
+        let path = root.child("store");
+        let id = Database::create(&path).unwrap().database_id();
+        let bytes = std::fs::read(&path).unwrap();
+
+        assert_rejected_create_is_inert(&path, tree_bytes, assert_own_file_exists);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // A store this process holds open is busy, and is still the same store afterwards.
+        let held = Database::open(&path).unwrap();
+        assert!(matches!(
+            Database::create(&path),
+            Err(StorageError::DatabaseBusy { .. })
+        ));
+        drop(held);
+        assert_reopens_with_id(&path, id);
+
+        // A store whose schema is not this build's is refused the same way, never re-keyed.
+        Database::open(&path)
+            .unwrap()
+            .tamper_schema_version_for_test(1)
+            .unwrap();
+        assert_rejected_create_is_inert(&path, tree_bytes, assert_own_file_exists);
+        assert_schema_mismatch(
+            open_error(&path),
+            1,
+            RecordedEngine::Recorded(EngineIdentity::Redb),
+            Some(DatabaseTargetKind::File),
+        );
+
+        // The test, never Grax, restores the schema; the original store opens with its id.
+        set_raw_meta(
+            &path,
+            tables::M_SCHEMA_VERSION,
+            Some(&(tables::SCHEMA_VERSION as u64).to_be_bytes()),
+        );
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn create_refuses_an_empty_file_and_unrecognised_files_and_never_initialises_them() {
+        let root = ScratchRoot::new();
+        let path = root.child("candidate");
+        let candidates: [&[u8]; 4] = [b"", b"not a database", &REDB_HEADER[..8], &[0xFF; 4096]];
+        for contents in candidates {
+            std::fs::write(&path, contents).unwrap();
+            assert_rejected_create_is_inert(&path, tree_bytes, assert_unrecognised_file_exists);
+            assert_eq!(std::fs::read(&path).unwrap(), contents);
+        }
+
+        // The test, never Grax, removes the file; a real store then takes its place.
+        std::fs::remove_file(&path).unwrap();
+        let id = Database::create(&path).unwrap().database_id();
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn create_refuses_a_rocksdb_shaped_directory_with_the_typed_identity_before_the_hard_link_check(
+    ) {
+        let root = ScratchRoot::new();
+        let path = root.child("store");
+        marker_directory(&path);
+
+        // Typed on every platform: the shape check precedes the hard-link check, which would
+        // otherwise report a directory as an unsupported file on unix.
+        assert_rejected_create_is_inert(&path, tree_bytes, assert_foreign_shape_rejection);
+
+        // The test, never Grax, removes the directory; a real store then takes its place.
+        std::fs::remove_dir_all(&path).unwrap();
+        let id = Database::create(&path).unwrap().database_id();
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn create_keeps_the_existing_outcome_for_an_unrecognised_directory_and_a_fifo() {
+        let root = ScratchRoot::new();
+
+        let unclaimed = root.child("unclaimed");
+        std::fs::create_dir(&unclaimed).unwrap();
+        std::fs::write(unclaimed.join("LOCK"), b"").unwrap();
+        std::fs::write(unclaimed.join("MANIFEST-000001"), b"manifest").unwrap();
+        let before = tree_bytes(&unclaimed);
+        let error = RedbDatabaseLifecycle::validate_create(
+            &RedbDatabaseLifecycle::resolve_target(&unclaimed).unwrap(),
+        )
+        .unwrap_err();
+        #[cfg(unix)]
+        assert!(matches!(error, StorageError::UnsupportedFile), "{error:?}");
+        #[cfg(not(unix))]
+        assert!(matches!(error, StorageError::Io(_)), "{error:?}");
+        assert_eq!(tree_bytes(&unclaimed), before);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+
+            // A FIFO is left to the engine, which refuses it and never replaces it.
+            let fifo = root.child("fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            RedbDatabaseLifecycle::validate_create(
+                &RedbDatabaseLifecycle::resolve_target(&fifo).unwrap(),
+            )
+            .unwrap();
+            assert!(std::fs::symlink_metadata(&fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo());
+
+            // A hard-linked store keeps its unsupported-file refusal: it precedes the new one.
+            let store = root.child("store");
+            drop(Database::create(&store).unwrap());
+            let alias = root.child("alias");
+            std::fs::hard_link(&store, &alias).unwrap();
+            for path in [&store, &alias] {
+                let error = RedbDatabaseLifecycle::validate_create(
+                    &RedbDatabaseLifecycle::resolve_target(path).unwrap(),
+                )
+                .unwrap_err();
+                assert!(matches!(error, StorageError::UnsupportedFile), "{error:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_through_a_symlink_refuses_the_target_it_names() {
+        let root = ScratchRoot::new();
+
+        let real = root.child("real");
+        let id = Database::create(&real).unwrap().database_id();
+        let bytes = std::fs::read(&real).unwrap();
+        let link = root.child("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_rejected_create_is_inert(&link, tree_bytes, assert_own_file_exists);
+        assert_eq!(std::fs::read(&real).unwrap(), bytes);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_reopens_with_id(&real, id);
+
+        let shaped = root.child("shaped");
+        marker_directory(&shaped);
+        let directory_link = root.child("directory-link");
+        std::os::unix::fs::symlink(&shaped, &directory_link).unwrap();
+        assert_rejected_create_is_inert(
+            &directory_link,
+            tree_bytes,
+            assert_foreign_shape_rejection,
+        );
+        assert_eq!(tree_bytes(&shaped).len(), 1);
+    }
+
+    #[test]
+    fn create_over_a_file_left_by_a_failed_initialization_is_refused_and_open_rejects_it() {
+        let root = ScratchRoot::new();
+        let path = root.child("store");
+        // The shape a create interrupted before its initialisation commit leaves: the engine's
+        // header and no Grax tables.
+        drop(redb::Database::create(&path).unwrap());
+
+        assert_rejected_create_is_inert(&path, tree_bytes, assert_own_file_exists);
+        assert_rejected_open_is_inert(&path, redb_fingerprint, |error| {
+            assert_layout_rejection(
+                error,
+                LayoutFinding::Missing {
+                    count: 24,
+                    first: "meta",
+                },
+            )
+        });
+    }
+
+    #[test]
+    fn a_create_that_fails_while_initializing_never_leaves_a_store_that_opens() {
+        let root = ScratchRoot::new();
+        let path = root.child("store");
+        let plan = crate::FaultPlan::new();
+        plan.arm_next_commit_failure();
+        assert!(Database::create_with_fault_plan_for_test(&path, plan).is_err());
+
+        // Whatever the failed create left, it does not open and create refuses to adopt it.
+        assert!(Database::open(&path).is_err());
+        let error = match Database::create(&path) {
+            Ok(_) => panic!("create must be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, StorageError::TargetExists { .. }),
+            "{error:?}"
+        );
+        assert!(Database::open(&path).is_err());
+
+        // The way back is to destroy the leftover and create again.
+        crate::destroy_database(&path).unwrap();
+        let id = Database::create(&path).unwrap().database_id();
+        assert_reopens_with_id(&path, id);
     }
 }

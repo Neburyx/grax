@@ -18,6 +18,7 @@ const BATCH: u64 = 5_000;
 
 /// A path of `nodes` nodes joined by `nodes − 1` single-type edges, one label per node, no
 /// properties (the "narrow" dataset). Returns `(node_count, edge_count)`.
+// Recorded reference outputs depend on what this builds (`reference::state`).
 pub fn build_chain(db: &Database, nodes: u64) -> Result<(u64, u64), StorageError> {
     let mut prev: Option<NodeId> = None;
     let mut edges = 0u64;
@@ -45,6 +46,7 @@ pub fn build_chain(db: &Database, nodes: u64) -> Result<(u64, u64), StorageError
 /// A chain where every node carries `props_per_node` string properties and two labels (the
 /// "wide-property" dataset — exercises record size, not adjacency). Returns `(node_count,
 /// edge_count)`.
+// Recorded reference outputs depend on what this builds (`reference::state`).
 pub fn build_wide(
     db: &Database,
     nodes: u64,
@@ -79,6 +81,7 @@ pub fn build_wide(
 
 /// One hub node with `leaves` out-edges to distinct leaf nodes (the "supernode" fixture, where
 /// adjacency scan / degree / `edges_between` behaviour matters most). Returns `(hub, leaf_ids)`.
+// Recorded reference outputs depend on what this builds (`reference::state`).
 pub fn build_supernode(db: &Database, leaves: u64) -> Result<(NodeId, Vec<NodeId>), StorageError> {
     let hub = {
         let w = db.begin_write()?;
@@ -110,6 +113,7 @@ pub fn build_supernode(db: &Database, leaves: u64) -> Result<(NodeId, Vec<NodeId
 /// gate (many enumerated paths, shallow resident state). Returns `(root, leaves)` where
 /// `leaves.len() == branch.pow(depth)`. The caller sizes `branch`/`depth`; node count is
 /// `(branch^(depth+1) − 1)/(branch − 1)`, so keep the product modest.
+// Recorded reference outputs depend on what this builds (`reference::state`).
 pub fn build_tree(
     db: &Database,
     branch: u64,
@@ -155,6 +159,7 @@ pub fn build_tree(
 /// any node grows factorially, so it exercises the mandatory `max_rows`/path caps and the
 /// `O(depth)`-memory bound *under* explosion. Returns the node ids. Keep `n` small (edges are
 /// `n·(n−1)`; simple-path counts blow up fast).
+// Recorded reference outputs depend on what this builds (`reference::state`).
 pub fn build_complete(db: &Database, n: u64) -> Result<Vec<NodeId>, StorageError> {
     let mut ids = Vec::with_capacity(n as usize);
     let mut i = 0;

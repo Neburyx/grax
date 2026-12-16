@@ -1,26 +1,51 @@
-//! State rows: small graphs, and the canonical text of what the public read surface reports about
-//! each after a close and reopen.
+//! State rows: small databases, and the canonical text of what the public read surface reports
+//! about each after a close and reopen.
 //!
-//! The graphs use raw label, type and property ids and intern no names.
+//! The graph-shape rows use raw label, type and property ids and intern no names, and create no
+//! index. The dictionary and index sections of the text emit nothing for such a database.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
-use grax_core::{EdgeId, LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
+use grax_core::{
+    EdgeId, LabelId, MemoryOwner, NodeId, PropKeyId, PropMap, RelTypeId, Reservation, Value,
+};
 use grax_storage::{
-    Database, IndexReadProduct, SnapshotRead, StorageError, TopologyReadProduct,
+    tables, Database, DictKind, IndexReadProduct, SnapshotRead, StorageError, TopologyReadProduct,
     TraversalScanProduct,
 };
 
-use super::render_props;
+use super::{quote, render_props};
 use crate::{datasets, TemporaryDatabaseTarget};
 
+mod mutated;
+
+pub use mutated::{
+    all_value_types, dictionary_names, index_build_failed_and_reclaimed, index_dropped_and_rebuilt,
+    index_online, mutations_and_deletes, seeded_mixed_operations, SEED,
+};
+
+/// Label and type ids to read even when no live node or edge carries them.
+#[derive(Default)]
+pub struct Probes {
+    pub labels: &'static [u32],
+    pub types: &'static [u32],
+}
+
 fn reopened_dump(build: fn(&Database) -> Result<(), StorageError>) -> Vec<String> {
+    reopened_dump_probing(Probes::default(), build)
+}
+
+fn reopened_dump_probing(
+    probes: Probes,
+    build: fn(&Database) -> Result<(), StorageError>,
+) -> Vec<String> {
     let mut target = TemporaryDatabaseTarget::reserve("reference-state").expect("reserve target");
     let db = Database::create(target.path()).expect("create");
     build(&db).expect("build");
     drop(db);
     let db = Database::open(target.path()).expect("reopen");
-    let lines = dump_graph(&db).expect("dump");
+    let lines = dump_state(&db, &probes).expect("dump");
     drop(db);
     target.cleanup().expect("cleanup");
     lines
@@ -94,15 +119,23 @@ fn render_adjacency(entries: &Adjacency) -> String {
     list(entries.iter().map(|(e, n, t)| format!("{e}:{n}:{t}")))
 }
 
+fn presence(found: bool) -> &'static str {
+    if found {
+        "present"
+    } else {
+        "absent"
+    }
+}
+
 /// Every line comes from one snapshot. Database identity and physical sizes are left out.
-pub fn dump_graph(db: &Database) -> Result<Vec<String>, StorageError> {
+pub fn dump_state(db: &Database, probes: &Probes) -> Result<Vec<String>, StorageError> {
     let view = db.snapshot_read()?;
     let database = db.database_id();
     let nodes: Vec<u64> = view.all_nodes_cursor(None)?.collect::<Result<_, _>>()?;
 
     let mut records = Vec::new();
-    let mut labels = BTreeSet::from([0]);
-    let mut types = BTreeSet::from([0]);
+    let mut labels: BTreeSet<u32> = probes.labels.iter().copied().chain([0]).collect();
+    let mut types: BTreeSet<u32> = probes.types.iter().copied().chain([0]).collect();
     let mut edges = BTreeSet::new();
     for &node in &nodes {
         let record = view.node(NodeId(node), database)?;
@@ -156,15 +189,167 @@ pub fn dump_graph(db: &Database) -> Result<Vec<String>, StorageError> {
         let count = view.reltype_count(RelTypeId(ty))?;
         lines.push(format!("reltype {ty} count={count}"));
     }
-    let node = nodes.last().map_or(0, |n| n + 1);
-    if view.node(NodeId(node), database)?.is_none() {
-        lines.push(format!("node {node} absent"));
+
+    // Every id up to one past the highest listed one is accounted for. Below the highest, what is
+    // left under a missing node's adjacency is read too.
+    let listed: BTreeSet<u64> = nodes.iter().copied().collect();
+    let end = listed.last().map_or(0, |n| n + 1);
+    for node in (0..=end).filter(|n| !listed.contains(n)) {
+        let found = view.node(NodeId(node), database)?.is_some();
+        lines.push(format!("node {node} {}", presence(found)));
+        if node < end {
+            dump_adjacency(&view, node, &types, &mut lines)?;
+        }
     }
-    let edge = edges.last().map_or(0, |e| e + 1);
-    if view.edge(EdgeId(edge), database)?.is_none() {
-        lines.push(format!("edge {edge} absent"));
+    let end = edges.last().map_or(0, |e| e + 1);
+    for edge in (0..=end).filter(|e| !edges.contains(e)) {
+        let found = view.edge(EdgeId(edge), database)?.is_some();
+        lines.push(format!("edge {edge} {}", presence(found)));
     }
+
+    let mut reservation = db.governor().try_reserve(MemoryOwner::Query, 0)?;
+    dump_dictionary(&view, &mut reservation, &mut lines)?;
+    dump_indexes(&view, &mut reservation, &mut lines)?;
     Ok(lines)
+}
+
+/// Each kind's names with both lookups, then one unused id and one unused name. A kind with no name
+/// emits nothing.
+fn dump_dictionary(
+    view: &SnapshotRead,
+    reservation: &mut Reservation,
+    lines: &mut Vec<String>,
+) -> Result<(), StorageError> {
+    const UNUSED: &str = "never interned";
+    let kinds = [
+        (DictKind::Label, view.list_labels(reservation)?),
+        (
+            DictKind::RelType,
+            view.list_relationship_types(reservation)?,
+        ),
+        (DictKind::PropKey, view.list_property_keys(reservation)?),
+    ];
+    for (kind, names) in kinds {
+        if names.is_empty() {
+            continue;
+        }
+        let mut next = 0;
+        for name in &names {
+            let id = view.dict_id_raw(kind, name)?;
+            let reverse = match id {
+                Some(id) => view.dict_name_raw(kind, id)?,
+                None => None,
+            };
+            next = next.max(id.map_or(0, |id| id + 1));
+            lines.push(format!(
+                "dictionary {kind:?} name={} id={} reverse={}",
+                quote(name),
+                optional(id),
+                optional(reverse.as_deref().map(quote))
+            ));
+        }
+        let found = view.dict_name_raw(kind, next)?.is_some();
+        lines.push(format!("dictionary {kind:?} id={next} {}", presence(found)));
+        let found = view.dict_id_raw(kind, UNUSED)?.is_some();
+        lines.push(format!(
+            "dictionary {kind:?} name={} {}",
+            quote(UNUSED),
+            presence(found)
+        ));
+    }
+    Ok(())
+}
+
+/// Index job ids are read from 0 below this bound; the rows use only a few.
+const JOB_PROBE: u32 = 64;
+
+/// Definitions, jobs, and the catalog row, counts and entries of every generation either names. A
+/// database with no definition and no job emits nothing.
+fn dump_indexes(
+    view: &SnapshotRead,
+    reservation: &mut Reservation,
+    lines: &mut Vec<String>,
+) -> Result<(), StorageError> {
+    let definitions = view.list_index_definitions(reservation)?;
+    let mut jobs = BTreeMap::new();
+    for id in 0..JOB_PROBE {
+        if let Some(job) = view.index_job(id)? {
+            jobs.insert(id, job);
+        }
+    }
+    if definitions.is_empty() && jobs.is_empty() {
+        return Ok(());
+    }
+
+    let mut targets = BTreeSet::new();
+    let mut generations = BTreeSet::new();
+    for d in &definitions {
+        let (label, prop) = (d.label.get(), d.prop.get());
+        let (index, generation) = (d.index_id.get(), d.generation.get());
+        lines.push(format!(
+            "index_listed label={label} prop={prop} index={index}:{generation} state={:?}",
+            d.state
+        ));
+        targets.insert((label, prop));
+        generations.insert((index, generation));
+    }
+    let end = jobs.keys().next_back().map_or(0, |id| id + 1);
+    for id in 0..=end {
+        let Some(job) = jobs.get(&id) else {
+            lines.push(format!("index_job {id} absent"));
+            continue;
+        };
+        let (label, prop) = (job.label.get(), job.prop.get());
+        let (index, generation) = (job.index_id.get(), job.generation.get());
+        lines.push(format!(
+            "index_job {id} present kind={:?} index={index}:{generation} label={label} \
+             prop={prop} status={:?} error={} progress={}",
+            job.kind,
+            job.status,
+            presence(job.error.is_some()),
+            optional(job.progress)
+        ));
+        targets.insert((label, prop));
+        generations.insert((index, generation));
+    }
+    for (label, prop) in targets {
+        let current = view
+            .index_definition(label, prop)?
+            .map(|(index, generation)| format!("{}:{}", index.get(), generation.get()));
+        lines.push(format!(
+            "index_definition label={label} prop={prop} {}",
+            current.map_or_else(|| "absent".to_owned(), |c| format!("present index={c}"))
+        ));
+    }
+    for (index, generation) in generations {
+        let name = format!("{index}:{generation}");
+        match view.index_catalog(index, generation)? {
+            Some(row) => lines.push(format!(
+                "index_catalog {name} present state={:?} error={} watermark={} job={}",
+                row.state,
+                presence(row.error.is_some()),
+                optional(row.watermark),
+                optional(row.job_id.map(|j| j.get()))
+            )),
+            None => lines.push(format!("index_catalog {name} absent")),
+        }
+        let lo = tables::k_gen(index, generation);
+        let hi = tables::k_gen(index, generation + 1);
+        let nodes: Vec<u64> = view
+            .prop_index_cursor(Bound::Included(&lo[..]), Bound::Excluded(&hi[..]), None)?
+            .collect::<Result<_, _>>()?;
+        lines.push(format!(
+            "index_entries {name} entries={} distinct={} nodes={}",
+            view.index_entry_count(index, generation)?,
+            view.index_distinct_count(index, generation)?,
+            list(nodes)
+        ));
+    }
+    Ok(())
+}
+
+fn optional<T: ToString>(value: Option<T>) -> String {
+    value.map_or_else(|| "none".to_owned(), |v| v.to_string())
 }
 
 /// Degrees, cursors and pair lookups of one node, without a type filter and then per type.

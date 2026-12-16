@@ -1,0 +1,34 @@
+{
+  "provenance": {
+    "target": "reference_state",
+    "family": "state",
+    "row": "all_value_types",
+    "redb": "4.2.0",
+    "grax_commit": "818b47a0fa20a3ea0934e7b66fbd3ab0fcb9ef21",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:adfaafda8623c39e",
+  "lines": [
+    "commit_seq 2",
+    "node_count 2",
+    "edge_count 2",
+    "max_degree_upper_bound 4",
+    "all_nodes [0,1]",
+    "node 0 labels=[0] props={2=bool:true,3=int:-9223372036854775808,4=int:9223372036854775807,5=int:0,6=int:-1,7=float:7ff8000000000000,8=float:fff8000000000001,9=float:0000000000000000,10=float:8000000000000000,11=float:7ff0000000000000,12=float:fff0000000000000,13=float:0000000000000001,14=float:7fefffffffffffff,15=str:\"\",16=str:\"a\\u0000b\\r\\n\\\"c\\\"\\\\\",17=str:\"é é 漢字 𝄞\",18=bytes:,19=bytes:00010d0aff,20=list:[],21=list:[null,int:1,list:[float:8000000000000000,bytes:00],map:{\"in list\"=str:\"v\"}],22=map:{},23=map:{\"\"=null,\"list\"=list:[null,int:1,list:[float:8000000000000000,bytes:00],map:{\"in list\"=str:\"v\"}],\"map\"=map:{\"é\"=bool:false}}}",
+    "node 0 type=any degree_out=1 degree_in=1 self_loops=0 out=[0:1:0] in=[1:1:0]",
+    "node 0 type=0 degree_out=1 degree_in=1 self_loops=0 out=[0:1:0] in=[1:1:0]",
+    "node 0 pair=1 type=any out=[0:0] in=[1:0]",
+    "node 0 pair=1 type=0 out=[0:0] in=[1:0]",
+    "node 1 labels=[] props={1=bool:false,2=bool:true,3=int:-9223372036854775808,4=int:9223372036854775807,5=int:0,6=int:-1,7=float:7ff8000000000000,8=float:fff8000000000001,9=float:0000000000000000,10=float:8000000000000000,11=float:7ff0000000000000,12=float:fff0000000000000,13=float:0000000000000001,14=float:7fefffffffffffff,15=str:\"\",16=str:\"a\\u0000b\\r\\n\\\"c\\\"\\\\\",17=str:\"é é 漢字 𝄞\",18=bytes:,19=bytes:00010d0aff,20=list:[],21=list:[null,int:1,list:[float:8000000000000000,bytes:00],map:{\"in list\"=str:\"v\"}],22=map:{},23=map:{\"\"=null,\"list\"=list:[null,int:1,list:[float:8000000000000000,bytes:00],map:{\"in list\"=str:\"v\"}],\"map\"=map:{\"é\"=bool:false}}}",
+    "node 1 type=any degree_out=1 degree_in=1 self_loops=0 out=[1:0:0] in=[0:0:0]",
+    "node 1 type=0 degree_out=1 degree_in=1 self_loops=0 out=[1:0:0] in=[0:0:0]",
+    "node 1 pair=0 type=any out=[1:0] in=[0:0]",
+    "node 1 pair=0 type=0 out=[1:0] in=[0:0]",
+    "edge 0 type=0 src=0 dst=1 props={2=bool:true,3=int:-9223372036854775808,4=int:9223372036854775807,5=int:0,6=int:-1,7=float:7ff8000000000000,8=float:fff8000000000001,9=float:0000000000000000,10=float:8000000000000000,11=float:7ff0000000000000,12=float:fff0000000000000,13=float:0000000000000001,14=float:7fefffffffffffff,15=str:\"\",16=str:\"a\\u0000b\\r\\n\\\"c\\\"\\\\\",17=str:\"é é 漢字 𝄞\",18=bytes:,19=bytes:00010d0aff,20=list:[],21=list:[null,int:1,list:[float:8000000000000000,bytes:00],map:{\"in list\"=str:\"v\"}],22=map:{},23=map:{\"\"=null,\"list\"=list:[null,int:1,list:[float:8000000000000000,bytes:00],map:{\"in list\"=str:\"v\"}],\"map\"=map:{\"é\"=bool:false}}}",
+    "edge 1 type=0 src=1 dst=0 props={1=bool:false,2=bool:true,3=int:-9223372036854775808,4=int:9223372036854775807,5=int:0,6=int:-1,7=float:7ff8000000000000,8=float:fff8000000000001,9=float:0000000000000000,10=float:8000000000000000,11=float:7ff0000000000000,12=float:fff0000000000000,13=float:0000000000000001,14=float:7fefffffffffffff,15=str:\"\",16=str:\"a\\u0000b\\r\\n\\\"c\\\"\\\\\",17=str:\"é é 漢字 𝄞\",18=bytes:,19=bytes:00010d0aff,20=list:[],21=list:[null,int:1,list:[float:8000000000000000,bytes:00],map:{\"in list\"=str:\"v\"}],22=map:{},23=map:{\"\"=null,\"list\"=list:[null,int:1,list:[float:8000000000000000,bytes:00],map:{\"in list\"=str:\"v\"}],\"map\"=map:{\"é\"=bool:false}}}",
+    "label 0 cardinality=1 nodes=[0]",
+    "reltype 0 count=2",
+    "node 2 absent",
+    "edge 2 absent"
+  ]
+}

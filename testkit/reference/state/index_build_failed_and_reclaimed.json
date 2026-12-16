@@ -1,0 +1,41 @@
+{
+  "provenance": {
+    "target": "reference_state",
+    "family": "state",
+    "row": "index_build_failed_and_reclaimed",
+    "redb": "4.2.0",
+    "grax_commit": "818b47a0fa20a3ea0934e7b66fbd3ab0fcb9ef21",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:cee85a2206e8d8e6",
+  "lines": [
+    "commit_seq 6",
+    "node_count 4",
+    "edge_count 0",
+    "max_degree_upper_bound 0",
+    "all_nodes [0,1,2,3]",
+    "node 0 labels=[1] props={1=int:1}",
+    "node 0 type=any degree_out=0 degree_in=0 self_loops=0 out=[] in=[]",
+    "node 0 type=0 degree_out=0 degree_in=0 self_loops=0 out=[] in=[]",
+    "node 1 labels=[1] props={1=int:2}",
+    "node 1 type=any degree_out=0 degree_in=0 self_loops=0 out=[] in=[]",
+    "node 1 type=0 degree_out=0 degree_in=0 self_loops=0 out=[] in=[]",
+    "node 2 labels=[1] props={1=list:[int:3]}",
+    "node 2 type=any degree_out=0 degree_in=0 self_loops=0 out=[] in=[]",
+    "node 2 type=0 degree_out=0 degree_in=0 self_loops=0 out=[] in=[]",
+    "node 3 labels=[1] props={1=int:4}",
+    "node 3 type=any degree_out=0 degree_in=0 self_loops=0 out=[] in=[]",
+    "node 3 type=0 degree_out=0 degree_in=0 self_loops=0 out=[] in=[]",
+    "label 0 cardinality=0 nodes=[]",
+    "label 1 cardinality=4 nodes=[0,1,2,3]",
+    "reltype 0 count=0",
+    "node 4 absent",
+    "edge 0 absent",
+    "index_job 0 present kind=Create index=0:0 label=1 prop=1 status=Failed error=present progress=2",
+    "index_job 1 present kind=Drop index=0:0 label=1 prop=1 status=Removed error=absent progress=2",
+    "index_job 2 absent",
+    "index_definition label=1 prop=1 absent",
+    "index_catalog 0:0 absent",
+    "index_entries 0:0 entries=0 distinct=0 nodes=[]"
+  ]
+}

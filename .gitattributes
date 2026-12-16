@@ -1,0 +1,2 @@
+# The file header prefix holds CR LF bytes and no NUL, so Git would treat it as text.
+testkit/reference/**/*.bin binary

@@ -21,7 +21,7 @@ fn registry_equals_the_fixture_files() {
     let root = Path::new(REFERENCE_DIR);
     let mut found = BTreeSet::new();
     files(root, &mut found);
-    let registered: BTreeSet<PathBuf> = ROWS.iter().map(|r| r.path(root)).collect();
+    let registered: BTreeSet<PathBuf> = ROWS.iter().flat_map(|r| r.files(root)).collect();
 
     let missing: Vec<_> = registered.difference(&found).collect();
     let extra: Vec<_> = found.difference(&registered).collect();

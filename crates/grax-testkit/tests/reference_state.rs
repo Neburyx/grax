@@ -49,6 +49,53 @@ fn parallel_edges_and_self_loops_matches_reference() {
 }
 
 #[test]
+fn all_value_types_matches_reference() {
+    check("all_value_types", state::all_value_types());
+}
+
+#[test]
+fn mutations_and_deletes_matches_reference() {
+    check("mutations_and_deletes", state::mutations_and_deletes());
+}
+
+#[test]
+fn dictionary_names_matches_reference() {
+    check("dictionary_names", state::dictionary_names());
+}
+
+#[test]
+fn index_online_matches_reference() {
+    check("index_online", state::index_online());
+}
+
+#[test]
+fn index_dropped_and_rebuilt_matches_reference() {
+    check(
+        "index_dropped_and_rebuilt",
+        state::index_dropped_and_rebuilt(),
+    );
+}
+
+#[test]
+fn index_build_failed_and_reclaimed_matches_reference() {
+    check(
+        "index_build_failed_and_reclaimed",
+        state::index_build_failed_and_reclaimed(),
+    );
+}
+
+#[test]
+fn seeded_mixed_operations_matches_reference() {
+    reference::check_row(
+        "state",
+        "seeded_mixed_operations",
+        TARGET,
+        Some(state::SEED),
+        &state::seeded_mixed_operations(),
+    );
+}
+
+#[test]
 fn an_altered_value_fails_the_comparison() {
     let row = reference::row("state", "chain");
     let produced = state::chain();
@@ -72,11 +119,35 @@ fn an_altered_value_fails_the_comparison() {
 }
 
 #[test]
+fn an_altered_index_value_fails_the_comparison() {
+    let row = reference::row("state", "index_online");
+    let produced = state::index_online();
+    let mut fixture = Fixture::read(Path::new(REFERENCE_DIR), row).expect("committed reference");
+    fixture
+        .verify(row, None, &produced)
+        .expect("unaltered reference passes");
+
+    let at = fixture
+        .lines
+        .iter()
+        .position(|l| l.starts_with("index_entries "))
+        .expect("an index has entries");
+    fixture.lines[at].push_str(" altered");
+    fixture.reseal();
+
+    match fixture.verify(row, None, &produced) {
+        Err(Refusal::Differs { line, .. }) => assert_eq!(line, at + 1),
+        other => panic!("an altered value was not reported: {other:?}"),
+    }
+}
+
+#[test]
 fn listing_matches_registry() {
     reference::assert_listing(
         TARGET,
         &[
             "an_altered_value_fails_the_comparison",
+            "an_altered_index_value_fails_the_comparison",
             "listing_matches_registry",
         ],
     );

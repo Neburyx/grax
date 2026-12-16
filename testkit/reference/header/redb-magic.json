@@ -1,0 +1,14 @@
+{
+  "provenance": {
+    "target": "reference_header",
+    "family": "header",
+    "row": "redb-magic",
+    "redb": "4.2.0",
+    "grax_commit": "818b47a0fa20a3ea0934e7b66fbd3ab0fcb9ef21",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:8d5e6586e5b78b59",
+  "lines": [
+    "prefix 726564621a0aa90d0a"
+  ]
+}

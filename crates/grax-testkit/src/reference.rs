@@ -1,9 +1,10 @@
 //! Committed reference outputs recorded from the redb engine, and the check that compares the
 //! selected engine with them.
 //!
-//! A row is one named test and one file under `testkit/reference/`. A row test compares what the
-//! selected engine produces with that file. With `GRAX_RECORD_REFERENCE=1` and
-//! `GRAX_REFERENCE_COMMIT=$(git rev-parse HEAD)` it writes the file and then fails.
+//! A row is one named test and one fixture under `testkit/reference/`, which rows may share. A row
+//! test compares what the selected engine produces with that fixture. With
+//! `GRAX_RECORD_REFERENCE=1` and `GRAX_REFERENCE_COMMIT=$(git rev-parse HEAD)` it writes the
+//! fixture and then fails.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -23,19 +24,32 @@ const LOCKFILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
 const RECORD_VAR: &str = "GRAX_RECORD_REFERENCE";
 const COMMIT_VAR: &str = "GRAX_REFERENCE_COMMIT";
 
-/// One reference output: the file `<family>/<row>.json`, checked by the test `test` of the test
-/// binary `target`.
+/// One reference output: the fixture `<family>/<fixture>.json`, checked by the test `test` of the
+/// test binary `target`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Row {
     pub family: &'static str,
     pub row: &'static str,
+    /// The file stem. Rows that record the same value share it.
+    pub fixture: &'static str,
+    /// Whether the value is also committed as bytes, in `<fixture>.bin`.
+    pub binary: bool,
     pub target: &'static str,
     pub test: &'static str,
 }
 
 impl Row {
     pub fn path(&self, dir: &Path) -> PathBuf {
-        dir.join(self.family).join(format!("{}.json", self.row))
+        dir.join(self.family).join(format!("{}.json", self.fixture))
+    }
+
+    pub fn binary_path(&self, dir: &Path) -> Option<PathBuf> {
+        self.binary.then(|| self.path(dir).with_extension("bin"))
+    }
+
+    /// Every file the row reads.
+    pub fn files(&self, dir: &Path) -> impl Iterator<Item = PathBuf> {
+        std::iter::once(self.path(dir)).chain(self.binary_path(dir))
     }
 }
 
@@ -43,7 +57,20 @@ const fn state_row(row: &'static str, test: &'static str) -> Row {
     Row {
         family: "state",
         row,
+        fixture: row,
+        binary: false,
         target: "reference_state",
+        test,
+    }
+}
+
+const fn header_row(row: &'static str, test: &'static str) -> Row {
+    Row {
+        family: "header",
+        row,
+        fixture: "redb-magic",
+        binary: true,
+        target: "reference_header",
         test,
     }
 }
@@ -61,6 +88,27 @@ pub const ROWS: &[Row] = &[
         "parallel_edges_and_self_loops",
         "parallel_edges_and_self_loops_matches_reference",
     ),
+    state_row("all_value_types", "all_value_types_matches_reference"),
+    state_row(
+        "mutations_and_deletes",
+        "mutations_and_deletes_matches_reference",
+    ),
+    state_row("dictionary_names", "dictionary_names_matches_reference"),
+    state_row("index_online", "index_online_matches_reference"),
+    state_row(
+        "index_dropped_and_rebuilt",
+        "index_dropped_and_rebuilt_matches_reference",
+    ),
+    state_row(
+        "index_build_failed_and_reclaimed",
+        "index_build_failed_and_reclaimed_matches_reference",
+    ),
+    state_row(
+        "seeded_mixed_operations",
+        "seeded_mixed_operations_matches_reference",
+    ),
+    header_row("open", "open_matches_reference"),
+    header_row("create", "create_matches_reference"),
 ];
 
 pub fn row(family: &str, row: &str) -> &'static Row {
@@ -85,10 +133,7 @@ pub fn render_value(value: &Value) -> String {
         Value::Int(i) => format!("int:{i}"),
         Value::Float(f) => format!("float:{:016x}", f.to_bits()),
         Value::Str(s) => format!("str:{}", quote(s)),
-        Value::Bytes(bytes) => {
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            format!("bytes:{hex}")
-        }
+        Value::Bytes(bytes) => format!("bytes:{}", hex(bytes)),
         Value::List(items) => {
             let items: Vec<String> = items.iter().map(render_value).collect();
             format!("list:[{}]", items.join(","))
@@ -143,6 +188,12 @@ pub enum Refusal {
         expected_lines: usize,
         actual_lines: usize,
     },
+    /// The row's `.bin` file does not hold the produced bytes.
+    Bytes {
+        path: PathBuf,
+        expected: Vec<u8>,
+        actual: Vec<u8>,
+    },
     NotRedb(EngineIdentity),
     Write(String),
     /// The file was written. A recording run never passes.
@@ -169,6 +220,15 @@ impl fmt::Display for Refusal {
                 f,
                 "differs from the reference at line {line}\n  expected: {expected:?}\n  actual:   \
                  {actual:?}\n  ({expected_lines} expected lines, {actual_lines} produced)"
+            ),
+            Self::Bytes {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "differs from {}\n  expected: {expected:02x?}\n  actual:   {actual:02x?}",
+                path.display()
             ),
             Self::NotRedb(engine) => write!(f, "only redb records references, not {engine:?}"),
             Self::Write(why) => write!(f, "could not write the reference file: {why}"),
@@ -305,7 +365,7 @@ impl Fixture {
         for (name, found, wanted) in [
             ("target", &p.target, row.target),
             ("family", &p.family, row.family),
-            ("row", &p.row, row.row),
+            ("row", &p.row, row.fixture),
             ("seed", &p.seed, seed.as_str()),
         ] {
             if found != wanted {
@@ -346,10 +406,22 @@ fn run_row(
     row: &Row,
     seed: Option<u64>,
     produced: &[String],
+    bytes: Option<&[u8]>,
     mode: Mode,
 ) -> Result<(), Refusal> {
+    assert_eq!(
+        row.binary,
+        bytes.is_some(),
+        "{}/{}: bytes are checked exactly for a binary row",
+        row.family,
+        row.row
+    );
+    let binary = row.binary_path(dir).zip(bytes);
     let (engine, commit, redb) = match mode {
-        Mode::Compare => return Fixture::read(dir, row)?.verify(row, seed, produced),
+        Mode::Compare => {
+            Fixture::read(dir, row)?.verify(row, seed, produced)?;
+            return binary.map_or(Ok(()), |(path, bytes)| verify_binary(path, bytes));
+        }
         Mode::Record {
             engine,
             commit,
@@ -363,7 +435,7 @@ fn run_row(
         provenance: Provenance {
             target: row.target.to_owned(),
             family: row.family.to_owned(),
-            row: row.row.to_owned(),
+            row: row.fixture.to_owned(),
             redb,
             grax_commit: commit,
             seed: seed.map_or_else(|| "none".to_owned(), |s| s.to_string()),
@@ -374,10 +446,52 @@ fn run_row(
     // Nothing is written that compare mode would refuse.
     fixture.verify(row, seed, produced)?;
     let path = row.path(dir);
-    std::fs::create_dir_all(path.parent().expect("a row path has a parent"))
-        .and_then(|()| std::fs::write(&path, fixture.to_text()))
-        .map_err(|error| Refusal::Write(error.to_string()))?;
+    let write = || {
+        std::fs::create_dir_all(path.parent().expect("a row path has a parent"))?;
+        if let Some((path, bytes)) = &binary {
+            std::fs::write(path, bytes)?;
+        }
+        std::fs::write(&path, fixture.to_text())
+    };
+    write().map_err(|error: std::io::Error| Refusal::Write(error.to_string()))?;
     Err(Refusal::Recorded(path))
+}
+
+fn read_binary(path: &Path) -> Result<Vec<u8>, Refusal> {
+    std::fs::read(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => Refusal::Missing(path.to_owned()),
+        _ => Refusal::Malformed(error.to_string()),
+    })
+}
+
+fn verify_binary(path: PathBuf, produced: &[u8]) -> Result<(), Refusal> {
+    let expected = read_binary(&path)?;
+    if expected == produced {
+        return Ok(());
+    }
+    Err(Refusal::Bytes {
+        path,
+        expected,
+        actual: produced.to_vec(),
+    })
+}
+
+/// The one line a binary row's sidecar holds for these bytes.
+pub fn byte_lines(bytes: &[u8]) -> Vec<String> {
+    vec![format!("prefix {}", hex(bytes))]
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The committed bytes of a binary row.
+pub fn reference_bytes(family: &str, name: &str) -> Vec<u8> {
+    row(family, name)
+        .binary_path(Path::new(REFERENCE_DIR))
+        .ok_or_else(|| "not a binary row".to_owned())
+        .and_then(|path| read_binary(&path).map_err(|refusal| refusal.to_string()))
+        .unwrap_or_else(|why| panic!("reference {family}/{name}: {why}"))
 }
 
 fn redb_version(lockfile: &str) -> Option<String> {
@@ -399,17 +513,29 @@ fn mode_from_environment() -> Mode {
     }
     let commit = std::env::var(COMMIT_VAR)
         .unwrap_or_else(|_| panic!("{RECORD_VAR}=1 also needs {COMMIT_VAR}"));
-    let lockfile = std::fs::read_to_string(LOCKFILE).expect("read Cargo.lock");
+    let engine = selected_engine();
+    // The lock file is read for redb only; `run_row` refuses every other engine.
+    let redb = if engine == EngineIdentity::Redb {
+        let lockfile = std::fs::read_to_string(LOCKFILE).expect("read Cargo.lock");
+        redb_version(&lockfile).expect("exactly one redb package in Cargo.lock")
+    } else {
+        String::new()
+    };
     Mode::Record {
-        engine: selected_engine(),
+        engine,
         commit,
-        redb: redb_version(&lockfile).expect("exactly one redb package in Cargo.lock"),
+        redb,
     }
 }
 
-/// The body of a row test: compare `produced` with the row's reference, or record it. It panics on
-/// an unregistered row, on a caller that is not the registered test, and on any [`Refusal`].
-pub fn check_row(family: &str, name: &str, target: &str, seed: Option<u64>, produced: &[String]) {
+fn check(
+    family: &str,
+    name: &str,
+    target: &str,
+    seed: Option<u64>,
+    produced: &[String],
+    bytes: Option<&[u8]>,
+) {
     let row = row(family, name);
     assert_eq!(target, row.target, "{family}/{name}: wrong test binary");
     // The test harness names each test's thread after the test.
@@ -419,9 +545,21 @@ pub fn check_row(family: &str, name: &str, target: &str, seed: Option<u64>, prod
         "{family}/{name}: wrong test"
     );
     let dir = Path::new(REFERENCE_DIR);
-    if let Err(refusal) = run_row(dir, row, seed, produced, mode_from_environment()) {
+    if let Err(refusal) = run_row(dir, row, seed, produced, bytes, mode_from_environment()) {
         panic!("reference {family}/{name}: {refusal}");
     }
+}
+
+/// The body of a row test: compare `produced` with the row's reference, or record it. It panics on
+/// an unregistered row, on a caller that is not the registered test, and on any [`Refusal`].
+pub fn check_row(family: &str, name: &str, target: &str, seed: Option<u64>, produced: &[String]) {
+    check(family, name, target, seed, produced, None);
+}
+
+/// [`check_row`] for a binary row: the sidecar's lines and the `.bin` file must both hold `produced`.
+pub fn check_bytes(family: &str, name: &str, target: &str, produced: &[u8]) {
+    let lines = byte_lines(produced);
+    check(family, name, target, None, &lines, Some(produced));
 }
 
 fn listing_difference(listed: &BTreeSet<&str>, expected: &BTreeSet<&str>) -> Option<String> {
@@ -497,7 +635,7 @@ mod tests {
             commit: COMMIT.to_owned(),
             redb: "4.2.0".to_owned(),
         };
-        run_row(dir, &ROW, None, &body(), mode)
+        run_row(dir, &ROW, None, &body(), None, mode)
     }
 
     fn recorded(dir: &Path) -> Fixture {
@@ -513,7 +651,7 @@ mod tests {
         let dir = Scratch::new("record");
         let fixture = recorded(&dir.0);
         assert_eq!(fixture.lines, body());
-        run_row(&dir.0, &ROW, None, &body(), Mode::Compare).unwrap();
+        run_row(&dir.0, &ROW, None, &body(), None, Mode::Compare).unwrap();
     }
 
     #[test]
@@ -557,10 +695,32 @@ mod tests {
     }
 
     #[test]
+    fn an_altered_binary_value_fails_the_comparison() {
+        let dir = Scratch::new("binary");
+        let row = header_row("sample", "sample_matches_reference");
+        let bytes = [0x72, 0x0d, 0x0a];
+        let lines = byte_lines(&bytes);
+        let run = |mode| run_row(&dir.0, &row, None, &lines, Some(&bytes), mode);
+        let record = Mode::Record {
+            engine: EngineIdentity::Redb,
+            commit: COMMIT.to_owned(),
+            redb: "4.2.0".to_owned(),
+        };
+        assert!(matches!(run(record), Err(Refusal::Recorded(_))));
+        run(Mode::Compare).unwrap();
+
+        let binary = row.binary_path(&dir.0).unwrap();
+        std::fs::write(&binary, [0x72, 0x0d, 0x0b]).unwrap();
+        assert!(matches!(run(Mode::Compare), Err(Refusal::Bytes { .. })));
+        std::fs::remove_file(&binary).unwrap();
+        assert!(matches!(run(Mode::Compare), Err(Refusal::Missing(_))));
+    }
+
+    #[test]
     fn a_missing_file_is_refused() {
         let dir = Scratch::new("missing");
         assert!(matches!(
-            run_row(&dir.0, &ROW, None, &body(), Mode::Compare),
+            run_row(&dir.0, &ROW, None, &body(), None, Mode::Compare),
             Err(Refusal::Missing(_))
         ));
     }

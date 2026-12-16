@@ -9,11 +9,14 @@
 //! such a build fails, so [`refused_build_violations`] compiles `grax-storage` with no backend
 //! selected and with both selected and expects the marked compile error each time. The RocksDB pin
 //! is read from two sources: the declarations in `cargo metadata` and the resolution in `cargo tree`.
-//! The backend forwarding of every consumer is pinned from its declarations ([`support_forwarding`]); the
-//! support crates' forwarding is also read from the resolved graph.
+//! The backend forwarding of every consumer is pinned from its declarations ([`support_forwarding`]), and
+//! how every consumer, and the whole workspace, resolves under each backend selection is read from the
+//! resolved graph ([`propagation`], on the evidence in [`resolved_graph`]).
 
 pub mod backend_map;
 pub mod graxbench_shape;
+pub mod propagation;
+pub mod resolved_graph;
 pub mod support_forwarding;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1455,6 +1458,7 @@ fn evaluate() -> Vec<Violation> {
     violations.extend(storage_selection_violations());
     violations.extend(rocksdb_policy_violations());
     violations.extend(support_forwarding::support_forwarding_violations());
+    violations.extend(propagation::propagation_violations());
     violations.extend(graxbench_shape::graxbench_shape_violations());
     violations.extend(backend_map::backend_map_violations());
     violations

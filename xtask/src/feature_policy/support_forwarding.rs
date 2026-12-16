@@ -8,8 +8,10 @@
 //! backend feature, and through one non-default feature per further backend, which forwards that
 //! backend's feature the same way. Every consumer's forwarding is pinned from its declarations in
 //! `cargo metadata` (an edge that enables defaults, an edge that is not pinned, or a feature table
-//! that drifts, is visible there). The support crates' forwarding is also read from the resolved
-//! graph in `cargo tree` (what `grax-storage` actually resolves in their per-package builds).
+//! that drifts, is visible there). The support crates' default-selection builds are also read here
+//! from the resolved graph in `cargo tree` (what `grax-storage` actually resolves in their
+//! per-package builds); how every consumer resolves under each selection is read in
+//! [`super::propagation`].
 //!
 //! Naming an engine crate as a dependency is not compared here. The one consumer that makes its
 //! engine dependency optional (the benchmark harness) may carry a `dep:<engine>` entry in its

@@ -1839,3 +1839,132 @@ fn unknown_property_key_on_an_entity_reads_as_null() {
     drop(borrowed);
     owned.close().unwrap();
 }
+
+// ---- names introduced by a `WITH`, as seen by that `WITH`'s own clauses ----
+
+/// Three people in a `KNOWS` chain, `A(40) -> B(20) -> C(35)`, with `check` run against them.
+fn with_knows_chain(tag: &str, check: impl FnOnce(&Database)) {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let s = schema(db);
+    let w = db.begin_write().unwrap();
+    let ids: Vec<NodeId> = [("A", 40), ("B", 20), ("C", 35)]
+        .into_iter()
+        .map(|(name, age)| {
+            w.create_node(
+                vec![s.person],
+                props(&[(s.name, Value::Str(name.into())), (s.age, Value::Int(age))]),
+            )
+            .unwrap()
+        })
+        .collect();
+    w.create_edge(ids[0], ids[1], s.knows, PropMap::new())
+        .unwrap();
+    w.create_edge(ids[1], ids[2], s.knows, PropMap::new())
+        .unwrap();
+    w.commit().unwrap();
+
+    check(db);
+
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
+#[test]
+fn with_where_reads_a_computed_alias() {
+    with_knows_chain("with-where-computed", |db| {
+        let rs = run(db, "MATCH (a:Person) WITH a.age AS n WHERE n > 30 RETURN n");
+        assert_eq!(ints(&rs, 0), vec![35, 40]);
+    });
+}
+
+#[test]
+fn with_where_reads_a_renamed_node() {
+    with_knows_chain("with-where-renamed", |db| {
+        let rs = run(
+            db,
+            "MATCH (a:Person) WITH a AS p WHERE p.age > 30 RETURN p.name",
+        );
+        assert_eq!(strings(&rs, 0), vec!["A", "C"]);
+    });
+}
+
+#[test]
+fn with_where_reads_an_aggregate_alias() {
+    with_knows_chain("with-where-aggregate", |db| {
+        let rs = run(
+            db,
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH a, count(b) AS c WHERE c > 0 RETURN a.name",
+        );
+        assert_eq!(strings(&rs, 0), vec!["A", "B"]);
+        let rs = run(
+            db,
+            "MATCH (a:Person) WITH count(a) AS total WHERE total > 2 RETURN total",
+        );
+        assert_eq!(ints(&rs, 0), vec![3]);
+    });
+}
+
+#[test]
+fn with_where_reads_an_alias_after_distinct_order_and_limit() {
+    with_knows_chain("with-where-window", |db| {
+        let rs = run(
+            db,
+            "MATCH (a:Person) WITH DISTINCT a.age AS n ORDER BY n SKIP 0 LIMIT 2 WHERE n > 30 \
+             RETURN n",
+        );
+        assert_eq!(ints(&rs, 0), vec![35]);
+    });
+}
+
+#[test]
+fn with_where_reads_the_new_value_of_a_name_already_in_scope() {
+    with_knows_chain("with-where-shadow", |db| {
+        let src = "MATCH (a:Person)-[:KNOWS]->(b) WITH b AS a WHERE a.name = 'C' RETURN a.name";
+        assert_eq!(strings(&run(db, src), 0), vec!["C"]);
+        // `A` is only ever the old `a`, never a renamed `b`.
+        let src = "MATCH (a:Person)-[:KNOWS]->(b) WITH b AS a WHERE a.name = 'A' RETURN a.name";
+        assert_eq!(run(db, src).rows.len(), 0);
+        let src = "MATCH (a:Person) WITH a.age AS a WHERE a > 30 RETURN a";
+        assert_eq!(ints(&run(db, src), 0), vec![35, 40]);
+    });
+}
+
+#[test]
+fn with_where_reads_swapped_names() {
+    with_knows_chain("with-where-swap", |db| {
+        let rs = run(
+            db,
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH b AS a, a AS b WHERE a.name = 'B' RETURN b.name",
+        );
+        assert_eq!(strings(&rs, 0), vec!["A"]);
+    });
+}
+
+#[test]
+fn with_rename_onto_a_name_already_in_scope_carries_the_renamed_value() {
+    with_knows_chain("with-rename-shadow", |db| {
+        let rs = run(
+            db,
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH b AS a RETURN a.name",
+        );
+        assert_eq!(strings(&rs, 0), vec!["B", "C"]);
+        let rs = run(
+            db,
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH b AS a MATCH (a)-[:KNOWS]->(c) RETURN c.name",
+        );
+        assert_eq!(strings(&rs, 0), vec!["C"]);
+        let rs = run(
+            db,
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH b AS a ORDER BY a.name DESC LIMIT 1 RETURN a.name",
+        );
+        assert_eq!(strings(&rs, 0), vec!["C"]);
+        let rs = run(
+            db,
+            "MATCH (a:Person)-[:KNOWS]->(b) WITH b AS a, count(*) AS n RETURN a.name",
+        );
+        assert_eq!(strings(&rs, 0), vec!["B", "C"]);
+    });
+}

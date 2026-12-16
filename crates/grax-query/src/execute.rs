@@ -2784,7 +2784,16 @@ where
             } => {
                 let group = self.begin_node();
                 let child = self.compile_plan(input)?;
-                let pred = self.where_keep(predicate.clone());
+                // Above a projection tail this is a `WITH`'s own `WHERE`, which reads the names
+                // that `WITH` introduces: the next segment's scope maps them to the slots the
+                // projection wrote. Otherwise it is a `MATCH`'s `WHERE` and reads this segment's.
+                let scope = if is_projection_tail(input) {
+                    self.next_scope
+                        .expect("a WITH is always followed by another segment")
+                } else {
+                    self.cur_scope
+                };
+                let pred = self.where_keep(predicate.clone(), scope);
                 let id = self.fresh_id_for(group);
                 Ok(self.maybe_timed(id, Box::new(Filter::new(id, child, pred))))
             }
@@ -3661,11 +3670,10 @@ where
     }
 
     /// A `WHERE`/`WITH`-`WHERE` keep-closure: keep iff the predicate is definitely `True`.
-    fn where_keep(&self, predicate: Expr) -> KeepFn<'t> {
+    fn where_keep(&self, predicate: Expr, scope: &'t BTreeMap<String, Slot>) -> KeepFn<'t> {
         let view = self.view;
         let catalog = self.catalog;
         let params = self.params;
-        let scope = self.cur_scope;
         let db = self.db;
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
@@ -4344,6 +4352,18 @@ where
             _ => Err(ExecError::InvalidSkipLimit(Value::Null)),
         }
     }
+}
+
+/// Whether `plan` is the top of a `RETURN`/`WITH` projection body (see `wrap_projection_tail`).
+fn is_projection_tail(plan: &PhysicalPlan) -> bool {
+    matches!(
+        plan,
+        PhysicalPlan::Projection { .. }
+            | PhysicalPlan::Aggregate { .. }
+            | PhysicalPlan::OrderBy { .. }
+            | PhysicalPlan::Skip { .. }
+            | PhysicalPlan::Limit { .. }
+    )
 }
 
 /// `actual = eval(value)` under predicate equality — the residual test for an inline pattern

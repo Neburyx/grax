@@ -1,0 +1,18 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "index_equality",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:fb69c7e2522dd62d",
+  "lines": [
+    "statement MATCH (p:Person) WHERE p.name = 'Cat' RETURN p",
+    "outcome rows",
+    "columns p",
+    "compare multiset",
+    "row node:2 [Person] {age=int:29,city=str:\"Oslo\",name=str:\"Cat\",score=float:4002000000000000}"
+  ]
+}

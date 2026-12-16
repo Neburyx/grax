@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "min_max_collect",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:eeb5e26badb81a3d",
+  "lines": [
+    "statement MATCH (p:Person) WITH p ORDER BY p.name RETURN p.city AS city, min(p.age), max(p.age), collect(p.name)",
+    "outcome rows",
+    "columns city,min(...),max(...),collect(...)",
+    "compare multiset",
+    "row str:\"Lima\" | int:41 | int:41 | [str:\"Dan\"]",
+    "row str:\"Oslo\" | int:29 | int:52 | [str:\"Ada\",str:\"Alan\",str:\"Cat\"]",
+    "row str:\"Rome\" | int:41 | int:41 | [str:\"Bob\",str:\"Eve\"]"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "property_filter",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:e46762e5ae3f4ac0",
+  "lines": [
+    "statement MATCH (p:Person) WHERE p.city = 'Oslo' AND p.age > 30 RETURN p.name, p.age",
+    "outcome rows",
+    "columns p.name,p.age",
+    "compare multiset",
+    "row str:\"Ada\" | int:36",
+    "row str:\"Alan\" | int:52"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "outgoing_expand",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:18e7eab05577648e",
+  "lines": [
+    "statement MATCH (a:Person {name: 'Ada'})-[r:KNOWS]->(b) RETURN r, b.name",
+    "outcome rows",
+    "columns r,b.name",
+    "compare multiset",
+    "row edge:0 KNOWS 0->1 {since=int:2019} | str:\"Bob\"",
+    "row edge:4 KNOWS 0->2 {since=int:2022} | str:\"Cat\""
+  ]
+}

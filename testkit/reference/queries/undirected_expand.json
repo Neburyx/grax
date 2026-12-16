@@ -1,0 +1,23 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "undirected_expand",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:9c7cfeead0972aa4",
+  "lines": [
+    "statement MATCH (a:Person)-[r]-(b) WHERE a.name IN ['Ada', 'Alan'] RETURN a.name, r, b.name",
+    "outcome rows",
+    "columns a.name,r,b.name",
+    "compare multiset",
+    "row str:\"Ada\" | edge:0 KNOWS 0->1 {since=int:2019} | str:\"Bob\"",
+    "row str:\"Ada\" | edge:3 KNOWS 3->0 {since=int:2018} | str:\"Dan\"",
+    "row str:\"Ada\" | edge:4 KNOWS 0->2 {since=int:2022} | str:\"Cat\"",
+    "row str:\"Ada\" | edge:5 KNOWS 4->0 {since=int:2017} | str:\"Eve\"",
+    "row str:\"Ada\" | edge:7 WORKS_AT 0->6 {} | str:\"Acme\"",
+    "row str:\"Alan\" | edge:6 KNOWS 5->5 {since=int:2016} | str:\"Alan\""
+  ]
+}

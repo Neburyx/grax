@@ -1,0 +1,23 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "parameters",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:3ece90dca055abbf",
+  "lines": [
+    "statement MATCH (p:Person) WHERE p.age >= $min AND p.city IN $cities RETURN p.name, $tag AS tag ORDER BY p.name SKIP $skip",
+    "param cities=list:[str:\"Oslo\",str:\"Lima\"]",
+    "param min=int:36",
+    "param skip=int:1",
+    "param tag=float:8000000000000000",
+    "outcome rows",
+    "columns p.name,tag",
+    "compare sequence",
+    "row str:\"Alan\" | float:8000000000000000",
+    "row str:\"Dan\" | float:8000000000000000"
+  ]
+}

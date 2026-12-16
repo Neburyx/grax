@@ -1,0 +1,19 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "with_pipeline",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:299ce3bfd2e68e44",
+  "lines": [
+    "statement MATCH (p:Person)-[:KNOWS]->(f) WITH p, count(f) AS friends WHERE p.age > 30 MATCH (p)-[:WORKS_AT]->(c) RETURN p.name, friends, c.name",
+    "outcome rows",
+    "columns p.name,friends,c.name",
+    "compare multiset",
+    "row str:\"Ada\" | int:2 | str:\"Acme\"",
+    "row str:\"Bob\" | int:1 | str:\"Acme\""
+  ]
+}

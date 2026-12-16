@@ -1,0 +1,19 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "starts_with",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:a5849da03d537ca1",
+  "lines": [
+    "statement MATCH (p:Person) WHERE p.name STARTS WITH 'A' RETURN p.name",
+    "outcome rows",
+    "columns p.name",
+    "compare multiset",
+    "row str:\"Ada\"",
+    "row str:\"Alan\""
+  ]
+}

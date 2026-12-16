@@ -1,0 +1,28 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "create_then_read",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:77b6d0cd1de9f82f",
+  "lines": [
+    "statement CREATE (f:Person {name: 'Fay', age: 23})-[k:KNOWS {since: 2023}]->(g:Person {name: 'Gil'}) RETURN f, k, g",
+    "outcome write",
+    "columns f,k,g",
+    "compare multiset",
+    "row node:8 [Person] {age=int:23,name=str:\"Fay\"} | edge:10 KNOWS 8->9 {since=int:2023} | node:9 [Person] {name=str:\"Gil\"}",
+    "statement MATCH (a:Person {name: 'Fay'})-[r]->(b) RETURN a, r, b",
+    "outcome rows",
+    "columns a,r,b",
+    "compare multiset",
+    "row node:8 [Person] {age=int:23,name=str:\"Fay\"} | edge:10 KNOWS 8->9 {since=int:2023} | node:9 [Person] {name=str:\"Gil\"}",
+    "statement MATCH (p:Person) RETURN count(*) AS people",
+    "outcome rows",
+    "columns people",
+    "compare multiset",
+    "row int:8"
+  ]
+}

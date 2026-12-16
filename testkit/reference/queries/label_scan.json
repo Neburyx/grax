@@ -1,0 +1,23 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "label_scan",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:b91b725c7c90eeaa",
+  "lines": [
+    "statement MATCH (p:Person) RETURN p",
+    "outcome rows",
+    "columns p",
+    "compare multiset",
+    "row node:0 [Person] {age=int:36,city=str:\"Oslo\",name=str:\"Ada\",score=float:3ff8000000000000}",
+    "row node:1 [Person] {age=int:41,city=str:\"Rome\",name=str:\"Bob\",score=float:bfe0000000000000}",
+    "row node:2 [Person] {age=int:29,city=str:\"Oslo\",name=str:\"Cat\",score=float:4002000000000000}",
+    "row node:3 [Person] {age=int:41,city=str:\"Lima\",name=str:\"Dan\",score=float:3fc0000000000000}",
+    "row node:4 [Person] {city=str:\"Rome\",name=str:\"Eve\"}",
+    "row node:5 [Person] {age=int:52,city=str:\"Oslo\",name=str:\"Alan\",score=float:4010000000000000}"
+  ]
+}

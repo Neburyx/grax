@@ -104,6 +104,21 @@ macro_rules! error_row {
     };
 }
 
+/// A row of the `queries` family, checked by the test `<row>_matches_reference`.
+macro_rules! query_row {
+    ($row:literal) => {
+        Row {
+            family: "queries",
+            row: $row,
+            fixture: $row,
+            binary: false,
+            target: "reference_queries",
+            test: Some(concat!($row, "_matches_reference")),
+            unix_only: false,
+        }
+    };
+}
+
 const fn unix(row: Row) -> Row {
     Row {
         unix_only: true,
@@ -179,6 +194,26 @@ pub const ROWS: &[Row] = &[
     no_reference_row("codec_error"),
     no_reference_row("corrupt_content"),
     no_reference_row("write_stop"),
+    query_row!("label_scan"),
+    query_row!("property_filter"),
+    query_row!("index_equality"),
+    query_row!("index_range"),
+    query_row!("starts_with"),
+    query_row!("outgoing_expand"),
+    query_row!("incoming_expand"),
+    query_row!("undirected_expand"),
+    query_row!("variable_length"),
+    query_row!("grouped_count"),
+    query_row!("sum_avg"),
+    query_row!("min_max_collect"),
+    query_row!("order_skip_limit"),
+    query_row!("distinct"),
+    query_row!("with_pipeline"),
+    query_row!("unwind"),
+    query_row!("parameters"),
+    query_row!("create_then_read"),
+    query_row!("set_remove_then_read"),
+    query_row!("delete_detach_then_read"),
 ];
 
 pub fn row(family: &str, row: &str) -> &'static Row {

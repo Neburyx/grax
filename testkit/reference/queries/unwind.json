@@ -1,0 +1,21 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "unwind",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:6ae57c482cdda73f",
+  "lines": [
+    "statement UNWIND $names AS n MATCH (p:Person {name: n}) RETURN n, p.age",
+    "param names=list:[str:\"Dan\",str:\"Nobody\",str:\"Ada\",str:\"Dan\"]",
+    "outcome rows",
+    "columns n,p.age",
+    "compare multiset",
+    "row str:\"Ada\" | int:36",
+    "row str:\"Dan\" | int:41",
+    "row str:\"Dan\" | int:41"
+  ]
+}

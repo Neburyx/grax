@@ -1,0 +1,23 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "variable_length",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:d862f7dcb90a3459",
+  "lines": [
+    "statement MATCH (a:Person {name: 'Ada'})-[p:KNOWS*1..3]->(b) RETURN b.name, p",
+    "outcome rows",
+    "columns b.name,p",
+    "compare multiset",
+    "row str:\"Ada\" | [edge:4 KNOWS 0->2 {since=int:2022},edge:2 KNOWS 2->3 {since=int:2021},edge:3 KNOWS 3->0 {since=int:2018}]",
+    "row str:\"Bob\" | [edge:0 KNOWS 0->1 {since=int:2019}]",
+    "row str:\"Cat\" | [edge:0 KNOWS 0->1 {since=int:2019},edge:1 KNOWS 1->2 {since=int:2020}]",
+    "row str:\"Cat\" | [edge:4 KNOWS 0->2 {since=int:2022}]",
+    "row str:\"Dan\" | [edge:0 KNOWS 0->1 {since=int:2019},edge:1 KNOWS 1->2 {since=int:2020},edge:2 KNOWS 2->3 {since=int:2021}]",
+    "row str:\"Dan\" | [edge:4 KNOWS 0->2 {since=int:2022},edge:2 KNOWS 2->3 {since=int:2021}]"
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "index_range",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:6872a3bb65b362a0",
+  "lines": [
+    "statement MATCH (p:Person) WHERE p.age > 29 AND p.age <= 41 RETURN p.name, p.age ORDER BY p.age, p.name",
+    "outcome rows",
+    "columns p.name,p.age",
+    "compare sequence",
+    "row str:\"Ada\" | int:36",
+    "row str:\"Bob\" | int:41",
+    "row str:\"Dan\" | int:41"
+  ]
+}

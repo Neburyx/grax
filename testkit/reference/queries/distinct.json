@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "distinct",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:c5879bc9623769f1",
+  "lines": [
+    "statement MATCH (p:Person) RETURN DISTINCT p.city",
+    "outcome rows",
+    "columns p.city",
+    "compare multiset",
+    "row str:\"Lima\"",
+    "row str:\"Oslo\"",
+    "row str:\"Rome\""
+  ]
+}

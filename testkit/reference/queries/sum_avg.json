@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "sum_avg",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:c25bd440250eec23",
+  "lines": [
+    "statement MATCH (p:Person) RETURN p.city AS city, sum(p.age), avg(p.age), sum(p.score), avg(p.score)",
+    "outcome rows",
+    "columns city,sum(...),avg(...),sum(...),avg(...)",
+    "compare multiset",
+    "row str:\"Lima\" | int:41 | float:4044800000000000 | float:3fc0000000000000 | float:3fc0000000000000",
+    "row str:\"Oslo\" | int:117 | float:4043800000000000 | float:401f000000000000 | float:4004aaaaaaaaaaab",
+    "row str:\"Rome\" | int:41 | float:4044800000000000 | float:bfe0000000000000 | float:bfe0000000000000"
+  ]
+}

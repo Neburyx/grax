@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "target": "reference_queries",
+    "family": "queries",
+    "row": "grouped_count",
+    "redb": "4.2.0",
+    "grax_commit": "0407ed982affdc8e840b794ed4618b49e5394370",
+    "seed": "none"
+  },
+  "digest": "fnv1a64:520e9f17480853e2",
+  "lines": [
+    "statement MATCH (p:Person) RETURN p.city AS city, count(*) AS people, count(p.age) AS aged",
+    "outcome rows",
+    "columns city,people,aged",
+    "compare multiset",
+    "row str:\"Lima\" | int:1 | int:1",
+    "row str:\"Oslo\" | int:3 | int:3",
+    "row str:\"Rome\" | int:2 | int:1"
+  ]
+}

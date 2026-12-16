@@ -436,6 +436,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "a database is a directory on this engine, so destroy refuses a regular file as the wrong kind; this test expects a partial regular file to be destroyed"
+    )]
     #[test]
     fn work_target_is_destroyed_on_close_and_on_panic() {
         let closed = scratch_path("close");

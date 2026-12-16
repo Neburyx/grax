@@ -460,6 +460,10 @@ mod tests {
         assert!(!sandbox.exists());
     }
 
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+    )]
     #[test]
     fn live_owner_refusal_retains_authority_for_retry() {
         let mut authority = TemporaryDatabaseTarget::reserve("cleanup-busy").unwrap();
@@ -578,6 +582,10 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
+    )]
     #[test]
     fn busy_fallback_refuses_live_database_without_panicking() {
         let authority = TemporaryDatabaseTarget::reserve("drop-busy").unwrap();

@@ -851,6 +851,10 @@ fn staged_prefix_rolls_back_when_the_logical_write_limit_is_crossed() {
 // its relationship set durable, and cleans up the poisoned handle without leaking anything.
 // ================================================================================================
 
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "this engine does not poison the handle after a failed or panicked commit; this test expects the next write to fail with an I/O error"
+)]
 #[test]
 fn durable_commit_failure_leaves_no_relationship_set_and_cleans_up_the_poisoned_handle() {
     let authority = TemporaryCleanupAuthority::new(

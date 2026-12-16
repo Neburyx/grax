@@ -20,7 +20,6 @@ grax-query = { path = "crates/grax-query" }
 grax-server = { path = "crates/grax-server" }
 grax-storage = { path = "crates/grax-storage" }
 grax-testkit = { path = "crates/grax-testkit" }
-grax-topology = { path = "crates/grax-topology" }
 grax-traverse = { path = "crates/grax-traverse" }
 grax-wire = { path = "crates/grax-wire" }
 fence-windows = { path = "crates/fence-windows" }

@@ -41,9 +41,10 @@ const fn edge(from: &'static str, to: &'static str, kind: DependencyKind) -> Edg
 
 /// `grax-storage`'s dev edges (including its self-reference, which enables the test-only
 /// `fault-injection` feature), the support crates' edges to each other, the three normal edges back
-/// to `grax-storage`, and the edges `grax-traverse` takes on `grax-storage`, `grax-topology` and
-/// `grax-testkit`.
-pub const EDGES: [Edge; 13] = [
+/// to `grax-storage`, the edges `grax-traverse` takes on `grax-storage`, `grax-topology` and
+/// `grax-testkit`, and the two dev edges that close the support crates' test graphs
+/// (`grax-index` on `grax-testkit`, `grax-testkit` on `grax`).
+pub const EDGES: [Edge; 15] = [
     edge(STORAGE, "grax-testkit", DependencyKind::Dev),
     edge(STORAGE, "grax-index", DependencyKind::Dev),
     edge(STORAGE, "grax-topology", DependencyKind::Dev),
@@ -56,8 +57,10 @@ pub const EDGES: [Edge; 13] = [
     edge("grax-testkit", "grax-index", DependencyKind::Normal),
     edge("grax-testkit", "grax-topology", DependencyKind::Normal),
     edge("grax-testkit", STORAGE, DependencyKind::Normal),
+    edge("grax-testkit", "grax", DependencyKind::Dev),
     edge("grax-index", "grax-topology", DependencyKind::Normal),
     edge("grax-index", STORAGE, DependencyKind::Normal),
+    edge("grax-index", "grax-testkit", DependencyKind::Dev),
     edge("grax-topology", STORAGE, DependencyKind::Normal),
     edge("grax-traverse", STORAGE, DependencyKind::Normal),
     edge("grax-traverse", "grax-topology", DependencyKind::Normal),
@@ -275,11 +278,11 @@ pub fn check_support_forwarding(evidence: &ManifestEvidence) -> Vec<Violation> {
 }
 
 /// `grax-storage`'s inverse feature tree in the per-package builds of the support crates. The
-/// dev-inclusive build of `grax-index` is the one that reaches `grax-testkit`; `grax-testkit`'s own
-/// dev-inclusive build is not pinned, because it also resolves `default` through the dev
-/// dependency on the facade, which is another crate's manifest.
+/// dev-inclusive builds are the ones that reach `grax-testkit` (from `grax-index`) and the facade
+/// (from `grax-testkit`); both dev edges are written without defaults, so neither build resolves
+/// anything but the selected backend.
 #[rustfmt::skip]
-pub const RESOLUTION_QUERIES: [RootedQuery; 4] = [
+pub const RESOLUTION_QUERIES: [RootedQuery; 5] = [
     RootedQuery { label: "grax-testkit-normal", root: STORAGE, read: Read::RootFeatures,
         args: &["-p", "grax-testkit", "-e", "normal,features", "--target", "all", "-i", STORAGE] },
     RootedQuery { label: "grax-index-normal", root: STORAGE, read: Read::RootFeatures,
@@ -288,6 +291,8 @@ pub const RESOLUTION_QUERIES: [RootedQuery; 4] = [
         args: &["-p", "grax-topology", "-e", "normal,features", "--target", "all", "-i", STORAGE] },
     RootedQuery { label: "grax-index-dev", root: STORAGE, read: Read::RootFeatures,
         args: &["-p", "grax-index", "-e", "normal,dev,features", "--target", "all", "-i", STORAGE] },
+    RootedQuery { label: "grax-testkit-dev", root: STORAGE, read: Read::RootFeatures,
+        args: &["-p", "grax-testkit", "-e", "normal,dev,features", "--target", "all", "-i", STORAGE] },
 ];
 
 /// In each pinned build `grax-storage` resolves its backend feature and nothing else: not its
@@ -383,6 +388,7 @@ mod tests {
             "grax-index",
             "grax-topology",
             "grax-traverse",
+            "grax",
         ];
         json!({ "packages": names.map(package) })
     }
@@ -465,7 +471,7 @@ mod tests {
         let mut missing = correct();
         package_mut(&mut missing, "grax-index")["dependencies"] = json!([]);
         let found = messages(violations(&missing));
-        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found.len(), 3, "{found:?}");
         assert!(found.iter().all(|message| message
             .starts_with("incomplete graph evidence: no declaration of grax-index -> ")));
 
@@ -702,6 +708,9 @@ mod tests {
                 ),
                 format!(
                     "{prefix} -p grax-index -e normal,dev,features --target all -i grax-storage"
+                ),
+                format!(
+                    "{prefix} -p grax-testkit -e normal,dev,features --target all -i grax-storage"
                 ),
             ]
         );

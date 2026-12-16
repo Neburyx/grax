@@ -20,4 +20,4 @@ grax-topology = { path = "../grax-topology", default-features = false }
 thiserror.workspace = true
 
 [dev-dependencies]
-grax-testkit.workspace = true
+grax-testkit = { path = "../grax-testkit", default-features = false }

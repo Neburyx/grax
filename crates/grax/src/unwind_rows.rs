@@ -165,6 +165,11 @@ fn shift_bind_error(error: BindError, prefix_len: usize) -> BindError {
             place,
             span: shift_span(span, prefix_len),
         },
+        BindError::VariableNotAllowed { name, place, span } => BindError::VariableNotAllowed {
+            name,
+            place,
+            span: shift_span(span, prefix_len),
+        },
         BindError::PatternNotConnected { span } => BindError::PatternNotConnected {
             span: shift_span(span, prefix_len),
         },

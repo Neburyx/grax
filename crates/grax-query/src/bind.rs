@@ -132,6 +132,15 @@ pub enum BindError {
     /// aggregate call.
     #[error("aggregate function is not allowed in {place} at {span}")]
     AggregateNotAllowed { place: &'static str, span: Span },
+    /// A variable in `SKIP` or `LIMIT`. Both are counts fixed before any row exists, so only
+    /// literals, parameters and expressions over them have a value there. `place` names the
+    /// clause and `span` is the variable.
+    #[error("variable '{name}' is not allowed in {place} at {span}")]
+    VariableNotAllowed {
+        name: String,
+        place: &'static str,
+        span: Span,
+    },
     /// ADR-066: a `MATCH`-derived pattern graph, within one query part, has more than one
     /// connected component (carried-free part) or a component touching no carried variable
     /// (carried part) — a disjoint-pattern join, rejected rather than silently executed as a
@@ -179,6 +188,7 @@ impl BindError {
             BindError::UnknownFunction { .. } => grax_core::ErrorCode::UnknownFunction,
             BindError::WildcardOnlyValidForCount { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::AggregateNotAllowed { .. } => grax_core::ErrorCode::InvalidQuery,
+            BindError::VariableNotAllowed { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::PatternNotConnected { .. } => grax_core::ErrorCode::UnsupportedStatement,
             BindError::WithItemNeedsAlias { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::VariableAlreadyBound { .. } => grax_core::ErrorCode::InvalidQuery,
@@ -728,6 +738,25 @@ impl<'c, C: Catalog> Binder<'c, C> {
         Self::validate_expr(expr, scope)?;
         match first_aggregate(expr) {
             Some(span) => Err(BindError::AggregateNotAllowed { place, span }),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::validate_non_aggregating`] for a `SKIP` or `LIMIT` count, which is fixed before any
+    /// row exists and so may not read a variable either. `scope` only decides that a name which
+    /// is not in it is reported as undefined.
+    fn validate_row_count(
+        expr: &Expr,
+        scope: &Scope,
+        place: &'static str,
+    ) -> Result<(), BindError> {
+        Self::validate_non_aggregating(expr, scope, place)?;
+        match first_variable(expr) {
+            Some((name, span)) => Err(BindError::VariableNotAllowed {
+                name: name.to_string(),
+                place,
+                span,
+            }),
             None => Ok(()),
         }
     }
@@ -1362,10 +1391,10 @@ impl<'c, C: Catalog> Binder<'c, C> {
             Self::validate_expr(&oi.expr, &next)?;
         }
         if let Some(skip) = &w.skip {
-            Self::validate_non_aggregating(skip, &next, "SKIP")?;
+            Self::validate_row_count(skip, &next, "SKIP")?;
         }
         if let Some(limit) = &w.limit {
-            Self::validate_non_aggregating(limit, &next, "LIMIT")?;
+            Self::validate_row_count(limit, &next, "LIMIT")?;
         }
         let where_clause = match &w.where_clause {
             Some(expr) => {
@@ -1400,8 +1429,8 @@ impl<'c, C: Catalog> Binder<'c, C> {
         }
 
         // RETURN is terminal, so unlike WITH it doesn't need to *hide* anything -- its own aliases
-        // are additionally visible to its own ORDER BY/SKIP/LIMIT (real Cypher allows `RETURN a.x
-        // AS n ORDER BY n`), layered on top of (not replacing) the incoming scope.
+        // are additionally visible to its own ORDER BY (real Cypher allows `RETURN a.x AS n ORDER
+        // BY n`), layered on top of (not replacing) the incoming scope.
         let mut combined = scope.clone();
         // Only *aliased* items are duplicate-checked here (unlike `bind_with_clause`, which tracks
         // every item's effective output name, aliased or not) -- deliberately narrower: this check
@@ -1441,10 +1470,10 @@ impl<'c, C: Catalog> Binder<'c, C> {
             Self::validate_expr(&oi.expr, &combined)?;
         }
         if let Some(skip) = &r.skip {
-            Self::validate_non_aggregating(skip, &combined, "SKIP")?;
+            Self::validate_row_count(skip, &combined, "SKIP")?;
         }
         if let Some(limit) = &r.limit {
-            Self::validate_non_aggregating(limit, &combined, "LIMIT")?;
+            Self::validate_row_count(limit, &combined, "LIMIT")?;
         }
 
         Ok(BoundProjection {
@@ -1665,6 +1694,22 @@ impl<'c, C: Catalog> Binder<'c, C> {
             prop: self.resolve_propkey(&d.prop)?,
             span: d.span,
         })
+    }
+}
+
+/// The leftmost variable reference in `expr` and its span, or `None` if it reads none.
+fn first_variable(expr: &Expr) -> Option<(&str, Span)> {
+    match &expr.kind {
+        ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Wildcard => None,
+        ExprKind::Variable(name) => Some((name, expr.span)),
+        ExprKind::PropertyAccess(base, _) => first_variable(base),
+        ExprKind::LabelTest(base, _) => first_variable(base),
+        ExprKind::ListLiteral(items) => items.iter().find_map(first_variable),
+        ExprKind::FunctionCall { args, .. } => args.iter().find_map(first_variable),
+        ExprKind::Unary { expr, .. } => first_variable(expr),
+        ExprKind::Binary { lhs, rhs, .. } => first_variable(lhs).or_else(|| first_variable(rhs)),
+        ExprKind::IsNull { expr, .. } => first_variable(expr),
+        ExprKind::InList { expr, list } => first_variable(expr).or_else(|| first_variable(list)),
     }
 }
 

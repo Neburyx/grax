@@ -1968,3 +1968,19 @@ fn with_rename_onto_a_name_already_in_scope_carries_the_renamed_value() {
         assert_eq!(strings(&rs, 0), vec!["B", "C"]);
     });
 }
+
+#[test]
+fn skip_and_limit_take_parameters_and_constant_expressions() {
+    with_knows_chain("skip-limit-constant", |db| {
+        let params = HashMap::from([("s".to_string(), Value::Int(1))]);
+        let rows = |src: &str| {
+            let rs = run_with(db, src, &params, Caps::default()).expect("execution ok");
+            ints(&rs, 0)
+        };
+        let src = "MATCH (a:Person) RETURN a.age ORDER BY a.age SKIP $s LIMIT 1 + 1";
+        assert_eq!(rows(src), vec![35, 40]);
+        let src = "MATCH (a:Person) WITH a.age AS n ORDER BY n SKIP $s + 1 LIMIT coalesce($s, 3) \
+                   RETURN n";
+        assert_eq!(rows(src), vec![40]);
+    });
+}

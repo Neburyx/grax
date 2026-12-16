@@ -164,6 +164,7 @@ fn classify_bind(error: &BindError) -> Option<Span> {
         BindError::UnknownFunction { span, .. } => Some(*span),
         BindError::WildcardOnlyValidForCount { span } => Some(*span),
         BindError::AggregateNotAllowed { span, .. } => Some(*span),
+        BindError::VariableNotAllowed { span, .. } => Some(*span),
         BindError::PatternNotConnected { span } => Some(*span),
         BindError::WithItemNeedsAlias { span } => Some(*span),
         BindError::VariableAlreadyBound { span, .. } => Some(*span),

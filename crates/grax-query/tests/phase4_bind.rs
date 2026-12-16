@@ -641,3 +641,67 @@ fn an_aggregate_in_skip_or_limit_is_rejected() {
         }
     }
 }
+
+#[test]
+fn a_variable_in_skip_or_limit_is_rejected() {
+    // Each statement, with the clause the error must name and the variable it must point at.
+    // `coalesce` would otherwise swallow the variable's NULL and run with the fallback.
+    let cases = [
+        (
+            "MATCH (a:Person) RETURN a LIMIT coalesce(a.age, 1)",
+            "LIMIT",
+            "a",
+        ),
+        (
+            "MATCH (a:Person) RETURN a SKIP coalesce(a.age, 0)",
+            "SKIP",
+            "a",
+        ),
+        ("MATCH (a:Person) RETURN a LIMIT a.age", "LIMIT", "a"),
+        ("MATCH (a:Person) RETURN a SKIP 1 + a.age", "SKIP", "a"),
+        (
+            "MATCH (a:Person) RETURN count(*) AS c LIMIT coalesce(c, 5)",
+            "LIMIT",
+            "c",
+        ),
+        (
+            "MATCH (a:Person) RETURN a.age AS n SKIP coalesce(n, 0)",
+            "SKIP",
+            "n",
+        ),
+        (
+            "MATCH (a:Person) WITH a LIMIT coalesce(a.age, 1) RETURN a",
+            "LIMIT",
+            "a",
+        ),
+        (
+            "MATCH (a:Person) WITH a.age AS n SKIP coalesce(n, 0) RETURN n",
+            "SKIP",
+            "n",
+        ),
+        ("WITH 1 AS k RETURN k LIMIT k", "LIMIT", "k"),
+    ];
+    for (src, expected_place, variable) in cases {
+        match bind(src) {
+            Err(BindError::VariableNotAllowed { name, place, span }) => {
+                assert_eq!(name, variable, "{src}");
+                assert_eq!(place, expected_place, "{src}");
+                assert_eq!(&src[span.start..span.end], variable, "{src}");
+            }
+            other => panic!("{src}: expected VariableNotAllowed, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn literals_parameters_and_expressions_over_them_bind_in_skip_and_limit() {
+    for src in [
+        "MATCH (a:Person) RETURN a SKIP 1 LIMIT 2",
+        "MATCH (a:Person) RETURN a SKIP $s LIMIT $l",
+        "MATCH (a:Person) RETURN a LIMIT 1 + 1",
+        "MATCH (a:Person) RETURN a LIMIT coalesce($l, 10)",
+        "MATCH (a:Person) WITH a SKIP $s + 1 LIMIT coalesce($l, 2) RETURN a",
+    ] {
+        bind(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+}

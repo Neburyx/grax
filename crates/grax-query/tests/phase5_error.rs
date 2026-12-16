@@ -1040,6 +1040,7 @@ mod phase5_error {
         UnknownFunction,
         WildcardOnlyValidForCount,
         AggregateNotAllowed,
+        VariableNotAllowed,
         PatternNotConnected,
         WithItemNeedsAlias,
         VariableAlreadyBound,
@@ -1056,6 +1057,7 @@ mod phase5_error {
                 BindVariantTag::WildcardOnlyValidForCount
             }
             BindError::AggregateNotAllowed { .. } => BindVariantTag::AggregateNotAllowed,
+            BindError::VariableNotAllowed { .. } => BindVariantTag::VariableNotAllowed,
             BindError::PatternNotConnected { .. } => BindVariantTag::PatternNotConnected,
             BindError::WithItemNeedsAlias { .. } => BindVariantTag::WithItemNeedsAlias,
             BindError::VariableAlreadyBound { .. } => BindVariantTag::VariableAlreadyBound,
@@ -1088,6 +1090,9 @@ mod phase5_error {
 
     const BIND_ANA_SPAN: Span = Span::new(881, 889);
 
+    const BIND_VNA_NAME: &str = "SECRET-05e3c-variable-not-allowed-2b3c";
+    const BIND_VNA_SPAN: Span = Span::new(891, 897);
+
     const BIND_STORAGE_BUSY_SECRET: &str = "SECRET-05e3c-storage-busy-7a8b";
 
     const BIND_DELEGATE_BUSY_SECRET: &str = "SECRET-05e3c-delegate-busy-9c1d";
@@ -1117,6 +1122,11 @@ mod phase5_error {
         let aggregate_not_allowed = BindError::AggregateNotAllowed {
             place: "WHERE",
             span: BIND_ANA_SPAN,
+        };
+        let variable_not_allowed = BindError::VariableNotAllowed {
+            name: BIND_VNA_NAME.to_string(),
+            place: "LIMIT",
+            span: BIND_VNA_SPAN,
         };
         let pattern_not_connected = BindError::PatternNotConnected {
             span: BIND_PNC_SPAN,
@@ -1152,7 +1162,7 @@ mod phase5_error {
             other => panic!("expected BindError::Storage(StorageError::Busy), got {other:?}"),
         }
 
-        let cases: [(&str, &BindError, BindVariantTag, ErrorCode, Vec<String>); 10] = [
+        let cases: [(&str, &BindError, BindVariantTag, ErrorCode, Vec<String>); 11] = [
             (
                 "UndefinedVariable",
                 &undefined_variable,
@@ -1180,6 +1190,13 @@ mod phase5_error {
                 BindVariantTag::AggregateNotAllowed,
                 ErrorCode::InvalidQuery,
                 vec![BIND_ANA_SPAN.to_string()],
+            ),
+            (
+                "VariableNotAllowed",
+                &variable_not_allowed,
+                BindVariantTag::VariableNotAllowed,
+                ErrorCode::InvalidQuery,
+                vec![BIND_VNA_NAME.to_string()],
             ),
             (
                 "PatternNotConnected",
@@ -1257,13 +1274,14 @@ mod phase5_error {
             }
         }
 
-        // Requirement 9: the nine direct binder-owned leaf variants report no standard source;
+        // Requirement 9: the ten direct binder-owned leaf variants report no standard source;
         // the Storage wrapper is excluded from this leaf-only assertion (requirement 8).
         for (name, err) in [
             ("UndefinedVariable", &undefined_variable as &BindError),
             ("UnknownFunction", &unknown_function),
             ("WildcardOnlyValidForCount", &wildcard_only),
             ("AggregateNotAllowed", &aggregate_not_allowed),
+            ("VariableNotAllowed", &variable_not_allowed),
             ("PatternNotConnected", &pattern_not_connected),
             ("WithItemNeedsAlias", &with_item_needs_alias),
             ("VariableAlreadyBound", &variable_already_bound),
@@ -1277,11 +1295,11 @@ mod phase5_error {
         }
 
         // Requirement 4: the deliberate distribution -- one UndefinedVariable, one UnknownFunction,
-        // five InvalidQuery, two UnsupportedStatement, and the chosen delegated storage code once.
+        // six InvalidQuery, two UnsupportedStatement, and the chosen delegated storage code once.
         assert_eq!(
             code_counts.len(),
             5,
-            "exactly five distinct code kinds must appear across the ten BindError variants"
+            "exactly five distinct code kinds must appear across the eleven BindError variants"
         );
         assert_eq!(
             code_counts.get(&ErrorCode::UndefinedVariable).copied(),
@@ -1295,9 +1313,9 @@ mod phase5_error {
         );
         assert_eq!(
             code_counts.get(&ErrorCode::InvalidQuery).copied(),
-            Some(5),
-            "WildcardOnlyValidForCount, AggregateNotAllowed, WithItemNeedsAlias, VariableAlreadyBound, \
-         and VarLengthNotAllowedInCreate must all collapse to InvalidQuery"
+            Some(6),
+            "WildcardOnlyValidForCount, AggregateNotAllowed, VariableNotAllowed, WithItemNeedsAlias, \
+         VariableAlreadyBound, and VarLengthNotAllowedInCreate must all collapse to InvalidQuery"
         );
         assert_eq!(
             code_counts.get(&ErrorCode::UnsupportedStatement).copied(),

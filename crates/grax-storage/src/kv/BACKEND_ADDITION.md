@@ -167,7 +167,9 @@ and dependency, can be disproved by finding any of:
 Absent such a finding, a second backend is: implement the same neutral obligations in a new module,
 then add its arm to the `Selected*` aliases, with no edit to
 `db.rs`/`catalog.rs`/`read.rs`/`scheduler.rs`/`prop_index.rs`/`record.rs`/`stats.rs` (the "ordinary"
-modules; see "Operation ownership") beyond that.
+modules; see "Operation ownership") beyond the cfg gating named above and the engine-identity
+bookkeeping a new engine must supply (the engine name recorded in the store and checked when it is
+opened, in `db.rs`, `read.rs`, `tables.rs` and `lib.rs`).
 
 ## Operation ownership
 

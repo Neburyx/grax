@@ -7,10 +7,10 @@ license.workspace = true
 description = "Grax server: WriteGate writer lane + semaphore-bounded spawn_blocking read executor (P0B) + HTTP/gRPC (P5)."
 
 [dependencies]
-grax.workspace = true
+grax = { path = "../grax", default-features = false }
 grax-core.workspace = true
-grax-query.workspace = true
-grax-storage.workspace = true
+grax-query = { path = "../grax-query", default-features = false }
+grax-storage = { path = "../grax-storage", default-features = false }
 grax-wire.workspace = true
 getrandom.workspace = true
 # `rt` for `spawn_blocking` (bridges the sync drive onto a blocking thread) + its blocking pool;
@@ -54,6 +54,11 @@ tokio-stream.workspace = true
 rustix.workspace = true
 
 [features]
+# These edges enable no `grax-storage` default, so these features are how a build of this crate selects a
+# storage backend. Each forwards to `grax-storage` alone.
+default = ["backend-redb"]
+backend-redb = ["grax-storage/backend-redb"]
+backend-rocksdb = ["grax-storage/backend-rocksdb"]
 # Test seam, off in every production build: `ExecutionService::hold_reads_until_dropped` parks reads
 # inside their execution permit so a test can hold a cap's worth of reads at one instant. It is
 # unified on for this crate's own test and bench targets by the self dev-dependency below, so no
@@ -65,7 +70,7 @@ occupier-hold = []
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
-grax-testkit.workspace = true
+grax-testkit = { path = "../grax-testkit", default-features = false }
 # `macros` adds `#[tokio::test]` (current-thread) for the async gate tests.
 tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 # Phase 6 Slice 7, sub-slice 7b, Story 1: the `phase6_gate` acceptance target drives the production
@@ -77,20 +82,17 @@ tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 # is exactly what makes this reverse sibling edge legal. `grax-cli` has no `grax-server` edge, so there
 # is no cycle. `tests/phase6_gate.rs` pins the dev-only placement so a move to `[dependencies]` fails
 # with a direct message instead of a confusing layer violation.
-grax-cli.workspace = true
+grax-cli = { path = "../grax-cli", default-features = false }
 # Slice 16d: the panic-hook subprocess uses a thread-free fmt subscriber writing directly to stderr.
 tracing-subscriber.workspace = true
 # Slice 15c: `BodyExt::frame` pulls the in-process NDJSON response at a controlled one-frame rate.
 http-body-util.workspace = true
-# Phase R Slice 6 sub-slice 6d: unifies the `fault-injection` feature on for this crate's own test
-# targets (`service.rs`'s FI-08 and FI-10 consumers and `phase5_gate.rs`'s FI-09 and FI-11 consumers,
-# all converted onto the neutral `FaultPlan` seam) under a `--workspace` build -- mirrors this same
-# pattern's own precedent in `grax`/`grax-query`'s own Cargo.toml (`grax-traverse`'s `control-test`
-# self-reference, `grax`/`grax-query`'s own `fault-injection` self-reference).
-grax-storage = { workspace = true, features = ["fault-injection"] }
-# Unifies the `occupier-hold` feature on for this crate's own test and bench targets (same
-# self-reference pattern as `grax-traverse`'s `control-test`); a normal build never sees this edge.
-grax-server = { path = ".", features = ["occupier-hold"] }
+# Unifies the `fault-injection` feature on for this crate's own test targets (`service.rs` and
+# `phase5_gate.rs` arm the neutral `FaultPlan` seam on a storage handle), under a `--workspace` build.
+grax-storage = { path = "../grax-storage", default-features = false, features = ["fault-injection"] }
+# Unifies the `occupier-hold` feature on for this crate's own test and bench targets. It takes no
+# default, so this edge never selects a storage backend of its own; a normal build never sees it.
+grax-server = { path = ".", default-features = false, features = ["occupier-hold"] }
 # Test-only (Slice 13b): `tower::ServiceExt::oneshot` drives the `axum::Router` in-process, with no
 # socket bind. Never a production dependency (Slice 13b builds only the `Router`, not a served
 # binary).

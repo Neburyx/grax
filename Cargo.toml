@@ -12,15 +12,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates
-grax = { path = "crates/grax" }
-grax-cli = { path = "crates/grax-cli" }
 grax-core = { path = "crates/grax-core" }
-grax-index = { path = "crates/grax-index" }
-grax-query = { path = "crates/grax-query" }
-grax-server = { path = "crates/grax-server" }
-grax-storage = { path = "crates/grax-storage" }
-grax-testkit = { path = "crates/grax-testkit" }
-grax-traverse = { path = "crates/grax-traverse" }
 grax-wire = { path = "crates/grax-wire" }
 fence-windows = { path = "crates/fence-windows" }
 

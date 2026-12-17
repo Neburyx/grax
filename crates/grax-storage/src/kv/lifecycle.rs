@@ -367,6 +367,10 @@ pub fn selected_database_accepts_existing_target_kind(kind: DatabaseTargetKind) 
 ///
 /// Files report their exact length. Directories sum contained regular files through a bounded,
 /// no-follow traversal; aliases do not contribute their targets' bytes.
+///
+/// A directory may be changing while it is walked, so its figure is an observation, not a snapshot:
+/// an entry that disappears is left out, and one that is replaced is either left out or counted as
+/// it is found. The directory named by `path` must be the same one before and after the walk.
 pub fn database_physical_bytes(path: impl AsRef<Path>) -> Result<u64, StorageError> {
     let target = SelectedDatabaseLifecycle::resolve_target(path.as_ref())?;
     if path_traverses_symlink(target.path())? {
@@ -606,11 +610,10 @@ fn measure_directory_physical_bytes(
     let mut budget = MeasurementBudget { limits, entries: 0 };
     let total =
         measure_open_directory_bytes(&directory, root, 0, &mut budget, before_open, map_file_size)?;
-    let after = fstat(&directory).map_err(|error| StorageError::Io(error.to_string()))?;
-    ensure_unix_directory_unchanged(&observed, &after, root)?;
+    // The contents may have moved on; the path must still name the admitted directory.
     let reopened = open_unix_measurement_path(root, flags)?;
     let current = fstat(&reopened).map_err(|error| StorageError::Io(error.to_string()))?;
-    ensure_unix_directory_unchanged(&observed, &current, root)?;
+    ensure_unix_target_identity(expected_identity, &current, root)?;
     Ok(total)
 }
 
@@ -680,40 +683,50 @@ fn measure_open_directory_bytes(
     map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
 ) -> Result<u64, StorageError> {
     use rustix::fs::{fstat, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    use rustix::io::Errno;
     use std::os::unix::ffi::OsStrExt;
-    let directory_before = fstat(directory).map_err(|error| StorageError::Io(error.to_string()))?;
-    let entries = Dir::read_from(directory).map_err(|error| StorageError::Io(error.to_string()))?;
+    // `NOENT` while listing means this directory was removed after it was opened.
+    let entries = match Dir::read_from(directory) {
+        Ok(entries) => entries,
+        Err(Errno::NOENT) => return Ok(0),
+        Err(error) => return Err(io_error(error)),
+    };
     let mut total = 0u64;
     for entry in entries {
-        let entry = entry.map_err(|error| StorageError::Io(error.to_string()))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(Errno::NOENT) => break,
+            Err(error) => return Err(io_error(error)),
+        };
         let name = entry.file_name();
         if name.to_bytes() == b"." || name.to_bytes() == b".." {
             continue;
         }
         let entry_path = display_path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
         budget.observe_entry(&entry_path)?;
-        let snapshot = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|error| StorageError::Io(error.to_string()))?;
-        let snapshot_kind = FileType::from_raw_mode(snapshot.st_mode);
+        let listed_kind = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(listed) => FileType::from_raw_mode(listed.st_mode),
+            Err(Errno::NOENT) => continue,
+            Err(error) => return Err(io_error(error)),
+        };
         before_open(&entry_path)?;
-        if snapshot_kind.is_symlink() {
-            let after = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|error| StorageError::Io(error.to_string()))?;
-            ensure_unix_stat_unchanged(&snapshot, &after, &entry_path)?;
+        if listed_kind.is_symlink() {
             continue;
         }
-        if !snapshot_kind.is_file() && !snapshot_kind.is_dir() {
-            return Err(StorageError::Io(format!(
-                "unsupported database measurement entry: {}",
-                entry_path.display()
-            )));
+        if !listed_kind.is_file() && !listed_kind.is_dir() {
+            return Err(unsupported_measurement_entry(&entry_path));
         }
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let child = openat(directory, name, flags, Mode::empty())
-            .map_err(|error| StorageError::Io(error.to_string()))?;
-        let opened = fstat(&child).map_err(|error| StorageError::Io(error.to_string()))?;
-        ensure_unix_stat_unchanged(&snapshot, &opened, &entry_path)?;
-        if snapshot_kind.is_dir() {
+        let child = match openat(directory, name, flags, Mode::empty()) {
+            Ok(child) => child,
+            // Removed, or replaced by a link, which `NOFOLLOW` refuses with `LOOP`.
+            Err(Errno::NOENT | Errno::LOOP) => continue,
+            Err(error) => return Err(io_error(error)),
+        };
+        // The name may have been reused since it was looked up: only the descriptor is trusted.
+        let opened = fstat(&child).map_err(io_error)?;
+        let opened_kind = FileType::from_raw_mode(opened.st_mode);
+        if opened_kind.is_dir() {
             let child_depth = budget.descend(depth, &entry_path)?;
             let bytes = measure_open_directory_bytes(
                 &child,
@@ -729,7 +742,7 @@ fn measure_open_directory_bytes(
                     entry_path.display()
                 ))
             })?;
-        } else {
+        } else if opened_kind.is_file() {
             let bytes = u64::try_from(opened.st_size).map_err(|_| {
                 StorageError::Io(format!(
                     "database measurement reported a negative file size: {}",
@@ -737,13 +750,19 @@ fn measure_open_directory_bytes(
                 ))
             })?;
             add_measured_file(&mut total, &entry_path, bytes, map_file_size)?;
-            let after = fstat(&child).map_err(|error| StorageError::Io(error.to_string()))?;
-            ensure_unix_stat_unchanged(&opened, &after, &entry_path)?;
+        } else {
+            return Err(unsupported_measurement_entry(&entry_path));
         }
     }
-    let directory_after = fstat(directory).map_err(|error| StorageError::Io(error.to_string()))?;
-    ensure_unix_directory_unchanged(&directory_before, &directory_after, display_path)?;
     Ok(total)
+}
+
+#[cfg(unix)]
+fn unsupported_measurement_entry(path: &Path) -> StorageError {
+    StorageError::Io(format!(
+        "unsupported database measurement entry: {}",
+        path.display()
+    ))
 }
 
 #[cfg(unix)]
@@ -763,28 +782,6 @@ fn ensure_unix_stat_unchanged(
     {
         return Err(StorageError::Io(format!(
             "database measurement entry changed during traversal: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn ensure_unix_directory_unchanged(
-    before: &rustix::fs::Stat,
-    after: &rustix::fs::Stat,
-    path: &Path,
-) -> Result<(), StorageError> {
-    if before.st_dev != after.st_dev
-        || before.st_ino != after.st_ino
-        || before.st_mode != after.st_mode
-        || before.st_mtime != after.st_mtime
-        || before.st_mtime_nsec != after.st_mtime_nsec
-        || before.st_ctime != after.st_ctime
-        || before.st_ctime_nsec != after.st_ctime_nsec
-    {
-        return Err(StorageError::Io(format!(
-            "database measurement directory changed during traversal: {}",
             path.display()
         )));
     }
@@ -845,6 +842,7 @@ fn measure_directory_physical_bytes(
     before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
     map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
 ) -> Result<u64, StorageError> {
+    use fence_windows::NodeKind;
     let (parent, name) = measurement_parent_and_name(path)?;
     let root = fence_windows::RootHandle::open(parent).map_err(io_error)?;
     let entry = windows_named_entry(root.directory(), name)?;
@@ -852,28 +850,31 @@ fn measure_directory_physical_bytes(
     let child = root.directory().open_child(&entry).map_err(io_error)?;
     let observed = child.metadata();
     let TargetIdentity::Windows(expected_identity) = expected_identity;
-    if observed.identity != expected_identity {
+    if observed.identity != expected_identity || observed.kind != NodeKind::Directory {
         return Err(StorageError::Io(format!(
             "database measurement target identity changed: {}",
             path.display()
         )));
     }
-    ensure_windows_entry_matches(&entry, observed, path)?;
     let directory = child.into_directory().map_err(io_error)?;
+    let entries = directory.entries().map_err(io_error)?;
     let mut budget = MeasurementBudget { limits, entries: 0 };
     let total = measure_windows_directory_bytes(
         &directory,
+        entries,
         path,
         0,
         &mut budget,
         before_open,
         map_file_size,
     )?;
+    // The contents may have moved on; the path must still name the admitted directory.
+    let entry = windows_named_entry(root.directory(), name)?;
     let current = root.directory().open_child(&entry).map_err(io_error)?;
-    ensure_windows_entry_matches(&entry, current.metadata(), path)?;
-    if current.metadata() != observed {
+    let current = current.metadata();
+    if current.identity != expected_identity || current.kind != NodeKind::Directory {
         return Err(StorageError::Io(format!(
-            "database measurement directory changed during traversal: {}",
+            "database measurement target identity changed: {}",
             path.display()
         )));
     }
@@ -883,6 +884,7 @@ fn measure_directory_physical_bytes(
 #[cfg(windows)]
 fn measure_windows_directory_bytes(
     directory: &fence_windows::DirectoryHandle,
+    entries: impl IntoIterator<Item = fence_windows::DirectoryEntry>,
     display_path: &Path,
     depth: usize,
     budget: &mut MeasurementBudget,
@@ -891,36 +893,43 @@ fn measure_windows_directory_bytes(
 ) -> Result<u64, StorageError> {
     use fence_windows::NodeKind;
     let mut total = 0u64;
-    for entry in directory.entries().map_err(io_error)? {
+    for entry in entries {
         let entry_path = display_path.join(&entry.name);
         budget.observe_entry(&entry_path)?;
         before_open(&entry_path)?;
-        let child = directory.open_child(&entry).map_err(io_error)?;
-        let observed = child.metadata();
-        ensure_windows_entry_matches(&entry, observed, &entry_path)?;
-        match observed.kind {
-            NodeKind::ReparsePoint => {
-                if child.refresh_metadata().map_err(io_error)? != observed {
-                    return Err(StorageError::Io(format!(
-                        "database measurement entry changed during traversal: {}",
-                        entry_path.display()
-                    )));
-                }
+        let child = match directory.open_child(&entry) {
+            Ok(child) => child,
+            Err(error) if windows_entry_still_listed(directory, &entry) => {
+                return Err(io_error(error));
             }
+            Err(_) => continue,
+        };
+        // The name may have been reused since it was listed: only the handle is trusted.
+        let observed = child.metadata();
+        match observed.kind {
+            NodeKind::ReparsePoint => {}
             NodeKind::RegularFile => {
                 add_measured_file(&mut total, &entry_path, observed.size, map_file_size)?;
-                if child.refresh_metadata().map_err(io_error)? != observed {
-                    return Err(StorageError::Io(format!(
-                        "database measurement entry changed during traversal: {}",
-                        entry_path.display()
-                    )));
-                }
             }
             NodeKind::Directory => {
                 let child_depth = budget.descend(depth, &entry_path)?;
-                let child_directory = child.into_directory().map_err(io_error)?;
+                let listed = child
+                    .into_directory()
+                    .map_err(io_error)
+                    .and_then(|child_directory| {
+                        let entries = child_directory.entries().map_err(io_error)?;
+                        Ok((child_directory, entries))
+                    });
+                let (child_directory, child_entries) = match listed {
+                    Ok(listed) => listed,
+                    Err(error) if windows_entry_still_listed(directory, &entry) => {
+                        return Err(error);
+                    }
+                    Err(_) => continue,
+                };
                 let bytes = measure_windows_directory_bytes(
                     &child_directory,
+                    child_entries,
                     &entry_path,
                     child_depth,
                     budget,
@@ -933,18 +942,25 @@ fn measure_windows_directory_bytes(
                         entry_path.display()
                     ))
                 })?;
-                let current = directory.open_child(&entry).map_err(io_error)?;
-                ensure_windows_entry_matches(&entry, current.metadata(), &entry_path)?;
-                if current.metadata() != observed {
-                    return Err(StorageError::Io(format!(
-                        "database measurement directory changed during traversal: {}",
-                        entry_path.display()
-                    )));
-                }
             }
         }
     }
     Ok(total)
+}
+
+/// Whether the same file is still listed under the same name. A parent that cannot be listed
+/// counts as yes, so the failure that led here is reported.
+#[cfg(windows)]
+fn windows_entry_still_listed(
+    directory: &fence_windows::DirectoryHandle,
+    entry: &fence_windows::DirectoryEntry,
+) -> bool {
+    match directory.entries() {
+        Ok(entries) => entries
+            .into_iter()
+            .any(|current| current.name == entry.name && current.file_id == entry.file_id),
+        Err(_) => true,
+    }
 }
 
 #[cfg(windows)]
@@ -2205,39 +2221,223 @@ mod tests {
         authority.checked_cleanup().unwrap();
     }
 
-    #[test]
-    fn directory_measurement_rejects_replacement_between_observation_and_open() {
-        let authority = TemporaryCleanupAuthority::new(
-            TemporaryDatabaseTarget::reserve("measurement-race").unwrap(),
-        );
-        let root = authority.path().unwrap();
-        let file = root.join("entry");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(&file, b"old").unwrap();
-        let target = resolve_portable_target(&root).unwrap();
-        let mut replaced = false;
-
-        let error = measure_target_physical_bytes_with(
-            &target,
+    #[cfg(unix)]
+    fn measure_with_hook(
+        target: &DatabaseTarget,
+        before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    ) -> Result<u64, StorageError> {
+        measure_target_physical_bytes_with(
+            target,
             MeasurementLimits {
                 max_depth: 8,
                 max_entries: 8,
             },
-            &mut |path| {
-                if path == file && !replaced {
-                    std::fs::remove_file(path).unwrap();
-                    std::fs::write(path, b"replacement").unwrap();
-                    replaced = true;
-                }
-                Ok(())
-            },
+            before_open,
             &mut |_, bytes| Ok(bytes),
         )
-        .unwrap_err();
-        assert!(matches!(error, StorageError::Io(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_measurement_skips_entries_deleted_during_the_walk() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("measurement-delete").unwrap(),
+        );
+        let root = authority.path().unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("kept"), b"kept").unwrap();
+        let doomed = ["one", "two", "three"].map(|name| root.join(name));
+        for path in &doomed {
+            std::fs::write(path, b"doomed").unwrap();
+        }
+        let target = resolve_portable_target(&root).unwrap();
+
+        // The walker looks each listed name up before it calls the hook, so only one doomed entry
+        // reaches it: that one vanishes before its open, the other two between the listing and
+        // their lookup.
+        let mut visited = 0usize;
+        let bytes = measure_with_hook(&target, &mut |path| {
+            if doomed.iter().any(|entry| entry == path) {
+                visited += 1;
+                for entry in &doomed {
+                    std::fs::remove_file(entry).unwrap();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((visited, bytes), (1, 4));
+
+        // A subdirectory removed before its open, then one removed while its entries are visited.
+        let sub = root.join("sub");
+        for remove_at_child in [false, true] {
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("a"), b"a").unwrap();
+            std::fs::write(sub.join("b"), b"b").unwrap();
+            let mut removed = false;
+            let bytes = measure_with_hook(&target, &mut |path| {
+                let reached = if remove_at_child {
+                    path.parent() == Some(sub.as_path())
+                } else {
+                    path == sub
+                };
+                if reached && !removed {
+                    std::fs::remove_dir_all(&sub).unwrap();
+                    removed = true;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(removed);
+            assert_eq!(bytes, 4);
+        }
 
         std::fs::remove_dir_all(&root).unwrap();
         authority.checked_cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_measurement_reads_replaced_entries_as_they_now_are() {
+        use std::io::Write;
+
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("measurement-replace").unwrap(),
+        );
+        let root = authority.path().unwrap();
+        std::fs::create_dir(&root).unwrap();
+        for name in ["renamed-over", "grown", "becomes-directory"] {
+            std::fs::write(root.join(name), b"old").unwrap();
+        }
+        std::fs::create_dir(root.join("becomes-file")).unwrap();
+        let target = resolve_portable_target(&root).unwrap();
+        let mut visited = 0usize;
+
+        let bytes = measure_with_hook(&target, &mut |path| {
+            if path.parent() != Some(root.as_path()) {
+                return Ok(());
+            }
+            visited += 1;
+            match path.file_name().and_then(std::ffi::OsStr::to_str) {
+                Some("renamed-over") => {
+                    let staged = root.join("staged");
+                    std::fs::write(&staged, b"replacement").unwrap();
+                    std::fs::rename(&staged, path).unwrap();
+                }
+                Some("grown") => std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .unwrap()
+                    .write_all(b"er")
+                    .unwrap(),
+                Some("becomes-directory") => {
+                    std::fs::remove_file(path).unwrap();
+                    std::fs::create_dir(path).unwrap();
+                    std::fs::write(path.join("child"), b"child").unwrap();
+                }
+                Some("becomes-file") => {
+                    std::fs::remove_dir(path).unwrap();
+                    std::fs::write(path, b"file now").unwrap();
+                }
+                other => panic!("unexpected entry {other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visited, 4);
+        assert_eq!(bytes, 11 + 5 + 5 + 8);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_measurement_does_not_follow_a_link_swapped_in_during_the_walk() {
+        use std::os::unix::fs::symlink;
+
+        let outside = temp_path("measurement-swap-outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("big"), [0u8; 100]).unwrap();
+        let root = temp_path("measurement-swap");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("kept"), b"kept").unwrap();
+        std::fs::write(root.join("file"), b"file").unwrap();
+        std::fs::create_dir(root.join("directory")).unwrap();
+        std::fs::write(root.join("directory/inner"), b"inner").unwrap();
+        let target = resolve_portable_target(&root).unwrap();
+        let mut swapped = 0usize;
+
+        let bytes = measure_with_hook(&target, &mut |path| {
+            if path == root.join("file") {
+                std::fs::remove_file(path).unwrap();
+                symlink(outside.join("big"), path).unwrap();
+                swapped += 1;
+            } else if path == root.join("directory") {
+                std::fs::remove_dir_all(path).unwrap();
+                symlink(&outside, path).unwrap();
+                swapped += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((swapped, bytes), (2, 4));
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_measurement_rejects_root_replacement_during_the_walk() {
+        let root = temp_path("measurement-walk-root");
+        let original = temp_path("measurement-walk-root-original");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("value"), b"original").unwrap();
+        let target = resolve_portable_target(&root).unwrap();
+        let mut replaced = false;
+
+        let error = measure_with_hook(&target, &mut |path| {
+            if path == root.join("value") {
+                std::fs::rename(&root, &original).unwrap();
+                std::fs::create_dir(&root).unwrap();
+                replaced = true;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(replaced);
+        assert!(error.to_string().contains("identity changed"));
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(original).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_measurement_treats_a_removed_directory_as_empty() {
+        let root = temp_path("measurement-removed");
+        std::fs::create_dir(&root).unwrap();
+        let (pin, _) = open_directory_pin(&root).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        let mut budget = MeasurementBudget {
+            limits: MeasurementLimits {
+                max_depth: 8,
+                max_entries: 8,
+            },
+            entries: 0,
+        };
+
+        let bytes = measure_open_directory_bytes(
+            &pin.0,
+            &root,
+            0,
+            &mut budget,
+            &mut |_| Ok(()),
+            &mut |_, bytes| Ok(bytes),
+        )
+        .unwrap();
+        assert_eq!(bytes, 0);
     }
 
     #[cfg(unix)]

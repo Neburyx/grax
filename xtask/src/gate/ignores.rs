@@ -115,11 +115,10 @@ const ROCKSDB_WORKSPACE: [&str; 49] = [
     "grax-testkit::reference_errors open_garbage_target_matches_reference",
 ];
 
-const ROCKSDB_BENCH: [&str; 4] = [
+const ROCKSDB_BENCH: [&str; 3] = [
     "graxbench::bin/grax-edge-ceiling tests::work_target_is_destroyed_on_close_and_on_panic",
     "graxbench::phase_r_slice7b_incremental_lifecycle db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end",
     "graxbench::phase_r_slice7b_incremental_lifecycle reset_closed_database_replaces_stale_lineage_and_content",
-    "graxbench::phase_r_slice7c_benchmark_measurements grax_load_preserves_schema_and_publishes_neutral_measurements",
 ];
 
 const ROCKSDB_QUERY: [&str; 3] = [

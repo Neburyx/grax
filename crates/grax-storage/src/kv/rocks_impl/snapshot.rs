@@ -268,6 +268,9 @@ impl<R> SnapshotDiagnostics for RocksSnapshot<R> {
 
 #[cfg(test)]
 mod tests {
+    use grax_core::{NodeId, PropMap, RelTypeId};
+
+    use crate::kv::lifecycle::DatabaseLifecycle;
     use crate::kv::owner::DatabaseOwner;
     use crate::kv::{
         batch::MutationBatch,
@@ -275,6 +278,7 @@ mod tests {
         traversal::{TraversalBound, TraversalBounds},
         write::WriteSession,
     };
+    use crate::{tables, Database, PathLock};
 
     use super::super::{
         definitions::default_family_is_empty,
@@ -283,9 +287,59 @@ mod tests {
             owner_without, raw_rows, reopen, samples, write_all_samples, Owned, ENTRY_COUNT,
             NODE_ID, SESSION_BLIND_PUT, SNAPSHOT_TRAVERSAL, STORED_BYTES,
         },
+        lifecycle::RocksDatabaseLifecycle,
         scratch::ScratchDir,
     };
     use super::*;
+
+    #[test]
+    fn a_cursor_keeps_the_path_lock_after_every_database_handle_and_the_view_drop() {
+        let dir = ScratchDir::new();
+        let database = Database::create(dir.store()).unwrap();
+        let source = database.create_node(vec![], PropMap::new()).unwrap();
+        let target = database.create_node(vec![], PropMap::new()).unwrap();
+        let edge = database
+            .create_edge(source, target, RelTypeId(1), PropMap::new())
+            .unwrap();
+        let clone = database.clone();
+        let mut cursor = {
+            let view = database.snapshot_read().unwrap();
+            view.lease().traverse(CfId::OutAdj, unbounded()).unwrap()
+        };
+        drop(clone);
+        drop(database);
+
+        // The engine handle the cursor also holds would refuse a second open by itself, so the
+        // process's path lock is asked directly.
+        let resolved = RocksDatabaseLifecycle::resolve_target(&dir.store()).unwrap();
+        assert!(matches!(
+            PathLock::acquire(&resolved),
+            Err(StorageError::DatabaseBusy { .. })
+        ));
+
+        let rows = collect_owned(&mut cursor);
+        assert_eq!(rows.len(), 1);
+        let key: &[u8; 20] = rows[0].0.as_slice().try_into().unwrap();
+        assert_eq!(tables::split_out(key), (1, edge.get()));
+        assert_eq!(rows[0].1, target.get().to_be_bytes());
+
+        drop(cursor);
+        drop(PathLock::acquire(&resolved).unwrap());
+    }
+
+    #[test]
+    fn snapshot_hydration_of_a_missing_node_is_none() {
+        let dir = ScratchDir::new();
+        let node = {
+            let database = Database::create(dir.store()).unwrap();
+            database.create_node(vec![], PropMap::new()).unwrap()
+        };
+        let database = Database::open(dir.store()).unwrap();
+        let view = database.snapshot_read().unwrap();
+        let id = database.database_id();
+        assert_eq!(view.node(node, id).unwrap().unwrap().id, node);
+        assert!(view.node(NodeId(999), id).unwrap().is_none());
+    }
 
     fn name(family: CfId) -> &'static str {
         family.descriptor().name

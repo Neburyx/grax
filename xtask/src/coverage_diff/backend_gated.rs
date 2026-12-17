@@ -832,7 +832,8 @@ mod tests {
             // test-only proof takes precedence for them; every other file must be proven gated.
             let support = relative.ends_with("/fixtures.rs")
                 || relative.ends_with("/scratch.rs")
-                || relative.ends_with("/ordering.rs");
+                || relative.ends_with("/ordering.rs")
+                || relative.ends_with("/seam_scans.rs");
             if support {
                 assert!(working_tree_test_only(&root, &relative), "{relative}");
             } else {

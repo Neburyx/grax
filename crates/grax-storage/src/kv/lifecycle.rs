@@ -2129,6 +2129,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn maintenance_truth_table_is_bounded_and_preserves_errors() {
+        let mut first_false_calls = 0;
+        assert_eq!(
+            maintain_to_fixed_point(|| {
+                first_false_calls += 1;
+                Ok(false)
+            })
+            .unwrap(),
+            MaintenanceOutcome::AlreadyAtFixedPoint
+        );
+        assert_eq!(first_false_calls, 1);
+
+        let mut changed_then_fixed = [true, false].into_iter();
+        assert_eq!(
+            maintain_to_fixed_point(|| Ok(changed_then_fixed.next().unwrap())).unwrap(),
+            MaintenanceOutcome::WorkPerformed
+        );
+        assert!(changed_then_fixed.next().is_none());
+
+        let mut bounded_calls = 0;
+        assert_eq!(
+            maintain_to_fixed_point(|| {
+                bounded_calls += 1;
+                Ok(true)
+            })
+            .unwrap(),
+            MaintenanceOutcome::WorkPerformed
+        );
+        assert_eq!(bounded_calls, 8);
+
+        let first_error =
+            maintain_to_fixed_point(|| Err(StorageError::Io("first maintenance error".to_owned())))
+                .unwrap_err();
+        assert!(matches!(
+            first_error,
+            StorageError::Io(message) if message == "first maintenance error"
+        ));
+
+        let mut partial_calls = 0;
+        let partial_error = maintain_to_fixed_point(|| {
+            partial_calls += 1;
+            if partial_calls == 1 {
+                Ok(true)
+            } else {
+                Err(StorageError::Io("partial maintenance error".to_owned()))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(partial_calls, 2);
+        assert!(matches!(
+            partial_error,
+            StorageError::Io(message) if message == "partial maintenance error"
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn widen_identity_sign_extends_like_as_u64() {

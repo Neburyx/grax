@@ -621,6 +621,45 @@ mod tests {
     }
 
     #[test]
+    fn a_short_definition_key_is_rejected_and_rolled_back_rows_are_absent() {
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        let session = owner.begin_write().unwrap();
+        let key = tables::k_index_def(20, 21);
+        let value = tables::k_gen(22, 0);
+        session
+            .blind_put(
+                CfId::IndexByDefinition,
+                LogicalValue::Bytes(&key),
+                LogicalValue::Bytes(&value),
+            )
+            .unwrap();
+        session
+            .blind_put(
+                CfId::IndexNextGeneration,
+                LogicalValue::U32(99),
+                LogicalValue::U32(5),
+            )
+            .unwrap();
+        assert_eq!(
+            bytes_of(&session, CfId::IndexByDefinition, LogicalValue::Bytes(&key)),
+            value
+        );
+        assert!(matches!(
+            session.blind_put(
+                CfId::IndexByDefinition,
+                LogicalValue::Bytes(b"too-short"),
+                LogicalValue::Bytes(&value),
+            ),
+            Err(StorageError::Codec(_))
+        ));
+        session.rollback();
+
+        assert!(raw_rows(&owner.inner, CfId::IndexByDefinition).is_empty());
+        assert!(raw_rows(&owner.inner, CfId::IndexNextGeneration).is_empty());
+    }
+
+    #[test]
     fn rollback_discards_the_sessions_own_writes() {
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);

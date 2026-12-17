@@ -15,6 +15,8 @@ mod owner;
 mod read;
 #[cfg(test)]
 mod scratch;
+#[cfg(test)]
+mod seam_scans;
 mod snapshot;
 mod traversal;
 mod write;
@@ -239,6 +241,34 @@ mod tests {
         assert_eq!(listed.len(), 25);
         assert_eq!(first_missing_family(&listed), None);
         assert!(RocksDatabaseOwner::open(&resolve(&dir.store()), 0).is_ok());
+    }
+
+    #[test]
+    fn an_initialization_session_dropped_without_commit_leaves_no_row() {
+        let dir = ScratchDir::new();
+        let owner = RocksDatabaseOwner::create(&resolve(&dir.store()), 0).unwrap();
+        let session = RocksInitializationSession::begin(&owner).unwrap();
+        for family in CfId::ALL {
+            session.initialize_family(family).unwrap();
+        }
+        session
+            .logical_put(
+                CfId::Meta,
+                LogicalValue::Utf8(tables::M_SCHEMA_VERSION),
+                LogicalValue::Bytes(&u64::from(tables::SCHEMA_VERSION).to_be_bytes()),
+            )
+            .unwrap();
+        drop(session);
+
+        let assert_no_row = |owner: &RocksDatabaseOwner| {
+            for family in CfId::ALL {
+                assert!(raw_rows(&owner.inner, family).is_empty(), "{family:?}");
+            }
+            assert!(default_family_is_empty(&owner.inner).unwrap());
+        };
+        assert_no_row(&owner);
+        drop(owner);
+        assert_no_row(&RocksDatabaseOwner::open(&resolve(&dir.store()), 0).unwrap());
     }
 
     #[test]

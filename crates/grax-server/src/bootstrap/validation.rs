@@ -248,6 +248,33 @@ mod tests {
             File::create(&path).unwrap();
             path
         }
+
+        /// A stand-in for an existing database, in the shape this engine stores one.
+        #[cfg(unix)]
+        fn database(&self, relative: &str) -> PathBuf {
+            #[cfg(feature = "backend-redb")]
+            {
+                self.file(relative)
+            }
+            #[cfg(feature = "backend-rocksdb")]
+            {
+                let path = self.mkdir(relative);
+                set_mode(&path, 0o700);
+                path
+            }
+        }
+
+        /// The shape this engine does not store a database in.
+        fn wrong_kind(&self, relative: &str) -> PathBuf {
+            #[cfg(feature = "backend-redb")]
+            {
+                self.mkdir(relative)
+            }
+            #[cfg(feature = "backend-rocksdb")]
+            {
+                self.file(relative)
+            }
+        }
     }
 
     impl Drop for Fixture {
@@ -269,9 +296,24 @@ mod tests {
         }
     }
 
+    /// Whether this process can really read and write the database at `path`.
     #[cfg(unix)]
     fn can_open_read_write(path: &Path) -> bool {
-        OpenOptions::new().read(true).write(true).open(path).is_ok()
+        #[cfg(feature = "backend-redb")]
+        {
+            OpenOptions::new().read(true).write(true).open(path).is_ok()
+        }
+        #[cfg(feature = "backend-rocksdb")]
+        {
+            fs::read_dir(path).is_ok() && can_create_file(path)
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
     fn guarded(addr: SocketAddr, probes: &Probes) -> Result<(), BootstrapListenerError> {
@@ -537,15 +579,11 @@ mod tests {
         }
     }
 
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "a database is a directory on this engine, so a directory target is not refused as the wrong kind and a regular file target is; this test expects the reverse"
-    )]
     #[test]
     fn s3a_f_final_seam_rejects_every_open_or_create_path_family_before_open() {
         let fixture = Fixture::new("path-errors");
         fixture.file("not-a-directory");
-        fixture.mkdir("wrong-kind.db");
+        fixture.wrong_kind("wrong-kind.db");
         let context = BootstrapResolutionContext::InvocationDirectory(&fixture.root);
 
         for (path, expected) in [
@@ -565,10 +603,15 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            // Modes that leave the owner unable to use the database. A directory also has to be
+            // searchable.
+            #[cfg(feature = "backend-redb")]
+            const UNUSABLE: &[u32] = &[0o400];
+            #[cfg(feature = "backend-rocksdb")]
+            const UNUSABLE: &[u32] = &[0o500, 0o600];
 
             let locked_parent = fixture.mkdir("locked-parent");
-            fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o555)).unwrap();
+            set_mode(&locked_parent, 0o555);
             let parent_case = [BootstrapOverride::new(
                 "database.path",
                 "locked-parent/target.db",
@@ -582,19 +625,26 @@ mod tests {
                 );
             }
 
-            let locked_target = fixture.file("locked-target.db");
-            fs::set_permissions(&locked_target, fs::Permissions::from_mode(0o400)).unwrap();
+            let locked_target = fixture.database("locked-target.db");
             let target_case = [BootstrapOverride::new("database.path", "locked-target.db")];
-            if can_open_read_write(&locked_target) {
-                resolve_and_validate_bootstrap(context, &[], &target_case).unwrap();
-            } else {
-                assert_eq!(
-                    assert_plan_failure(context, &[], &target_case),
-                    BootstrapValidationError::DatabasePath(
-                        DatabasePathError::InvalidExistingTarget
-                    )
-                );
+            for &mode in UNUSABLE {
+                set_mode(&locked_target, mode);
+                if can_open_read_write(&locked_target) {
+                    resolve_and_validate_bootstrap(context, &[], &target_case).unwrap();
+                } else {
+                    assert_eq!(
+                        assert_plan_failure(context, &[], &target_case),
+                        BootstrapValidationError::DatabasePath(
+                            DatabasePathError::InvalidExistingTarget
+                        ),
+                        "mode {mode:o}"
+                    );
+                }
             }
+            // With its access back the same target is accepted, so the refusal was not about its
+            // shape.
+            set_mode(&locked_target, 0o700);
+            resolve_and_validate_bootstrap(context, &[], &target_case).unwrap();
         }
     }
 

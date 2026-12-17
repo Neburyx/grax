@@ -1508,6 +1508,7 @@ fn a_silent_thread_exit_before_readiness_fails_closed() {
 struct LineageFixture {
     lineage: grax_core::DatabaseId,
     seed: LineageDatabasePath,
+    /// Every other database the fixture owns.
     copies: Vec<LineageDatabasePath>,
     /// Ids the seed minted, recorded so tests assert against exactly what was written rather than
     /// re-deriving them through a catalog lookup.
@@ -1578,7 +1579,7 @@ impl<H> std::ops::Deref for TemporaryDatabase<H> {
 }
 
 /// What [`LineageFixture::seed`] wrote, by id.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct SeededIds {
     first_node: grax_core::NodeId,
     second_node: grax_core::NodeId,
@@ -1587,85 +1588,91 @@ struct SeededIds {
     profile_key: grax_core::PropKeyId,
 }
 
-impl LineageFixture {
-    /// Seed one database and close it, in the order AC7b-8 requires:
-    /// commit -> quiesce -> join -> assert `Stopped` -> drop handles -> prove closed.
-    fn seed(tag: &str) -> LineageFixture {
-        let (seed, lineage, seeded) = {
-            let seed = LineageDatabasePath::reserve(tag);
-            let db = seed.create().expect("create the lineage seed database");
+/// Create a database at `target`, write the seed content and close it, in the order AC7b-8
+/// requires: commit -> quiesce -> join -> assert `Stopped` -> drop handles -> prove closed.
+/// Returns the database's id and the ids it minted.
+fn seed_database(target: &LineageDatabasePath) -> (grax_core::DatabaseId, SeededIds) {
+    let db = target.create().expect("create the lineage database");
 
-            // (1) Deterministic content in ONE committed write transaction: a node-edge-node shape
-            // plus nested persisted `Value` content, both of which Stories 8/9 will need. No clock, no
-            // randomness, no iteration-order dependence.
-            let ids = {
-                let w = db.storage().begin_write().expect("begin the seed write");
-                let person = w.intern_label("Person").expect("intern label");
-                let name = w.intern_propkey("name").expect("intern name");
-                let profile = w.intern_propkey("profile").expect("intern profile");
-                let knows = w.intern_reltype("KNOWS").expect("intern reltype");
+    // (1) Deterministic content in ONE committed write transaction: a node-edge-node shape
+    // plus nested persisted `Value` content, both of which Stories 8/9 will need. No clock, no
+    // randomness, no iteration-order dependence.
+    let ids = {
+        let w = db.storage().begin_write().expect("begin the seed write");
+        let person = w.intern_label("Person").expect("intern label");
+        let name = w.intern_propkey("name").expect("intern name");
+        let profile = w.intern_propkey("profile").expect("intern profile");
+        let knows = w.intern_reltype("KNOWS").expect("intern reltype");
 
-                let mut nested = std::collections::BTreeMap::new();
-                nested.insert(
-                    "city".to_string(),
-                    grax_core::Value::Str("London".to_string()),
-                );
-                nested.insert("rank".to_string(), grax_core::Value::Int(1));
-
-                let mut ada_props = grax_core::PropMap::new();
-                ada_props.insert(name, grax_core::Value::Str("Ada".to_string()));
-                ada_props.insert(
-                    profile,
-                    // A list containing a map: nested `Value` content, persisted.
-                    grax_core::Value::List(vec![grax_core::Value::Map(nested)]),
-                );
-
-                let mut grace_props = grax_core::PropMap::new();
-                grace_props.insert(name, grax_core::Value::Str("Grace".to_string()));
-
-                let ada = w
-                    .create_node(vec![person], ada_props)
-                    .expect("create the first node");
-                let grace = w
-                    .create_node(vec![person], grace_props)
-                    .expect("create the second node");
-                let edge = w
-                    .create_edge(ada, grace, knows, grax_core::PropMap::new())
-                    .expect("create the connecting edge");
-                w.commit().expect("commit the seed");
-                SeededIds {
-                    first_node: ada,
-                    second_node: grace,
-                    edge,
-                    knows,
-                    profile_key: profile,
-                }
-            };
-
-            // (2) Record the lineage while the handle is still open.
-            let lineage = db.database_id();
-
-            // (3) Quiesce, and *observe* it: `SchedulerState` distinguishes Stopped from Panicked, so
-            // this is a real witness rather than an assumption.
-            db.begin_shutdown();
-            db.join().expect("the index scheduler must join cleanly");
-            assert_eq!(
-                db.scheduler_state(),
-                grax_storage::SchedulerState::Stopped,
-                "the scheduler must be quiescent before the seed is copied"
-            );
-
-            // (4) Drop every handle, releasing redb's exclusive lock.
-            drop(db);
-            (seed, lineage, ids)
-        };
-
-        // (5) Prove the file is genuinely closed BEFORE any copy is taken. A leaked handle surfaces
-        // here as an explicit failure rather than as a subtly bad copy later.
-        drop(
-            seed.open()
-                .expect("the seed must be fully closed before it is copied (exclusive reopen)"),
+        let mut nested = std::collections::BTreeMap::new();
+        nested.insert(
+            "city".to_string(),
+            grax_core::Value::Str("London".to_string()),
         );
+        nested.insert("rank".to_string(), grax_core::Value::Int(1));
+
+        let mut ada_props = grax_core::PropMap::new();
+        ada_props.insert(name, grax_core::Value::Str("Ada".to_string()));
+        ada_props.insert(
+            profile,
+            // A list containing a map: nested `Value` content, persisted.
+            grax_core::Value::List(vec![grax_core::Value::Map(nested)]),
+        );
+
+        let mut grace_props = grax_core::PropMap::new();
+        grace_props.insert(name, grax_core::Value::Str("Grace".to_string()));
+
+        let ada = w
+            .create_node(vec![person], ada_props)
+            .expect("create the first node");
+        let grace = w
+            .create_node(vec![person], grace_props)
+            .expect("create the second node");
+        let edge = w
+            .create_edge(ada, grace, knows, grax_core::PropMap::new())
+            .expect("create the connecting edge");
+        w.commit().expect("commit the seed");
+        SeededIds {
+            first_node: ada,
+            second_node: grace,
+            edge,
+            knows,
+            profile_key: profile,
+        }
+    };
+
+    // (2) Record the lineage while the handle is still open.
+    let lineage = db.database_id();
+
+    // (3) Quiesce, and *observe* it: `SchedulerState` distinguishes Stopped from Panicked, so
+    // this is a real witness rather than an assumption.
+    db.begin_shutdown();
+    db.join().expect("the index scheduler must join cleanly");
+    assert_eq!(
+        db.scheduler_state(),
+        grax_storage::SchedulerState::Stopped,
+        "the scheduler must be quiescent before the seed is copied"
+    );
+
+    // (4) Drop every handle, releasing the exclusive lock.
+    drop(db);
+
+    // (5) Prove the database is genuinely closed before anything copies or reopens it. A leaked
+    // handle surfaces here as an explicit failure rather than as a subtly bad copy later.
+    drop(
+        target
+            .open()
+            .expect("a seeded database must be fully closed (exclusive reopen)"),
+    );
+
+    (lineage, ids)
+}
+
+impl LineageFixture {
+    /// Seed one database and close it.
+    fn seed(tag: &str) -> LineageFixture {
+        let seed = LineageDatabasePath::reserve(tag);
+        let (lineage, seeded) = seed_database(&seed);
 
         LineageFixture {
             lineage,
@@ -1673,6 +1680,21 @@ impl LineageFixture {
             copies: Vec::new(),
             seeded,
         }
+    }
+
+    /// Build a second database from the seed's writes, for an engine that cannot copy one. The
+    /// fixture owns it like a copy, but it has a database id of its own.
+    #[cfg(feature = "backend-rocksdb")]
+    fn replay_into(&mut self, tag: &str) -> std::path::PathBuf {
+        let target = LineageDatabasePath::reserve(tag);
+        let (_, seeded) = seed_database(&target);
+        assert_eq!(
+            seeded, self.seeded,
+            "the replayed writes must mint the ids the seed did, or the two cannot be compared"
+        );
+        let path = target.path.clone();
+        self.copies.push(target);
+        path
     }
 
     /// Copy the closed seed to a fresh isolated path and **verify the copy's lineage before execution
@@ -1916,10 +1938,6 @@ fn copies_are_independent_so_one_runs_writes_do_not_become_anothers_starting_sta
 
 /// Lineage cleanup must refuse a live owner rather than reproducing Unix's unlink-while-open
 /// behavior. Once the owner closes, the same selected destruction succeeds.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
-)]
 #[test]
 fn lineage_cleanup_preserves_a_live_database_for_closed_retry() {
     let guard = LineageDatabasePath::reserve("lineage-live-cleanup");
@@ -1928,8 +1946,13 @@ fn lineage_cleanup_preserves_a_live_database_for_closed_retry() {
     let db = guard.create().expect("create the live lineage database");
 
     drop(guard);
+    // A directory database is present while its `CURRENT` file is.
+    #[cfg(feature = "backend-redb")]
+    let marker = path.clone();
+    #[cfg(feature = "backend-rocksdb")]
+    let marker = path.join("CURRENT");
     assert!(
-        path.is_file(),
+        marker.is_file(),
         "a live lineage database must not be unlinked"
     );
 
@@ -2055,6 +2078,249 @@ impl CanonicalProjection {
             row_count: rows.len(),
         }
     }
+}
+
+/// The two databases a format pair runs over, one per leg: two copies of the seed where a database
+/// can be copied, otherwise the seed and a second database built by the same writes.
+fn pair_databases(
+    fixture: &mut LineageFixture,
+    tag: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    #[cfg(feature = "backend-redb")]
+    {
+        (
+            fixture.copy_to(&format!("{tag}-embedded")),
+            fixture.copy_to(&format!("{tag}-remote")),
+        )
+    }
+    #[cfg(feature = "backend-rocksdb")]
+    {
+        (
+            fixture.seed.path.clone(),
+            fixture.replay_into(&format!("{tag}-remote")),
+        )
+    }
+}
+
+fn database_id_of(fixture: &LineageFixture, path: &std::path::Path) -> grax_core::DatabaseId {
+    let db = fixture.open(path).expect("open a pair database");
+    db.database_id()
+}
+
+/// The parity comparison for two legs whose databases may have different ids.
+///
+/// Each leg is first held to its own database: every `db` member, however deeply nested, must be
+/// that database's id before it is replaced by one fixed value. Checking and replacing are one
+/// traversal, so a cell naming any other database fails instead of being rewritten into a match.
+fn assert_pair_parity(
+    embedded: &[CanonicalProjection],
+    embedded_db: grax_core::DatabaseId,
+    remote: &[CanonicalProjection],
+    remote_db: grax_core::DatabaseId,
+) {
+    // Copies of one database agree as they are.
+    #[cfg(feature = "backend-redb")]
+    assert_eq!(
+        embedded, remote,
+        "the embedded and remote legs must agree on every canonical projection, in order"
+    );
+
+    let embedded_erased = erase_database_id(embedded, embedded_db, "embedded");
+    let remote_erased = erase_database_id(remote, remote_db, "remote");
+
+    // Two separately created databases must be told apart on the mixed node and edge list of the
+    // tenth statement, or identity is not taking part in the comparison.
+    #[cfg(feature = "backend-rocksdb")]
+    assert_ne!(
+        embedded.get(9),
+        remote.get(9),
+        "the legs' databases differ, so their entity cells must differ before the ids are erased"
+    );
+
+    assert_eq!(
+        embedded_erased, remote_erased,
+        "the embedded and remote legs must agree on every canonical projection, in order, apart \
+         from the database id"
+    );
+}
+
+/// `projections` with every `db` member replaced, after asserting that each one equals `own`.
+fn erase_database_id(
+    projections: &[CanonicalProjection],
+    own: grax_core::DatabaseId,
+    leg: &str,
+) -> Vec<CanonicalProjection> {
+    let mut checked = 0;
+    let erased = projections
+        .iter()
+        .map(|projection| CanonicalProjection {
+            columns: projection.columns.clone(),
+            rows: projection
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| erase_cell(cell, own, leg, &mut checked))
+                        .collect()
+                })
+                .collect(),
+            row_count: projection.row_count,
+        })
+        .collect();
+    assert!(
+        checked > 0,
+        "the {leg} leg returned no cell naming a database, so nothing was checked"
+    );
+    erased
+}
+
+// No wildcard arm and no `..`: a new cell kind or member must be looked at here before it compiles.
+fn erase_cell(
+    cell: &grax_wire::WireCell,
+    own: grax_core::DatabaseId,
+    leg: &str,
+    checked: &mut usize,
+) -> grax_wire::WireCell {
+    use grax_wire::{WireCell, WireEdge, WireNode, WirePath};
+
+    let erase = |db: grax_core::DatabaseId, checked: &mut usize| {
+        assert_eq!(
+            db, own,
+            "the {leg} leg returned a cell naming a database other than its own"
+        );
+        *checked += 1;
+        grax_core::DatabaseId(0)
+    };
+    match cell {
+        WireCell::Null
+        | WireCell::Bool(_)
+        | WireCell::Int(_)
+        | WireCell::Float(_)
+        | WireCell::Str(_)
+        | WireCell::Bytes(_) => cell.clone(),
+        WireCell::List(items) => WireCell::List(
+            items
+                .iter()
+                .map(|item| erase_cell(item, own, leg, checked))
+                .collect(),
+        ),
+        WireCell::Map(map) => WireCell::Map(erase_map(map, own, leg, checked)),
+        WireCell::Node(WireNode {
+            db,
+            id,
+            labels,
+            props,
+        }) => WireCell::Node(WireNode {
+            db: erase(*db, checked),
+            id: *id,
+            labels: labels.clone(),
+            props: erase_map(props, own, leg, checked),
+        }),
+        WireCell::Edge(WireEdge {
+            db,
+            id,
+            ty,
+            src,
+            dst,
+            props,
+        }) => WireCell::Edge(WireEdge {
+            db: erase(*db, checked),
+            id: *id,
+            ty: ty.clone(),
+            src: *src,
+            dst: *dst,
+            props: erase_map(props, own, leg, checked),
+        }),
+        WireCell::Path(WirePath { db, nodes, edges }) => WireCell::Path(WirePath {
+            db: erase(*db, checked),
+            nodes: nodes.clone(),
+            edges: edges.clone(),
+        }),
+    }
+}
+
+fn erase_map(
+    map: &std::collections::BTreeMap<String, grax_wire::WireCell>,
+    own: grax_core::DatabaseId,
+    leg: &str,
+    checked: &mut usize,
+) -> std::collections::BTreeMap<String, grax_wire::WireCell> {
+    map.iter()
+        .map(|(key, value)| (key.clone(), erase_cell(value, own, leg, checked)))
+        .collect()
+}
+
+/// The comparison above is only as good as its refusals, so each place a database id can sit is
+/// shown to be checked.
+#[test]
+fn the_pair_comparison_refuses_a_cell_naming_another_database() {
+    use grax_wire::{WireCell, WireEdge, WireNode, WirePath};
+
+    let own = grax_core::DatabaseId(1);
+    let node = |db, props| {
+        WireCell::Node(WireNode {
+            db,
+            id: grax_core::NodeId(1),
+            labels: Vec::new(),
+            props,
+        })
+    };
+    let edge = |db, props| {
+        WireCell::Edge(WireEdge {
+            db,
+            id: grax_core::EdgeId(1),
+            ty: "KNOWS".to_string(),
+            src: grax_core::NodeId(1),
+            dst: grax_core::NodeId(2),
+            props,
+        })
+    };
+    let path = |db| {
+        WireCell::Path(WirePath {
+            db,
+            nodes: vec![grax_core::NodeId(1)],
+            edges: Vec::new(),
+        })
+    };
+    let map = |cell| std::collections::BTreeMap::from([("k".to_string(), cell)]);
+    // Every place an entity can sit, around the one entity carrying `db`.
+    let shapes = |db| {
+        [
+            node(db, Default::default()),
+            edge(db, Default::default()),
+            path(db),
+            WireCell::List(vec![node(db, Default::default())]),
+            WireCell::Map(map(edge(db, Default::default()))),
+            node(own, map(path(db))),
+            edge(own, map(node(db, Default::default()))),
+            WireCell::List(vec![WireCell::Map(map(WireCell::List(vec![path(db)])))]),
+        ]
+    };
+    let erase = |cell: WireCell| {
+        let projection = CanonicalProjection::from_rows(&["c".to_string()], &[vec![cell]]);
+        erase_database_id(std::slice::from_ref(&projection), own, "probe")
+    };
+
+    for (index, cell) in shapes(own).into_iter().enumerate() {
+        assert_eq!(
+            erase(cell),
+            erase(shapes(own)[index].clone()),
+            "shape {index} with its own id must be accepted"
+        );
+    }
+    for (index, cell) in shapes(grax_core::DatabaseId(2)).into_iter().enumerate() {
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| erase(cell)));
+        assert!(
+            refused.is_err(),
+            "shape {index} with a foreign id was accepted"
+        );
+    }
+    let nothing_to_check =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| erase(WireCell::Int(1))));
+    assert!(
+        nothing_to_check.is_err(),
+        "a leg with no entity cell was accepted"
+    );
 }
 
 /// An [`grax_cli::ObservationSink`] that records one [`CanonicalProjection`] per observation.
@@ -2454,7 +2720,7 @@ fn leg_script_bytes(script: &str) -> Vec<u8> {
     format!("{script}\n:quit\n").into_bytes()
 }
 
-/// The embedded half of a same-lineage pair: the production piped entry against a local copy.
+/// The embedded half of a pair: the production piped entry against a local database.
 ///
 /// The target comes from the **real** `grax_cli::parse_args` on an `open <path>` argv, mirroring
 /// [`connect_leg`]'s use of the parser for `connect <url>`, so neither leg hand-constructs a
@@ -2480,14 +2746,10 @@ fn embedded_leg(db_path: &std::path::Path, script: &str, test: &str) -> LegOutco
 /// Deliberately **not** a fourth backend x format parity execution -- there is no embedded comparison
 /// here, which the division explicitly requires this test not have. The query is trivial on purpose;
 /// the matrix is Story 8's.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
 #[test]
 fn the_connect_leg_crosses_the_real_http_stack() {
-    let mut fixture = LineageFixture::seed("connect-leg");
-    let remote = fixture.copy_to("connect-leg-remote");
+    let fixture = LineageFixture::seed("connect-leg");
+    let remote = fixture.seed.path.clone();
 
     let outcome = connect_leg(&fixture, &remote, "RETURN 1;", "connect-leg");
 
@@ -2536,14 +2798,10 @@ fn the_connect_leg_crosses_the_real_http_stack() {
 /// could produce a different outcome via this harness regardless. The missing-parameter case still fully exercises both new call sites through the
 /// real dispatch path, surfacing the already-correct, pre-existing `ExecError::UnknownParameter`
 /// twice -- proving no new-caps-related regression at either site.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
 #[test]
 fn a_remote_unwind_statement_is_handled_without_panicking_through_the_real_dispatch_path() {
-    let mut fixture = LineageFixture::seed("unwind-default-caps");
-    let remote = fixture.copy_to("unwind-default-caps-remote");
+    let fixture = LineageFixture::seed("unwind-default-caps");
+    let remote = fixture.seed.path.clone();
 
     // Two statements, one script: the `PROFILE`-wrapped read exercises `read_executor.rs`'s new
     // dispatch call site (`service.rs`'s own `(StatementClass::Read, true)` routing); the
@@ -2678,8 +2936,10 @@ const PAIR_CONTROL_PREFIX_TIMING_ON: &str = ":format table\n:timing on\n";
 /// short enough to verify by inspection that it renders no `Elapsed` of its own.
 const TIMING_PROBE_BODY: &str = "RETURN 1 AS value;";
 
-/// The pair runs over two **independent files of one lineage** — not two unrelated databases, which
-/// ADR-043/045 would give distinct UUIDs and which would make entity-bearing cells falsely unequal.
+/// Where a database can be copied, the pair runs over two **independent files of one lineage** — not
+/// two unrelated databases, which ADR-043/045 would give distinct UUIDs and which would make
+/// entity-bearing cells falsely unequal. Where it cannot, [`assert_pair_parity`] accounts for the
+/// two ids instead.
 #[cfg_attr(
     feature = "backend-rocksdb",
     ignore = "copying a directory database is not implemented on this engine, and this test copies one"
@@ -2713,15 +2973,11 @@ fn the_pair_uses_two_independent_copies_of_one_lineage() {
 /// output is therefore checked first, to establish that the two runs genuinely differ in timing
 /// behavior, and only then that the projections agree regardless. `grax-cli`'s own tests use this same
 /// `Elapsed` marker (`embedded_backend.rs:383,403`).
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
 #[test]
 fn timing_selection_does_not_reach_the_canonical_projection() {
-    let mut fixture = LineageFixture::seed("pair-timing");
-    let off_path = fixture.copy_to("pair-timing-off");
-    let on_path = fixture.copy_to("pair-timing-on");
+    let fixture = LineageFixture::seed("pair-timing");
+    // The probe only reads, so both runs can use the one database.
+    let path = fixture.seed.path.clone();
 
     // Both scripts share one fixed body and differ ONLY in the leading control block, so the two runs
     // are identical apart from the property under test. Independent of `PAIR_SCRIPT` — see
@@ -2733,8 +2989,8 @@ fn timing_selection_does_not_reach_the_canonical_projection() {
         "the probe body must not render an `Elapsed` of its own, or the witness below is unsound"
     );
 
-    let off = embedded_leg(&off_path, &timing_off_script, "pair-timing-off");
-    let on = embedded_leg(&on_path, &timing_on_script, "pair-timing-on");
+    let off = embedded_leg(&path, &timing_off_script, "pair-timing-off");
+    let on = embedded_leg(&path, &timing_on_script, "pair-timing-on");
 
     assert_eq!(
         off.exit,
@@ -2785,16 +3041,12 @@ fn timing_selection_does_not_reach_the_canonical_projection() {
 /// the actual `WireCell` shape each statement's own family requires, matched against
 /// `fixture.seeded` ids from the real seed rather than hand-picked values, so a family silently
 /// degrading (e.g. `collect(n)` returning zero entities) fails here.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
 #[test]
 fn the_matrix_covers_every_declared_result_family() {
     use grax_wire::WireCell::{Float, Int, List, Map, Node, Null, Str};
 
-    let mut fixture = LineageFixture::seed("matrix-coverage");
-    let embedded_path = fixture.copy_to("matrix-coverage-embedded");
+    let fixture = LineageFixture::seed("matrix-coverage");
+    let embedded_path = fixture.seed.path.clone();
     let seeded = fixture.seeded;
 
     let embedded = embedded_leg(&embedded_path, PAIR_SCRIPT, "matrix-coverage");
@@ -3219,7 +3471,7 @@ fn entity_identity_participates_in_the_relation() {
     );
 }
 
-/// The same claim, end to end through the real stack: a remote leg served from a copy of a DIFFERENT
+/// The same claim, end to end through the real stack: a remote leg served from a DIFFERENT
 /// seed breaks the same-lineage pair's own parity comparison, specifically on the entity-bearing
 /// projections -- not merely "somewhere in the vector".
 ///
@@ -3236,16 +3488,12 @@ fn entity_identity_participates_in_the_relation() {
 /// wrapping entities) correctly propagates that identity check, since it is a bare `Node`, not a list
 /// cell. That is what isolating statement 10 -- the mixed node+edge LIST -- actually closes, and is
 /// the real reason the whole-vector comparison alone is insufficient here.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
 #[test]
 fn a_different_lineage_breaks_entity_parity() {
-    let mut fixture = LineageFixture::seed("matrix-lineage-a");
-    let mut other = LineageFixture::seed("matrix-lineage-b");
-    let embedded_path = fixture.copy_to("matrix-lineage-a-embedded");
-    let remote_path = other.copy_to("matrix-lineage-b-remote");
+    let fixture = LineageFixture::seed("matrix-lineage-a");
+    let other = LineageFixture::seed("matrix-lineage-b");
+    let embedded_path = fixture.seed.path.clone();
+    let remote_path = other.seed.path.clone();
 
     let embedded = embedded_leg(&embedded_path, PAIR_SCRIPT, "matrix-lineage-embedded");
     let remote = connect_leg(&other, &remote_path, PAIR_SCRIPT, "matrix-lineage-remote");
@@ -3308,15 +3556,12 @@ fn a_different_lineage_breaks_entity_parity() {
 /// `generated_outcome_oracle_matches_direct_normalization`, which is the landed oracle that calls
 /// `consume_json_response` itself (Phase 5 Slice 21b); `generated_cell_oracle_matches_canonical_resolution`
 /// is retracted as a citation for this test.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
 #[test]
 fn residue_and_recomposition() {
-    let mut fixture = LineageFixture::seed("residue");
-    let copy_path = fixture.copy_to("residue-copy");
-    let db = fixture.open(&copy_path).expect("open the residue copy");
+    let fixture = LineageFixture::seed("residue");
+    let db = fixture
+        .open(&fixture.seed.path)
+        .expect("open the closed seed");
     let seeded = fixture.seeded;
 
     let ada = db
@@ -3540,7 +3785,7 @@ mod phase6_gate {
     use super::*;
 
     /// AC7b-1: the table-format pair through the production in-process CLI entry, `open` against one
-    /// copy and `connect` against another, over independent copies of a single database lineage.
+    /// database and `connect` against another holding the same content (see [`pair_databases`]).
     ///
     /// **No parity assertion reads `LegOutcome::out`/`err`** — table text is explicitly outside parity,
     /// since the spec accepts embedded/remote divergence in property ordering and path rendering. `err` is
@@ -3554,26 +3799,21 @@ mod phase6_gate {
     /// **No process-level claim is made**, as AC7b-1 requires: no argv is executed, no subprocess spawned,
     /// and the exit codes below are a fail-fast guard so that a leg which errored cannot be silently
     /// compared as two empty projection lists. They are not an assertion about process behavior.
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-    )]
     #[test]
     fn embedded_remote_parity() {
         let mut fixture = LineageFixture::seed("pair");
-        let embedded_path = fixture.copy_to("pair-embedded");
-        let remote_path = fixture.copy_to("pair-remote");
+        let (embedded_path, remote_path) = pair_databases(&mut fixture, "pair");
+        let embedded_db = database_id_of(&fixture, &embedded_path);
+        let remote_db = database_id_of(&fixture, &remote_path);
 
         // Checked before either leg runs: a lineage regression must fail HERE, with a message naming the
         // cause, rather than surfacing downstream as an inscrutable parity mismatch.
-        for (path, which) in [(&embedded_path, "embedded"), (&remote_path, "remote")] {
-            let db = fixture.open(path).expect("open a pair copy");
+        #[cfg(feature = "backend-redb")]
+        for (id, which) in [(embedded_db, "embedded"), (remote_db, "remote")] {
             assert_eq!(
-                db.database_id(),
-                fixture.lineage,
+                id, fixture.lineage,
                 "the {which} copy must be an independent copy of the SEED's lineage"
             );
-            drop(db);
         }
 
         let embedded = embedded_leg(&embedded_path, PAIR_SCRIPT, "pair-embedded");
@@ -3631,9 +3871,11 @@ mod phase6_gate {
         );
 
         // The acceptance row itself: EVERY observation, in order, not just the first.
-        assert_eq!(
-            embedded.projections, remote.projections,
-            "the embedded and remote legs must agree on every canonical projection, in order"
+        assert_pair_parity(
+            &embedded.projections,
+            embedded_db,
+            &remote.projections,
+            remote_db,
         );
     }
 
@@ -3650,10 +3892,6 @@ mod phase6_gate {
     /// `a_mutation_cancelled_after_the_marker_is_outcome_unknown_with_exactly_one_dispatch` -- already
     /// exercised by every full-gate run; it is cited here, not re-implemented, per the standing rule that
     /// this sub-slice makes no `grax-cli` production or test change.
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-    )]
     #[test]
     fn embedded_remote_ndjson_parity() {
         // Built from the SAME `pair_statements_body!()` macro as `PAIR_SCRIPT`, differing only in the
@@ -3665,8 +3903,9 @@ mod phase6_gate {
             concat!(":format ndjson\n:timing off\n", pair_statements_body!());
 
         let mut fixture = LineageFixture::seed("ndjson-pair");
-        let embedded_path = fixture.copy_to("ndjson-pair-embedded");
-        let remote_path = fixture.copy_to("ndjson-pair-remote");
+        let (embedded_path, remote_path) = pair_databases(&mut fixture, "ndjson-pair");
+        let embedded_db = database_id_of(&fixture, &embedded_path);
+        let remote_db = database_id_of(&fixture, &remote_path);
 
         let embedded = embedded_leg(&embedded_path, NDJSON_SCRIPT, "ndjson-pair-embedded");
         let remote = connect_leg(&fixture, &remote_path, NDJSON_SCRIPT, "ndjson-pair-remote");
@@ -3738,9 +3977,11 @@ mod phase6_gate {
             "the embedded leg's first NDJSON block must decode the real engine's answer"
         );
 
-        assert_eq!(
-            embedded_projections, remote_projections,
-            "the embedded and remote legs must agree on every NDJSON-decoded projection, in order"
+        assert_pair_parity(
+            &embedded_projections,
+            embedded_db,
+            &remote_projections,
+            remote_db,
         );
     }
 
@@ -3750,10 +3991,6 @@ mod phase6_gate {
     /// Comparison is **logical, never framing bytes**: each leg's raw JSON text is folded through the
     /// real consumer into a `CanonicalProjection` (Story 5's relation, reused exactly as the table and
     /// NDJSON pairs reuse it) -- not the JSON text itself.
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-    )]
     #[test]
     fn embedded_remote_json_parity() {
         // Built from the SAME `pair_statements_body!()` macro as `PAIR_SCRIPT`/`NDJSON_SCRIPT`, differing
@@ -3763,8 +4000,9 @@ mod phase6_gate {
         const JSON_SCRIPT: &str = concat!(":format json\n:timing off\n", pair_statements_body!());
 
         let mut fixture = LineageFixture::seed("json-pair");
-        let embedded_path = fixture.copy_to("json-pair-embedded");
-        let remote_path = fixture.copy_to("json-pair-remote");
+        let (embedded_path, remote_path) = pair_databases(&mut fixture, "json-pair");
+        let embedded_db = database_id_of(&fixture, &embedded_path);
+        let remote_db = database_id_of(&fixture, &remote_path);
 
         let embedded = embedded_leg(&embedded_path, JSON_SCRIPT, "json-pair-embedded");
         let remote = connect_leg(&fixture, &remote_path, JSON_SCRIPT, "json-pair-remote");
@@ -3831,9 +4069,11 @@ mod phase6_gate {
             "the embedded leg's first JSON block must decode the real engine's answer"
         );
 
-        assert_eq!(
-            embedded_projections, remote_projections,
-            "the embedded and remote legs must agree on every JSON-decoded projection, in order"
+        assert_pair_parity(
+            &embedded_projections,
+            embedded_db,
+            &remote_projections,
+            remote_db,
         );
     }
 }

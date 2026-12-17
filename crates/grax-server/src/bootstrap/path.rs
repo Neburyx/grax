@@ -211,22 +211,23 @@ fn require_parent_access(path: &Path, creation: bool) -> Result<(), DatabasePath
     }
 }
 
-fn target_is_read_write_accessible(target: &Path, _metadata: &fs::Metadata) -> bool {
+fn target_is_read_write_accessible(target: &Path, metadata: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use rustix::fs::{accessat, Access, AtFlags, CWD};
 
-        accessat(
-            CWD,
-            target,
-            Access::READ_OK | Access::WRITE_OK,
-            AtFlags::EACCESS,
-        )
-        .is_ok()
+        let mut access = Access::READ_OK | Access::WRITE_OK;
+        // The files of a directory database can only be reached through its search permission.
+        if metadata.is_dir() {
+            access |= Access::EXEC_OK;
+        }
+        accessat(CWD, target, access, AtFlags::EACCESS).is_ok()
     }
     #[cfg(not(unix))]
     {
-        !_metadata.permissions().readonly()
+        // Windows gives the read-only attribute no meaning on a directory, so for a directory
+        // database this says nothing about whether it can be used.
+        !metadata.permissions().readonly()
     }
 }
 
@@ -296,6 +297,33 @@ mod tests {
             File::create(&path).unwrap();
             path
         }
+
+        /// A stand-in for an existing database, in the shape this engine stores one.
+        #[cfg(unix)]
+        fn database(&self, relative: &str) -> PathBuf {
+            #[cfg(feature = "backend-redb")]
+            {
+                self.file(relative)
+            }
+            #[cfg(feature = "backend-rocksdb")]
+            {
+                let path = self.mkdir(relative);
+                set_mode(&path, 0o700);
+                path
+            }
+        }
+
+        /// The shape this engine does not store a database in.
+        fn wrong_kind(&self, relative: &str) -> PathBuf {
+            #[cfg(feature = "backend-redb")]
+            {
+                self.mkdir(relative)
+            }
+            #[cfg(feature = "backend-rocksdb")]
+            {
+                self.file(relative)
+            }
+        }
     }
 
     impl Drop for Fixture {
@@ -362,9 +390,24 @@ mod tests {
         }
     }
 
+    /// Whether this process can really read and write the database at `path`.
     #[cfg(unix)]
     fn can_open_read_write(path: &Path) -> bool {
-        OpenOptions::new().read(true).write(true).open(path).is_ok()
+        #[cfg(feature = "backend-redb")]
+        {
+            OpenOptions::new().read(true).write(true).open(path).is_ok()
+        }
+        #[cfg(feature = "backend-rocksdb")]
+        {
+            fs::read_dir(path).is_ok() && can_create_file(path)
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
     #[test]
@@ -470,18 +513,14 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "a database is a directory on this engine, so a directory target is not refused as the wrong kind and a regular file target is; this test expects the reverse"
-    )]
     #[test]
     fn existing_final_symlinks_obey_the_same_relative_containment() {
         use std::os::unix::fs::symlink;
 
         let fixture = Fixture::new("final-symlink");
         let base = fixture.mkdir("base");
-        let inside = fixture.file("base/inside.db");
-        let outside = fixture.file("outside.db");
+        let inside = fixture.database("base/inside.db");
+        let outside = fixture.database("outside.db");
         symlink(&inside, base.join("inside-link.db")).unwrap();
         symlink(&outside, base.join("outside-link.db")).unwrap();
         let context = DatabasePathContext::invocation_directory(&base);
@@ -581,26 +620,26 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "a database is a directory on this engine, so a directory target is not refused as the wrong kind and a regular file target is; this test expects the reverse"
-    )]
     #[test]
     fn open_or_create_permissions_distinguish_existing_targets_and_permission_classes() {
-        use std::os::unix::fs::PermissionsExt;
+        // A directory also needs its search bit wherever a file needs none.
+        #[cfg(feature = "backend-redb")]
+        const OWNER_ONLY: u32 = 0o600;
+        #[cfg(feature = "backend-rocksdb")]
+        const OWNER_ONLY: u32 = 0o700;
 
         let fixture = Fixture::new("permissions");
         let context = DatabasePathContext::invocation_directory(&fixture.root);
 
         let existing_parent = fixture.mkdir("existing-parent");
-        let existing = fixture.file("existing-parent/database.db");
-        fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o500)).unwrap();
-        fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).unwrap();
+        let existing = fixture.database("existing-parent/database.db");
+        set_mode(&existing_parent, 0o500);
+        set_mode(&existing, OWNER_ONLY);
         validate_database_path(Path::new("existing-parent/database.db"), &context).unwrap();
-        fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(&existing_parent, 0o700);
 
         let mismatched_parent = fixture.mkdir("mismatched-parent");
-        fs::set_permissions(&mismatched_parent, fs::Permissions::from_mode(0o003)).unwrap();
+        set_mode(&mismatched_parent, 0o003);
         let creation_allowed = can_create_file(&mismatched_parent);
         assert_eq!(
             require_parent_access(&mismatched_parent, true).is_ok(),
@@ -615,44 +654,72 @@ mod tests {
                 DatabasePathError::InvalidParent,
             );
         }
-        fs::set_permissions(&mismatched_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(&mismatched_parent, 0o700);
 
-        let mismatched_file = fixture.file("mismatched-file.db");
-        fs::set_permissions(&mismatched_file, fs::Permissions::from_mode(0o006)).unwrap();
-        let read_write_allowed = can_open_read_write(&mismatched_file);
+        let mismatched_target = fixture.database("mismatched-target.db");
+        set_mode(&mismatched_target, 0o006);
+        let read_write_allowed = can_open_read_write(&mismatched_target);
         assert_eq!(
             target_is_read_write_accessible(
-                &mismatched_file,
-                &fs::metadata(&mismatched_file).unwrap()
+                &mismatched_target,
+                &fs::metadata(&mismatched_target).unwrap()
             ),
             read_write_allowed
         );
         if read_write_allowed {
-            validate_database_path(Path::new("mismatched-file.db"), &context).unwrap();
+            validate_database_path(Path::new("mismatched-target.db"), &context).unwrap();
         } else {
             assert_failure_without_open(
-                Path::new("mismatched-file.db"),
+                Path::new("mismatched-target.db"),
                 &context,
                 DatabasePathError::InvalidExistingTarget,
             );
         }
+        // With its access back the same target is accepted, so the refusal was not about its shape.
+        set_mode(&mismatched_target, OWNER_ONLY);
+        validate_database_path(Path::new("mismatched-target.db"), &context).unwrap();
+
+        // A directory database that can be listed but not searched cannot be opened.
+        #[cfg(feature = "backend-rocksdb")]
+        {
+            let unsearchable = fixture.database("unsearchable.db");
+            set_mode(&unsearchable, 0o600);
+            let usable = can_open_read_write(&unsearchable);
+            assert_eq!(
+                target_is_read_write_accessible(
+                    &unsearchable,
+                    &fs::metadata(&unsearchable).unwrap()
+                ),
+                usable
+            );
+            if usable {
+                validate_database_path(Path::new("unsearchable.db"), &context).unwrap();
+            } else {
+                assert_failure_without_open(
+                    Path::new("unsearchable.db"),
+                    &context,
+                    DatabasePathError::InvalidExistingTarget,
+                );
+            }
+            set_mode(&unsearchable, 0o700);
+            validate_database_path(Path::new("unsearchable.db"), &context).unwrap();
+        }
     }
 
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "a database is a directory on this engine, so a directory target is not refused as the wrong kind and a regular file target is; this test expects the reverse"
-    )]
     #[test]
-    fn selected_kind_probe_can_admit_a_directory_without_rewriting_context_policy() {
-        let fixture = Fixture::new("selected-directory-kind");
-        let directory = fixture.mkdir("directory.db");
+    fn selected_kind_probe_can_admit_the_other_kind_without_rewriting_context_policy() {
+        #[cfg(feature = "backend-redb")]
+        const OTHER_KIND: grax_storage::DatabaseTargetKind =
+            grax_storage::DatabaseTargetKind::Directory;
+        #[cfg(feature = "backend-rocksdb")]
+        const OTHER_KIND: grax_storage::DatabaseTargetKind = grax_storage::DatabaseTargetKind::File;
 
-        validate_existing_target_with(&directory, |kind| {
-            kind == grax_storage::DatabaseTargetKind::Directory
-        })
-        .unwrap();
+        let fixture = Fixture::new("selected-other-shape");
+        let target = fixture.wrong_kind("other-shape.db");
+
+        validate_existing_target_with(&target, |kind| kind == OTHER_KIND).unwrap();
         assert_eq!(
-            validate_existing_target(&directory),
+            validate_existing_target(&target),
             Err(DatabasePathError::InvalidExistingTarget)
         );
     }

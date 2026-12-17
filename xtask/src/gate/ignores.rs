@@ -58,26 +58,12 @@ fn ignored_on_rocksdb_only(leg: RuntimeLeg) -> &'static [&'static str] {
     }
 }
 
-const ROCKSDB_WORKSPACE: [&str; 24] = [
-    "grax-server bootstrap::path::tests::existing_final_symlinks_obey_the_same_relative_containment",
-    "grax-server bootstrap::path::tests::open_or_create_permissions_distinguish_existing_targets_and_permission_classes",
-    "grax-server bootstrap::path::tests::selected_kind_probe_can_admit_a_directory_without_rewriting_context_policy",
-    "grax-server bootstrap::validation::tests::s3a_f_final_seam_rejects_every_open_or_create_path_family_before_open",
+const ROCKSDB_WORKSPACE: [&str; 10] = [
     "grax-server::phase6_gate a_copy_opens_alongside_the_server_without_a_lock_race",
-    "grax-server::phase6_gate a_different_lineage_breaks_entity_parity",
-    "grax-server::phase6_gate a_remote_unwind_statement_is_handled_without_panicking_through_the_real_dispatch_path",
     "grax-server::phase6_gate copies_are_independent_so_one_runs_writes_do_not_become_anothers_starting_state",
     "grax-server::phase6_gate every_copy_carries_the_seeds_lineage_uuid",
-    "grax-server::phase6_gate lineage_cleanup_preserves_a_live_database_for_closed_retry",
-    "grax-server::phase6_gate phase6_gate::embedded_remote_json_parity",
-    "grax-server::phase6_gate phase6_gate::embedded_remote_ndjson_parity",
-    "grax-server::phase6_gate phase6_gate::embedded_remote_parity",
-    "grax-server::phase6_gate residue_and_recomposition",
-    "grax-server::phase6_gate the_connect_leg_crosses_the_real_http_stack",
-    "grax-server::phase6_gate the_matrix_covers_every_declared_result_family",
     "grax-server::phase6_gate the_pair_uses_two_independent_copies_of_one_lineage",
     "grax-server::phase6_gate the_seeds_committed_content_survives_into_a_copy",
-    "grax-server::phase6_gate timing_selection_does_not_reach_the_canonical_projection",
     "grax-storage::copy_unreadable_source copy_of_unreadable_source_fails_and_leaves_nothing_in_destination_dir",
     "grax-storage::lineage byte_copy_preserves_lineage_and_entities_compare_equal",
     "grax-storage::phase_r_slice7b_lifecycle selected_copy_permission_failure_preserves_source_and_releases_locks_when_enforced",

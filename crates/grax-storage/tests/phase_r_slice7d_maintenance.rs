@@ -121,6 +121,13 @@ fn repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measure
     let after_fixed_point = db.lifecycle_measurements().unwrap();
     assert_measurements_after_maintenance(&after_fixed_point);
     assert_eq!(after_fixed_point.logical, before.logical);
+    // The fixed point holds across a further measurement, so an engine that alternated between
+    // work and none would be caught here.
+    #[cfg(feature = "backend-rocksdb")]
+    assert_eq!(
+        db.maintain().unwrap(),
+        MaintenanceOutcome::AlreadyAtFixedPoint
+    );
     assert_eq!(db.database_id(), database_id);
     assert_eq!(db.commit_seq().unwrap(), commit_seq);
     assert_eq!((db.node_count().unwrap(), db.edge_count().unwrap()), (2, 1));

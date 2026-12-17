@@ -309,7 +309,9 @@ fn measure_local(fixture: &Fixture) -> ProductMeasurements {
     });
     assert_eq!(governor.in_use_by(MemoryOwner::Query), 0);
     write.create_node(Vec::new(), PropMap::new()).unwrap();
-    drop(local);
+    {
+        let _ends_here = local;
+    }
     write.rollback();
     assert_eq!(db.open_read_txn_count(), baseline);
     drop(borrowed);
@@ -371,10 +373,6 @@ fn assert_point_bounds(
     );
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "known defect: a snapshot point inspection on this engine copies the whole value; this test requires that it does not"
-)]
 #[test]
 fn both_products_keep_point_values_bounded_and_all_cursor_families_streaming() {
     const SMALL_ITEMS: usize = 16;

@@ -147,6 +147,21 @@ impl RocksSnapshotHandle {
             .map_err(io)
     }
 
+    /// As [`Self::get`], but lends the engine-pinned bytes to `inspect` instead of copying them.
+    pub(super) fn inspect<T>(
+        &self,
+        family: CfId,
+        key: &[u8],
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let db = self.db();
+        let family_handle = bound_family(db, family)?;
+        let value = db
+            .get_pinned_cf_opt(&family_handle, key, &self.lease.read_options())
+            .map_err(io)?;
+        inspect(value.as_deref())
+    }
+
     /// The number of rows in `family` at this lease's snapshot, by iterating them.
     pub(super) fn count(&self, family: CfId) -> Result<u64, StorageError> {
         let db = self.db();

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use grax_core::{PropKeyId, RelTypeId, Value};
+use grax_core::{DatabaseId, EdgeId, NodeId, PropKeyId, RelTypeId, Value};
+#[cfg(feature = "backend-rocksdb")]
+use grax_storage::MaintenanceOutcome;
 use grax_storage::{destroy_database, Database, MeasurementAvailability};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::collections::BTreeMap;
@@ -95,10 +97,6 @@ fn incremental_drivers_keep_lifecycle_work_outside_measurement() {
     );
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "known defect: sizing a live database fails on this engine when its files change during the directory walk; behind it, this test expects live-data and file-count figures to be unavailable, and it copies a database, which is not implemented on this engine"
-)]
 #[test]
 fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
     let adapter_source = include_str!("../src/bin/db-space.rs");
@@ -115,30 +113,11 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
     let source = source_authority.path().unwrap();
     let destination_authority = temporary_authority("grax-r7b-db-space-destination");
     let destination = destination_authority.path().unwrap();
-    let source_database =
-        OwnedTemporaryDatabase::create(&source_authority, |path| Database::create(path)).unwrap();
-    let node = source_database
-        .handle()
-        .create_node(
-            vec![],
-            BTreeMap::from([(PropKeyId(1), Value::Str("source".to_owned()))]),
-        )
-        .unwrap();
-    let peer = source_database
-        .handle()
-        .create_node(vec![], BTreeMap::new())
-        .unwrap();
-    let edge = source_database
-        .handle()
-        .create_edge(
-            node,
-            peer,
-            RelTypeId(1),
-            BTreeMap::from([(PropKeyId(2), Value::Int(7))]),
-        )
-        .unwrap();
-    let lineage = source_database.handle().database_id();
-    drop(source_database);
+    seed_db_space_source(&source_authority);
+    // The stored-byte figure is compared across a reopen below. A directory store rewrites its
+    // files after one until maintenance has settled it.
+    #[cfg(feature = "backend-rocksdb")]
+    settle(&source);
 
     let measurement = Command::new(env!("CARGO_BIN_EXE_db-space"))
         .args([
@@ -194,9 +173,17 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
         report["per_edge"]["store_logical_bytes"],
         report["per_edge"][LEGACY_LOGICAL_KEY]
     );
-    assert!(report["store_live_bytes"].is_null());
     assert!(report["store_wal_bytes"].is_null());
-    assert!(report["store_file_count"].is_null());
+    #[cfg(feature = "backend-redb")]
+    {
+        assert!(report["store_live_bytes"].is_null());
+        assert!(report["store_file_count"].is_null());
+    }
+    #[cfg(feature = "backend-rocksdb")]
+    {
+        assert!(report["store_live_bytes"].is_u64());
+        assert!(report["store_file_count"].is_u64());
+    }
     assert!(report["store_physical_bytes"].as_u64().unwrap() > 0);
     let reopened =
         OwnedTemporaryDatabase::create(&source_authority, |path| Database::open(path)).unwrap();
@@ -248,6 +235,27 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
         );
     }
 
+    destroy_with_db_space_twice(&source);
+    destination_authority.checked_cleanup().unwrap();
+    source_authority.checked_cleanup().unwrap();
+}
+
+#[cfg_attr(
+    feature = "backend-rocksdb",
+    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+)]
+#[test]
+fn db_space_copy_command_preserves_lineage_and_content() {
+    let source_authority = temporary_authority("grax-r7b-db-space-copy-source");
+    let source = source_authority.path().unwrap();
+    let destination_authority = temporary_authority("grax-r7b-db-space-copy-destination");
+    let destination = destination_authority.path().unwrap();
+    let SeededSource {
+        lineage,
+        node,
+        edge,
+    } = seed_db_space_source(&source_authority);
+
     let copied = Command::new(env!("CARGO_BIN_EXE_db-space"))
         .args([
             "copy",
@@ -275,18 +283,73 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
     ));
     drop(copy);
 
+    destroy_with_db_space_twice(&destination);
+    destroy_database(&source).unwrap();
+    destination_authority.checked_cleanup().unwrap();
+    source_authority.checked_cleanup().unwrap();
+}
+
+struct SeededSource {
+    lineage: DatabaseId,
+    node: NodeId,
+    edge: EdgeId,
+}
+
+/// Create a closed database of two nodes and one edge at the authority's path.
+fn seed_db_space_source(authority: &TemporaryCleanupAuthority) -> SeededSource {
+    let database =
+        OwnedTemporaryDatabase::create(authority, |path| Database::create(path)).unwrap();
+    let node = database
+        .handle()
+        .create_node(
+            vec![],
+            BTreeMap::from([(PropKeyId(1), Value::Str("source".to_owned()))]),
+        )
+        .unwrap();
+    let peer = database
+        .handle()
+        .create_node(vec![], BTreeMap::new())
+        .unwrap();
+    let edge = database
+        .handle()
+        .create_edge(
+            node,
+            peer,
+            RelTypeId(1),
+            BTreeMap::from([(PropKeyId(2), Value::Int(7))]),
+        )
+        .unwrap();
+    SeededSource {
+        lineage: database.handle().database_id(),
+        node,
+        edge,
+    }
+}
+
+/// Maintain the closed database at `path` until there is nothing left to do.
+#[cfg(feature = "backend-rocksdb")]
+fn settle(path: &std::path::Path) {
+    let mut database = Database::open(path).unwrap();
+    let settled = (0..3).any(|_| {
+        let outcome = database.maintain().unwrap();
+        // Releasing a snapshot can leave one more round of work.
+        database.lifecycle_measurements().unwrap();
+        outcome == MaintenanceOutcome::AlreadyAtFixedPoint
+    });
+    assert!(settled, "maintenance did not reach a fixed point");
+}
+
+/// `destroy` removes the database, and succeeds again once it is gone.
+fn destroy_with_db_space_twice(path: &std::path::Path) {
     for _ in 0..2 {
         let destroyed = Command::new(env!("CARGO_BIN_EXE_db-space"))
-            .args(["destroy", "--db", destination.to_str().unwrap()])
+            .args(["destroy", "--db", path.to_str().unwrap()])
             .output()
             .unwrap();
         assert!(destroyed.status.success());
         assert!(destroyed.stdout.is_empty() && destroyed.stderr.is_empty());
     }
-    assert!(!destination.exists());
-    destroy_database(&source).unwrap();
-    destination_authority.checked_cleanup().unwrap();
-    source_authority.checked_cleanup().unwrap();
+    assert!(!path.exists());
 }
 
 #[test]

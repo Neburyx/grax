@@ -436,10 +436,6 @@ mod tests {
         }
     }
 
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "a database is a directory on this engine, so destroy refuses a regular file as the wrong kind; this test expects a partial regular file to be destroyed"
-    )]
     #[test]
     fn work_target_is_destroyed_on_close_and_on_panic() {
         let closed = scratch_path("close");
@@ -457,14 +453,45 @@ mod tests {
         assert!(result.is_err());
         assert!(!panicked.exists());
 
-        let partial = scratch_path("constructor");
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            OwnedWorkTarget::<()>::create(partial.clone(), |path| {
-                std::fs::write(path, b"partial").unwrap();
-                panic!("constructor panicked");
-            })
-        }));
-        assert!(result.is_err());
-        assert!(!partial.exists());
+        // A constructor that panics leaves the prepared target to the unwind.
+        #[cfg(feature = "backend-redb")]
+        {
+            let partial = scratch_path("constructor");
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                OwnedWorkTarget::<()>::create(partial.clone(), |path| {
+                    std::fs::write(path, b"partial").unwrap();
+                    panic!("constructor panicked");
+                })
+            }));
+            assert!(result.is_err());
+            assert!(!partial.exists());
+        }
+        #[cfg(feature = "backend-rocksdb")]
+        {
+            let complete = scratch_path("constructor-complete");
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                OwnedWorkTarget::<()>::create(complete.clone(), |path| {
+                    let _database = small_db(path);
+                    panic!("constructor panicked");
+                })
+            }));
+            assert!(result.is_err());
+            assert!(!complete.exists());
+
+            // Destroy refuses a directory that is not a complete store, and `Drop` has nowhere to
+            // report that, so a partial target stays behind.
+            let partial = scratch_path("constructor-partial");
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                OwnedWorkTarget::<()>::create(partial.clone(), |path| {
+                    std::fs::create_dir(path).unwrap();
+                    std::fs::write(path.join("partial"), b"partial").unwrap();
+                    panic!("constructor panicked");
+                })
+            }));
+            assert!(result.is_err());
+            assert!(destroy_database(&partial).is_err());
+            assert_eq!(std::fs::read(partial.join("partial")).unwrap(), b"partial");
+            std::fs::remove_dir_all(&partial).unwrap();
+        }
     }
 }

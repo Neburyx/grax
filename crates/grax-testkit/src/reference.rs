@@ -250,6 +250,35 @@ pub fn row(family: &str, row: &str) -> &'static Row {
         .unwrap_or_else(|| panic!("reference row {family}/{row} is not registered"))
 }
 
+/// Rows of the `errors` family whose first line differs on RocksDB by an accepted decision: the row,
+/// the recorded line, and the line produced there instead. Every other line of these rows, and every
+/// other row, must match the recording.
+const ROCKSDB_DIFFERENCES: [(&str, &str, &str); 2] = [
+    (
+        "create_at_fifo",
+        "create Io code=IoError",
+        "create TargetExists code=InvalidArgument engine=not-read schema=not-read",
+    ),
+    (
+        "create_over_empty_directory",
+        "create UnsupportedFile code=UnsupportedFile",
+        "create TargetExists code=InvalidArgument engine=not-read schema=not-read",
+    ),
+];
+
+/// The first line `engine` produces for `row` where it is accepted to differ from `recorded`.
+fn accepted_first_line(engine: EngineIdentity, row: &Row, recorded: &str) -> Option<String> {
+    ROCKSDB_DIFFERENCES
+        .iter()
+        .find(|(name, from, _)| {
+            engine == EngineIdentity::RocksDb
+                && row.family == "errors"
+                && row.row == *name
+                && recorded == *from
+        })
+        .map(|(_, _, to)| (*to).to_owned())
+}
+
 /// The engine this build selects.
 pub fn selected_engine() -> EngineIdentity {
     match StorageError::target_exists_for_test() {
@@ -474,15 +503,32 @@ impl Fixture {
         self.digest = digest(&self.lines);
     }
 
-    /// Compare every line. A two-outcome fixture is refused: [`Self::verify_outcome`] reads it.
+    /// Compare every line, allowing the selected engine its accepted differences. A two-outcome
+    /// fixture is refused: [`Self::verify_outcome`] reads it.
     pub fn verify(&self, row: &Row, seed: Option<u64>, produced: &[String]) -> Result<(), Refusal> {
+        self.verify_on(selected_engine(), row, seed, produced)
+    }
+
+    /// [`Self::verify`] as a build that selects `engine` compares.
+    fn verify_on(
+        &self,
+        engine: EngineIdentity,
+        row: &Row,
+        seed: Option<u64>,
+        produced: &[String],
+    ) -> Result<(), Refusal> {
         self.verify_seal(row, seed)?;
         if self.redb_outcome.is_some() {
             return Err(Refusal::Malformed(
                 "redb_outcome on a single-outcome row".to_owned(),
             ));
         }
-        let expected = self.lines.iter().enumerate().collect();
+        // The seal above covers the recorded lines; an accepted line replaces one only here.
+        let accepted = accepted_first_line(engine, row, &self.lines[0]);
+        let mut expected: Vec<_> = self.lines.iter().enumerate().collect();
+        if let Some(line) = &accepted {
+            expected[0].1 = line;
+        }
         self.compare(expected, self.lines.len() + 1, produced)
     }
 
@@ -988,6 +1034,47 @@ mod tests {
                 fixture.verify(&ROW, None, produced),
                 Err(Refusal::Differs { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn accepted_differences_replace_the_first_line_of_two_rows_only() {
+        let rows: Vec<_> = ROCKSDB_DIFFERENCES.iter().map(|(name, ..)| *name).collect();
+        assert_eq!(rows, ["create_at_fifo", "create_over_empty_directory"]);
+        let lines = |first: &str, second: &str| vec![first.to_owned(), second.to_owned()];
+        let unchanged = "target unchanged";
+
+        for (name, recorded, accepted) in ROCKSDB_DIFFERENCES {
+            let row = super::row("errors", name);
+            let fixture = Fixture::read(Path::new(REFERENCE_DIR), row).unwrap();
+            let verify = |engine, fixture: &Fixture, produced: &[String]| {
+                fixture.verify_on(engine, row, None, produced)
+            };
+            let first_difference = |result| match result {
+                Err(Refusal::Differs { line, .. }) => line,
+                other => panic!("{name}: a changed line was not reported: {other:?}"),
+            };
+            let rocksdb = EngineIdentity::RocksDb;
+            let redb = EngineIdentity::Redb;
+
+            verify(rocksdb, &fixture, &lines(accepted, unchanged)).unwrap();
+            verify(redb, &fixture, &lines(recorded, unchanged)).unwrap();
+            for (engine, produced, line) in [
+                (rocksdb, lines(recorded, unchanged), 1),
+                (rocksdb, lines("create ok", unchanged), 1),
+                (rocksdb, lines(accepted, "target changed"), 2),
+                (redb, lines(accepted, unchanged), 1),
+            ] {
+                assert_eq!(first_difference(verify(engine, &fixture, &produced)), line);
+            }
+
+            // A recording whose first line is no longer the one the difference was accepted
+            // against gets no replacement.
+            let mut altered = fixture.clone();
+            altered.lines[0] = "create ok".to_owned();
+            altered.reseal();
+            let produced = lines(accepted, unchanged);
+            assert_eq!(first_difference(verify(rocksdb, &altered, &produced)), 1);
         }
     }
 

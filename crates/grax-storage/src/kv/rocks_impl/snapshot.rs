@@ -163,6 +163,16 @@ impl<R> PointRead for RocksSnapshot<R> {
         let value = self.handle().get(family, key.as_bytes())?;
         Ok(value.map(RocksValueGuard))
     }
+
+    fn inspect_point<T>(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let key = family.descriptor().key.encode(key).map_err(codec_error)?;
+        self.handle().inspect(family, key.as_bytes(), inspect)
+    }
 }
 
 /// An owned forward cursor over one family at one snapshot. `Send` and `'static`, and used by one
@@ -329,6 +339,44 @@ mod tests {
         assert!(default_family_is_empty(&owner.inner).unwrap());
         let error = expect_err(snapshot.point_get(CfId::Nodes, LogicalValue::Utf8("not an id")));
         assert!(matches!(error, StorageError::Codec(text) if text.starts_with("WrongKind")));
+    }
+
+    #[test]
+    fn snapshot_inspection_reads_at_the_snapshot_and_passes_errors_through() {
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        let put = |value: &[u8]| {
+            let row = (
+                CfId::Nodes,
+                Owned::U64(NODE_ID),
+                Owned::Bytes(value.to_vec()),
+            );
+            commit_puts(&owner, &[row]);
+        };
+        put(b"before");
+        let snapshot = owner.begin_read().unwrap();
+        put(b"after");
+
+        let read = |id: u64| {
+            snapshot.inspect_point(CfId::Nodes, LogicalValue::U64(id), |value| {
+                Ok(value.map(<[u8]>::to_vec))
+            })
+        };
+        assert_eq!(read(NODE_ID).unwrap().as_deref(), Some(&b"before"[..]));
+        assert_eq!(read(NODE_ID + 1).unwrap(), None);
+
+        let refuse = |_: Option<&[u8]>| -> Result<(), StorageError> {
+            Err(StorageError::Io("from the closure".to_owned()))
+        };
+        let error = expect_err(snapshot.inspect_point(
+            CfId::Nodes,
+            LogicalValue::Utf8("not an id"),
+            refuse,
+        ));
+        assert!(matches!(error, StorageError::Codec(text) if text.starts_with("WrongKind")));
+        let error =
+            expect_err(snapshot.inspect_point(CfId::Nodes, LogicalValue::U64(NODE_ID), refuse));
+        assert!(matches!(error, StorageError::Io(text) if text == "from the closure"));
     }
 
     #[test]

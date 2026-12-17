@@ -1819,6 +1819,15 @@ impl PointRead for SnapshotLease {
     ) -> Result<Option<Self::Guard>, StorageError> {
         self.snapshot.point_get(family, key)
     }
+
+    fn inspect_point<T>(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        self.snapshot.inspect_point(family, key, inspect)
+    }
 }
 
 impl SnapshotTraversal for SnapshotLease {

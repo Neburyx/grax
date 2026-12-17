@@ -58,7 +58,7 @@ fn ignored_on_rocksdb_only(leg: RuntimeLeg) -> &'static [&'static str] {
     }
 }
 
-const ROCKSDB_WORKSPACE: [&str; 49] = [
+const ROCKSDB_WORKSPACE: [&str; 46] = [
     "grax-server bootstrap::path::tests::existing_final_symlinks_obey_the_same_relative_containment",
     "grax-server bootstrap::path::tests::open_or_create_permissions_distinguish_existing_targets_and_permission_classes",
     "grax-server bootstrap::path::tests::selected_kind_probe_can_admit_a_directory_without_rewriting_context_policy",
@@ -83,7 +83,6 @@ const ROCKSDB_WORKSPACE: [&str; 49] = [
     "grax-storage::lineage byte_copy_preserves_lineage_and_entities_compare_equal",
     "grax-storage::phase5_ddl phase5_ddl::ddl_commit_publishes_cache_then_wakes_scheduler",
     "grax-storage::phase5_ddl phase5_ddl::ddl_registration_fault_leaves_no_partial_interning",
-    "grax-storage::phase_r_slice3k_hot_paths both_products_keep_point_values_bounded_and_all_cursor_families_streaming",
     "grax-storage::phase_r_slice7a_lifecycle create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage",
     "grax-storage::phase_r_slice7a_lifecycle directory_create_and_open_preserve_platform_result_and_leave_directory_reusable",
     "grax-storage::phase_r_slice7a_lifecycle explicit_legacy_suffix_path_opens_without_rename_or_migration",
@@ -110,14 +109,11 @@ const ROCKSDB_WORKSPACE: [&str; 49] = [
     "grax-storage::phase_r_slice7d_maintenance repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measurements",
     "grax-testkit temporary::tests::busy_fallback_refuses_live_database_without_panicking",
     "grax-testkit temporary::tests::live_owner_refusal_retains_authority_for_retry",
-    "grax-testkit::reference_errors create_at_fifo_matches_reference",
-    "grax-testkit::reference_errors create_over_empty_directory_matches_reference",
     "grax-testkit::reference_errors open_garbage_target_matches_reference",
 ];
 
-const ROCKSDB_BENCH: [&str; 3] = [
-    "graxbench::bin/grax-edge-ceiling tests::work_target_is_destroyed_on_close_and_on_panic",
-    "graxbench::phase_r_slice7b_incremental_lifecycle db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end",
+const ROCKSDB_BENCH: [&str; 2] = [
+    "graxbench::phase_r_slice7b_incremental_lifecycle db_space_copy_command_preserves_lineage_and_content",
     "graxbench::phase_r_slice7b_incremental_lifecycle reset_closed_database_replaces_stale_lineage_and_content",
 ];
 

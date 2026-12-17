@@ -8,6 +8,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
+use grax_core::Value;
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 
@@ -20,13 +21,13 @@ use crate::kv::{
         directed_fixed_pairs, directed_variable_pairs, expected_ordering_proof, frozen_order_keys,
         frozen_prop_index_keys, generated_fixed_key, validate_ordering_proof_mapping, FixedKey,
         FixedShape, OrderingProof, ScalarTextKind, VariableKey, FIXED_COMPOSITE_FAMILIES,
-        U32_TRANSITIONS, U64_TRANSITIONS,
+        SCALAR_TEXT_FAMILIES, U32_TRANSITIONS, U64_TRANSITIONS,
     },
     owner::DatabaseOwner,
     traversal::{SnapshotTraversal, TraversalBound, TraversalBounds},
     write::WriteSession,
 };
-use crate::{tables, StorageError};
+use crate::{order_key, tables, StorageError};
 
 use super::{
     definitions::column_family_name,
@@ -791,6 +792,422 @@ fn ordering_generated_composite_pairs_are_persisted_in_field_order() {
             Ok(())
         })
         .unwrap();
+}
+
+/// Writes each family's keys in one commit and returns, per family, those keys in the order the
+/// engine holds them. Rows of other writes are left out, so one store serves many generated cases.
+fn persisted_order(
+    owner: &RocksDatabaseOwner,
+    writes: &[(CfId, Vec<LogicalValue<'_>>)],
+) -> Vec<Vec<Vec<u8>>> {
+    let session = owner.begin_write().unwrap();
+    for (family, keys) in writes {
+        let value = sample_value(*family);
+        for key in keys {
+            if SESSION_BLIND_PUT.contains(family) {
+                session.blind_put(*family, *key, value.logical()).unwrap();
+            } else {
+                session
+                    .mutation_batch()
+                    .unwrap()
+                    .blind_put(*family, *key, value.logical())
+                    .unwrap();
+            }
+        }
+    }
+    session.commit().unwrap();
+
+    writes
+        .iter()
+        .map(|(family, keys)| {
+            let codec = family.descriptor().key;
+            let written: BTreeSet<Vec<u8>> = keys
+                .iter()
+                .map(|key| codec.encode(*key).unwrap().as_bytes().to_vec())
+                .collect();
+            raw_rows(&owner.inner, *family)
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| written.contains(key))
+                .collect()
+        })
+        .collect()
+}
+
+fn indexed_value() -> impl Strategy<Value = Value> {
+    let finite = any::<f64>().prop_filter("finite", |value| value.is_finite());
+    prop_oneof![
+        any::<bool>().prop_map(Value::Bool),
+        Just(Value::Int(1)),
+        Just(Value::Float(1.0)),
+        any::<i64>().prop_map(Value::Int),
+        finite.prop_map(Value::Float),
+        "[a\u{0}]{0,3}".prop_map(Value::Str),
+        ".{0,24}".prop_map(Value::Str),
+    ]
+}
+
+fn variable_key() -> impl Strategy<Value = VariableKey> {
+    (
+        narrow_field(),
+        narrow_field(),
+        indexed_value(),
+        wide_field(),
+    )
+        .prop_map(|(index, generation, value, node)| VariableKey {
+            index,
+            generation,
+            value,
+            node,
+        })
+}
+
+#[test]
+fn ordering_generated_prop_index_pairs_are_persisted_in_value_order() {
+    let dir = ScratchDir::new();
+    let owner = fresh_owner(&dir);
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(96));
+    runner
+        .run(&(variable_key(), variable_key()), |(left, right)| {
+            let bytes = [left.bytes().unwrap(), right.bytes().unwrap()];
+            let writes = [(
+                CfId::PropIndex,
+                bytes.iter().map(|key| LogicalValue::Bytes(key)).collect(),
+            )];
+            let persisted = persisted_order(&owner, &writes);
+
+            let expected = match left.semantic_compare(&right) {
+                Ordering::Less => vec![bytes[0].clone(), bytes[1].clone()],
+                Ordering::Equal => vec![bytes[0].clone()],
+                Ordering::Greater => vec![bytes[1].clone(), bytes[0].clone()],
+            };
+            prop_assert_eq!(&persisted[0], &expected, "{:?} and {:?}", left, right);
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn scalar_text() -> impl Strategy<Value = String> {
+    prop_oneof![Just(String::new()), "[a\u{0}é]{0,3}", ".{0,24}"]
+        .prop_filter("the engine's own key", |text| text != tables::M_COMMIT_SEQ)
+}
+
+#[test]
+fn ordering_generated_scalar_and_text_pairs_are_persisted_in_value_order() {
+    let dir = ScratchDir::new();
+    let owner = fresh_owner(&dir);
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(64));
+    let strategy = (
+        (narrow_field(), narrow_field()),
+        (wide_field(), wide_field()),
+        (scalar_text(), scalar_text()),
+    );
+    runner
+        .run(&strategy, |(narrow, wide, text)| {
+            let writes = SCALAR_TEXT_FAMILIES.map(|(family, kind, _)| {
+                let keys = match kind {
+                    ScalarTextKind::U32 => {
+                        vec![LogicalValue::U32(narrow.0), LogicalValue::U32(narrow.1)]
+                    }
+                    ScalarTextKind::U64 => {
+                        vec![LogicalValue::U64(wide.0), LogicalValue::U64(wide.1)]
+                    }
+                    ScalarTextKind::Utf8 => {
+                        vec![LogicalValue::Utf8(&text.0), LogicalValue::Utf8(&text.1)]
+                    }
+                };
+                (family, keys)
+            });
+            let persisted = persisted_order(&owner, &writes);
+
+            for ((family, kind, _), persisted) in SCALAR_TEXT_FAMILIES.into_iter().zip(persisted) {
+                let expected: Vec<Vec<u8>> = match kind {
+                    ScalarTextKind::U32 => BTreeSet::from([narrow.0, narrow.1])
+                        .into_iter()
+                        .map(|value| be(value.into(), 4))
+                        .collect(),
+                    ScalarTextKind::U64 => BTreeSet::from([wide.0, wide.1])
+                        .into_iter()
+                        .map(|value| be(value, 8))
+                        .collect(),
+                    ScalarTextKind::Utf8 => {
+                        let mut ordered = vec![&text.0, &text.1];
+                        ordered.sort_by_key(|value| value.chars().collect::<Vec<char>>());
+                        ordered.dedup();
+                        ordered
+                            .into_iter()
+                            .map(|value| value.as_bytes().to_vec())
+                            .collect()
+                    }
+                };
+                prop_assert_eq!(persisted, expected, "{:?}", family);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn ordering_prop_index_prefix_bounds_sort_around_a_complete_key() {
+    let complete = VariableKey {
+        index: 7,
+        generation: 9,
+        value: Value::Str("a\0b".into()),
+        node: 11,
+    }
+    .bytes()
+    .unwrap();
+    let generation = |generation| tables::k_gen(7, generation).to_vec();
+    let under = |prefix: Vec<u8>| [generation(9), prefix].concat();
+    let string_domain = under(order_key::type_domain_lower(&Value::Str(String::new())).unwrap());
+    let string_prefix = under(order_key::encode_string_prefix("a"));
+    let nul_prefix = under(order_key::encode_string_prefix("a\0"));
+    let past_prefix = order_key::successor(&string_prefix).unwrap();
+    let expected = vec![
+        generation(9),
+        string_domain,
+        string_prefix,
+        nul_prefix,
+        complete,
+        past_prefix,
+        generation(10),
+    ];
+
+    let dir = ScratchDir::new();
+    let owner = fresh_owner(&dir);
+    let writes = [(
+        CfId::PropIndex,
+        insertion_order(expected.len())
+            .into_iter()
+            .map(|at| LogicalValue::Bytes(&expected[at]))
+            .collect(),
+    )];
+    assert_eq!(persisted_order(&owner, &writes)[0], expected);
+}
+
+/// The keys a snapshot traversal of `family` yields between the two ends.
+fn traversed(
+    owner: &RocksDatabaseOwner,
+    family: CfId,
+    start: TraversalBound<'_>,
+    end: TraversalBound<'_>,
+) -> Vec<Vec<u8>> {
+    let snapshot = owner.begin_read().unwrap();
+    let mut cursor = snapshot
+        .traverse(family, TraversalBounds { start, end })
+        .unwrap();
+    collect_owned(&mut cursor)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
+#[test]
+fn ordering_prop_index_ranges_return_the_listed_keys() {
+    use Value::{Bool, Float, Int};
+    let key = |generation, value, node| VariableKey {
+        index: 7,
+        generation,
+        value,
+        node,
+    };
+    let text = |value: &str| Value::Str(value.into());
+    // In semantic order, so each range below is a span of positions in this list.
+    let keys = vec![
+        key(8, text("z"), u64::MAX),
+        key(9, Bool(false), 0),
+        key(9, Bool(false), 2),
+        key(9, Bool(true), u64::MAX),
+        key(9, Float(f64::NEG_INFINITY), 0),
+        key(9, Int(i64::MIN), 0),
+        key(9, Int(-1), 0),
+        key(9, Int(0), 0),
+        key(9, Int(0), u64::MAX),
+        key(9, Int(1), 0),
+        key(9, Int(i64::MAX), u64::MAX),
+        key(9, Float(f64::INFINITY), 0),
+        key(9, Float(f64::NAN), u64::MAX),
+        key(9, text(""), 0),
+        key(9, text("a"), 0),
+        key(9, text("a"), u64::MAX),
+        key(9, text("a\0"), 0),
+        key(9, text("aa"), 0),
+        key(9, text("b"), 0),
+        key(9, text("carry"), 0xff),
+        key(9, text("carry"), 0x100),
+        key(10, Bool(false), 0),
+        key(u32::MAX, text("x"), 0),
+        VariableKey {
+            index: 8,
+            generation: 0,
+            value: Bool(false),
+            node: 0,
+        },
+    ];
+    assert!(keys
+        .windows(2)
+        .all(|pair| pair[0].semantic_compare(&pair[1]) == Ordering::Less));
+    let stored: Vec<Vec<u8>> = keys.iter().map(|key| key.bytes().unwrap()).collect();
+
+    let complete = |value, node| key(9, value, node).bytes().unwrap();
+    let generation = |index, generation| tables::k_gen(index, generation).to_vec();
+    let under = |prefix: Vec<u8>| [generation(7, 9), prefix].concat();
+    let domain = |value: Value| {
+        (
+            under(order_key::type_domain_lower(&value).unwrap()),
+            under(order_key::type_domain_upper(&value).unwrap()),
+        )
+    };
+    let (bool_lo, bool_hi) = domain(Bool(false));
+    let (number_lo, number_hi) = domain(Int(0));
+    let (string_lo, string_hi) = domain(text(""));
+    let prefix_lo = under(order_key::encode_string_prefix("a"));
+    let prefix_hi = order_key::successor(&prefix_lo).unwrap();
+    let (generation_lo, generation_hi) = (generation(7, 9), generation(7, 10));
+    let (rollover_lo, rollover_hi) = (generation(7, u32::MAX), generation(8, 0));
+    let zero_lo = complete(Int(0), 0);
+    let zero_hi = complete(Float(-0.0), u64::MAX);
+    let false_lo = complete(Bool(false), 0);
+    let false_hi = complete(Bool(false), 2);
+    let nul = complete(text("a\0"), 0);
+    let carry_lo = complete(text("carry"), 0xff);
+    let carry_hi = complete(text("carry"), 0x100);
+
+    let dir = ScratchDir::new();
+    let owner = fresh_owner(&dir);
+    let writes = [(
+        CfId::PropIndex,
+        insertion_order(stored.len())
+            .into_iter()
+            .map(|at| LogicalValue::Bytes(&stored[at]))
+            .collect(),
+    )];
+    persisted_order(&owner, &writes);
+    drop(owner);
+    let owner = reopen(&dir);
+
+    use TraversalBound::Unbounded as Un;
+    fn incl(key: &[u8]) -> TraversalBound<'_> {
+        TraversalBound::Included(LogicalValue::Bytes(key))
+    }
+    fn excl(key: &[u8]) -> TraversalBound<'_> {
+        TraversalBound::Excluded(LogicalValue::Bytes(key))
+    }
+    let cases = [
+        ("unbounded", Un, Un, 0..24),
+        (
+            "target generation",
+            incl(&generation_lo),
+            excl(&generation_hi),
+            1..21,
+        ),
+        ("bool type domain", incl(&bool_lo), excl(&bool_hi), 1..4),
+        (
+            "number type domain",
+            incl(&number_lo),
+            excl(&number_hi),
+            4..13,
+        ),
+        (
+            "string type domain",
+            incl(&string_lo),
+            excl(&string_hi),
+            13..21,
+        ),
+        ("string prefix", incl(&prefix_lo), excl(&prefix_hi), 14..18),
+        (
+            "numeric equality node extrema",
+            incl(&zero_lo),
+            incl(&zero_hi),
+            7..9,
+        ),
+        ("exclusive endpoints", excl(&zero_lo), excl(&zero_hi), 0..0),
+        ("lower only included", incl(&zero_lo), Un, 7..24),
+        ("lower only excluded", excl(&zero_lo), Un, 8..24),
+        ("upper only included", Un, incl(&zero_hi), 0..9),
+        ("upper only excluded", Un, excl(&zero_hi), 0..8),
+        ("singleton embedded NUL", incl(&nul), incl(&nul), 16..17),
+        ("equal excluded empty", excl(&nul), incl(&nul), 0..0),
+        ("adjacent-node gap", excl(&false_lo), excl(&false_hi), 0..0),
+        ("node byte carry", incl(&carry_lo), incl(&carry_hi), 19..21),
+        ("reversed", incl(&zero_hi), incl(&zero_lo), 0..0),
+        (
+            "adjacent generation rollover",
+            incl(&rollover_lo),
+            excl(&rollover_hi),
+            22..23,
+        ),
+    ];
+    for (name, start, end, span) in cases {
+        assert_eq!(
+            traversed(&owner, CfId::PropIndex, start, end),
+            stored[span],
+            "{name}"
+        );
+    }
+}
+
+/// An integer family: how a value becomes its key, the key length, a pair either side of a byte
+/// carry, and the largest value.
+type Width = (CfId, fn(u64) -> LogicalValue<'static>, usize, u64, u64, u64);
+
+#[test]
+fn ordering_scalar_ranges_carry_and_exclude_at_both_widths() {
+    let dir = ScratchDir::new();
+    let owner = fresh_owner(&dir);
+    let widths: [Width; 2] = [
+        (
+            CfId::IndexJobs,
+            |value| LogicalValue::U32(value.try_into().unwrap()),
+            4,
+            0xff,
+            0x100,
+            u32::MAX.into(),
+        ),
+        (
+            CfId::Nodes,
+            LogicalValue::U64,
+            8,
+            0xffff,
+            0x1_0000,
+            u64::MAX,
+        ),
+    ];
+    for (family, logical, width, low, high, max) in widths {
+        let sorted = [0, 1, low, high, max - 1, max];
+        let writes = [(
+            family,
+            insertion_order(sorted.len())
+                .into_iter()
+                .map(|at| logical(sorted[at]))
+                .collect(),
+        )];
+        persisted_order(&owner, &writes);
+
+        use TraversalBound::Unbounded as Un;
+        let incl = |value| TraversalBound::Included(logical(value));
+        let excl = |value| TraversalBound::Excluded(logical(value));
+        let cases = [
+            ("unbounded", Un, Un, 0..6),
+            ("included carry", incl(low), incl(high), 2..4),
+            ("excluded lower", excl(low), incl(high), 3..4),
+            ("excluded upper", incl(low), excl(high), 2..3),
+            ("lower only", incl(max - 1), Un, 4..6),
+            ("upper only", Un, excl(1), 0..1),
+            ("singleton", incl(low), incl(low), 2..3),
+            ("equal excluded empty", excl(low), incl(low), 0..0),
+            ("reversed", incl(high), incl(low), 0..0),
+        ];
+        for (name, start, end, span) in cases {
+            let expected: Vec<Vec<u8>> =
+                sorted[span].iter().map(|value| be(*value, width)).collect();
+            assert_eq!(
+                traversed(&owner, family, start, end),
+                expected,
+                "{family:?}, {name}"
+            );
+        }
+    }
 }
 
 #[test]

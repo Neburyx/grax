@@ -42,7 +42,7 @@ mod phase5_statement {
         ValueSource,
     };
     use grax_storage::{
-        order_key, Catalog, CatalogRow, CommitEffects, Database, EffectsSink, FaultPlan,
+        order_key, Catalog, CatalogRow, CommitEffects, Database, DictKind, EffectsSink, FaultPlan,
         Generation, IndexId, IndexJobId, IndexReadProduct, IndexState, JobKind, JobRecord,
         JobStatus, RefCatalog, SchedulerJoinError, StorageError, WriteLimits,
     };
@@ -3458,6 +3458,231 @@ mod phase5_statement {
         })
         .unwrap();
         (owned, plan)
+    }
+
+    /// An effects sink that reports entering `consume` and then waits to be released, which holds the
+    /// statement between its durable commit and its scheduler wake.
+    struct BlockingSink {
+        arrived: std::sync::mpsc::SyncSender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        consumed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl EffectsSink for BlockingSink {
+        fn consume(&self, _effects: CommitEffects) {
+            self.consumed
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _ = self.arrived.try_send(());
+            // The timeout only bounds a test that never releases.
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn create_index_statement_publishes_before_its_effects_are_consumed_and_wakes_once() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("statement-publish-order").unwrap(),
+        );
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let consumed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = Box::new(BlockingSink {
+            arrived: arrived_tx,
+            release: Mutex::new(release_rx),
+            consumed: Arc::clone(&consumed),
+        });
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits_and_sink(path, WriteLimits::default(), sink)
+        })
+        .unwrap();
+        let db = owned.handle();
+
+        // Its snapshot predates the statement, so it can only resolve a name through the shared
+        // dictionary cache.
+        let retained = db.catalog().unwrap();
+        let same_age = db.snapshot_read().unwrap();
+        assert_eq!(retained.label_id("Published").unwrap(), None);
+        assert_eq!(retained.propkey_id("field").unwrap(), None);
+        let before_seq = db.commit_seq().unwrap();
+        let before_wakes = db.post_commit_wake_count();
+
+        let worker_db = db.clone();
+        let worker = std::thread::spawn(move || {
+            execute_statement(
+                &worker_db,
+                "CREATE INDEX ON :Published(field)",
+                &HashMap::new(),
+                &MemoryGovernor::new(1 << 20),
+                Caps::default(),
+                QueryLogCtx::default(),
+            )
+        });
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the statement must reach the effects sink");
+
+        assert_eq!(db.commit_seq().unwrap(), before_seq + 1);
+        let rows = db.index_ddl_rows_for_test().unwrap();
+        assert_eq!((rows.definitions.len(), rows.jobs.len()), (1, 1));
+        assert!(retained.label_id("Published").unwrap().is_some());
+        assert!(retained.propkey_id("field").unwrap().is_some());
+        // A snapshot of that age holds no dictionary row, so the answer came from the cache.
+        assert_eq!(
+            same_age.dict_id_raw(DictKind::Label, "Published").unwrap(),
+            None
+        );
+        assert_eq!(db.post_commit_wake_count(), before_wakes);
+
+        release_tx.send(()).unwrap();
+        drop(release_tx);
+        let outcome = worker.join().unwrap();
+        assert!(
+            matches!(outcome, Ok(StatementOutcome::Ddl { .. })),
+            "got {outcome:?}"
+        );
+        assert_eq!(db.post_commit_wake_count(), before_wakes + 1);
+        assert_eq!(consumed.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(db.commit_seq().unwrap(), before_seq + 1);
+
+        drop(same_age);
+        drop(retained);
+        owned.close().unwrap();
+    }
+
+    /// Releases a held commit, also when the test unwinds, so a failed assertion cannot strand the
+    /// writer.
+    struct ReleaseHeldCommit(FaultPlan);
+
+    impl Drop for ReleaseHeldCommit {
+        fn drop(&mut self) {
+            self.0.release_blocked_commit();
+        }
+    }
+
+    #[test]
+    fn create_index_statement_publishes_nothing_while_its_commit_is_held() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("statement-held-commit").unwrap(),
+        );
+        let (owned, plan) = open_backend_05f4(&authority);
+        let db = owned.handle();
+        let retained = db.catalog().unwrap();
+        assert_eq!(retained.label_id("Held").unwrap(), None);
+        assert_eq!(retained.propkey_id("field").unwrap(), None);
+        let before_seq = db.commit_seq().unwrap();
+        let before_wakes = db.post_commit_wake_count();
+
+        plan.arm_blocked_commit();
+        let held = ReleaseHeldCommit(plan.clone());
+        let worker_db = db.clone();
+        let worker = std::thread::spawn(move || {
+            execute_statement(
+                &worker_db,
+                "CREATE INDEX ON :Held(field)",
+                &HashMap::new(),
+                &MemoryGovernor::new(1 << 20),
+                Caps::default(),
+                QueryLogCtx::default(),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while plan.blocked_commit_arrivals() == 0 {
+            assert!(
+                !worker.is_finished() && std::time::Instant::now() < deadline,
+                "the statement's commit must reach the barrier"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(db.commit_seq().unwrap(), before_seq);
+        assert_eq!(retained.label_id("Held").unwrap(), None);
+        assert_eq!(retained.propkey_id("field").unwrap(), None);
+        assert_names_unresolved(db, "Held", "field");
+        assert_nothing_stored(db);
+        assert_eq!(db.post_commit_wake_count(), before_wakes);
+
+        drop(held);
+        let outcome = worker.join().unwrap();
+        assert!(
+            matches!(outcome, Ok(StatementOutcome::Ddl { .. })),
+            "got {outcome:?}"
+        );
+        assert_eq!(db.commit_seq().unwrap(), before_seq + 1);
+        assert!(retained.label_id("Held").unwrap().is_some());
+        assert!(retained.propkey_id("field").unwrap().is_some());
+        assert_eq!(db.post_commit_wake_count(), before_wakes + 1);
+
+        drop(retained);
+        owned.close().unwrap();
+    }
+
+    fn assert_names_unresolved(db: &Database, label: &str, propkey: &str) {
+        let catalog = db.catalog().unwrap();
+        assert_eq!(catalog.label_id(label).unwrap(), None);
+        assert_eq!(catalog.propkey_id(propkey).unwrap(), None);
+    }
+
+    fn assert_nothing_stored(db: &Database) {
+        assert_eq!(db.node_count().unwrap(), 0);
+        let rows = db.index_ddl_rows_for_test().unwrap();
+        assert!(rows.definitions.is_empty(), "no index definition");
+        assert!(rows.jobs.is_empty(), "no index job");
+    }
+
+    #[test]
+    fn failed_statement_commit_publishes_no_name_and_wakes_nothing() {
+        // The first would wake the scheduler; the second would store a node.
+        for src in [
+            "CREATE INDEX ON :Unpublished(field)",
+            "CREATE (n:Unpublished {field: 1})",
+        ] {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve("statement-failed-commit").unwrap(),
+            );
+            let (owned, plan) = open_backend_05f4(&authority);
+            let db = owned.handle();
+            let retained = db.catalog().unwrap();
+            assert_eq!(retained.label_id("Unpublished").unwrap(), None);
+            assert_eq!(retained.propkey_id("field").unwrap(), None);
+            let before_seq = db.commit_seq().unwrap();
+            let before_wakes = db.post_commit_wake_count();
+
+            plan.arm_next_commit_failure();
+            let outcome = execute_statement(
+                db,
+                src,
+                &HashMap::new(),
+                &MemoryGovernor::new(1 << 20),
+                Caps::default(),
+                QueryLogCtx::default(),
+            );
+            let failure = match outcome {
+                Ok(outcome) => panic!("`{src}` must fail at commit, got {outcome:?}"),
+                Err(failure) => failure,
+            };
+            assert_eq!(failure.code, ErrorCode::IoError, "`{src}`");
+
+            assert_eq!(retained.label_id("Unpublished").unwrap(), None, "`{src}`");
+            assert_eq!(retained.propkey_id("field").unwrap(), None, "`{src}`");
+            assert_names_unresolved(db, "Unpublished", "field");
+            assert_no_wake_or_leaked_writer_05f4(db, before_wakes);
+            assert_eq!(db.commit_seq().unwrap(), before_seq, "`{src}`");
+            assert_nothing_stored(db);
+
+            drop(retained);
+            drop(owned);
+            let reopened =
+                OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+            let db = reopened.handle();
+            assert_eq!(db.commit_seq().unwrap(), before_seq, "`{src}`");
+            assert_names_unresolved(db, "Unpublished", "field");
+            assert_nothing_stored(db);
+            reopened.close().unwrap();
+        }
     }
 
     /// The 05f4 acceptance test: the ten materially

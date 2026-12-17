@@ -221,16 +221,20 @@ mod tests {
     use crate::kv::owner::DatabaseOwner;
     use crate::{
         kv::{
-            batch::MutationBatch, codec::LogicalValue, point::PointRead,
-            traversal::BorrowingTraversal, write::WriteSession,
+            batch::MutationBatch,
+            codec::LogicalValue,
+            point::PointRead,
+            traversal::{BorrowingTraversal, SnapshotTraversal},
+            write::WriteSession,
         },
         tables,
     };
 
     use super::super::{
         fixtures::{
-            assert_codec, assert_not_impl, commit_puts, fresh_owner, reopen, samples,
-            write_all_samples, Owned, BATCH_EXTENDED, BATCH_TRAVERSAL, LOCAL_TRAVERSAL,
+            assert_codec, assert_not_impl, case_bounds, collect_owned, commit_puts, fresh_owner,
+            ranges_over, reopen, samples, stored_rows, write_all_samples, Owned, RangeCase,
+            BATCH_EXTENDED, BATCH_TRAVERSAL, LOCAL_TRAVERSAL,
         },
         scratch::ScratchDir,
     };
@@ -914,6 +918,172 @@ mod tests {
         );
         assert_eq!(session.live.count(), 0);
         put_node(&session, 2).unwrap();
+    }
+
+    #[test]
+    fn composite_count_families_traverse_one_type_stored_keys_and_gaps() {
+        // Each family's key is a prefix followed by a type. The stored rows are one before the
+        // prefix under test, two types of it and one after it.
+        struct Family {
+            family: CfId,
+            rows: [(Owned, Owned); 4],
+            every_type: (Vec<u8>, Vec<u8>),
+            one_type: (Vec<u8>, Vec<u8>),
+            gap: (Vec<u8>, Vec<u8>),
+        }
+
+        let pair = |a, b, ty, edge| tables::k_pair(a, b, ty, edge).to_vec();
+        let degree = |node, dir, ty| tables::k_degree(node, dir, ty).to_vec();
+        let node_type = |node, ty| tables::k_node_ty(node, ty).to_vec();
+        let row = |key: Vec<u8>, value: Owned| (Owned::Bytes(key), value);
+        let families = [
+            Family {
+                family: CfId::OutPair,
+                rows: [
+                    row(pair(1, 9, 10, 5), Owned::Unit),
+                    row(pair(2, 3, 10, 100), Owned::Unit),
+                    row(pair(2, 3, 20, 101), Owned::Unit),
+                    row(pair(3, 1, 10, 102), Owned::Unit),
+                ],
+                every_type: (pair(2, 3, 0, 0), pair(2, 3, u32::MAX, u64::MAX)),
+                one_type: (pair(2, 3, 10, 0), pair(2, 3, 10, u64::MAX)),
+                gap: (pair(2, 4, 0, 0), pair(2, 4, u32::MAX, u64::MAX)),
+            },
+            Family {
+                family: CfId::Degree,
+                rows: [
+                    row(degree(1, 1, 30), Owned::U64(7)),
+                    row(degree(2, 0, 10), Owned::U64(1)),
+                    row(degree(2, 0, 20), Owned::U64(2)),
+                    row(degree(2, 1, 10), Owned::U64(3)),
+                ],
+                every_type: (degree(2, 0, 0), degree(2, 0, u32::MAX)),
+                one_type: (degree(2, 0, 10), degree(2, 0, 10)),
+                gap: (degree(2, 0, 11), degree(2, 0, 19)),
+            },
+            Family {
+                family: CfId::SelfLoopDegree,
+                rows: [
+                    row(node_type(1, 30), Owned::U64(7)),
+                    row(node_type(2, 10), Owned::U64(1)),
+                    row(node_type(2, 20), Owned::U64(2)),
+                    row(node_type(3, 10), Owned::U64(3)),
+                ],
+                every_type: (node_type(2, 0), node_type(2, u32::MAX)),
+                one_type: (node_type(2, 10), node_type(2, 10)),
+                gap: (node_type(2, 11), node_type(2, 19)),
+            },
+        ];
+
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        let puts: Vec<_> = families
+            .iter()
+            .flat_map(|case| {
+                case.rows
+                    .iter()
+                    .rev()
+                    .map(|(key, value)| (case.family, key.clone(), value.clone()))
+            })
+            .collect();
+        commit_puts(&owner, &puts);
+        let snapshot = owner.begin_read().unwrap();
+        let session = owner.begin_write().unwrap();
+        let read = session.local_read();
+
+        for Family {
+            family,
+            rows,
+            every_type,
+            one_type,
+            gap,
+        } in &families
+        {
+            let expected = stored_rows(rows);
+            let ends = |name, (low, high): &(Vec<u8>, Vec<u8>), inside| -> RangeCase {
+                let key = |bytes: &Vec<u8>| Some(Owned::Bytes(bytes.clone()));
+                (name, key(low), key(high), inside)
+            };
+            let stored = (expected[1].0.clone(), expected[2].0.clone());
+            for (name, start, end, inside) in [
+                ends("every type", every_type, 1..3),
+                ends("one type", one_type, 1..2),
+                ends("the stored keys", &stored, 1..3),
+                ends("a gap", gap, 0..0),
+            ] {
+                let mut owned = snapshot
+                    .traverse(*family, case_bounds(&start, &end))
+                    .unwrap();
+                assert_eq!(
+                    collect_owned(&mut owned),
+                    expected[inside.clone()],
+                    "{family:?}, {name}, owned cursor"
+                );
+                let mut local = read
+                    .borrowing_traversal(*family, case_bounds(&start, &end))
+                    .unwrap();
+                assert_eq!(
+                    collect(&mut local),
+                    expected[inside],
+                    "{family:?}, {name}, local cursor"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batch_index_families_traverse_pending_rows_within_bounds() {
+        let bytes = |value: &[u8]| Owned::Bytes(value.to_vec());
+        let catalog = |id| bytes(&tables::k_gen(id, 1));
+        let families = [
+            (
+                CfId::IndexCatalog,
+                [200, 201, 202, 205, 206].map(catalog),
+                [203, 204].map(catalog),
+                (catalog(203), catalog(204)),
+            ),
+            (
+                CfId::IndexJobs,
+                [200, 201, 202, 205, 206].map(Owned::U32),
+                [203, 204].map(Owned::U32),
+                (Owned::U32(203), Owned::U32(204)),
+            ),
+        ];
+
+        for (family, kept, discarded, gap) in families {
+            let dir = ScratchDir::new();
+            let owner = fresh_owner(&dir);
+            let rows: Vec<(Owned, Owned)> = kept
+                .iter()
+                .enumerate()
+                .map(|(at, key)| (key.clone(), bytes(&[at as u8; 3])))
+                .collect();
+            // The third row and everything discarded differ between the store and the batch.
+            let [deleted, short_lived] = discarded;
+            let mut committed: Vec<_> = [&rows[0], &rows[1], &rows[3], &rows[4]]
+                .into_iter()
+                .map(|(key, value)| (family, key.clone(), value.clone()))
+                .collect();
+            committed.push((family, deleted.clone(), bytes(b"stored")));
+            commit_puts(&owner, &committed);
+
+            let session = owner.begin_write().unwrap();
+            let mut batch = session.mutation_batch().unwrap();
+            batch.blind_delete(family, deleted.logical()).unwrap();
+            batch
+                .blind_put(family, rows[2].0.logical(), rows[2].1.logical())
+                .unwrap();
+            batch
+                .blind_put(family, short_lived.logical(), LogicalValue::Bytes(b"gone"))
+                .unwrap();
+            batch.blind_delete(family, short_lived.logical()).unwrap();
+
+            let expected = stored_rows(&rows);
+            for (name, start, end, inside) in ranges_over(&rows, gap) {
+                let mut cursor = batch.traverse(family, case_bounds(&start, &end)).unwrap();
+                assert_eq!(collect(&mut cursor), expected[inside], "{family:?}, {name}");
+            }
+        }
     }
 
     #[test]

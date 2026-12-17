@@ -283,9 +283,10 @@ mod tests {
     use super::super::{
         definitions::default_family_is_empty,
         fixtures::{
-            assert_codec, collect_owned, commit_puts, expect_err, fresh_owner, native_snapshots,
-            owner_without, raw_rows, reopen, samples, write_all_samples, Owned, ENTRY_COUNT,
-            NODE_ID, SESSION_BLIND_PUT, SNAPSHOT_TRAVERSAL, STORED_BYTES,
+            assert_codec, case_bounds, collect_owned, commit_puts, expect_err, fresh_owner,
+            native_snapshots, owner_without, ranges_over, raw_rows, reopen, samples, stored_rows,
+            write_all_samples, Owned, ENTRY_COUNT, NODE_ID, SESSION_BLIND_PUT, SNAPSHOT_TRAVERSAL,
+            STORED_BYTES,
         },
         lifecycle::RocksDatabaseLifecycle,
         scratch::ScratchDir,
@@ -832,5 +833,311 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    /// Commits `rows` in reverse key order, so the order read back is the engine's. The name and
+    /// definition families are written by the session only.
+    fn seed(owner: &RocksDatabaseOwner, family: CfId, rows: &[(Owned, Owned)]) {
+        let session = owner.begin_write().unwrap();
+        for (key, value) in rows.iter().rev() {
+            if SESSION_BLIND_PUT.contains(&family) {
+                session
+                    .blind_put(family, key.logical(), value.logical())
+                    .unwrap();
+            } else {
+                session
+                    .mutation_batch()
+                    .unwrap()
+                    .blind_put(family, key.logical(), value.logical())
+                    .unwrap();
+            }
+        }
+        session.commit().unwrap();
+    }
+
+    fn check_ranges(
+        snapshot: &RocksSnapshot<()>,
+        family: CfId,
+        rows: &[(Owned, Owned)],
+        gap: (Owned, Owned),
+    ) {
+        let expected = stored_rows(rows);
+        for (name, start, end, inside) in ranges_over(rows, gap) {
+            let mut cursor = snapshot
+                .traverse(family, case_bounds(&start, &end))
+                .unwrap();
+            assert_eq!(
+                collect_owned(&mut cursor),
+                expected[inside],
+                "{family:?}, {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn name_and_definition_families_traverse_bounded_ranges_and_count_their_rows() {
+        let names = |ids: &[u32]| -> Vec<(Owned, Owned)> {
+            const NAMES: [&str; 6] = ["f", "a", "e", "b", "d", "c"];
+            ids.iter()
+                .zip(NAMES)
+                .map(|(id, name)| (Owned::U32(*id), Owned::Utf8(name)))
+                .collect()
+        };
+        let definition = |label, prop| Owned::Bytes(tables::k_gen(label, prop).to_vec());
+        let definitions: Vec<(Owned, Owned)> =
+            [(1, 9), (2, 3), (2, 7), (4, 1), (5, 2), (6, 6), (7, 7)]
+                .into_iter()
+                .map(|(label, prop)| (definition(label, prop), definition(prop, label)))
+                .collect();
+        let gap = || (Owned::U32(21), Owned::U32(29));
+        // A different number of rows in each, so a count taken from the wrong family shows.
+        let families = [
+            (CfId::LabelRev, names(&[10, 20, 30, 40]), gap()),
+            (CfId::ReltypeRev, names(&[10, 20, 30, 40, 50]), gap()),
+            (CfId::PropkeyRev, names(&[10, 20, 30, 40, 50, 60]), gap()),
+            (
+                CfId::IndexByDefinition,
+                definitions,
+                (definition(2, 4), definition(2, 6)),
+            ),
+        ];
+
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        for (family, rows, _) in &families {
+            seed(&owner, *family, rows);
+        }
+        let snapshot = owner.begin_read().unwrap();
+        for (family, rows, gap) in families {
+            assert_eq!(
+                snapshot.entry_count(family).unwrap(),
+                rows.len() as u64,
+                "{family:?}"
+            );
+            check_ranges(&snapshot, family, &rows, gap);
+        }
+    }
+
+    #[test]
+    fn index_families_traverse_bounded_ranges_through_the_snapshot() {
+        let catalog = |id| Owned::Bytes(tables::k_gen(id, 1).to_vec());
+        let row = |id: u32| Owned::Bytes(id.to_be_bytes().repeat(2));
+        let ids = [1, 2, 0x100, 0x1_0000];
+        let families = [
+            (
+                CfId::IndexCatalog,
+                ids.map(|id| (catalog(id), row(id))),
+                (catalog(3), catalog(0xFF)),
+            ),
+            (
+                CfId::IndexJobs,
+                ids.map(|id| (Owned::U32(id), row(id))),
+                (Owned::U32(3), Owned::U32(0xFF)),
+            ),
+        ];
+
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        let empty = owner.begin_read().unwrap();
+        for (family, _, _) in &families {
+            let mut cursor = empty.traverse(*family, unbounded()).unwrap();
+            assert!(collect_owned(&mut cursor).is_empty(), "{family:?}");
+        }
+        drop(empty);
+        for (family, rows, _) in &families {
+            seed(&owner, *family, rows);
+        }
+        let snapshot = owner.begin_read().unwrap();
+        for (family, rows, gap) in families {
+            check_ranges(&snapshot, family, &rows, gap);
+        }
+        assert_codec(
+            snapshot.entry_count(CfId::IndexCatalog),
+            "snapshot entry count is unsupported for family index_catalog",
+        );
+    }
+
+    #[test]
+    fn meta_text_and_reltype_count_ranges_traverse_through_the_snapshot() {
+        // Every commit also stores `commit_seq` in `meta`, which sorts before these names.
+        let meta = [("m_alpha", 1), ("m_beta", 2), ("m_delta", 3), ("m_zeta", 4)]
+            .map(|(key, value)| (Owned::Utf8(key), Owned::Bytes(vec![value])));
+        let counts = [10, 20, 30, 0x100].map(|id| (Owned::U32(id), Owned::U64(u64::from(id) + 1)));
+
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        seed(&owner, CfId::Meta, &meta);
+        seed(&owner, CfId::StatReltypeCount, &counts);
+        let snapshot = owner.begin_read().unwrap();
+
+        let expected = stored_rows(&meta);
+        for (name, start, end, inside) in
+            ranges_over(&meta, (Owned::Utf8("m_bz"), Owned::Utf8("m_c")))
+        {
+            // An unbounded read also yields the sequence row.
+            if start.is_none() {
+                continue;
+            }
+            let mut cursor = snapshot
+                .traverse(CfId::Meta, case_bounds(&start, &end))
+                .unwrap();
+            assert_eq!(collect_owned(&mut cursor), expected[inside], "Meta, {name}");
+        }
+        let all = collect_owned(&mut snapshot.traverse(CfId::Meta, unbounded()).unwrap());
+        assert_eq!(all.len(), 5, "Meta, unbounded");
+        assert_eq!(all[0].0, tables::M_COMMIT_SEQ.as_bytes(), "Meta, unbounded");
+        assert_eq!(all[1..], expected, "Meta, unbounded");
+
+        check_ranges(
+            &snapshot,
+            CfId::StatReltypeCount,
+            &counts,
+            (Owned::U32(11), Owned::U32(19)),
+        );
+    }
+
+    #[test]
+    fn composite_adjacency_bounds_keep_their_disposition_and_reject_malformed_ends() {
+        let out = |node, ty, edge| tables::k_out(node, ty, edge);
+        let stored = [
+            out(1, 7, 1),
+            out(2, 1, 10),
+            out(2, 1, 11),
+            out(2, 2, 12),
+            out(2, 3, 13),
+            out(3, 1, 14),
+        ];
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        let rows: Vec<_> = stored
+            .iter()
+            .map(|key| (Owned::Bytes(key.to_vec()), Owned::U64(9)))
+            .collect();
+        seed(&owner, CfId::OutAdj, &rows);
+        let snapshot = owner.begin_read().unwrap();
+
+        // Two stored keys, and the two ends of the empty stretch between types 1 and 2.
+        let (low, high) = (out(2, 1, 11), out(2, 2, 12));
+        let (gap_low, gap_high) = (out(2, 1, u64::MAX), out(2, 2, 0));
+        /// A stored key and whether the end includes it.
+        type Edge = Option<([u8; 20], bool)>;
+        let edges: [(&str, Edge); 7] = [
+            ("open", None),
+            ("from low", Some((low, true))),
+            ("past low", Some((low, false))),
+            ("from high", Some((high, true))),
+            ("past high", Some((high, false))),
+            ("gap low", Some((gap_low, true))),
+            ("gap high", Some((gap_high, true))),
+        ];
+        fn bound(edge: &Edge) -> TraversalBound<'_> {
+            match edge {
+                None => TraversalBound::Unbounded,
+                Some((key, true)) => TraversalBound::Included(LogicalValue::Bytes(key)),
+                Some((key, false)) => TraversalBound::Excluded(LogicalValue::Bytes(key)),
+            }
+        }
+        for (from, start) in &edges {
+            for (to, end) in &edges {
+                let bounds = TraversalBounds {
+                    start: bound(start),
+                    end: bound(end),
+                };
+                let expected: Vec<Vec<u8>> = stored
+                    .iter()
+                    .filter(|key| match start {
+                        None => true,
+                        Some((edge, true)) => *key >= edge,
+                        Some((edge, false)) => *key > edge,
+                    })
+                    .filter(|key| match end {
+                        None => true,
+                        Some((edge, true)) => *key <= edge,
+                        Some((edge, false)) => *key < edge,
+                    })
+                    .map(|key| key.to_vec())
+                    .collect();
+                let mut cursor = snapshot.traverse(CfId::OutAdj, bounds).unwrap();
+                let keys: Vec<_> = collect_owned(&mut cursor)
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect();
+                assert_eq!(keys, expected, "start {from}, end {to}");
+            }
+        }
+
+        let short = [0u8; 19];
+        for (name, value) in [
+            ("an id", LogicalValue::U64(1)),
+            ("19 bytes", LogicalValue::Bytes(&short)),
+        ] {
+            for (side, start, end) in [
+                (
+                    "start",
+                    TraversalBound::Included(value),
+                    TraversalBound::Unbounded,
+                ),
+                (
+                    "end",
+                    TraversalBound::Unbounded,
+                    TraversalBound::Included(value),
+                ),
+            ] {
+                let result = snapshot.traverse(CfId::OutAdj, TraversalBounds { start, end });
+                assert!(
+                    matches!(result, Err(StorageError::Codec(_))),
+                    "{name} as the {side}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn neighbor_reads_are_ordered_by_type_then_edge_and_filtered_by_type() {
+        let dir = ScratchDir::new();
+        let database = Database::create(dir.store()).unwrap();
+        let node = || database.create_node(vec![], PropMap::new()).unwrap();
+        let [source, lonely, first, second, third] = [node(), node(), node(), node(), node()];
+        let edge = |from, to, ty| {
+            database
+                .create_edge(from, to, RelTypeId(ty), PropMap::new())
+                .unwrap()
+        };
+        let ninth = edge(source, first, 9);
+        let early = edge(source, second, 3);
+        let late = edge(source, third, 3);
+        // An edge of another node, past the last one of `source` in key order.
+        edge(first, source, 1);
+
+        let view = database.snapshot_read().unwrap();
+        let read =
+            |node: NodeId, ty| crate::snapshot_out_raw(view.lease(), node.get(), ty).unwrap();
+        let row = |edge: grax_core::EdgeId, to: NodeId, ty: u32| (edge.get(), to.get(), ty);
+        assert_eq!(
+            read(source, None),
+            vec![
+                row(early, second, 3),
+                row(late, third, 3),
+                row(ninth, first, 9)
+            ]
+        );
+        assert_eq!(
+            read(source, Some(3)),
+            vec![row(early, second, 3), row(late, third, 3)]
+        );
+        assert_eq!(read(source, Some(9)), vec![row(ninth, first, 9)]);
+        assert!(read(source, Some(5)).is_empty());
+        assert!(read(lonely, None).is_empty());
+        drop(view);
+
+        assert_eq!(
+            database.out_neighbors(source).unwrap(),
+            vec![
+                (early, second, RelTypeId(3)),
+                (late, third, RelTypeId(3)),
+                (ninth, first, RelTypeId(9)),
+            ]
+        );
+        assert!(database.out_neighbors(lonely).unwrap().is_empty());
     }
 }

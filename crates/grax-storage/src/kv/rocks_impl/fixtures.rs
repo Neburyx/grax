@@ -16,7 +16,7 @@ use crate::{
         },
         lifecycle::{DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind},
         owner::{DatabaseOwner, InitializationSession},
-        traversal::OwnedTraversal,
+        traversal::{OwnedTraversal, TraversalBound, TraversalBounds},
         write::WriteSession,
     },
     prop_index::{
@@ -381,7 +381,7 @@ impl Owned {
     }
 
     /// The bytes the family's codec must produce, spelled out independently of it.
-    fn expected_bytes(&self) -> Vec<u8> {
+    pub(super) fn expected_bytes(&self) -> Vec<u8> {
         match self {
             Self::U32(value) => value.to_be_bytes().to_vec(),
             Self::U64(value) => value.to_be_bytes().to_vec(),
@@ -617,4 +617,49 @@ pub(super) fn commit_puts(owner: &RocksDatabaseOwner, rows: &[(CfId, Owned, Owne
         }
     }
     session.commit().unwrap()
+}
+
+/// One range read back from stored rows: what it shows, its inclusive ends (`None` is unbounded)
+/// and which of the rows, in key order, fall inside it.
+pub(super) type RangeCase = (
+    &'static str,
+    Option<Owned>,
+    Option<Owned>,
+    std::ops::Range<usize>,
+);
+
+pub(super) fn case_bounds<'a>(
+    start: &'a Option<Owned>,
+    end: &'a Option<Owned>,
+) -> TraversalBounds<'a> {
+    let bound = |edge: &'a Option<Owned>| match edge {
+        Some(key) => TraversalBound::Included(key.logical()),
+        None => TraversalBound::Unbounded,
+    };
+    TraversalBounds {
+        start: bound(start),
+        end: bound(end),
+    }
+}
+
+/// What a cursor over `rows` yields.
+pub(super) fn stored_rows(rows: &[(Owned, Owned)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    rows.iter()
+        .map(|(key, value)| (key.expected_bytes(), value.expected_bytes()))
+        .collect()
+}
+
+/// The ranges a keyed family is read with. `rows` holds at least four rows in key order, so each
+/// narrowed range has a row on both sides of it; `gap` lies between two neighbouring keys.
+pub(super) fn ranges_over(rows: &[(Owned, Owned)], gap: (Owned, Owned)) -> Vec<RangeCase> {
+    let count = rows.len();
+    assert!(count >= 4, "too few rows to surround a range");
+    let key = |at: usize| Some(rows[at].0.clone());
+    vec![
+        ("unbounded", None, None, 0..count),
+        ("first to last key", key(0), key(count - 1), 0..count),
+        ("inner keys", key(1), key(count - 2), 1..count - 1),
+        ("one key", key(1), key(1), 1..2),
+        ("a gap", Some(gap.0), Some(gap.1), 0..0),
+    ]
 }

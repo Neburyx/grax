@@ -1138,4 +1138,223 @@ mod tests {
             assert_eq!(equal, left.1 == right.1, "{:?} and {:?}", left.0, right.0);
         }
     }
+
+    #[test]
+    fn ordering_proof_mapping_rejects_every_coverage_drift_class() {
+        let complete = complete_ordering_proof_mapping();
+        validate_ordering_proof_mapping(&complete, &CfId::ALL).unwrap();
+
+        let mut missing = complete.clone();
+        missing.remove(0);
+
+        let mut unexpected_inventory = CfId::ALL.to_vec();
+        unexpected_inventory.retain(|family| *family != complete[0].family);
+
+        let mut duplicate = complete.clone();
+        duplicate.push(complete[0]);
+
+        let mut conflicting = complete.clone();
+        conflicting.push(OrderingProofEntry {
+            proof: OrderingProof::VariablePropertyIndex,
+            ..complete[0]
+        });
+
+        let mut wrong = complete.clone();
+        let label_index = wrong
+            .iter()
+            .position(|entry| entry.family == CfId::LabelIndex)
+            .unwrap();
+        wrong[label_index].proof = OrderingProof::FixedComposite(FixedShape::NodeTy);
+
+        let mut wrong_name = complete.clone();
+        wrong_name[0].expected_name = "renamed_nodes";
+
+        let mut wrong_codec = complete.clone();
+        wrong_codec[0].expected_codec = Codec::U32;
+
+        let mut short_inventory = CfId::ALL.to_vec();
+        let removed = short_inventory.remove(0);
+        let mut short_mapping = complete.clone();
+        short_mapping.retain(|entry| entry.family != removed);
+
+        let mut reordered_inventory = CfId::ALL;
+        reordered_inventory.swap(0, 1);
+
+        let mut duplicate_inventory = CfId::ALL;
+        duplicate_inventory[1] = duplicate_inventory[0];
+
+        for (name, mapping, inventory, class) in [
+            (
+                "missing mapping entry",
+                missing.as_slice(),
+                CfId::ALL.as_slice(),
+                "class=missing-disposition",
+            ),
+            (
+                "unexpected mapping entry",
+                complete.as_slice(),
+                unexpected_inventory.as_slice(),
+                "class=unexpected-family",
+            ),
+            (
+                "duplicate mapping entry",
+                duplicate.as_slice(),
+                CfId::ALL.as_slice(),
+                "class=duplicate-disposition",
+            ),
+            (
+                "conflicting mapping entry",
+                conflicting.as_slice(),
+                CfId::ALL.as_slice(),
+                "class=conflicting-disposition",
+            ),
+            (
+                "wrong proof disposition",
+                wrong.as_slice(),
+                CfId::ALL.as_slice(),
+                "class=wrong-disposition",
+            ),
+            (
+                "stable persisted name drift",
+                wrong_name.as_slice(),
+                CfId::ALL.as_slice(),
+                "class=name-mismatch",
+            ),
+            (
+                "neutral key codec drift",
+                wrong_codec.as_slice(),
+                CfId::ALL.as_slice(),
+                "class=codec-mismatch",
+            ),
+            (
+                "family total drift",
+                short_mapping.as_slice(),
+                short_inventory.as_slice(),
+                "class=family-total-drift",
+            ),
+            (
+                "inventory order drift",
+                complete.as_slice(),
+                reordered_inventory.as_slice(),
+                "class=inventory-membership-or-order-drift",
+            ),
+            (
+                "duplicate inventory identity",
+                complete.as_slice(),
+                duplicate_inventory.as_slice(),
+                "class=duplicate-inventory-family",
+            ),
+        ] {
+            let error = validate_ordering_proof_mapping(mapping, inventory).expect_err(name);
+            assert!(
+                error.contains(class),
+                "{name}: missing {class:?} in {error}"
+            );
+            for required in [
+                "ordering proof inventory divergence blocks Slice 2 acceptance",
+                "RD-005/RD-013",
+                "normalization is forbidden",
+            ] {
+                assert!(
+                    error.contains(required),
+                    "{name}: missing {required:?} in {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn composite_families_are_exactly_these_ten() {
+        let expected = [
+            (CfId::OutAdj, FixedShape::Out, Codec::Fixed20, "out_adj"),
+            (CfId::InAdj, FixedShape::Out, Codec::Fixed20, "in_adj"),
+            (CfId::OutPair, FixedShape::Pair, Codec::Fixed28, "out_pair"),
+            (
+                CfId::LabelIndex,
+                FixedShape::Label,
+                Codec::Fixed12,
+                "label_index",
+            ),
+            (CfId::Degree, FixedShape::Degree, Codec::Fixed13, "degree"),
+            (
+                CfId::SelfLoopDegree,
+                FixedShape::NodeTy,
+                Codec::Fixed12,
+                "self_loop_degree",
+            ),
+            (
+                CfId::IndexByDefinition,
+                FixedShape::IndexDef,
+                Codec::Fixed8,
+                "index_by_definition",
+            ),
+            (
+                CfId::IndexCatalog,
+                FixedShape::Generation,
+                Codec::Fixed8,
+                "index_catalog",
+            ),
+            (
+                CfId::StatIndexEntryCount,
+                FixedShape::Generation,
+                Codec::Fixed8,
+                "stat_index_entry_count",
+            ),
+            (
+                CfId::StatIndexDistinctCount,
+                FixedShape::Generation,
+                Codec::Fixed8,
+                "stat_index_distinct_count",
+            ),
+        ];
+        let actual = FIXED_COMPOSITE_FAMILIES
+            .map(|(family, shape, name)| (family, shape, family.descriptor().key, name));
+        assert_eq!(actual, expected);
+        for (family, shape, codec, name) in expected {
+            assert_eq!(family.descriptor().name, name);
+            assert_eq!(shape.codec(), codec, "{name}");
+        }
+        let pairs: Vec<CfId> = expected
+            .iter()
+            .filter(|(_, shape, _, _)| *shape == FixedShape::Pair)
+            .map(|(family, _, _, _)| *family)
+            .collect();
+        assert_eq!(pairs, [CfId::OutPair]);
+    }
+
+    #[test]
+    fn scalar_and_text_families_are_exactly_these_thirteen() {
+        use ScalarTextKind::{Utf8, U32, U64};
+        let expected = [
+            (CfId::Nodes, U64, Codec::U64, "nodes"),
+            (CfId::Edges, U64, Codec::U64, "edges"),
+            (CfId::LabelRev, U32, Codec::U32, "label_rev"),
+            (CfId::ReltypeRev, U32, Codec::U32, "reltype_rev"),
+            (CfId::PropkeyRev, U32, Codec::U32, "propkey_rev"),
+            (CfId::StatLabelCount, U32, Codec::U32, "stat_label_count"),
+            (
+                CfId::StatReltypeCount,
+                U32,
+                Codec::U32,
+                "stat_reltype_count",
+            ),
+            (
+                CfId::IndexNextGeneration,
+                U32,
+                Codec::U32,
+                "index_next_generation",
+            ),
+            (CfId::IndexJobs, U32, Codec::U32, "index_jobs"),
+            (CfId::Meta, Utf8, Codec::Utf8, "meta"),
+            (CfId::LabelFwd, Utf8, Codec::Utf8, "label_fwd"),
+            (CfId::ReltypeFwd, Utf8, Codec::Utf8, "reltype_fwd"),
+            (CfId::PropkeyFwd, Utf8, Codec::Utf8, "propkey_fwd"),
+        ];
+        let actual = SCALAR_TEXT_FAMILIES
+            .map(|(family, kind, name)| (family, kind, family.descriptor().key, name));
+        assert_eq!(actual, expected);
+        for (family, _, _, name) in expected {
+            assert_eq!(family.descriptor().name, name);
+        }
+    }
 }

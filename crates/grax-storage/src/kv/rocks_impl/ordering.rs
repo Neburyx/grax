@@ -6,29 +6,36 @@
 //! engine and without the codec, in an order defined by the keys' values, never by their bytes.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 use crate::kv::{
     batch::MutationBatch,
+    codec::LogicalValue,
     family::CfId,
     ordering_cases::{
         check_frozen_order_keys, check_frozen_prop_index_keys, complete_ordering_proof_mapping,
         directed_fixed_pairs, directed_variable_pairs, expected_ordering_proof, frozen_order_keys,
-        frozen_prop_index_keys, validate_ordering_proof_mapping, FixedKey, FixedShape,
-        OrderingProof, ScalarTextKind, VariableKey, FIXED_COMPOSITE_FAMILIES, U32_TRANSITIONS,
-        U64_TRANSITIONS,
+        frozen_prop_index_keys, generated_fixed_key, validate_ordering_proof_mapping, FixedKey,
+        FixedShape, OrderingProof, ScalarTextKind, VariableKey, FIXED_COMPOSITE_FAMILIES,
+        U32_TRANSITIONS, U64_TRANSITIONS,
     },
     owner::DatabaseOwner,
-    traversal::{SnapshotTraversal, TraversalBounds},
+    traversal::{SnapshotTraversal, TraversalBound, TraversalBounds},
     write::WriteSession,
 };
 use crate::{tables, StorageError};
 
 use super::{
+    definitions::column_family_name,
     fixtures::{
         collect_owned, fresh_owner, raw_rows, reopen, samples, Owned, SESSION_BLIND_PUT,
         SNAPSHOT_TRAVERSAL,
     },
     scratch::ScratchDir,
+    traversal::Scan,
     RocksDatabaseOwner,
 };
 
@@ -493,6 +500,297 @@ fn ordering_prop_index_frozen_bytes_are_the_persisted_keys() {
         assert!(persisted_case.rows.iter().any(|row| row.key == frozen));
     }
     prove(&[CfId::PropIndex]);
+}
+
+/// The key `step` away in the last field, if that field does not overflow.
+fn neighbour(key: FixedKey, step: i8) -> Option<FixedKey> {
+    let wide = |value: u64| value.checked_add_signed(step.into());
+    let narrow = |value: u32| value.checked_add_signed(step.into());
+    Some(match key {
+        FixedKey::Out { node, ty, edge } => FixedKey::Out {
+            node,
+            ty,
+            edge: wide(edge)?,
+        },
+        FixedKey::Pair { src, dst, ty, edge } => FixedKey::Pair {
+            src,
+            dst,
+            ty,
+            edge: wide(edge)?,
+        },
+        FixedKey::Label { label, node } => FixedKey::Label {
+            label,
+            node: wide(node)?,
+        },
+        FixedKey::Degree { node, dir, ty } => FixedKey::Degree {
+            node,
+            dir,
+            ty: narrow(ty)?,
+        },
+        FixedKey::NodeTy { node, ty } => FixedKey::NodeTy {
+            node,
+            ty: narrow(ty)?,
+        },
+        FixedKey::IndexDef { label, prop } => FixedKey::IndexDef {
+            label,
+            prop: narrow(prop)?,
+        },
+        FixedKey::Generation { index, generation } => FixedKey::Generation {
+            index,
+            generation: narrow(generation)?,
+        },
+    })
+}
+
+fn semantic(left: FixedKey, right: FixedKey) -> Ordering {
+    left.semantic_compare(right).unwrap()
+}
+
+/// A range end: the key, and whether the range includes it. `None` is unbounded.
+type End = Option<(FixedKey, bool)>;
+
+fn traversal_bound(end: Option<&(Vec<u8>, bool)>) -> TraversalBound<'_> {
+    match end {
+        None => TraversalBound::Unbounded,
+        Some((bytes, true)) => TraversalBound::Included(LogicalValue::Bytes(bytes)),
+        Some((bytes, false)) => TraversalBound::Excluded(LogicalValue::Bytes(bytes)),
+    }
+}
+
+/// The keys one bounded read yields. A family without a snapshot traversal is read by the
+/// adapter's scan over a raw iterator, which encodes and enforces the ends the same way.
+fn range_keys(owner: &RocksDatabaseOwner, family: CfId, start: End, end: End) -> Vec<Vec<u8>> {
+    let encoded = |end: End| end.map(|(key, included)| (fixed_bytes(key), included));
+    let (start, end) = (encoded(start), encoded(end));
+    let bounds = TraversalBounds {
+        start: traversal_bound(start.as_ref()),
+        end: traversal_bound(end.as_ref()),
+    };
+    let mut keys = Vec::new();
+    if SNAPSHOT_TRAVERSAL.contains(&family) {
+        let snapshot = owner.begin_read().unwrap();
+        let mut cursor = snapshot.traverse(family, bounds).unwrap();
+        keys.extend(collect_owned(&mut cursor).into_iter().map(|(key, _)| key));
+    } else {
+        let handle = owner.inner.cf_handle(column_family_name(family)).unwrap();
+        let mut iter = owner.inner.raw_iterator_cf(&handle);
+        let mut scan = Scan::new(family, bounds).unwrap();
+        while let Some(entry) = scan.step(&mut iter).unwrap() {
+            keys.push(entry.key().to_vec());
+        }
+    }
+    keys
+}
+
+#[test]
+fn ordering_fixed_composite_ranges_hold_for_every_bound_kind() {
+    let dir = ScratchDir::new();
+    let owner = fresh_owner(&dir);
+    let stored: Vec<(CfId, FixedShape, Vec<FixedKey>)> = FIXED_COMPOSITE_FAMILIES
+        .iter()
+        .map(|(family, shape, _)| {
+            let mut keys: Vec<FixedKey> = directed_fixed_pairs(*shape)
+                .into_iter()
+                .flat_map(|(left, right)| [left, right])
+                .collect();
+            keys.sort_by(|left, right| semantic(*left, *right));
+            keys.dedup_by(|left, right| semantic(*left, *right) == Ordering::Equal);
+            (*family, *shape, keys)
+        })
+        .collect();
+    let cases: Vec<Case> = stored
+        .iter()
+        .map(|(family, shape, keys)| fixed_case(*family, *shape, keys.clone()))
+        .collect();
+    write_cases(&owner, &cases);
+    drop(owner);
+    let owner = reopen(&dir);
+
+    let mut scanned = Vec::new();
+    for (family, shape, keys) in &stored {
+        let (family, count) = (*family, keys.len());
+        if !SNAPSHOT_TRAVERSAL.contains(&family) {
+            assert!(matches!(
+                owner
+                    .begin_read()
+                    .unwrap()
+                    .traverse(family, TraversalBounds::UNBOUNDED),
+                Err(StorageError::Codec(_))
+            ));
+            scanned.push(family);
+        }
+        let middle = [keys[count / 2], keys[count / 2 + 1]];
+        let mut ends = vec![
+            keys[0],
+            keys[1],
+            middle[0],
+            middle[1],
+            keys[count - 2],
+            keys[count - 1],
+            generated_fixed_key(*shape, 7, 0, 0, 7, 0, 0),
+            generated_fixed_key(*shape, 7, u64::MAX, u64::MAX, 7, u32::MAX, 1),
+        ];
+        ends.extend(
+            middle
+                .into_iter()
+                .flat_map(|key| [neighbour(key, -1), neighbour(key, 1)])
+                .flatten(),
+        );
+        ends.sort_by(|left, right| semantic(*left, *right));
+        ends.dedup_by(|left, right| semantic(*left, *right) == Ordering::Equal);
+        assert!(
+            ends.iter().any(|end| keys
+                .iter()
+                .all(|key| semantic(*key, *end) != Ordering::Equal)),
+            "{family:?}: every endpoint is a stored key"
+        );
+
+        let choices: Vec<End> = std::iter::once(None)
+            .chain(
+                ends.iter()
+                    .flat_map(|key| [Some((*key, true)), Some((*key, false))]),
+            )
+            .collect();
+        let mut ranges: Vec<(End, End)> = choices
+            .iter()
+            .flat_map(|start| choices.iter().map(|end| (*start, *end)))
+            .collect();
+        ranges.extend(keys.iter().flat_map(|key| {
+            [true, false].into_iter().flat_map(|included| {
+                let end = Some((*key, included));
+                [(end, None), (None, end)]
+            })
+        }));
+
+        for (start, end) in ranges {
+            let after_start = |key: FixedKey| match start {
+                None => true,
+                Some((from, true)) => semantic(key, from) != Ordering::Less,
+                Some((from, false)) => semantic(key, from) == Ordering::Greater,
+            };
+            let before_end = |key: FixedKey| match end {
+                None => true,
+                Some((to, true)) => semantic(key, to) != Ordering::Greater,
+                Some((to, false)) => semantic(key, to) == Ordering::Less,
+            };
+            let expected: Vec<Vec<u8>> = keys
+                .iter()
+                .filter(|key| after_start(**key) && before_end(**key))
+                .map(|key| fixed_bytes(*key))
+                .collect();
+            assert_eq!(
+                range_keys(&owner, family, start, end),
+                expected,
+                "{family:?}: start {start:?}, end {end:?}"
+            );
+        }
+    }
+    assert_eq!(
+        scanned,
+        [CfId::StatIndexEntryCount, CfId::StatIndexDistinctCount]
+    );
+}
+
+/// Mostly boundary values, so two generated keys often agree on their leading fields.
+fn wide_field() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        Just(0),
+        Just(0xff),
+        Just(0x100),
+        Just(u64::MAX),
+        any::<u64>()
+    ]
+}
+
+fn narrow_field() -> impl Strategy<Value = u32> {
+    prop_oneof![
+        Just(0),
+        Just(0xff),
+        Just(0x100),
+        Just(u32::MAX),
+        any::<u32>()
+    ]
+}
+
+/// The fields every shape picks its key from.
+fn key_fields() -> impl Strategy<Value = (u64, u64, u64, u32, u32, u8)> {
+    (
+        wide_field(),
+        wide_field(),
+        wide_field(),
+        narrow_field(),
+        narrow_field(),
+        0_u8..=1,
+    )
+}
+
+#[test]
+fn ordering_generated_composite_pairs_are_persisted_in_field_order() {
+    let dir = ScratchDir::new();
+    let owner = fresh_owner(&dir);
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(64));
+    runner
+        .run(&(key_fields(), key_fields()), |(left, right)| {
+            let pairs = FIXED_COMPOSITE_FAMILIES.map(|(family, shape, _)| {
+                let key = |f: (u64, u64, u64, u32, u32, u8)| {
+                    generated_fixed_key(shape, f.0, f.1, f.2, f.3, f.4, f.5)
+                };
+                (family, [key(left), key(right)])
+            });
+            let written = |keys: &[FixedKey; 2]| -> BTreeSet<Vec<u8>> {
+                keys.iter()
+                    .map(|key| key.bytes().as_slice().to_vec())
+                    .collect()
+            };
+
+            let session = owner.begin_write().unwrap();
+            for (family, keys) in &pairs {
+                for bytes in written(keys) {
+                    session
+                        .mutation_batch()
+                        .unwrap()
+                        .blind_put(
+                            *family,
+                            LogicalValue::Bytes(&bytes),
+                            sample_value(*family).logical(),
+                        )
+                        .unwrap();
+                }
+            }
+            session.commit().unwrap();
+
+            let persisted: Vec<Vec<Vec<u8>>> = pairs
+                .iter()
+                .map(|(family, _)| {
+                    raw_rows(&owner.inner, *family)
+                        .into_iter()
+                        .map(|(key, _)| key)
+                        .collect()
+                })
+                .collect();
+
+            let session = owner.begin_write().unwrap();
+            for (family, keys) in &pairs {
+                for bytes in written(keys) {
+                    session
+                        .mutation_batch()
+                        .unwrap()
+                        .blind_delete(*family, LogicalValue::Bytes(&bytes))
+                        .unwrap();
+                }
+            }
+            session.commit().unwrap();
+
+            for ((family, keys), persisted) in pairs.iter().zip(persisted) {
+                let mut ordered = keys.to_vec();
+                ordered.sort_by(|left, right| semantic(*left, *right));
+                ordered.dedup_by(|left, right| semantic(*left, *right) == Ordering::Equal);
+                let expected: Vec<Vec<u8>> = ordered.into_iter().map(fixed_bytes).collect();
+                prop_assert_eq!(persisted, expected, "{:?}: {:?}", family, keys);
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

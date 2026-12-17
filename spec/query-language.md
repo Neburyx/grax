@@ -299,7 +299,8 @@ with   := WITH   [DISTINCT] item (',' item)* [ORDER BY order (',' order)*] [SKIP
 item   := expr [AS ident]        order := expr [ASC | DESC]
 ```
 
-- At least one item is required. `SKIP` and `LIMIT` take any expression (for example a parameter). [oC]
+- At least one item is required. `SKIP` and `LIMIT` take any expression syntactically (for example a
+  parameter); binding rejects a variable or an aggregate call in them. [oC]
 - In `WITH` the `WHERE` comes last, after `ORDER BY`, `SKIP`, `LIMIT`. [oC]
 - Order direction defaults to ascending. [oC]
 - `RETURN *`, `WITH *` and the spellings `ASCENDING`/`DESCENDING` of openCypher are not accepted.

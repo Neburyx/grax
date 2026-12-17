@@ -58,12 +58,16 @@ fn ignored_on_rocksdb_only(leg: RuntimeLeg) -> &'static [&'static str] {
     }
 }
 
-const ROCKSDB_WORKSPACE: [&str; 10] = [
+const ROCKSDB_WORKSPACE: [&str; 14] = [
     "grax-server::phase6_gate a_copy_opens_alongside_the_server_without_a_lock_race",
     "grax-server::phase6_gate copies_are_independent_so_one_runs_writes_do_not_become_anothers_starting_state",
     "grax-server::phase6_gate every_copy_carries_the_seeds_lineage_uuid",
     "grax-server::phase6_gate the_pair_uses_two_independent_copies_of_one_lineage",
     "grax-server::phase6_gate the_seeds_committed_content_survives_into_a_copy",
+    "grax-storage kv::lifecycle::tests::destination_created_during_a_directory_payload_is_preserved_and_staging_is_cleaned",
+    "grax-storage kv::lifecycle::tests::directory_cleanup_failure_never_publishes_or_removes_the_requested_destination",
+    "grax-storage kv::lifecycle::tests::failed_partial_directory_copy_removes_only_its_staging_directory_and_releases_locks",
+    "grax-storage kv::lifecycle::tests::staging_failure_on_a_real_store_preserves_it_and_lock_reuse",
     "grax-storage::copy_unreadable_source copy_of_unreadable_source_fails_and_leaves_nothing_in_destination_dir",
     "grax-storage::lineage byte_copy_preserves_lineage_and_entities_compare_equal",
     "grax-storage::phase_r_slice7b_lifecycle selected_copy_permission_failure_preserves_source_and_releases_locks_when_enforced",

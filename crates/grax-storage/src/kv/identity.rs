@@ -490,7 +490,9 @@ pub(crate) mod rejection_support {
 
 #[cfg(test)]
 mod tests {
-    use super::rejection_support::{marker_directory, ScratchRoot, REDB_HEADER};
+    use super::rejection_support::{
+        assert_rejected_open_is_inert, marker_directory, ScratchRoot, REDB_HEADER,
+    };
     use super::*;
     use crate::kv::lifecycle::{DatabaseLifecycle, SelectedDatabaseLifecycle};
     use crate::StorageError;
@@ -1166,5 +1168,52 @@ mod tests {
             }
             other => panic!("unexpected error {other:?}"),
         }
+    }
+
+    /// A file neither engine can open.
+    fn rejected_target(root: &ScratchRoot) -> std::path::PathBuf {
+        let path = root.child("target");
+        std::fs::write(&path, b"not a database").unwrap();
+        path
+    }
+
+    #[test]
+    #[should_panic(expected = "a rejected open changed the target")]
+    fn rejection_helper_fails_when_the_fingerprint_changes() {
+        let root = ScratchRoot::new();
+        let calls = std::cell::Cell::new(0u32);
+        assert_rejected_open_is_inert(
+            &rejected_target(&root),
+            |_| {
+                calls.set(calls.get() + 1);
+                calls.get()
+            },
+            |_| {},
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a rejected open changed the target")]
+    fn rejection_helper_fails_when_the_second_attempt_changes_the_target() {
+        let root = ScratchRoot::new();
+        let calls = std::cell::Cell::new(0u32);
+        // The state is the same before and after the first attempt and differs after the second.
+        assert_rejected_open_is_inert(
+            &rejected_target(&root),
+            |_| {
+                calls.set(calls.get() + 1);
+                u32::from(calls.get() > 2)
+            },
+            |_| {},
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "open must be rejected")]
+    fn rejection_helper_fails_when_the_open_succeeds() {
+        let root = ScratchRoot::new();
+        let path = root.child("store");
+        drop(crate::Database::create(&path).unwrap());
+        assert_rejected_open_is_inert(&path, |_| (), |_| {});
     }
 }

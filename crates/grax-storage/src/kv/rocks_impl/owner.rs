@@ -888,4 +888,291 @@ mod tests {
         let native = open_native(&path).unwrap();
         assert!(raw_default_rows(&native).is_empty());
     }
+
+    /// Writes one `meta` row of the closed store at `path`, or removes it.
+    fn set_meta(path: &std::path::Path, key: &str, value: Option<&[u8]>) {
+        let native = open_native(path).unwrap();
+        match value {
+            Some(value) => raw_put(&native, CfId::Meta, key.as_bytes(), value),
+            None => raw_delete(&native, CfId::Meta, key.as_bytes()),
+        }
+    }
+
+    fn assert_identity_rejection(
+        error: &StorageError,
+        found: u64,
+        engine: RecordedEngine,
+        schema: Option<u64>,
+    ) {
+        match error {
+            StorageError::MigrationRequired {
+                found: reported,
+                expected,
+                compatibility,
+            } => {
+                assert_eq!((*reported, *expected), (found, SCHEMA_VERSION as u64));
+                assert_eq!(
+                    **compatibility,
+                    CompatibilityMismatch {
+                        intended: IntendedIdentity {
+                            engine: EngineIdentity::RocksDb,
+                            schema: SCHEMA_VERSION as u64,
+                        },
+                        detected: DetectedIdentity {
+                            target_kind: Some(DatabaseTargetKind::Directory),
+                            engine,
+                            schema,
+                            layout: LayoutFinding::NotInspected,
+                        },
+                    }
+                );
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    fn assert_own_store_exists(error: &StorageError) {
+        assert_target_exists(
+            error,
+            EngineIdentity::RocksDb,
+            DatabaseTargetKind::Directory,
+            RecordedEngine::FromShape(EngineIdentity::RocksDb),
+        );
+    }
+
+    fn assert_unrecognised_file_exists(error: &StorageError) {
+        assert_target_exists(
+            error,
+            EngineIdentity::RocksDb,
+            DatabaseTargetKind::File,
+            RecordedEngine::NotRead,
+        );
+    }
+
+    #[test]
+    fn a_fresh_store_holds_exactly_the_fourteen_metadata_keys() {
+        let dir = ScratchDir::new();
+        drop(Database::create(dir.store()).unwrap());
+        let native = open_native(&dir.store()).unwrap();
+        let meta: std::collections::BTreeMap<String, Vec<u8>> = raw_rows(&native, CfId::Meta)
+            .into_iter()
+            .map(|(key, value)| (String::from_utf8(key).unwrap(), value))
+            .collect();
+
+        let mut expected = [
+            tables::M_SCHEMA_VERSION,
+            tables::M_UUID,
+            tables::M_STORAGE_ENGINE,
+            tables::M_COMMIT_SEQ,
+            tables::M_NEXT_NODE,
+            tables::M_NEXT_EDGE,
+            tables::M_NEXT_LABEL,
+            tables::M_NEXT_RELTYPE,
+            tables::M_NEXT_PROPKEY,
+            tables::M_NEXT_INDEX,
+            tables::M_NEXT_INDEX_JOB,
+            tables::M_NODE_COUNT,
+            tables::M_EDGE_COUNT,
+            tables::M_MAX_DEGREE_UPPER_BOUND,
+        ];
+        expected.sort_unstable();
+        assert_eq!(meta.keys().collect::<Vec<_>>(), expected);
+
+        assert_eq!(tables::M_STORAGE_ENGINE, "storage_engine");
+        assert_eq!(meta[tables::M_SCHEMA_VERSION], 3u64.to_be_bytes());
+        assert_eq!(meta[tables::M_STORAGE_ENGINE], b"rocksdb");
+        assert_eq!(meta[tables::M_COMMIT_SEQ], 0u64.to_be_bytes());
+        let uuid = &meta[tables::M_UUID];
+        assert_eq!(uuid.len(), 16);
+        assert!(uuid.iter().any(|byte| *byte != 0));
+    }
+
+    #[test]
+    fn a_missing_uuid_is_corrupt_only_after_identity_passes() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        drop(Database::create(&path).unwrap());
+
+        set_meta(&path, tables::M_UUID, None);
+        let error = expect_err(Database::open(&path).map(drop));
+        assert!(
+            matches!(&error, StorageError::Corrupt(text) if text == "missing uuid"),
+            "{error:?}"
+        );
+
+        // With the identity wrong as well, the identity rejection wins.
+        set_meta(&path, tables::M_STORAGE_ENGINE, Some(b"redb"));
+        assert_identity_rejection(
+            &expect_err(Database::open(&path).map(drop)),
+            3,
+            RecordedEngine::Recorded(EngineIdentity::Redb),
+            Some(3),
+        );
+    }
+
+    #[test]
+    fn a_schema_two_store_is_rejected_inert_and_opens_once_restored() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        let id = Database::create(&path).unwrap().database_id();
+        set_meta(&path, tables::M_SCHEMA_VERSION, Some(&2u64.to_be_bytes()));
+
+        assert_rejected_open_is_inert(&path, rocks_fingerprint, |error| {
+            assert_identity_rejection(
+                error,
+                2,
+                RecordedEngine::Recorded(EngineIdentity::RocksDb),
+                Some(2),
+            );
+        });
+
+        set_meta(
+            &path,
+            tables::M_SCHEMA_VERSION,
+            Some(&(SCHEMA_VERSION as u64).to_be_bytes()),
+        );
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn create_refuses_a_held_or_differently_versioned_store_without_re_keying_it() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        let held = Database::create(&path).unwrap();
+        let id = held.database_id();
+        assert!(matches!(
+            Database::create(&path),
+            Err(StorageError::DatabaseBusy { .. })
+        ));
+        drop(held);
+        assert_reopens_with_id(&path, id);
+
+        Database::open(&path)
+            .unwrap()
+            .tamper_schema_version_for_test(1)
+            .unwrap();
+        assert_rejected_create_is_inert(&path, tree_bytes, assert_own_store_exists);
+        assert_identity_rejection(
+            &expect_err(Database::open(&path).map(drop)),
+            1,
+            RecordedEngine::Recorded(EngineIdentity::RocksDb),
+            Some(1),
+        );
+
+        // The test, never Grax, restores the schema; the original store opens with its id.
+        set_meta(
+            &path,
+            tables::M_SCHEMA_VERSION,
+            Some(&(SCHEMA_VERSION as u64).to_be_bytes()),
+        );
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn create_refuses_empty_and_unrecognised_files_and_never_initialises_them() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        let candidates: [&[u8]; 4] = [b"", b"not a database", &REDB_HEADER[..8], &[0xFF; 4096]];
+        for contents in candidates {
+            std::fs::write(&path, contents).unwrap();
+            assert_rejected_create_is_inert(&path, tree_bytes, assert_unrecognised_file_exists);
+            assert_eq!(std::fs::read(&path).unwrap(), contents);
+        }
+
+        // The test, never Grax, removes the file; a real store then takes its place.
+        std::fs::remove_file(&path).unwrap();
+        let id = Database::create(&path).unwrap().database_id();
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_through_a_symlink_refuses_the_target_it_names() {
+        let dir = ScratchDir::new();
+        let link_to = |name: &str, target: &std::path::Path| {
+            let link = dir.root().join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            link
+        };
+        let is_link =
+            |path: &std::path::Path| std::fs::symlink_metadata(path).unwrap().is_symlink();
+
+        let store = dir.store();
+        let id = Database::create(&store).unwrap().database_id();
+        let link = link_to("store-link", &store);
+        assert_rejected_create_is_inert(&link, tree_bytes, assert_own_store_exists);
+        assert!(is_link(&link));
+        assert_reopens_with_id(&store, id);
+
+        let shaped = dir.root().join("shaped");
+        marker_directory(&shaped);
+        let before = tree_bytes(&shaped);
+        let link = link_to("shaped-link", &shaped);
+        assert_rejected_create_is_inert(&link, tree_bytes, assert_own_store_exists);
+        assert!(is_link(&link));
+        assert_eq!(tree_bytes(&shaped), before);
+
+        let foreign = dir.root().join("foreign");
+        std::fs::write(&foreign, REDB_HEADER).unwrap();
+        let link = link_to("foreign-link", &foreign);
+        assert_rejected_create_is_inert(&link, tree_bytes, |error| {
+            assert_shape_migration_required(
+                error,
+                EngineIdentity::RocksDb,
+                DatabaseTargetKind::File,
+                EngineIdentity::Redb,
+            );
+        });
+        assert!(is_link(&link));
+        assert_eq!(std::fs::read(&foreign).unwrap(), REDB_HEADER);
+    }
+
+    #[test]
+    fn a_create_that_fails_while_initializing_never_leaves_a_store_that_opens() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        let plan = crate::FaultPlan::new();
+        plan.arm_next_commit_failure();
+        let error = expect_err(Database::create_with_fault_plan_for_test(&path, plan).map(drop));
+        assert!(matches!(error, StorageError::Io(_)), "{error:?}");
+
+        // The store holds its families and no metadata: it does not open, and create refuses to
+        // adopt it.
+        let never_opens = || {
+            assert_identity_rejection(
+                &expect_err(Database::open(&path).map(drop)),
+                0,
+                RecordedEngine::NotRecorded,
+                None,
+            );
+        };
+        never_opens();
+        assert_own_store_exists(&expect_err(Database::create(&path).map(drop)));
+        never_opens();
+
+        // The way back is to destroy the leftover and create again.
+        crate::destroy_database(&path).unwrap();
+        let id = Database::create(&path).unwrap().database_id();
+        assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn a_snapshot_over_a_malformed_commit_seq_is_corrupt_and_holds_no_read_slot() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        drop(Database::create(&path).unwrap());
+        // Every commit re-derives the sequence, so only a raw write can leave it malformed.
+        set_meta(&path, tables::M_COMMIT_SEQ, Some(b"bad"));
+
+        let database = Database::open(&path).unwrap();
+        assert_eq!(database.open_read_txn_count(), 0);
+        for _ in 0..2 {
+            let error = expect_err(database.snapshot_read().map(drop));
+            assert!(
+                matches!(&error, StorageError::Corrupt(reason) if reason.contains("commit_seq")),
+                "{error:?}"
+            );
+            assert_eq!(database.open_read_txn_count(), 0);
+        }
+    }
 }

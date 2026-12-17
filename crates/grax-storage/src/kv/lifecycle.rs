@@ -187,9 +187,10 @@ impl DatabaseCopyAttempt {
         }
     }
 
-    #[cfg(all(test, feature = "backend-redb"))]
+    #[cfg(test)]
     fn staging_path(&self) -> &Path {
         match self {
+            #[cfg(feature = "backend-redb")]
             Self::File { staging_path, .. } => staging_path,
             Self::Directory { ownership } => {
                 &ownership
@@ -3595,5 +3596,198 @@ mod tests {
 
         std::fs::remove_file(hardlink).unwrap();
         std::fs::remove_file(source).unwrap();
+    }
+
+    /// A closed database made by the selected engine, beside the path a copy is to publish and a
+    /// file the copy does not own.
+    struct CopyFixture {
+        root: super::super::identity::rejection_support::ScratchRoot,
+        source: PathBuf,
+        destination: PathBuf,
+        source_before: std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+    }
+
+    impl CopyFixture {
+        fn new() -> Self {
+            let root = super::super::identity::rejection_support::ScratchRoot::new();
+            let source = root.child("source");
+            drop(crate::Database::create(&source).unwrap());
+            std::fs::write(root.child("bystander"), b"not the copy's").unwrap();
+            let source_before = super::super::identity::rejection_support::tree_bytes(&source);
+            Self {
+                destination: root.child("destination"),
+                root,
+                source,
+                source_before,
+            }
+        }
+
+        fn assert_source_and_bystander_unchanged(&self) {
+            assert_eq!(
+                super::super::identity::rejection_support::tree_bytes(&self.source),
+                self.source_before
+            );
+            assert_eq!(
+                std::fs::read(self.root.child("bystander")).unwrap(),
+                b"not the copy's"
+            );
+        }
+
+        /// The names beside the endpoints that a copy attempt made.
+        fn staging_entries(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(self.root.child(""))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with(".grax-copy-"))
+                })
+                .collect()
+        }
+
+        /// Both endpoints can be locked and copied again.
+        fn assert_copies_now(&self) {
+            copy_database(&self.source, &self.destination).unwrap();
+            drop(crate::Database::open(&self.destination).unwrap());
+        }
+    }
+
+    fn write_partial_payload(attempt: &DatabaseCopyAttempt) -> Result<(), StorageError> {
+        std::fs::write(attempt.staging_path().join("partial"), b"partial").map_err(io_error)
+    }
+
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+    )]
+    #[test]
+    fn failed_partial_directory_copy_removes_only_its_staging_directory_and_releases_locks() {
+        let fixture = CopyFixture::new();
+        let mut staging = None;
+        let mut partial = |_source: &DatabaseTarget, attempt: &mut DatabaseCopyAttempt| {
+            write_partial_payload(attempt)?;
+            staging = Some(attempt.staging_path().to_path_buf());
+            Err(StorageError::Io("injected mid-copy failure".to_owned()))
+        };
+
+        let result = copy_database_with(
+            &fixture.source,
+            &fixture.destination,
+            &mut partial,
+            &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
+            &mut DatabaseCopyAttempt::cleanup,
+        );
+        assert!(matches!(result, Err(StorageError::Io(message)) if message.contains("mid-copy")));
+        assert!(!staging.expect("the payload ran").exists());
+        assert!(fixture.staging_entries().is_empty());
+        assert!(!fixture.destination.exists());
+        fixture.assert_source_and_bystander_unchanged();
+        fixture.assert_copies_now();
+    }
+
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+    )]
+    #[test]
+    fn directory_cleanup_failure_never_publishes_or_removes_the_requested_destination() {
+        let fixture = CopyFixture::new();
+        let mut residue = None;
+        let mut partial = |_source: &DatabaseTarget, attempt: &mut DatabaseCopyAttempt| {
+            write_partial_payload(attempt)?;
+            Err(StorageError::Io("injected payload failure".to_owned()))
+        };
+        let mut cleanup = |attempt: &mut DatabaseCopyAttempt| {
+            residue = Some(attempt.staging_path().to_path_buf());
+            Err(StorageError::Io("injected cleanup failure".to_owned()))
+        };
+
+        let result = copy_database_with(
+            &fixture.source,
+            &fixture.destination,
+            &mut partial,
+            &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
+            &mut cleanup,
+        );
+        assert!(matches!(
+            result,
+            Err(StorageError::Io(message))
+                if message.contains("payload failure") && message.contains("cleanup failure")
+        ));
+        assert!(!fixture.destination.exists());
+        fixture.assert_source_and_bystander_unchanged();
+        let residue = residue.expect("cleanup receives the attempt-owned staging path");
+        assert_eq!(fixture.staging_entries(), vec![residue.clone()]);
+        assert_eq!(std::fs::read(residue.join("partial")).unwrap(), b"partial");
+
+        std::fs::remove_dir_all(residue).unwrap();
+        fixture.assert_copies_now();
+    }
+
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+    )]
+    #[test]
+    fn staging_failure_on_a_real_store_preserves_it_and_lock_reuse() {
+        let fixture = CopyFixture::new();
+        let mut payload_called = false;
+        let mut payload = |_source: &DatabaseTarget, _attempt: &mut DatabaseCopyAttempt| {
+            payload_called = true;
+            Ok(())
+        };
+        let mut fail_staging = |_destination: &DatabaseTarget| {
+            Err(StorageError::Io(
+                "injected staging permission failure".to_owned(),
+            ))
+        };
+
+        let result = copy_database_with(
+            &fixture.source,
+            &fixture.destination,
+            &mut payload,
+            &mut fail_staging,
+            &mut |_staging| Ok(()),
+        );
+        assert!(matches!(
+            result,
+            Err(StorageError::Io(message)) if message.contains("staging permission")
+        ));
+        assert!(!payload_called);
+        assert!(fixture.staging_entries().is_empty());
+        assert!(!fixture.destination.exists());
+        fixture.assert_source_and_bystander_unchanged();
+        fixture.assert_copies_now();
+    }
+
+    #[cfg_attr(
+        feature = "backend-rocksdb",
+        ignore = "copying a directory database is not implemented on this engine, and this test copies one"
+    )]
+    #[test]
+    fn destination_created_during_a_directory_payload_is_preserved_and_staging_is_cleaned() {
+        let fixture = CopyFixture::new();
+        let mut payload = |_source: &DatabaseTarget, attempt: &mut DatabaseCopyAttempt| {
+            write_partial_payload(attempt)?;
+            std::fs::write(&fixture.destination, b"sentinel destination").map_err(io_error)
+        };
+
+        let result = copy_database_with(
+            &fixture.source,
+            &fixture.destination,
+            &mut payload,
+            &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
+            &mut DatabaseCopyAttempt::cleanup,
+        );
+        assert!(matches!(result, Err(StorageError::Io(_))));
+        assert_eq!(
+            std::fs::read(&fixture.destination).unwrap(),
+            b"sentinel destination"
+        );
+        assert!(fixture.staging_entries().is_empty());
+        fixture.assert_source_and_bystander_unchanged();
+
+        std::fs::remove_file(&fixture.destination).unwrap();
+        fixture.assert_copies_now();
     }
 }

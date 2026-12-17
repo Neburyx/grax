@@ -462,8 +462,8 @@ mod phase5_ddl {
     }
 
     /// The durable-commit boundary scenario: every logical mutation is accepted (ordinary limits), but
-    /// the armed `FaultPlan` fails the redb commit's data write, so `create_index_named` returns an I/O
-    /// error. Proves the same indivisible-outcome invariants as the charge-refusal scenarios.
+    /// the armed `FaultPlan` fails the durable commit, so `create_index_named` returns an I/O error.
+    /// Proves the same indivisible-outcome invariants as the charge-refusal scenarios.
     fn run_commit_backend_failure_scenario(tag: &str) {
         let authority =
             TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
@@ -509,30 +509,58 @@ mod phase5_ddl {
         assert_no_wake_or_leaked_writer(db, before_wakes);
 
         // (c) The failed transaction released the ORIGINAL active write-gate permit. A deadline-bounded
-        // controlled write on the same handle must ACQUIRE the lane and then fail with the poisoned-redb
-        // Io error — NOT `DeadlineExceeded`. Had the permit leaked, this acquire would block behind it and
-        // the bounded wait would surface `DeadlineExceeded`; the deadline both proves the point and
-        // guarantees the test cannot hang. (`write_waiter_count()` alone can't prove this — it counts only
-        // queued writers, not a still-held active permit.)
-        let token = CancellationToken::new();
-        let deadline = Deadline::after(Duration::from_secs(5));
-        match db.begin_write_controlled(&token, Some(deadline)) {
-            Err(StorageError::Io(_)) => {} // acquired the released lane; poisoned redb refused begin_write
-            Err(StorageError::DeadlineExceeded) => panic!(
-                "scenario {tag}: begin_write_controlled timed out acquiring the lane — the failed \
-             transaction leaked its write-gate permit"
-            ),
-            Ok(w) => {
-                // Acquiring the lane proves the permit was released, but on the poisoned handle redb must
-                // refuse begin_write with Io; a success here means redb was not actually poisoned.
-                w.rollback();
-                panic!("scenario {tag}: begin_write unexpectedly succeeded on the poisoned handle");
+        // controlled write on the same handle must not be left waiting: had the permit leaked, the
+        // bounded wait would surface `DeadlineExceeded`, so the deadline both proves the point and
+        // guarantees the test cannot hang. (`write_waiter_count()` alone can't prove this — it counts
+        // only queued writers, not a still-held active permit.) What the write then meets is the
+        // engine's: redb poisons the handle and refuses it, RocksDB does not.
+        let durable_seq = {
+            let token = CancellationToken::new();
+            let deadline = Deadline::after(Duration::from_secs(5));
+            let next = db.begin_write_controlled(&token, Some(deadline));
+            if matches!(next, Err(StorageError::DeadlineExceeded)) {
+                panic!(
+                    "scenario {tag}: begin_write_controlled timed out acquiring the lane — the failed \
+                     transaction leaked its write-gate permit"
+                );
             }
-            Err(other) => panic!(
-            "scenario {tag}: expected Io from poisoned redb after acquiring the released lane, \
-             got {other:?}"
-        ),
-        }
+            #[cfg(feature = "backend-redb")]
+            match next {
+                Err(StorageError::Io(_)) => before_seq,
+                Ok(w) => {
+                    w.rollback();
+                    panic!("scenario {tag}: begin_write unexpectedly succeeded on the poisoned handle");
+                }
+                Err(other) => panic!(
+                    "scenario {tag}: expected Io from poisoned redb after acquiring the released lane, \
+                     got {other:?}"
+                ),
+            }
+            #[cfg(feature = "backend-rocksdb")]
+            {
+                let w = next.unwrap_or_else(|error| {
+                    panic!("scenario {tag}: the next write must succeed, got {error:?}")
+                });
+                // What the next write sees: nothing of the failed one.
+                {
+                    let cat = w.catalog();
+                    assert_eq!(cat.label_id("Person").unwrap(), None);
+                    assert_eq!(cat.propkey_id("email").unwrap(), None);
+                }
+                {
+                    let view = db.snapshot_read().unwrap();
+                    assert_eq!(view.index_definition(0, 0).unwrap(), None);
+                    assert_eq!(view.index_catalog(0, 0).unwrap(), None);
+                    assert!(view.index_job(0).unwrap().is_none());
+                }
+                assert_eq!(
+                    w.commit().unwrap(),
+                    before_seq + 1,
+                    "scenario {tag}: the next write is the first commit since the failed one"
+                );
+                before_seq + 1
+            }
+        };
 
         // (d) That bounded controlled write released its own permit again on failure — lane fully idle.
         assert_eq!(db.write_waiter_count(), 0);
@@ -542,7 +570,7 @@ mod phase5_ddl {
         drop(owned);
 
         // (e) Durable-absence + successful-retry proofs across a normal-backend reopen (unchanged).
-        assert_reopen_absent_then_retry_succeeds(&authority, before_seq);
+        assert_reopen_absent_then_retry_succeeds(&authority, durable_seq);
 
         authority.checked_cleanup().unwrap();
     }
@@ -556,10 +584,6 @@ mod phase5_ddl {
     /// name interning charges 2 mutations (forward + reverse dictionary inserts), and `apply_create_index`
     /// charges 6 (index id + generation + definition + job id + job + catalog), so the cumulative counts
     /// at the three charge-refusal boundaries are 2, 4, and 10 against caps of 0, 2, and 4.
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "this engine does not poison the handle after a failed or panicked commit; this test expects the next write to fail with an I/O error"
-    )]
     #[test]
     fn ddl_registration_fault_leaves_no_partial_interning() {
         // 1. Rollback after the first name's uncommitted forward/reverse writes.
@@ -919,10 +943,6 @@ mod phase5_ddl {
     /// Canonical Slice 04c proof: the one successful publication order (commit → cache → effects → exactly
     /// one wake → caller result), the negative legs (before/rollback/failed-commit publish neither), and
     /// best-effort budget-skip still returning durable success.
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "this engine does not poison the handle after a failed or panicked commit; this test expects the next write to fail with an I/O error"
-    )]
     #[test]
     fn ddl_commit_publishes_cache_then_wakes_scheduler() {
         leg_a_precommit_rollback_failed_commit_publish_neither();
@@ -1328,9 +1348,9 @@ mod phase5_ddl {
     }
 
     /// The durable-commit boundary drop scenario: every logical drop mutation is accepted (ordinary
-    /// limits), but the armed `FaultPlan` fails the redb commit's data write, so `drop_index_registered`
-    /// returns an I/O error and every transition rolls back. Proven durably across a normal-backend
-    /// reopen (the poisoned handle cannot be read directly), plus a successful retry.
+    /// limits), but the armed `FaultPlan` fails the durable commit, so `drop_index_registered` returns
+    /// an I/O error and every transition rolls back. Proven durably across a normal-backend reopen
+    /// (redb's poisoned handle cannot be read directly), plus a successful retry.
     fn run_drop_commit_backend_failure_scenario() {
         let authority = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve("drop-rollback-commitfail").unwrap(),

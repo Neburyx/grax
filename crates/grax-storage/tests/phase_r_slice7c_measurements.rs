@@ -20,6 +20,17 @@ fn temp_path(tag: &str) -> PathBuf {
     ))
 }
 
+/// The bytes of a store directory, which holds regular files only.
+#[cfg(feature = "backend-rocksdb")]
+fn sum_of_files(store: &std::path::Path) -> u64 {
+    std::fs::read_dir(store)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap())
+        .inspect(|metadata| assert!(metadata.is_file()))
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
 #[test]
 fn lifecycle_measurement_compatibility_signatures_are_exact() {
     let _: fn(&Database) -> Result<LifecycleMeasurements, StorageError> =
@@ -32,10 +43,7 @@ fn lifecycle_measurement_compatibility_signatures_are_exact() {
     let _: fn(&std::path::Path) -> Result<u64, StorageError> = physical_path;
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "this engine reports live-data and file-count figures and sizes a database as the sum of its files; this test expects those figures to be unavailable, or the size to equal the path's own length"
-)]
+#[cfg(feature = "backend-redb")]
 #[test]
 fn selected_redb_physical_bytes_match_the_live_file_length() {
     let authority =
@@ -49,10 +57,27 @@ fn selected_redb_physical_bytes_match_the_live_file_length() {
     owned.close().unwrap();
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "this engine reports live-data and file-count figures and sizes a database as the sum of its files; this test expects those figures to be unavailable, or the size to equal the path's own length"
-)]
+/// A store's size is the sum of its files. It is read with the database closed, when nothing is
+/// writing them.
+#[cfg(feature = "backend-rocksdb")]
+#[test]
+fn closed_store_physical_bytes_are_the_sum_of_its_files() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("closed-store").unwrap());
+    let path = authority.path().unwrap();
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    owned
+        .handle()
+        .create_node(Vec::new(), BTreeMap::new())
+        .unwrap();
+    drop(owned);
+
+    let expected = sum_of_files(&path);
+    assert!(expected > 0);
+    assert_eq!(database_physical_bytes(&path).unwrap(), expected);
+    authority.checked_cleanup().unwrap();
+}
+
 #[test]
 fn unified_live_measurements_preserve_compatibility_values_and_backend_unavailability() {
     let authority =
@@ -104,24 +129,19 @@ fn unified_live_measurements_preserve_compatibility_values_and_backend_unavailab
         measurements.backend_stored_bytes,
         MeasurementAvailability::Available(database.backend_stored_bytes_for_test().unwrap())
     );
-    assert_eq!(
-        measurements.backend_live_bytes,
-        MeasurementAvailability::Unavailable
-    );
+    // redb has neither figure. RocksDB has both, and nothing has been flushed to a table file.
+    #[cfg(feature = "backend-redb")]
+    let live_and_files = MeasurementAvailability::Unavailable;
+    #[cfg(feature = "backend-rocksdb")]
+    let live_and_files = MeasurementAvailability::Available(0);
+    assert_eq!(measurements.backend_live_bytes, live_and_files);
     assert_eq!(measurements.wal_bytes, MeasurementAvailability::Unavailable);
-    assert_eq!(
-        measurements.store_file_count,
-        MeasurementAvailability::Unavailable
-    );
+    assert_eq!(measurements.store_file_count, live_and_files);
 
     owned.close().unwrap();
 }
 
 #[cfg(unix)]
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "this engine reports live-data and file-count figures and sizes a database as the sum of its files; this test expects those figures to be unavailable, or the size to equal the path's own length"
-)]
 #[test]
 fn live_measurements_use_the_admitted_canonical_target_behind_an_ancestor_alias() {
     use std::os::unix::fs::symlink;
@@ -149,10 +169,12 @@ fn live_measurements_use_the_admitted_canonical_target_behind_an_ancestor_alias(
         "public caller path must retain the no-alias boundary: {public_error}"
     );
     let measurements = database.lifecycle_measurements().unwrap();
-    assert_eq!(
-        measurements.physical_bytes,
-        std::fs::metadata(&canonical_path).unwrap().len()
-    );
+    #[cfg(feature = "backend-redb")]
+    let expected = std::fs::metadata(&canonical_path).unwrap().len();
+    // The database is open and idle: nothing has been flushed or compacted.
+    #[cfg(feature = "backend-rocksdb")]
+    let expected = sum_of_files(&canonical_path);
+    assert_eq!(measurements.physical_bytes, expected);
 
     owned.close().unwrap();
     std::fs::remove_file(alias_parent).unwrap();

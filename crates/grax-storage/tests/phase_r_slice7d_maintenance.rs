@@ -5,7 +5,8 @@ use std::sync::Arc;
 use grax_core::{LabelId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{
     order_key, tables, Database, IndexReadProduct, IndexScheduler, IndexState,
-    LifecycleMeasurements, MaintenanceOutcome, SegmentOutcome, StorageError, TraversalScanProduct,
+    LifecycleMeasurements, MaintenanceOutcome, MeasurementAvailability, SegmentOutcome,
+    StorageError, TraversalScanProduct,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -36,25 +37,35 @@ fn maintenance_outcome_and_compatibility_signature_are_exact() {
     let _ = maintain;
 }
 
-fn assert_optional_measurements_remain_unavailable(measurements: &LifecycleMeasurements) {
-    assert_eq!(
-        measurements.backend_live_bytes,
-        grax_storage::MeasurementAvailability::Unavailable
-    );
-    assert_eq!(
-        measurements.wal_bytes,
-        grax_storage::MeasurementAvailability::Unavailable
-    );
-    assert_eq!(
-        measurements.store_file_count,
-        grax_storage::MeasurementAvailability::Unavailable
-    );
+/// The figures of a database that maintenance has not touched: redb has no live-data or file-count
+/// figure, RocksDB has both and no table file yet. Neither reports WAL bytes.
+fn assert_measurements_before_maintenance(measurements: &LifecycleMeasurements) {
+    #[cfg(feature = "backend-redb")]
+    let live_and_files = MeasurementAvailability::Unavailable;
+    #[cfg(feature = "backend-rocksdb")]
+    let live_and_files = MeasurementAvailability::Available(0);
+    assert_eq!(measurements.backend_live_bytes, live_and_files);
+    assert_eq!(measurements.wal_bytes, MeasurementAvailability::Unavailable);
+    assert_eq!(measurements.store_file_count, live_and_files);
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "this engine reports live-data and file-count figures and sizes a database as the sum of its files; this test expects those figures to be unavailable, or the size to equal the path's own length"
-)]
+fn assert_measurements_after_maintenance(measurements: &LifecycleMeasurements) {
+    #[cfg(feature = "backend-redb")]
+    assert_measurements_before_maintenance(measurements);
+    #[cfg(feature = "backend-rocksdb")]
+    {
+        assert!(matches!(
+            measurements.backend_live_bytes,
+            MeasurementAvailability::Available(bytes) if bytes > 0
+        ));
+        assert_eq!(measurements.wal_bytes, MeasurementAvailability::Unavailable);
+        assert!(matches!(
+            measurements.store_file_count,
+            MeasurementAvailability::Available(files) if files > 0
+        ));
+    }
+}
+
 #[test]
 fn repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measurements() {
     let authority = TemporaryCleanupAuthority::new(
@@ -84,19 +95,31 @@ fn repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measure
     let database_id = db.database_id();
     let commit_seq = db.commit_seq().unwrap();
     let before = db.lifecycle_measurements().unwrap();
-    assert_optional_measurements_remain_unavailable(&before);
+    assert_measurements_before_maintenance(&before);
 
     db.maintain().unwrap();
     let after_first = db.lifecycle_measurements().unwrap();
-    assert_optional_measurements_remain_unavailable(&after_first);
+    assert_measurements_after_maintenance(&after_first);
     assert_eq!(after_first.logical, before.logical);
 
+    #[cfg(feature = "backend-redb")]
     assert_eq!(
         db.maintain().unwrap(),
         MaintenanceOutcome::AlreadyAtFixedPoint
     );
+    // Releasing a measurement's snapshot can leave one more round of work, so the fixed point is
+    // allowed three calls in all, the first above included.
+    #[cfg(feature = "backend-rocksdb")]
+    {
+        let reached = (0..2).any(|_| {
+            let outcome = db.maintain().unwrap();
+            db.lifecycle_measurements().unwrap();
+            outcome == MaintenanceOutcome::AlreadyAtFixedPoint
+        });
+        assert!(reached, "no fixed point within three calls");
+    }
     let after_fixed_point = db.lifecycle_measurements().unwrap();
-    assert_optional_measurements_remain_unavailable(&after_fixed_point);
+    assert_measurements_after_maintenance(&after_fixed_point);
     assert_eq!(after_fixed_point.logical, before.logical);
     assert_eq!(db.database_id(), database_id);
     assert_eq!(db.commit_seq().unwrap(), commit_seq);

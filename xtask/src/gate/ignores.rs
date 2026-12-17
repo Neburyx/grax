@@ -58,12 +58,11 @@ fn ignored_on_rocksdb_only(leg: RuntimeLeg) -> &'static [&'static str] {
     }
 }
 
-const ROCKSDB_WORKSPACE: [&str; 33] = [
+const ROCKSDB_WORKSPACE: [&str; 24] = [
     "grax-server bootstrap::path::tests::existing_final_symlinks_obey_the_same_relative_containment",
     "grax-server bootstrap::path::tests::open_or_create_permissions_distinguish_existing_targets_and_permission_classes",
     "grax-server bootstrap::path::tests::selected_kind_probe_can_admit_a_directory_without_rewriting_context_policy",
     "grax-server bootstrap::validation::tests::s3a_f_final_seam_rejects_every_open_or_create_path_family_before_open",
-    "grax-server phase5_gate::write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_survivor",
     "grax-server::phase6_gate a_copy_opens_alongside_the_server_without_a_lock_race",
     "grax-server::phase6_gate a_different_lineage_breaks_entity_parity",
     "grax-server::phase6_gate a_remote_unwind_statement_is_handled_without_panicking_through_the_real_dispatch_path",
@@ -81,21 +80,8 @@ const ROCKSDB_WORKSPACE: [&str; 33] = [
     "grax-server::phase6_gate timing_selection_does_not_reach_the_canonical_projection",
     "grax-storage::copy_unreadable_source copy_of_unreadable_source_fails_and_leaves_nothing_in_destination_dir",
     "grax-storage::lineage byte_copy_preserves_lineage_and_entities_compare_equal",
-    "grax-storage::phase5_ddl phase5_ddl::ddl_commit_publishes_cache_then_wakes_scheduler",
-    "grax-storage::phase5_ddl phase5_ddl::ddl_registration_fault_leaves_no_partial_interning",
     "grax-storage::phase_r_slice7b_lifecycle selected_copy_permission_failure_preserves_source_and_releases_locks_when_enforced",
     "grax-storage::phase_r_slice7b_lifecycle selected_copy_succeeds_after_live_endpoints_close",
-    "grax-storage::phase_r_slice7c_measurements live_measurements_use_the_admitted_canonical_target_behind_an_ancestor_alias",
-    // Split so that the engine's name is not text in this file: `perf_gate::seam_guard`.
-    concat!(
-        "grax-storage::phase_r_slice7c_measurements selected_",
-        "re",
-        "db_physical_bytes_match_the_live_file_length"
-    ),
-    "grax-storage::phase_r_slice7c_measurements unified_live_measurements_preserve_compatibility_values_and_backend_unavailability",
-    "grax-storage::phase_r_slice7d_maintenance repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measurements",
-    "grax-testkit temporary::tests::busy_fallback_refuses_live_database_without_panicking",
-    "grax-testkit temporary::tests::live_owner_refusal_retains_authority_for_retry",
     "grax-testkit::reference_errors open_garbage_target_matches_reference",
 ];
 
@@ -104,11 +90,7 @@ const ROCKSDB_BENCH: [&str; 2] = [
     "graxbench::phase_r_slice7b_incremental_lifecycle reset_closed_database_replaces_stale_lineage_and_content",
 ];
 
-const ROCKSDB_QUERY: [&str; 3] = [
-    "grax-query::phase5_statement phase5_statement::dispatched_execution_failures_are_atomic_and_sanitized",
-    "grax-query::phase5_statement phase5_statement::statement_dispatch_populates_every_outcome_variant",
-    "grax-query::phase6d_slice1 durable_commit_failure_leaves_no_relationship_set_and_cleans_up_the_poisoned_handle",
-];
+const ROCKSDB_QUERY: [&str; 0] = [];
 
 /// `nextest list` arguments for the ignored tests of a leg: the leg's own listing selection with only
 /// the ignored tests shown.

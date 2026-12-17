@@ -28,6 +28,8 @@ use grax_core::{
     CancellationToken, Deadline, ErrorCode, MemoryOwner, ResourceLimit, StatementOutcome, Value,
 };
 use grax_query::{parse_statement, ExecError};
+#[cfg(feature = "backend-rocksdb")]
+use grax_storage::Catalog as _;
 use grax_storage::StorageError;
 use grax_testkit::{
     OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryConstructionError,
@@ -8421,10 +8423,6 @@ async fn write_coalescing_a_storage_poison_with_zero_mutation_delta_is_not_miscl
 ///   `Durability::Immediate`.
 /// - RocksDB: in `RocksDatabaseOwner::before_commit`, after all of the transaction's writes and
 ///   immediately before the engine commit is called.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "this engine does not poison the handle after a failed or panicked commit; this test expects the next write to fail with an I/O error"
-)]
 #[tokio::test]
 async fn write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_survivor() {
     let path = tmp_path("coalesce-panic-post-entry");
@@ -8490,8 +8488,8 @@ async fn write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_su
         .expect("A and B both succeeded in Phase 1 and are parked before Phase 2 begins");
 
     // Arm the durability-stage panic now -- Phase 1 is fully done for both A and B; the only
-    // remaining `sync_data()` call on this database is the real fsync inside Phase 2's own
-    // `w.commit()`.
+    // commit this database still has to make is Phase 2's own `w.commit()`, so the point is reached
+    // there.
     plan.arm_panic_at_durability_stage();
     phase2.open();
 
@@ -8511,21 +8509,15 @@ async fn write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_su
         node_count(&db),
         1,
         "the live handle's current view shows only the sentinel -- proof that reads still work \
-         against this handle after the injected fault, NOT a claim about durable commit truth: a \
-         genuine mid-fsync fault leaves that ambiguous without a reopen/repair cycle, which this \
-         test does not attempt"
+         against this handle after the injected fault, NOT a claim about durable commit truth, \
+         which this test does not reopen to check"
     );
 
-    // Unlike an IN-PROCESS panic during query execution (already covered by
-    // `write_coalescing_a_panicking_member_aborts_every_sibling_and_nothing_commits`, where the
-    // writer thread cleanly accepts more work afterward), a genuine storage-level fault mid-fsync
-    // is a REAL integrity event: redb correctly refuses further commits against this now-corrupted
-    // backend until the database is reopened and repaired. The sole writer thread itself is still
-    // alive and responsive -- it answers this next submission promptly with a clear, typed error
-    // rather than hanging or silently succeeding -- but "the thread survives" and "the database is
-    // still writable" are genuinely different properties, and this test's fault is specifically the
-    // kind that only breaks the second one. Asserting a clean recovery here would be re-asserting
-    // the SAME false premise this test exists to correct in its injection point.
+    // The sole writer thread is still alive and answers the next submission. What it answers is the
+    // engine's, because a storage fault at the durable commit, unlike a panic during query execution
+    // (`write_coalescing_a_panicking_member_aborts_every_sibling_and_nothing_commits`), can leave the
+    // backend unusable: redb refuses further commits until the database is reopened and repaired,
+    // RocksDB takes the next one.
     let post_fault = lane
         .execute_write(
             "CREATE (:AfterFault)".into(),
@@ -8534,6 +8526,7 @@ async fn write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_su
             None,
         )
         .await;
+    #[cfg(feature = "backend-redb")]
     assert!(
         matches!(
             post_fault,
@@ -8544,6 +8537,22 @@ async fn write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_su
         "the writer thread is still alive and answers promptly with a clear, typed storage error \
          -- never a hang, and never a silent success against a corrupted backend: {post_fault:?}"
     );
+    #[cfg(feature = "backend-rocksdb")]
+    {
+        assert!(
+            post_fault.is_ok(),
+            "the next write must succeed: {post_fault:?}"
+        );
+        // What it sees: the sentinel and itself. Neither survivor of the failed batch left a trace.
+        assert_eq!(node_count(&db), 2);
+        let catalog = db.storage().catalog().expect("catalog");
+        for absent in ["A", "B"] {
+            assert_eq!(catalog.label_id(absent).expect("label lookup"), None);
+        }
+        for present in ["Sentinel", "AfterFault"] {
+            assert!(catalog.label_id(present).expect("label lookup").is_some());
+        }
+    }
 }
 
 /// Finding 4: a batch where every member resolves in Phase 1 (zero survivors) must roll back and

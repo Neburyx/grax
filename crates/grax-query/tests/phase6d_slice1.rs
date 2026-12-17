@@ -275,26 +275,44 @@ fn assert_governor_restored(
     }
 }
 
-/// After a durable-commit failure poisons `db`'s underlying redb handle, prove the write lane's
-/// permit was released (not leaked) without issuing any redb-backed read/write on the poisoned
-/// handle itself: a deadline-bounded `begin_write_controlled` must acquire the lane immediately and
-/// only then fail with the poisoned handle's `Io` error -- never `DeadlineExceeded`, which would
-/// mean the failed attempt's permit never left the lane. Mirrors `phase5_statement.rs`'s own
-/// `assert_poisoned_write_lane_permit_released` exactly.
-fn assert_poisoned_write_lane_permit_released(db: &Database) {
+/// After a failed durable commit the write lane's permit was released: a deadline-bounded
+/// `begin_write_controlled` is never left waiting for it. What that next write then meets is the
+/// engine's. redb poisons the handle, so it is refused with `Io`. RocksDB does not, so it succeeds,
+/// sees no `weight` key, no relationship and only `nodes` nodes, and commits. Returns the
+/// `commit_seq` a reopened database must show. Mirrors `phase5_statement.rs`'s own helper.
+#[cfg_attr(feature = "backend-redb", allow(unused_variables))]
+fn assert_write_lane_after_failed_commit(db: &Database, base_seq: u64, nodes: u64) -> u64 {
     let token = CancellationToken::new();
     let deadline = Deadline::after(std::time::Duration::from_secs(5));
-    match db.begin_write_controlled(&token, Some(deadline)) {
-        Err(StorageError::Io(_)) => {}
-        Err(StorageError::DeadlineExceeded) => panic!(
+    let next = db.begin_write_controlled(&token, Some(deadline));
+    if matches!(next, Err(StorageError::DeadlineExceeded)) {
+        panic!(
             "the failed transaction leaked its write-gate permit (begin_write_controlled timed \
              out acquiring the lane)"
-        ),
+        );
+    }
+    #[cfg(feature = "backend-redb")]
+    match next {
+        Err(StorageError::Io(_)) => base_seq,
         Ok(w) => {
             w.rollback();
             panic!("begin_write unexpectedly succeeded on a poisoned handle");
         }
         Err(other) => panic!("expected Io from the poisoned redb handle, got {other:?}"),
+    }
+    #[cfg(feature = "backend-rocksdb")]
+    {
+        let w = next.unwrap_or_else(|error| panic!("the next write must succeed: {error:?}"));
+        assert!(w.catalog().propkey_id("weight").unwrap().is_none());
+        assert_eq!(db.node_count().unwrap(), nodes);
+        assert_eq!(db.edge_count().unwrap(), 0);
+        assert!(read_r_pairs(db).is_empty());
+        assert_eq!(
+            w.commit().unwrap(),
+            base_seq + 1,
+            "the next write is the first commit since the failed one"
+        );
+        base_seq + 1
     }
 }
 
@@ -851,10 +869,6 @@ fn staged_prefix_rolls_back_when_the_logical_write_limit_is_crossed() {
 // its relationship set durable, and cleans up the poisoned handle without leaking anything.
 // ================================================================================================
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "this engine does not poison the handle after a failed or panicked commit; this test expects the next write to fail with an I/O error"
-)]
 #[test]
 fn durable_commit_failure_leaves_no_relationship_set_and_cleans_up_the_poisoned_handle() {
     let authority = TemporaryCleanupAuthority::new(
@@ -879,10 +893,10 @@ fn durable_commit_failure_leaves_no_relationship_set_and_cleans_up_the_poisoned_
         "two applied-side persons must be seeded"
     );
     // Captured *before* arming the plan: `Database::catalog()` unconditionally opens a fresh snapshot
-    // product (a genuine redb read), and the fault plan's own one-shot self-clearing after the doomed
-    // commit fires does not "unpoison" the underlying redb handle -- so `rel_type_id` must not be
-    // looked up via `db.catalog()` again after the failure, only before it (mirrors why
-    // `driving_ids`/`applied_ids` above are captured up front rather than re-derived post-failure).
+    // product, and on redb the fault plan's own one-shot self-clearing after the doomed commit fires
+    // does not "unpoison" the handle -- so `rel_type_id` must not be looked up via `db.catalog()`
+    // again after the failure, only before it (mirrors why `driving_ids`/`applied_ids` above are
+    // captured up front rather than re-derived post-failure).
     let (person_label, base_label_card, rel_type_id) = {
         let cat = db.catalog().unwrap();
         let person_label = cat
@@ -1005,9 +1019,9 @@ fn durable_commit_failure_leaves_no_relationship_set_and_cleans_up_the_poisoned_
         "exact staged (driving_tag, applied_tag) multiset, before the commit ever ran"
     );
 
-    // Poisoned-handle-safe cleanup: none of these touch the poisoned redb handle for a read/write.
+    // The first and last of these touch no storage, so they hold on a poisoned handle too.
     assert_no_wake_or_leaked_writer(db, before_wakes);
-    assert_poisoned_write_lane_permit_released(db);
+    let durable_seq = assert_write_lane_after_failed_commit(db, base_seq, base_nodes);
     assert_governor_restored(&gov, before_gov, "durable commit failure");
 
     drop(owned);
@@ -1015,8 +1029,8 @@ fn durable_commit_failure_leaves_no_relationship_set_and_cleans_up_the_poisoned_
     let reopened_db = reopened.handle();
     assert_eq!(
         reopened_db.commit_seq().unwrap(),
-        base_seq,
-        "no durable commit_seq advance after a normal-backend reopen"
+        durable_seq,
+        "the failed commit advanced no durable commit_seq"
     );
     assert_eq!(
         reopened_db.node_count().unwrap(),

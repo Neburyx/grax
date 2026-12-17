@@ -103,8 +103,9 @@ fn copy_unsupported(path: &Path) -> StorageError {
 /// deleted.
 ///
 /// On Unix a path whose spelling cannot be removed is refused, and the write access the removal
-/// needs is asked for, both before anything is removed. This does not see everything that can stop the removal, a sticky-bit parent or a
-/// later change of mode for two, so the removal still reports what it left behind.
+/// needs is asked for, both before anything is removed. Those checks do not see everything that
+/// can stop a removal (a sticky-bit parent, or a mode changed in between), so the removal still
+/// reports what it left behind.
 ///
 /// The list is read before the engine takes its lock, and both act on the path, not on a handle to
 /// the directory that was checked. The path must therefore keep naming the same directory for the
@@ -394,7 +395,8 @@ mod tests {
 
         for locked in [&parent, &store] {
             set_mode(locked, 0o500);
-            // Fails closed rather than skipping: a process that ignores file modes (root) cannot run this test.
+            // Fails closed rather than skipping: a process that ignores file modes (root) cannot
+            // run this test.
             let enforced = std::fs::File::create(locked.join("probe")).is_err();
             let result = RocksDatabaseLifecycle::destroy(&resolve(&store));
             set_mode(locked, 0o700);

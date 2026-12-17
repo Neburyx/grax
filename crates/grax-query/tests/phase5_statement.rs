@@ -3102,26 +3102,57 @@ mod phase5_statement {
         })
     }
 
-    /// After a durable-commit failure poisons `db`'s underlying redb handle, prove the write lane's
-    /// permit was released (not leaked) without issuing any redb-backed read/write on the poisoned handle
-    /// itself: a deadline-bounded `begin_write_controlled` must ACQUIRE the lane immediately and only
-    /// then fail with the poisoned handle's `Io` error -- never `DeadlineExceeded`, which would mean the
-    /// failed attempt's permit never left the lane (mirrors
-    /// `grax-storage/tests/phase5_ddl.rs::run_commit_backend_failure_scenario`).
-    fn assert_poisoned_write_lane_permit_released(db: &Database) {
+    /// After a failed durable commit the write lane's permit was released: a deadline-bounded
+    /// `begin_write_controlled` is never left waiting for it (mirrors
+    /// `grax-storage/tests/phase5_ddl.rs::run_commit_backend_failure_scenario`). What that next write
+    /// then meets is the engine's. redb poisons the handle, so it is refused with `Io`. RocksDB does
+    /// not, so it succeeds, sees none of `labels` or `propkeys` and only `nodes` nodes, and commits.
+    /// Returns the `commit_seq` a reopened database must show.
+    #[cfg_attr(feature = "backend-redb", allow(unused_variables))]
+    fn assert_write_lane_after_failed_commit(
+        db: &Database,
+        base_seq: u64,
+        nodes: u64,
+        labels: &[&str],
+        propkeys: &[&str],
+    ) -> u64 {
         let token = CancellationToken::new();
         let deadline = Deadline::after(Duration::from_secs(5));
-        match db.begin_write_controlled(&token, Some(deadline)) {
-            Err(StorageError::Io(_)) => {}
-            Err(StorageError::DeadlineExceeded) => panic!(
-            "the failed transaction leaked its write-gate permit (begin_write_controlled timed out \
-             acquiring the lane)"
-        ),
+        let next = db.begin_write_controlled(&token, Some(deadline));
+        if matches!(next, Err(StorageError::DeadlineExceeded)) {
+            panic!(
+                "the failed transaction leaked its write-gate permit (begin_write_controlled timed \
+                 out acquiring the lane)"
+            );
+        }
+        #[cfg(feature = "backend-redb")]
+        match next {
+            Err(StorageError::Io(_)) => base_seq,
             Ok(w) => {
                 w.rollback();
                 panic!("begin_write unexpectedly succeeded on a poisoned handle");
             }
             Err(other) => panic!("expected Io from the poisoned redb handle, got {other:?}"),
+        }
+        #[cfg(feature = "backend-rocksdb")]
+        {
+            let w = next.unwrap_or_else(|error| panic!("the next write must succeed: {error:?}"));
+            {
+                let cat = w.catalog();
+                for label in labels {
+                    assert!(cat.label_id(label).unwrap().is_none(), "{label}");
+                }
+                for propkey in propkeys {
+                    assert!(cat.propkey_id(propkey).unwrap().is_none(), "{propkey}");
+                }
+            }
+            assert_eq!(db.node_count().unwrap(), nodes);
+            assert_eq!(
+                w.commit().unwrap(),
+                base_seq + 1,
+                "the next write is the first commit since the failed one"
+            );
+            base_seq + 1
         }
     }
 
@@ -3432,10 +3463,6 @@ mod phase5_statement {
     /// The 05f4 acceptance test: the ten materially
     /// distinct ordinary/PROFILE, read/write, and DDL failure legs, plus both durable-commit-failure
     /// legs, all driven through real production `dispatch_statement` + `execute_dispatched_statement`.
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "this engine does not poison the handle after a failed or panicked commit; this test expects the next write to fail with an I/O error"
-    )]
     #[test]
     fn dispatched_execution_failures_are_atomic_and_sanitized() {
         let governor = MemoryGovernor::new(1 << 20);
@@ -4370,7 +4397,8 @@ mod phase5_statement {
                 0,
                 "leg7 releases every read owner even when the backend commit fails"
             );
-            assert_poisoned_write_lane_permit_released(db);
+            let durable_seq =
+                assert_write_lane_after_failed_commit(db, base_seq, 0, &[label], &["tag"]);
             assert_governor_restored(&governor, base_gov, "leg7 plain write commit failure");
 
             drop(borrowed);
@@ -4381,8 +4409,8 @@ mod phase5_statement {
             let reopened = reopened_borrowed.handle();
             assert_eq!(
                 reopened.commit_seq().unwrap(),
-                base_seq,
-                "no durable commit_seq advance after a normal-backend reopen"
+                durable_seq,
+                "the failed commit advanced no durable commit_seq"
             );
             assert_eq!(
                 reopened.node_count().unwrap(),
@@ -4539,7 +4567,13 @@ mod phase5_statement {
                 0,
                 "leg8 releases every read owner even when PROFILE commit fails"
             );
-            assert_poisoned_write_lane_permit_released(db);
+            let durable_seq = assert_write_lane_after_failed_commit(
+                db,
+                base_seq,
+                base_nodes,
+                &[label],
+                &["tag", "extraLeg8"],
+            );
             assert_governor_restored(&governor, base_gov, "leg8 profile write commit failure");
 
             drop(borrowed);
@@ -4550,8 +4584,8 @@ mod phase5_statement {
             let reopened = reopened_borrowed.handle();
             assert_eq!(
                 reopened.commit_seq().unwrap(),
-                base_seq,
-                "no durable commit_seq advance after a normal-backend reopen"
+                durable_seq,
+                "the failed commit advanced no durable commit_seq"
             );
             assert_eq!(
             reopened.node_count().unwrap(),
@@ -5447,10 +5481,6 @@ mod phase5_statement {
     /// The 05f5 acceptance test: `execute_statement` reproduces every success and failure shape the
     /// accepted lower engine (`dispatch_statement` + `execute_dispatched_statement`) already produces,
     /// through the one raw-source entrypoint, with no second parse/branch/policy layer of its own.
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "this engine does not poison the handle after a failed or panicked commit; this test expects the next write to fail with an I/O error"
-    )]
     #[test]
     fn statement_dispatch_populates_every_outcome_variant() {
         // Compile-time ownership proof: the public boundary's `Result` is fully owned (no borrow tied to
@@ -6834,7 +6864,8 @@ mod phase5_statement {
             "every WRITE-lane read owner is released even when the backend commit fails -- only \
              the intentionally retained pre-attempt catalog's one snapshot remains"
         );
-            assert_poisoned_write_lane_permit_released(db);
+            let durable_seq =
+                assert_write_lane_after_failed_commit(db, base_seq, 0, &[label], &[prop]);
             assert_governor_restored(&governor, base_gov, "05f5 commit failure");
 
             // Slice 05f5 review correction, finding 3: while the ORIGINAL `Database` -- whose live
@@ -6888,8 +6919,8 @@ mod phase5_statement {
             let reopened = reopened_borrowed.handle();
             assert_eq!(
                 reopened.commit_seq().unwrap(),
-                base_seq,
-                "no durable commit_seq advance after a normal-backend reopen"
+                durable_seq,
+                "the failed commit advanced no durable commit_seq"
             );
             assert_eq!(
                 reopened.node_count().unwrap(),

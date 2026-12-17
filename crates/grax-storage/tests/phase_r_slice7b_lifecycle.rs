@@ -553,7 +553,8 @@ fn selected_destroy_permission_failure_preserves_files_and_releases_the_lock() {
     let before = snapshot(&target);
 
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
-    // Fails closed rather than skipping: a process that ignores file modes (root) cannot run this test.
+    // Fails closed rather than skipping: a process that ignores file modes (root) cannot run
+    // this test.
     if std::fs::File::create(parent.join("probe")).is_ok() {
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(&parent).unwrap();

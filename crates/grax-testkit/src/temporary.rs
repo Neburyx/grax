@@ -399,6 +399,15 @@ mod tests {
 
     const CHILD_OUTPUT: &str = "GRAX_TESTKIT_RESERVATION_CHILD_OUTPUT";
 
+    /// Whether `path` holds a database in the selected engine's shape: a file, or a store
+    /// directory.
+    fn database_is_present(path: &Path) -> bool {
+        #[cfg(feature = "backend-redb")]
+        return path.is_file();
+        #[cfg(feature = "backend-rocksdb")]
+        return path.join("CURRENT").is_file();
+    }
+
     fn release_empty(mut authority: TemporaryDatabaseTarget) {
         assert!(!authority.path().exists());
         authority.cleanup().unwrap();
@@ -460,10 +469,6 @@ mod tests {
         assert!(!sandbox.exists());
     }
 
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
-    )]
     #[test]
     fn live_owner_refusal_retains_authority_for_retry() {
         let mut authority = TemporaryDatabaseTarget::reserve("cleanup-busy").unwrap();
@@ -473,7 +478,7 @@ mod tests {
 
         let error = authority.cleanup().unwrap_err();
         assert!(matches!(error, StorageError::DatabaseBusy { .. }));
-        assert!(database_path.is_file());
+        assert!(database_is_present(&database_path));
         assert!(sandbox.is_dir());
 
         drop(database);
@@ -582,10 +587,6 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[cfg_attr(
-        feature = "backend-rocksdb",
-        ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
-    )]
     #[test]
     fn busy_fallback_refuses_live_database_without_panicking() {
         let authority = TemporaryDatabaseTarget::reserve("drop-busy").unwrap();
@@ -594,7 +595,7 @@ mod tests {
         let database = Database::create(&database_path).unwrap();
 
         drop(authority);
-        assert!(database_path.is_file());
+        assert!(database_is_present(&database_path));
         assert!(sandbox.is_dir());
 
         drop(database);

@@ -102,6 +102,10 @@ fn copy_unsupported(path: &Path) -> StorageError {
 /// directory is then removed without recursion, so a file the engine does not own is never
 /// deleted.
 ///
+/// On Unix a path whose spelling cannot be removed is refused, and the write access the removal
+/// needs is asked for, both before anything is removed. This does not see everything that can stop the removal, a sticky-bit parent or a
+/// later change of mode for two, so the removal still reports what it left behind.
+///
 /// The list is read before the engine takes its lock, and both act on the path, not on a handle to
 /// the directory that was checked. The path must therefore keep naming the same directory for the
 /// duration of the call: a process that can swap the path in that window already controls its
@@ -120,6 +124,8 @@ fn destroy_complete_store(path: &Path) -> Result<(), StorageError> {
             path.display()
         )));
     }
+    #[cfg(unix)]
+    require_removable(path)?;
     destroy_native(path).map_err(|error| busy_or_io(path, &error))?;
     match std::fs::remove_dir(path) {
         Ok(()) => Ok(()),
@@ -129,6 +135,53 @@ fn destroy_complete_store(path: &Path) -> Result<(), StorageError> {
             path.display()
         ))),
     }
+}
+
+/// Removing a store unlinks files in its directory and then the directory from its parent, so both
+/// must be writable and searchable for the process's effective ids, and the path must be one that
+/// the system can remove a directory by.
+#[cfg(unix)]
+fn require_removable(store: &Path) -> Result<(), StorageError> {
+    use rustix::fs::{accessat, Access, AtFlags, CWD};
+
+    // A directory cannot be removed by a path ending in `.` or `..`. `Path::components` drops a
+    // trailing `.`, so the text is read directly.
+    let mut spelled = store.as_os_str().as_encoded_bytes();
+    while let Some(shorter) = spelled.strip_suffix(b"/") {
+        spelled = shorter;
+    }
+    if matches!(
+        spelled.rsplit(|byte| *byte == b'/').next(),
+        Some(b"." | b"..")
+    ) {
+        return Err(StorageError::Io(format!(
+            "cannot destroy {}: a path ending in `.` or `..` cannot be removed, name the directory",
+            store.display()
+        )));
+    }
+
+    // A bare relative name has an empty parent, which the system call does not accept.
+    let parent = match store.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    for directory in [parent, store] {
+        accessat(
+            CWD,
+            directory,
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .map_err(|error| {
+            StorageError::Io(format!(
+                "cannot destroy {}: no write access to {}: {}",
+                store.display(),
+                directory.display(),
+                std::io::Error::from(error)
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -322,6 +375,48 @@ mod tests {
             );
         }
         assert_eq!(tree_contents(dir.root()), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_without_write_access_removes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let set_mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = ScratchDir::new();
+        let parent = dir.root().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        let store = parent.join("store");
+        drop(open_or_create_native(&store).unwrap());
+        let before = tree_contents(dir.root());
+
+        for locked in [&parent, &store] {
+            set_mode(locked, 0o500);
+            // Fails closed rather than skipping: a process that ignores file modes (root) cannot run this test.
+            let enforced = std::fs::File::create(locked.join("probe")).is_err();
+            let result = RocksDatabaseLifecycle::destroy(&resolve(&store));
+            set_mode(locked, 0o700);
+            assert!(enforced, "file modes are not enforced for this process");
+
+            let error = expect_err(result);
+            assert!(
+                matches!(&error, StorageError::Io(text) if text.starts_with("cannot destroy")),
+                "{error:?}"
+            );
+            assert_eq!(tree_contents(dir.root()), before);
+        }
+
+        RocksDatabaseLifecycle::destroy(&resolve(&store)).unwrap();
+        assert!(!store.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_access_reads_an_empty_parent_as_the_current_directory() {
+        // The test's working directory is the package root, which holds `src`.
+        require_removable(Path::new("src")).unwrap();
     }
 
     #[test]

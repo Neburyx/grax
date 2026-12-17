@@ -6,6 +6,7 @@ use grax_testkit::{
     OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryConstructionError,
     TemporaryDatabaseTarget,
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,10 +33,33 @@ fn remove_file(path: &Path) {
     }
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
-)]
+/// Removes a closed database by its shape, without the lifecycle's refusal of symlinked parents.
+fn remove_database(path: &Path) {
+    #[cfg(feature = "backend-redb")]
+    std::fs::remove_file(path).unwrap();
+    #[cfg(feature = "backend-rocksdb")]
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Every byte at `path`, whichever shape it has: a file's contents, or every entry under a
+/// directory (`None` for a subdirectory).
+fn snapshot(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(root: &Path, path: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        let name = path.strip_prefix(root).unwrap().to_path_buf();
+        if path.is_dir() {
+            out.insert(name, None);
+            for entry in std::fs::read_dir(path).unwrap() {
+                walk(root, &entry.unwrap().path(), out);
+            }
+        } else {
+            out.insert(name, Some(std::fs::read(path).unwrap()));
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(path, path, &mut out);
+    out
+}
+
 #[test]
 fn create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage() {
     let authority =
@@ -50,7 +74,12 @@ fn create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage
     assert_eq!(reopened.handle().database_id(), first_id);
     drop(reopened);
 
-    let before = std::fs::read(&path).unwrap();
+    #[cfg(feature = "backend-redb")]
+    let (engine, target_kind) = (EngineIdentity::Redb, DatabaseTargetKind::File);
+    #[cfg(feature = "backend-rocksdb")]
+    let (engine, target_kind) = (EngineIdentity::RocksDb, DatabaseTargetKind::Directory);
+
+    let before = snapshot(&path);
     for _ in 0..2 {
         match OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)) {
             Err(TemporaryConstructionError::ConstructorFailed {
@@ -65,12 +94,12 @@ fn create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage
                     *compatibility,
                     CompatibilityMismatch {
                         intended: IntendedIdentity {
-                            engine: EngineIdentity::Redb,
+                            engine,
                             schema: u64::from(SCHEMA_VERSION),
                         },
                         detected: DetectedIdentity {
-                            target_kind: Some(DatabaseTargetKind::File),
-                            engine: RecordedEngine::FromShape(EngineIdentity::Redb),
+                            target_kind: Some(target_kind),
+                            engine: RecordedEngine::FromShape(engine),
                             schema: None,
                             layout: LayoutFinding::NotInspected,
                         },
@@ -81,9 +110,9 @@ fn create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage
             Ok(_) => panic!("create over an existing file must be refused"),
         }
         assert_eq!(
-            std::fs::read(&path).unwrap(),
+            snapshot(&path),
             before,
-            "the refused create changed the file"
+            "the refused create changed the database"
         );
     }
 
@@ -96,10 +125,6 @@ fn create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage
 /// An existing database at a caller-supplied path with the legacy suffix opens through the ordinary
 /// lifecycle: the suffix is not validated, renamed, migrated, or used to select a backend, and no
 /// sibling appears beside it.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
-)]
 #[test]
 fn explicit_legacy_suffix_path_opens_without_rename_or_migration() {
     let parent = temp_path("legacy-suffix");
@@ -119,28 +144,30 @@ fn explicit_legacy_suffix_path_opens_without_rename_or_migration() {
         .collect::<Vec<_>>();
     assert_eq!(entries, [path.file_name().unwrap()]);
 
-    remove_file(&path);
+    remove_database(&path);
     std::fs::remove_dir(&parent).unwrap();
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "opening a missing path reports this engine's own I/O error text; this test expects the operating system's file-open error text"
-)]
 #[test]
 fn missing_open_is_io_creates_nothing_and_releases_admission_lock() {
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("missing-open").unwrap());
     let path = authority.path().unwrap();
 
-    let expected = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap_err();
+    #[cfg(feature = "backend-redb")]
+    let expected = {
+        let os_error = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap_err();
+        format!("I/O error: {os_error}")
+    };
+    #[cfg(feature = "backend-rocksdb")]
+    let expected = format!("database directory does not exist: {}", path.display());
     assert!(matches!(
         expect_error(Database::open(&path)),
-        StorageError::Io(message) if message == format!("I/O error: {expected}")
+        StorageError::Io(message) if message == expected
     ));
     assert!(!path.exists());
 
@@ -148,10 +175,6 @@ fn missing_open_is_io_creates_nothing_and_releases_admission_lock() {
     owned.close().unwrap();
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "a database is a directory on this engine, so a directory target is not refused as the wrong kind and a regular file target is; this test expects the reverse"
-)]
 #[test]
 fn directory_create_and_open_preserve_platform_result_and_leave_directory_reusable() {
     let authority =
@@ -161,19 +184,48 @@ fn directory_create_and_open_preserve_platform_result_and_leave_directory_reusab
 
     let create_error = expect_error(Database::create(&path));
     let open_error = expect_error(Database::open(&path));
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "backend-redb"))]
     {
         assert!(matches!(create_error, StorageError::UnsupportedFile));
         assert!(matches!(open_error, StorageError::UnsupportedFile));
     }
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), feature = "backend-redb"))]
     {
         assert!(matches!(create_error, StorageError::Io(_)));
         assert!(matches!(open_error, StorageError::Io(_)));
     }
+    // A directory is the right kind on this engine: it is taken, and an empty one is not a store.
+    #[cfg(feature = "backend-rocksdb")]
+    {
+        assert!(
+            matches!(create_error, StorageError::TargetExists { .. }),
+            "{create_error:?}"
+        );
+        assert!(
+            matches!(&open_error, StorageError::Io(text) if text.starts_with("not a Grax column-family store")),
+            "{open_error:?}"
+        );
+    }
     assert!(path.is_dir());
 
     std::fs::remove_dir(&path).unwrap();
+    // A regular file is the wrong kind on this engine.
+    #[cfg(feature = "backend-rocksdb")]
+    {
+        std::fs::write(&path, b"ordinary").unwrap();
+        let create_error = expect_error(Database::create(&path));
+        assert!(
+            matches!(create_error, StorageError::TargetExists { .. }),
+            "{create_error:?}"
+        );
+        let open_error = expect_error(Database::open(&path));
+        assert!(
+            matches!(&open_error, StorageError::Io(text) if text.starts_with("database target is not a directory")),
+            "{open_error:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"ordinary");
+        std::fs::remove_file(&path).unwrap();
+    }
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
     owned.close().unwrap();
 }
@@ -229,11 +281,7 @@ fn fifo_create_and_open_match_raw_redb_without_replacing_the_fifo() {
     }
 }
 
-#[cfg(unix)]
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "a database is a directory on this engine; this test handles it as a single file (file check, read, unlink or hard link)"
-)]
+#[cfg(all(unix, feature = "backend-redb"))]
 #[test]
 fn hard_link_create_and_open_remain_unsupported_file() {
     let authority = TemporaryCleanupAuthority::new(

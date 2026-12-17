@@ -58,7 +58,7 @@ fn ignored_on_rocksdb_only(leg: RuntimeLeg) -> &'static [&'static str] {
     }
 }
 
-const ROCKSDB_WORKSPACE: [&str; 46] = [
+const ROCKSDB_WORKSPACE: [&str; 33] = [
     "grax-server bootstrap::path::tests::existing_final_symlinks_obey_the_same_relative_containment",
     "grax-server bootstrap::path::tests::open_or_create_permissions_distinguish_existing_targets_and_permission_classes",
     "grax-server bootstrap::path::tests::selected_kind_probe_can_admit_a_directory_without_rewriting_context_policy",
@@ -83,21 +83,8 @@ const ROCKSDB_WORKSPACE: [&str; 46] = [
     "grax-storage::lineage byte_copy_preserves_lineage_and_entities_compare_equal",
     "grax-storage::phase5_ddl phase5_ddl::ddl_commit_publishes_cache_then_wakes_scheduler",
     "grax-storage::phase5_ddl phase5_ddl::ddl_registration_fault_leaves_no_partial_interning",
-    "grax-storage::phase_r_slice7a_lifecycle create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage",
-    "grax-storage::phase_r_slice7a_lifecycle directory_create_and_open_preserve_platform_result_and_leave_directory_reusable",
-    "grax-storage::phase_r_slice7a_lifecycle explicit_legacy_suffix_path_opens_without_rename_or_migration",
-    "grax-storage::phase_r_slice7a_lifecycle hard_link_create_and_open_remain_unsupported_file",
-    "grax-storage::phase_r_slice7a_lifecycle missing_open_is_io_creates_nothing_and_releases_admission_lock",
     "grax-storage::phase_r_slice7b_lifecycle selected_copy_permission_failure_preserves_source_and_releases_locks_when_enforced",
-    "grax-storage::phase_r_slice7b_lifecycle selected_copy_refuses_live_endpoints_and_releases_both_locks_for_retry",
-    "grax-storage::phase_r_slice7b_lifecycle selected_copy_refuses_same_alias_and_wrong_kind_endpoints",
-    "grax-storage::phase_r_slice7b_lifecycle selected_copy_refuses_symlinked_parent_spellings_without_mutation",
-    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_alias_of_a_live_database_reports_the_canonical_busy_identity",
-    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_is_idempotent_for_missing_and_removes_a_closed_database_file",
-    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_permission_failure_preserves_files_and_releases_the_lock",
-    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_refuses_a_live_database_and_releases_the_failed_admission",
-    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_refuses_a_symlinked_parent_without_touching_the_target_tree",
-    "grax-storage::phase_r_slice7b_lifecycle selected_destroy_refuses_symlink_and_hardlink_spellings_without_unlinking_them",
+    "grax-storage::phase_r_slice7b_lifecycle selected_copy_succeeds_after_live_endpoints_close",
     "grax-storage::phase_r_slice7c_measurements live_measurements_use_the_admitted_canonical_target_behind_an_ancestor_alias",
     // Split so that the engine's name is not text in this file: `perf_gate::seam_guard`.
     concat!(

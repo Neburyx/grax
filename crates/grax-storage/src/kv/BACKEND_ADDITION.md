@@ -81,9 +81,9 @@ unnoticed.
    The recorded pairs come from the same tokens as the proof and must equal the document's column for
    that backend. Planted wrong bindings are rejected.
 
-The default `cargo xtask gate all` compiles and tests the `redb` backend, so it runs the compiled
-witnesses for the `redb` column and the source-level check for both. The compiled witnesses for the
-RocksDB column run only under the explicit selection:
+`cargo xtask gate all` runs its test legs and doctests twice, on the default `redb` backend and then on
+RocksDB, so it runs the compiled witnesses for both columns, and it runs the source-level check for
+both. To run the RocksDB column's witnesses alone:
 
 ```
 cargo nextest run --locked -p grax-storage --lib --no-default-features \

@@ -100,19 +100,21 @@ fn set_value_position() {
     let profile = CollectProfile::new(4);
     let ctx = ExecCtx::new(&profile, &gov, Caps::default());
     let write = db.begin_write().expect("write");
-    let local = write.local_read();
-    let child = Box::new(NodesByIds::new(OpId(0), vec![a], 0));
-    let mut op = compile_set(child, &write, &local, db.database_id());
-    let mut frame = Frame::new(1, 0);
-    assert!(op.next(&mut frame, &ctx).expect("row"));
-    assert!(!op.next(&mut frame, &ctx).expect("end"));
-    drop(op);
-    assert_eq!(profile.rows_for(OpId(2)), 1);
-    let pending = local.node(a, db.database_id()).expect("read").expect("a");
-    assert_eq!(pending.labels, [LabelId(0), LabelId(1)]);
-    let expected = PropMap::from([(PropKeyId(1), Value::Int(2)), (PropKeyId(2), Value::Int(3))]);
-    assert_eq!(format!("{:?}", pending.props), format!("{expected:?}"));
-    drop(local);
+    {
+        let local = write.local_read();
+        let child = Box::new(NodesByIds::new(OpId(0), vec![a], 0));
+        let mut op = compile_set(child, &write, &local, db.database_id());
+        let mut frame = Frame::new(1, 0);
+        assert!(op.next(&mut frame, &ctx).expect("row"));
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        drop(op);
+        assert_eq!(profile.rows_for(OpId(2)), 1);
+        let pending = local.node(a, db.database_id()).expect("read").expect("a");
+        assert_eq!(pending.labels, [LabelId(0), LabelId(1)]);
+        let expected =
+            PropMap::from([(PropKeyId(1), Value::Int(2)), (PropKeyId(2), Value::Int(3))]);
+        assert_eq!(format!("{:?}", pending.props), format!("{expected:?}"));
+    }
     write.rollback();
     drop(owned);
     let owned = OwnedTemporaryDatabase::create(&authority, |p| Database::open(p)).expect("reopen");
@@ -161,12 +163,13 @@ fn remove_value_position() {
     assert!(!op.next(&mut frame, &ctx).expect("end"));
     drop(op);
     assert_eq!(profile.rows_for(OpId(2)), 1);
-    let local = write.local_read();
-    let pending = local.node(a, db.database_id()).expect("read").expect("a");
-    assert_eq!(pending.labels, [LabelId(0)]);
-    let expected = PropMap::from([(PropKeyId(1), Value::Int(8))]);
-    assert_eq!(format!("{:?}", pending.props), format!("{expected:?}"));
-    drop(local);
+    {
+        let local = write.local_read();
+        let pending = local.node(a, db.database_id()).expect("read").expect("a");
+        assert_eq!(pending.labels, [LabelId(0)]);
+        let expected = PropMap::from([(PropKeyId(1), Value::Int(8))]);
+        assert_eq!(format!("{:?}", pending.props), format!("{expected:?}"));
+    }
     write.rollback();
     drop(owned);
     let owned = OwnedTemporaryDatabase::create(&authority, |p| Database::open(p)).expect("reopen");
@@ -207,12 +210,13 @@ fn delete_value_position() {
     assert!(!op.next(&mut frame, &ctx).expect("end"));
     drop(op);
     assert_eq!(profile.rows_for(OpId(1)), 1);
-    let local = write.local_read();
-    let id = db.database_id();
-    assert!(local.node(a, id).expect("read").is_none(), "a detached");
-    assert!(local.edge(r, id).expect("read").is_none(), "with its edge");
-    assert!(local.node(b, id).expect("read").is_some());
-    drop(local);
+    {
+        let local = write.local_read();
+        let id = db.database_id();
+        assert!(local.node(a, id).expect("read").is_none(), "a detached");
+        assert!(local.edge(r, id).expect("read").is_none(), "with its edge");
+        assert!(local.node(b, id).expect("read").is_some());
+    }
     write.rollback();
     drop(owned);
     let owned = OwnedTemporaryDatabase::create(&authority, |p| Database::open(p)).expect("reopen");
@@ -612,45 +616,46 @@ fn the_set_arm_compiles_every_form() {
         let profile = CollectProfile::new(4);
         let ctx = ExecCtx::new(&profile, &gov, Caps::default());
         let write = db.begin_write().expect("write");
-        let local = write.local_read();
-        let mut compiler = Compiler::new(Some(&write), Some(&local), db.database_id(), timed);
-        let items = vec![
-            BoundSetItem::ReplaceProperties {
-                slot: 1,
-                props: vec![("k1", Expr::Int(2))],
-            },
-            BoundSetItem::Property {
-                slot: 1,
-                key: "k3",
-                value: Expr::Int(4),
-            },
-            BoundSetItem::MergeProperties {
-                slot: 1,
-                props: vec![("k2", Expr::Int(3))],
-            },
-            BoundSetItem::Label {
-                slot: 1,
-                labels: vec!["New", "Tag"],
-            },
-        ];
-        let input = Box::new(NodesByIds::new(OpId(0), vec![a], 1));
-        let clause = BoundSetClause { items };
-        let op = compiler
-            .compile_plan(PhysicalPlan::SetProp { input, clause })
-            .expect("compiles");
-        assert_eq!(drive(op, &ctx).expect("drive"), 1);
-        assert_group(&compiler, &profile, &[1, 2, 3]);
-        let node = local.node(a, db.database_id()).expect("read").expect("a");
-        let label = |l| write.intern_label(l).expect("label");
-        assert_eq!(node.labels, [label("Old"), label("New"), label("Tag")]);
-        let key = |k| write.intern_propkey(k).expect("key");
-        let expected = PropMap::from([
-            (key("k1"), Value::Int(2)),
-            (key("k2"), Value::Int(3)),
-            (key("k3"), Value::Int(4)),
-        ]);
-        assert_eq!(format!("{:?}", node.props), format!("{expected:?}"));
-        drop(local);
+        {
+            let local = write.local_read();
+            let mut compiler = Compiler::new(Some(&write), Some(&local), db.database_id(), timed);
+            let items = vec![
+                BoundSetItem::ReplaceProperties {
+                    slot: 1,
+                    props: vec![("k1", Expr::Int(2))],
+                },
+                BoundSetItem::Property {
+                    slot: 1,
+                    key: "k3",
+                    value: Expr::Int(4),
+                },
+                BoundSetItem::MergeProperties {
+                    slot: 1,
+                    props: vec![("k2", Expr::Int(3))],
+                },
+                BoundSetItem::Label {
+                    slot: 1,
+                    labels: vec!["New", "Tag"],
+                },
+            ];
+            let input = Box::new(NodesByIds::new(OpId(0), vec![a], 1));
+            let clause = BoundSetClause { items };
+            let op = compiler
+                .compile_plan(PhysicalPlan::SetProp { input, clause })
+                .expect("compiles");
+            assert_eq!(drive(op, &ctx).expect("drive"), 1);
+            assert_group(&compiler, &profile, &[1, 2, 3]);
+            let node = local.node(a, db.database_id()).expect("read").expect("a");
+            let label = |l| write.intern_label(l).expect("label");
+            assert_eq!(node.labels, [label("Old"), label("New"), label("Tag")]);
+            let key = |k| write.intern_propkey(k).expect("key");
+            let expected = PropMap::from([
+                (key("k1"), Value::Int(2)),
+                (key("k2"), Value::Int(3)),
+                (key("k3"), Value::Int(4)),
+            ]);
+            assert_eq!(format!("{:?}", node.props), format!("{expected:?}"));
+        }
         write.rollback();
     }
 }
@@ -667,28 +672,29 @@ fn the_remove_arm_compiles_both_forms() {
         let profile = CollectProfile::new(4);
         let ctx = ExecCtx::new(&profile, &gov, Caps::default());
         let write = db.begin_write().expect("write");
-        let local = write.local_read();
-        let mut compiler = Compiler::new(Some(&write), Some(&local), db.database_id(), timed);
-        let items = vec![
-            BoundRemoveItem::Property { slot: 1, key: "k0" },
-            BoundRemoveItem::Label {
-                slot: 1,
-                labels: vec!["L1", "L2"],
-            },
-        ];
-        let input = Box::new(NodesByIds::new(OpId(0), vec![a], 1));
-        let clause = BoundRemoveClause { items };
-        let op = compiler
-            .compile_plan(PhysicalPlan::Remove { input, clause })
-            .expect("compiles");
-        assert_eq!(drive(op, &ctx).expect("drive"), 1);
-        assert_group(&compiler, &profile, &[1, 2, 3]);
-        let node = local.node(a, db.database_id()).expect("read").expect("a");
-        assert_eq!(node.labels, [write.intern_label("Old").expect("Old")]);
-        let k1 = write.intern_propkey("k1").expect("k1");
-        let expected = PropMap::from([(k1, Value::Int(8))]);
-        assert_eq!(format!("{:?}", node.props), format!("{expected:?}"));
-        drop(local);
+        {
+            let local = write.local_read();
+            let mut compiler = Compiler::new(Some(&write), Some(&local), db.database_id(), timed);
+            let items = vec![
+                BoundRemoveItem::Property { slot: 1, key: "k0" },
+                BoundRemoveItem::Label {
+                    slot: 1,
+                    labels: vec!["L1", "L2"],
+                },
+            ];
+            let input = Box::new(NodesByIds::new(OpId(0), vec![a], 1));
+            let clause = BoundRemoveClause { items };
+            let op = compiler
+                .compile_plan(PhysicalPlan::Remove { input, clause })
+                .expect("compiles");
+            assert_eq!(drive(op, &ctx).expect("drive"), 1);
+            assert_group(&compiler, &profile, &[1, 2, 3]);
+            let node = local.node(a, db.database_id()).expect("read").expect("a");
+            assert_eq!(node.labels, [write.intern_label("Old").expect("Old")]);
+            let k1 = write.intern_propkey("k1").expect("k1");
+            let expected = PropMap::from([(k1, Value::Int(8))]);
+            assert_eq!(format!("{:?}", node.props), format!("{expected:?}"));
+        }
         write.rollback();
     }
 }
@@ -704,31 +710,32 @@ fn the_delete_arm_passes_detach() {
         let profile = CollectProfile::new(2);
         let ctx = ExecCtx::new(&profile, &gov, Caps::default());
         let write = db.begin_write().expect("write");
-        let local = write.local_read();
-        let mut compiler = Compiler::new(Some(&write), Some(&local), id, timed);
-        let input = Box::new(NodesByIds::new(OpId(0), vec![a], 2));
-        let clause = BoundDeleteClause {
-            detach,
-            items: vec![Expr::Slot(2)],
-        };
-        let op = compiler
-            .compile_plan(PhysicalPlan::Delete { input, clause })
-            .expect("compiles");
-        let result = drive(op, &ctx);
-        if detach {
-            assert_eq!(result.expect("drive"), 1);
-            assert_group(&compiler, &profile, &[1]);
-        } else {
-            let error = result.expect_err("a has an edge");
-            assert!(
-                matches!(error, TraverseError::NodeHasEdges(n) if n == a),
-                "{error:?}"
-            );
+        {
+            let local = write.local_read();
+            let mut compiler = Compiler::new(Some(&write), Some(&local), id, timed);
+            let input = Box::new(NodesByIds::new(OpId(0), vec![a], 2));
+            let clause = BoundDeleteClause {
+                detach,
+                items: vec![Expr::Slot(2)],
+            };
+            let op = compiler
+                .compile_plan(PhysicalPlan::Delete { input, clause })
+                .expect("compiles");
+            let result = drive(op, &ctx);
+            if detach {
+                assert_eq!(result.expect("drive"), 1);
+                assert_group(&compiler, &profile, &[1]);
+            } else {
+                let error = result.expect_err("a has an edge");
+                assert!(
+                    matches!(error, TraverseError::NodeHasEdges(n) if n == a),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(local.node(a, id).expect("read").is_none(), detach);
+            assert_eq!(local.edge(r, id).expect("read").is_none(), detach);
+            assert!(local.node(b, id).expect("read").is_some());
         }
-        assert_eq!(local.node(a, id).expect("read").is_none(), detach);
-        assert_eq!(local.edge(r, id).expect("read").is_none(), detach);
-        assert!(local.node(b, id).expect("read").is_some());
-        drop(local);
         write.rollback();
     }
 }
@@ -740,37 +747,38 @@ fn a_write_arm_needs_the_write_and_its_read_view() {
     let (_authority, owned, _, _) = seeded("contract-write-arm-refusal", &[], &[]);
     let db = owned.handle();
     let write = db.begin_write().expect("write");
-    let local = write.local_read();
-    let plan = |arm| -> PhysicalPlan<'_, CollectProfile> {
-        let input = Box::new(SingleRow::new(OpId(0)));
-        match arm {
-            0 => PhysicalPlan::SetProp {
-                input,
-                clause: BoundSetClause { items: Vec::new() },
-            },
-            1 => PhysicalPlan::Remove {
-                input,
-                clause: BoundRemoveClause { items: Vec::new() },
-            },
-            _ => PhysicalPlan::Delete {
-                input,
-                clause: BoundDeleteClause {
-                    detach: false,
-                    items: Vec::new(),
+    {
+        let local = write.local_read();
+        let plan = |arm| -> PhysicalPlan<'_, CollectProfile> {
+            let input = Box::new(SingleRow::new(OpId(0)));
+            match arm {
+                0 => PhysicalPlan::SetProp {
+                    input,
+                    clause: BoundSetClause { items: Vec::new() },
                 },
-            },
-        }
-    };
-    for arm in 0..3 {
-        for (write, local) in [(None, Some(&local)), (Some(&write), None)] {
-            let mut compiler = Compiler::new(write, local, db.database_id(), false);
-            let Err(ExecError::Unsupported(reason)) = compiler.compile_plan(plan(arm)) else {
-                panic!("arm {arm} compiled without its write or read view")
-            };
-            assert_eq!(reason, EXECUTE_WRITE);
+                1 => PhysicalPlan::Remove {
+                    input,
+                    clause: BoundRemoveClause { items: Vec::new() },
+                },
+                _ => PhysicalPlan::Delete {
+                    input,
+                    clause: BoundDeleteClause {
+                        detach: false,
+                        items: Vec::new(),
+                    },
+                },
+            }
+        };
+        for arm in 0..3 {
+            for (write, local) in [(None, Some(&local)), (Some(&write), None)] {
+                let mut compiler = Compiler::new(write, local, db.database_id(), false);
+                let Err(ExecError::Unsupported(reason)) = compiler.compile_plan(plan(arm)) else {
+                    panic!("arm {arm} compiled without its write or read view")
+                };
+                assert_eq!(reason, EXECUTE_WRITE);
+            }
         }
     }
-    drop(local);
     write.rollback();
 }
 
@@ -789,25 +797,26 @@ fn a_resolver_refusal_arrives_through_map_write_error() {
             .expect("db");
     let db = owned.handle();
     let write = db.begin_write().expect("write");
-    let local = write.local_read();
-    let mut compiler = Compiler::new(Some(&write), Some(&local), db.database_id(), false);
-    let items = vec![BoundSetItem::Property {
-        slot: 0,
-        key: "k",
-        value: Expr::Int(1),
-    }];
-    let input: BoxedOp<'_, CollectProfile> = Box::new(SingleRow::new(OpId(0)));
-    let clause = BoundSetClause { items };
-    let Err(ExecError::Traverse(error)) =
-        compiler.compile_plan(PhysicalPlan::SetProp { input, clause })
-    else {
-        panic!("a new key past the budget is refused")
-    };
-    assert!(
-        matches!(error, TraverseError::WriteTooLarge(_)),
-        "{error:?}"
-    );
-    drop(local);
+    {
+        let local = write.local_read();
+        let mut compiler = Compiler::new(Some(&write), Some(&local), db.database_id(), false);
+        let items = vec![BoundSetItem::Property {
+            slot: 0,
+            key: "k",
+            value: Expr::Int(1),
+        }];
+        let input: BoxedOp<'_, CollectProfile> = Box::new(SingleRow::new(OpId(0)));
+        let clause = BoundSetClause { items };
+        let Err(ExecError::Traverse(error)) =
+            compiler.compile_plan(PhysicalPlan::SetProp { input, clause })
+        else {
+            panic!("a new key past the budget is refused")
+        };
+        assert!(
+            matches!(error, TraverseError::WriteTooLarge(_)),
+            "{error:?}"
+        );
+    }
     write.rollback();
 }
 
@@ -923,20 +932,21 @@ fn set_uses_each_rows_own_value() {
     let (authority, owned, ids, name) = people("flow-set-own", &names, WriteLimits::default());
     let gov = MemoryGovernor::new(1 << 20);
     let write = owned.handle().begin_write().expect("write");
-    let local = write.local_read();
-    let items = vec![BoundSetItem::Property {
-        slot: 1,
-        key: "copy",
-        value: Expr::Prop(1, name),
-    }];
-    let clause = BoundSetClause { items };
-    let input = Box::new(NodesByIds::new(OpId(0), ids.clone(), 1));
-    let plan = PhysicalPlan::SetProp { input, clause };
-    assert_eq!(
-        run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
-        "Ok(3)"
-    );
-    drop(local);
+    {
+        let local = write.local_read();
+        let items = vec![BoundSetItem::Property {
+            slot: 1,
+            key: "copy",
+            value: Expr::Prop(1, name),
+        }];
+        let clause = BoundSetClause { items };
+        let input = Box::new(NodesByIds::new(OpId(0), ids.clone(), 1));
+        let plan = PhysicalPlan::SetProp { input, clause };
+        assert_eq!(
+            run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+            "Ok(3)"
+        );
+    }
     write.commit().expect("commit");
     let owned = reopen(&authority, owned);
     let copied: Vec<_> = names.iter().map(|&n| Some(strs(&[n, n]))).collect();
@@ -962,29 +972,30 @@ fn limit_and_skip_above_set_and_remove_write_every_row() {
         let above = if limit { limit_1 } else { skip_2 };
         let gov = MemoryGovernor::new(1 << 20);
         let write = owned.handle().begin_write().expect("write");
-        let local = write.local_read();
-        let input = matched(&ids);
-        let plan = if set {
-            let items = vec![BoundSetItem::Property {
-                slot: 0,
-                key: "age",
-                value: Expr::Int(1),
-            }];
-            let clause = BoundSetClause { items };
-            PhysicalPlan::SetProp { input, clause }
-        } else {
-            let items = vec![BoundRemoveItem::Property {
-                slot: 0,
-                key: "age",
-            }];
-            let clause = BoundRemoveClause { items };
-            PhysicalPlan::Remove { input, clause }
-        };
-        assert_eq!(
-            run(&write, &local, id(&owned), plan, above, &ctx(&gov)),
-            "Ok(1)"
-        );
-        drop(local);
+        {
+            let local = write.local_read();
+            let input = matched(&ids);
+            let plan = if set {
+                let items = vec![BoundSetItem::Property {
+                    slot: 0,
+                    key: "age",
+                    value: Expr::Int(1),
+                }];
+                let clause = BoundSetClause { items };
+                PhysicalPlan::SetProp { input, clause }
+            } else {
+                let items = vec![BoundRemoveItem::Property {
+                    slot: 0,
+                    key: "age",
+                }];
+                let clause = BoundRemoveClause { items };
+                PhysicalPlan::Remove { input, clause }
+            };
+            assert_eq!(
+                run(&write, &local, id(&owned), plan, above, &ctx(&gov)),
+                "Ok(1)"
+            );
+        }
         write.commit().expect("commit");
         owned = reopen(&authority, owned);
         let expected = if set { aged.clone() } else { named(&names) };
@@ -1024,31 +1035,32 @@ fn create_then_set_or_remove_writes_each_generated_row() {
     for set in [true, false] {
         let gov = MemoryGovernor::new(1 << 20);
         let write = owned.handle().begin_write().expect("write");
-        let local = write.local_read();
-        let keys = ["key", "copy"].map(|k| write.intern_propkey(k).expect("key"));
-        let plan = if set {
-            let items = vec![BoundSetItem::Property {
-                slot: 1,
-                key: "key",
-                value: Expr::Slot(0),
-            }];
-            let clause = BoundSetClause { items };
-            let input = created(&write, &params, &[]);
-            PhysicalPlan::SetProp { input, clause }
-        } else {
-            let items = vec![BoundRemoveItem::Property {
-                slot: 1,
-                key: "key",
-            }];
-            let clause = BoundRemoveClause { items };
-            let input = created(&write, &params, &keys);
-            PhysicalPlan::Remove { input, clause }
-        };
-        assert_eq!(
-            run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
-            "Ok(2)"
-        );
-        drop(local);
+        {
+            let local = write.local_read();
+            let keys = ["key", "copy"].map(|k| write.intern_propkey(k).expect("key"));
+            let plan = if set {
+                let items = vec![BoundSetItem::Property {
+                    slot: 1,
+                    key: "key",
+                    value: Expr::Slot(0),
+                }];
+                let clause = BoundSetClause { items };
+                let input = created(&write, &params, &[]);
+                PhysicalPlan::SetProp { input, clause }
+            } else {
+                let items = vec![BoundRemoveItem::Property {
+                    slot: 1,
+                    key: "key",
+                }];
+                let clause = BoundRemoveClause { items };
+                let input = created(&write, &params, &keys);
+                PhysicalPlan::Remove { input, clause }
+            };
+            assert_eq!(
+                run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+                "Ok(2)"
+            );
+        }
         write.commit().expect("commit");
         owned = reopen(&authority, owned);
     }
@@ -1129,25 +1141,26 @@ fn a_carried_value_keeps_each_targets_type_error() {
     for (target, expected) in cases {
         let gov = MemoryGovernor::new(1 << 20);
         let write = owned.handle().begin_write().expect("write");
-        let local = write.local_read();
-        let source = UnwindSource::Parameter("rows".into());
-        let input = Box::new(ApplyUnwind::new(OpId(0), None, source, &params, 0));
-        let plan = match target {
-            Target::Set(item) => PhysicalPlan::SetProp {
-                input,
-                clause: BoundSetClause { items: vec![item] },
-            },
-            Target::Remove(item) => PhysicalPlan::Remove {
-                input,
-                clause: BoundRemoveClause { items: vec![item] },
-            },
-            Target::Delete => delete(input, false, vec![Expr::Slot(0)]),
-        };
-        assert_eq!(
-            run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
-            expected
-        );
-        drop(local);
+        {
+            let local = write.local_read();
+            let source = UnwindSource::Parameter("rows".into());
+            let input = Box::new(ApplyUnwind::new(OpId(0), None, source, &params, 0));
+            let plan = match target {
+                Target::Set(item) => PhysicalPlan::SetProp {
+                    input,
+                    clause: BoundSetClause { items: vec![item] },
+                },
+                Target::Remove(item) => PhysicalPlan::Remove {
+                    input,
+                    clause: BoundRemoveClause { items: vec![item] },
+                },
+                Target::Delete => delete(input, false, vec![Expr::Slot(0)]),
+            };
+            assert_eq!(
+                run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+                expected
+            );
+        }
         write.commit().expect("commit");
     }
     let owned = reopen(&authority, owned);
@@ -1165,13 +1178,14 @@ fn delete_under_limit_deletes_every_row() {
     );
     let gov = MemoryGovernor::new(1 << 20);
     let write = owned.handle().begin_write().expect("write");
-    let local = write.local_read();
-    let plan = delete(matched(&ids), false, vec![Expr::Slot(0)]);
-    assert_eq!(
-        run(&write, &local, id(&owned), plan, limit_1, &ctx(&gov)),
-        "Ok(1)"
-    );
-    drop(local);
+    {
+        let local = write.local_read();
+        let plan = delete(matched(&ids), false, vec![Expr::Slot(0)]);
+        assert_eq!(
+            run(&write, &local, id(&owned), plan, limit_1, &ctx(&gov)),
+            "Ok(1)"
+        );
+    }
     write.commit().expect("commit");
     let owned = reopen(&authority, owned);
     assert_eq!(values(owned.handle(), &ids), "[None, None, None]");
@@ -1265,19 +1279,20 @@ fn a_refused_delete_rolls_back_the_whole_statement() {
     knows(owned.handle(), &[(ids[1], ids[2])]);
     let gov = MemoryGovernor::new(1 << 20);
     let write = owned.handle().begin_write().expect("write");
-    let local = write.local_read();
-    let plan = delete(matched(&ids), false, vec![Expr::Slot(0)]);
-    let refused = format!("Err(NodeHasEdges({:?}))", ids[1]);
-    assert_eq!(
-        run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
-        refused
-    );
-    let db = owned.handle().database_id();
-    assert!(
-        local.node(ids[0], db).expect("read").is_none(),
-        "Solo went first"
-    );
-    drop(local);
+    {
+        let local = write.local_read();
+        let plan = delete(matched(&ids), false, vec![Expr::Slot(0)]);
+        let refused = format!("Err(NodeHasEdges({:?}))", ids[1]);
+        assert_eq!(
+            run(&write, &local, id(&owned), plan, plain, &ctx(&gov)),
+            refused
+        );
+        let db = owned.handle().database_id();
+        assert!(
+            local.node(ids[0], db).expect("read").is_none(),
+            "Solo went first"
+        );
+    }
     write.rollback();
     let owned = reopen(&authority, owned);
     assert_eq!(values(owned.handle(), &ids), named(&names));
@@ -1302,14 +1317,15 @@ fn delete_refuses_past_max_rows_and_the_generator_refuses_first() {
             },
         );
         let write = owned.handle().begin_write().expect("write");
-        let local = write.local_read();
-        let plan = delete(matched(&ids), false, vec![Expr::Slot(0)]);
-        assert_eq!(run(&write, &local, id(&owned), plan, plain, &ctx), out);
-        let gone = ids
-            .iter()
-            .filter(|&&id| local.node(id, db).expect("read").is_none());
-        assert_eq!(gone.count(), deleted);
-        drop(local);
+        {
+            let local = write.local_read();
+            let plan = delete(matched(&ids), false, vec![Expr::Slot(0)]);
+            assert_eq!(run(&write, &local, id(&owned), plan, plain, &ctx), out);
+            let gone = ids
+                .iter()
+                .filter(|&&id| local.node(id, db).expect("read").is_none());
+            assert_eq!(gone.count(), deleted);
+        }
         write.commit().expect("commit");
     }
     let params = rows((0..4).map(Value::Int).collect());
@@ -1324,14 +1340,15 @@ fn delete_refuses_past_max_rows_and_the_generator_refuses_first() {
         },
     );
     let write = owned.handle().begin_write().expect("write");
-    let local = write.local_read();
-    let plan = delete(created(&write, &params, &[]), false, vec![Expr::Slot(1)]);
-    assert_eq!(
-        run(&write, &local, id(&owned), plan, plain, &ctx),
-        r#"Err(Cap("max_rows"))"#
-    );
-    assert_eq!(profile.rows_for(OpId(0)), 3, "the generator's refusal");
-    drop(local);
+    {
+        let local = write.local_read();
+        let plan = delete(created(&write, &params, &[]), false, vec![Expr::Slot(1)]);
+        assert_eq!(
+            run(&write, &local, id(&owned), plan, plain, &ctx),
+            r#"Err(Cap("max_rows"))"#
+        );
+        assert_eq!(profile.rows_for(OpId(0)), 3, "the generator's refusal");
+    }
     write.rollback();
     let owned = reopen(&authority, owned);
     assert_eq!(owned.handle().node_count().expect("count"), 0);
@@ -1353,11 +1370,12 @@ fn detach_past_max_detach_relationships_is_write_too_large() {
     );
     let gov = MemoryGovernor::new(1 << 20);
     let write = owned.handle().begin_write().expect("write");
-    let local = write.local_read();
-    let plan = delete(matched(&ids[..1]), true, vec![Expr::Slot(0)]);
-    let out = run(&write, &local, id(&owned), plan, plain, &ctx(&gov));
-    assert!(out.starts_with("Err(WriteTooLarge("), "{out}");
-    drop(local);
+    {
+        let local = write.local_read();
+        let plan = delete(matched(&ids[..1]), true, vec![Expr::Slot(0)]);
+        let out = run(&write, &local, id(&owned), plan, plain, &ctx(&gov));
+        assert!(out.starts_with("Err(WriteTooLarge("), "{out}");
+    }
     write.rollback();
     let owned = reopen(&authority, owned);
     assert_eq!(values(owned.handle(), &ids), named(&names));
@@ -1395,27 +1413,28 @@ fn controlled_writes_roll_back_and_uncontrolled_ones_commit() {
             _ => ctx(&gov),
         };
         let write = owned.handle().begin_write().expect("write");
-        let local = write.local_read();
-        let plan = if kind == "set" {
-            let items = vec![BoundSetItem::Property {
-                slot: 0,
-                key: "age",
-                value: Expr::Int(999),
-            }];
-            let clause = BoundSetClause { items };
-            PhysicalPlan::SetProp {
-                input: matched(&ids[..1]),
-                clause,
-            }
-        } else {
-            delete(matched(&ids[..1]), kind == "detach", vec![Expr::Slot(0)])
-        };
-        assert_eq!(
-            run(&write, &local, id(&owned), plan, plain, &ctx),
-            out,
-            "{kind}"
-        );
-        drop(local);
+        {
+            let local = write.local_read();
+            let plan = if kind == "set" {
+                let items = vec![BoundSetItem::Property {
+                    slot: 0,
+                    key: "age",
+                    value: Expr::Int(999),
+                }];
+                let clause = BoundSetClause { items };
+                PhysicalPlan::SetProp {
+                    input: matched(&ids[..1]),
+                    clause,
+                }
+            } else {
+                delete(matched(&ids[..1]), kind == "detach", vec![Expr::Slot(0)])
+            };
+            assert_eq!(
+                run(&write, &local, id(&owned), plan, plain, &ctx),
+                out,
+                "{kind}"
+            );
+        }
         if control == 2 {
             write.commit().expect("commit");
         } else {
@@ -1491,28 +1510,29 @@ fn set_then_return_reads_its_own_write() {
     let gov = MemoryGovernor::new(1 << 20);
     let write = owned.handle().begin_write().expect("write");
     let age = write.intern_propkey("age").expect("age");
-    let local = write.local_read();
-    let items = vec![BoundSetItem::Property {
-        slot: 0,
-        key: "age",
-        value: Expr::Int(30),
-    }];
-    let clause = BoundSetClause { items };
-    let plan = PhysicalPlan::SetProp {
-        input: matched(&ids),
-        clause,
-    };
-    let mut compiler = Compiler::new(Some(&write), Some(&local), id(&owned), false);
-    let mut op = compiler.compile_plan(plan).expect("compiles");
-    let ret = compiler.project_fn(Expr::Prop(0, age));
-    let ctx = ctx(&gov);
-    let mut frame = Frame::new(4, 0);
-    let mut returned = Vec::new();
-    while op.next(&mut frame, &ctx).expect("row") {
-        returned.push(format!("{:?}", ret(&frame).expect("a.age")));
+    {
+        let local = write.local_read();
+        let items = vec![BoundSetItem::Property {
+            slot: 0,
+            key: "age",
+            value: Expr::Int(30),
+        }];
+        let clause = BoundSetClause { items };
+        let plan = PhysicalPlan::SetProp {
+            input: matched(&ids),
+            clause,
+        };
+        let mut compiler = Compiler::new(Some(&write), Some(&local), id(&owned), false);
+        let mut op = compiler.compile_plan(plan).expect("compiles");
+        let ret = compiler.project_fn(Expr::Prop(0, age));
+        let ctx = ctx(&gov);
+        let mut frame = Frame::new(4, 0);
+        let mut returned = Vec::new();
+        while op.next(&mut frame, &ctx).expect("row") {
+            returned.push(format!("{:?}", ret(&frame).expect("a.age")));
+        }
+        assert_eq!(returned, [format!("{:?}", EvalCell::Value(Value::Int(30)))]);
+        drop((op, ret, compiler));
     }
-    assert_eq!(returned, [format!("{:?}", EvalCell::Value(Value::Int(30)))]);
-    drop((op, ret, compiler));
-    drop(local);
     write.rollback();
 }

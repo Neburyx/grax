@@ -195,41 +195,41 @@ mod phase5_record_size {
         )
         .unwrap();
 
-        let view = w.local_read();
-        let pending_hydrated = view.node(n, lineage).unwrap().unwrap();
-        let pending_expected = production_cell_extra(ResultCell::Node(pending_hydrated));
-        assert_ne!(
-            pending_expected, committed_extra,
-            "the pending write must actually change the accounted size for this test to be meaningful"
-        );
+        {
+            let view = w.local_read();
+            let pending_hydrated = view.node(n, lineage).unwrap().unwrap();
+            let pending_expected = production_cell_extra(ResultCell::Node(pending_hydrated));
+            assert_ne!(
+                pending_expected, committed_extra,
+                "the pending write must actually change the accounted size for this test to be meaningful"
+            );
 
-        let pending_peeked = view.peek_node_extra_bytes(n, lineage).unwrap().unwrap();
-        assert_eq!(
-            pending_peeked, pending_expected,
-            "LocalRead::peek_node_extra_bytes must observe this txn's own uncommitted growth, not \
-             the last-committed size"
-        );
-        assert_ne!(
-            pending_peeked, committed_extra,
-            "a stale committed-size peek would silently defeat this regression"
-        );
+            let pending_peeked = view.peek_node_extra_bytes(n, lineage).unwrap().unwrap();
+            assert_eq!(
+                pending_peeked, pending_expected,
+                "LocalRead::peek_node_extra_bytes must observe this txn's own uncommitted growth, not \
+                 the last-committed size"
+            );
+            assert_ne!(
+                pending_peeked, committed_extra,
+                "a stale committed-size peek would silently defeat this regression"
+            );
 
-        // Shrink back down by removing the just-added property.
-        w.remove_node_prop(n, PropKeyId(2)).unwrap();
-        let shrunk_peeked = view.peek_node_extra_bytes(n, lineage).unwrap().unwrap();
-        assert_eq!(
-            shrunk_peeked, committed_extra,
-            "removing the pending property must be reflected immediately in the local peek"
-        );
+            // Shrink back down by removing the just-added property.
+            w.remove_node_prop(n, PropKeyId(2)).unwrap();
+            let shrunk_peeked = view.peek_node_extra_bytes(n, lineage).unwrap().unwrap();
+            assert_eq!(
+                shrunk_peeked, committed_extra,
+                "removing the pending property must be reflected immediately in the local peek"
+            );
 
-        // Delete the node entirely within the same transaction.
-        w.delete_node(n).unwrap();
-        assert!(
-            view.peek_node_extra_bytes(n, lineage).unwrap().is_none(),
-            "a node deleted within this same transaction must peek as absent, not stale"
-        );
-
-        drop(view);
+            // Delete the node entirely within the same transaction.
+            w.delete_node(n).unwrap();
+            assert!(
+                view.peek_node_extra_bytes(n, lineage).unwrap().is_none(),
+                "a node deleted within this same transaction must peek as absent, not stale"
+            );
+        }
         drop(w);
         drop(committed_view);
         drop(borrowed);
@@ -268,39 +268,39 @@ mod phase5_record_size {
         )
         .unwrap();
 
-        let view = w.local_read();
-        let pending_hydrated = view.edge(e, lineage).unwrap().unwrap();
-        let pending_expected = production_cell_extra(ResultCell::Edge(pending_hydrated));
-        assert_ne!(
-            pending_expected, committed_extra,
-            "the pending write must actually change the accounted size for this test to be meaningful"
-        );
+        {
+            let view = w.local_read();
+            let pending_hydrated = view.edge(e, lineage).unwrap().unwrap();
+            let pending_expected = production_cell_extra(ResultCell::Edge(pending_hydrated));
+            assert_ne!(
+                pending_expected, committed_extra,
+                "the pending write must actually change the accounted size for this test to be meaningful"
+            );
 
-        let pending_peeked = view.peek_edge_extra_bytes(e, lineage).unwrap().unwrap();
-        assert_eq!(
-            pending_peeked, pending_expected,
-            "LocalRead::peek_edge_extra_bytes must observe this txn's own uncommitted growth, not \
-             the last-committed size"
-        );
-        assert_ne!(
-            pending_peeked, committed_extra,
-            "a stale committed-size peek would silently defeat this regression"
-        );
+            let pending_peeked = view.peek_edge_extra_bytes(e, lineage).unwrap().unwrap();
+            assert_eq!(
+                pending_peeked, pending_expected,
+                "LocalRead::peek_edge_extra_bytes must observe this txn's own uncommitted growth, not \
+                 the last-committed size"
+            );
+            assert_ne!(
+                pending_peeked, committed_extra,
+                "a stale committed-size peek would silently defeat this regression"
+            );
 
-        w.remove_edge_prop(e, PropKeyId(2)).unwrap();
-        let shrunk_peeked = view.peek_edge_extra_bytes(e, lineage).unwrap().unwrap();
-        assert_eq!(
-            shrunk_peeked, committed_extra,
-            "removing the pending property must be reflected immediately in the local peek"
-        );
+            w.remove_edge_prop(e, PropKeyId(2)).unwrap();
+            let shrunk_peeked = view.peek_edge_extra_bytes(e, lineage).unwrap().unwrap();
+            assert_eq!(
+                shrunk_peeked, committed_extra,
+                "removing the pending property must be reflected immediately in the local peek"
+            );
 
-        w.delete_edge(e).unwrap();
-        assert!(
-            view.peek_edge_extra_bytes(e, lineage).unwrap().is_none(),
-            "an edge deleted within this same transaction must peek as absent, not stale"
-        );
-
-        drop(view);
+            w.delete_edge(e).unwrap();
+            assert!(
+                view.peek_edge_extra_bytes(e, lineage).unwrap().is_none(),
+                "an edge deleted within this same transaction must peek as absent, not stale"
+            );
+        }
         drop(w);
         drop(committed_view);
         drop(borrowed);

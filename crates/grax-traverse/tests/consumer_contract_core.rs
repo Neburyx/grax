@@ -268,7 +268,7 @@ fn shape_variants_take_their_consumer_payloads() {
         (TraverseError::SlotNotEntity(2), "SlotNotEntity"),
         // `tests/phase4_write_delete.rs:317`.
         (TraverseError::NotAnEntity("an integer"), "NotAnEntity"),
-        // `tests/phase5_statement.rs:3564`.
+        // `tests/phase5_statement.rs`, `dispatched_execution_failures_are_atomic_and_sanitized`.
         (
             TraverseError::NotAPropertyValue("an edge"),
             "NotAPropertyValue",

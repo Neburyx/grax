@@ -656,37 +656,38 @@ fn unsupported_component_alongside_an_unrelated_write_prevents_any_mutation() {
         let logical = lower_statement(&bound);
         let pushed = push_down_filters(logical, &scopes);
         let w = db.begin_write().unwrap();
-        let view = w.local_read();
-        let stats = StoreGraphStats::new(&view);
-        let index = PropIndex::new(&view);
-        let catalog = db.catalog().unwrap();
-        let seeded =
-            select_seed_and_order(pushed, &carried, &stats, &catalog, &index).expect("plan ok");
-        let physical = lower_physical(seeded, &index);
-        let topo = StoreProductTopology::new(w.local_read());
-        let write_catalog = w.catalog();
-        let gov = MemoryGovernor::new(1 << 20);
-        let result = grax_query::execute_write(
-            &physical,
-            &scopes,
-            &topo,
-            &write_catalog,
-            &w,
-            &HashMap::new(),
-            db.database_id(),
-            &gov,
-            Caps::default(),
-            None,
-            None,
-        );
-        assert!(
-            matches!(result, Err(ExecError::Unsupported(_))),
-            "the unrelated write must never run once any component is admitted-but-unsupported"
-        );
-        drop(result);
-        drop(topo);
-        drop(write_catalog);
-        drop(view);
+        {
+            let view = w.local_read();
+            let stats = StoreGraphStats::new(&view);
+            let index = PropIndex::new(&view);
+            let catalog = db.catalog().unwrap();
+            let seeded =
+                select_seed_and_order(pushed, &carried, &stats, &catalog, &index).expect("plan ok");
+            let physical = lower_physical(seeded, &index);
+            let topo = StoreProductTopology::new(w.local_read());
+            let write_catalog = w.catalog();
+            let gov = MemoryGovernor::new(1 << 20);
+            let result = grax_query::execute_write(
+                &physical,
+                &scopes,
+                &topo,
+                &write_catalog,
+                &w,
+                &HashMap::new(),
+                db.database_id(),
+                &gov,
+                Caps::default(),
+                None,
+                None,
+            );
+            assert!(
+                matches!(result, Err(ExecError::Unsupported(_))),
+                "the unrelated write must never run once any component is admitted-but-unsupported"
+            );
+            drop(result);
+            drop(topo);
+            drop(write_catalog);
+        }
         drop(catalog);
         drop(w);
 

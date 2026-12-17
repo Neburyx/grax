@@ -92,67 +92,67 @@ fn local_cursor_family_streams_pending_shapes_and_releases_tables() {
     let lo = tables::k_prop_index(index_id.get(), generation.get(), &one, a.get());
     let hi = tables::k_prop_index(index_id.get(), generation.get(), &three, c.get());
     let governor = MemoryGovernor::new(64 * 1024);
-    let local = write.local_read();
-    let mut out_cursor = local.out_cursor(a.get(), None, Some(&governor)).unwrap();
-    let mut out_cursor_peer = local.out_cursor(a.get(), None, Some(&governor)).unwrap();
-    let mut in_cursor = local.in_cursor(a.get(), None, Some(&governor)).unwrap();
-    let mut labels = local.label_cursor(label.get(), Some(&governor)).unwrap();
-    let mut nodes = local.all_nodes_cursor(Some(&governor)).unwrap();
-    let mut props = local
-        .prop_index_cursor(
-            Bound::Excluded(lo.as_slice()),
-            Bound::Included(hi.as_slice()),
-            Some(&governor),
-        )
-        .unwrap();
+    {
+        let local = write.local_read();
+        let mut out_cursor = local.out_cursor(a.get(), None, Some(&governor)).unwrap();
+        let mut out_cursor_peer = local.out_cursor(a.get(), None, Some(&governor)).unwrap();
+        let mut in_cursor = local.in_cursor(a.get(), None, Some(&governor)).unwrap();
+        let mut labels = local.label_cursor(label.get(), Some(&governor)).unwrap();
+        let mut nodes = local.all_nodes_cursor(Some(&governor)).unwrap();
+        let mut props = local
+            .prop_index_cursor(
+                Bound::Excluded(lo.as_slice()),
+                Bound::Included(hi.as_slice()),
+                Some(&governor),
+            )
+            .unwrap();
 
-    assert!(governor.in_use_by(MemoryOwner::Query) > 0);
-    let expected_out = (out.get(), c.get(), rel_early.get());
-    assert_eq!(out_cursor.next().unwrap().unwrap(), expected_out);
-    assert_eq!(out_cursor_peer.next().unwrap().unwrap(), expected_out);
-    assert!(out_cursor.next().is_none());
-    assert!(out_cursor_peer.next().is_none());
-    assert_eq!(
-        in_cursor.by_ref().collect::<Result<Vec<_>, _>>().unwrap(),
-        vec![(incoming.get(), c.get(), rel_late.get())]
-    );
-    assert_eq!(
-        labels.by_ref().collect::<Result<Vec<_>, _>>().unwrap(),
-        vec![a.get(), c.get()]
-    );
-    assert_eq!(
-        local
-            .node(a, db.database_id())
-            .unwrap()
-            .expect("node hydration through the live shared owner")
-            .id,
-        a
-    );
-    assert!(
-        QueryReadProduct::peek_node_extra_bytes(&local, a, db.database_id())
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(
-        nodes.by_ref().collect::<Result<Vec<_>, _>>().unwrap(),
-        vec![a.get(), b.get(), c.get()]
-    );
-    assert_eq!(
-        props.by_ref().collect::<Result<Vec<_>, _>>().unwrap(),
-        vec![c.get()]
-    );
+        assert!(governor.in_use_by(MemoryOwner::Query) > 0);
+        let expected_out = (out.get(), c.get(), rel_early.get());
+        assert_eq!(out_cursor.next().unwrap().unwrap(), expected_out);
+        assert_eq!(out_cursor_peer.next().unwrap().unwrap(), expected_out);
+        assert!(out_cursor.next().is_none());
+        assert!(out_cursor_peer.next().is_none());
+        assert_eq!(
+            in_cursor.by_ref().collect::<Result<Vec<_>, _>>().unwrap(),
+            vec![(incoming.get(), c.get(), rel_late.get())]
+        );
+        assert_eq!(
+            labels.by_ref().collect::<Result<Vec<_>, _>>().unwrap(),
+            vec![a.get(), c.get()]
+        );
+        assert_eq!(
+            local
+                .node(a, db.database_id())
+                .unwrap()
+                .expect("node hydration through the live shared owner")
+                .id,
+            a
+        );
+        assert!(
+            QueryReadProduct::peek_node_extra_bytes(&local, a, db.database_id())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            nodes.by_ref().collect::<Result<Vec<_>, _>>().unwrap(),
+            vec![a.get(), b.get(), c.get()]
+        );
+        assert_eq!(
+            props.by_ref().collect::<Result<Vec<_>, _>>().unwrap(),
+            vec![c.get()]
+        );
 
-    write.create_node(Vec::new(), PropMap::new()).unwrap();
-    drop((out_cursor, out_cursor_peer, in_cursor, labels, nodes, props));
-    assert_eq!(governor.in_use_by(MemoryOwner::Query), 0);
+        write.create_node(Vec::new(), PropMap::new()).unwrap();
+        drop((out_cursor, out_cursor_peer, in_cursor, labels, nodes, props));
+        assert_eq!(governor.in_use_by(MemoryOwner::Query), 0);
 
-    let mut early = local.label_cursor(label.get(), Some(&governor)).unwrap();
-    assert_eq!(early.next().unwrap().unwrap(), a.get());
-    drop(early);
-    write.add_label(b, label).unwrap();
-    assert_eq!(governor.in_use_by(MemoryOwner::Query), 0);
-
-    drop(local);
+        let mut early = local.label_cursor(label.get(), Some(&governor)).unwrap();
+        assert_eq!(early.next().unwrap().unwrap(), a.get());
+        drop(early);
+        write.add_label(b, label).unwrap();
+        assert_eq!(governor.in_use_by(MemoryOwner::Query), 0);
+    }
     write.rollback();
     drop(borrowed);
     owned.close().unwrap();

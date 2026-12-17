@@ -4,7 +4,8 @@
 //!
 //! * Before each runtime leg, the ignored tests that nextest lists for the leg's own selection must be
 //!   exactly a recorded set, compared by binary and test name. A surplus, a gap or a swap fails the leg.
-//!   The RocksDB legs record, on top of the default legs' sets, the tests that fail on that backend.
+//!   The RocksDB legs record, on top of the default legs' sets, two named lists of tests that fail on
+//!   that backend: those that need a directory database to be copied, and the open differences.
 //! * Across the workspace sources, a line carrying the skip marker is an error, apart from one exact line
 //!   in one `grax-server` test file that checks no such marker is ever emitted. The single conditional pass
 //!   that is allowed (a Windows-only measurement test) is also pinned by file and name.
@@ -46,19 +47,34 @@ fn ignored_on_every_backend(leg: RuntimeLeg) -> &'static [&'static str] {
 pub const BENCH_NEO4J_DIFFERENTIAL: &str =
     "graxbench::phase6b_diff phase6b_diff::unbound_create_vs_neo4j";
 
-/// The tests that fail on RocksDB. Each carries
-/// `cfg_attr(feature = "backend-rocksdb", ignore = "...")` saying what is missing; the change that
-/// makes one pass removes the attribute and its line here.
-fn ignored_on_rocksdb_only(leg: RuntimeLeg) -> &'static [&'static str] {
-    match leg {
-        RuntimeLeg::Workspace => &ROCKSDB_WORKSPACE,
-        RuntimeLeg::Bench => &ROCKSDB_BENCH,
-        RuntimeLeg::Query => &ROCKSDB_QUERY,
-        RuntimeLeg::ControlTest => &[],
+/// The RocksDB-only ignores of a leg: the entries of the two named lists below whose package the leg
+/// selects. Each such test carries `cfg_attr(feature = "backend-rocksdb", ignore = "...")` saying what
+/// is missing; the change that makes one pass removes the attribute and its entry.
+fn ignored_on_rocksdb_only(leg: RuntimeLeg) -> impl Iterator<Item = &'static str> {
+    COPY_CONTRACT
+        .into_iter()
+        .chain(OPEN_DIFFERENCES)
+        .filter(move |identity| leg_of(identity) == leg)
+}
+
+/// The package of a `binary_id test_name` identity.
+fn package(identity: &str) -> &str {
+    identity.split([' ', ':']).next().unwrap_or(identity)
+}
+
+/// The leg that selects the identity's package. The control-test leg records no ignore of its own.
+fn leg_of(identity: &str) -> RuntimeLeg {
+    match package(identity) {
+        "graxbench" => RuntimeLeg::Bench,
+        "grax-query" => RuntimeLeg::Query,
+        _ => RuntimeLeg::Workspace,
     }
 }
 
-const ROCKSDB_WORKSPACE: [&str; 14] = [
+/// Tests that copy a directory database, which RocksDB does not do yet.
+const COPY_CONTRACT: [&str; 15] = [
+    "graxbench::phase_r_slice7b_incremental_lifecycle db_space_copy_command_preserves_lineage_and_content",
+    "graxbench::phase_r_slice7b_incremental_lifecycle reset_closed_database_replaces_stale_lineage_and_content",
     "grax-server::phase6_gate a_copy_opens_alongside_the_server_without_a_lock_race",
     "grax-server::phase6_gate copies_are_independent_so_one_runs_writes_do_not_become_anothers_starting_state",
     "grax-server::phase6_gate every_copy_carries_the_seeds_lineage_uuid",
@@ -72,15 +88,11 @@ const ROCKSDB_WORKSPACE: [&str; 14] = [
     "grax-storage::lineage byte_copy_preserves_lineage_and_entities_compare_equal",
     "grax-storage::phase_r_slice7b_lifecycle selected_copy_permission_failure_preserves_source_and_releases_locks_when_enforced",
     "grax-storage::phase_r_slice7b_lifecycle selected_copy_succeeds_after_live_endpoints_close",
-    "grax-testkit::reference_errors open_garbage_target_matches_reference",
 ];
 
-const ROCKSDB_BENCH: [&str; 2] = [
-    "graxbench::phase_r_slice7b_incremental_lifecycle db_space_copy_command_preserves_lineage_and_content",
-    "graxbench::phase_r_slice7b_incremental_lifecycle reset_closed_database_replaces_stale_lineage_and_content",
-];
-
-const ROCKSDB_QUERY: [&str; 0] = [];
+/// Tests whose RocksDB behaviour is a known defect against the recorded reference.
+const OPEN_DIFFERENCES: [&str; 1] =
+    ["grax-testkit::reference_errors open_garbage_target_matches_reference"];
 
 /// `nextest list` arguments for the ignored tests of a leg: the leg's own listing selection with only
 /// the ignored tests shown.
@@ -300,11 +312,6 @@ mod tests {
         assert!(check_ignored("query", &[], "q::t x\n").is_err());
     }
 
-    /// The package of a `binary_id test_name` identity.
-    fn package(identity: &str) -> &str {
-        identity.split([' ', ':']).next().unwrap()
-    }
-
     #[test]
     fn the_expected_sets_are_the_recorded_ones() {
         let default = |leg| expected_ignored(leg, Backend::Default);
@@ -315,48 +322,60 @@ mod tests {
         assert_eq!(default(RuntimeLeg::Bench), [BENCH_NEO4J_DIFFERENTIAL]);
         assert!(default(RuntimeLeg::Query).is_empty());
         assert!(default(RuntimeLeg::ControlTest).is_empty());
-        // The RocksDB sets add to the default ones, without repeats, and each name sits on the leg
-        // that selects its package.
+        // The RocksDB sets add to the default ones, without repeats, and together the legs hold every
+        // entry of the two named lists.
+        let mut added = 0;
         for leg in RuntimeLeg::ALL {
             let rocksdb = expected_ignored(leg, Backend::Rocksdb);
             assert_eq!(rocksdb[..default(leg).len()], default(leg)[..], "{leg:?}");
             let unique: BTreeSet<&str> = rocksdb.iter().copied().collect();
             assert_eq!(unique.len(), rocksdb.len(), "{leg:?}");
-            for identity in rocksdb {
-                let owner = match package(identity) {
-                    "graxbench" => RuntimeLeg::Bench,
-                    "grax-query" => RuntimeLeg::Query,
-                    _ => RuntimeLeg::Workspace,
-                };
-                assert_eq!(owner, leg, "{identity}");
-            }
+            added += rocksdb.len() - default(leg).len();
         }
+        assert_eq!(added, COPY_CONTRACT.len() + OPEN_DIFFERENCES.len());
     }
 
-    /// The names of the tests in `stream` that carry the RocksDB-only ignore: a `fn`, or the test
-    /// named by a `row: test;` entry of a table macro. Comments and strings are not tokens of
-    /// either form.
-    fn marked_tests(stream: TokenStream, found: &mut Vec<String>) {
+    /// The reason every test of the copy-contract list gives, as the source spells it.
+    const COPY_REASON: &str =
+        "\"copying a directory database is not implemented on this engine, and this test copies one\"";
+    /// How the reason of a test on the open-difference list starts.
+    const DEFECT_REASON: &str = "\"known defect: ";
+
+    /// The last literal in `stream`: the reason of an ignore attribute.
+    fn last_literal(stream: TokenStream) -> Option<String> {
+        stream
+            .into_iter()
+            .filter_map(|token| match token {
+                TokenTree::Group(group) => last_literal(group.stream()),
+                TokenTree::Literal(literal) => Some(literal.to_string()),
+                _ => None,
+            })
+            .last()
+    }
+
+    /// The names of the tests in `stream` that carry the RocksDB-only ignore, each with its reason:
+    /// a `fn`, or the test named by a `row: test;` entry of a table macro. Comments and strings are
+    /// not tokens of either form.
+    fn marked_tests(stream: TokenStream, found: &mut Vec<(String, String)>) {
         let tokens: Vec<TokenTree> = stream.into_iter().collect();
-        let mut marked = false;
+        let mut marked = None;
         for (at, token) in tokens.iter().enumerate() {
             match token {
                 TokenTree::Group(group) => {
                     let text: String = group.stream().to_string().split_whitespace().collect();
                     if text.starts_with("cfg_attr(feature=\"backend-rocksdb\",ignore=") {
-                        marked = true;
+                        marked = last_literal(group.stream());
                     } else {
                         marked_tests(group.stream(), found);
                     }
                 }
-                TokenTree::Ident(ident) if marked => {
+                TokenTree::Ident(ident) if marked.is_some() => {
                     let after_fn = at > 0 && tokens[at - 1].to_string() == "fn";
                     let ends_entry = tokens
                         .get(at + 1)
                         .is_some_and(|next| next.to_string() == ";");
                     if after_fn || ends_entry {
-                        found.push(ident.to_string());
-                        marked = false;
+                        found.extend(marked.take().map(|reason| (ident.to_string(), reason)));
                     }
                 }
                 _ => {}
@@ -364,35 +383,57 @@ mod tests {
         }
     }
 
+    /// The two named lists partition the RocksDB-only ignores of the sources: a test's reason says
+    /// which list holds it, and a test missing from its list, an entry no source marks, a repeated
+    /// entry and any other reason all fail.
     #[test]
-    fn the_rocksdb_record_is_exactly_the_tests_the_sources_mark() {
+    fn the_named_lists_are_exactly_the_tests_the_sources_mark() {
         let root = crate::feature_policy::workspace_root();
-        let mut marked: Vec<(String, String)> = Vec::new();
-        for file in scanned_files(&root).unwrap() {
-            let source = std::fs::read_to_string(root.join(&file)).unwrap();
-            let mut names = Vec::new();
-            marked_tests(source.parse().unwrap(), &mut names);
+        let files = scanned_files(&root).unwrap_or_else(|error| panic!("{error}"));
+        let mut marked: Vec<(String, String, &str)> = Vec::new();
+        for file in files {
+            let shown = file.display();
+            let source = std::fs::read_to_string(root.join(&file))
+                .unwrap_or_else(|error| panic!("cannot read {shown}: {error}"));
+            let tokens: TokenStream = source
+                .parse()
+                .unwrap_or_else(|error| panic!("cannot tokenize {shown}: {error}"));
+            let mut tests = Vec::new();
+            marked_tests(tokens, &mut tests);
             // `crates/<package>/..`, `bench/<package>/..` or `xtask/..`.
-            let mut parts = file.iter().map(|part| part.to_str().unwrap());
-            let owner = match parts.next().unwrap() {
-                "xtask" => "xtask",
-                _ => parts.next().unwrap(),
+            let mut parts = file.iter().map(|part| part.to_str());
+            let owner = match parts.next().flatten() {
+                Some("xtask") => Some("xtask"),
+                _ => parts.next().flatten(),
             };
-            marked.extend(names.into_iter().map(|name| (owner.to_owned(), name)));
+            let owner = owner.unwrap_or_else(|| panic!("no package in the path {shown}"));
+            for (name, reason) in tests {
+                let list = if reason == COPY_REASON {
+                    "copy contract"
+                } else if reason.starts_with(DEFECT_REASON) {
+                    "open difference"
+                } else {
+                    panic!("{shown}: {name} is ignored for a reason no list records: {reason}")
+                };
+                marked.push((owner.to_owned(), name, list));
+            }
         }
-        let mut recorded: Vec<(String, String)> = RuntimeLeg::ALL
-            .into_iter()
-            .flat_map(ignored_on_rocksdb_only)
-            .map(|identity| {
-                let name = identity.rsplit([' ', ':']).next().unwrap();
-                (package(identity).to_owned(), name.to_owned())
-            })
-            .collect();
+        let listed = |identities: &[&str], list: &'static str| -> Vec<(String, String, &str)> {
+            identities
+                .iter()
+                .map(|identity| {
+                    let name = identity.rsplit([' ', ':']).next().unwrap_or(identity);
+                    (package(identity).to_owned(), name.to_owned(), list)
+                })
+                .collect()
+        };
+        let mut recorded = listed(&COPY_CONTRACT, "copy contract");
+        recorded.extend(listed(&OPEN_DIFFERENCES, "open difference"));
         marked.sort();
         recorded.sort();
         assert_eq!(
             marked, recorded,
-            "(package, test) marked in the sources, then recorded"
+            "(package, test, list) marked in the sources, then recorded"
         );
     }
 

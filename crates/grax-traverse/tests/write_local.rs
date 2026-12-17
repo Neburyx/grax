@@ -387,30 +387,31 @@ fn a_guard_live_at_each_mutation_is_sampled() {
     let gov = MemoryGovernor::new(1 << 30);
     let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
     let write = db.begin_write().expect("write");
-    let local = write.local_read();
-    let ids = || NodesByIds::new(OpId(0), people.clone(), 0);
-    // `SET a.k = 9` directly over an input holding a guard.
-    let input = Held {
-        _live: LiveCursorGuard::open(),
-        input: ids(),
-    };
-    let items = vec![SetItemSpec::Property {
-        slot: 0,
-        key: K,
-        value: lit(9),
-    }];
-    let id = db.database_id();
-    let set = SetProp::new(OpId(1), Box::new(input), items, &write, &local, id);
-    assert_eq!(samples_of(Box::new(set), &ctx), [1; N], "SetProp");
-    // `DETACH DELETE a` whose item closure holds a guard; its input holds none.
-    let guard = LiveCursorGuard::open();
-    let held: ProjectFn<'_> = Box::new(move |frame| {
-        let _live = &guard;
-        Ok(frame.get(0).clone())
-    });
-    let delete = Delete::new(OpId(2), Box::new(ids()), true, vec![held], &write);
-    assert_eq!(samples_of(Box::new(delete), &ctx), [1; N], "Delete");
-    drop(local);
+    {
+        let local = write.local_read();
+        let ids = || NodesByIds::new(OpId(0), people.clone(), 0);
+        // `SET a.k = 9` directly over an input holding a guard.
+        let input = Held {
+            _live: LiveCursorGuard::open(),
+            input: ids(),
+        };
+        let items = vec![SetItemSpec::Property {
+            slot: 0,
+            key: K,
+            value: lit(9),
+        }];
+        let id = db.database_id();
+        let set = SetProp::new(OpId(1), Box::new(input), items, &write, &local, id);
+        assert_eq!(samples_of(Box::new(set), &ctx), [1; N], "SetProp");
+        // `DETACH DELETE a` whose item closure holds a guard; its input holds none.
+        let guard = LiveCursorGuard::open();
+        let held: ProjectFn<'_> = Box::new(move |frame| {
+            let _live = &guard;
+            Ok(frame.get(0).clone())
+        });
+        let delete = Delete::new(OpId(2), Box::new(ids()), true, vec![held], &write);
+        assert_eq!(samples_of(Box::new(delete), &ctx), [1; N], "Delete");
+    }
     write.rollback();
     assert_eq!(live_cursors(), 0);
 }

@@ -408,74 +408,75 @@ fn already_frozen_reuse_and_timing() {
     let (_authority, owned, [a, b]) = seeded("contract-create-arm");
     let params = rows_param(&[1, 2]);
     let write = owned.handle().begin_write().expect("write");
-    let read = write.local_read();
-    for timed in [false, true] {
-        for frozen in [false, true] {
-            let gov = MemoryGovernor::new(1 << 20);
-            let profile = CollectProfile::new(8);
-            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
-            let mut compiler = Compiler::new(&write, &read, timed);
-            let before = read.node_count().expect("count");
-            let (input, patterns) = if frozen {
-                // `MATCH (a:Anchor) CREATE (a)-[:OUT]->(:Out)`: `a` reused, the target fresh.
-                let seek: AppliedSeekFn<'_, CollectProfile> =
-                    Box::new(move |_, _| Ok(Box::new([Ok(a), Ok(b)].into_iter()) as Box<_>));
-                let seek: BoxedOp<'_, CollectProfile> = Box::new(ApplySeek::new(
-                    OpId(0),
-                    Box::new(SingleRow::new(OpId(0))),
-                    0,
-                    seek,
-                    None,
-                ));
-                let reused = BoundCreateNode {
-                    binding: NodeBinding::Reused(0),
-                    labels: Vec::new(),
-                    props: Vec::new(),
+    {
+        let read = write.local_read();
+        for timed in [false, true] {
+            for frozen in [false, true] {
+                let gov = MemoryGovernor::new(1 << 20);
+                let profile = CollectProfile::new(8);
+                let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+                let mut compiler = Compiler::new(&write, &read, timed);
+                let before = read.node_count().expect("count");
+                let (input, patterns) = if frozen {
+                    // `MATCH (a:Anchor) CREATE (a)-[:OUT]->(:Out)`: `a` reused, the target fresh.
+                    let seek: AppliedSeekFn<'_, CollectProfile> =
+                        Box::new(move |_, _| Ok(Box::new([Ok(a), Ok(b)].into_iter()) as Box<_>));
+                    let seek: BoxedOp<'_, CollectProfile> = Box::new(ApplySeek::new(
+                        OpId(0),
+                        Box::new(SingleRow::new(OpId(0))),
+                        0,
+                        seek,
+                        None,
+                    ));
+                    let reused = BoundCreateNode {
+                        binding: NodeBinding::Reused(0),
+                        labels: Vec::new(),
+                        props: Vec::new(),
+                    };
+                    let edge = BoundCreateEdge {
+                        slot: None,
+                        rel_type: "OUT",
+                        direction: PatternDirection::Outgoing,
+                        props: Vec::new(),
+                    };
+                    let fresh = BoundCreateNode {
+                        binding: NodeBinding::Fresh(1),
+                        labels: vec!["Out"],
+                        props: Vec::new(),
+                    };
+                    let path = BoundCreatePath {
+                        start: reused,
+                        steps: vec![(edge, fresh)],
+                    };
+                    (PhysicalPlan::ApplySeek(seek), vec![path])
+                } else {
+                    let unwind: BoxedOp<'_, CollectProfile> = Box::new(ApplyUnwind::new(
+                        OpId(0),
+                        None,
+                        UnwindSource::Parameter("rows".into()),
+                        &params,
+                        0,
+                    ));
+                    (PhysicalPlan::Scan(unwind), create_out())
                 };
-                let edge = BoundCreateEdge {
-                    slot: None,
-                    rel_type: "OUT",
-                    direction: PatternDirection::Outgoing,
-                    props: Vec::new(),
-                };
-                let fresh = BoundCreateNode {
-                    binding: NodeBinding::Fresh(1),
-                    labels: vec!["Out"],
-                    props: Vec::new(),
-                };
-                let path = BoundCreatePath {
-                    start: reused,
-                    steps: vec![(edge, fresh)],
-                };
-                (PhysicalPlan::ApplySeek(seek), vec![path])
-            } else {
-                let unwind: BoxedOp<'_, CollectProfile> = Box::new(ApplyUnwind::new(
-                    OpId(0),
-                    None,
-                    UnwindSource::Parameter("rows".into()),
-                    &params,
-                    0,
-                ));
-                (PhysicalPlan::Scan(unwind), create_out())
-            };
-            let mut op = compiler.compile_plan(input, &patterns).expect("compiles");
-            assert!(op.next(&mut Frame::new(2, 0), &ctx).expect("first row"));
-            // The output-side `Eager` (a `LIMIT` above `CREATE`): one row out, both created.
-            let early = read.node_count().expect("count") - before;
-            assert_eq!(early, 2, "output Eager");
-            assert_eq!(drive(op, &ctx, 2).expect("drive").len(), 1);
-            let ids = &compiler.node_groups[0];
-            assert_eq!(ids.len(), if frozen { 2 } else { 3 }, "no input-side Eager");
-            assert_eq!(profile.rows_for(ids[ids.len() - 2]), 2, "Create's rows");
-            for &id in ids {
-                assert_eq!(profile.time_coarse_for(id).is_zero(), !timed, "{id:?}");
+                let mut op = compiler.compile_plan(input, &patterns).expect("compiles");
+                assert!(op.next(&mut Frame::new(2, 0), &ctx).expect("first row"));
+                // The output-side `Eager` (a `LIMIT` above `CREATE`): one row out, both created.
+                let early = read.node_count().expect("count") - before;
+                assert_eq!(early, 2, "output Eager");
+                assert_eq!(drive(op, &ctx, 2).expect("drive").len(), 1);
+                let ids = &compiler.node_groups[0];
+                assert_eq!(ids.len(), if frozen { 2 } else { 3 }, "no input-side Eager");
+                assert_eq!(profile.rows_for(ids[ids.len() - 2]), 2, "Create's rows");
+                for &id in ids {
+                    assert_eq!(profile.time_coarse_for(id).is_zero(), !timed, "{id:?}");
+                }
+                let created = read.node_count().expect("count") - before;
+                assert_eq!(created, 2, "a reused node gets no spec");
+                assert_eq!(gov.in_use(), 0);
             }
-            let created = read.node_count().expect("count") - before;
-            assert_eq!(created, 2, "a reused node gets no spec");
-            assert_eq!(gov.in_use(), 0);
         }
     }
-    drop(read);
     write.rollback();
 }
 
@@ -504,53 +505,55 @@ fn edge_direction_follows_the_written_arrow() {
     let (_authority, owned, _) = seeded("contract-create-direction");
     let params = rows_param(&[7]);
     let write = owned.handle().begin_write().expect("write");
-    let read = write.local_read();
-    let gov = MemoryGovernor::new(1 << 20);
-    let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
-    let db = owned.handle().database_id();
-    let out = write.intern_label("Out").expect("Out");
-    let seven = format!("{:?}", [Value::Int(7)]);
-    let outgoing: fn() -> PatternDirection = || PatternDirection::Outgoing;
-    let incoming: fn() -> PatternDirection = || PatternDirection::Incoming;
-    for (direction, swapped) in [(outgoing, false), (incoming, true)] {
-        let mut compiler = Compiler::new(&write, &read, false);
-        let unwind: BoxedOp<'_, NoProfile> = Box::new(ApplyUnwind::new(
-            OpId(0),
-            None,
-            UnwindSource::Parameter("rows".into()),
-            &params,
-            0,
-        ));
-        let plan = PhysicalPlan::Scan(unwind);
-        let op = compiler
-            .compile_plan(plan, &chain(direction))
-            .expect("compiles");
-        let row = drive(op, &ctx, 6).expect("drive").remove(0);
-        let [_, EvalCell::NodeRef(x), EvalCell::NodeRef(y), r, EvalCell::NodeRef(z), s] = &row[..]
-        else {
-            panic!("x, y and z bound: {row:?}")
-        };
-        for (edge, (from, to)) in [(r, (*x, *y)), (s, (*y, *z))] {
-            let edge = edge.as_edge().expect("edge bound");
-            let e = read.edge(edge, db).expect("read").expect("staged");
-            let ends = if swapped { (to, from) } else { (from, to) };
-            assert_eq!((e.src, e.dst), ends);
-            let props: Vec<_> = e.props.values().collect();
-            assert_eq!(format!("{props:?}"), seven);
+    {
+        let read = write.local_read();
+        let gov = MemoryGovernor::new(1 << 20);
+        let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+        let db = owned.handle().database_id();
+        let out = write.intern_label("Out").expect("Out");
+        let seven = format!("{:?}", [Value::Int(7)]);
+        let outgoing: fn() -> PatternDirection = || PatternDirection::Outgoing;
+        let incoming: fn() -> PatternDirection = || PatternDirection::Incoming;
+        for (direction, swapped) in [(outgoing, false), (incoming, true)] {
+            let mut compiler = Compiler::new(&write, &read, false);
+            let unwind: BoxedOp<'_, NoProfile> = Box::new(ApplyUnwind::new(
+                OpId(0),
+                None,
+                UnwindSource::Parameter("rows".into()),
+                &params,
+                0,
+            ));
+            let plan = PhysicalPlan::Scan(unwind);
+            let op = compiler
+                .compile_plan(plan, &chain(direction))
+                .expect("compiles");
+            let row = drive(op, &ctx, 6).expect("drive").remove(0);
+            let [_, EvalCell::NodeRef(x), EvalCell::NodeRef(y), r, EvalCell::NodeRef(z), s] =
+                &row[..]
+            else {
+                panic!("x, y and z bound: {row:?}")
+            };
+            for (edge, (from, to)) in [(r, (*x, *y)), (s, (*y, *z))] {
+                let edge = edge.as_edge().expect("edge bound");
+                let e = read.edge(edge, db).expect("read").expect("staged");
+                let ends = if swapped { (to, from) } else { (from, to) };
+                assert_eq!((e.src, e.dst), ends);
+                let props: Vec<_> = e.props.values().collect();
+                assert_eq!(format!("{props:?}"), seven);
+            }
+            let n = read.node(*x, db).expect("read").expect("staged");
+            assert_eq!(n.labels, vec![out], "the spec's labels");
+            let props: Vec<_> = n.props.values().collect();
+            assert_eq!(format!("{props:?}"), seven, "the spec's props");
         }
-        let n = read.node(*x, db).expect("read").expect("staged");
-        assert_eq!(n.labels, vec![out], "the spec's labels");
-        let props: Vec<_> = n.props.values().collect();
-        assert_eq!(format!("{props:?}"), seven, "the spec's props");
+        let mut compiler = Compiler::new(&write, &read, false);
+        let plan = PhysicalPlan::Scan(Box::new(SingleRow::new(OpId(0))) as BoxedOp<'_, NoProfile>);
+        let either = chain(|| PatternDirection::Either);
+        let Err(ExecError::Unsupported(reason)) = compiler.compile_plan(plan, &either) else {
+            panic!("an undirected relationship is refused")
+        };
+        assert_eq!(reason, DIRECTED);
     }
-    let mut compiler = Compiler::new(&write, &read, false);
-    let plan = PhysicalPlan::Scan(Box::new(SingleRow::new(OpId(0))) as BoxedOp<'_, NoProfile>);
-    let either = chain(|| PatternDirection::Either);
-    let Err(ExecError::Unsupported(reason)) = compiler.compile_plan(plan, &either) else {
-        panic!("an undirected relationship is refused")
-    };
-    assert_eq!(reason, DIRECTED);
-    drop(read);
     write.rollback();
 }
 
@@ -568,18 +571,19 @@ fn a_resolver_refusal_arrives_through_map_write_error() {
         OwnedTemporaryDatabase::create(&authority, |p| Database::create_with_limits(p, limits))
             .expect("db");
     let write = owned.handle().begin_write().expect("write");
-    let read = write.local_read();
-    let mut compiler = Compiler::new(&write, &read, false);
-    let unit: BoxedOp<'_, NoProfile> = Box::new(SingleRow::new(OpId(0)));
-    let plan = PhysicalPlan::Scan(unit);
-    let Err(ExecError::Traverse(error)) = compiler.compile_plan(plan, &create_out()) else {
-        panic!("a new label past the budget is refused")
-    };
-    assert!(
-        matches!(error, TraverseError::WriteTooLarge(_)),
-        "{error:?}"
-    );
-    drop(read);
+    {
+        let read = write.local_read();
+        let mut compiler = Compiler::new(&write, &read, false);
+        let unit: BoxedOp<'_, NoProfile> = Box::new(SingleRow::new(OpId(0)));
+        let plan = PhysicalPlan::Scan(unit);
+        let Err(ExecError::Traverse(error)) = compiler.compile_plan(plan, &create_out()) else {
+            panic!("a new label past the budget is refused")
+        };
+        assert!(
+            matches!(error, TraverseError::WriteTooLarge(_)),
+            "{error:?}"
+        );
+    }
     write.rollback();
 }
 
@@ -661,17 +665,19 @@ fn an_unwind_led_create_commits_a_node_per_row_under_max_rows() {
         };
         let ctx = ExecCtx::new(&profile, &gov, caps);
         let write = owned.handle().begin_write().expect("write");
-        let read = write.local_read();
-        let out = write.intern_label("Out").expect("Out");
-        let value = write.intern_propkey("value").expect("value");
-        let mut compiler = Compiler::new(&write, &read, false);
-        let plan = PhysicalPlan::Scan(unwound(&params));
-        let op = compiler
-            .compile_plan(plan, &create_out())
-            .expect("compiles");
-        let got = drive(op, &ctx, 2);
-        let staged = read.node_count().expect("count") - 3;
-        drop(read);
+        let (out, value, got, staged) = {
+            let read = write.local_read();
+            let out = write.intern_label("Out").expect("Out");
+            let value = write.intern_propkey("value").expect("value");
+            let mut compiler = Compiler::new(&write, &read, false);
+            let plan = PhysicalPlan::Scan(unwound(&params));
+            let op = compiler
+                .compile_plan(plan, &create_out())
+                .expect("compiles");
+            let got = drive(op, &ctx, 2);
+            let staged = read.node_count().expect("count") - 3;
+            (out, value, got, staged)
+        };
         if rows.len() > 2 {
             let Err(error) = got else {
                 panic!("a third row is refused")
@@ -718,16 +724,18 @@ fn a_created_chain_commits_in_written_order() {
     let gov = MemoryGovernor::new(1 << 20);
     let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
     let write = owned.handle().begin_write().expect("write");
-    let read = write.local_read();
-    let out = write.intern_label("Out").expect("Out");
-    let ty = write.intern_reltype("OUT").expect("OUT");
-    let value = write.intern_propkey("value").expect("value");
-    let mut compiler = Compiler::new(&write, &read, false);
-    let plan = PhysicalPlan::Scan(unwound(&params));
-    let path = chain(|| PatternDirection::Outgoing);
-    let op = compiler.compile_plan(plan, &path).expect("compiles");
-    let row = drive(op, &ctx, 6).expect("drive").remove(0);
-    drop(read);
+    let (out, ty, value, row) = {
+        let read = write.local_read();
+        let out = write.intern_label("Out").expect("Out");
+        let ty = write.intern_reltype("OUT").expect("OUT");
+        let value = write.intern_propkey("value").expect("value");
+        let mut compiler = Compiler::new(&write, &read, false);
+        let plan = PhysicalPlan::Scan(unwound(&params));
+        let path = chain(|| PatternDirection::Outgoing);
+        let op = compiler.compile_plan(plan, &path).expect("compiles");
+        let row = drive(op, &ctx, 6).expect("drive").remove(0);
+        (out, ty, value, row)
+    };
     write.commit().expect("commit");
     let owned = reopen(&authority, owned);
     let db = owned.handle();
@@ -750,17 +758,19 @@ fn a_reused_endpoint_is_not_created_again() {
     let gov = MemoryGovernor::new(1 << 20);
     let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
     let write = owned.handle().begin_write().expect("write");
-    let read = write.local_read();
-    let anchor = write.intern_label("Anchor").expect("Anchor");
-    let mut compiler = Compiler::new(&write, &read, false);
-    let matched: BoxedOp<'_, NoProfile> = Box::new(NodesByIds::new(OpId(0), vec![a], 0));
-    let path = arrow(0, "KNOWS", Vec::new(), (NodeBinding::Fresh(1), vec!["Out"]));
-    let op = compiler.compile_plan(PhysicalPlan::Scan(matched), &path);
-    let row = drive(op.expect("compiles"), &ctx, 2)
-        .expect("drive")
-        .remove(0);
-    let knows = write.intern_reltype("KNOWS").expect("KNOWS");
-    drop(read);
+    let (anchor, knows, row) = {
+        let read = write.local_read();
+        let anchor = write.intern_label("Anchor").expect("Anchor");
+        let mut compiler = Compiler::new(&write, &read, false);
+        let matched: BoxedOp<'_, NoProfile> = Box::new(NodesByIds::new(OpId(0), vec![a], 0));
+        let path = arrow(0, "KNOWS", Vec::new(), (NodeBinding::Fresh(1), vec!["Out"]));
+        let op = compiler.compile_plan(PhysicalPlan::Scan(matched), &path);
+        let row = drive(op.expect("compiles"), &ctx, 2)
+            .expect("drive")
+            .remove(0);
+        let knows = write.intern_reltype("KNOWS").expect("KNOWS");
+        (anchor, knows, row)
+    };
     write.commit().expect("commit");
     let owned = reopen(&authority, owned);
     let db = owned.handle();
@@ -797,28 +807,30 @@ fn the_match_is_frozen_and_limit_or_skip_create_every_row() {
             ctx = ctx.with_cancel(CancellationToken::new());
         }
         let write = owned.handle().begin_write().expect("write");
-        let read = write.local_read();
-        let anchor = write.intern_label("Anchor").expect("Anchor");
-        let mut compiler = Compiler::new(&write, &read, false);
-        let scan: BoxedOp<'_, NoProfile> = Box::new(LabelScan::new(OpId(0), &read, anchor, 0));
-        let again = vec![BoundCreatePath {
-            start: BoundCreateNode {
-                binding: NodeBinding::Fresh(1),
-                labels: vec!["Anchor"],
-                props: Vec::new(),
-            },
-            steps: Vec::new(),
-        }];
-        let op = compiler.compile_plan(PhysicalPlan::Scan(scan), &again);
-        let op = op.expect("compiles");
-        let op: BoxedOp<'_, NoProfile> = match top {
-            "LIMIT 1" => Box::new(Limit::new(OpId(9), op, 1)),
-            "SKIP 1" => Box::new(Skip::new(OpId(9), op, 1)),
-            _ => op,
+        let anchor = {
+            let read = write.local_read();
+            let anchor = write.intern_label("Anchor").expect("Anchor");
+            let mut compiler = Compiler::new(&write, &read, false);
+            let scan: BoxedOp<'_, NoProfile> = Box::new(LabelScan::new(OpId(0), &read, anchor, 0));
+            let again = vec![BoundCreatePath {
+                start: BoundCreateNode {
+                    binding: NodeBinding::Fresh(1),
+                    labels: vec!["Anchor"],
+                    props: Vec::new(),
+                },
+                steps: Vec::new(),
+            }];
+            let op = compiler.compile_plan(PhysicalPlan::Scan(scan), &again);
+            let op = op.expect("compiles");
+            let op: BoxedOp<'_, NoProfile> = match top {
+                "LIMIT 1" => Box::new(Limit::new(OpId(9), op, 1)),
+                "SKIP 1" => Box::new(Skip::new(OpId(9), op, 1)),
+                _ => op,
+            };
+            let rows = drive(op, &ctx, 2).expect("drive").len();
+            assert_eq!(rows, returned, "{top}, streaming {streaming}");
+            anchor
         };
-        let rows = drive(op, &ctx, 2).expect("drive").len();
-        assert_eq!(rows, returned, "{top}, streaming {streaming}");
-        drop(read);
         write.commit().expect("commit");
         let owned = reopen(&authority, owned);
         let anchors = owned.handle().label_cardinality(anchor).expect("anchors");
@@ -840,28 +852,30 @@ fn a_non_storable_value_fails_after_the_staged_prefix_and_rolls_back() {
         let gov = MemoryGovernor::new(1 << 20);
         let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
         let write = owned.handle().begin_write().expect("write");
-        let read = write.local_read();
-        let mut compiler = Compiler::new(&write, &read, false);
-        let plan = PhysicalPlan::Scan(unwound(&params));
-        let first = compiler.compile_plan(plan, &chain(|| PatternDirection::Outgoing));
-        let second = vec![BoundCreatePath {
-            start: BoundCreateNode {
-                binding: NodeBinding::Fresh(6),
-                labels: vec!["Out"],
-                props: vec![("value", slot)],
-            },
-            steps: Vec::new(),
-        }];
-        let plan = PhysicalPlan::Scan(first.expect("first compiles"));
-        let op = compiler
-            .compile_plan(plan, &second)
-            .expect("second compiles");
-        let got = drive(op, &ctx, 8);
-        let staged = (
-            read.node_count().expect("nodes"),
-            read.edge_count().expect("edges"),
-        );
-        drop(read);
+        let (got, staged) = {
+            let read = write.local_read();
+            let mut compiler = Compiler::new(&write, &read, false);
+            let plan = PhysicalPlan::Scan(unwound(&params));
+            let first = compiler.compile_plan(plan, &chain(|| PatternDirection::Outgoing));
+            let second = vec![BoundCreatePath {
+                start: BoundCreateNode {
+                    binding: NodeBinding::Fresh(6),
+                    labels: vec!["Out"],
+                    props: vec![("value", slot)],
+                },
+                steps: Vec::new(),
+            }];
+            let plan = PhysicalPlan::Scan(first.expect("first compiles"));
+            let op = compiler
+                .compile_plan(plan, &second)
+                .expect("second compiles");
+            let got = drive(op, &ctx, 8);
+            let staged = (
+                read.node_count().expect("nodes"),
+                read.edge_count().expect("edges"),
+            );
+            (got, staged)
+        };
         let Err(error) = got else {
             panic!("{payload}: refused")
         };
@@ -985,42 +999,44 @@ fn r16(
     let ctx = ExecCtx::new(&profile, &gov, Caps::default());
     let db = owned.handle().database_id();
     let write = owned.handle().begin_write().expect("write");
-    let read = write.local_read();
-    let person = write.intern_label("Person").expect("Person");
-    let key = write.intern_propkey("key").expect("key");
-    let knows = write.intern_reltype("KNOWS").expect("KNOWS");
-    let mut compiler = Compiler::new(&write, &read, false);
-    let inner: BoxedOp<'_, CollectProfile> = Box::new(ApplySeek::new(
-        OpId(10),
-        unwound(&params),
-        1,
-        field_seek(&read, db, (person, key), "s"),
-        None,
-    ));
-    let outer: BoxedOp<'_, CollectProfile> = Box::new(ApplySeek::new(
-        OpId(11),
-        inner,
-        2,
-        field_seek(&read, db, (person, key), "d"),
-        None,
-    ));
-    let path = arrow(
-        1,
-        "KNOWS",
-        vec![("weight", 0)],
-        (NodeBinding::Reused(2), Vec::new()),
-    );
-    let op = compiler.compile_plan(PhysicalPlan::ApplySeek(outer), &path);
-    let out = drive(op.expect("compiles"), &ctx, 3).expect("drive").len();
-    assert_eq!(compiler.node_groups[0].len(), 2, "no input-side Eager");
-    // `Create` is `OpId(1)`: the frozen input takes no id.
-    assert_eq!(
-        profile.rows_for(OpId(1)),
-        out as u64,
-        "one Create row per mutation"
-    );
-    assert_eq!(gov.in_use(), 0);
-    drop(read);
+    let (knows, out) = {
+        let read = write.local_read();
+        let person = write.intern_label("Person").expect("Person");
+        let key = write.intern_propkey("key").expect("key");
+        let knows = write.intern_reltype("KNOWS").expect("KNOWS");
+        let mut compiler = Compiler::new(&write, &read, false);
+        let inner: BoxedOp<'_, CollectProfile> = Box::new(ApplySeek::new(
+            OpId(10),
+            unwound(&params),
+            1,
+            field_seek(&read, db, (person, key), "s"),
+            None,
+        ));
+        let outer: BoxedOp<'_, CollectProfile> = Box::new(ApplySeek::new(
+            OpId(11),
+            inner,
+            2,
+            field_seek(&read, db, (person, key), "d"),
+            None,
+        ));
+        let path = arrow(
+            1,
+            "KNOWS",
+            vec![("weight", 0)],
+            (NodeBinding::Reused(2), Vec::new()),
+        );
+        let op = compiler.compile_plan(PhysicalPlan::ApplySeek(outer), &path);
+        let out = drive(op.expect("compiles"), &ctx, 3).expect("drive").len();
+        assert_eq!(compiler.node_groups[0].len(), 2, "no input-side Eager");
+        // `Create` is `OpId(1)`: the frozen input takes no id.
+        assert_eq!(
+            profile.rows_for(OpId(1)),
+            out as u64,
+            "one Create row per mutation"
+        );
+        assert_eq!(gov.in_use(), 0);
+        (knows, out)
+    };
     write.commit().expect("commit");
     let owned = reopen(authority, owned);
     let db = owned.handle();
@@ -1093,36 +1109,38 @@ fn run_arm(
     ctx: &ExecCtx<'_, CollectProfile>,
 ) -> (Result<(), TraverseError>, usize, u64) {
     let write = db.begin_write().expect("write");
-    let read = write.local_read();
-    let statements: Vec<HashMap<String, Value>> = if sequence {
-        let item = |i| HashMap::from([("item".to_string(), Value::Int(i))]);
-        vec![item(1), item(2)]
-    } else {
-        vec![rows_param(&[1, 2])]
-    };
-    let (mut terminal, mut attempted) = (Ok(()), 0);
-    for params in &statements {
-        attempted += 1;
-        let input: BoxedOp<'_, CollectProfile> = if sequence {
-            let item: ProjectFn<'_> = Box::new(|_| Ok(EvalCell::Value(params["item"].clone())));
-            let unit = Box::new(SingleRow::new(OpId(0)));
-            Box::new(Project::new(OpId(0), unit, vec![(0, item)]))
+    let (terminal, attempted, staged) = {
+        let read = write.local_read();
+        let statements: Vec<HashMap<String, Value>> = if sequence {
+            let item = |i| HashMap::from([("item".to_string(), Value::Int(i))]);
+            vec![item(1), item(2)]
         } else {
-            let source = UnwindSource::Parameter("rows".into());
-            Box::new(ApplyUnwind::new(OpId(0), None, source, params, 0))
+            vec![rows_param(&[1, 2])]
         };
-        let mut compiler = Compiler::new(&write, &read, false);
-        let op = compiler.compile_plan(PhysicalPlan::Scan(input), &create_out());
-        terminal = drive(op.expect("compiles"), ctx, 2).map(|_| ());
-        if terminal.is_err() {
-            break;
+        let (mut terminal, mut attempted) = (Ok(()), 0);
+        for params in &statements {
+            attempted += 1;
+            let input: BoxedOp<'_, CollectProfile> = if sequence {
+                let item: ProjectFn<'_> = Box::new(|_| Ok(EvalCell::Value(params["item"].clone())));
+                let unit = Box::new(SingleRow::new(OpId(0)));
+                Box::new(Project::new(OpId(0), unit, vec![(0, item)]))
+            } else {
+                let source = UnwindSource::Parameter("rows".into());
+                Box::new(ApplyUnwind::new(OpId(0), None, source, params, 0))
+            };
+            let mut compiler = Compiler::new(&write, &read, false);
+            let op = compiler.compile_plan(PhysicalPlan::Scan(input), &create_out());
+            terminal = drive(op.expect("compiles"), ctx, 2).map(|_| ());
+            if terminal.is_err() {
+                break;
+            }
+            if sequence {
+                control_test::on_mutation();
+            }
         }
-        if sequence {
-            control_test::on_mutation();
-        }
-    }
-    let staged = read.node_count().expect("count");
-    drop(read);
+        let staged = read.node_count().expect("count");
+        (terminal, attempted, staged)
+    };
     if terminal.is_ok() {
         write.commit().expect("commit");
     } else {

@@ -82,18 +82,19 @@ fn write_view_sees_this_txns_own_uncommitted_creates_but_not_a_concurrent_commit
 
     let w = db.begin_write().unwrap();
     let b = w.create_node(vec![], PropMap::new()).unwrap();
-    let view = w.local_read();
-    let ids: Vec<u64> = view
-        .all_nodes_cursor(None)
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(
-        ids,
-        vec![a.get(), b.get()],
-        "the write-view cursor must see this txn's own uncommitted create"
-    );
-    drop(view);
+    {
+        let view = w.local_read();
+        let ids: Vec<u64> = view
+            .all_nodes_cursor(None)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![a.get(), b.get()],
+            "the write-view cursor must see this txn's own uncommitted create"
+        );
+    }
 
     // A separately-opened read (before this write commits) must not see `b`.
     let outside_view = db.snapshot_read().unwrap();

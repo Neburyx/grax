@@ -265,6 +265,18 @@ fn runtime_leg(leg: RuntimeLeg, backend: Backend) -> bool {
     }
 }
 
+/// What the gate's output calls a runtime leg on a backend.
+fn leg_name(leg: RuntimeLeg, backend: Backend) -> String {
+    let mut name = match leg {
+        RuntimeLeg::ControlTest => "control-test".to_owned(),
+        other => format!("{other:?}").to_lowercase(),
+    };
+    if backend == Backend::Rocksdb {
+        name.push_str("-rocksdb");
+    }
+    name
+}
+
 /// The leg's preflight: the ignored tests nextest lists with the leg's own selection equal the
 /// recorded set, and (once, with the default workspace leg) the workspace-wide skip-marker scan
 /// passes.
@@ -274,13 +286,7 @@ fn ignored_preflight(
     selection: &Selection,
 ) -> Result<(), String> {
     let listing = listing(&ignores::ignored_list_args(leg, backend, selection))?;
-    let mut name = match leg {
-        RuntimeLeg::ControlTest => "control-test".to_owned(),
-        other => format!("{other:?}").to_lowercase(),
-    };
-    if backend == Backend::Rocksdb {
-        name.push_str("-rocksdb");
-    }
+    let name = leg_name(leg, backend);
     let expected = ignores::expected_ignored(leg, backend);
     ignores::check_ignored(&name, &expected, &listing)?;
     println!(
@@ -325,7 +331,8 @@ fn control_test_selection(backend: Backend, selection: &Selection) -> Result<(),
     };
     let extra = runtime::feature_only_tests(&list(true)?, &list(false)?)?;
     println!(
-        "gate: control-test leg selects {} tests the default listing lacks",
+        "gate: {} leg selects {} tests the default listing lacks",
+        leg_name(RuntimeLeg::ControlTest, backend),
         extra.len()
     );
     Ok(())
@@ -667,6 +674,21 @@ mod tests {
                 );
             }
             assert_eq!(count(Action::Doctests(backend)), 1, "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn every_runtime_stage_is_named_for_its_leg_and_backend() {
+        let runtime: Vec<Stage> = stages(false)
+            .into_iter()
+            .filter(|stage| matches!(stage.action, Action::Runtime(..)))
+            .collect();
+        assert_eq!(runtime.len(), RuntimeLeg::ALL.len() * Backend::ALL.len());
+        for stage in runtime {
+            let Action::Runtime(leg, backend) = stage.action else {
+                unreachable!("filtered to runtime stages");
+            };
+            assert_eq!(stage.name, format!("runtime-{}", leg_name(leg, backend)));
         }
     }
 

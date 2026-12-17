@@ -164,10 +164,12 @@ fn set_and_commit(
     items: Vec<SetItemSpec<'static>>,
 ) -> Vec<NodeId> {
     let write = db.begin_write().expect("write");
-    let local = write.local_read();
-    let (yielded, end) = set_over(&write, &local, db.database_id(), rows(ids, edge), items);
-    end.expect("the drive ends");
-    drop(local);
+    let yielded = {
+        let local = write.local_read();
+        let (yielded, end) = set_over(&write, &local, db.database_id(), rows(ids, edge), items);
+        end.expect("the drive ends");
+        yielded
+    };
     write.commit().expect("commit");
     yielded
 }
@@ -238,18 +240,19 @@ fn items_apply_in_written_order_over_pending_keys() {
     write
         .set_node_prop(a, PropKeyId(4), Value::Int(1))
         .expect("pending key");
-    let local = write.local_read();
-    let items = vec![prop(0, 4, Value::Int(2)), prop(0, 4, Value::Int(3))];
-    let (yielded, end) = set_over(
-        &write,
-        &local,
-        db.database_id(),
-        rows(vec![a, b], None),
-        items,
-    );
-    end.expect("the drive ends");
-    assert_eq!(yielded, [a, b], "rows in input order");
-    drop(local);
+    {
+        let local = write.local_read();
+        let items = vec![prop(0, 4, Value::Int(2)), prop(0, 4, Value::Int(3))];
+        let (yielded, end) = set_over(
+            &write,
+            &local,
+            db.database_id(),
+            rows(vec![a, b], None),
+            items,
+        );
+        end.expect("the drive ends");
+        assert_eq!(yielded, [a, b], "rows in input order");
+    }
     write.commit().expect("commit");
     let owned = reopen(&authority, owned);
     let expected = [(0, Value::Int(1)), (1, Value::Int(2)), (4, Value::Int(3))];
@@ -311,14 +314,15 @@ fn replace_sees_a_pending_key() {
     write
         .set_node_prop(a, PropKeyId(5), Value::Int(5))
         .expect("pending key");
-    let local = write.local_read();
-    let items = vec![replace(0, &[(0, Value::Int(10))])];
-    let before = write.mutation_progress().0;
-    let (_, end) = set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
-    end.expect("the drive ends");
-    // Keys 1 and 5 removed, key 0 put: a removal of a kept key would be charged too.
-    assert_eq!(write.mutation_progress().0 - before, 3);
-    drop(local);
+    {
+        let local = write.local_read();
+        let items = vec![replace(0, &[(0, Value::Int(10))])];
+        let before = write.mutation_progress().0;
+        let (_, end) = set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
+        end.expect("the drive ends");
+        // Keys 1 and 5 removed, key 0 put: a removal of a kept key would be charged too.
+        assert_eq!(write.mutation_progress().0 - before, 3);
+    }
     write.commit().expect("commit");
     let owned = reopen(&authority, owned);
     // Key 5 exists only in this transaction: a committed read would have kept it.
@@ -331,25 +335,26 @@ fn replace_surfaces_a_refused_local_read() {
     let db = owned.handle();
     let (a, _, e) = seed(db);
     let write = db.begin_write().expect("write");
-    let local = write.local_read();
-    // Inside an ingest the local read view refuses with `BulkIngestActive`: the node, then the
-    // edge in slot 1.
-    for (slot, edge) in [(0, None), (1, Some(e))] {
-        let (yielded, end) = write
-            .ingest(|_| {
-                let items = vec![replace(slot, &[(0, Value::Int(10))])];
-                let input = rows(vec![a], edge);
-                Ok(set_over(&write, &local, db.database_id(), input, items))
-            })
-            .expect("the ingest itself succeeds");
-        assert!(yielded.is_empty());
-        let refused = matches!(
-            end,
-            Err(TraverseError::Storage(StorageError::BulkIngestActive))
-        );
-        assert!(refused, "slot {slot}: {end:?}");
+    {
+        let local = write.local_read();
+        // Inside an ingest the local read view refuses with `BulkIngestActive`: the node, then the
+        // edge in slot 1.
+        for (slot, edge) in [(0, None), (1, Some(e))] {
+            let (yielded, end) = write
+                .ingest(|_| {
+                    let items = vec![replace(slot, &[(0, Value::Int(10))])];
+                    let input = rows(vec![a], edge);
+                    Ok(set_over(&write, &local, db.database_id(), input, items))
+                })
+                .expect("the ingest itself succeeds");
+            assert!(yielded.is_empty());
+            let refused = matches!(
+                end,
+                Err(TraverseError::Storage(StorageError::BulkIngestActive))
+            );
+            assert!(refused, "slot {slot}: {end:?}");
+        }
     }
-    drop(local);
     write.rollback();
     let owned = reopen(&authority, owned);
     assert_props(
@@ -367,12 +372,13 @@ fn replace_a_node_created_in_the_same_write() {
     let c = write
         .create_node(vec![LabelId(1)], props(&[(3, Value::Int(3))]))
         .expect("pending node");
-    let local = write.local_read();
-    let items = vec![replace(0, &[(4, Value::Int(4))])];
-    let (yielded, end) = set_over(&write, &local, db.database_id(), rows(vec![c], None), items);
-    end.expect("the drive ends");
-    assert_eq!(yielded, [c]);
-    drop(local);
+    {
+        let local = write.local_read();
+        let items = vec![replace(0, &[(4, Value::Int(4))])];
+        let (yielded, end) = set_over(&write, &local, db.database_id(), rows(vec![c], None), items);
+        end.expect("the drive ends");
+        assert_eq!(yielded, [c]);
+    }
     write.commit().expect("commit");
     let owned = reopen(&authority, owned);
     assert_props(node_props(owned.handle(), c), &[(4, Value::Int(4))]);
@@ -386,22 +392,23 @@ fn replace_a_node_deleted_in_the_same_write_is_dangling() {
     let write = db.begin_write().expect("write");
     write.delete_edge(e).expect("pending edge delete");
     write.delete_node(b).expect("pending node delete");
-    let local = write.local_read();
-    let items = vec![replace(0, &[(0, Value::Int(10))])];
-    let (yielded, end) = set_over(
-        &write,
-        &local,
-        db.database_id(),
-        rows(vec![a, b], None),
-        items,
-    );
-    assert_eq!(yielded, [a], "the first row is staged and yielded");
-    assert!(
-        matches!(end, Err(TraverseError::Dangling("SET target"))),
-        "{end:?}"
-    );
-    assert!(!write.is_poisoned());
-    drop(local);
+    {
+        let local = write.local_read();
+        let items = vec![replace(0, &[(0, Value::Int(10))])];
+        let (yielded, end) = set_over(
+            &write,
+            &local,
+            db.database_id(),
+            rows(vec![a, b], None),
+            items,
+        );
+        assert_eq!(yielded, [a], "the first row is staged and yielded");
+        assert!(
+            matches!(end, Err(TraverseError::Dangling("SET target"))),
+            "{end:?}"
+        );
+        assert!(!write.is_poisoned());
+    }
     write.rollback();
     let owned = reopen(&authority, owned);
     assert_props(
@@ -548,19 +555,20 @@ fn a_refused_property_value_is_raised_before_storage() {
     let db = owned.handle();
     let (a, b, _) = seed(db);
     let write = db.begin_write().expect("write");
-    let local = write.local_read();
-    let items = vec![SetItemSpec::Property {
-        slot: 0,
-        key: PropKeyId(5),
-        value: cell(EvalCell::NodeRef(b)),
-    }];
-    let (yielded, end) = set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
-    assert!(yielded.is_empty());
-    let refused = matches!(end, Err(TraverseError::NotAPropertyValue("a node")));
-    assert!(refused, "{end:?}");
-    assert_eq!(write.mutation_progress().0, 0, "storage was not called");
-    assert!(!write.is_poisoned());
-    drop(local);
+    {
+        let local = write.local_read();
+        let items = vec![SetItemSpec::Property {
+            slot: 0,
+            key: PropKeyId(5),
+            value: cell(EvalCell::NodeRef(b)),
+        }];
+        let (yielded, end) = set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
+        assert!(yielded.is_empty());
+        let refused = matches!(end, Err(TraverseError::NotAPropertyValue("a node")));
+        assert!(refused, "{end:?}");
+        assert_eq!(write.mutation_progress().0, 0, "storage was not called");
+        assert!(!write.is_poisoned());
+    }
     let c = write
         .create_node(vec![LabelId(2)], PropMap::new())
         .expect("the write goes on");
@@ -579,33 +587,34 @@ fn a_refused_replace_value_is_raised_before_any_read_or_removal() {
     let db = owned.handle();
     let (a, b, e) = seed(db);
     let write = db.begin_write().expect("write");
-    let local = write.local_read();
-    let items = vec![SetItemSpec::Replace {
-        slot: 0,
-        props: vec![
-            (PropKeyId(0), lit(Value::Int(10))),
-            (PropKeyId(1), cell(EvalCell::EdgeRef(e))),
-        ],
-    }];
-    let (_, end) = set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
-    assert!(
-        matches!(end, Err(TraverseError::NotAPropertyValue("an edge"))),
-        "{end:?}"
-    );
-    assert_eq!(write.mutation_progress().0, 0, "nothing removed or put");
-    // The whole map is evaluated before the local read: `b`, gone in this write, is not `Dangling`.
-    write.delete_edge(e).expect("pending edge delete");
-    write.delete_node(b).expect("pending node delete");
-    let items = vec![SetItemSpec::Replace {
-        slot: 0,
-        props: vec![(PropKeyId(0), cell(EvalCell::NodeRef(a)))],
-    }];
-    let (_, end) = set_over(&write, &local, db.database_id(), rows(vec![b], None), items);
-    assert!(
-        matches!(end, Err(TraverseError::NotAPropertyValue("a node"))),
-        "{end:?}"
-    );
-    drop(local);
+    {
+        let local = write.local_read();
+        let items = vec![SetItemSpec::Replace {
+            slot: 0,
+            props: vec![
+                (PropKeyId(0), lit(Value::Int(10))),
+                (PropKeyId(1), cell(EvalCell::EdgeRef(e))),
+            ],
+        }];
+        let (_, end) = set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
+        assert!(
+            matches!(end, Err(TraverseError::NotAPropertyValue("an edge"))),
+            "{end:?}"
+        );
+        assert_eq!(write.mutation_progress().0, 0, "nothing removed or put");
+        // The whole map is evaluated before the local read: `b`, gone in this write, is not `Dangling`.
+        write.delete_edge(e).expect("pending edge delete");
+        write.delete_node(b).expect("pending node delete");
+        let items = vec![SetItemSpec::Replace {
+            slot: 0,
+            props: vec![(PropKeyId(0), cell(EvalCell::NodeRef(a)))],
+        }];
+        let (_, end) = set_over(&write, &local, db.database_id(), rows(vec![b], None), items);
+        assert!(
+            matches!(end, Err(TraverseError::NotAPropertyValue("a node"))),
+            "{end:?}"
+        );
+    }
     write.rollback();
     let owned = reopen(&authority, owned);
     assert_props(
@@ -621,52 +630,53 @@ fn non_entity_targets_are_type_errors() {
     let db = owned.handle();
     let (a, b, e) = seed(db);
     let write = db.begin_write().expect("write");
-    let local = write.local_read();
-    let refused = || cell(EvalCell::NodeRef(b));
-    let cells = [
-        EvalCell::Value(Value::Int(5)),
-        EvalCell::Value(Value::Null),
-        EvalCell::Empty,
-    ];
-    for target in cells {
-        // A valid value, then a refused one: the target is checked first, so both refusals give
-        // `SlotNotEntity` for every form.
-        let items = [
-            prop(1, 0, Value::Int(10)),
-            SetItemSpec::Property {
-                slot: 1,
-                key: PropKeyId(0),
-                value: refused(),
-            },
-            SetItemSpec::Replace {
-                slot: 1,
-                props: vec![(PropKeyId(0), refused())],
-            },
-            SetItemSpec::Merge {
-                slot: 1,
-                props: vec![(PropKeyId(0), refused())],
-            },
+    {
+        let local = write.local_read();
+        let refused = || cell(EvalCell::NodeRef(b));
+        let cells = [
+            EvalCell::Value(Value::Int(5)),
+            EvalCell::Value(Value::Null),
+            EvalCell::Empty,
         ];
-        for (form, item) in items.into_iter().enumerate() {
-            let input = bound(vec![a], target.clone());
-            let (yielded, end) = set_over(&write, &local, db.database_id(), input, vec![item]);
-            assert!(yielded.is_empty());
-            let typed = matches!(end, Err(TraverseError::SlotNotEntity(1)));
-            assert!(typed, "{target:?}, form {form}: {end:?}");
+        for target in cells {
+            // A valid value, then a refused one: the target is checked first, so both refusals give
+            // `SlotNotEntity` for every form.
+            let items = [
+                prop(1, 0, Value::Int(10)),
+                SetItemSpec::Property {
+                    slot: 1,
+                    key: PropKeyId(0),
+                    value: refused(),
+                },
+                SetItemSpec::Replace {
+                    slot: 1,
+                    props: vec![(PropKeyId(0), refused())],
+                },
+                SetItemSpec::Merge {
+                    slot: 1,
+                    props: vec![(PropKeyId(0), refused())],
+                },
+            ];
+            for (form, item) in items.into_iter().enumerate() {
+                let input = bound(vec![a], target.clone());
+                let (yielded, end) = set_over(&write, &local, db.database_id(), input, vec![item]);
+                assert!(yielded.is_empty());
+                let typed = matches!(end, Err(TraverseError::SlotNotEntity(1)));
+                assert!(typed, "{target:?}, form {form}: {end:?}");
+            }
         }
+        for target in [EvalCell::EdgeRef(e), EvalCell::Value(Value::Int(5))] {
+            let items = vec![SetItemSpec::Label {
+                slot: 1,
+                labels: vec![LabelId(2)],
+            }];
+            let input = bound(vec![a], target.clone());
+            let (_, end) = set_over(&write, &local, db.database_id(), input, items);
+            let typed = matches!(end, Err(TraverseError::SlotNotNode(1)));
+            assert!(typed, "{target:?}: {end:?}");
+        }
+        assert_eq!(write.mutation_progress().0, 0, "nothing staged");
     }
-    for target in [EvalCell::EdgeRef(e), EvalCell::Value(Value::Int(5))] {
-        let items = vec![SetItemSpec::Label {
-            slot: 1,
-            labels: vec![LabelId(2)],
-        }];
-        let input = bound(vec![a], target.clone());
-        let (_, end) = set_over(&write, &local, db.database_id(), input, items);
-        let typed = matches!(end, Err(TraverseError::SlotNotNode(1)));
-        assert!(typed, "{target:?}: {end:?}");
-    }
-    assert_eq!(write.mutation_progress().0, 0, "nothing staged");
-    drop(local);
     write.rollback();
     let owned = reopen(&authority, owned);
     assert_eq!(labels(owned.handle(), a), [LabelId(1)]);
@@ -710,13 +720,14 @@ fn an_input_error_is_returned_unchanged_and_fuses() {
     let db = owned.handle();
     let (a, _, _) = seed(db);
     let write = db.begin_write().expect("write");
-    let local = write.local_read();
-    let input = Box::new(Failing(rows(vec![a], None)));
-    let items = vec![prop(0, 6, Value::Int(6))];
-    let (yielded, end) = set_over(&write, &local, db.database_id(), input, items);
-    assert_eq!(yielded, [a], "the row before the failure is yielded");
-    assert!(matches!(end, Err(TraverseError::Cap("probe"))), "{end:?}");
-    drop(local);
+    {
+        let local = write.local_read();
+        let input = Box::new(Failing(rows(vec![a], None)));
+        let items = vec![prop(0, 6, Value::Int(6))];
+        let (yielded, end) = set_over(&write, &local, db.database_id(), input, items);
+        assert_eq!(yielded, [a], "the row before the failure is yielded");
+        assert!(matches!(end, Err(TraverseError::Cap("probe"))), "{end:?}");
+    }
     write.rollback();
 }
 
@@ -737,16 +748,18 @@ fn storage_refusals_go_through_map_write_error() {
     ];
     for (form, items) in forms.into_iter().enumerate() {
         let write = db.begin_write().expect("write");
-        let local = write.local_read();
-        let (yielded, end) = set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
-        assert!(yielded.is_empty());
-        let structured = matches!(
-            &end,
-            Err(TraverseError::WriteTooLarge(reason)) if reason.contains("exceeds cap")
-        );
-        assert!(structured, "form {form}: {end:?}");
-        assert!(write.is_poisoned());
-        drop(local);
+        {
+            let local = write.local_read();
+            let (yielded, end) =
+                set_over(&write, &local, db.database_id(), rows(vec![a], None), items);
+            assert!(yielded.is_empty());
+            let structured = matches!(
+                &end,
+                Err(TraverseError::WriteTooLarge(reason)) if reason.contains("exceeds cap")
+            );
+            assert!(structured, "form {form}: {end:?}");
+            assert!(write.is_poisoned());
+        }
         write.rollback();
     }
     let owned = reopen(&authority, owned);
@@ -806,24 +819,26 @@ mod control {
             .with_deadline(Deadline::after(Duration::from_secs(3600)));
         let calls = trip_at(at, cancel, &token);
         let write = db.begin_write().expect("write");
-        let local = write.local_read();
-        let items = vec![prop(0, 0, Value::Int(9))];
-        let input = rows(vec![a, b], None);
-        let mut op = SetProp::new(OP, input, items, &write, &local, db.database_id());
-        let mut frame = Frame::new(2, 0);
-        let mut yielded = 0;
-        let end = loop {
-            match op.next(&mut frame, &ctx) {
-                Ok(true) => yielded += 1,
-                Ok(false) => break Ok(()),
-                Err(e) => break Err(e),
-            }
+        let (end, hooked, yielded) = {
+            let local = write.local_read();
+            let items = vec![prop(0, 0, Value::Int(9))];
+            let input = rows(vec![a, b], None);
+            let mut op = SetProp::new(OP, input, items, &write, &local, db.database_id());
+            let mut frame = Frame::new(2, 0);
+            let mut yielded = 0;
+            let end = loop {
+                match op.next(&mut frame, &ctx) {
+                    Ok(true) => yielded += 1,
+                    Ok(false) => break Ok(()),
+                    Err(e) => break Err(e),
+                }
+            };
+            let hooked = calls.get();
+            assert!(matches!(op.next(&mut frame, &ctx), Ok(false)), "fused");
+            assert_eq!(calls.get(), hooked, "a fused SetProp passes no checkpoint");
+            drop(op);
+            (end, hooked, yielded)
         };
-        let hooked = calls.get();
-        assert!(matches!(op.next(&mut frame, &ctx), Ok(false)), "fused");
-        assert_eq!(calls.get(), hooked, "a fused SetProp passes no checkpoint");
-        drop(op);
-        drop(local);
         if commit {
             write.commit().expect("the staged prefix commits");
         } else {
@@ -871,20 +886,21 @@ mod control {
         }
         let calls = trip_at(at, false, &CancellationToken::new());
         let write = db.begin_write().expect("write");
-        let local = write.local_read();
-        let items = vec![prop(0, 0, Value::Int(9)), prop(0, 1, Value::Int(9))];
-        let mut op = SetProp::new(
-            OP,
-            rows(vec![a, b], None),
-            items,
-            &write,
-            &local,
-            db.database_id(),
-        );
-        let mut frame = Frame::new(2, 0);
-        while matches!(op.next(&mut frame, &ctx), Ok(true)) {}
-        drop(op);
-        drop(local);
+        {
+            let local = write.local_read();
+            let items = vec![prop(0, 0, Value::Int(9)), prop(0, 1, Value::Int(9))];
+            let mut op = SetProp::new(
+                OP,
+                rows(vec![a, b], None),
+                items,
+                &write,
+                &local,
+                db.database_id(),
+            );
+            let mut frame = Frame::new(2, 0);
+            while matches!(op.next(&mut frame, &ctx), Ok(true)) {}
+            drop(op);
+        }
         write.commit().expect("the staged prefix commits");
         let owned = reopen(&authority, owned);
         let both = |id| {

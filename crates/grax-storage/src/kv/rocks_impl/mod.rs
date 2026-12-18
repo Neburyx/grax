@@ -14,6 +14,8 @@ mod observe;
 #[cfg(test)]
 mod ordering;
 mod owner;
+#[cfg(test)]
+mod pending_view;
 mod read;
 #[cfg(test)]
 mod scratch;

@@ -72,23 +72,20 @@ impl DatabaseOwner for RocksDatabaseOwner {
         let listed = match listed_families(path) {
             Ok(listed) => listed,
             Err(error) => {
-                // A directory this build recognises as a store whose layout cannot be read is a
-                // layout finding. Any other directory is not claimed and keeps its refusal.
-                return Err(
-                    if shaped_engine(target) == Some(RocksDatabaseLifecycle::ENGINE) {
-                        layout_rejection(LayoutFinding::Unreadable)
-                    } else {
-                        StorageError::Io(format!(
-                            "not a Grax column-family store: {}: {error}",
-                            path.display()
-                        ))
-                    },
-                );
+                // A directory this build recognises as a store and a directory it does not claim
+                // are told apart only by the wording of the refusal.
+                let site = Site::ManifestListing {
+                    shape_recognised: shaped_engine(target) == Some(RocksDatabaseLifecycle::ENGINE),
+                    path,
+                };
+                return Err(engine_status(&error, site));
             }
         };
         family_inventory(&listed).map_err(layout_rejection)?;
         let inner = open_native(path)?;
-        default_family_finding(default_family_is_empty(&inner)).map_err(layout_rejection)?;
+        let empty = default_family_is_empty(&inner)
+            .map_err(|error| engine_status(&error, Site::ReservedFamilies))?;
+        default_family_finding(empty).map_err(layout_rejection)?;
         Ok(Self::from_native(inner))
     }
 
@@ -798,12 +795,15 @@ mod tests {
     }
 
     #[test]
-    fn database_open_of_a_directory_with_a_marker_and_no_manifest_is_an_unreadable_layout() {
+    fn database_open_of_a_directory_with_a_marker_and_no_manifest_cannot_read_the_layout() {
         // A hand-built directory whose marker names a manifest that is not there.
         let dir = ScratchDir::new();
         marker_directory(&dir.store());
         assert_rejected_open_is_inert(&dir.store(), tree_contents, |error| {
-            assert_layout_rejection(error, LayoutFinding::Unreadable);
+            assert!(
+                matches!(&error, StorageError::Io(text) if text == "cannot read the store layout"),
+                "{error:?}"
+            );
         });
 
         // A real store whose manifest files were removed.
@@ -821,7 +821,10 @@ mod tests {
         assert!(removed > 0);
         assert!(path.join("CURRENT").is_file());
         assert_rejected_open_is_inert(&path, tree_contents, |error| {
-            assert_layout_rejection(error, LayoutFinding::Unreadable);
+            assert!(
+                matches!(&error, StorageError::Io(text) if text == "cannot read the store layout"),
+                "{error:?}"
+            );
         });
     }
 
@@ -838,8 +841,8 @@ mod tests {
         for path in [&empty, &engine_files] {
             assert_rejected_open_is_inert(path, tree_contents, |error| {
                 assert!(
-                    matches!(error, StorageError::Io(text)
-                        if text.starts_with("not a Grax column-family store: ")),
+                    matches!(&error, StorageError::Io(text)
+                        if *text == format!("not a Grax column-family store: {}", path.display())),
                     "{path:?}: {error:?}"
                 );
             });

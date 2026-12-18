@@ -31,11 +31,20 @@ pub(super) enum Site<'a> {
     Create(&'a Path),
     /// The native destroy of the store at the path, and the family listing that precedes it.
     Destroy(&'a Path),
+    /// The listing of the families in a store's manifest, before the native open. The shape is
+    /// whether the directory looks like this engine's store.
+    ManifestListing {
+        shape_recognised: bool,
+        path: &'a Path,
+    },
+    /// The inspection of the reserved `default` family, after the native open.
+    ReservedFamilies,
 }
 
 impl<'a> Site<'a> {
-    fn failure_text(self) -> &'static str {
-        match self {
+    /// The outcome of an unclassified failure at this site: fixed text, never the engine's.
+    fn failure(self) -> StorageError {
+        let text = match self {
             Site::Commit => "storage commit failed",
             Site::InitCommit => "storage initialization commit failed",
             Site::Write => "storage write failed",
@@ -46,11 +55,29 @@ impl<'a> Site<'a> {
             Site::OpenReplay(_) => "storage open failed",
             Site::Create(_) => "storage create failed",
             Site::Destroy(_) => "storage destroy failed",
-        }
+            Site::ReservedFamilies => "storage layout read failed",
+            Site::ManifestListing {
+                shape_recognised: true,
+                ..
+            } => "cannot read the store layout",
+            Site::ManifestListing {
+                shape_recognised: false,
+                path,
+            } => {
+                return StorageError::Io(format!(
+                    "not a Grax column-family store: {}",
+                    path.display()
+                ))
+            }
+        };
+        StorageError::Io(text.to_owned())
     }
 
-    fn corruption_text(self) -> &'static str {
-        match self {
+    /// The outcome of an engine corruption status. A manifest that cannot be listed is not
+    /// reported as corruption: the engine gives the same status for a junk `CURRENT` file as for
+    /// a damaged one, so the two cannot be told apart and neither claims a corrupt store.
+    fn corruption(self) -> StorageError {
+        let text = match self {
             Site::Commit => "engine-reported corruption at commit",
             Site::InitCommit => "engine-reported corruption at initialization commit",
             Site::Write => "engine-reported corruption at write",
@@ -61,7 +88,10 @@ impl<'a> Site<'a> {
             Site::OpenReplay(_) => "engine-reported corruption at open",
             Site::Create(_) => "engine-reported corruption at create",
             Site::Destroy(_) => "engine-reported corruption at destroy",
-        }
+            Site::ReservedFamilies => "engine-reported corruption in the reserved layout",
+            Site::ManifestListing { .. } => return self.failure(),
+        };
+        StorageError::Corrupt(text.to_owned())
     }
 
     /// The operation named by a background failure, for the two sites that run one.
@@ -76,7 +106,9 @@ impl<'a> Site<'a> {
             | Site::Measure
             | Site::OpenReplay(_)
             | Site::Create(_)
-            | Site::Destroy(_) => None,
+            | Site::Destroy(_)
+            | Site::ManifestListing { .. }
+            | Site::ReservedFamilies => None,
         }
     }
 
@@ -91,7 +123,9 @@ impl<'a> Site<'a> {
             | Site::Read
             | Site::Measure
             | Site::Flush
-            | Site::Compact => None,
+            | Site::Compact
+            | Site::ManifestListing { .. }
+            | Site::ReservedFamilies => None,
         }
     }
 
@@ -155,14 +189,14 @@ pub(super) fn classify(kind: &ErrorKind, message: &str, site: Site) -> StorageEr
         ErrorKind::TryAgain if site.is_commit() => StorageError::Busy {
             reason: "write conflict at commit: not enough history to validate".to_owned(),
         },
-        ErrorKind::Corruption => StorageError::Corrupt(site.corruption_text().to_owned()),
+        ErrorKind::Corruption => site.corruption(),
         ErrorKind::IOError if is_no_space(message) => StorageError::NoSpace,
         ErrorKind::Incomplete if site.is_commit() && is_stopped_by_no_space(message) => {
             StorageError::WriteStopped
         }
         ErrorKind::IOError => match site.background_operation() {
             Some(operation) => StorageError::BackgroundFailure(operation),
-            None => StorageError::Io(site.failure_text().to_owned()),
+            None => site.failure(),
         },
         ErrorKind::Busy
         | ErrorKind::TryAgain
@@ -177,7 +211,7 @@ pub(super) fn classify(kind: &ErrorKind, message: &str, site: Site) -> StorageEr
         | ErrorKind::Expired
         | ErrorKind::CompactionTooLarge
         | ErrorKind::ColumnFamilyDropped
-        | ErrorKind::Unknown => StorageError::Io(site.failure_text().to_owned()),
+        | ErrorKind::Unknown => site.failure(),
     }
 }
 
@@ -191,7 +225,7 @@ mod tests {
     const SITES: [Site; 2] = [Site::Commit, Site::InitCommit];
     const STORE: &str = "/db";
 
-    fn every_site() -> [Site<'static>; 10] {
+    fn every_site() -> [Site<'static>; 13] {
         [
             Site::Commit,
             Site::InitCommit,
@@ -203,6 +237,15 @@ mod tests {
             Site::OpenReplay(Path::new(STORE)),
             Site::Create(Path::new(STORE)),
             Site::Destroy(Path::new(STORE)),
+            Site::ManifestListing {
+                shape_recognised: true,
+                path: Path::new(STORE),
+            },
+            Site::ManifestListing {
+                shape_recognised: false,
+                path: Path::new(STORE),
+            },
+            Site::ReservedFamilies,
         ]
     }
 
@@ -213,6 +256,20 @@ mod tests {
             Site::Destroy(Path::new(STORE)),
         ]
     }
+    fn layout_sites() -> [Site<'static>; 3] {
+        [
+            Site::ManifestListing {
+                shape_recognised: true,
+                path: Path::new(STORE),
+            },
+            Site::ManifestListing {
+                shape_recognised: false,
+                path: Path::new(STORE),
+            },
+            Site::ReservedFamilies,
+        ]
+    }
+
     fn outcome(kind: ErrorKind, message: &str, site: Site) -> (&'static str, ErrorCode) {
         let error = classify(&kind, message, site);
         let name = match &error {
@@ -352,7 +409,9 @@ mod tests {
                     | Site::Measure
                     | Site::OpenReplay(_)
                     | Site::Create(_)
-                    | Site::Destroy(_) => "Io",
+                    | Site::Destroy(_)
+                    | Site::ManifestListing { .. }
+                    | Site::ReservedFamilies => "Io",
                 };
                 assert_eq!(
                     outcome(ErrorKind::IOError, message, site),
@@ -371,7 +430,11 @@ mod tests {
 
     #[test]
     fn corruption_is_never_downgraded() {
-        for site in every_site() {
+        // A manifest listing is the one site where corruption is deliberately reported as `Io`.
+        for site in every_site()
+            .into_iter()
+            .filter(|site| !matches!(site, Site::ManifestListing { .. }))
+        {
             for message in [
                 "Corruption: block checksum mismatch",
                 "Corruption: IO error: No space left on device",
@@ -388,7 +451,6 @@ mod tests {
 
     #[test]
     fn a_nested_no_space_is_never_a_stopped_write_outside_the_commit() {
-        let lifecycle = store_sites();
         for site in [
             Site::Write,
             Site::Read,
@@ -397,7 +459,8 @@ mod tests {
             Site::Compact,
         ]
         .into_iter()
-        .chain(lifecycle)
+        .chain(store_sites())
+        .chain(layout_sites())
         {
             assert_eq!(
                 outcome(
@@ -455,11 +518,16 @@ mod tests {
 
     /// Every kind outside the commit sites; only the I/O row depends on whether the site runs a
     /// background operation.
-    fn rows_with_io(io_variant: &'static str) -> [Row; 16] {
-        use ErrorCode::{Corruption, IoError};
+    fn rows(io_variant: &'static str, corruption: (&'static str, ErrorCode)) -> [Row; 16] {
+        use ErrorCode::IoError;
         [
             (ErrorKind::NotFound, "NotFound: ", "Io", IoError),
-            (ErrorKind::Corruption, "Corruption: ", "Corrupt", Corruption),
+            (
+                ErrorKind::Corruption,
+                "Corruption: ",
+                corruption.0,
+                corruption.1,
+            ),
             (ErrorKind::NotSupported, "Not implemented: ", "Io", IoError),
             (
                 ErrorKind::InvalidArgument,
@@ -531,7 +599,7 @@ mod tests {
     #[test]
     fn every_kind_at_write_read_and_measure() {
         assert_every_kind(
-            &rows_with_io("Io"),
+            &rows("Io", ("Corrupt", ErrorCode::Corruption)),
             &[Site::Write, Site::Read, Site::Measure],
         );
     }
@@ -539,7 +607,7 @@ mod tests {
     #[test]
     fn every_kind_at_flush_and_compact() {
         assert_every_kind(
-            &rows_with_io("BackgroundFailure"),
+            &rows("BackgroundFailure", ("Corrupt", ErrorCode::Corruption)),
             &[Site::Flush, Site::Compact],
         );
     }
@@ -585,7 +653,10 @@ mod tests {
 
     #[test]
     fn every_kind_at_open_create_and_destroy() {
-        assert_every_kind(&rows_with_io("Io"), &store_sites());
+        assert_every_kind(
+            &rows("Io", ("Corrupt", ErrorCode::Corruption)),
+            &store_sites(),
+        );
     }
 
     #[test]
@@ -645,5 +716,71 @@ mod tests {
             assert!(!is_lock_conflict(&kind, same_process), "{kind:?}");
             assert!(!is_lock_conflict(&kind, other_process), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn every_kind_at_the_layout_contexts() {
+        let [recognised, unrecognised, reserved] = layout_sites();
+        assert_every_kind(
+            &rows("Io", ("Io", ErrorCode::IoError)),
+            &[recognised, unrecognised],
+        );
+        assert_every_kind(&rows("Io", ("Corrupt", ErrorCode::Corruption)), &[reserved]);
+    }
+
+    #[test]
+    fn a_listing_failure_has_fixed_text_for_either_shape_and_never_reads_as_corruption() {
+        let [recognised, unrecognised, _] = layout_sites();
+        for message in [
+            "Corruption: CURRENT file does not end with newline",
+            "Corruption: IO error: No space left on device",
+            "IO error: While opening: /db/CURRENT: denied",
+        ] {
+            let kind = if message.starts_with("Corruption") {
+                ErrorKind::Corruption
+            } else {
+                ErrorKind::IOError
+            };
+            let fixed = classify(&kind, message, recognised);
+            assert!(
+                matches!(&fixed, StorageError::Io(text) if text == "cannot read the store layout"),
+                "{message}: {fixed:?}"
+            );
+            let neutral = classify(&kind, message, unrecognised);
+            assert!(
+                matches!(&neutral, StorageError::Io(text)
+                    if text == "not a Grax column-family store: /db"),
+                "{message}: {neutral:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_space_at_a_listing_is_reported_for_either_shape() {
+        for site in layout_sites() {
+            assert_eq!(
+                outcome(
+                    ErrorKind::IOError,
+                    "IO error: No space left on device: /db/MANIFEST",
+                    site
+                ),
+                ("NoSpace", ErrorCode::IoError),
+                "{site:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn corruption_in_the_reserved_family_is_corrupt_with_fixed_text() {
+        let error = classify(
+            &ErrorKind::Corruption,
+            "Corruption: x",
+            Site::ReservedFamilies,
+        );
+        assert!(
+            matches!(&error, StorageError::Corrupt(text)
+                if text == "engine-reported corruption in the reserved layout"),
+            "{error:?}"
+        );
     }
 }

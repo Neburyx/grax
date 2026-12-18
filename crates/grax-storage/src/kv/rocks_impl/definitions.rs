@@ -79,15 +79,14 @@ pub(super) fn family_inventory(listed: &[String]) -> Result<(), LayoutFinding> {
 }
 
 /// The finding for the answer to "is the `default` family empty": the family Grax never writes
-/// must hold no row, and a failure to ask is an unreadable layout. Generic over the error so the
-/// failing arm can be exercised without building an engine error.
-pub(super) fn default_family_finding<E>(emptiness: Result<bool, E>) -> Result<(), LayoutFinding> {
-    match emptiness {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(LayoutFinding::ReservedNotEmpty {
+/// must hold no row. A failure to ask is classified by the caller and never reaches here.
+pub(super) fn default_family_finding(empty: bool) -> Result<(), LayoutFinding> {
+    if empty {
+        Ok(())
+    } else {
+        Err(LayoutFinding::ReservedNotEmpty {
             family: DEFAULT_COLUMN_FAMILY_NAME,
-        }),
-        Err(_) => Err(LayoutFinding::Unreadable),
+        })
     }
 }
 
@@ -509,14 +508,10 @@ mod tests {
 
     #[test]
     fn default_family_finding_maps_rows_and_failures() {
-        assert_eq!(default_family_finding::<()>(Ok(true)), Ok(()));
+        assert_eq!(default_family_finding(true), Ok(()));
         assert_eq!(
-            default_family_finding::<()>(Ok(false)),
+            default_family_finding(false),
             Err(LayoutFinding::ReservedNotEmpty { family: "default" })
-        );
-        assert_eq!(
-            default_family_finding(Err(())),
-            Err(LayoutFinding::Unreadable)
         );
     }
 

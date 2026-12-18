@@ -110,7 +110,9 @@ pub enum LayoutFinding {
         /// The layout's name for that part.
         family: &'static str,
     },
-    /// The layout could not be listed or read.
+    /// The layout could not be listed or read. The RocksDB adapter no longer produces this; it
+    /// classifies the underlying engine failure instead (an I/O error, or corruption or no-space
+    /// where reserved-family inspection reports them), and the variant remains for other adapters.
     Unreadable,
     /// A part the layout reserves, and requires to stay empty, holds data.
     ReservedNotEmpty {

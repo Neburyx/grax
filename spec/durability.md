@@ -44,6 +44,11 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   engine's text) instead of being skipped. A process killed while a record was half-written can
   therefore leave a database that refuses to open. There is **no repair or lenient-open path** today:
   the refusal is the whole behaviour. Nothing is claimed about damage the engine cannot detect.
+  **Limit of the layout check:** when the engine reports corruption while the manifest is listed
+  (a junk `CURRENT` file, or a damaged `CURRENT` or `MANIFEST` of an established store), the open is
+  refused as `StorageError::Io` with fixed text, never `Corrupt`, because the engine returns the same
+  corruption status for both and the two cannot be told apart. The one exception is a verified
+  no-space status, which is still reported as `NoSpace`.
 - **What the tests cover today.** Four kinds of change are covered: a graph write (nodes and an
   edge), the same write with an online property index, a schema registration (new names and an index
   registration), and a bulk delete of indexed nodes. For each, a whole-store comparison of every row of

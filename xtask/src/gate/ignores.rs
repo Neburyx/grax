@@ -89,9 +89,8 @@ const COPY_CONTRACT: [&str; 15] = [
     "grax-storage::phase_r_slice7b_lifecycle selected_copy_succeeds_after_live_endpoints_close",
 ];
 
-/// Tests whose RocksDB behaviour is a known defect against the recorded reference.
-const OPEN_DIFFERENCES: [&str; 1] =
-    ["grax-testkit::reference_errors open_garbage_target_matches_reference"];
+/// Tests whose RocksDB behaviour is a known defect against the recorded reference. None remains.
+const OPEN_DIFFERENCES: [&str; 0] = [];
 
 /// `nextest list` arguments for the ignored tests of a leg: the leg's own listing selection with only
 /// the ignored tests shown.

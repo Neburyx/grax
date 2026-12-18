@@ -62,6 +62,30 @@ pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)
     }
 }
 
+/// Flushes the `Nodes` family of a closed store and flips a byte in each of its table files, so a
+/// later read of a damaged block is a real engine failure. The store must not be open elsewhere.
+#[cfg(test)]
+pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
+    let native = definitions::open_native(store).unwrap();
+    let handle = native.cf_handle(column_family_name(CfId::Nodes)).unwrap();
+    native.flush_cf(&handle).unwrap();
+    let files: Vec<_> = native
+        .live_files()
+        .unwrap()
+        .into_iter()
+        .filter(|file| file.column_family_name == column_family_name(CfId::Nodes))
+        .map(|file| store.join(file.name.trim_start_matches('/')))
+        .collect();
+    drop(handle);
+    drop(native);
+    assert!(!files.is_empty(), "the flush wrote no table file");
+    for path in files {
+        let mut contents = std::fs::read(&path).unwrap();
+        contents[50] ^= 0xFF;
+        std::fs::write(&path, contents).unwrap();
+    }
+}
+
 #[cfg(test)]
 impl RocksDatabaseOwner {
     pub(crate) fn lease_observation_for_test(&self) -> crate::kv::owner::LeaseObservation {

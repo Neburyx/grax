@@ -13,6 +13,7 @@ use super::{
     MemoryOwner, Reservation, SnapshotLease, WriteLimits,
 };
 use crate::kv::{
+    batch::MutationBatch,
     owner::LeaseObservation,
     point::{PointRead, ValueGuard},
     traversal::{
@@ -1664,6 +1665,368 @@ fn a_panic_while_cursors_are_held_releases_them_on_unwind() {
     intended(panicked.unwrap_err(), "a worker panicked");
     observed(db, 1, &governor, CURSOR_CHARGE, opened);
     drop(sibling);
+    observed(db, 0, &governor, 0, opened);
+    owned.close().unwrap();
+}
+
+/// A valid encoded node record carrying `labels`.
+fn node_value(labels: &[u32]) -> Vec<u8> {
+    crate::record::encode(&crate::record::NodeRecord {
+        labels: labels.iter().map(|label| LabelId(*label)).collect(),
+        props: Default::default(),
+    })
+    .unwrap()
+}
+
+/// A larger store for commits made after a cursor exists: a hub (node 2000) with five out and five
+/// in edges, label 2000 with five nodes, five property entries and five node rows beside the two
+/// real nodes. Ids step by ten so a later commit can insert inside every range.
+fn witness_rows() -> Vec<Row> {
+    let mut rows = Vec::new();
+    for id in [10u64, 20, 30, 40, 50] {
+        rows.push((
+            CfId::OutAdj,
+            tables::k_out(2000, 1, id).to_vec(),
+            counter(5000 + id),
+        ));
+        rows.push((
+            CfId::InAdj,
+            tables::k_out(2000, 1, id).to_vec(),
+            counter(6000 + id),
+        ));
+        rows.push((
+            CfId::LabelIndex,
+            tables::k_label(2000, id).to_vec(),
+            Vec::new(),
+        ));
+        rows.push((CfId::Nodes, id.to_be_bytes().to_vec(), node_value(&[])));
+        rows.push((
+            CfId::PropIndex,
+            tables::k_prop_index(1, 1, &order_key(Value::Int(id as i64)), id),
+            Vec::new(),
+        ));
+    }
+    rows
+}
+
+/// Commits `puts` and `deletes` through the write boundary's mutation batch.
+fn commit_rows(db: &Database, puts: &[Row], deletes: &[(CfId, Vec<u8>)]) {
+    fn key(family: CfId, bytes: &[u8]) -> LogicalValue<'_> {
+        match family {
+            CfId::Nodes => LogicalValue::U64(u64::from_be_bytes(bytes.try_into().unwrap())),
+            _ => LogicalValue::Bytes(bytes),
+        }
+    }
+    fn value(family: CfId, bytes: &[u8]) -> LogicalValue<'_> {
+        match family {
+            CfId::OutAdj | CfId::InAdj => {
+                LogicalValue::U64(u64::from_be_bytes(bytes.try_into().unwrap()))
+            }
+            CfId::LabelIndex | CfId::PropIndex => LogicalValue::Unit,
+            _ => LogicalValue::Bytes(bytes),
+        }
+    }
+    let write = db.begin_write().unwrap();
+    {
+        let mut batch = write.session().mutation_batch().unwrap();
+        for (family, k, v) in puts {
+            batch
+                .blind_put(*family, key(*family, k), value(*family, v))
+                .unwrap();
+        }
+        for (family, k) in deletes {
+            batch.blind_delete(*family, key(*family, k)).unwrap();
+        }
+    }
+    write.commit().unwrap();
+}
+
+/// A cursor derived before a commit yields exactly the ordered result it was derived over, read
+/// from the start or after a partial advance, while a product opened after the commit sees the
+/// change; no lease is opened by deriving or consuming the held cursor.
+macro_rules! commit_leaves_the_cursor_pinned {
+    ($tag:expr, $read_first:expr, $puts:expr, $deletes:expr, $old:expr, $new:expr,
+     |$p:ident| $open:expr) => {{
+        let owned = planted_db($tag, &witness_rows());
+        let db = owned.handle();
+        let $p = db.snapshot_read().unwrap();
+        let opened = opened_so_far(db);
+        let mut held = $open.unwrap();
+        let pinned = $open.unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        drop($p);
+        assert_eq!(pinned, $old);
+        let mut seen = Vec::new();
+        let read_first: usize = $read_first;
+        for _ in 0..read_first {
+            seen.push(held.next().unwrap().unwrap());
+        }
+        commit_rows(db, $puts, $deletes);
+        for entry in held.by_ref() {
+            seen.push(entry.unwrap());
+        }
+        assert_eq!(seen, $old, "{} after {read_first}", $tag);
+        assert_eq!(opened_so_far(db), opened);
+        let $p = db.snapshot_read().unwrap();
+        let fresh = $open.unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(fresh, $new, "{} fresh", $tag);
+        assert_eq!(
+            opened_so_far(db),
+            opened + 1,
+            "the fresh product opens one lease"
+        );
+        drop($p);
+        drop(held);
+        nothing_held(db);
+        owned.close().unwrap();
+    }};
+}
+
+#[test]
+fn a_commit_after_construction_cannot_change_any_cursors_range() {
+    for read_first in [0usize, 2] {
+        commit_leaves_the_cursor_pinned!(
+            "pinned-out",
+            read_first,
+            &[
+                (
+                    CfId::OutAdj,
+                    tables::k_out(2000, 1, 25).to_vec(),
+                    counter(7025)
+                ),
+                (
+                    CfId::OutAdj,
+                    tables::k_out(2000, 1, 40).to_vec(),
+                    counter(7040)
+                ),
+            ],
+            &[(CfId::OutAdj, tables::k_out(2000, 1, 50).to_vec())],
+            [
+                (10, 5010, 1),
+                (20, 5020, 1),
+                (30, 5030, 1),
+                (40, 5040, 1),
+                (50, 5050, 1)
+            ],
+            [
+                (10, 5010, 1),
+                (20, 5020, 1),
+                (25, 7025, 1),
+                (30, 5030, 1),
+                (40, 7040, 1)
+            ],
+            |p| p.out_cursor(2000, None, None)
+        );
+        commit_leaves_the_cursor_pinned!(
+            "pinned-in",
+            read_first,
+            &[
+                (
+                    CfId::InAdj,
+                    tables::k_out(2000, 1, 25).to_vec(),
+                    counter(7025)
+                ),
+                (
+                    CfId::InAdj,
+                    tables::k_out(2000, 1, 60).to_vec(),
+                    counter(7060)
+                ),
+            ],
+            &[
+                (CfId::InAdj, tables::k_out(2000, 1, 30).to_vec()),
+                (CfId::InAdj, tables::k_out(2000, 1, 50).to_vec()),
+            ],
+            [
+                (10, 6010, 1),
+                (20, 6020, 1),
+                (30, 6030, 1),
+                (40, 6040, 1),
+                (50, 6050, 1)
+            ],
+            [
+                (10, 6010, 1),
+                (20, 6020, 1),
+                (25, 7025, 1),
+                (40, 6040, 1),
+                (60, 7060, 1)
+            ],
+            |p| p.in_cursor(2000, None, None)
+        );
+        commit_leaves_the_cursor_pinned!(
+            "pinned-label",
+            read_first,
+            &[(
+                CfId::LabelIndex,
+                tables::k_label(2000, 25).to_vec(),
+                Vec::new()
+            )],
+            &[(CfId::LabelIndex, tables::k_label(2000, 50).to_vec())],
+            [10, 20, 30, 40, 50],
+            [10, 20, 25, 30, 40],
+            |p| p.label_cursor(2000, None)
+        );
+        commit_leaves_the_cursor_pinned!(
+            "pinned-nodes",
+            read_first,
+            &[
+                (CfId::Nodes, 25u64.to_be_bytes().to_vec(), node_value(&[1])),
+                (CfId::Nodes, 40u64.to_be_bytes().to_vec(), node_value(&[1])),
+            ],
+            &[(CfId::Nodes, 50u64.to_be_bytes().to_vec())],
+            [0, 1, 10, 20, 30, 40, 50],
+            [0, 1, 10, 20, 25, 30, 40],
+            |p| p.all_nodes_cursor(None)
+        );
+        commit_leaves_the_cursor_pinned!(
+            "pinned-prop-index",
+            read_first,
+            &[(
+                CfId::PropIndex,
+                tables::k_prop_index(1, 1, &order_key(Value::Int(25)), 25),
+                Vec::new()
+            )],
+            &[(
+                CfId::PropIndex,
+                tables::k_prop_index(1, 1, &order_key(Value::Int(50)), 50)
+            )],
+            [10, 20, 30, 40, 50],
+            [10, 20, 25, 30, 40],
+            |p| p.prop_index_cursor(Bound::Unbounded, Bound::Unbounded, None)
+        );
+    }
+}
+
+/// The first decode error is returned once and finishes the cursor with the parent already dropped:
+/// everything is released while the cursor is held, the valid rows planted after the bad one stay
+/// unread, and later polls and the drop change nothing. A sibling keeps exactly one lease and its
+/// own charge until it finishes.
+macro_rules! first_error_finishes_the_cursor {
+    ($bad:expr, |$p:ident, $g:ident| $open:expr, |$q:ident, $h:ident| $sibling:expr) => {{
+        let mut rows = lifecycle_rows();
+        rows.push($bad);
+        let owned = planted_db("first-error", &rows);
+        let db = owned.handle();
+        let governor = MemoryGovernor::new(1 << 20);
+
+        let $p = db.snapshot_read().unwrap();
+        let $g = Some(&governor);
+        let opened = opened_so_far(db);
+        let mut cursor = $open.unwrap();
+        drop($p);
+        observed(db, 1, &governor, CURSOR_CHARGE, opened);
+        let first = cursor.next();
+        assert!(
+            matches!(first, Some(Err(StorageError::Codec(_)))),
+            "{first:?}"
+        );
+        observed(db, 0, &governor, 0, opened);
+        for _ in 0..3 {
+            assert!(cursor.next().is_none());
+        }
+        observed(db, 0, &governor, 0, opened);
+        drop(cursor);
+        observed(db, 0, &governor, 0, opened);
+
+        let $q = db.snapshot_read().unwrap();
+        let $h = Some(&governor);
+        let opened = opened_so_far(db);
+        let mut cursor = {
+            let $p = &$q;
+            let $g = $h;
+            $open.unwrap()
+        };
+        let mut sibling = $sibling.unwrap();
+        drop($q);
+        observed(db, 1, &governor, 2 * CURSOR_CHARGE, opened);
+        let first = cursor.next();
+        assert!(
+            matches!(first, Some(Err(StorageError::Codec(_)))),
+            "{first:?}"
+        );
+        observed(db, 1, &governor, CURSOR_CHARGE, opened);
+        for _ in 0..3 {
+            assert!(cursor.next().is_none());
+        }
+        observed(db, 1, &governor, CURSOR_CHARGE, opened);
+        drop(cursor);
+        observed(db, 1, &governor, CURSOR_CHARGE, opened);
+        for _ in 0..3 {
+            assert!(matches!(sibling.next(), Some(Ok(_))));
+        }
+        observed(db, 1, &governor, CURSOR_CHARGE, opened);
+        assert!(sibling.next().is_none());
+        observed(db, 0, &governor, 0, opened);
+        drop(sibling);
+        observed(db, 0, &governor, 0, opened);
+        owned.close().unwrap();
+    }};
+}
+
+#[test]
+fn the_first_decode_error_finishes_every_public_cursor_while_it_is_held() {
+    first_error_finishes_the_cursor!(
+        (
+            CfId::OutAdj,
+            tables::k_out(1000, 1, 0)[..19].to_vec(),
+            counter(7)
+        ),
+        |p, g| p.out_cursor(1000, None, g),
+        |q, h| q.label_cursor(999, h)
+    );
+    first_error_finishes_the_cursor!(
+        (CfId::InAdj, tables::k_out(1000, 1, 0).to_vec(), vec![0; 7]),
+        |p, g| p.in_cursor(1000, None, g),
+        |q, h| q.label_cursor(999, h)
+    );
+    first_error_finishes_the_cursor!(
+        (
+            CfId::LabelIndex,
+            with_key_len(&tables::k_label(999, 0), 13),
+            Vec::new()
+        ),
+        |p, g| p.label_cursor(999, g),
+        |q, h| q.out_cursor(1000, None, h)
+    );
+    first_error_finishes_the_cursor!(
+        (CfId::Nodes, vec![0u8; 7], vec![0xAB; 8]),
+        |p, g| p.all_nodes_cursor(g),
+        |q, h| q.out_cursor(1000, None, h)
+    );
+    first_error_finishes_the_cursor!(
+        (CfId::PropIndex, vec![0u8; 10], Vec::new()),
+        |p, g| p.prop_index_cursor(Bound::Unbounded, Bound::Unbounded, g),
+        |q, h| q.out_cursor(1000, None, h)
+    );
+}
+
+#[test]
+fn a_damaged_table_finishes_a_public_cursor_at_its_first_engine_error() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("damaged-table").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        drop(Database::create_with_limits(path, WriteLimits::default())?);
+        let rows: Vec<Row> = (1..=300u64)
+            .map(|id| (CfId::Nodes, id.to_be_bytes().to_vec(), vec![0xAB; 100]))
+            .collect();
+        crate::kv::plant_rows_for_test(path, &rows);
+        crate::kv::damage_nodes_tables_for_test(path);
+        Database::open_with_limits(path, WriteLimits::default())
+    })
+    .unwrap();
+    let db = owned.handle();
+    let governor = MemoryGovernor::new(1 << 20);
+    let parent = db.snapshot_read().unwrap();
+    let opened = opened_so_far(db);
+    let mut cursor = parent.all_nodes_cursor(Some(&governor)).unwrap();
+    drop(parent);
+    observed(db, 1, &governor, CURSOR_CHARGE, opened);
+    let first = cursor.next();
+    assert!(matches!(first, Some(Err(StorageError::Io(_)))), "{first:?}");
+    observed(db, 0, &governor, 0, opened);
+    for _ in 0..3 {
+        assert!(cursor.next().is_none());
+    }
+    observed(db, 0, &governor, 0, opened);
+    drop(cursor);
     observed(db, 0, &governor, 0, opened);
     owned.close().unwrap();
 }

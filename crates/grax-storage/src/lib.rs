@@ -1487,8 +1487,8 @@ impl Iterator for LocalNodeCursor<'_> {
 }
 
 /// The owned traversal and governor charge behind one public snapshot cursor. Both are given up
-/// when the cursor is exhausted, the traversal first, so a finished cursor that is still held pins
-/// nothing and holds no charge.
+/// when the cursor is exhausted or returns its first error, the traversal first, so a finished
+/// cursor that is still held pins nothing and holds no charge.
 struct OwnedCursorCore {
     cursor: Option<Box<SelectedOwnedTraversal>>,
     charge: Option<Reservation>,
@@ -1512,7 +1512,7 @@ impl OwnedCursorCore {
             .next_entry()
             .transpose()
             .map(|result| result.and_then(decode));
-        if item.is_none() {
+        if !matches!(item, Some(Ok(_))) {
             self.cursor = None;
             self.charge = None;
         }
@@ -1531,10 +1531,11 @@ impl OwnedCursorCore {
 /// drops. The one registry slot therefore remains occupied while that traversal is unfinished, even
 /// after its source product drops. When the cursor is exhausted, polling it again returns `None` and
 /// it has already given up its traversal and any governor reservation, so a finished cursor that is
-/// still held pins nothing. An early drop releases the same things. After an engine error the
-/// traversal has released its range and pin share, while the cursor keeps any governor reservation
-/// until it is exhausted or dropped. `std::mem::forget` on a cursor while its underlying traversal is unfinished leaks the traversal
-/// and the reservation together and leaves the slot occupied forever (fail **closed**).
+/// still held pins nothing. The first error, an engine failure or an entry that fails to decode, is
+/// returned once and finishes the cursor the same way: nothing further is yielded and the same things
+/// are released. An early drop releases them too. `std::mem::forget` on a cursor while its
+/// underlying traversal is unfinished leaks the traversal and the reservation together and leaves
+/// the slot occupied forever (fail **closed**).
 pub struct AdjCursor {
     inner: OwnedCursorCore,
 }

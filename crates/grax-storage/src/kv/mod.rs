@@ -19,7 +19,7 @@ pub(crate) mod traversal;
 pub(crate) mod write;
 
 #[cfg(test)]
-pub(crate) use rocks_impl::plant_rows_for_test;
+pub(crate) use rocks_impl::{damage_nodes_tables_for_test, plant_rows_for_test};
 pub(crate) type SelectedLocalRead<'txn> = rocks_impl::RocksLocalRead<'txn>;
 pub(crate) type SelectedLocalTraversal<'txn> = rocks_impl::RocksBorrowingTraversal<'txn>;
 pub(crate) type SelectedOwnedTraversal =

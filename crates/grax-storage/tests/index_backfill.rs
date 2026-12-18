@@ -36,6 +36,7 @@ fn backfill_of_preexisting_nodes_reaches_online_across_multiple_segments() {
     );
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
     let db = owned.handle();
+    let baseline = db.refused_writes_for_test();
     let label = LabelId(1);
     let prop = PropKeyId(1);
 
@@ -97,6 +98,11 @@ fn backfill_of_preexisting_nodes_reaches_online_across_multiple_segments() {
     // Calling again once Online is a no-op (nothing left for a Create segment to do).
     let outcome = db.run_index_job_segment(job_id, 7).unwrap();
     assert_eq!(outcome, SegmentOutcome::NoOp);
+    assert_eq!(
+        db.refused_writes_for_test(),
+        baseline,
+        "no write was refused during the backfill"
+    );
 
     drop(view);
     owned.close().unwrap();
@@ -275,6 +281,7 @@ fn drop_cleanup_removes_all_entries_and_the_catalog_row_and_reaches_removed() {
     );
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
     let db = owned.handle();
+    let baseline = db.refused_writes_for_test();
     let label = LabelId(1);
     let prop = PropKeyId(1);
 
@@ -333,6 +340,11 @@ fn drop_cleanup_removes_all_entries_and_the_catalog_row_and_reaches_removed() {
     // Calling again once Removed is a no-op (the catalog row is gone).
     let outcome = db.run_index_job_segment(drop_job, 6).unwrap();
     assert_eq!(outcome, SegmentOutcome::NoOp);
+    assert_eq!(
+        db.refused_writes_for_test(),
+        baseline,
+        "no write was refused during the drop cleanup"
+    );
 
     drop(view);
     owned.close().unwrap();

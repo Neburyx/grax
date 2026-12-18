@@ -181,6 +181,7 @@ fn scheduler_wake_makes_pickup_much_faster_than_the_poll_interval() {
 fn scheduler_autonomously_reclaims_bare_failed_generations() {
     let owned = owned_db("reclaim-failed");
     let db = owned.handle();
+    let baseline = db.refused_writes_for_test();
     let label = LabelId(1);
     let prop = PropKeyId(1);
 
@@ -253,6 +254,11 @@ fn scheduler_autonomously_reclaims_bare_failed_generations() {
     drop(view);
 
     scheduler.close();
+    assert_eq!(
+        db.refused_writes_for_test(),
+        baseline,
+        "no write was refused while the scheduler reclaimed a generation"
+    );
 
     // After the failed generation is fully reclaimed, the (label, prop) must remain usable: a fresh
     // CREATE INDEX must register a brand-new generation, not error on a dangling `index_by_definition`
@@ -331,6 +337,7 @@ fn scheduler_prunes_terminal_job_history_automatically() {
     })
     .unwrap();
     let db = owned.handle();
+    let baseline = db.refused_writes_for_test();
     let scheduler = IndexScheduler::spawn_with_config(db.clone(), fast_config()).unwrap();
 
     // The oldest job of the run: its create job is cancelled by its own drop_index call below, and
@@ -358,6 +365,11 @@ fn scheduler_prunes_terminal_job_history_automatically() {
     );
 
     scheduler.close();
+    assert_eq!(
+        db.refused_writes_for_test(),
+        baseline,
+        "no write was refused while the scheduler pruned job history"
+    );
     owned.close().unwrap();
 }
 

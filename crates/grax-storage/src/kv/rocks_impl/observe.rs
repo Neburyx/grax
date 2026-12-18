@@ -6,6 +6,12 @@ use super::{definitions::column_family_name, io, RocksDatabaseOwner};
 use crate::{db::StoreRows, kv::family::CfId, StorageError};
 
 impl RocksDatabaseOwner {
+    /// Writes refused so far because a cursor or read was live on the session that made them.
+    pub(crate) fn refused_writes_for_test(&self) -> u64 {
+        self.refused_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Every row of the 24 families, read at one snapshot, in `CfId::ALL` order. The `default`
     /// family, which Grax never writes, is not read.
     pub(crate) fn store_rows_for_test(&self) -> Result<StoreRows, StorageError> {

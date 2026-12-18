@@ -619,6 +619,14 @@ impl Database {
         self.core.owner.store_rows_for_test()
     }
 
+    /// **Test seam** (live-read refusal proofs): how many writes this database has refused because a
+    /// cursor or read callback was still live on the write session that attempted them.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn refused_writes_for_test(&self) -> u64 {
+        self.core.owner.refused_writes_for_test()
+    }
+
     /// **Test seam** (index DDL cardinality proofs): every durable row of the `index_by_definition`
     /// and `index_jobs` families from one fresh snapshot, unfiltered. A typed read (`due_index_jobs`,
     /// `index_job`, `index_definition`) cannot show an extra row it never looks up, such as a terminal

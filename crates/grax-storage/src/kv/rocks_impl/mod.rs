@@ -56,6 +56,9 @@ pub(crate) struct RocksDatabaseOwner {
     /// Shared so that a snapshot lease and its cursors keep the engine open after the owner is gone.
     inner: Arc<NativeDb>,
     leases: Arc<LeaseRegistry>,
+    /// Writes refused because a cursor or read was live on the session, over every session.
+    #[cfg(any(test, feature = "fault-injection"))]
+    refused_writes: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(any(test, feature = "fault-injection"))]
     faults: Option<crate::kv::fault::FaultPlan>,
 }
@@ -135,8 +138,20 @@ impl RocksDatabaseOwner {
             inner: Arc::new(inner),
             leases: Arc::default(),
             #[cfg(any(test, feature = "fault-injection"))]
+            refused_writes: Arc::default(),
+            #[cfg(any(test, feature = "fault-injection"))]
             faults: None,
         }
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn live_reads(&self) -> traversal::LiveReads {
+        traversal::LiveReads::counting(Arc::clone(&self.refused_writes))
+    }
+
+    #[cfg(not(any(test, feature = "fault-injection")))]
+    fn live_reads(&self) -> traversal::LiveReads {
+        traversal::LiveReads::default()
     }
 
     fn family_handle(&self, family: CfId) -> Result<Arc<BoundColumnFamily<'_>>, StorageError> {

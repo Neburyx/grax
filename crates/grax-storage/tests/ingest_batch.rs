@@ -77,8 +77,20 @@ fn ingest_matches_unbatched_creation_exactly() {
     let db_loop = loop_owned.handle();
     let db_ingest = ingest_owned.handle();
 
+    let baseline_loop = db_loop.refused_writes_for_test();
+    let baseline = db_ingest.refused_writes_for_test();
     let (nodes_loop, edges_loop) = build_via_loop(db_loop, N);
     let (nodes_ingest, edges_ingest) = build_via_ingest(db_ingest, N);
+    assert_eq!(
+        db_loop.refused_writes_for_test(),
+        baseline_loop,
+        "no write was refused during the unbatched build"
+    );
+    assert_eq!(
+        db_ingest.refused_writes_for_test(),
+        baseline,
+        "no write was refused during the ingest"
+    );
 
     assert_eq!(nodes_loop.len(), nodes_ingest.len());
     assert_eq!(edges_loop.len(), edges_ingest.len());
@@ -490,6 +502,7 @@ fn ingest_same_value_entries_share_one_pending_distinct_value() {
     .unwrap();
     w.commit().unwrap();
 
+    let baseline = db.refused_writes_for_test();
     let w = db.begin_write().unwrap();
     w.ingest(|batch| {
         for _ in 0..2 {
@@ -501,6 +514,11 @@ fn ingest_same_value_entries_share_one_pending_distinct_value() {
     })
     .unwrap();
     w.commit().unwrap();
+    assert_eq!(
+        db.refused_writes_for_test(),
+        baseline,
+        "index maintenance during the ingest was not refused"
+    );
 
     let view = db.snapshot_read().unwrap();
     assert_eq!(

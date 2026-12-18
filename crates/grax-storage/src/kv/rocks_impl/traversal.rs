@@ -1,6 +1,11 @@
 //! The transaction-local borrowing cursor shared by the mutation batch and the local read, and the
 //! family sets each of them may traverse.
 
+#[cfg(any(test, feature = "fault-injection"))]
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::{cell::Cell, marker::PhantomData, ops::Bound, rc::Rc};
 
 use rocksdb::{AsColumnFamilyRef, DBAccess, DBRawIteratorWithThreadMode};
@@ -75,19 +80,35 @@ fn encode_bound(family: CfId, bound: TraversalBound<'_>) -> Result<Bound<Vec<u8>
 /// buffer, and the engine does not allow that buffer to change while they can be observed, so
 /// every write path first checks that this is zero. The session is `!Sync`, so a `Cell` suffices.
 #[derive(Default)]
-pub(super) struct LiveReads(Cell<usize>);
+pub(super) struct LiveReads {
+    count: Cell<usize>,
+    /// Refusals on this session, shared with its owner so a test can read them after the session
+    /// is gone.
+    #[cfg(any(test, feature = "fault-injection"))]
+    refused: Arc<AtomicU64>,
+}
 
 impl LiveReads {
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) fn counting(refused: Arc<AtomicU64>) -> Self {
+        Self {
+            count: Cell::default(),
+            refused,
+        }
+    }
+
     pub(super) fn enter(&self) -> LiveRead<'_> {
-        self.0.set(self.0.get() + 1);
+        self.count.set(self.count.get() + 1);
         LiveRead(self)
     }
 
     /// The refusal is an I/O error, the class callers saw before this engine.
     pub(super) fn refuse_write(&self) -> Result<(), StorageError> {
-        if self.0.get() == 0 {
+        if self.count.get() == 0 {
             Ok(())
         } else {
+            #[cfg(any(test, feature = "fault-injection"))]
+            self.refused.fetch_add(1, Ordering::Relaxed);
             Err(StorageError::Io(
                 "write refused: a cursor or read is still live on this write session".to_owned(),
             ))
@@ -96,7 +117,7 @@ impl LiveReads {
 
     #[cfg(test)]
     pub(super) fn count(&self) -> usize {
-        self.0.get()
+        self.count.get()
     }
 }
 
@@ -105,7 +126,7 @@ pub(super) struct LiveRead<'a>(&'a LiveReads);
 
 impl Drop for LiveRead<'_> {
     fn drop(&mut self) {
-        self.0 .0.set(self.0 .0.get() - 1);
+        self.0.count.set(self.0.count.get() - 1);
     }
 }
 

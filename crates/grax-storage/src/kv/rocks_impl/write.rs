@@ -30,7 +30,7 @@ impl<'db> RocksWriteSession<'db> {
         Self {
             owner,
             txn: owner.native_txn(),
-            live: LiveReads::default(),
+            live: owner.live_reads(),
         }
     }
 }

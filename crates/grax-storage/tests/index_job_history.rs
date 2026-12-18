@@ -34,6 +34,7 @@ fn prune_removes_oldest_terminal_jobs_past_the_cap() {
     })
     .unwrap();
     let db = owned.handle();
+    let baseline = db.refused_writes_for_test();
 
     let mut all_jobs = Vec::new();
     for i in 0..5u32 {
@@ -62,6 +63,11 @@ fn prune_removes_oldest_terminal_jobs_past_the_cap() {
 
     // Stable: calling again once at the cap removes nothing more.
     assert_eq!(db.prune_index_job_history().unwrap(), 0);
+    assert_eq!(
+        db.refused_writes_for_test(),
+        baseline,
+        "no write was refused while history was pruned"
+    );
 
     drop(view);
     owned.close().unwrap();

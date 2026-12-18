@@ -6,6 +6,8 @@
 mod auto_traits;
 mod batch;
 mod definitions;
+#[cfg(test)]
+mod discarded_writes;
 mod fault;
 #[cfg(test)]
 mod fixtures;

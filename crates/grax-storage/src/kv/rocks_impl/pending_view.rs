@@ -35,11 +35,11 @@ use super::{
     write::RocksWriteSession,
 };
 
-type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+pub(super) type Entries = Vec<(Vec<u8>, Vec<u8>)>;
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 /// Sorted positions that are stored before the transaction starts; the rest are pending only.
-const STORED: [usize; 4] = [1, 2, 3, 6];
+pub(super) const STORED: [usize; 4] = [1, 2, 3, 6];
 
 const WORDS: [&str; 8] = ["a", "ab", "b", "ba", "c", "ca", "d", "e"];
 const SMALL: [u32; 8] = [1, 255, 256, 65_535, 65_536, 1 << 24, u32::MAX - 1, u32::MAX];
@@ -70,11 +70,11 @@ fn bytes(key: &[u8]) -> Owned {
 }
 
 /// How many key sets `family` is run with: PropIndex repeats its roles across the index-id carry.
-fn sets(family: CfId) -> usize {
+pub(super) fn sets(family: CfId) -> usize {
     1 + usize::from(family == CfId::PropIndex)
 }
 
-fn keys(family: CfId, set: usize) -> Vec<Owned> {
+pub(super) fn keys(family: CfId, set: usize) -> Vec<Owned> {
     let prop = |index, generation, value: Value, node| {
         let order = order_key::encode(&value).unwrap();
         bytes(&tables::k_prop_index(index, generation, &order, node))
@@ -191,7 +191,7 @@ fn keys(family: CfId, set: usize) -> Vec<Owned> {
     keys
 }
 
-fn value(family: CfId, tag: u8) -> Owned {
+pub(super) fn value(family: CfId, tag: u8) -> Owned {
     let n = u32::from(tag) + 1;
     match family.descriptor().value {
         Codec::U32 => Owned::U32(n * 1000),
@@ -205,7 +205,7 @@ fn value(family: CfId, tag: u8) -> Owned {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Writer {
+pub(super) enum Writer {
     Session,
     Batch,
     CoreBatch,
@@ -215,7 +215,7 @@ fn is_core(family: CfId) -> bool {
     BATCH_FAMILIES.contains(&family) && !BATCH_EXTENDED.contains(&family)
 }
 
-fn writers(family: CfId) -> Vec<Writer> {
+pub(super) fn writers(family: CfId) -> Vec<Writer> {
     [
         (Writer::Session, SESSION_BLIND_PUT.contains(&family)),
         (Writer::Batch, BATCH_FAMILIES.contains(&family)),
@@ -227,12 +227,12 @@ fn writers(family: CfId) -> Vec<Writer> {
 }
 
 #[derive(Clone, Copy)]
-enum Op {
+pub(super) enum Op {
     Put(usize, u8),
     Delete(usize),
 }
 
-fn ops(family: CfId, writer: Writer) -> Vec<Op> {
+pub(super) fn ops(family: CfId, writer: Writer) -> Vec<Op> {
     let mut ops = vec![Op::Put(0, 2), Op::Put(4, 2), Op::Put(7, 2)];
     if family.descriptor().value != Codec::Unit {
         ops.push(Op::Put(2, 1));
@@ -247,7 +247,7 @@ fn ops(family: CfId, writer: Writer) -> Vec<Op> {
     ops
 }
 
-fn apply(
+pub(super) fn apply(
     session: &RocksWriteSession<'_>,
     writer: Writer,
     family: CfId,
@@ -275,7 +275,7 @@ fn apply(
     }
 }
 
-fn model(family: CfId, keys: &[Owned], ops: &[Op]) -> Model {
+pub(super) fn model(family: CfId, keys: &[Owned], ops: &[Op]) -> Model {
     let mut rows: Model = STORED
         .iter()
         .map(|&at| (keys[at].expected_bytes(), value(family, 0).expected_bytes()))
@@ -384,7 +384,7 @@ fn between(rows: &Model, raw: &[Vec<u8>], start: End, end: End) -> Entries {
         .collect()
 }
 
-fn collect(cursor: &mut impl BorrowingCursor) -> Entries {
+pub(super) fn collect(cursor: &mut impl BorrowingCursor) -> Entries {
     let mut rows = Vec::new();
     while let Some(entry) = cursor.next_entry().unwrap() {
         rows.push((entry.key().to_vec(), entry.value().to_vec()));
@@ -392,7 +392,7 @@ fn collect(cursor: &mut impl BorrowingCursor) -> Entries {
     rows
 }
 
-fn present(guard: Option<impl ValueGuard>) -> Option<Vec<u8>> {
+pub(super) fn present(guard: Option<impl ValueGuard>) -> Option<Vec<u8>> {
     guard.map(|guard| guard.as_bytes().to_vec())
 }
 

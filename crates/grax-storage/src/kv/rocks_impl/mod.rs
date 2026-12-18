@@ -9,6 +9,8 @@ mod fault;
 mod fixtures;
 mod lease;
 mod lifecycle;
+#[cfg(any(test, feature = "fault-injection"))]
+mod observe;
 #[cfg(test)]
 mod ordering;
 mod owner;

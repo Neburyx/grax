@@ -486,6 +486,10 @@ impl DatabaseInner {
     }
 }
 
+/// Each family's name and its rows in key order.
+#[cfg(any(test, feature = "fault-injection"))]
+pub type StoreRows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
+
 impl Database {
     /// Create a new database, generating and persisting a fresh lineage UUID. It refuses a target
     /// that already exists: it never replaces, truncates, re-keys or adopts one.
@@ -582,6 +586,15 @@ impl Database {
     pub fn verify_consistency_for_test(&self) -> Result<(), StorageError> {
         let snapshot = self.snapshot_read()?;
         consistency_in(snapshot.lease())
+    }
+
+    /// **Test seam** (whole-store row comparisons): every row of every family as bytes, read at one
+    /// snapshot, in family order. No engine type crosses; gated like the other test seams that need
+    /// the fault-injection feature.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn store_rows_for_test(&self) -> Result<StoreRows, StorageError> {
+        self.core.owner.store_rows_for_test()
     }
 
     /// **Test seam** (index DDL cardinality proofs): every durable row of the `index_by_definition`

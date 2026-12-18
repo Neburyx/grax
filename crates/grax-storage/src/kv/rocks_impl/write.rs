@@ -2,8 +2,6 @@
 //! neutral contract allows, a `commit_seq` increment inside that same transaction, and the views
 //! (mutation batch, local read) that borrow it.
 
-use rocksdb::ErrorKind;
-
 use crate::{
     kv::{
         codec::{Codec, CodecError, DecodedValue, LogicalValue},
@@ -20,6 +18,7 @@ use super::{
     definitions::NativeTxn,
     io,
     read::{read_guard, RocksLocalRead, RocksValueGuard},
+    status::{engine_status, Site},
     traversal::LiveReads,
     RocksDatabaseOwner,
 };
@@ -141,7 +140,9 @@ impl WriteSession for RocksWriteSession<'_> {
             .map_err(io)?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.owner.before_commit(&self.txn)?;
-        self.txn.commit().map_err(commit_error)?;
+        self.txn
+            .commit()
+            .map_err(|error| engine_status(&error, Site::Commit))?;
         Ok(next)
     }
 
@@ -190,19 +191,6 @@ fn decode_commit_seq(bytes: &[u8]) -> Result<u64, StorageError> {
             tables::M_COMMIT_SEQ
         ))),
         Err(other) => Err(codec_error(other)),
-    }
-}
-
-/// A commit the engine reports as a write conflict (`Busy`) or as lacking the history to check for
-/// one (`TryAgain`) was refused and not applied. Both map to `StorageError::Busy`, the nearest
-/// neutral class, although that variant is otherwise documented as write-lane admission. Nothing
-/// is claimed here about retrying. Any other failure is an I/O failure.
-fn commit_error(error: rocksdb::Error) -> StorageError {
-    match error.kind() {
-        ErrorKind::Busy | ErrorKind::TryAgain => StorageError::Busy {
-            reason: format!("write conflict at commit: {error}"),
-        },
-        _ => io(error),
     }
 }
 
@@ -614,10 +602,15 @@ mod tests {
             )
             .unwrap();
         raw_put(&owner.inner, CfId::Nodes, &1u64.to_be_bytes(), b"theirs");
-        assert!(matches!(
-            expect_err(session.commit()),
-            StorageError::Busy { .. }
-        ));
+        let error = expect_err(session.commit());
+        assert!(
+            matches!(&error, StorageError::Busy { reason }
+                if reason == "write conflict at commit"
+                    || reason == "write conflict at commit: not enough history to validate"),
+            "{error:?}"
+        );
+        assert_eq!(error.code(), grax_core::ErrorCode::Busy);
+        assert!(!error.to_string().contains("Resource busy"), "{error}");
     }
 
     #[test]

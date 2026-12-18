@@ -26,6 +26,7 @@ mod scratch;
 #[cfg(test)]
 mod seam_scans;
 mod snapshot;
+mod status;
 mod traversal;
 mod write;
 
@@ -48,6 +49,7 @@ pub(crate) use read::RocksLocalRead;
 #[cfg(test)]
 pub(crate) use read::RocksValueGuard;
 pub(crate) use snapshot::{RocksSnapshot, RocksTraversal};
+use status::{engine_status, Site};
 pub(crate) use traversal::RocksBorrowingTraversal;
 pub(crate) use write::RocksWriteSession;
 
@@ -229,7 +231,9 @@ impl InitializationSession for RocksInitializationSession<'_> {
     fn commit(self) -> Result<(), StorageError> {
         #[cfg(any(test, feature = "fault-injection"))]
         self.owner.before_commit(&self.txn)?;
-        self.txn.commit().map_err(io)
+        self.txn
+            .commit()
+            .map_err(|error| engine_status(&error, Site::InitCommit))
     }
 }
 

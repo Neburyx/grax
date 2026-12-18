@@ -525,7 +525,8 @@ fn adapter_sources() -> Vec<(&'static str, String)> {
         "traversal.rs",
         "lifecycle.rs",
         "fault.rs",
-        "observe.rs"
+        "observe.rs",
+        "status.rs"
     )
 }
 
@@ -715,7 +716,7 @@ const FORBIDDEN: [&str; 8] = [
 /// Every writing, opening and transaction-creating entry point of the pinned binding (rocksdb 0.25.0, database and
 /// transaction), named once so no spelling of a call evades it: a method, a qualified path, a
 /// function path, an explicit generic call, or the bare name.
-const NATIVE_CALLS: [&str; 36] = [
+const NATIVE_CALLS: [&str; 37] = [
     "put",
     "put_cf",
     "put_opt",
@@ -752,6 +753,7 @@ const NATIVE_CALLS: [&str; 36] = [
     "ingest_external_file",
     "transaction",
     "transaction_opt",
+    "commit",
 ];
 
 /// Each use of a native call name in `text` as `(name, the whitespace-free text before it)`: a
@@ -791,9 +793,28 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     for needle in FORBIDDEN {
         check! { findings, count(needle) == 0, "production code contains `{needle}`" }
     }
-    let (mut wrappers, mut opens) = (0, 0);
+    let (mut wrappers, mut opens, mut commits) = (0, 0, 0);
+    // The one place a bare local transaction is committed: a feature-gated helper that plants a row
+    // for tests, outside every commit boundary. Its body stays fully scanned; only its single
+    // `txn.commit()` is permitted, and the helper must hold exactly that one, so every other commit
+    // on any receiver, path, closure or alias is a finding.
+    let planting_helper = body(text("mod.rs"), "fn plant_malformed_node_key_for_test(")
+        .map(compact)
+        .unwrap_or_default();
+    check! { findings, planting_helper.matches("txn.commit()").count() == 1,
+    "the planting helper does not hold exactly one commit" }
+    let mut helper_commits = 0;
     for (file, source) in &prod {
         for (name, before) in native_calls(source) {
+            if name == "commit" {
+                let boundary =
+                    matches!(*file, "write.rs" | "mod.rs") && before.ends_with("self.txn.");
+                let helper = !boundary && *file == "mod.rs" && before.ends_with("txn.");
+                commits += usize::from(boundary);
+                helper_commits += usize::from(helper);
+                check! { findings, boundary || helper, "{file}: native `commit` outside the two commit boundaries" }
+                continue;
+            }
             let txn = matches!(name, "put_cf" | "delete_cf") && before.ends_with("txn.");
             let wrapper = *file == "batch.rs"
                 && matches!(name, "put" | "delete")
@@ -844,6 +865,27 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
             .is_some();
         check! { findings, in_order && commit.matches(step).count() == 1, "commit does not follow the tracked read order at `{step}`" }
     }
+    // A failed commit is reported once and never retried: each commit boundary holds exactly one
+    // native commit and no looping construct, and no other commit exists.
+    let initialization = text("mod.rs")
+        .find("impl InitializationSession for RocksInitializationSession")
+        .map_or("", |at| &text("mod.rs")[at..]);
+    for (name, source) in [
+        ("write session commit", body(session, "fn commit(self)")),
+        (
+            "initialization commit",
+            body(initialization, "fn commit(self)"),
+        ),
+    ] {
+        let source = source.unwrap_or_default();
+        check! { findings, compact(source).matches(".commit()").count() == 1,
+        "{name} does not hold exactly one native commit" }
+        check! { findings, !source
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| matches!(word, "loop" | "while" | "for")),
+        "{name} contains a looping construct" }
+    }
+    check! { findings, commits == 2 && helper_commits == 1, "the adapter holds a native commit beyond the two boundaries and the planting helper" }
     findings
 }
 
@@ -886,9 +928,81 @@ fn commit_path_guard_rejects_each_mutation() {
         ("write.rs", "tables::M_COMMIT_SEQ, true)", "tables::M_COMMIT_SEQ, false)", "tracked read order"),
         (
             "write.rs",
-            "self.owner.before_commit(&self.txn)?;\n        self.txn.commit().map_err(commit_error)?;",
-            "self.txn.commit().map_err(commit_error)?;\n        self.owner.before_commit(&self.txn)?;",
+            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::Commit))?;",
+            "self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::Commit))?;\n        self.owner.before_commit(&self.txn)?;",
             "tracked read order",
+        ),
+        (
+            "write.rs",
+            "self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::Commit))?;",
+            "loop {\n            if self.txn.commit().is_ok() {\n                break;\n            }\n        }",
+            "write session commit contains a looping construct",
+        ),
+        (
+            "write.rs",
+            "let _ = self.txn.rollback();",
+            "let txn = self.txn;\n        let _ = txn.commit();",
+            "write.rs: native `commit` outside the two commit boundaries",
+        ),
+        (
+            "write.rs",
+            "let _ = self.txn.rollback();",
+            "let _ = Transaction::commit(self.txn);",
+            "write.rs: native `commit` outside the two commit boundaries",
+        ),
+        (
+            "write.rs",
+            "let _ = self.txn.rollback();",
+            "let _commit = Transaction::commit;\n        let _ = self.txn.rollback();",
+            "write.rs: native `commit` outside the two commit boundaries",
+        ),
+        (
+            "mod.rs",
+            "txn.put_cf(&handle, [0xff_u8; 9]",
+            "owner.inner.put_cf(&handle, [0xff_u8; 9]",
+            "mod.rs: native `put_cf` outside the allowed forms",
+        ),
+        (
+            "mod.rs",
+            "    txn.commit()\n        .map_err(|error| StorageError::Io(error.to_string()))\n}",
+            "    let _ = owner.inner.commit();\n    txn.commit()\n        .map_err(|error| StorageError::Io(error.to_string()))\n}",
+            "mod.rs: native `commit` outside the two commit boundaries",
+        ),
+        (
+            "mod.rs",
+            "    txn.commit()\n        .map_err(|error| StorageError::Io(error.to_string()))\n}",
+            "    let _ = txn.commit();\n    txn.commit()\n        .map_err(|error| StorageError::Io(error.to_string()))\n}",
+            "the planting helper does not hold exactly one commit",
+        ),
+        (
+            "mod.rs",
+            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "self.owner.before_commit(&self.txn)?;\n        let txn = &self.txn;\n        let _ = txn.commit();\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "the adapter holds a native commit beyond the two boundaries and the planting helper",
+        ),
+        (
+            "mod.rs",
+            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "self.owner.before_commit(&self.txn)?;\n        let txn = self.owner.native_txn();\n        txn.commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "the adapter holds a native commit beyond the two boundaries and the planting helper",
+        ),
+        (
+            "write.rs",
+            "Ok(next)\n    }\n\n    fn rollback(self) {",
+            "let _ = self.txn.commit();\n        Ok(next)\n    }\n\n    fn rollback(self) {",
+            "write session commit does not hold exactly one native commit",
+        ),
+        (
+            "mod.rs",
+            "self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "loop {\n            if self.txn.commit().is_ok() {\n                break Ok(());\n            }\n        }",
+            "initialization commit contains a looping construct",
+        ),
+        (
+            "mod.rs",
+            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "self.owner.before_commit(&self.txn)?;\n        let _ = self.txn.commit();\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "initialization commit does not hold exactly one native commit",
         ),
     ];
     for (file, from, to, expected) in mutations {

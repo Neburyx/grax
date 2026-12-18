@@ -72,6 +72,16 @@ fn an_index_bearing_graph_write_is_whole_after_the_commit_and_after_a_reopen() {
     commit_is_whole(&SETS[1]);
 }
 
+#[test]
+fn a_registration_is_whole_after_the_commit_and_after_a_reopen() {
+    commit_is_whole(&SETS[2]);
+}
+
+#[test]
+fn a_bulk_delete_is_whole_after_the_commit_and_after_a_reopen() {
+    commit_is_whole(&SETS[3]);
+}
+
 /// An unexpected row change in a family the set leaves alone makes the comparison fail, so the
 /// comparison is sensitive to every family it observes.
 #[test]

@@ -1063,3 +1063,317 @@ fn pins(f: &Fixture) -> Vec<(&'static str, String, String)> {
     out.push(("due", due, "[]".to_owned()));
     out
 }
+
+type Row = (CfId, Vec<u8>, Vec<u8>);
+
+fn order_key(value: Value) -> Vec<u8> {
+    crate::order_key::encode(&value).unwrap()
+}
+
+fn counter(value: u64) -> Vec<u8> {
+    value.to_be_bytes().to_vec()
+}
+
+fn with_key_len(key: &[u8], len: usize) -> Vec<u8> {
+    let mut out = key.to_vec();
+    out.resize(len, 0);
+    out
+}
+
+/// A database holding one real edge whose store also holds `rows`, written behind the product so
+/// the neutral writers cannot refuse a malformed key.
+fn planted_db(tag: &str, rows: &[Row]) -> OwnedTemporaryDatabase<Database> {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    OwnedTemporaryDatabase::create(&authority, |path| {
+        let db = Database::create_with_limits(path, WriteLimits::default())?;
+        populate(&db);
+        drop(db);
+        crate::kv::plant_rows_for_test(path, rows);
+        Database::open_with_limits(path, WriteLimits::default())
+    })
+    .unwrap()
+}
+
+/// The error is read while the cursor is still held: whether a failed cursor releases early is not
+/// part of what these tests pin.
+macro_rules! cursor_fails_after {
+    ($db:expr, $ok_before:expr, |$parent:ident| $open:expr) => {{
+        let db: &Database = $db;
+        let $parent = db.snapshot_read().unwrap();
+        let mut cursor = $open.unwrap();
+        let ok_before: usize = $ok_before;
+        for _ in 0..ok_before {
+            let entry = cursor.next();
+            assert!(matches!(entry, Some(Ok(_))), "{entry:?}");
+        }
+        let hit = cursor.next();
+        assert!(matches!(hit, Some(Err(StorageError::Codec(_)))), "{hit:?}");
+        drop(cursor);
+        drop($parent);
+        nothing_held(db);
+    }};
+}
+
+macro_rules! scalar_fails {
+    ($db:expr, |$parent:ident| $call:expr) => {{
+        let db: &Database = $db;
+        let $parent = db.snapshot_read().unwrap();
+        let result = $call;
+        assert!(matches!(result, Err(StorageError::Codec(_))), "{result:?}");
+        drop($parent);
+        nothing_held(db);
+    }};
+}
+
+#[test]
+fn malformed_adjacency_keys_and_values_are_decode_errors_in_both_directions() {
+    let valid_key = tables::k_out(1000, 1, 99);
+    let faults: [(Vec<u8>, Vec<u8>, usize); 4] = [
+        (tables::k_out(1000, 1, 5)[..19].to_vec(), counter(7), 0),
+        (tables::k_out(1000, 1, 5)[..13].to_vec(), counter(7), 0),
+        (with_key_len(&tables::k_out(1000, 1, 12), 21), counter(7), 0),
+        (tables::k_out(1000, 1, 5).to_vec(), vec![0; 7], 0),
+    ];
+    for (family, tag) in [(CfId::OutAdj, "out"), (CfId::InAdj, "in")] {
+        for (index, (key, value, ok_before)) in faults.iter().enumerate() {
+            let rows = [
+                (family, key.clone(), value.clone()),
+                (family, valid_key.to_vec(), counter(2)),
+            ];
+            let owned = planted_db(&format!("malformed-adjacency-{tag}-{index}"), &rows);
+            let db = owned.handle();
+            let ok_before = *ok_before;
+            if family == CfId::OutAdj {
+                cursor_fails_after!(db, ok_before, |parent| parent.out_cursor(1000, None, None));
+            } else {
+                cursor_fails_after!(db, ok_before, |parent| parent.in_cursor(1000, None, None));
+            }
+            owned.close().unwrap();
+        }
+    }
+}
+
+#[test]
+fn malformed_label_keys_are_decode_errors() {
+    let valid = tables::k_label(999, u64::MAX).to_vec();
+    for (index, (key, ok_before)) in [
+        (tables::k_label(999, 1 << 56 | 5)[..11].to_vec(), 0),
+        (tables::k_label(999, 1 << 56 | 5)[..6].to_vec(), 0),
+        (with_key_len(&tables::k_label(999, 12), 13), 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows = [
+            (CfId::LabelIndex, key, Vec::new()),
+            (CfId::LabelIndex, valid.clone(), Vec::new()),
+        ];
+        let owned = planted_db(&format!("malformed-label-{index}"), &rows);
+        let db = owned.handle();
+        cursor_fails_after!(db, ok_before, |parent| parent.label_cursor(999, None));
+        owned.close().unwrap();
+    }
+}
+
+#[test]
+fn malformed_node_keys_are_decode_errors() {
+    for (index, (key, ok_before)) in [(vec![0u8; 7], 0), (vec![0u8; 9], 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let owned = planted_db(
+            &format!("malformed-node-{index}"),
+            &[(CfId::Nodes, key, vec![0xAB; 8])],
+        );
+        let db = owned.handle();
+        cursor_fails_after!(db, ok_before, |parent| parent.all_nodes_cursor(None));
+        owned.close().unwrap();
+    }
+}
+
+#[test]
+fn property_index_keys_shorter_than_their_fixed_parts_are_decode_errors() {
+    for len in [0usize, 7, 8, 16, 17] {
+        let rows = [
+            (CfId::PropIndex, vec![0u8; len], Vec::new()),
+            (
+                CfId::PropIndex,
+                tables::k_prop_index(1, 1, &order_key(Value::Bool(true)), 7),
+                Vec::new(),
+            ),
+        ];
+        let owned = planted_db(&format!("malformed-prop-index-{len}"), &rows);
+        let db = owned.handle();
+        cursor_fails_after!(db, 0, |parent| {
+            parent.prop_index_cursor(Bound::Unbounded, Bound::Unbounded, None)
+        });
+        owned.close().unwrap();
+    }
+}
+
+#[test]
+fn property_index_keys_of_the_shortest_length_and_longer_decode() {
+    let mut keyed = [
+        (
+            tables::k_prop_index(0, 0, &order_key(Value::Bool(false)), 3),
+            3u64,
+        ),
+        (
+            tables::k_prop_index(0, 0, &order_key(Value::Int(42)), 42),
+            42,
+        ),
+        (
+            tables::k_prop_index(0, 0, &order_key(Value::Str("a longer key".into())), 77),
+            77,
+        ),
+    ];
+    assert_eq!(keyed[0].0.len(), 18);
+    let rows: Vec<Row> = keyed
+        .iter()
+        .map(|(key, _)| (CfId::PropIndex, key.clone(), Vec::new()))
+        .collect();
+    keyed.sort();
+    let expected: Vec<u64> = keyed.iter().map(|(_, node)| *node).collect();
+    let owned = planted_db("valid-prop-index-lengths", &rows);
+    let db = owned.handle();
+    let parent = db.snapshot_read().unwrap();
+    let scan = |lo, hi| {
+        parent
+            .prop_index_cursor(lo, hi, None)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(scan(Bound::Unbounded, Bound::Unbounded), expected);
+    let (lo, hi) = ([0u8; 4], [0u8, 0, 0, 1]);
+    assert_eq!(
+        scan(Bound::Included(&lo[..]), Bound::Excluded(&hi[..])),
+        expected
+    );
+    drop(parent);
+    nothing_held(db);
+    owned.close().unwrap();
+}
+
+#[test]
+fn malformed_pair_keys_are_decode_errors_in_both_directions() {
+    let valid = tables::k_pair(1000, 2000, 1, 99).to_vec();
+    for (index, key) in [
+        tables::k_pair(1000, 2000, 1, 5)[..27].to_vec(),
+        with_key_len(&tables::k_pair(1000, 2000, 1, 12), 29),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows = [
+            (CfId::OutPair, key, Vec::new()),
+            (CfId::OutPair, valid.clone(), Vec::new()),
+        ];
+        let owned = planted_db(&format!("malformed-pair-{index}"), &rows);
+        let db = owned.handle();
+        scalar_fails!(db, |parent| parent.pair(1000, 2000, None, true));
+        scalar_fails!(db, |parent| parent.pair(2000, 1000, None, false));
+        owned.close().unwrap();
+    }
+}
+
+#[test]
+fn malformed_index_definition_keys_are_decode_errors() {
+    for (index, key) in [vec![1u8; 7], vec![1u8; 9]].into_iter().enumerate() {
+        let rows = [
+            (CfId::IndexByDefinition, key, vec![0; 8]),
+            (CfId::IndexByDefinition, vec![2u8; 8], vec![0; 8]),
+        ];
+        let owned = planted_db(&format!("malformed-index-definition-{index}"), &rows);
+        let db = owned.handle();
+        scalar_fails!(db, |parent| {
+            let mut reservation = db.governor().try_reserve(MemoryOwner::Query, 0).unwrap();
+            parent.list_index_definitions(&mut reservation)
+        });
+        owned.close().unwrap();
+    }
+}
+
+#[test]
+fn malformed_degree_keys_are_decode_errors_in_the_integrity_check_and_the_untyped_sums() {
+    let valid = tables::k_degree(1000, 0, u32::MAX).to_vec();
+    for (index, key) in [
+        tables::k_degree(1000, 0, 5)[..8].to_vec(),
+        tables::k_degree(1000, 0, 1 << 24 | 5)[..12].to_vec(),
+        with_key_len(&tables::k_degree(1000, 0, 12), 14),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows = [
+            (CfId::Degree, key, counter(1)),
+            (CfId::Degree, valid.clone(), counter(1)),
+        ];
+        let owned = planted_db(&format!("malformed-degree-{index}"), &rows);
+        let db = owned.handle();
+        let checked = db.verify_consistency_for_test();
+        assert!(
+            matches!(checked, Err(StorageError::Codec(_))),
+            "{checked:?}"
+        );
+        nothing_held(db);
+        if index > 0 {
+            scalar_fails!(db, |parent| parent.degree(1000, 0, None));
+        }
+        owned.close().unwrap();
+    }
+}
+
+#[test]
+fn malformed_self_loop_degree_keys_are_decode_errors_in_the_untyped_sum() {
+    let valid = tables::k_node_ty(1000, u32::MAX).to_vec();
+    for (index, key) in [
+        tables::k_node_ty(1000, 1 << 24 | 5)[..11].to_vec(),
+        with_key_len(&tables::k_node_ty(1000, 12), 13),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows = [
+            (CfId::SelfLoopDegree, key, counter(1)),
+            (CfId::SelfLoopDegree, valid.clone(), counter(1)),
+        ];
+        let owned = planted_db(&format!("malformed-self-loop-{index}"), &rows);
+        let db = owned.handle();
+        scalar_fails!(db, |parent| parent.self_loop_degree(1000, None));
+        owned.close().unwrap();
+    }
+}
+
+#[test]
+fn counters_with_a_malformed_value_are_decode_errors_when_read_by_exact_key() {
+    let rows = [
+        (
+            CfId::Degree,
+            tables::k_degree(1000, 0, 7).to_vec(),
+            vec![0; 7],
+        ),
+        (
+            CfId::Degree,
+            tables::k_degree(1000, 0, 99).to_vec(),
+            counter(1),
+        ),
+        (
+            CfId::SelfLoopDegree,
+            tables::k_node_ty(1000, 7).to_vec(),
+            vec![0; 9],
+        ),
+        (
+            CfId::SelfLoopDegree,
+            tables::k_node_ty(1000, 99).to_vec(),
+            counter(1),
+        ),
+    ];
+    let owned = planted_db("malformed-counter-values", &rows);
+    let db = owned.handle();
+    scalar_fails!(db, |parent| parent.degree(1000, 0, Some(7)));
+    scalar_fails!(db, |parent| parent.degree(1000, 0, None));
+    scalar_fails!(db, |parent| parent.self_loop_degree(1000, Some(7)));
+    scalar_fails!(db, |parent| parent.self_loop_degree(1000, None));
+    owned.close().unwrap();
+}

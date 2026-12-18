@@ -163,3 +163,14 @@ pub fn split_prop_index_node(key: &[u8]) -> u64 {
     let n = key.len();
     u64::from_be_bytes(key[n - 8..n].try_into().unwrap())
 }
+
+/// The shortest persisted `prop_index` key: the 8-byte generation prefix, the shortest order key
+/// (a tag and one byte) and the 8-byte node.
+const MIN_PROP_INDEX_KEY: usize = 8 + 2 + 8;
+
+/// [`split_prop_index_node`] for a key read from storage: `None` when the key is too short to hold
+/// the generation prefix, an order key and a node.
+#[inline]
+pub(crate) fn try_split_prop_index_node(key: &[u8]) -> Option<u64> {
+    (key.len() >= MIN_PROP_INDEX_KEY).then(|| split_prop_index_node(key))
+}

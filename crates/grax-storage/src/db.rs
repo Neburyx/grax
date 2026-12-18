@@ -4553,7 +4553,7 @@ fn consistency_in(lease: &SnapshotLease) -> Result<(), StorageError> {
         let mut cursor = lease.traverse(CfId::Degree, TraversalBounds::UNBOUNDED)?;
         let mut sum = 0u64;
         while let Some(entry) = cursor.next_entry()? {
-            if entry.key()[8] == dir {
+            if crate::fixed_key::<13>(CfId::Degree, entry.key())?[8] == dir {
                 let value: [u8; 8] = entry
                     .value()
                     .try_into()

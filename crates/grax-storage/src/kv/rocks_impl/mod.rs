@@ -52,6 +52,16 @@ pub(crate) struct RocksDatabaseOwner {
     faults: Option<crate::kv::fault::FaultPlan>,
 }
 
+/// Writes rows straight into the families of a closed store, bypassing the neutral writers that
+/// reject malformed keys. The store must not be open elsewhere.
+#[cfg(test)]
+pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)]) {
+    let native = definitions::open_native(store).unwrap();
+    for (family, key, value) in rows {
+        fixtures::raw_put(&native, *family, key, value);
+    }
+}
+
 #[cfg(test)]
 impl RocksDatabaseOwner {
     pub(crate) fn lease_observation_for_test(&self) -> crate::kv::owner::LeaseObservation {

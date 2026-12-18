@@ -1020,20 +1020,51 @@ fn pair_bounds(a: u64, b: u64, ty: Option<u32>) -> ([u8; 28], [u8; 28]) {
 }
 
 fn decode_pair_entry(entry: TraversalEntry<'_>) -> Result<(u64, u32), StorageError> {
-    let kb = entry.key();
+    let kb: &[u8; 28] = fixed_key(CfId::OutPair, entry.key())?;
     let ty = u32::from_be_bytes(kb[16..20].try_into().unwrap());
     let edge = u64::from_be_bytes(kb[20..28].try_into().unwrap());
     Ok((edge, ty))
 }
 
+/// A stored key of a fixed-width family, checked against that family's key codec so a short or long
+/// persisted key is a typed error instead of an out-of-range slice.
+pub(crate) fn fixed_key<const N: usize>(
+    family: CfId,
+    key: &[u8],
+) -> Result<&[u8; N], StorageError> {
+    match family
+        .descriptor()
+        .key
+        .decode(key)
+        .map_err(|error| StorageError::Codec(format!("{error:?}")))?
+    {
+        DecodedValue::Bytes(bytes) => <&[u8; N]>::try_from(bytes).map_err(|_| {
+            StorageError::Codec(format!("{family:?} key codec returned an invalid width"))
+        }),
+        _ => Err(StorageError::Codec(format!(
+            "{family:?} key codec returned another logical kind"
+        ))),
+    }
+}
+
 /// Decode one `Degree`/`SelfLoopDegree` traversal entry's `u64` counter value (both families share
 /// the same big-endian `u64` value shape).
-fn decode_counter_value(entry: TraversalEntry<'_>) -> Result<u64, StorageError> {
+fn decode_counter_value(entry: &TraversalEntry<'_>) -> Result<u64, StorageError> {
     let bytes: [u8; 8] = entry
         .value()
         .try_into()
         .map_err(|_| StorageError::Codec("counter family decoded a non-u64 value".to_string()))?;
     Ok(u64::from_be_bytes(bytes))
+}
+
+fn decode_degree_entry(entry: TraversalEntry<'_>) -> Result<u64, StorageError> {
+    fixed_key::<13>(CfId::Degree, entry.key())?;
+    decode_counter_value(&entry)
+}
+
+fn decode_self_loop_degree_entry(entry: TraversalEntry<'_>) -> Result<u64, StorageError> {
+    fixed_key::<12>(CfId::SelfLoopDegree, entry.key())?;
+    decode_counter_value(&entry)
 }
 
 fn snapshot_pair(
@@ -1107,7 +1138,7 @@ fn snapshot_degree(
             let mut sum = 0u64;
             while let Some(entry) = cursor.next_entry()? {
                 sum = sum
-                    .checked_add(decode_counter_value(entry)?)
+                    .checked_add(decode_degree_entry(entry)?)
                     .ok_or(StorageError::CounterOverflow("degree_sum"))?;
             }
             Ok(sum)
@@ -1138,7 +1169,7 @@ fn local_degree(
                 },
             )?;
             let mut sum = 0u64;
-            while let Some(value) = cursor.next_decoded(decode_counter_value)? {
+            while let Some(value) = cursor.next_decoded(decode_degree_entry)? {
                 sum = sum
                     .checked_add(value)
                     .ok_or(StorageError::CounterOverflow("degree_sum"))?;
@@ -1172,7 +1203,7 @@ fn snapshot_self_loop_degree(
             let mut sum = 0u64;
             while let Some(entry) = cursor.next_entry()? {
                 sum = sum
-                    .checked_add(decode_counter_value(entry)?)
+                    .checked_add(decode_self_loop_degree_entry(entry)?)
                     .ok_or(StorageError::CounterOverflow("self_loop_sum"))?;
             }
             Ok(sum)
@@ -1202,7 +1233,7 @@ fn local_self_loop_degree(
                 },
             )?;
             let mut sum = 0u64;
-            while let Some(value) = cursor.next_decoded(decode_counter_value)? {
+            while let Some(value) = cursor.next_decoded(decode_self_loop_degree_entry)? {
                 sum = sum
                     .checked_add(value)
                     .ok_or(StorageError::CounterOverflow("self_loop_sum"))?;
@@ -1681,7 +1712,9 @@ fn decode_prop_index_entry(entry: TraversalEntry<'_>) -> Result<u64, StorageErro
         .decode(entry.key())
         .map_err(|error| StorageError::Codec(format!("{error:?}")))?
     {
-        DecodedValue::Bytes(bytes) => Ok(tables::split_prop_index_node(bytes)),
+        DecodedValue::Bytes(bytes) => tables::try_split_prop_index_node(bytes).ok_or_else(|| {
+            StorageError::Codec("property-index key shorter than its fixed parts".to_owned())
+        }),
         _ => Err(StorageError::Codec(
             "property-index key codec returned another logical kind".to_owned(),
         )),
@@ -1715,7 +1748,7 @@ fn collect_index_defs(
     let mut out = Vec::with_capacity(count);
     let mut cursor = lease.traverse(CfId::IndexByDefinition, TraversalBounds::UNBOUNDED)?;
     while let Some(entry) = cursor.next_entry()? {
-        let key = entry.key();
+        let key: &[u8; 8] = fixed_key(CfId::IndexByDefinition, entry.key())?;
         let label = u32::from_be_bytes(key[0..4].try_into().unwrap());
         let prop = u32::from_be_bytes(key[4..8].try_into().unwrap());
         let value: &[u8; 8] = entry

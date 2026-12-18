@@ -4488,6 +4488,470 @@ pub(crate) mod phase5_tests {
         baseline.assert_restored(&db, &exec, &lifecycle);
     }
 
+    // ---- the dispatch owner: storage error, abandonment with a live snapshot, snapshot cap -------
+
+    /// The locked dispatch release order.
+    fn dispatch_release_order() -> Vec<DispatchReadDropStep> {
+        vec![
+            DispatchReadDropStep::DispatchLocalsDropped,
+            DispatchReadDropStep::AdmissionDropped,
+            DispatchReadDropStep::BackendCloneDropped,
+            DispatchReadDropStep::ExecutionPermitDropped,
+            DispatchReadDropStep::TerminalPublished,
+            DispatchReadDropStep::ServingClaimDropped,
+            DispatchReadDropStep::RegistrationDropped,
+        ]
+    }
+
+    /// Every dispatch step recorded so far; called after the completion signal, which follows the
+    /// last step, so a duplicate or extra step would already be queued.
+    fn drain_dispatch_steps(
+        steps: &std::sync::mpsc::Receiver<DispatchReadDropStep>,
+    ) -> Vec<DispatchReadDropStep> {
+        steps.try_iter().collect()
+    }
+
+    /// One registered read-class dispatch on `exec`, bounded.
+    async fn dispatch_registered(
+        exec: &ServerReadExecutor,
+        lifecycle: &Lifecycle,
+        src: &str,
+    ) -> Result<ResolvedStatementOutcome, ServerReadError> {
+        let (registration, handoff) = lifecycle
+            .register_work_with_handoff(WorkKind::ReadDispatch, CancellationToken::new())
+            .expect("register the dispatch");
+        let parsed = parse_statement(src).expect("parse the dispatch statement");
+        bounded(
+            "dispatch",
+            exec.execute_dispatch_read_parsed_registered(
+                src.into(),
+                parsed,
+                HashMap::new(),
+                None,
+                None,
+                registration,
+                handoff,
+            ),
+        )
+        .await
+    }
+
+    /// The scan nodes of a plan document, as `(rows, work)` of each node that carries a profile.
+    fn profiled_nodes(nodes: &[grax_core::PublicPlanNode]) -> Vec<(String, u64, u64)> {
+        let mut found = Vec::new();
+        for node in nodes {
+            if let Some(profile) = &node.profile {
+                found.push((node.name.clone(), profile.rows, profile.work));
+            }
+            found.extend(profiled_nodes(&node.children));
+        }
+        found
+    }
+
+    /// The profiled scan node of a plan: its `(rows, work)`.
+    fn scan_profile(plan: &grax_core::PublicPlanDocument) -> (u64, u64) {
+        let nodes = profiled_nodes(&plan.segments);
+        let scan = nodes
+            .iter()
+            .find(|(name, ..)| name.contains("Scan"))
+            .unwrap_or_else(|| panic!("a profiled scan node, got {nodes:?}"));
+        (scan.1, scan.2)
+    }
+
+    /// A failed `PROFILE` over the planted store: the codec code, and a partial plan whose scan
+    /// finished every valid node before the failure.
+    fn assert_codec_failure_with_scan_work(failure: &grax_core::StatementFailure, valid: u64) {
+        assert_eq!(failure.code, ErrorCode::CodecError);
+        let plan = failure
+            .partial_plan
+            .as_ref()
+            .expect("the partial plan survives the failure");
+        let (rows, work) = scan_profile(plan);
+        assert_eq!(rows, valid, "every valid node was scanned");
+        assert!(work > 0, "the scan did work");
+    }
+
+    #[tokio::test]
+    async fn a_storage_error_in_a_profile_dispatch_keeps_the_partial_plan_and_releases_in_order() {
+        const VALID_NODES: i64 = 1_025;
+        const WAIT: Duration = Duration::from_secs(10);
+
+        let db = malformed_store_db("dispatch-storage-error", VALID_NODES);
+        let lifecycle = Lifecycle::new();
+        let (steps_tx, steps_rx) = std::sync::mpsc::channel::<DispatchReadDropStep>();
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel::<()>();
+        let mut exec = ServerReadExecutor::new(db.clone(), &cfg(1, 4, 2, 4096), claim(&db));
+        exec.hook.dispatch_read_drop_steps = Some(steps_tx);
+        exec.hook.dispatch_completed = Some(completed_tx);
+        let baseline = ResourceBaseline::capture(&db, &exec, &lifecycle);
+
+        let failure =
+            match dispatch_registered(&exec, &lifecycle, "PROFILE MATCH (p) RETURN p.age").await {
+                Err(ServerReadError::Statement(failure)) => failure,
+                Err(other) => panic!("expected a statement failure, got {other:?}"),
+                Ok(_) => panic!("the scan must fail on the planted key"),
+            };
+        assert_codec_failure_with_scan_work(&failure, VALID_NODES as u64);
+
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("completion follows the registration drop");
+        assert_eq!(drain_dispatch_steps(&steps_rx), dispatch_release_order());
+        baseline.assert_restored(&db, &exec, &lifecycle);
+
+        // The same executor and database still serve a dispatch: a label scan never reads the key.
+        match dispatch_registered(
+            &exec,
+            &lifecycle,
+            "PROFILE MATCH (p:Person) RETURN p.age LIMIT 3",
+        )
+        .await
+        {
+            Ok(resolved) => {
+                let grax_core::StatementOutcome::Plan { plan } = resolved.outcome else {
+                    panic!("a PROFILE yields a plan");
+                };
+                let (rows, work) = scan_profile(&plan);
+                assert_eq!(rows, 3, "the label scan stopped at its limit");
+                assert!(work > 0, "the label scan completed real work");
+            }
+            Err(other) => panic!("the executor must serve a later dispatch: {other:?}"),
+        }
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("the later dispatch completes");
+        assert_eq!(drain_dispatch_steps(&steps_rx), dispatch_release_order());
+        baseline.assert_restored(&db, &exec, &lifecycle);
+    }
+
+    #[tokio::test]
+    async fn a_profile_storage_error_through_the_public_service_keeps_the_partial_plan() {
+        use crate::service::{ExecutionService, QueryMode, QueryOutcome, ServerQueryError};
+        const VALID_NODES: u64 = 1_025;
+
+        let db = malformed_store_db("service-storage-error", VALID_NODES as i64);
+        let service = ExecutionService::start(db.clone(), crate::ServerConfig::default())
+            .expect("start the service over the planted store");
+        let run = |src: &'static str| {
+            let service = Arc::clone(&service);
+            async move {
+                bounded(
+                    "public query",
+                    service.execute_query(
+                        QueryMode::Auto,
+                        src.into(),
+                        HashMap::new(),
+                        None,
+                        &mut None,
+                    ),
+                )
+                .await
+            }
+        };
+
+        match run("PROFILE MATCH (p) RETURN p.age").await {
+            Err(ServerQueryError::Read(ServerReadError::Statement(failure))) => {
+                assert_codec_failure_with_scan_work(&failure, VALID_NODES);
+            }
+            Err(other) => panic!("expected a read statement failure, got {other:?}"),
+            Ok(_) => panic!("the scan must fail on the planted key"),
+        }
+        assert_eq!(db.storage().open_read_txn_count(), 0, "no read slot leaked");
+
+        match run("PROFILE MATCH (p:Person) RETURN p.age LIMIT 3").await {
+            Ok(QueryOutcome::Write(grax_core::StatementOutcome::Plan { plan })) => {
+                let (rows, work) = scan_profile(&plan);
+                assert_eq!(rows, 3);
+                assert!(work > 0);
+            }
+            Ok(_) => panic!("a PROFILE yields a plan"),
+            Err(other) => panic!("the service must serve a later query: {other:?}"),
+        }
+        assert_eq!(db.storage().open_read_txn_count(), 0);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Abandon {
+        DropCaller,
+        CancelQuery,
+    }
+
+    /// A registered dispatch parked at the post-preparation hold (its dispatched value owns a counted
+    /// snapshot), whose caller is then released by `how`; the blocking task must keep its snapshot,
+    /// admission and permit until it ends, run the statement to success, and discard the result.
+    async fn abandoned_dispatch(how: Abandon, alias: &str) {
+        const BUDGET: usize = 4096;
+        const INFLIGHT: usize = 4;
+        const WAIT: Duration = Duration::from_secs(10);
+
+        let session = crate::querylog_capture::begin_session();
+        let db = seeded_db(&format!("dispatch-abandon-{how:?}"));
+        let lifecycle = Lifecycle::new();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+        let latch = Arc::new(CapLatch::new(arrived_tx));
+        let _open = OpenLatchOnDrop(Arc::clone(&latch));
+        let (steps_tx, steps_rx) = std::sync::mpsc::channel::<DispatchReadDropStep>();
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel::<()>();
+        let mut exec =
+            ServerReadExecutor::new(db.clone(), &cfg(1, INFLIGHT, 2, BUDGET), claim(&db));
+        exec.hook.dispatch_after_prepare_hold = Some(Arc::clone(&latch));
+        exec.hook.dispatch_read_drop_steps = Some(steps_tx);
+        exec.hook.dispatch_completed = Some(completed_tx);
+        let baseline = ResourceBaseline::capture(&db, &exec, &lifecycle);
+        let alias_events = || {
+            session
+                .events()
+                .into_iter()
+                .filter(|event| {
+                    event
+                        .get("normalized_statement")
+                        .is_some_and(|text| text.contains(alias))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let token = CancellationToken::new();
+        let registry = crate::query_registry::QueryRegistry::for_test(8, 8);
+        let query = registry
+            .register_generated(
+                crate::query_registry::QueryOwner::LOOPBACK_ANONYMOUS,
+                token.clone(),
+            )
+            .expect("register the query");
+        let (registration, handoff) = lifecycle
+            .register_work_with_handoff(WorkKind::ReadDispatch, token.clone())
+            .expect("register the dispatch");
+        let registration = registration.with_query(query.clone());
+        let src = format!("PROFILE MATCH (p:Person) RETURN p.age AS {alias}");
+        let parsed = parse_statement(&src).expect("parse");
+        let mut call = Box::pin(exec.execute_dispatch_read_parsed_registered(
+            src.clone(),
+            parsed,
+            HashMap::new(),
+            None,
+            None,
+            registration,
+            handoff,
+        ));
+        assert!(
+            poll_once(&mut call).is_pending(),
+            "the caller awaits the blocking task"
+        );
+        arrived_rx
+            .recv_timeout(WAIT)
+            .expect("the dispatch parks holding its prepared snapshot");
+
+        // Parked: the snapshot, permit, admission and registration are all live; nothing has run.
+        let held_output = std::cell::Cell::new(None::<usize>);
+        let parked = |db: &Database, exec: &ServerReadExecutor| {
+            assert_eq!(
+                db.storage().open_read_txn_count(),
+                baseline.registry + 1,
+                "snapshot"
+            );
+            assert_eq!(exec.active_reads(), 1, "active reads");
+            assert_eq!(exec.sem.available_permits(), baseline.permits - 1, "permit");
+            assert_eq!(
+                exec.gate.inflight_available(),
+                baseline.inflight - 1,
+                "in-flight slot"
+            );
+            assert_eq!(
+                db.governor().in_use_by(MemoryOwner::Query),
+                baseline.query + BUDGET
+            );
+            assert_eq!(
+                lifecycle.registered_work_count(WorkClass::Reader),
+                baseline.readers + 1,
+                "registration"
+            );
+            let output = db.governor().in_use_by(MemoryOwner::OutputChannel);
+            assert!(
+                output > baseline.output,
+                "the channel-slot reservation is held"
+            );
+            // The same reservation before and after the winning cause.
+            assert_eq!(held_output.replace(Some(output)).unwrap_or(output), output);
+            assert_eq!(
+                exec.guard.strong_count(),
+                baseline.guard.map(|count| count + 1),
+                "the task's serving-claim share"
+            );
+            assert_eq!(latch.active.load(SeqCst), 1, "the task is parked");
+            assert!(
+                !*latch.gate_open.lock().unwrap(),
+                "the latch is still closed"
+            );
+            assert_eq!(registry.counts(), (1, 0), "one active query entry");
+            assert!(steps_rx.try_recv().is_err(), "no release step while parked");
+            assert!(completed_rx.try_recv().is_err(), "the task has not ended");
+        };
+        parked(&db, &exec);
+        assert_eq!(query.terminal_outcome(), None);
+        assert!(alias_events().is_empty(), "the statement has not run");
+
+        // The claim is established first and on its own.
+        match how {
+            Abandon::DropCaller => {
+                drop(call);
+                assert_eq!(
+                    query.terminal_outcome(),
+                    Some(QueryTerminalOutcome::Reason(WireTerminalReason::Disconnect))
+                );
+            }
+            Abandon::CancelQuery => {
+                assert_eq!(
+                    registry.cancel(
+                        &query.handle(),
+                        crate::query_registry::QueryOwner::LOOPBACK_ANONYMOUS
+                    ),
+                    Ok(crate::query_registry::CancelQueryResult::Requested)
+                );
+                match bounded("cancelled caller", &mut call).await {
+                    Err(ServerReadError::Cancelled) => {}
+                    Err(other) => panic!("expected Cancelled, got {other:?}"),
+                    Ok(_) => panic!("a cancelled caller must not receive a result"),
+                }
+                assert_eq!(
+                    query.terminal_outcome(),
+                    Some(QueryTerminalOutcome::Reason(WireTerminalReason::Cancelled))
+                );
+                drop(call);
+            }
+        }
+        assert!(
+            token.is_cancelled(),
+            "the claim cancels the registered token"
+        );
+        // ...and the blocking task still owns everything: the claim released nothing.
+        parked(&db, &exec);
+        assert!(alias_events().is_empty(), "the statement still has not run");
+
+        latch.open();
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("the released task runs to its end");
+        assert_eq!(drain_dispatch_steps(&steps_rx), dispatch_release_order());
+        let events = alias_events();
+        assert_eq!(events.len(), 1, "exactly one logged execution: {events:?}");
+        assert_eq!(
+            events[0].get("status").map(String::as_str),
+            Some("ok"),
+            "the task executed the statement to success: {events:?}"
+        );
+        assert_eq!(
+            events[0].get("row_count").map(String::as_str),
+            Some("3"),
+            "the PROFILE result's three rows were produced: {events:?}"
+        );
+        assert_eq!(registry.counts(), (0, 1), "one retained terminal entry");
+        assert_eq!(
+            query.terminal_outcome(),
+            Some(QueryTerminalOutcome::Reason(match how {
+                Abandon::DropCaller => WireTerminalReason::Disconnect,
+                Abandon::CancelQuery => WireTerminalReason::Cancelled,
+            })),
+            "the undeliverable result's clean claim lost to the cause"
+        );
+        baseline.assert_restored(&db, &exec, &lifecycle);
+
+        match dispatch_registered(&exec, &lifecycle, "EXPLAIN MATCH (p:Person) RETURN p.age").await
+        {
+            Ok(resolved) => assert!(matches!(
+                resolved.outcome,
+                grax_core::StatementOutcome::Plan { .. }
+            )),
+            Err(other) => panic!("the executor must serve a later dispatch: {other:?}"),
+        }
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("the follow-up completes");
+        assert_eq!(drain_dispatch_steps(&steps_rx), dispatch_release_order());
+        baseline.assert_restored(&db, &exec, &lifecycle);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_dispatch_caller_keeps_its_snapshot_until_the_task_ends_and_the_result_is_discarded(
+    ) {
+        abandoned_dispatch(Abandon::DropCaller, "dropped_caller_probe").await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_dispatch_caller_keeps_its_snapshot_until_the_task_ends_and_the_result_is_discarded(
+    ) {
+        abandoned_dispatch(Abandon::CancelQuery, "cancelled_caller_probe").await;
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_read_over_an_exhausted_storage_cap_is_refused_and_leaks_nothing() {
+        const WAIT: Duration = Duration::from_secs(10);
+        let limits = grax::WriteLimits {
+            max_open_read_txns: 1,
+            ..grax::WriteLimits::default()
+        };
+        let db = TemporaryDatabase::create("dispatch-storage-cap", |path| {
+            let storage = grax_storage::Database::create_with_limits(path, limits)?;
+            Database::from_storage_with_scheduler_config_for_test(
+                storage,
+                quiesced_scheduler_config(),
+            )
+        });
+        wait_for_scheduler_idle(&db);
+        seed(&db);
+        let lifecycle = Lifecycle::new();
+        let (steps_tx, steps_rx) = std::sync::mpsc::channel::<DispatchReadDropStep>();
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel::<()>();
+        let mut exec = ServerReadExecutor::new(db.clone(), &cfg(1, 4, 2, 4096), claim(&db));
+        exec.hook.dispatch_read_drop_steps = Some(steps_tx);
+        exec.hook.dispatch_completed = Some(completed_tx);
+        let baseline = ResourceBaseline::capture(&db, &exec, &lifecycle);
+        assert_eq!(baseline.registry, 0);
+
+        // One embedded lease takes the only slot; the dispatch passes admission and its permit and is
+        // refused when its snapshot opens.
+        let embedded = db.storage().begin_read().expect("the embedded lease");
+        let src = "PROFILE MATCH (p:Person) RETURN p.age";
+        let error = match dispatch_registered(&exec, &lifecycle, src).await {
+            Err(error) => error,
+            Ok(_) => panic!("the dispatch must be refused at the exhausted cap"),
+        };
+        assert!(
+            matches!(
+                &error,
+                ServerReadError::Dispatch(DispatchError::Storage(StorageError::Busy { .. }))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.code(), ErrorCode::Busy);
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("the refused dispatch ends");
+        assert_eq!(drain_dispatch_steps(&steps_rx), dispatch_release_order());
+        // Everything but the embedded lease's own slot is back.
+        assert_eq!(db.storage().open_read_txn_count(), 1);
+        ResourceBaseline {
+            registry: 1,
+            ..baseline
+        }
+        .assert_restored(&db, &exec, &lifecycle);
+
+        // Releasing the lease frees the slot for the same dispatch: nothing was leaked.
+        drop(embedded);
+        assert_eq!(db.storage().open_read_txn_count(), 0);
+        match dispatch_registered(&exec, &lifecycle, src).await {
+            Ok(resolved) => assert!(matches!(
+                resolved.outcome,
+                grax_core::StatementOutcome::Plan { .. }
+            )),
+            Err(other) => panic!("the slot must be reusable: {other:?}"),
+        }
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("the later dispatch ends");
+        assert_eq!(drain_dispatch_steps(&steps_rx), dispatch_release_order());
+        baseline.assert_restored(&db, &exec, &lifecycle);
+    }
+
     // ---- snapshot opens AFTER the permit, never before (poll-to-Pending) ------------------------
 
     #[tokio::test]

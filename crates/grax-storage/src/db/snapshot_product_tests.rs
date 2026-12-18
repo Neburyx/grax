@@ -2321,3 +2321,183 @@ fn a_cursor_without_a_governor_is_unchanged() {
     nothing_held(db);
     owned.close().unwrap();
 }
+
+#[test]
+fn a_public_property_index_cursor_returns_exactly_the_listed_keys_for_every_endpoint_form() {
+    use Value::{Bool, Float, Int};
+    let text = |value: &str| Value::Str(value.into());
+    let key = |index: u32, generation: u32, value: &Value, node: u64| {
+        tables::k_prop_index(index, generation, &order_key(value.clone()), node)
+    };
+    // In semantic order, so each range below is a span of positions in this list.
+    let listed: Vec<(u32, u32, Value, u64)> = vec![
+        (7, 8, text("z"), 100),
+        (7, 9, Bool(false), 10),
+        (7, 9, Bool(false), 12),
+        (7, 9, Bool(true), 13),
+        (7, 9, Float(f64::NEG_INFINITY), 14),
+        (7, 9, Int(i64::MIN), 15),
+        (7, 9, Int(-1), 16),
+        (7, 9, Int(0), 0),
+        (7, 9, Int(0), u64::MAX),
+        (7, 9, Int(1), 19),
+        (7, 9, Int(i64::MAX), 20),
+        (7, 9, Float(f64::INFINITY), 21),
+        (7, 9, Float(f64::NAN), 22),
+        (7, 9, text(""), 23),
+        (7, 9, text("a"), 24),
+        (7, 9, text("a"), 25),
+        (7, 9, text("a\0"), 26),
+        (7, 9, text("aa"), 27),
+        (7, 9, text("b"), 28),
+        (7, 9, text("carry"), 0xff),
+        (7, 9, text("carry"), 0x100),
+        (7, 10, Bool(false), 31),
+        (7, u32::MAX, text("x"), 32),
+        (8, 0, Bool(false), 33),
+    ];
+    let stored: Vec<Vec<u8>> = listed
+        .iter()
+        .map(|(index, generation, value, node)| key(*index, *generation, value, *node))
+        .collect();
+    assert!(
+        stored.windows(2).all(|pair| pair[0] < pair[1]),
+        "listed in key order"
+    );
+    let nodes: Vec<u64> = listed.iter().map(|(_, _, _, node)| *node).collect();
+    let distinct: std::collections::BTreeSet<_> = nodes.iter().collect();
+    assert_eq!(distinct.len(), nodes.len(), "every row has its own node id");
+    let rows: Vec<Row> = stored
+        .iter()
+        .rev()
+        .map(|key| (CfId::PropIndex, key.clone(), Vec::new()))
+        .collect();
+
+    let complete = |value: Value, node| key(7, 9, &value, node);
+    let generation = |index, generation| tables::k_gen(index, generation).to_vec();
+    let under = |prefix: Vec<u8>| [generation(7, 9), prefix].concat();
+    let domain = |value: Value| {
+        (
+            under(crate::order_key::type_domain_lower(&value).unwrap()),
+            under(crate::order_key::type_domain_upper(&value).unwrap()),
+        )
+    };
+    let (bool_lo, bool_hi) = domain(Bool(false));
+    let (number_lo, number_hi) = domain(Int(0));
+    let (string_lo, string_hi) = domain(text(""));
+    let prefix_lo = under(crate::order_key::encode_string_prefix("a"));
+    let prefix_hi = crate::order_key::successor(&prefix_lo).unwrap();
+    let (generation_lo, generation_hi) = (generation(7, 9), generation(7, 10));
+    let (rollover_lo, rollover_hi) = (generation(7, u32::MAX), generation(8, 0));
+    let zero_lo = complete(Int(0), 0);
+    let zero_hi = complete(Float(-0.0), u64::MAX);
+    let false_lo = complete(Bool(false), 10);
+    let false_hi = complete(Bool(false), 12);
+    let nul = complete(text("a\0"), 26);
+    let carry_lo = complete(text("carry"), 0xff);
+    let carry_hi = complete(text("carry"), 0x100);
+    // Complete keys that are stored nowhere: between `Int(0)` nodes 0 and `u64::MAX`.
+    let absent = complete(Int(0), 1);
+    let minus_one = complete(Int(-1), 16);
+    let one = complete(Int(1), 19);
+
+    let owned = planted_db("prop-index-endpoint-matrix", &rows);
+    let db = owned.handle();
+    fn inc(key: &[u8]) -> Bound<&[u8]> {
+        Bound::Included(key)
+    }
+    fn exc(key: &[u8]) -> Bound<&[u8]> {
+        Bound::Excluded(key)
+    }
+    let un = Bound::Unbounded;
+    let cases = [
+        ("unbounded", un, un, 0..24),
+        (
+            "target generation",
+            inc(&generation_lo),
+            exc(&generation_hi),
+            1..21,
+        ),
+        ("bool type domain", inc(&bool_lo), exc(&bool_hi), 1..4),
+        (
+            "number type domain",
+            inc(&number_lo),
+            exc(&number_hi),
+            4..13,
+        ),
+        (
+            "string type domain",
+            inc(&string_lo),
+            exc(&string_hi),
+            13..21,
+        ),
+        ("string prefix", inc(&prefix_lo), exc(&prefix_hi), 14..18),
+        (
+            "numeric equality node extrema",
+            inc(&zero_lo),
+            inc(&zero_hi),
+            7..9,
+        ),
+        ("exclusive endpoints", exc(&zero_lo), exc(&zero_hi), 0..0),
+        ("lower only included", inc(&zero_lo), un, 7..24),
+        ("lower only excluded", exc(&zero_lo), un, 8..24),
+        ("upper only included", un, inc(&zero_hi), 0..9),
+        ("upper only excluded", un, exc(&zero_hi), 0..8),
+        ("singleton embedded NUL", inc(&nul), inc(&nul), 16..17),
+        ("equal excluded empty", exc(&nul), inc(&nul), 0..0),
+        ("adjacent-node gap", exc(&false_lo), exc(&false_hi), 0..0),
+        ("node byte carry", inc(&carry_lo), inc(&carry_hi), 19..21),
+        ("reversed", inc(&zero_hi), inc(&zero_lo), 0..0),
+        ("absent key as included lower", inc(&absent), un, 8..24),
+        ("absent key as excluded lower", exc(&absent), un, 8..24),
+        ("absent key as included upper", un, inc(&absent), 0..8),
+        ("absent key as excluded upper", un, exc(&absent), 0..8),
+        (
+            "absent included lower to stored",
+            inc(&absent),
+            inc(&one),
+            8..10,
+        ),
+        (
+            "stored to absent excluded upper",
+            inc(&zero_lo),
+            exc(&absent),
+            7..8,
+        ),
+        ("absent on both sides", inc(&absent), exc(&absent), 0..0),
+        (
+            "excluded lower included upper",
+            exc(&minus_one),
+            inc(&one),
+            7..10,
+        ),
+        (
+            "excluded stored lower included stored upper",
+            exc(&zero_lo),
+            inc(&zero_hi),
+            8..9,
+        ),
+        (
+            "adjacent generation rollover",
+            inc(&rollover_lo),
+            exc(&rollover_hi),
+            22..23,
+        ),
+    ];
+    // Ungoverned, then governed with room for every endpoint, which exercises the endpoint charge.
+    let governor = MemoryGovernor::new(1 << 20);
+    for governed in [None, Some(&governor)] {
+        for (name, start, end, span) in cases.clone() {
+            let parent = db.snapshot_read().unwrap();
+            let got = parent
+                .prop_index_cursor(start, end, governed)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(got, nodes[span], "{name}");
+        }
+        assert_eq!(governor.in_use_by(MemoryOwner::Query), 0);
+    }
+    nothing_held(db);
+    owned.close().unwrap();
+}

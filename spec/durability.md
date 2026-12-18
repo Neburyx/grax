@@ -34,9 +34,9 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   the engine commit (test: `disk_full_mid_commit_leaves_consistent_db`). A failure after the engine
   applied a commit, a partial sync, and how a handle behaves after a real device failure are **not
   qualified**; a caller should be prepared to close and reopen the database.
-- **Crash model precision** — `SIGKILL` tests exercise **process crashes** only. They are not a crash
-  qualification, and **power-loss / device** durability is not verified: it rests on the engine's
-  synced write-ahead log and on the operating system and device below it.
+- **Crash model precision** — the process-abort and `SIGKILL` tests exercise **process crashes**
+  only. They are not a crash qualification, and **power-loss / device** durability is not verified: it
+  rests on the engine's synced write-ahead log and on the operating system and device below it.
 - **Recovery of the write-ahead log is strict.** Every open that can replay the log requests the
   engine's absolute-consistency recovery mode. A clean close does not flush when the log is enabled,
   so acknowledged commits may require log replay after a clean close. A truncated or malformed log
@@ -44,11 +44,30 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   engine's text) instead of being skipped. A process killed while a record was half-written can
   therefore leave a database that refuses to open. There is **no repair or lenient-open path** today:
   the refusal is the whole behaviour. Nothing is claimed about damage the engine cannot detect.
-- **What the tests cover today.** Injected commit failures and commit-time panics leave the
-  committed state intact on reopen, and process-abort tests reopen to the committed state; the
-  abort tests do not yet hold a transaction live at the abort, and no test yet kills a process while
-  a commit is held. The claim widens only as those tests land. It is not shown for a real I/O error
-  returned by the engine's own commit, which no test here can produce.
+- **What the tests cover today.** Four kinds of change are covered: a graph write (nodes and an
+  edge), the same write with an online property index, a schema registration (new names and an index
+  registration), and a bulk delete of indexed nodes. For each, a whole-store comparison of every row of
+  every family against an independently written expected change shows:
+  - a successful commit is whole after the commit and after a reopen;
+  - after an injected one-shot commit failure (and, for two of the kinds, an intermittent one), after a
+    panic on the committing thread and after a panic at the durability step, no row changed and no
+    effect, name or wake was published, the write lane is free, and a reopen shows the same rows;
+  - a process aborted with the change staged in a live transaction, and a process killed with
+    `SIGKILL` while its commit is held before the engine applies it, reopen to exactly the rows before
+    the change;
+  - a process aborted after a commit returned reopens with the whole change applied.
+
+  Recovery after a damaged log is covered separately: a log truncated or byte-flipped so that
+  recovery is required is refused on open, repeatedly, and the same store opens once the log is
+  restored. That is the demonstrated case in which replay is required; the other reopen checks hold
+  whether or not replay was needed.
+
+  **Not shown:** power loss, an operating-system crash, a partially synced log, or a crash at an
+  arbitrary point in time (the kills are at fixed, deterministic points). The behaviour when the
+  engine's own commit returns an I/O error is **not demonstrated**: no test here can produce one, and
+  it is carried to a later file-system or device-level fault harness. Initialization of a fresh store
+  is not claimed. A full-store flush at close is not provided, so recovery after a clean close may
+  still replay the log.
 
 ## 3. ACID for the declared model (ADR-018)
 

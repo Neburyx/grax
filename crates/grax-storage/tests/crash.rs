@@ -1,4 +1,4 @@
-//! SIGKILL/crash durability gate (phase-1, ADR-036). A child process performs a scripted workload
+//! Process-abort durability gate (ADR-036). A child process performs a scripted workload
 //! and **hard-aborts** (`process::abort()` — no destructors, no graceful database close, faithfully a
 //! crash) at a labeled point; the parent reopens and asserts the recovered state.
 //!

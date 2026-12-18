@@ -2,6 +2,8 @@
 //! native create and open, directory lifecycle, the initialization session, and the write path
 //! (write sessions, mutation batches, local reads, borrowing traversal).
 
+#[cfg(test)]
+mod auto_traits;
 mod batch;
 mod definitions;
 mod fault;

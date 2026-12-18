@@ -22,6 +22,10 @@ use crate::{
 ///
 /// Every Phase R `Send + 'static` worker boundary takes this read product and no other. The
 /// contract is exclusive movement to one owner; it makes no `Sync` or shared-use claim.
+///
+/// Every read through it sees one `commit_seq` and one logical state. The engine's physical-size
+/// figures (stored bytes, live bytes, file counts) are read from the live engine and are outside
+/// that claim.
 pub struct SnapshotRead {
     lease: SnapshotLease,
 }

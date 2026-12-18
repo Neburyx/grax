@@ -82,8 +82,9 @@ pub struct SpaceReport {
 
 /// Storage-neutral physical, logical, and backend-provided lifecycle measurements.
 ///
-/// `physical_bytes` is an observational filesystem value. `logical` and the backend-provided
-/// fields share one counted MVCC snapshot. Unsupported backend metrics are explicit and remain
+/// `physical_bytes` is an observational filesystem value. `logical` is read from one counted MVCC
+/// snapshot; the backend-provided fields are read from the live engine and are not snapshot-scoped.
+/// Unsupported backend metrics are explicit and remain
 /// distinct from both a real zero and an attempted measurement error.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct LifecycleMeasurements {
@@ -576,72 +577,7 @@ impl Database {
     #[doc(hidden)]
     pub fn verify_consistency_for_test(&self) -> Result<(), StorageError> {
         let snapshot = self.snapshot_read()?;
-        let lease = snapshot.lease();
-        let edges = lease.entry_count(CfId::Edges)?;
-        let nodes = lease.entry_count(CfId::Nodes)?;
-        let stored_nodes = crate::read::meta_u64(lease, M_NODE_COUNT)?;
-        let stored_edges = crate::read::meta_u64(lease, M_EDGE_COUNT)?;
-
-        let check = |name: &str, a: u64, b: u64| -> Result<(), StorageError> {
-            if a == b {
-                Ok(())
-            } else {
-                Err(StorageError::Corrupt(format!(
-                    "consistency: {name} ({a}) != expected ({b})"
-                )))
-            }
-        };
-        // stored count == actual record count
-        check("node_count vs NODES.len", stored_nodes, nodes)?;
-        check("edge_count vs EDGES.len", stored_edges, edges)?;
-        // every edge has exactly its three adjacency entries (B out/in + one E pair) — no torn create
-        check(
-            "out_adj.len vs edges",
-            lease.entry_count(CfId::OutAdj)?,
-            edges,
-        )?;
-        check(
-            "in_adj.len vs edges",
-            lease.entry_count(CfId::InAdj)?,
-            edges,
-        )?;
-        check(
-            "out_pair.len vs edges",
-            lease.entry_count(CfId::OutPair)?,
-            edges,
-        )?;
-        // degree counters: every edge contributes one out-degree and one in-degree
-        let degree_sum = |dir: u8| -> Result<u64, StorageError> {
-            let mut cursor = lease.traverse(CfId::Degree, TraversalBounds::UNBOUNDED)?;
-            let mut sum = 0u64;
-            while let Some(entry) = cursor.next_entry()? {
-                if entry.key()[8] == dir {
-                    let value: [u8; 8] = entry
-                        .value()
-                        .try_into()
-                        .map_err(|_| StorageError::Codec("degree value not 8 bytes".to_owned()))?;
-                    sum = sum
-                        .checked_add(u64::from_be_bytes(value))
-                        .ok_or(StorageError::CounterOverflow("degree_sum"))?;
-                }
-            }
-            Ok(sum)
-        };
-        check("out-degree sum vs edges", degree_sum(0)?, edges)?;
-        check("in-degree sum vs edges", degree_sum(1)?, edges)?;
-        // reltype counts sum to the edge total
-        let mut rc_sum = 0u64;
-        let mut cursor = lease.traverse(CfId::StatReltypeCount, TraversalBounds::UNBOUNDED)?;
-        while let Some(entry) = cursor.next_entry()? {
-            let value: [u8; 8] = entry.value().try_into().map_err(|_| {
-                StorageError::Codec("stat_reltype_count value not 8 bytes".to_owned())
-            })?;
-            rc_sum = rc_sum
-                .checked_add(u64::from_be_bytes(value))
-                .ok_or(StorageError::CounterOverflow("reltype_sum"))?;
-        }
-        check("reltype_count sum vs edges", rc_sum, edges)?;
-        Ok(())
+        consistency_in(snapshot.lease())
     }
 
     /// **Test seam** (index DDL cardinality proofs): every durable row of the `index_by_definition`
@@ -652,30 +588,7 @@ impl Database {
     #[doc(hidden)]
     pub fn index_ddl_rows_for_test(&self) -> Result<IndexDdlRowsForTest, StorageError> {
         let snapshot = self.snapshot_read()?;
-        let lease = snapshot.lease();
-
-        let mut definitions = Vec::new();
-        let mut cursor = lease.traverse(CfId::IndexByDefinition, TraversalBounds::UNBOUNDED)?;
-        while let Some(entry) = cursor.next_entry()? {
-            let key: [u8; 8] = entry.key().try_into().map_err(|_| {
-                StorageError::Codec("index_by_definition key not 8 bytes".to_owned())
-            })?;
-            let value: [u8; 8] = entry.value().try_into().map_err(|_| {
-                StorageError::Codec("index_by_definition value not 8 bytes".to_owned())
-            })?;
-            definitions.push((key, value));
-        }
-
-        let mut jobs = Vec::new();
-        let mut cursor = lease.traverse(CfId::IndexJobs, TraversalBounds::UNBOUNDED)?;
-        while let Some(entry) = cursor.next_entry()? {
-            let key: [u8; 4] = entry
-                .key()
-                .try_into()
-                .map_err(|_| StorageError::Codec("index_jobs key not 4 bytes".to_owned()))?;
-            jobs.push((u32::from_be_bytes(key), entry.value().to_vec()));
-        }
-        Ok(IndexDdlRowsForTest { definitions, jobs })
+        index_ddl_rows_in(snapshot.lease())
     }
 
     /// **Test seam** (recovery gate): overwrite the persisted schema version so a subsequent
@@ -1764,7 +1677,9 @@ impl Drop for SnapshotPin {
 /// `SnapshotPin` retention token that carries the one registry slot + `DatabaseInner`/path ownership.
 /// Because the pin is shared with any cursor derived from this view, the snapshot's registry slot
 /// stays occupied for as long as the lease **or** any such cursor lives — even after every
-/// [`Database`] clone is dropped. The selected snapshot's own `Drop` releases its read transaction
+/// [`Database`] clone is dropped. Reads through the lease see one `commit_seq` and one logical
+/// state; the engine's physical-size figures (`SnapshotDiagnostics`) are read from the live engine
+/// and are outside that claim. The selected snapshot's own `Drop` releases its read transaction
 /// **first**, then drops the pin share (unregistering iff it was the last), never relying on
 /// struct-field destructor order.
 ///
@@ -4608,6 +4523,104 @@ fn apply_drop_index(
     // A committed DROP INDEX registration is new scheduler work (cleanup) — wake on commit.
     cost.scheduler_work = true;
     Ok((cleanup_job_id, cost))
+}
+
+/// The base-storage cross-table invariants, read through the one lease `lease`.
+fn consistency_in(lease: &SnapshotLease) -> Result<(), StorageError> {
+    let edges = lease.entry_count(CfId::Edges)?;
+    let nodes = lease.entry_count(CfId::Nodes)?;
+    let stored_nodes = crate::read::meta_u64(lease, M_NODE_COUNT)?;
+    let stored_edges = crate::read::meta_u64(lease, M_EDGE_COUNT)?;
+
+    let check = |name: &str, a: u64, b: u64| -> Result<(), StorageError> {
+        if a == b {
+            Ok(())
+        } else {
+            Err(StorageError::Corrupt(format!(
+                "consistency: {name} ({a}) != expected ({b})"
+            )))
+        }
+    };
+    // stored count == actual record count
+    check("node_count vs NODES.len", stored_nodes, nodes)?;
+    check("edge_count vs EDGES.len", stored_edges, edges)?;
+    // every edge has exactly its three adjacency entries (B out/in + one E pair) — no torn create
+    check(
+        "out_adj.len vs edges",
+        lease.entry_count(CfId::OutAdj)?,
+        edges,
+    )?;
+    check(
+        "in_adj.len vs edges",
+        lease.entry_count(CfId::InAdj)?,
+        edges,
+    )?;
+    check(
+        "out_pair.len vs edges",
+        lease.entry_count(CfId::OutPair)?,
+        edges,
+    )?;
+    // degree counters: every edge contributes one out-degree and one in-degree
+    let degree_sum = |dir: u8| -> Result<u64, StorageError> {
+        let mut cursor = lease.traverse(CfId::Degree, TraversalBounds::UNBOUNDED)?;
+        let mut sum = 0u64;
+        while let Some(entry) = cursor.next_entry()? {
+            if entry.key()[8] == dir {
+                let value: [u8; 8] = entry
+                    .value()
+                    .try_into()
+                    .map_err(|_| StorageError::Codec("degree value not 8 bytes".to_owned()))?;
+                sum = sum
+                    .checked_add(u64::from_be_bytes(value))
+                    .ok_or(StorageError::CounterOverflow("degree_sum"))?;
+            }
+        }
+        Ok(sum)
+    };
+    check("out-degree sum vs edges", degree_sum(0)?, edges)?;
+    check("in-degree sum vs edges", degree_sum(1)?, edges)?;
+    // reltype counts sum to the edge total
+    let mut rc_sum = 0u64;
+    let mut cursor = lease.traverse(CfId::StatReltypeCount, TraversalBounds::UNBOUNDED)?;
+    while let Some(entry) = cursor.next_entry()? {
+        let value: [u8; 8] = entry
+            .value()
+            .try_into()
+            .map_err(|_| StorageError::Codec("stat_reltype_count value not 8 bytes".to_owned()))?;
+        rc_sum = rc_sum
+            .checked_add(u64::from_be_bytes(value))
+            .ok_or(StorageError::CounterOverflow("reltype_sum"))?;
+    }
+    check("reltype_count sum vs edges", rc_sum, edges)?;
+    Ok(())
+}
+
+/// Every durable row of the index definition and job families, read through the one lease `lease`.
+fn index_ddl_rows_in(lease: &SnapshotLease) -> Result<IndexDdlRowsForTest, StorageError> {
+    let mut definitions = Vec::new();
+    let mut cursor = lease.traverse(CfId::IndexByDefinition, TraversalBounds::UNBOUNDED)?;
+    while let Some(entry) = cursor.next_entry()? {
+        let key: [u8; 8] = entry
+            .key()
+            .try_into()
+            .map_err(|_| StorageError::Codec("index_by_definition key not 8 bytes".to_owned()))?;
+        let value: [u8; 8] = entry
+            .value()
+            .try_into()
+            .map_err(|_| StorageError::Codec("index_by_definition value not 8 bytes".to_owned()))?;
+        definitions.push((key, value));
+    }
+
+    let mut jobs = Vec::new();
+    let mut cursor = lease.traverse(CfId::IndexJobs, TraversalBounds::UNBOUNDED)?;
+    while let Some(entry) = cursor.next_entry()? {
+        let key: [u8; 4] = entry
+            .key()
+            .try_into()
+            .map_err(|_| StorageError::Codec("index_jobs key not 4 bytes".to_owned()))?;
+        jobs.push((u32::from_be_bytes(key), entry.value().to_vec()));
+    }
+    Ok(IndexDdlRowsForTest { definitions, jobs })
 }
 
 /// Whether any `index_catalog` row currently has `state`. A full-table scan (bounded by DDL

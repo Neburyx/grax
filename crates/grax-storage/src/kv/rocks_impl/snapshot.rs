@@ -1,5 +1,6 @@
-//! The owned snapshot: point reads, owned traversal, entry counts, stored-byte diagnostics and
-//! family validation, all read through one lease's native snapshot.
+//! The owned snapshot: point reads, owned traversal and entry counts, read through one lease's
+//! native snapshot. Stored-byte diagnostics read the live engine's size properties and are not
+//! snapshot-scoped, and family validation checks the database handle, not the snapshot.
 
 use rocksdb::properties::{CUR_SIZE_ALL_MEM_TABLES, TOTAL_SST_FILES_SIZE};
 

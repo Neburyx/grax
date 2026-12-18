@@ -28,7 +28,8 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   Grax calls this `Immediate` durability.
 - **Failed commit** → a transaction is committed as one engine write batch, so a commit that is refused
   before the engine applies it leaves **no partial state** and the database stays consistent. A failure
-  surfaces as an `Err(StorageError::Io)` — v1 has no distinct `DiskFull` error. What is demonstrated is
+  surfaces as an `Err(StorageError::Io)` for an I/O failure (a commit conflict is a different error, such as
+  `Busy`) — v1 has no distinct `DiskFull` error. What is demonstrated is
   that case: a simulated no-space condition, injected after the commit's writes are pending and before
   the engine commit (test: `disk_full_mid_commit_leaves_consistent_db`). A failure after the engine
   applied a commit, a partial sync, and how a handle behaves after a real device failure are **not
@@ -164,7 +165,7 @@ Corruption detection is delegated to RocksDB with its default options; Grax addi
 **file-growth and oldest-snapshot-age** telemetry (a long-lived reader keeps old versions from being
 compacted away — the registry reports its age).
 
-## 8. Provisional constants (defaults; configurable)
+## 8. Provisional constants
 
 | Constant | Provisional default | Owner / notes |
 |----------|--------------------|---------------|
@@ -174,10 +175,11 @@ compacted away — the registry reports its age).
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |
 | `max_write_batch_size` | `32` | server plain-write coalescing; `1` disables (ADR-087) |
-| `maintenance_drain_timeout` | `30s` | `Busy` on timeout |
-| `max_index_key_bytes` | `2_048` | encoded `OrderKey`; oversize ⇒ unencodable |
-| `max_result_nesting_depth` | `64` | `ResultCell` recursion; `ResourceLimit` above |
+| `maintenance_drain_timeout` | `30s` | **Planned; not available today** (no such setting exists; see §6). `Busy` on timeout |
+| `max_index_key_bytes` | `2_048` | encoded `OrderKey`; oversize ⇒ unencodable. A fixed constant today, not configurable |
+| `max_result_nesting_depth` | `64` | `ResultCell` recursion; `ResourceLimit` above. A fixed constant today, not configurable |
 | `max_log_event_bytes` | `16_384` (16 KiB) | logging record ceiling (ADR-054) |
 
-These are **provisional defaults**; a change to a value that feeds a **hard floor**
+These are **provisional defaults**. The rows not marked otherwise are settings of the database, the write
+limits, the logging configuration or the server; a change to a value that feeds a **hard floor**
 (`perf-contract.md`) is a documented decision, not a silent edit.

@@ -1,5 +1,5 @@
 //! [`label_seek`] — the label index seek surface (P3 scope item 1, ADR-031). `label_index` is P1's
-//! mandatory, transactionally-maintained `(LabelId, NodeId)` durable ordered keyspace; there is no P3 backfill
+//! mandatory, transactionally-maintained `(LabelId, NodeId)` durable ordered keyspace; there is no backfill
 //! and no in-memory bitmap (that's deferred to P7, where a bitmap gets the same
 //! `cache_applied_seq`/fallback treatment as `CachedTopology` rather than weaker snapshot-coherence
 //! guarantees here). This module just exposes the storage-layer prefix seek to the planner.

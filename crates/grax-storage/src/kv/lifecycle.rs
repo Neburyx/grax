@@ -324,7 +324,10 @@ pub fn destroy_database(path: impl AsRef<Path>) -> Result<(), StorageError> {
     SelectedDatabaseLifecycle::destroy(&target)
 }
 
-/// Copy one closed database through the selected storage lifecycle.
+/// Copy one closed database through the selected storage lifecycle. The retained API currently
+/// refuses a directory database, which is the only kind there is, so a call that passes the
+/// preflight validation (which can itself return other errors, such as a busy database) returns the
+/// unsupported-copy error until directory copy exists.
 pub fn copy_database(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,

@@ -4,7 +4,7 @@
 //! to a fresh database.
 
 use grax_core::{ErrorCode, NodeId, PropMap};
-use grax_storage::{Database, FaultPlan, StorageError};
+use grax_storage::{Database, FaultPlan, FaultStatusKind, StorageError};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -89,6 +89,56 @@ fn one_shot_commit_failure_is_spent_after_one_commit() {
     let fresh = target("mechanics-one-shot-fresh");
     let owned = create(&fresh, &plan).expect("the arm is spent");
     commit_node(owned.handle()).expect("the arm is spent");
+}
+
+#[test]
+fn a_status_arm_is_spent_after_one_commit_and_a_later_arm_replaces_either_form() {
+    let plan = FaultPlan::new();
+    let authority = target("mechanics-status");
+    let owned = create(&authority, &plan).unwrap();
+    let db = owned.handle();
+
+    plan.arm_next_commit_failure_with_status(FaultStatusKind::Corruption, "Corruption: x");
+    let error = commit_node(db).expect_err("the armed status must fail the commit");
+    assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
+    commit_node(db).expect("the status arm is spent after one commit");
+
+    // The two forms share one slot: the later arm wins, whichever form came first.
+    plan.arm_next_commit_failure_with_payload("replaced payload");
+    plan.arm_next_commit_failure_with_status(FaultStatusKind::Busy, "Resource busy: x");
+    let error = commit_node(db).expect_err("the status replaced the payload");
+    assert!(matches!(error, StorageError::Busy { .. }), "{error:?}");
+    commit_node(db).expect("only one form fires, once");
+
+    plan.arm_next_commit_failure_with_status(FaultStatusKind::Busy, "Resource busy: x");
+    plan.arm_next_commit_failure_with_payload("replacing payload");
+    let error = commit_node(db).expect_err("the payload replaced the status");
+    assert!(
+        matches!(&error, StorageError::Io(text) if text == "replacing payload"),
+        "{error:?}"
+    );
+    commit_node(db).expect("only one form fires, once");
+
+    plan.arm_next_commit_failure_with_payload("first payload");
+    plan.arm_next_commit_failure_with_payload("second payload");
+    let error = commit_node(db).expect_err("the second payload replaced the first");
+    assert!(
+        matches!(&error, StorageError::Io(text) if text == "second payload"),
+        "{error:?}"
+    );
+    commit_node(db).expect("the replaced payload never fires");
+
+    plan.arm_next_commit_failure_with_status(FaultStatusKind::TryAgain, "first status");
+    plan.arm_next_commit_failure_with_status(FaultStatusKind::Corruption, "second status");
+    let error = commit_node(db).expect_err("the second status replaced the first");
+    assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
+    commit_node(db).expect("the replaced status never fires");
+    drop(owned);
+
+    // A consumed status stays spent when the same plan is attached to a fresh store.
+    let fresh = target("mechanics-status-fresh");
+    let owned = create(&fresh, &plan).expect("the status arm is spent");
+    commit_node(owned.handle()).expect("the status arm is spent");
 }
 
 #[test]

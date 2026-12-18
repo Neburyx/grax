@@ -177,9 +177,13 @@ the commit's writes are pending and before the engine commit. The no-space budge
 write batch, and the durability-stage panic fires before the engine commit. It cannot model a failure
 after the engine applied a commit, or a partial sync.
 
+The one-shot commit failure holds one slot with two forms: a payload returned verbatim, or a neutral status
+kind with a message that the backend classifies as it would a real status at its commit. A later arm of
+either form replaces the earlier.
+
 | Family | Construction/arm method(s) | Configuration method | Release/notification/observation control(s) |
 |---|---|---|---|
-| `commit_failure` | `arm_next_commit_failure`, `arm_next_commit_failure_with_payload` | (none) | (none) |
+| `commit_failure` | `arm_next_commit_failure`, `arm_next_commit_failure_with_payload`, `arm_next_commit_failure_with_status` | (none) | (none) |
 | `no_space` | `arm_no_space_after_bytes` | (none) | (none) |
 | `intermittent` | `arm_intermittent_commit_failure` | (none) | (none) |
 | `blocked_commit` | `arm_blocked_commit` | (none) | `release_blocked_commit`, `blocked_commit_arrivals`, `wait_until_blocked_commit_arrived` |

@@ -4579,6 +4579,150 @@ mod embedded_gate {
         }
     }
 
+    /// An engine-shaped status injected at the commit of a facade write reaches the public error as
+    /// the stable classified outcome: the right code and public message, none of the engine's text,
+    /// the commit sequence and rows unchanged, and the next write committing normally.
+    #[test]
+    fn an_injected_commit_status_reaches_the_public_error_as_a_stable_outcome() {
+        use grax_query::ExecError;
+        use grax_storage::{FaultStatusKind, StorageError};
+
+        const SECRET: &str = "FacadeEngineSecret4c1f";
+        const CORRUPTION: &str = "The database contains invalid or corrupted data.";
+        const BUSY: &str = "The database is busy; try again later.";
+        const IO: &str = "The storage operation failed.";
+
+        type Shape = fn(&StorageError) -> bool;
+        let cases: [(FaultStatusKind, String, Shape, grax::ErrorCode, &str); 4] = [
+            (
+                FaultStatusKind::Corruption,
+                format!("Corruption: {SECRET}"),
+                |e| matches!(e, StorageError::Corrupt(t) if t == "engine-reported corruption at commit"),
+                grax::ErrorCode::Corruption,
+                CORRUPTION,
+            ),
+            (
+                FaultStatusKind::Busy,
+                format!("Resource busy: {SECRET}"),
+                |e| matches!(e, StorageError::Busy { reason } if reason == "write conflict at commit"),
+                grax::ErrorCode::Busy,
+                BUSY,
+            ),
+            (
+                FaultStatusKind::Io,
+                format!("IO error: No space left on device: {SECRET}"),
+                |e| matches!(e, StorageError::NoSpace),
+                grax::ErrorCode::IoError,
+                IO,
+            ),
+            (
+                FaultStatusKind::Incomplete,
+                format!("Result incomplete: IO error: No space left on device: {SECRET}"),
+                |e| matches!(e, StorageError::WriteStopped),
+                grax::ErrorCode::IoError,
+                IO,
+            ),
+        ];
+
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("facade-injected-status").unwrap(),
+        );
+        let plan = grax_storage::FaultPlan::new();
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let storage =
+                grax_storage::Database::create_with_fault_plan_for_test(path, plan.clone())
+                    .unwrap();
+            grax::Database::from_storage_for_test(storage)
+        })
+        .unwrap();
+        let db = owned.handle();
+        db.begin_shutdown();
+        db.join().unwrap();
+
+        for (n, (kind, message, shape, code, public)) in cases.into_iter().enumerate() {
+            let sequence = db.storage().commit_seq().unwrap();
+            let nodes = db.storage().node_count().unwrap();
+            plan.arm_next_commit_failure_with_status(kind, message);
+            let error = db
+                .session()
+                .run(&format!("CREATE (:FaultCase{n} {{n: {n}}})"), params! {})
+                .expect_err("the armed status fails the write");
+            assert!(
+                matches!(&error, grax::Error::Exec(ExecError::Storage(e)) if shape(e)),
+                "case {n}: {error:?}"
+            );
+            assert_eq!(error.code(), code, "case {n}");
+            assert_eq!(error.code().public_message(), public, "case {n}");
+            assert!(
+                !format!("{error} {error:?}").contains(SECRET),
+                "case {n}: {error:?}"
+            );
+            assert_eq!(db.storage().commit_seq().unwrap(), sequence, "case {n}");
+            assert_eq!(db.storage().node_count().unwrap(), nodes, "case {n}");
+
+            db.session()
+                .run(&format!("CREATE (:FaultCase{n}Ok {{n: {n}}})"), params! {})
+                .expect("the next write commits");
+            assert_eq!(db.storage().commit_seq().unwrap(), sequence + 1, "case {n}");
+            assert_eq!(db.storage().node_count().unwrap(), nodes + 1, "case {n}");
+        }
+
+        // Index DDL collapses a commit failure to its code, with the same public message.
+        for (kind, message, code, public, name) in [
+            (
+                FaultStatusKind::Corruption,
+                format!("Corruption: {SECRET}"),
+                grax::ErrorCode::Corruption,
+                CORRUPTION,
+                "FaultDdlA",
+            ),
+            (
+                FaultStatusKind::Io,
+                format!("IO error: No space left on device: {SECRET}"),
+                grax::ErrorCode::IoError,
+                IO,
+                "FaultDdlB",
+            ),
+        ] {
+            let sequence = db.storage().commit_seq().unwrap();
+            let nodes = db.storage().node_count().unwrap();
+            plan.arm_next_commit_failure_with_status(kind, message);
+            let error = db
+                .session()
+                .run_statement_controlled(
+                    &format!("CREATE INDEX ON :{name}(email)"),
+                    params! {},
+                    &grax::CancellationToken::new(),
+                    None,
+                )
+                .expect_err("the armed status fails the DDL commit");
+            assert!(
+                matches!(&error, grax::Error::DdlFailed(c) if *c == code),
+                "{name}: {error:?}"
+            );
+            assert_eq!(error.code().public_message(), public, "{name}");
+            assert!(!format!("{error} {error:?}").contains(SECRET), "{name}");
+            assert!(db.indexes().unwrap().value().is_empty(), "{name}");
+            assert_eq!(db.storage().commit_seq().unwrap(), sequence, "{name}");
+            assert_eq!(db.storage().node_count().unwrap(), nodes, "{name}");
+            db.session()
+                .run(&format!("CREATE (:{name}Ok {{n: 1}})"), params! {})
+                .expect("the next write commits");
+            assert_eq!(db.storage().commit_seq().unwrap(), sequence + 1, "{name}");
+        }
+
+        // After a reopen the failed DDL left no index and no job row.
+        drop(owned);
+        let reopened_owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+        let reopened = reopened_owned.handle();
+        reopened.begin_shutdown();
+        reopened.join().unwrap();
+        assert!(reopened.indexes().unwrap().value().is_empty());
+        assert!(reopened.index_job(0).unwrap().value().is_none());
+        reopened_owned.close().unwrap();
+    }
+
     /// AC4 (Story S4): every existing uncontrolled `Session::run` scenario — read, auto-commit write,
     /// and DDL-through-the-read-pipeline rejection — behaves exactly as it did before sub-slice 2c
     /// added `Session::run_controlled`. This test never calls `run_controlled`. `cargo xtask gate 6`

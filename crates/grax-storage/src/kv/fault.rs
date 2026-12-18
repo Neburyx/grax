@@ -1,7 +1,8 @@
 //! Backend-neutral fault-injection vocabulary (RD-009, Phase R Slice 6). A `FaultPlan` is a live,
 //! `Clone`-able handle: a test arms it after construction, and the selected implementation consumes
 //! it at its own commit boundary. Inactive by default. Six capabilities exist: a one-shot commit
-//! failure (optionally with a caller-supplied payload), a persistent semantic no-space byte budget, a
+//! failure (with a caller-supplied payload, or with an engine-shaped status the backend classifies
+//! as it would a real one), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both counter-poll
 //! and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot durability-
 //! stage panic. Each capability landed alongside its own first real caller -- no unused capability
@@ -14,6 +15,28 @@ use std::sync::Mutex;
 const DEFAULT_COMMIT_FAILURE_PAYLOAD: &str =
     "injected commit-time write failure (neutral fault plan)";
 
+/// The neutral statuses a test can inject at a commit. They name a kind of engine refusal and carry
+/// no engine type; the backend decides what each becomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultStatusKind {
+    Io,
+    Corruption,
+    Busy,
+    TryAgain,
+    Incomplete,
+}
+
+/// The one-shot commit failure that is armed: a payload returned verbatim, or a status the backend
+/// classifies. The two forms share one slot, so arming either replaces whichever was armed.
+#[derive(Debug)]
+pub(crate) enum CommitFailure {
+    Payload(String),
+    Status {
+        kind: FaultStatusKind,
+        message: String,
+    },
+}
+
 /// Test-only; re-exported at the crate root, doc-hidden there. Portable -- contains no engine type.
 #[derive(Debug, Default, Clone)]
 pub struct FaultPlan {
@@ -22,7 +45,7 @@ pub struct FaultPlan {
 
 #[derive(Debug, Default)]
 struct FaultState {
-    commit_failure_payload: Mutex<Option<String>>,
+    commit_failure: Mutex<Option<CommitFailure>>,
     no_space_remaining_bytes: Mutex<Option<u64>>,
     intermittent_commit_failure_armed: std::sync::atomic::AtomicBool,
     blocked_commit: Mutex<BlockedCommitState>,
@@ -67,13 +90,28 @@ impl FaultPlan {
     /// commit-failure mode as [`Self::arm_next_commit_failure`], with the message a test needs to
     /// scan for in its own redaction proof instead of the generic default.
     pub fn arm_next_commit_failure_with_payload(&self, payload: impl Into<String>) {
-        *self.state.commit_failure_payload.lock().unwrap() = Some(payload.into());
+        *self.state.commit_failure.lock().unwrap() = Some(CommitFailure::Payload(payload.into()));
     }
 
-    /// Consumed by the selected implementation at its commit boundary: `Some(payload)` at most once
+    /// Arm exactly one future commit to fail with an engine-shaped status. The backend classifies it
+    /// as it would a real status of that kind with that message, so a test sees the stable outcome
+    /// and not the text. One-shot, and sharing its slot with
+    /// [`Self::arm_next_commit_failure_with_payload`]: the later arm replaces the earlier.
+    pub fn arm_next_commit_failure_with_status(
+        &self,
+        kind: FaultStatusKind,
+        message: impl Into<String>,
+    ) {
+        *self.state.commit_failure.lock().unwrap() = Some(CommitFailure::Status {
+            kind,
+            message: message.into(),
+        });
+    }
+
+    /// Consumed by the selected implementation at its commit boundary: `Some(failure)` at most once
     /// per arm, `None` when inactive. `pub(crate)` -- never called from outside `grax-storage`.
-    pub(crate) fn take_commit_failure(&self) -> Option<String> {
-        self.state.commit_failure_payload.lock().unwrap().take()
+    pub(crate) fn take_commit_failure(&self) -> Option<CommitFailure> {
+        self.state.commit_failure.lock().unwrap().take()
     }
 
     /// Arm a persistent semantic no-space budget: every subsequent write whose length exceeds the

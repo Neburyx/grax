@@ -8,12 +8,22 @@
 use std::path::Path;
 
 #[cfg(any(test, feature = "fault-injection"))]
-use crate::{kv::fault::FaultPlan, StorageError};
+use rocksdb::ErrorKind;
+
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::{
+    kv::fault::{CommitFailure, FaultPlan, FaultStatusKind},
+    StorageError,
+};
 
 #[cfg(any(test, feature = "fault-injection"))]
 use super::definitions::create_reserved;
 #[cfg(any(test, feature = "fault-injection"))]
-use super::{definitions::NativeTxn, RocksDatabaseOwner};
+use super::{
+    definitions::NativeTxn,
+    status::{classify, Site},
+    RocksDatabaseOwner,
+};
 
 #[cfg(any(test, feature = "fault-injection"))]
 impl RocksDatabaseOwner {
@@ -30,6 +40,18 @@ impl RocksDatabaseOwner {
     }
 }
 
+/// The engine status kind an injected neutral kind stands for.
+#[cfg(any(test, feature = "fault-injection"))]
+fn engine_kind(kind: FaultStatusKind) -> ErrorKind {
+    match kind {
+        FaultStatusKind::Io => ErrorKind::IOError,
+        FaultStatusKind::Corruption => ErrorKind::Corruption,
+        FaultStatusKind::Busy => ErrorKind::Busy,
+        FaultStatusKind::TryAgain => ErrorKind::TryAgain,
+        FaultStatusKind::Incomplete => ErrorKind::Incomplete,
+    }
+}
+
 #[cfg(any(test, feature = "fault-injection"))]
 impl RocksDatabaseOwner {
     /// Runs the plan's armed faults against one pending commit, in a fixed order.
@@ -37,8 +59,14 @@ impl RocksDatabaseOwner {
         let Some(plan) = &self.faults else {
             return Ok(());
         };
-        if let Some(payload) = plan.take_commit_failure() {
-            return Err(StorageError::Io(payload));
+        match plan.take_commit_failure() {
+            None => {}
+            Some(CommitFailure::Payload(payload)) => return Err(StorageError::Io(payload)),
+            Some(CommitFailure::Status { kind, message }) => {
+                // Always at the commit site, also when the plan is consumed by the initialization
+                // commit, so the guarded call at both commit sites stays as it is.
+                return Err(classify(&engine_kind(kind), &message, Site::Commit));
+            }
         }
         // A budget rejects only a length above what remains, so the charge must never be zero: the
         // pending batch has a positive size even for the smallest commit.

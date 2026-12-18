@@ -27,7 +27,7 @@ pub use db::{
 pub use gate::{WriteGateTurns, WriteGateWaiters};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
-pub use kv::fault::FaultPlan;
+pub use kv::fault::{FaultPlan, FaultStatusKind};
 pub use kv::identity::{
     CompatibilityMismatch, DetectedIdentity, EngineIdentity, IntendedIdentity, LayoutFinding,
     RecordedEngine,

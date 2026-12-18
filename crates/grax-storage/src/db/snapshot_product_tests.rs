@@ -2,22 +2,29 @@
 //! failures are typed and return the lease and registry counts to what they were, and one held
 //! product serves the database consumers and its cursors from one state.
 
-use std::ops::Bound;
+use std::{mem::size_of, ops::Bound};
 
 use grax_core::{EdgeId, LabelId, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-use super::{consistency_in, index_ddl_rows_in, CfId, Database, LogicalValue, WriteLimits};
+use super::{
+    any_catalog_row_in_state, consistency_in, due_index_jobs_in, index_ddl_rows_in,
+    terminal_index_job_count, CfId, Database, DictKind, LogicalValue, MeasurementAvailability,
+    MemoryOwner, Reservation, SnapshotLease, WriteLimits,
+};
 use crate::kv::{
     owner::LeaseObservation,
-    point::PointRead,
-    traversal::{SnapshotDiagnostics, SnapshotTraversal, TraversalBound, TraversalBounds},
+    point::{PointRead, ValueGuard},
+    traversal::{
+        OwnedTraversal, SnapshotDiagnostics, SnapshotTraversal, TraversalBound, TraversalBounds,
+    },
     write::WriteSession,
 };
 use crate::{
-    tables, IndexReadProduct, SegmentOutcome, SnapshotRead, StorageError, TopologyReadProduct,
-    TraversalScanProduct,
+    prop_index::IndexState, tables, GraphStats, IndexReadProduct, RefCatalog, SegmentOutcome,
+    SnapshotRead, StorageError, StoreGraphStats, TopologyReadProduct, TraversalScanProduct,
 };
+use crate::{Catalog, QueryReadProduct};
 
 fn owned_db(tag: &str, limits: WriteLimits) -> OwnedTemporaryDatabase<Database> {
     let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
@@ -204,8 +211,10 @@ fn a_refused_cursor_reservation_in_each_constructor_releases_its_traversal() {
 }
 
 /// The ids the fixture allocates. Nodes and edges are numbered in creation order from zero.
+#[derive(Clone)]
 struct Fixture {
     person: LabelId,
+    knows: RelTypeId,
     age: PropKeyId,
     rank: PropKeyId,
     /// `(index id, generation)` of the two indexes: the first is built, the second is not.
@@ -267,6 +276,7 @@ fn state_a(db: &Database) -> Fixture {
     };
     Fixture {
         person,
+        knows,
         age,
         rank,
         indexes: [id(&first), id(&second)],
@@ -297,6 +307,89 @@ fn state_b(db: &Database, f: &Fixture) {
     drive_to_completion(db, f.jobs[1]);
 }
 
+fn rows(lease: &SnapshotLease, family: CfId) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut cursor = lease.traverse(family, TraversalBounds::UNBOUNDED).unwrap();
+    let mut out = Vec::new();
+    while let Some(entry) = cursor.next_entry().unwrap() {
+        out.push((entry.key().to_vec(), entry.value().to_vec()));
+    }
+    out
+}
+
+fn dictionary(product: &SnapshotRead, kind: DictKind, names: &[&str]) -> String {
+    format!(
+        "{:?}",
+        names
+            .iter()
+            .map(|name| product.dict_id_raw(kind, name).unwrap())
+            .collect::<Vec<_>>()
+    )
+}
+
+/// What one family contributes to the observation: its rows and count where the lease reads them,
+/// else the product accessors that read it.
+fn family_name(family: CfId) -> &'static str {
+    family.descriptor().name
+}
+
+fn family_digest(product: &SnapshotRead, f: &Fixture, family: CfId) -> String {
+    let lease = product.lease();
+    match family {
+        CfId::LabelFwd => dictionary(product, DictKind::Label, &["Person", "Admin"]),
+        CfId::ReltypeFwd => dictionary(product, DictKind::RelType, &["KNOWS", "LIKES"]),
+        CfId::PropkeyFwd => dictionary(product, DictKind::PropKey, &["age", "rank"]),
+        CfId::StatLabelCount => {
+            // Only labels with nodes have a row, so the interned but unused label adds none.
+            assert_eq!(lease.entry_count(family).unwrap(), 1);
+            let admin = product.dict_id_raw(DictKind::Label, "Admin").unwrap();
+            format!(
+                "{:?}",
+                [Some(f.person.get()), admin]
+                    .map(|id| id.map(|id| product.label_cardinality(LabelId(id)).unwrap()))
+            )
+        }
+        CfId::IndexNextGeneration => format!(
+            "{:?}",
+            f.indexes.map(|(id, _)| lease
+                .point_get(family, LogicalValue::U32(id))
+                .unwrap()
+                .map(|guard| guard.as_bytes().to_vec()))
+        ),
+        CfId::StatIndexEntryCount | CfId::StatIndexDistinctCount => format!(
+            "{:?}",
+            f.indexes
+                .map(|(id, generation)| if family == CfId::StatIndexEntryCount {
+                    product.index_entry_count(id, generation).unwrap()
+                } else {
+                    product.index_distinct_count(id, generation).unwrap()
+                })
+        ),
+        _ => {
+            let stored = rows(lease, family);
+            // Four families can be traversed but not counted; the other thirteen must agree.
+            let uncountable = [
+                CfId::Meta,
+                CfId::PropIndex,
+                CfId::IndexCatalog,
+                CfId::IndexJobs,
+            ];
+            if uncountable.contains(&family) {
+                assert!(matches!(
+                    lease.entry_count(family),
+                    Err(StorageError::Codec(_))
+                ));
+            } else {
+                assert_eq!(
+                    stored.len() as u64,
+                    lease.entry_count(family).unwrap(),
+                    "{family:?}"
+                );
+            }
+            format!("{stored:?}")
+        }
+    }
+}
+
 fn drain<I: Iterator<Item = Result<T, StorageError>>, T>(cursor: I) -> Vec<T> {
     cursor.collect::<Result<Vec<_>, _>>().unwrap()
 }
@@ -314,6 +407,293 @@ fn age_range(f: &Fixture, low: i64, high: i64) -> (Vec<u8>, Vec<u8>) {
     };
     (key(low, 0), key(high, u64::MAX))
 }
+
+type Observed = Vec<(&'static str, String)>;
+
+fn put(out: &mut Observed, name: &'static str, shown: impl std::fmt::Debug) {
+    out.push((name, format!("{shown:?}")));
+}
+
+fn value<'a>(observed: &'a Observed, name: &str) -> &'a str {
+    &observed.iter().find(|(n, _)| *n == name).unwrap().1
+}
+
+/// A node reduced to comparable fields: hydrated values have no equality of their own.
+/// `(id, label ids, (property key, shown value) pairs)`.
+type NodeFields = (u64, Vec<u32>, Vec<(u32, String)>);
+
+fn node_fields(node: Option<crate::NodeSnapshot>) -> Option<NodeFields> {
+    node.map(|n| {
+        let labels = n.labels.iter().map(|l| l.get()).collect();
+        let props = n
+            .props
+            .iter()
+            .map(|(k, v)| (k.get(), format!("{v:?}")))
+            .collect();
+        (n.id.get(), labels, props)
+    })
+}
+
+fn edge_fields(edge: Option<crate::EdgeSnapshot>) -> Option<(u64, u32, u64, u64)> {
+    edge.map(|e| {
+        assert!(
+            e.props.is_empty(),
+            "the fixture's edges carry no properties"
+        );
+        (e.id.get(), e.ty.get(), e.src.get(), e.dst.get())
+    })
+}
+
+/// Everything the product and the database consumers report about one held product. It opens
+/// nothing, and asserts so: the lease counts and the registry are the same when it returns.
+fn observe(db: &Database, product: &SnapshotRead, f: &Fixture) -> Observed {
+    let (leases, registered) = (db.lease_observation_for_test(), db.open_read_txn_count());
+    let mut out: Observed = Vec::new();
+    let lease = product.lease();
+    let id = db.database_id();
+    assert_eq!(lease.commit_seq(), product.commit_seq().unwrap());
+    put(&mut out, "commit_seq", lease.commit_seq());
+    for family in CfId::ALL {
+        out.push((family_name(family), family_digest(product, f, family)));
+    }
+    let stats = StoreGraphStats::new(product);
+    let likes = RefCatalog::new(product).reltype_id("LIKES").unwrap();
+    assert_eq!(
+        product.node_count().unwrap(),
+        lease.entry_count(CfId::Nodes).unwrap()
+    );
+    assert_eq!(
+        product.edge_count().unwrap(),
+        lease.entry_count(CfId::Edges).unwrap()
+    );
+    assert_eq!(
+        product.avg_degree(None).unwrap(),
+        stats.avg_degree(None).unwrap()
+    );
+    put(
+        &mut out,
+        "node 0",
+        node_fields(product.node(NodeId(0), id).unwrap()),
+    );
+    put(
+        &mut out,
+        "node 3",
+        node_fields(product.node(NodeId(3), id).unwrap()),
+    );
+    put(
+        &mut out,
+        "edge 2",
+        edge_fields(product.edge(EdgeId(2), id).unwrap()),
+    );
+    put(
+        &mut out,
+        "edge 3",
+        edge_fields(product.edge(EdgeId(3), id).unwrap()),
+    );
+    for n in [0, 3] {
+        let bytes = QueryReadProduct::peek_node_extra_bytes(product, NodeId(n), id).unwrap();
+        put(
+            &mut out,
+            if n == 0 {
+                "node 0 extra"
+            } else {
+                "node 3 extra"
+            },
+            bytes,
+        );
+    }
+    for e in [2, 3] {
+        let bytes = QueryReadProduct::peek_edge_extra_bytes(product, EdgeId(e), id).unwrap();
+        put(
+            &mut out,
+            if e == 2 {
+                "edge 2 extra"
+            } else {
+                "edge 3 extra"
+            },
+            bytes,
+        );
+    }
+    put(&mut out, "node_count", stats.node_count().unwrap());
+    put(&mut out, "edge_count", product.edge_count().unwrap());
+    put(
+        &mut out,
+        "person",
+        stats.label_cardinality(f.person).unwrap(),
+    );
+    put(&mut out, "knows", stats.reltype_count(f.knows).unwrap());
+    put(&mut out, "likes id", likes);
+    put(
+        &mut out,
+        "likes",
+        likes.map_or(0, |ty| stats.reltype_count(ty).unwrap()),
+    );
+    put(&mut out, "avg_degree", stats.avg_degree(None).unwrap());
+    put(
+        &mut out,
+        "max_degree",
+        stats.max_degree_upper_bound().unwrap(),
+    );
+    put(
+        &mut out,
+        "admin",
+        product.dict_id_raw(DictKind::Label, "Admin").unwrap(),
+    );
+    put(
+        &mut out,
+        "label 1",
+        product.dict_name_raw(DictKind::Label, 1).unwrap(),
+    );
+    put(
+        &mut out,
+        "reltype 1",
+        product.dict_name_raw(DictKind::RelType, 1).unwrap(),
+    );
+    put(
+        &mut out,
+        "topology",
+        (
+            product.degree(0, 0, None).unwrap(),
+            product.self_loop_degree(2, None).unwrap(),
+            product.pair(0, 2, None, true).unwrap(),
+        ),
+    );
+    let definition = |prop: PropKeyId| {
+        product
+            .index_definition(f.person.get(), prop.get())
+            .unwrap()
+    };
+    put(
+        &mut out,
+        "definition",
+        [definition(f.age), definition(f.rank)],
+    );
+    let states: Vec<_> = f
+        .indexes
+        .iter()
+        .map(|&(index, generation)| {
+            product
+                .index_catalog(index, generation)
+                .unwrap()
+                .map(|r| r.state)
+        })
+        .collect();
+    put(&mut out, "catalog states", states);
+    let statuses: Vec<_> = f
+        .jobs
+        .iter()
+        .map(|&job| product.index_job(job).unwrap().map(|j| j.status))
+        .collect();
+    put(&mut out, "job statuses", statuses);
+    let mut reservation: Reservation = db.governor().try_reserve(MemoryOwner::Query, 0).unwrap();
+    let definitions = product.list_index_definitions(&mut reservation).unwrap();
+    put(
+        &mut out,
+        "definitions",
+        definitions
+            .iter()
+            .map(|d| (d.prop.get(), d.state))
+            .collect::<Vec<_>>(),
+    );
+    put(
+        &mut out,
+        "labels",
+        product.list_labels(&mut reservation).unwrap(),
+    );
+    put(
+        &mut out,
+        "reltypes",
+        product.list_relationship_types(&mut reservation).unwrap(),
+    );
+    put(
+        &mut out,
+        "propkeys",
+        product.list_property_keys(&mut reservation).unwrap(),
+    );
+    let projection = product
+        .index_job_projection(f.jobs[1], &mut reservation)
+        .unwrap();
+    put(
+        &mut out,
+        "projection",
+        projection.map(|p| (p.label_name, p.property_name, p.record.status)),
+    );
+    put(&mut out, "due", due_index_jobs_in(lease).unwrap());
+    put(&mut out, "ddl", index_ddl_rows_in(lease).unwrap());
+    put(
+        &mut out,
+        "terminal jobs",
+        terminal_index_job_count(lease).unwrap(),
+    );
+    put(
+        &mut out,
+        "building",
+        any_catalog_row_in_state(lease, IndexState::Building).unwrap(),
+    );
+    put(
+        &mut out,
+        "space",
+        Database::logical_space_report(lease).unwrap(),
+    );
+    put(&mut out, "consistency", consistency_in(lease));
+    put(
+        &mut out,
+        "label cursor",
+        drain(product.label_cursor(f.person.get(), None).unwrap()),
+    );
+    put(
+        &mut out,
+        "out cursor",
+        drain(product.out_cursor(0, None, None).unwrap()),
+    );
+    put(
+        &mut out,
+        "in cursor",
+        drain(product.in_cursor(2, None, None).unwrap()),
+    );
+    put(
+        &mut out,
+        "node cursor",
+        drain(product.all_nodes_cursor(None).unwrap()),
+    );
+    for (name, (low, high)) in [
+        ("ages 10-12", age_range(f, 10, 12)),
+        ("ages 20-40", age_range(f, 20, 40)),
+    ] {
+        let cursor = product.prop_index_cursor(Bound::Included(&low), Bound::Included(&high), None);
+        put(&mut out, name, drain(cursor.unwrap()));
+    }
+    assert_eq!(
+        db.lease_observation_for_test(),
+        leases,
+        "an observation opens no lease"
+    );
+    assert_eq!(db.open_read_txn_count(), registered);
+    out
+}
+
+const CHANGED: [CfId; 20] = [
+    CfId::Meta,
+    CfId::Nodes,
+    CfId::Edges,
+    CfId::LabelFwd,
+    CfId::LabelRev,
+    CfId::ReltypeFwd,
+    CfId::ReltypeRev,
+    CfId::OutAdj,
+    CfId::InAdj,
+    CfId::OutPair,
+    CfId::LabelIndex,
+    CfId::Degree,
+    CfId::StatLabelCount,
+    CfId::StatReltypeCount,
+    CfId::SelfLoopDegree,
+    CfId::IndexCatalog,
+    CfId::PropIndex,
+    CfId::StatIndexEntryCount,
+    CfId::StatIndexDistinctCount,
+    CfId::IndexJobs,
+];
 
 /// Runs `call` and returns its result, asserting it opened exactly one lease.
 fn opening_one_lease<T>(db: &Database, call: impl FnOnce() -> T) -> T {
@@ -505,4 +885,181 @@ fn cursors_from_one_product_share_its_state_and_release_in_order() {
         opened.leases_opened
     );
     owned.close().unwrap();
+}
+
+#[test]
+fn every_consumer_reads_the_one_state_of_a_held_product() {
+    let owned = owned_db("one-product-state", WriteLimits::default());
+    let db = owned.handle();
+    let f = state_a(db);
+
+    // The product outlives the scope that created it, and is the one moved to the worker below.
+    let held = {
+        let creator = db.clone();
+        creator.snapshot_read().unwrap()
+    };
+    let transaction = db.begin_read().unwrap();
+    let before = observe(db, &held, &f);
+    assert_eq!(observe(db, transaction.snapshot().unwrap(), &f), before);
+
+    state_b(db, &f);
+    let fresh = db.snapshot_read().unwrap();
+    assert_eq!(db.lease_observation_for_test().live_leases, 3);
+    assert_eq!(db.open_read_txn_count(), 3);
+    assert_eq!(observe(db, &held, &f), before);
+    assert_eq!(observe(db, transaction.snapshot().unwrap(), &f), before);
+    let on_a_worker = {
+        let (db, f) = (db.clone(), f.clone());
+        std::thread::spawn(move || (observe(&db, &held, &f), held))
+    };
+    let (seen, held) = on_a_worker.join().unwrap();
+    assert_eq!(seen, before);
+
+    let after = observe(db, &fresh, &f);
+    for family in CfId::ALL {
+        let name = family_name(family);
+        assert_eq!(
+            value(&before, name) != value(&after, name),
+            CHANGED.contains(&family),
+            "{name}"
+        );
+    }
+    let sequence = |observed: &Observed| value(observed, "commit_seq").parse::<u64>().unwrap();
+    assert_eq!(transaction.commit_seq(), sequence(&before));
+    assert!(sequence(&after) > sequence(&before));
+    for (name, from, to) in pins(&f) {
+        assert_eq!(
+            (value(&before, name), value(&after, name)),
+            (&*from, &*to),
+            "{name}"
+        );
+    }
+
+    drop((held, transaction, fresh));
+    nothing_held(db);
+    owned.close().unwrap();
+}
+
+#[test]
+fn due_jobs_are_read_through_one_product_while_due_and_after_completion() {
+    let owned = owned_db("helper-due-jobs", WriteLimits::default());
+    let db = owned.handle();
+    let f = state_a(db);
+    let check = |expected: Vec<crate::prop_index::IndexJobId>| {
+        let fresh = db.snapshot_read().unwrap();
+        let before = db.lease_observation_for_test();
+        assert_eq!(due_index_jobs_in(fresh.lease()).unwrap(), expected);
+        assert_eq!(
+            db.lease_observation_for_test(),
+            before,
+            "the helper opens nothing"
+        );
+        assert_eq!(
+            opening_one_lease(db, || db.due_index_jobs().unwrap()),
+            expected
+        );
+    };
+    check(vec![crate::prop_index::IndexJobId(f.jobs[1])]);
+    drive_to_completion(db, f.jobs[1]);
+    check(Vec::new());
+    nothing_held(db);
+    owned.close().unwrap();
+}
+
+#[test]
+fn lifecycle_measurements_read_the_logical_report_through_one_lease() {
+    let owned = owned_db("helper-lifecycle", WriteLimits::default());
+    let db = owned.handle();
+    let f = state_a(db);
+    state_b(db, &f);
+    let measured = opening_one_lease(db, || db.lifecycle_measurements().unwrap());
+    let fresh = db.snapshot_read().unwrap();
+    let before = db.lease_observation_for_test();
+    let logical = Database::logical_space_report(fresh.lease()).unwrap();
+    assert_eq!(
+        db.lease_observation_for_test(),
+        before,
+        "the helper opens nothing"
+    );
+    assert_eq!(measured.logical, logical);
+    assert!(matches!(
+        measured.backend_stored_bytes,
+        MeasurementAvailability::Available(_)
+    ));
+    assert!(matches!(
+        measured.backend_live_bytes,
+        MeasurementAvailability::Available(_)
+    ));
+    assert!(matches!(
+        measured.store_file_count,
+        MeasurementAvailability::Available(_)
+    ));
+    assert!(matches!(
+        measured.wal_bytes,
+        MeasurementAvailability::Unavailable
+    ));
+
+    drop(fresh);
+    nothing_held(db);
+    owned.close().unwrap();
+}
+
+/// What each reading reports in the held state and in the current one: `(name, before, after)`.
+#[rustfmt::skip]
+fn pins(f: &Fixture) -> Vec<(&'static str, String, String)> {
+    let due = format!("[IndexJobId({})]", f.jobs[1]);
+    let table = [
+        ("node 0", r#"Some((0, [0], [(0, "Int(10)"), (1, "Int(1)")]))"#, r#"Some((0, [0], [(0, "Int(15)"), (1, "Int(1)")]))"#),
+        ("node 3", "None", r#"Some((3, [0], [(0, "Int(40)"), (1, "Int(4)")]))"#),
+        ("edge 2", "Some((2, 0, 2, 2))", "None"),
+        ("edge 3", "None", "Some((3, 1, 0, 2))"),
+        ("edge 2 extra", "Some(0)", "None"),
+        ("edge 3 extra", "None", "Some(0)"),
+        ("node_count", "3", "5"),
+        ("edge_count", "3", "4"),
+        ("person", "3", "5"),
+        ("knows", "3", "2"),
+        ("likes", "0", "2"),
+        ("likes id", "None", "Some(RelTypeId(1))"),
+        ("definition", "[Some((IndexId(0), Generation(0))), Some((IndexId(1), Generation(0)))]", "[Some((IndexId(0), Generation(0))), Some((IndexId(1), Generation(0)))]"),
+        ("index_next_generation", "[Some([0, 0, 0, 1]), Some([0, 0, 0, 1])]", "[Some([0, 0, 0, 1]), Some([0, 0, 0, 1])]"),
+        ("space", "SpaceReport { node_records: 51, edge_records: 36, b_adjacency: 168, e_pair_index: 84, degree_counters: 125, label_index: 36, stats_meta: 339, prop_index: 84 }", "SpaceReport { node_records: 85, edge_records: 48, b_adjacency: 224, e_pair_index: 112, degree_counters: 168, label_index: 60, stats_meta: 351, prop_index: 280 }"),
+        ("avg_degree", "1.0", "0.8"),
+        ("max_degree", "6", "10"),
+        ("admin", "None", "Some(1)"),
+        ("label 1", "None", r#"Some("Admin")"#),
+        ("reltype 1", "None", r#"Some("LIKES")"#),
+        ("topology", "(1, 1, [])", "(2, 0, [(3, 1)])"),
+        ("stat_label_count", "[Some(3), None]", "[Some(5), Some(0)]"),
+        ("stat_index_entry_count", "[3, 0]", "[5, 5]"),
+        ("stat_index_distinct_count", "[3, 0]", "[5, 5]"),
+        ("catalog states", "[Some(Online), Some(Building)]", "[Some(Online), Some(Online)]"),
+        ("job statuses", "[Some(Online), Some(Building)]", "[Some(Online), Some(Online)]"),
+        ("definitions", "[(0, Online), (1, Building)]", "[(0, Online), (1, Online)]"),
+        ("labels", r#"["Person"]"#, r#"["Person", "Admin"]"#),
+        ("reltypes", r#"["KNOWS"]"#, r#"["KNOWS", "LIKES"]"#),
+        ("propkeys", r#"["age", "rank"]"#, r#"["age", "rank"]"#),
+        ("projection", r#"Some(("Person", "rank", Building))"#, r#"Some(("Person", "rank", Online))"#),
+        ("terminal jobs", "1", "2"),
+        ("building", "true", "false"),
+        ("consistency", "Ok(())", "Ok(())"),
+        ("label cursor", "[0, 1, 2]", "[0, 1, 2, 3, 4]"),
+        ("out cursor", "[(0, 1, 0)]", "[(0, 1, 0), (3, 2, 1)]"),
+        ("in cursor", "[(1, 1, 0), (2, 2, 0)]", "[(1, 1, 0), (3, 0, 1)]"),
+        ("node cursor", "[0, 1, 2]", "[0, 1, 2, 3, 4]"),
+        ("ages 10-12", "[0]", "[]"),
+        ("ages 20-40", "[1, 2]", "[1, 2, 3]"),
+    ];
+    let mut out: Vec<_> = table
+        .map(|(name, before, after)| (name, before.to_owned(), after.to_owned()))
+        .into();
+    // Label slots plus a key and a value slot for each of the two properties; integers add nothing.
+    let node = size_of::<LabelId>() + 2 * (size_of::<PropKeyId>() + size_of::<Value>());
+    out.push(("node 0 extra", format!("Some({node})"), format!("Some({node})")));
+    out.push(("node 3 extra", "None".to_owned(), format!("Some({node})")));
+    // The definitions and the first job row stay put; only the second index's job row changes.
+    let ddl = |second: &str| format!("IndexDdlRowsForTest {{ definitions: [([0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0]), ([0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 0, 1, 0, 0, 0, 0])], jobs: [(0, [0, 0, 0, 0, 0, 1, 0, 1, 2]), (1, {second})] }}");
+    out.push(("ddl", ddl("[0, 1, 0, 0, 1, 0, 0, 0]"), ddl("[0, 1, 0, 0, 1, 1, 0, 1, 4]")));
+    out.push(("due", due, "[]".to_owned()));
+    out
 }

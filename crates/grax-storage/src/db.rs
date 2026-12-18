@@ -1345,19 +1345,7 @@ impl Database {
     /// by DDL activity, not graph size), so a full scan here is cheap.
     pub fn due_index_jobs(&self) -> Result<Vec<IndexJobId>, StorageError> {
         let snapshot = self.snapshot_read()?;
-        let mut cursor = snapshot
-            .lease()
-            .traverse(CfId::IndexCatalog, TraversalBounds::UNBOUNDED)?;
-        let mut out = Vec::new();
-        while let Some(entry) = cursor.next_entry()? {
-            let row: CatalogRow = decode(entry.value())?;
-            if matches!(row.state, IndexState::Building | IndexState::Dropping) {
-                if let Some(job_id) = row.job_id {
-                    out.push(job_id);
-                }
-            }
-        }
-        Ok(out)
+        due_index_jobs_in(snapshot.lease())
     }
 
     /// Autonomously retire every bare `Failed` generation (one with no cleanup already driving it)
@@ -4621,6 +4609,21 @@ fn index_ddl_rows_in(lease: &SnapshotLease) -> Result<IndexDdlRowsForTest, Stora
         jobs.push((u32::from_be_bytes(key), entry.value().to_vec()));
     }
     Ok(IndexDdlRowsForTest { definitions, jobs })
+}
+
+/// The jobs of every `Building` or `Dropping` generation, read through the one lease `lease`.
+fn due_index_jobs_in(lease: &SnapshotLease) -> Result<Vec<IndexJobId>, StorageError> {
+    let mut cursor = lease.traverse(CfId::IndexCatalog, TraversalBounds::UNBOUNDED)?;
+    let mut out = Vec::new();
+    while let Some(entry) = cursor.next_entry()? {
+        let row: CatalogRow = decode(entry.value())?;
+        if matches!(row.state, IndexState::Building | IndexState::Dropping) {
+            if let Some(job_id) = row.job_id {
+                out.push(job_id);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether any `index_catalog` row currently has `state`. A full-table scan (bounded by DDL

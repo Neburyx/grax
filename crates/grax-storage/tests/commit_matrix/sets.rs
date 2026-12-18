@@ -31,14 +31,25 @@ pub struct Set {
 /// hold or drop; an auto-committing one (a DDL call) commits itself.
 pub enum Mutation {
     Staged(for<'a> fn(&'a Database) -> WriteTxn<'a>),
-    AutoCommit(fn(&Database) -> Result<u64, StorageError>),
+    /// Runs and commits itself; the second function stages the same change in a live transaction.
+    AutoCommit(
+        fn(&Database) -> Result<u64, StorageError>,
+        for<'a> fn(&'a Database) -> WriteTxn<'a>,
+    ),
 }
 
 /// Runs a mutation to its commit and returns the commit sequence or the typed error.
 pub fn apply(db: &Database, mutation: &Mutation) -> Result<u64, StorageError> {
     match mutation {
         Mutation::Staged(stage) => commit(stage(db)),
-        Mutation::AutoCommit(run) => run(db),
+        Mutation::AutoCommit(run, _) => run(db),
+    }
+}
+
+/// Stages a set's change in a live transaction and leaves it uncommitted.
+pub fn stage<'a>(db: &'a Database, mutation: &Mutation) -> WriteTxn<'a> {
+    match mutation {
+        Mutation::Staged(stage) | Mutation::AutoCommit(_, stage) => stage(db),
     }
 }
 
@@ -66,7 +77,7 @@ pub const SETS: [Set; 4] = [
         name: "index registration",
         setup_commits: 1,
         setup: registration_setup,
-        mutation: Mutation::AutoCommit(register_index),
+        mutation: Mutation::AutoCommit(register_index, stage_registration),
         expected: registration_expected,
     },
     Set {
@@ -192,6 +203,12 @@ fn register_index(db: &Database) -> Result<u64, StorageError> {
     assert_eq!(record.status, JobStatus::Building);
     assert_eq!((record.error, record.progress), (None, None));
     db.commit_seq()
+}
+
+fn stage_registration(db: &Database) -> WriteTxn<'_> {
+    let txn = db.begin_write().unwrap();
+    txn.create_index_named_for_test("Person", "age").unwrap();
+    txn
 }
 
 fn registration_expected() -> Change {

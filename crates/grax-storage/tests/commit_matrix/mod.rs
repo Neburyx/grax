@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 
 pub mod failure;
+#[cfg(unix)]
+pub mod process;
 pub mod sets;
 
 use std::collections::BTreeMap;

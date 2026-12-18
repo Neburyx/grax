@@ -3272,6 +3272,19 @@ impl<'db> WriteTxn<'db> {
         Ok(IndexRegistration { job_id, record })
     }
 
+    /// **Test seam** (process-abort proofs): registers an index on named label and property key
+    /// inside this still-open transaction without committing, so a test can hold a DDL change
+    /// staged. Gated like the other fault-injection seams.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn create_index_named_for_test(
+        &self,
+        label: &str,
+        prop: &str,
+    ) -> Result<IndexRegistration, StorageError> {
+        self.create_index_named_impl(label, prop)
+    }
+
     /// `DROP INDEX`'s atomic withdrawal. Not `pub` — see [`WriteTxn::create_index_impl`].
     fn drop_index_impl(&self, label: LabelId, prop: PropKeyId) -> Result<IndexJobId, StorageError> {
         self.check_not_poisoned()?;

@@ -13,6 +13,9 @@
 //! leaves a consistent database.
 #![cfg(unix)]
 
+mod commit_matrix;
+
+use commit_matrix::process::{assert_aborted, terminate_within, BOUND};
 use grax_core::{RelTypeId, Value};
 use grax_storage::Database;
 use grax_testkit::{
@@ -20,7 +23,6 @@ use grax_testkit::{
     TemporaryDatabaseTarget,
 };
 use std::collections::BTreeMap;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 type Props = BTreeMap<grax_core::PropKeyId, Value>;
@@ -60,7 +62,8 @@ fn run_child(scenario: &str, path: &Path) -> ! {
         "uncommitted_single" => {
             let w = db.begin_write().unwrap();
             let _ = w.create_node(vec![], Props::new()).unwrap();
-            // fall through to abort with `w` still open and uncommitted
+            // abort with `w` still bound: the transaction is live, never rolled back
+            std::process::abort();
         }
         // A multi-statement write txn (nodes + edges) never committed: atomicity means none leak.
         "uncommitted_multi" => {
@@ -70,6 +73,7 @@ fn run_child(scenario: &str, path: &Path) -> ! {
             let c = w.create_node(vec![], Props::new()).unwrap();
             let _ = w.create_edge(a, b, RelTypeId(0), Props::new()).unwrap();
             let _ = w.create_edge(b, c, RelTypeId(0), Props::new()).unwrap();
+            std::process::abort();
         }
         // A committed prefix, then an uncommitted tail: only the prefix may survive.
         "committed_prefix_then_uncommitted" => {
@@ -78,6 +82,7 @@ fn run_child(scenario: &str, path: &Path) -> ! {
             let w = db.begin_write().unwrap();
             let _ = w.create_node(vec![], Props::new()).unwrap();
             let _ = w.create_edge(a, b, RelTypeId(0), Props::new()).unwrap();
+            std::process::abort();
         }
         other => panic!("unknown crash scenario: {other}"),
     }
@@ -108,18 +113,14 @@ fn spawn_child(scenario: &str) -> (std::process::ExitStatus, TemporaryCleanupAut
             .spawn()
     })
     .expect("spawn crash child");
-    let terminated = running.wait().expect("wait for crash child");
+    let terminated = terminate_within(running, BOUND);
     let status = terminated.status();
     (status, terminated.into_authority())
 }
 
-/// Assert the child died by a signal (aborted), not a clean exit.
+/// Assert the child ended by SIGABRT.
 fn assert_crashed(status: std::process::ExitStatus) {
-    assert!(
-        !status.success() && status.code().is_none(),
-        "child must be killed by a signal (abort), got {status:?}"
-    );
-    assert!(status.signal().is_some(), "expected a terminating signal");
+    assert_aborted(status);
 }
 
 #[test]

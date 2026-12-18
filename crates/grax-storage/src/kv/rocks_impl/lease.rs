@@ -23,7 +23,12 @@ use crate::{
     StorageError,
 };
 
-use super::{bound_family, definitions::NativeDb, io, traversal::Scan};
+use super::{
+    bound_family,
+    definitions::NativeDb,
+    status::{engine_status, Site},
+    traversal::Scan,
+};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -163,7 +168,7 @@ impl RocksSnapshotHandle {
         let db = self.db();
         let family_handle = bound_family(db, family)?;
         db.get_cf_opt(&family_handle, key, &self.lease.read_options())
-            .map_err(io)
+            .map_err(|error| engine_status(&error, Site::Read))
     }
 
     /// As [`Self::get`], but lends the engine-pinned bytes to `inspect` instead of copying them.
@@ -177,7 +182,7 @@ impl RocksSnapshotHandle {
         let family_handle = bound_family(db, family)?;
         let value = db
             .get_pinned_cf_opt(&family_handle, key, &self.lease.read_options())
-            .map_err(io)?;
+            .map_err(|error| engine_status(&error, Site::Read))?;
         inspect(value.as_deref())
     }
 
@@ -192,7 +197,8 @@ impl RocksSnapshotHandle {
             count += 1;
             iter.next();
         }
-        iter.status().map_err(io)?;
+        iter.status()
+            .map_err(|error| engine_status(&error, Site::Read))?;
         Ok(count)
     }
 }
@@ -712,7 +718,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&token), 2);
         assert!(matches!(
             cursor.next_entry(),
-            Err(crate::StorageError::Io(_))
+            Err(crate::StorageError::Corrupt(_))
         ));
         assert_eq!(owner.leases.live(), 0);
         assert_eq!(native_snapshots(&owner), Some(0));

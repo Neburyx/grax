@@ -2,7 +2,11 @@
 
 use rocksdb::{IteratorMode, ReadOptions};
 
-use super::{definitions::column_family_name, io, RocksDatabaseOwner};
+use super::{
+    definitions::column_family_name,
+    status::{engine_status, Site},
+    RocksDatabaseOwner,
+};
 use crate::{db::StoreRows, kv::family::CfId, StorageError};
 
 impl RocksDatabaseOwner {
@@ -25,7 +29,10 @@ impl RocksDatabaseOwner {
                 let rows = self
                     .inner
                     .iterator_cf_opt(&handle, options, IteratorMode::Start)
-                    .map(|row| row.map(|(k, v)| (k.to_vec(), v.to_vec())).map_err(io))
+                    .map(|row| {
+                        row.map(|(k, v)| (k.to_vec(), v.to_vec()))
+                            .map_err(|error| engine_status(&error, Site::Read))
+                    })
                     .collect::<Result<_, _>>()?;
                 Ok((column_family_name(family), rows))
             })

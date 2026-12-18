@@ -2,7 +2,7 @@
 //! an all-node scan at its typed decode error after every valid row, and the seam never creates a
 //! store.
 
-use grax_core::PropMap;
+use grax_core::{ErrorCode, PropMap};
 use grax_storage::{Database, StorageError, TraversalScanProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -36,6 +36,9 @@ fn a_planted_malformed_node_key_ends_an_all_node_scan_at_the_typed_decode_error(
         matches!(failure, Some(Err(StorageError::Codec(_)))),
         "{failure:?}"
     );
+    if let Some(Err(error)) = &failure {
+        assert_eq!(error.code(), ErrorCode::CodecError);
+    }
     assert!(cursor.next().is_none());
 
     // The cursor's terminal event gave up its own share; the parent still holds the registration.

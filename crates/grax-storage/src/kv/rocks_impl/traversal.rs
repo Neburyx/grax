@@ -19,7 +19,11 @@ use crate::{
     StorageError,
 };
 
-use super::{codec_error, definitions::NativeTxn, io};
+use super::{
+    codec_error,
+    definitions::NativeTxn,
+    status::{engine_status, Site},
+};
 
 /// The batch can traverse these, and only these; the four extended ones are absent from a
 /// core-only batch.
@@ -187,7 +191,8 @@ impl Scan {
         }
         if !iter.valid() {
             self.position = Position::Done;
-            iter.status().map_err(io)?;
+            iter.status()
+                .map_err(|error| engine_status(&error, Site::Read))?;
             return Ok(false);
         }
         if !self.within_end(iter) {
@@ -814,9 +819,10 @@ mod tests {
             .err()
             .expect("a damaged block is an error");
         assert!(
-            matches!(&error, StorageError::Io(text) if text.contains("Corruption")),
+            matches!(&error, StorageError::Corrupt(text) if text == "engine-reported corruption at read"),
             "{error:?}"
         );
+        assert_eq!(error.code(), grax_core::ErrorCode::Corruption);
         assert_eq!(session.live.count(), 1);
         drop(cursor);
         assert_eq!(session.live.count(), 0);

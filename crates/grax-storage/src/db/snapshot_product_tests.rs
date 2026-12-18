@@ -2039,7 +2039,11 @@ fn a_damaged_table_finishes_a_public_cursor_at_its_first_engine_error() {
     drop(parent);
     observed(db, 1, &governor, CURSOR_CHARGE, opened);
     let first = cursor.next();
-    assert!(matches!(first, Some(Err(StorageError::Io(_)))), "{first:?}");
+    assert!(
+        matches!(&first, Some(Err(error @ StorageError::Corrupt(_)))
+            if error.code() == grax_core::ErrorCode::Corruption),
+        "{first:?}"
+    );
     observed(db, 0, &governor, 0, opened);
     for _ in 0..3 {
         assert!(cursor.next().is_none());

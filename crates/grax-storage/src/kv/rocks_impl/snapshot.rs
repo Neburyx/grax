@@ -17,9 +17,10 @@ use crate::{
 };
 
 use super::{
-    bound_family, codec_error, io,
+    bound_family, codec_error,
     lease::{LeasedIter, RocksSnapshotHandle},
     read::RocksValueGuard,
+    status::{engine_status, Site},
     traversal::Scan,
     RocksDatabaseOwner,
 };
@@ -272,7 +273,7 @@ impl<R> SnapshotDiagnostics for RocksSnapshot<R> {
         let family_handle = bound_family(db, family)?;
         let property = |name: &rocksdb::properties::PropName| {
             db.property_int_value_cf(&family_handle, name.as_c_str())
-                .map_err(io)?
+                .map_err(|error| engine_status(&error, Site::Measure))?
                 .ok_or_else(|| {
                     StorageError::Io(format!(
                         "the engine reported no {} for column family {}",
@@ -788,12 +789,12 @@ mod tests {
         let mut cursor = snapshot
             .traverse(CfId::Nodes, TraversalBounds::UNBOUNDED)
             .unwrap();
-        assert!(matches!(cursor.next_entry(), Err(StorageError::Io(_))));
+        assert!(matches!(cursor.next_entry(), Err(StorageError::Corrupt(_))));
         let point = snapshot.point_get(CfId::Nodes, LogicalValue::U64(1));
-        assert!(matches!(point, Err(StorageError::Io(_))));
+        assert!(matches!(point, Err(StorageError::Corrupt(_))));
         assert!(matches!(
             snapshot.entry_count(CfId::Nodes),
-            Err(StorageError::Io(_))
+            Err(StorageError::Corrupt(_))
         ));
         assert_eq!(owner.leases.live(), 1, "the failures opened nothing");
         assert_eq!(native_snapshots(&owner), Some(1));

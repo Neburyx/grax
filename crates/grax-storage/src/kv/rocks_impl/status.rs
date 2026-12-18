@@ -15,6 +15,14 @@ pub(super) enum Site {
     InitCommit,
     /// A write staged in a transaction before its commit.
     Write,
+    /// A point read, an iterator step or an iterator's final status.
+    Read,
+    /// A property or file-list query used for measurements and the maintenance comparison.
+    Measure,
+    /// The flush that starts a maintenance pass.
+    Flush,
+    /// The wait for a maintenance pass's compaction.
+    Compact,
 }
 
 impl Site {
@@ -23,6 +31,10 @@ impl Site {
             Site::Commit => "storage commit failed",
             Site::InitCommit => "storage initialization commit failed",
             Site::Write => "storage write failed",
+            Site::Read => "storage read failed",
+            Site::Measure => "storage measurement failed",
+            Site::Flush => "storage flush failed",
+            Site::Compact => "storage compaction failed",
         }
     }
 
@@ -31,6 +43,19 @@ impl Site {
             Site::Commit => "engine-reported corruption at commit",
             Site::InitCommit => "engine-reported corruption at initialization commit",
             Site::Write => "engine-reported corruption at write",
+            Site::Read => "engine-reported corruption at read",
+            Site::Measure => "engine-reported corruption at measurement",
+            Site::Flush => "engine-reported corruption at flush",
+            Site::Compact => "engine-reported corruption at compaction",
+        }
+    }
+
+    /// The operation named by a background failure, for the two sites that run one.
+    fn background_operation(self) -> Option<&'static str> {
+        match self {
+            Site::Flush => Some("flush"),
+            Site::Compact => Some("compaction"),
+            Site::Commit | Site::InitCommit | Site::Write | Site::Read | Site::Measure => None,
         }
     }
 
@@ -78,9 +103,12 @@ pub(super) fn classify(kind: &ErrorKind, message: &str, site: Site) -> StorageEr
         ErrorKind::Incomplete if site.is_commit() && is_stopped_by_no_space(message) => {
             StorageError::WriteStopped
         }
+        ErrorKind::IOError => match site.background_operation() {
+            Some(operation) => StorageError::BackgroundFailure(operation),
+            None => StorageError::Io(site.failure_text().to_owned()),
+        },
         ErrorKind::Busy
         | ErrorKind::TryAgain
-        | ErrorKind::IOError
         | ErrorKind::Incomplete
         | ErrorKind::NotFound
         | ErrorKind::NotSupported
@@ -104,7 +132,15 @@ mod tests {
 
     const SENTINEL: &str = "SECRET-engine-detail-4c1f";
     const SITES: [Site; 2] = [Site::Commit, Site::InitCommit];
-    const EVERY_SITE: [Site; 3] = [Site::Commit, Site::InitCommit, Site::Write];
+    const EVERY_SITE: [Site; 7] = [
+        Site::Commit,
+        Site::InitCommit,
+        Site::Write,
+        Site::Read,
+        Site::Measure,
+        Site::Flush,
+        Site::Compact,
+    ];
 
     fn outcome(kind: ErrorKind, message: &str, site: Site) -> (&'static str, ErrorCode) {
         let error = classify(&kind, message, site);
@@ -113,6 +149,7 @@ mod tests {
             StorageError::Corrupt(_) => "Corrupt",
             StorageError::NoSpace => "NoSpace",
             StorageError::WriteStopped => "WriteStopped",
+            StorageError::BackgroundFailure(_) => "BackgroundFailure",
             StorageError::Io(_) => "Io",
             other => panic!("unexpected classification {other:?}"),
         };
@@ -234,9 +271,15 @@ mod tests {
                 "No space left on device",
                 "IO error:  No space left on device",
             ] {
+                let generic = match site {
+                    Site::Flush | Site::Compact => "BackgroundFailure",
+                    Site::Commit | Site::InitCommit | Site::Write | Site::Read | Site::Measure => {
+                        "Io"
+                    }
+                };
                 assert_eq!(
                     outcome(ErrorKind::IOError, message, site),
-                    ("Io", ErrorCode::IoError),
+                    (generic, ErrorCode::IoError),
                     "{message}"
                 );
             }
@@ -263,6 +306,27 @@ mod tests {
                     "{message}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_nested_no_space_is_never_a_stopped_write_outside_the_commit() {
+        for site in [
+            Site::Write,
+            Site::Read,
+            Site::Measure,
+            Site::Flush,
+            Site::Compact,
+        ] {
+            assert_eq!(
+                outcome(
+                    ErrorKind::Incomplete,
+                    "Result incomplete: IO error: No space left on device",
+                    site
+                ),
+                ("Io", ErrorCode::IoError),
+                "{site:?}"
+            );
         }
     }
 
@@ -306,10 +370,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_kind_at_write() {
+    type Row = (ErrorKind, &'static str, &'static str, ErrorCode);
+
+    /// Every kind outside the commit sites; only the I/O row depends on whether the site runs a
+    /// background operation.
+    fn rows_with_io(io_variant: &'static str) -> [Row; 16] {
         use ErrorCode::{Corruption, IoError};
-        let rows: [(ErrorKind, &str, &str, ErrorCode); 16] = [
+        [
             (ErrorKind::NotFound, "NotFound: ", "Io", IoError),
             (ErrorKind::Corruption, "Corruption: ", "Corrupt", Corruption),
             (ErrorKind::NotSupported, "Not implemented: ", "Io", IoError),
@@ -319,7 +386,7 @@ mod tests {
                 "Io",
                 IoError,
             ),
-            (ErrorKind::IOError, "IO error: ", "Io", IoError),
+            (ErrorKind::IOError, "IO error: ", io_variant, IoError),
             (
                 ErrorKind::MergeInProgress,
                 "Merge in progress: ",
@@ -356,22 +423,59 @@ mod tests {
                 IoError,
             ),
             (ErrorKind::Unknown, "unrecognised: ", "Io", IoError),
-        ];
+        ]
+    }
+
+    fn assert_every_kind(rows: &[Row; 16], sites: &[Site]) {
         let distinct: std::collections::HashSet<String> =
             rows.iter().map(|(kind, ..)| format!("{kind:?}")).collect();
         assert_eq!(distinct.len(), 16);
-        for (kind, prefix, variant, code) in &rows {
-            let message = format!("{prefix}{SENTINEL}");
-            assert_eq!(
-                outcome(kind.clone(), &message, Site::Write),
-                (*variant, *code),
-                "{kind:?}"
+        for &site in sites {
+            for (kind, prefix, variant, code) in rows {
+                let message = format!("{prefix}{SENTINEL}");
+                assert_eq!(
+                    outcome(kind.clone(), &message, site),
+                    (*variant, *code),
+                    "{kind:?} at {site:?}"
+                );
+                let rendered = classify(kind, &message, site);
+                assert!(
+                    !format!("{rendered} {rendered:?}").contains(SENTINEL),
+                    "{kind:?} at {site:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_kind_at_write_read_and_measure() {
+        assert_every_kind(
+            &rows_with_io("Io"),
+            &[Site::Write, Site::Read, Site::Measure],
+        );
+    }
+
+    #[test]
+    fn every_kind_at_flush_and_compact() {
+        assert_every_kind(
+            &rows_with_io("BackgroundFailure"),
+            &[Site::Flush, Site::Compact],
+        );
+    }
+
+    #[test]
+    fn a_background_failure_names_its_operation_and_nothing_else() {
+        for (site, operation) in [(Site::Flush, "flush"), (Site::Compact, "compaction")] {
+            let error = classify(
+                &ErrorKind::IOError,
+                &format!("IO error: While open a file: {SENTINEL}"),
+                site,
             );
-            let rendered = classify(kind, &message, Site::Write);
             assert!(
-                !format!("{rendered} {rendered:?}").contains(SENTINEL),
-                "{kind:?}"
+                matches!(&error, StorageError::BackgroundFailure(name) if *name == operation),
+                "{error:?}"
             );
+            assert!(!format!("{error} {error:?}").contains(SENTINEL));
         }
     }
 

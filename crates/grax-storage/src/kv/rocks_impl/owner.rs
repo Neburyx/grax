@@ -25,7 +25,8 @@ use super::{
         create_reserved, default_family_finding, default_family_is_empty, family_inventory,
         listed_families, open_native,
     },
-    io, RocksDatabaseLifecycle, RocksDatabaseOwner, RocksSnapshot, RocksWriteSession,
+    status::{engine_status, Site},
+    RocksDatabaseLifecycle, RocksDatabaseOwner, RocksSnapshot, RocksWriteSession,
 };
 
 /// The families whose stored bytes make up the backend's stored-byte total, the same set the
@@ -137,7 +138,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
             let estimate = self
                 .inner
                 .property_int_value_cf(&handle, ESTIMATE_LIVE_DATA_SIZE.as_c_str())
-                .map_err(io)?
+                .map_err(|error| engine_status(&error, Site::Measure))?
                 .ok_or_else(|| {
                     StorageError::Io(format!(
                         "the engine reported no {} for column family {}",
@@ -149,7 +150,11 @@ impl DatabaseOwner for RocksDatabaseOwner {
                 .checked_add(estimate)
                 .ok_or_else(|| StorageError::Io("backend live-byte total overflowed".to_owned()))?;
         }
-        let files = self.inner.live_files().map_err(io)?.len() as u64;
+        let files = self
+            .inner
+            .live_files()
+            .map_err(|error| engine_status(&error, Site::Measure))?
+            .len() as u64;
         Ok(BackendMeasurements {
             stored_bytes: MeasurementAvailability::Available(stored_bytes),
             live_bytes: MeasurementAvailability::Available(live_bytes),
@@ -189,17 +194,14 @@ impl RocksDatabaseOwner {
         let before = self.table_files()?;
         for family in CfId::ALL {
             let handle = bound_family(&self.inner, family)?;
-            self.inner.flush_cf(&handle).map_err(io)?;
+            self.inner
+                .flush_cf(&handle)
+                .map_err(|error| engine_status(&error, Site::Flush))?;
             self.inner
                 .compact_range_cf(&handle, None::<&[u8]>, None::<&[u8]>);
             self.inner
                 .wait_for_compact(&WaitForCompactOptions::default())
-                .map_err(|error| {
-                    StorageError::Io(format!(
-                        "compaction of column family {} failed: {error}",
-                        family.descriptor().name
-                    ))
-                })?;
+                .map_err(|error| engine_status(&error, Site::Compact))?;
         }
         Ok(before != self.table_files()?)
     }
@@ -209,7 +211,7 @@ impl RocksDatabaseOwner {
         let mut files: Vec<_> = self
             .inner
             .live_files()
-            .map_err(io)?
+            .map_err(|error| engine_status(&error, Site::Measure))?
             .into_iter()
             .map(|file| (file.column_family_name, file.name, file.level))
             .collect();
@@ -334,7 +336,12 @@ mod tests {
 
         let error = expect_err(owner.maintain());
         assert!(
-            matches!(&error, StorageError::Io(text) if text.starts_with("compaction of column family ")),
+            matches!(&error, StorageError::BackgroundFailure("compaction")),
+            "{error:?}"
+        );
+        assert_eq!(error.code(), grax_core::ErrorCode::IoError);
+        assert!(
+            !error.to_string().contains("sst") && !format!("{error:?}").contains("sst"),
             "{error:?}"
         );
         assert_eq!(owner.table_files().unwrap(), files_before);

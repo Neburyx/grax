@@ -276,10 +276,6 @@ fn codec_error(error: CodecError) -> StorageError {
     StorageError::Codec(format!("{error:?}"))
 }
 
-fn io(error: impl std::fmt::Display) -> StorageError {
-    StorageError::Io(error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, Read, Write};

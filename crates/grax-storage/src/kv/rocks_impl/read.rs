@@ -18,7 +18,7 @@ use crate::{
 use super::{
     codec_error,
     definitions::NativeTxn,
-    io,
+    status::{engine_status, Site},
     traversal::{
         local_traversal_supported, unsupported_borrowing_family, LiveReads, RocksBorrowingTraversal,
     },
@@ -40,7 +40,10 @@ pub(super) fn read_guard(
     handle: &impl AsColumnFamilyRef,
     key: &[u8],
 ) -> Result<Option<RocksValueGuard>, StorageError> {
-    Ok(txn.get_cf(handle, key).map_err(io)?.map(RocksValueGuard))
+    Ok(txn
+        .get_cf(handle, key)
+        .map_err(|error| engine_status(&error, Site::Read))?
+        .map(RocksValueGuard))
 }
 
 /// The families a local read can point-read: every family except the four adjacency and index
@@ -118,7 +121,7 @@ impl PointRead for RocksLocalRead<'_> {
         let value = self
             .txn
             .get_pinned_cf(&handle, key.as_bytes())
-            .map_err(io)?;
+            .map_err(|error| engine_status(&error, Site::Read))?;
         inspect(value.as_deref())
     }
 }

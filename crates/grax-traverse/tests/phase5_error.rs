@@ -50,6 +50,10 @@ fn storage_variant(e: &StorageError) -> &'static str {
         StorageError::IndexNotFound { .. } => "IndexNotFound",
         StorageError::IndexJobNotFound { .. } => "IndexJobNotFound",
         StorageError::Resource(_) => "Resource",
+        StorageError::NoSpace => "NoSpace",
+        StorageError::BackgroundFailure(_) => "BackgroundFailure",
+        StorageError::WriteStopped => "WriteStopped",
+        StorageError::CommitSequenceExhausted => "CommitSequenceExhausted",
     }
 }
 
@@ -98,6 +102,10 @@ fn every_storage_error() -> Vec<StorageError> {
             job_id: IndexJobId(6),
         },
         StorageError::Resource(LIMIT),
+        StorageError::NoSpace,
+        StorageError::BackgroundFailure("compaction"),
+        StorageError::WriteStopped,
+        StorageError::CommitSequenceExhausted,
     ]
 }
 
@@ -462,7 +470,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
     let names: BTreeSet<_> = all.iter().map(storage_variant).collect();
     assert_eq!(
         names.len(),
-        24,
+        28,
         "every StorageError variant is constructed once"
     );
 
@@ -482,7 +490,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
         }
         wrapped += 1;
     }
-    assert_eq!(wrapped, 23);
+    assert_eq!(wrapped, 27);
 }
 
 #[test]

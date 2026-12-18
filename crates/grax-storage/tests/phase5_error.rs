@@ -262,6 +262,16 @@ mod phase5_error {
                 }),
                 ErrorCode::ResourceLimit,
             ),
+            (StorageError::NoSpace, ErrorCode::IoError),
+            (
+                StorageError::BackgroundFailure("compaction"),
+                ErrorCode::IoError,
+            ),
+            (StorageError::WriteStopped, ErrorCode::IoError),
+            (
+                StorageError::CommitSequenceExhausted,
+                ErrorCode::CapacityError,
+            ),
         ];
 
         for (err, expected) in &cases {
@@ -333,6 +343,37 @@ mod phase5_error {
             assert!(
                 !public.contains(secret),
                 "public_message for {err:?} must not leak the sentinel, got `{public}`"
+            );
+        }
+        // The store-degraded variants carry fixed Grax text only; the operation name is the single
+        // payload and is a static label.
+        let degraded = [
+            (
+                StorageError::NoSpace,
+                "the storage device has no space left",
+            ),
+            (
+                StorageError::BackgroundFailure("flush"),
+                "a storage background flush failed",
+            ),
+            (
+                StorageError::BackgroundFailure("compaction"),
+                "a storage background compaction failed",
+            ),
+            (
+                StorageError::WriteStopped,
+                "the storage engine is refusing writes because of a background error",
+            ),
+            (
+                StorageError::CommitSequenceExhausted,
+                "the commit sequence counter is exhausted; no further commit can succeed",
+            ),
+        ];
+        for (err, text) in &degraded {
+            assert_eq!(err.to_string(), *text);
+            assert!(
+                !err.code().public_message().contains(text),
+                "public_message must not repeat the raw text of {err:?}"
             );
         }
         // DatabaseBusy carries a secret path, not a string reason.

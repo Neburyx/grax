@@ -63,6 +63,25 @@ use grax_core::{
 };
 
 /// Storage-layer errors.
+///
+/// Each variant has a severity class, carried by the variant itself so a consumer needs no
+/// classifier:
+///
+/// - **request-scoped**: the failing request fails; the store's ability to serve later requests is
+///   unchanged.
+/// - **store-degraded**: further writes may keep failing. Reads and reopening are unaffected unless
+///   the variant says otherwise.
+/// - **store-unusable**: the store cannot be relied on until it is repaired or restored.
+///
+/// | Class | Variants |
+/// |---|---|
+/// | request-scoped | `Io`, `Codec`, `UnsupportedFile`, `MigrationRequired`, `TargetExists`, `MissingEndpoint`, `MissingNode`, `MissingEdge`, `NodeHasEdges`, `CounterOverflow`, `DatabaseBusy`, `Busy`, `BulkIngestActive`, `Cancelled`, `DeadlineExceeded`, `SchedulerAlreadyRunning`, `MemoryConfigInvalid`, `WriteTooLarge`, `IndexEncodingError`, `IndexAlreadyExists`, `IndexNotFound`, `IndexJobNotFound`, `Resource` |
+/// | store-degraded | `NoSpace`, `BackgroundFailure`, `WriteStopped`, `CommitSequenceExhausted` |
+/// | store-unusable | `Corrupt` |
+///
+/// `Io` is the fallback for a failure that carries no store-level signal, and never indicates a
+/// degraded store by itself. `Codec` is request-scoped even when the undecodable bytes are a stored
+/// record, so a store health signal must not be derived from it.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("io error: {0}")]
@@ -100,10 +119,19 @@ pub enum StorageError {
     MissingEdge(EdgeId),
     #[error("node {0} still has edges; use detach_delete")]
     NodeHasEdges(NodeId),
+    /// A checked counter would overflow, or a deferred counter was never flushed. Producers:
+    /// identifier and index counters, statistics counts, degree and self-loop arithmetic and
+    /// aggregate sums; an incomplete deferred-counter flush (an ingest closure that unwound before
+    /// its counters were written poisons the transaction with this variant although no arithmetic
+    /// overflowed); and, currently, exhaustion of the commit sequence counter.
     #[error("checked counter overflow: {0}")]
     CounterOverflow(&'static str),
     #[error("database already open in this process: {}", path.display())]
     DatabaseBusy { path: std::path::PathBuf },
+    /// A transient refusal that the storage layer never retries. Producers: refused admission to
+    /// the write lane; read admission at the open-transaction cap; maintenance refused while the
+    /// handle is shared or a snapshot lease is live; and an engine commit refused as a write
+    /// conflict or because it could not validate conflicts for lack of history.
     #[error("busy: {reason}")]
     Busy { reason: String },
     /// A nested [`WriteTxn::ingest`] call, or a transaction-local read attempted through
@@ -164,6 +192,22 @@ pub enum StorageError {
     IndexJobNotFound { job_id: IndexJobId },
     #[error(transparent)]
     Resource(#[from] grax_core::ResourceLimit),
+    /// The storage device has no space left. Store-degraded: writes keep failing until space is
+    /// freed.
+    #[error("the storage device has no space left")]
+    NoSpace,
+    /// A flush or compaction failed in the engine. The payload names the operation.
+    #[error("a storage background {0} failed")]
+    BackgroundFailure(&'static str),
+    /// The engine refused a write because it has stopped writes after a background error.
+    #[error("the storage engine is refusing writes because of a background error")]
+    WriteStopped,
+    /// The commit sequence counter has reached its maximum, so no further commit can succeed.
+    /// Reopening the store does not clear it. This is the outcome intended for that condition;
+    /// until the commit path returns it, that condition is reported as
+    /// [`StorageError::CounterOverflow`].
+    #[error("the commit sequence counter is exhausted; no further commit can succeed")]
+    CommitSequenceExhausted,
 }
 
 impl StorageError {
@@ -249,6 +293,10 @@ impl StorageError {
             StorageError::IndexNotFound { .. } => grax_core::ErrorCode::IndexNotFound,
             StorageError::IndexJobNotFound { .. } => grax_core::ErrorCode::IndexJobNotFound,
             StorageError::Resource(r) => r.code(),
+            StorageError::NoSpace => grax_core::ErrorCode::IoError,
+            StorageError::BackgroundFailure(_) => grax_core::ErrorCode::IoError,
+            StorageError::WriteStopped => grax_core::ErrorCode::IoError,
+            StorageError::CommitSequenceExhausted => grax_core::ErrorCode::CapacityError,
         }
     }
 }

@@ -1,10 +1,9 @@
 //! Who may depend on an engine crate: the ownership of the first engine.
 //!
-//! The first engine is a direct dependency of the storage layer, which reaches it through
-//! `backend-<engine>`, and of the benchmark harness, whose one raw-row binary needs it and which makes
-//! it optional behind the same feature. No other package declares it, in any kind (the CLI says so in
-//! its own words), and neither does the engine-free core or wire reach it by any path. The second engine
-//! is declared by the storage layer alone and is pinned by [`super::check_rocksdb_declaration`].
+//! The first engine is a direct dependency of the storage layer alone, which reaches it through
+//! `backend-<engine>`. No other package declares it, in any kind (the CLI says so in its own words),
+//! and neither does the engine-free core or wire reach it by any path. The second engine is declared by
+//! the storage layer alone too and is pinned by [`super::check_rocksdb_declaration`].
 //!
 //! The owners are read twice. The declarations in `cargo metadata --no-deps` show the form (optional,
 //! normal, plain) and the features that enable the dependency; the resolved graph under each selection
@@ -17,11 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::resolved_graph::{load_resolved, ResolvedGraph, Selection};
 use super::{cargo_stdout, DependencyKind, Violation, BACKEND_FEATURE, ENGINE, ROCKSDB, STORAGE};
 
-const BENCH: &str = "graxbench";
 const CLI: &str = "grax-cli";
 
-/// The packages that may declare the first engine: the storage layer and the benchmark harness.
-pub const OWNERS: [&str; 2] = [STORAGE, BENCH];
+/// The packages that may declare the first engine: the storage layer.
+pub const OWNERS: [&str; 1] = [STORAGE];
 
 /// The engine-free leaves: no path from either reaches an engine.
 pub const LEAVES: [&str; 2] = ["grax-core", "grax-wire"];
@@ -132,9 +130,8 @@ pub fn parse_engine_declarations(json: &str) -> Result<OwnershipEvidence, Violat
     Ok(evidence)
 }
 
-/// Only the storage layer and the benchmark harness declare the first engine, each once, as a plain
-/// optional normal dependency, and `backend-<engine>` is the one feature of each that enables it. The
-/// CLI declares no engine crate.
+/// Only the storage layer declares the first engine, once, as a plain optional normal dependency, and
+/// `backend-<engine>` is its one feature that enables it. The CLI declares no engine crate.
 pub fn check_engine_declarations(evidence: &OwnershipEvidence) -> Vec<Violation> {
     let mut violations = Vec::new();
     for owner in OWNERS {
@@ -153,7 +150,7 @@ pub fn check_engine_declarations(evidence: &OwnershipEvidence) -> Vec<Violation>
             format!("{CLI} declares {ENGINE} ({kind} dependency): the CLI declares no engine crate")
         } else {
             format!(
-                "{} declares {ENGINE} ({kind} dependency), which only {STORAGE} and {BENCH} may",
+                "{} declares {ENGINE} ({kind} dependency), which only {STORAGE} may",
                 declaration.package
             )
         }));
@@ -215,11 +212,8 @@ pub fn check_engine_declarations(evidence: &OwnershipEvidence) -> Vec<Violation>
 }
 
 /// The direct dependents the selected engine must have, with their edge kinds.
-fn expected_dependents(selection: Selection) -> BTreeSet<(&'static str, &'static str)> {
-    match selection {
-        Selection::Default => BTreeSet::from([(STORAGE, "normal"), (BENCH, "normal")]),
-        Selection::Rocksdb => BTreeSet::from([(STORAGE, "normal")]),
-    }
+fn expected_dependents() -> BTreeSet<(&'static str, &'static str)> {
+    OWNERS.iter().map(|owner| (*owner, "normal")).collect()
 }
 
 /// In the resolved graph under `selection`, the selected engine's direct dependents are exactly the
@@ -234,7 +228,7 @@ pub fn check_engine_dependents(selection: Selection, graph: &ResolvedGraph) -> V
         .into_iter()
         .map(|(name, kind)| (name, kind_name(kind)))
         .collect();
-    let expected = expected_dependents(selection);
+    let expected = expected_dependents();
     for (name, kind) in actual.difference(&expected) {
         violations.push(Violation(format!(
             "{name} depends on {engine} ({kind}) in the {label} selection, which only {} may",
@@ -330,6 +324,8 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
+    const BENCH: &str = "graxbench";
+
     const FOREIGN: [&str; 6] = [
         "grax",
         "grax-core",
@@ -349,8 +345,8 @@ mod tests {
         json!({ "name": name, "features": features, "dependencies": dependencies })
     }
 
-    /// A metadata document with the reviewed ownership: the storage layer and the harness declare the
-    /// engine, optional and enabled by the backend feature alone.
+    /// A metadata document with the reviewed ownership: the storage layer declares the engine, optional
+    /// and enabled by the backend feature alone, and the harness only forwards its selection.
     fn correct() -> Value {
         let engine_entry = format!("dep:{ENGINE}");
         let mut packages = vec![
@@ -369,11 +365,11 @@ mod tests {
             package(
                 BENCH,
                 json!({
-                    BACKEND_FEATURE: [engine_entry, format!("{STORAGE}/{BACKEND_FEATURE}")],
+                    BACKEND_FEATURE: [format!("{STORAGE}/{BACKEND_FEATURE}")],
                     "backend-rocksdb": [format!("{STORAGE}/backend-rocksdb")],
                     "default": [BACKEND_FEATURE],
                 }),
-                vec![engine_dependency(Value::Null, true)],
+                vec![],
             ),
             package(CLI, json!({ "default": [BACKEND_FEATURE] }), vec![]),
         ];
@@ -416,12 +412,24 @@ mod tests {
             let message = only_message(&document);
             assert_eq!(
                 message,
-                format!(
-                    "{name} declares {ENGINE} (normal dependency), which only {STORAGE} and \
-                     {BENCH} may"
-                )
+                format!("{name} declares {ENGINE} (normal dependency), which only {STORAGE} may")
             );
         }
+    }
+
+    #[test]
+    fn the_benchmark_harness_declaring_the_engine_is_rejected() {
+        let mut document = correct();
+        package_mut(&mut document, BENCH)["dependencies"] =
+            json!([engine_dependency(Value::Null, true)]);
+        package_mut(&mut document, BENCH)["features"][BACKEND_FEATURE] = json!([
+            format!("dep:{ENGINE}"),
+            format!("{STORAGE}/{BACKEND_FEATURE}")
+        ]);
+        assert_eq!(
+            only_message(&document),
+            format!("{BENCH} declares {ENGINE} (normal dependency), which only {STORAGE} may")
+        );
     }
 
     #[test]
@@ -517,9 +525,10 @@ mod tests {
             );
         }
         let mut document = correct();
-        package_mut(&mut document, BENCH)["features"]["backend-rocksdb"] =
-            json!([entry.clone(), "grax-storage/backend-rocksdb"]);
-        package_mut(&mut document, BENCH)["features"]["default"] = json!([BACKEND_FEATURE, entry]);
+        package_mut(&mut document, STORAGE)["features"]["backend-rocksdb"] =
+            json!(["dep:rocksdb", entry.clone()]);
+        package_mut(&mut document, STORAGE)["features"]["default"] =
+            json!([BACKEND_FEATURE, entry]);
         assert_eq!(violations(&document).len(), 2);
     }
 
@@ -606,12 +615,11 @@ mod tests {
     }
 
     fn reviewed(selection: Selection) -> ResolvedGraph {
-        let mut edges = vec![(LEAVES[1], LEAVES[0], Normal), (BENCH, STORAGE, Normal)];
-        edges.push((STORAGE, selection.engine(), Normal));
-        if selection == Selection::Default {
-            edges.push((BENCH, ENGINE, Normal));
-        }
-        graph(&edges)
+        graph(&[
+            (LEAVES[1], LEAVES[0], Normal),
+            (BENCH, STORAGE, Normal),
+            (STORAGE, selection.engine(), Normal),
+        ])
     }
 
     fn graph_with(selection: Selection, extra: &[(&str, &str, DependencyKind)]) -> ResolvedGraph {
@@ -656,16 +664,29 @@ mod tests {
     }
 
     #[test]
+    fn the_benchmark_harness_depending_on_the_engine_is_rejected() {
+        let resolved = graph_with(Selection::Default, &[(BENCH, ENGINE, Normal)]);
+        let found = check_engine_dependents(Selection::Default, &resolved);
+        assert_eq!(
+            found,
+            [Violation(format!(
+                "{BENCH} depends on {ENGINE} (normal) in the default selection, which only \
+                 {STORAGE} may"
+            ))]
+        );
+    }
+
+    #[test]
     fn a_missing_or_reclassified_owner_dependent_is_rejected() {
         let mut resolved = reviewed(Selection::Default);
         resolved
             .edges
-            .retain(|(from, to, _)| !(from == BENCH && to == ENGINE));
+            .retain(|(from, to, _)| !(from == STORAGE && to == ENGINE));
         let found = check_engine_dependents(Selection::Default, &resolved);
         assert_eq!(found.len(), 1);
         assert!(found[0]
             .0
-            .contains(&format!("{BENCH} no longer depends on {ENGINE}")));
+            .contains(&format!("{STORAGE} no longer depends on {ENGINE}")));
 
         for kind in [Dev, Build] {
             let mut resolved = reviewed(Selection::Rocksdb);

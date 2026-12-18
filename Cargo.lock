@@ -860,7 +860,6 @@ dependencies = [
  "grax-storage",
  "grax-testkit",
  "grax-traverse",
- "redb",
  "serde",
  "serde_json",
  "tokio",

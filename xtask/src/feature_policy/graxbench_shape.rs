@@ -1,29 +1,22 @@
 //! The benchmark harness's reviewed shape: its target list and its dependency names.
 //!
-//! `graxbench` is not a product, but it is the one package whose manifest lists a binary that writes
-//! raw engine rows. That binary is built only when the engine's backend feature is selected
-//! (`required-features`), so a build that selects another backend does not contain it. This rule
-//! pins every target of the package (kind and name, and the features a target requires) and every
-//! dependency (kind and name) against a committed expectation, so a new target, a dropped gate or a
-//! new dependency is a reviewed change and never a silent one.
+//! `graxbench` is not a product, but it is a large harness that could reach a storage engine around
+//! the storage layer. This rule pins every target of the package (kind and name, and the features a
+//! target requires, which is none) and every dependency (kind and name) against a committed
+//! expectation, so a new target, a feature gate or a new dependency, a raw engine crate included, is a
+//! reviewed change and never a silent one.
 //!
-//! It reads `cargo metadata --no-deps`, the same evidence the support-forwarding rule reads. The
-//! engine's name is spelled only at run time (see `perf_gate::seam_guard`), which is why the
-//! expectation is a table here and not a text fixture.
+//! It reads `cargo metadata --no-deps`, the same evidence the support-forwarding rule reads.
 
 use std::collections::BTreeSet;
 
-use super::{cargo_stdout, check_pinned, Violation, BACKEND_FEATURE, ENGINE};
+use super::{cargo_stdout, check_pinned, Violation};
 
 const PACKAGE: &str = "graxbench";
 
-/// The one target that needs the engine's backend feature.
-const GATED_TARGET: (&str, &str) = ("bin", "adjacency-key-ceiling");
-
 /// Every target the package has, as (kind, name).
-const TARGETS: [(&str, &str); 41] = [
+const TARGETS: [(&str, &str); 40] = [
     ("lib", "graxbench"),
-    ("bin", "adjacency-key-ceiling"),
     ("bin", "db-space"),
     ("bin", "gen-csv"),
     ("bin", "grax-edge-ceiling"),
@@ -65,7 +58,7 @@ const TARGETS: [(&str, &str); 41] = [
     ("test", "spec_parity"),
 ];
 
-/// Every normal dependency, by name; the engine crate is added at run time.
+/// Every normal dependency, by name.
 const NORMAL_DEPENDENCIES: [&str; 10] = [
     "grax",
     "grax-core",
@@ -94,19 +87,11 @@ fn target_line(kind: &str, name: &str, required: &[String]) -> String {
 pub fn expected_shape() -> String {
     let mut lines: Vec<String> = TARGETS
         .iter()
-        .map(|&(kind, name)| {
-            let required = if (kind, name) == GATED_TARGET {
-                vec![BACKEND_FEATURE.to_owned()]
-            } else {
-                Vec::new()
-            };
-            target_line(kind, name, &required)
-        })
+        .map(|&(kind, name)| target_line(kind, name, &[]))
         .collect();
     lines.extend(
         NORMAL_DEPENDENCIES
             .iter()
-            .chain(std::iter::once(&ENGINE))
             .map(|name| format!("dependency normal {name}")),
     );
     lines.extend(
@@ -209,6 +194,7 @@ pub fn graxbench_shape_violations() -> Vec<Violation> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{BACKEND_FEATURE, ENGINE};
     use super::*;
     use serde_json::{json, Value};
 
@@ -216,18 +202,11 @@ mod tests {
     fn correct() -> Value {
         let targets: Vec<Value> = TARGETS
             .iter()
-            .map(|&(kind, name)| {
-                let mut target = json!({ "name": name, "kind": [kind] });
-                if (kind, name) == GATED_TARGET {
-                    target["required-features"] = json!([BACKEND_FEATURE]);
-                }
-                target
-            })
+            .map(|&(kind, name)| json!({ "name": name, "kind": [kind] }))
             .collect();
         let dependency = |name: &str, kind: Value| json!({ "name": name, "kind": kind });
         let mut dependencies: Vec<Value> = NORMAL_DEPENDENCIES
             .iter()
-            .chain(std::iter::once(&ENGINE))
             .map(|name| dependency(name, Value::Null))
             .collect();
         dependencies.extend(
@@ -263,10 +242,8 @@ mod tests {
             expected_shape()
         );
         let expected = expected_shape();
-        assert_eq!(expected.lines().count(), 41 + 11 + 1);
-        assert!(expected.contains(&format!(
-            "target bin adjacency-key-ceiling requires {BACKEND_FEATURE}\n"
-        )));
+        assert_eq!(expected.lines().count(), 40 + 10 + 1);
+        assert!(!expected.contains(" requires "), "{expected}");
     }
 
     #[test]
@@ -282,38 +259,26 @@ mod tests {
         package(&mut document)["targets"]
             .as_array_mut()
             .unwrap()
-            .remove(2);
+            .remove(1);
         assert!(only_message(&document).contains("target bin db-space"));
     }
 
     #[test]
     fn a_target_that_changes_kind_is_rejected() {
         let mut document = correct();
-        package(&mut document)["targets"][2]["kind"] = json!(["example"]);
+        package(&mut document)["targets"][1]["kind"] = json!(["example"]);
         let message = only_message(&document);
         assert!(message.contains("target bin db-space"), "{message}");
         assert!(message.contains("target example db-space"), "{message}");
     }
 
     #[test]
-    fn the_gated_target_must_keep_exactly_its_required_feature() {
-        let mut document = correct();
-        let gated = &mut package(&mut document)["targets"][1];
-        gated.as_object_mut().unwrap().remove("required-features");
-        assert!(only_message(&document).contains("adjacency-key-ceiling"));
-
-        let mut document = correct();
-        package(&mut document)["targets"][1]["required-features"] = json!(["default"]);
-        assert!(only_message(&document).contains("requires default"));
-
-        let mut document = correct();
-        package(&mut document)["targets"][1]["required-features"] =
-            json!([BACKEND_FEATURE, "extra"]);
-        assert!(only_message(&document).contains("extra"));
-
-        let mut document = correct();
-        package(&mut document)["targets"][3]["required-features"] = json!([BACKEND_FEATURE]);
-        assert!(only_message(&document).contains("target bin gen-csv requires"));
+    fn a_target_that_gains_required_features_is_rejected() {
+        for required in [json!([BACKEND_FEATURE]), json!(["default", "extra"])] {
+            let mut document = correct();
+            package(&mut document)["targets"][1]["required-features"] = required;
+            assert!(only_message(&document).contains("target bin db-space requires"));
+        }
     }
 
     #[test]
@@ -336,6 +301,13 @@ mod tests {
         package(&mut document)["dependencies"][0]["kind"] = json!("build");
         let message = only_message(&document);
         assert!(message.contains("dependency build grax"), "{message}");
+
+        let mut document = correct();
+        package(&mut document)["dependencies"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "name": ENGINE, "kind": null }));
+        assert!(only_message(&document).contains(&format!("dependency normal {ENGINE}")));
     }
 
     #[test]

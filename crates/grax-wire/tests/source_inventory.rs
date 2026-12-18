@@ -41,10 +41,11 @@ const SERDE_DECODER_SHAPES: [&str; 11] = [
     "remote",
 ];
 
-const ENGINE_NEEDLES: [&str; 3] = [
+const ENGINE_NEEDLES: [&str; 4] = [
     concat!("re", "db"),
     concat!("storage", "_engine"),
     concat!("storage.grax", ".engine"),
+    concat!("rocks", "db"),
 ];
 
 fn crate_root() -> PathBuf {
@@ -659,6 +660,7 @@ fn engine_spelling_self_test() {
         concat!("const K: &str = \"STORAGE", "_Engine\";\n"),
     );
     tree.write("dotted.md", concat!("storage.grax", ".engine = x\n"));
+    tree.write("second.rs", concat!("use Rocks", "DB;\n"));
     let mut hits = engine_spellings(&tree.0);
     hits.sort();
     assert_eq!(
@@ -667,6 +669,7 @@ fn engine_spelling_self_test() {
             ("dotted.md".to_owned(), ENGINE_NEEDLES[2]),
             ("key.rs".to_owned(), ENGINE_NEEDLES[1]),
             ("planted.toml".to_owned(), ENGINE_NEEDLES[0]),
+            ("second.rs".to_owned(), ENGINE_NEEDLES[3]),
         ]
     );
 }

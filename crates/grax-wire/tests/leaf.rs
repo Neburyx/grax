@@ -7,7 +7,7 @@ use serde_json::Value;
 
 const NORMAL: [&str; 5] = ["base64", "grax-core", "prost", "serde", "serde_json"];
 
-const FORBIDDEN: [&str; 10] = [
+const FORBIDDEN: [&str; 11] = [
     "grax-query",
     "grax",
     "grax-server",
@@ -18,6 +18,7 @@ const FORBIDDEN: [&str; 10] = [
     "tonic",
     "thiserror",
     concat!("re", "db"),
+    concat!("rocks", "db"),
 ];
 
 /// One declared dependency: `(name, kind, features, uses default features)`; `kind` is `None` for
@@ -110,12 +111,30 @@ fn leaf_crate_has_no_query_facade_server_or_runtime_dependency() {
             .any(|(_, kind, _, _)| kind.as_deref() == Some("dev")),
         "the kind filter must see the dev-dependencies"
     );
-    let forbidden: Vec<_> = dependencies
-        .iter()
-        .filter(|(name, _, _, _)| FORBIDDEN.contains(&name.as_str()))
-        .collect();
+    let forbidden = forbidden_dependencies(&dependencies);
     assert!(
         forbidden.is_empty(),
         "forbidden dependencies: {forbidden:?}"
     );
+}
+
+/// The declared dependencies that [`FORBIDDEN`] bans, of any kind.
+fn forbidden_dependencies(dependencies: &[Declared]) -> Vec<&Declared> {
+    dependencies
+        .iter()
+        .filter(|(name, _, _, _)| FORBIDDEN.contains(&name.as_str()))
+        .collect()
+}
+
+#[test]
+fn forbidden_list_rejects_a_planted_engine() {
+    let declared = |name: &str, kind: Option<&str>| -> Declared {
+        (name.to_owned(), kind.map(str::to_owned), Vec::new(), true)
+    };
+    for engine in [concat!("re", "db"), concat!("rocks", "db")] {
+        for kind in [None, Some("dev"), Some("build")] {
+            let planted = [declared("grax-core", None), declared(engine, kind)];
+            assert_eq!(forbidden_dependencies(&planted), [&planted[1]], "{kind:?}");
+        }
+    }
 }

@@ -459,7 +459,7 @@ pub const CLI_QUERY: RootedQuery = RootedQuery {
 pub const WIRE_LEAF_NORMAL: [&str; 5] = ["base64", "grax-core", "prost", "serde", "serde_json"];
 
 /// Crates `grax-wire` must not depend on directly, in any edge kind (`leaf.rs` `FORBIDDEN`).
-pub const WIRE_FORBIDDEN: [&str; 10] = [
+pub const WIRE_FORBIDDEN: [&str; 11] = [
     "grax-query",
     "grax",
     "grax-server",
@@ -470,6 +470,7 @@ pub const WIRE_FORBIDDEN: [&str; 10] = [
     "tonic",
     "thiserror",
     concat!("re", "db"),
+    concat!("rocks", "db"),
 ];
 
 #[rustfmt::skip]
@@ -1897,6 +1898,18 @@ mod tests {
                 "grax-wire has a forbidden dev dependency grax-storage".to_owned()
             )]
         );
+    }
+
+    #[test]
+    fn forbidden_engine_dependency_is_rejected() {
+        for engine in [ENGINE, ROCKSDB] {
+            assert_eq!(
+                check_wire_leaf(&with_fact(WIRE_BASE, "dev", engine)),
+                vec![Violation(format!(
+                    "grax-wire has a forbidden dev dependency {engine}"
+                ))]
+            );
+        }
     }
 
     #[test]

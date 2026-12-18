@@ -440,22 +440,45 @@ const REQUIRED_LITERALS: &[&str] = &[
     "Self::Store(topology) => topology.neighbors(n, d, t)",
 ];
 
-fn engine_tokens() -> [String; 3] {
+fn engine_tokens() -> [String; 6] {
     [
         ["re", "db"].concat(),
         ["Re", "db"].concat(),
         ["RE", "DB"].concat(),
+        ["rocks", "db"].concat(),
+        ["Rocks", "DB"].concat(),
+        ["ROCKS", "DB"].concat(),
     ]
 }
 
-/// The manifest lines that may name the engine: the feature that forwards the backend selection to
+/// The manifest lines that may name an engine: the features that forward the backend selection to
 /// `grax-storage`. Nothing else in the crate may.
-fn allowed_manifest_lines() -> [String; 2] {
+fn allowed_manifest_lines() -> [String; 3] {
     let feature = ["backend-", "re", "db"].concat();
+    let second = ["backend-", "rocks", "db"].concat();
     [
         format!("default = [\"{feature}\"]"),
         format!("{feature} = [\"grax-storage/{feature}\"]"),
+        format!("{second} = [\"grax-storage/{second}\"]"),
     ]
+}
+
+/// The engine tokens in one of the crate's files. Only a `Cargo.toml` is read without the allowed
+/// forwarding lines.
+fn engine_token_hits(file: &Path, text: &str) -> Vec<String> {
+    let mut text = text.to_owned();
+    if file.file_name().is_some_and(|name| name == "Cargo.toml") {
+        let allowed = allowed_manifest_lines();
+        text = text
+            .lines()
+            .filter(|line| !allowed.iter().any(|allowed| allowed == line.trim()))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    engine_tokens()
+        .into_iter()
+        .filter(|token| text.contains(token.as_str()))
+        .collect()
 }
 
 fn crate_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -481,23 +504,33 @@ fn source_text_contract() {
     crate_files(Path::new(env!("CARGO_MANIFEST_DIR")), &mut files);
     assert!(files.len() >= 5, "scan found too few files: {files:?}");
     for file in files {
-        let mut text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
-        if file.file_name().is_some_and(|name| name == "Cargo.toml") {
-            let allowed = allowed_manifest_lines();
-            text = text
-                .lines()
-                .filter(|line| !allowed.iter().any(|allowed| allowed == line.trim()))
-                .collect::<Vec<_>>()
-                .join("\n");
-        }
-        for token in engine_tokens() {
-            assert!(
-                !text.contains(&token),
-                "engine-named token in {}",
-                file.display()
-            );
-        }
+        let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+        assert_eq!(
+            engine_token_hits(&file, &text),
+            Vec::<String>::new(),
+            "engine-named token in {}",
+            file.display()
+        );
     }
+}
+
+#[test]
+fn engine_token_scan_rejects_a_planted_spelling() {
+    let source = Path::new("src/lib.rs");
+    let manifest = Path::new("Cargo.toml");
+    for token in engine_tokens() {
+        let planted = format!("fn open_{token}() {{}}\n");
+        assert_eq!(engine_token_hits(source, &planted), [token.as_str()]);
+    }
+
+    let allowed = allowed_manifest_lines().join("\n");
+    assert_eq!(engine_token_hits(manifest, &allowed), Vec::<String>::new());
+    for engine in [["re", "db"].concat(), ["rocks", "db"].concat()] {
+        let planted = format!("{allowed}\n{engine} = \"1\"\n");
+        assert_eq!(engine_token_hits(manifest, &planted), [engine.as_str()]);
+    }
+    // The same lines in any other file are still hits.
+    assert!(!engine_token_hits(source, &allowed).is_empty());
 }
 
 // ---- macro allowlist and module graph -----------------------------------------------------------

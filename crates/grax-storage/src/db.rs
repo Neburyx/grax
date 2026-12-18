@@ -7989,35 +7989,86 @@ mod identity_validator_tests {
         );
     }
 
-    #[test]
-    fn validator_source_names_no_engine_and_opens_nothing() {
-        let source = include_str!("db.rs");
+    /// Why `source` breaks the identity validator's source rule: the function is there once, reads
+    /// the selected engine, and names no engine and no storage call.
+    fn validator_source_findings(source: &str) -> Vec<String> {
         let signature = concat!("fn validate_metadata", "_identity(");
-        assert_eq!(source.matches(signature).count(), 1);
+        let count = source.matches(signature).count();
+        if count != 1 {
+            return vec![format!("signature occurs {count} times")];
+        }
         let body = source
             .split(signature)
             .nth(1)
-            .unwrap()
-            .split("\n}\n")
-            .next()
-            .unwrap()
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or_default()
             .to_ascii_lowercase();
-        assert!(body.contains("selecteddatabaselifecycle::engine"));
-        for forbidden in [
-            concat!("re", "db"),
-            concat!("rocks", "db"),
-            "open",
-            "create",
-            "path",
-            "owner",
-            "begin_",
-            "write",
-            "insert",
-            "put",
-            "remove",
-            "delete",
-        ] {
-            assert!(!body.contains(forbidden), "found {forbidden}");
+        let mut findings = Vec::new();
+        if !body.contains("selecteddatabaselifecycle::engine") {
+            findings.push("the selected engine is not read".to_owned());
         }
+        findings.extend(
+            [
+                concat!("re", "db"),
+                concat!("rocks", "db"),
+                "open",
+                "create",
+                "path",
+                "owner",
+                "begin_",
+                "write",
+                "insert",
+                "put",
+                "remove",
+                "delete",
+            ]
+            .into_iter()
+            .filter(|forbidden| body.contains(forbidden))
+            .map(|forbidden| format!("found {forbidden}")),
+        );
+        findings
+    }
+
+    #[test]
+    fn validator_source_names_no_engine_and_opens_nothing() {
+        assert_eq!(
+            validator_source_findings(include_str!("db.rs")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn validator_source_scan_rejects_a_planted_violation() {
+        let committed = include_str!("db.rs");
+        let signature = concat!("fn validate_metadata", "_identity(");
+        let at = committed.find(signature).expect("the validator is there");
+        let brace = at + committed[at..].find("{\n").expect("the body opens") + 2;
+        let (head, body) = committed.split_at(brace);
+
+        for (line, expected) in [
+            (concat!("use re", "db;"), vec![concat!("re", "db")]),
+            (concat!("use rocks", "db;"), vec![concat!("rocks", "db")]),
+            (
+                "let _ = owner.begin_write();",
+                vec!["owner", "begin_", "write"],
+            ),
+        ] {
+            let found: Vec<String> = expected
+                .iter()
+                .map(|forbidden| format!("found {forbidden}"))
+                .collect();
+            let planted = format!("{head}    {line}\n{body}");
+            assert_eq!(validator_source_findings(&planted), found, "{line}");
+        }
+
+        let unread = body.replacen(concat!("SelectedDatabaseLifecycle::", "ENGINE"), "other", 1);
+        assert_eq!(
+            validator_source_findings(&format!("{head}{unread}")),
+            ["the selected engine is not read"]
+        );
+        assert_eq!(
+            validator_source_findings(&format!("{committed}{signature}")),
+            ["signature occurs 2 times"]
+        );
     }
 }

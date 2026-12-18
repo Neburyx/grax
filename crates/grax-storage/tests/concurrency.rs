@@ -9,7 +9,7 @@ use grax_core::RelTypeId;
 use grax_storage::{Database, WriteLimits};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -59,7 +59,9 @@ fn snapshot_isolation_under_concurrent_writer() {
 
 /// Under a continuously-churning writer, every reader snapshot is internally consistent — the four
 /// adjacency tables + counters always agree (a torn/half-applied commit would fail
-/// `verify_consistency_for_test`), and `commit_seq` never goes backwards.
+/// `verify_consistency_for_test`), and `commit_seq` never goes backwards. The writer is paced by the
+/// reads: a verification scans the whole database, so a writer left to run would make each one slower
+/// than the last, without bound where an engine commits quickly.
 #[test]
 fn readers_never_observe_a_torn_commit() {
     let authority =
@@ -71,11 +73,20 @@ fn readers_never_observe_a_torn_commit() {
     db.create_node(vec![], Props::new()).unwrap(); // seed
 
     let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU64::new(0));
     let dbw = db.clone();
     let stopw = stop.clone();
+    let readsw = reads.clone();
     let writer = thread::spawn(move || {
         let mut prev = None;
+        let mut added = 0;
         while !stopw.load(Ordering::Relaxed) {
+            // At most this many additions ahead of the reads finished so far.
+            if added > readsw.load(Ordering::Relaxed) + 16 {
+                thread::yield_now();
+                continue;
+            }
+            added += 1;
             let a = dbw.create_node(vec![], Props::new()).unwrap();
             if let Some(p) = prev {
                 let _ = dbw.create_edge(p, a, RelTypeId(0), Props::new());
@@ -87,6 +98,7 @@ fn readers_never_observe_a_torn_commit() {
     let mut readers = Vec::new();
     for _ in 0..3 {
         let dbr = db.clone();
+        let readsr = reads.clone();
         readers.push(thread::spawn(move || {
             let mut last_seq = 0;
             for _ in 0..400 {
@@ -95,6 +107,7 @@ fn readers_never_observe_a_torn_commit() {
                 let s = dbr.commit_seq().unwrap();
                 assert!(s >= last_seq, "commit_seq must be monotonic for a reader");
                 last_seq = s;
+                readsr.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }

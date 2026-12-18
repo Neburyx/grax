@@ -3559,6 +3559,90 @@ mod phase5_tests {
         (db, plan)
     }
 
+    /// A status injected at the commit of a real server write reaches the typed terminal with the
+    /// stable code and public wording, none of the engine's text, and leaves the writer lane usable.
+    /// A commit conflict is the server's existing `WriteLaneBusy` terminal, asserted as it is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_injected_commit_status_reaches_the_write_terminal_with_a_stable_code() {
+        use grax_storage::{FaultStatusKind, StorageError};
+
+        const ENGINE_TEXT: &str = "ServerEngineText-9c27";
+        let path = tmp_path("injected_commit_status");
+        let _guard = TempPath(path.clone());
+        let (db, plan) = open_gated_backend(&path);
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("service starts");
+
+        type Shape = fn(&ServerWriteError) -> bool;
+        let cases: [(FaultStatusKind, String, Shape, ErrorCode, &str); 3] = [
+            (
+                FaultStatusKind::Corruption,
+                format!("Corruption: {ENGINE_TEXT}"),
+                |e| {
+                    matches!(
+                        e,
+                        ServerWriteError::Query(grax::Error::Exec(grax_query::ExecError::Storage(
+                            StorageError::Corrupt(_)
+                        )))
+                    )
+                },
+                ErrorCode::Corruption,
+                "The database contains invalid or corrupted data.",
+            ),
+            (
+                FaultStatusKind::Io,
+                format!("IO error: No space left on device: {ENGINE_TEXT}"),
+                |e| {
+                    matches!(
+                        e,
+                        ServerWriteError::Query(grax::Error::Exec(grax_query::ExecError::Storage(
+                            StorageError::NoSpace
+                        )))
+                    )
+                },
+                ErrorCode::IoError,
+                "The storage operation failed.",
+            ),
+            (
+                FaultStatusKind::Busy,
+                format!("Resource busy: {ENGINE_TEXT}"),
+                |e| matches!(e, ServerWriteError::WriteLaneBusy),
+                ErrorCode::Busy,
+                "The database is busy; try again later.",
+            ),
+        ];
+        for (n, (kind, message, shape, code, public)) in cases.into_iter().enumerate() {
+            let sequence = db.storage().commit_seq().unwrap();
+            plan.arm_next_commit_failure_with_status(kind, message);
+            let error = service
+                .execute_write(format!("CREATE (:ServerStatusFail{n})"), HashMap::new())
+                .await
+                .expect_err("the armed status fails the write");
+            assert!(shape(&error), "case {n}: {error:?}");
+            assert_eq!(error.code(), code, "case {n}");
+            assert_eq!(error.code().public_message(), public, "case {n}");
+            assert!(
+                !format!("{error} {error:?}").contains(ENGINE_TEXT),
+                "case {n}: {error:?}"
+            );
+            assert_eq!(db.storage().commit_seq().unwrap(), sequence, "case {n}");
+            service
+                .execute_write(format!("CREATE (:ServerStatusOk{n})"), HashMap::new())
+                .await
+                .expect("the next write commits");
+            assert_eq!(db.storage().commit_seq().unwrap(), sequence + 1, "case {n}");
+        }
+        assert_eq!(
+            service.shutdown_coordinator().shutdown(),
+            ShutdownResult::Stopped
+        );
+    }
+
     /// D7 slot 4 (`FinishCommits`)
     /// blocks on the production `wait_for_class_drained(WorkClass::Writer)` while a REAL write is
     /// already past the storage pre-commit check — a blocked commit at the neutral barrier, the same

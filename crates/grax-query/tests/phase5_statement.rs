@@ -4643,6 +4643,77 @@ mod phase5_statement {
         }
 
         // ================================================================================================
+        // A status injected at the commit of a plain write reaches the caller as the stable classified
+        // failure: its code and public wording, one fixed `error_kind` log event, and none of the
+        // injected engine text or the bound parameter value anywhere the caller or the log can see.
+        // ================================================================================================
+        {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve("injected-status-write-commit-fail").unwrap(),
+            );
+            let (owned, plan) = open_backend(&authority);
+            let borrowed = owned.borrow();
+            let db = borrowed.handle();
+            let secret = "SECRETInjectedStatusParam";
+            let engine_text = "ENGINETEXTInjectedStatus-7d41";
+            let mut base_seq = db.commit_seq().unwrap();
+
+            let cases = [
+                (
+                    grax_storage::FaultStatusKind::Corruption,
+                    format!("Corruption: {engine_text}"),
+                    ErrorCode::Corruption,
+                    "The database contains invalid or corrupted data.",
+                    "StatusCorruptionLeg",
+                ),
+                (
+                    grax_storage::FaultStatusKind::Io,
+                    format!("IO error: No space left on device: {engine_text}"),
+                    ErrorCode::IoError,
+                    "The storage operation failed.",
+                    "StatusNoSpaceLeg",
+                ),
+            ];
+            for (kind, message, code, public, label) in cases {
+                let src = format!("CREATE (n:{label} {{tag: $statusSecret}})");
+                let mut params: HashMap<String, Value> = HashMap::new();
+                params.insert("statusSecret".to_string(), Value::Str(secret.to_string()));
+                let base_wakes = db.post_commit_wake_count();
+                let base_gov = governor_snapshot(&governor);
+
+                let dispatched = dispatch_statement(db, &src)
+                    .unwrap_or_else(|e| panic!("`{src}` must dispatch, got {e:?}"));
+                plan.arm_next_commit_failure_with_status(kind, message);
+                let mut outcome = None;
+                let captured = capture_query_log_events(|| {
+                    outcome = Some(execute_dispatched_statement(
+                        &src,
+                        dispatched,
+                        &params,
+                        &governor,
+                        Caps::default(),
+                        QueryLogCtx::default(),
+                    ));
+                });
+                let failure = match outcome.expect("the adapter must run exactly once") {
+                    Ok(o) => panic!("{label}: expected a commit failure, got {o:?}"),
+                    Err(f) => f,
+                };
+                assert_eq!(failure.code, code, "{label}");
+                assert_eq!(failure.public_message(), public, "{label}");
+                assert!(failure.partial_plan.is_none(), "{label}");
+                assert_one_error_log(&captured, "storage", &[secret, engine_text]);
+
+                assert_no_wake_or_leaked_writer(db, base_wakes);
+                base_seq =
+                    assert_write_lane_after_failed_commit(db, base_seq, 0, &[label], &["tag"]);
+                assert_governor_restored(&governor, base_gov, label);
+            }
+            drop(borrowed);
+            owned.close().unwrap();
+        }
+
+        // ================================================================================================
         // C8. PROFILE write commit failure: `execute_profile_and_commit`'s `Complete` -> `Partial`
         // downgrade on a post-execution commit failure must surface through the dispatched boundary as
         // the exact commit-error code plus the fully annotated plan, never a successful plan.

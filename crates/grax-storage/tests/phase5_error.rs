@@ -376,6 +376,46 @@ mod phase5_error {
                 "public_message must not repeat the raw text of {err:?}"
             );
         }
+        // The fixed-text outcomes the classifier produces carry no engine wording and no path, and
+        // each maps to a literal public message.
+        let classified = [
+            (
+                StorageError::Corrupt("engine-reported corruption at commit".to_string()),
+                "The database contains invalid or corrupted data.",
+            ),
+            (
+                StorageError::Busy {
+                    reason: "write conflict at commit".to_string(),
+                },
+                "The database is busy; try again later.",
+            ),
+            (
+                StorageError::Busy {
+                    reason: "write conflict at commit: not enough history to validate".to_string(),
+                },
+                "The database is busy; try again later.",
+            ),
+            (
+                StorageError::Io("storage commit failed".to_string()),
+                "The storage operation failed.",
+            ),
+            (StorageError::NoSpace, "The storage operation failed."),
+            (StorageError::WriteStopped, "The storage operation failed."),
+            (
+                StorageError::BackgroundFailure("compaction"),
+                "The storage operation failed.",
+            ),
+        ];
+        for (err, public) in &classified {
+            assert_eq!(err.code().public_message(), *public, "{err:?}");
+            let shown = format!("{err} {err:?}");
+            for engine_marker in ["IO error", "Corruption:", "Resource busy", "Operation", "/"] {
+                assert!(
+                    !shown.contains(engine_marker),
+                    "{err:?} must carry no engine text, found `{engine_marker}`"
+                );
+            }
+        }
         // DatabaseBusy carries a secret path, not a string reason.
         let db_busy = StorageError::DatabaseBusy {
             path: secret_path.clone(),

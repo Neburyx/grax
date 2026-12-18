@@ -3566,6 +3566,93 @@ mod tests {
                 }),
             ),
             (
+                "Execution(Corrupt)",
+                StatementFailure::Execution(grax::Error::Storage(
+                    grax_storage::StorageError::Corrupt(
+                        "engine-reported corruption at commit".to_string(),
+                    ),
+                )),
+                RecoverableFailure::Occurred,
+                Box::new(|line: &str| {
+                    assert_eq!(line, "error: statement failed: corrupt record for engine-reported corruption at commit");
+                    assert_eq!(
+                        line,
+                        grax_cli::render_execution_diagnostic(
+                            &grax::Error::Storage(grax_storage::StorageError::Corrupt(
+                                "engine-reported corruption at commit".to_string(),
+                            )),
+                            "RETURN 1",
+                        )
+                    );
+                    assert_eq!(
+                        grax::Error::Storage(grax_storage::StorageError::Corrupt(
+                            "engine-reported corruption at commit".to_string(),
+                        ))
+                        .code()
+                        .public_message(),
+                        "The database contains invalid or corrupted data."
+                    );
+                    for marker in ["IO error", "Corruption:", "Resource busy", "/"] {
+                        assert!(!line.contains(marker), "`{line}` leaks `{marker}`");
+                    }
+                }),
+            ),
+            (
+                "Execution(NoSpace)",
+                StatementFailure::Execution(grax::Error::Storage(
+                    grax_storage::StorageError::NoSpace,
+                )),
+                RecoverableFailure::Occurred,
+                Box::new(|line: &str| {
+                    assert_eq!(
+                        line,
+                        "error: statement failed: the storage device has no space left"
+                    );
+                    assert_eq!(
+                        line,
+                        grax_cli::render_execution_diagnostic(
+                            &grax::Error::Storage(grax_storage::StorageError::NoSpace),
+                            "RETURN 1",
+                        )
+                    );
+                    assert_eq!(
+                        grax::Error::Storage(grax_storage::StorageError::NoSpace)
+                            .code()
+                            .public_message(),
+                        "The storage operation failed."
+                    );
+                    for marker in ["IO error", "Corruption:", "Resource busy", "/"] {
+                        assert!(!line.contains(marker), "`{line}` leaks `{marker}`");
+                    }
+                }),
+            ),
+            (
+                "Execution(WriteStopped)",
+                StatementFailure::Execution(grax::Error::Storage(
+                    grax_storage::StorageError::WriteStopped,
+                )),
+                RecoverableFailure::Occurred,
+                Box::new(|line: &str| {
+                    assert_eq!(line, "error: statement failed: the storage engine is refusing writes because of a background error");
+                    assert_eq!(
+                        line,
+                        grax_cli::render_execution_diagnostic(
+                            &grax::Error::Storage(grax_storage::StorageError::WriteStopped),
+                            "RETURN 1",
+                        )
+                    );
+                    assert_eq!(
+                        grax::Error::Storage(grax_storage::StorageError::WriteStopped)
+                            .code()
+                            .public_message(),
+                        "The storage operation failed."
+                    );
+                    for marker in ["IO error", "Corruption:", "Resource busy", "/"] {
+                        assert!(!line.contains(marker), "`{line}` leaks `{marker}`");
+                    }
+                }),
+            ),
+            (
                 "Rendering",
                 StatementFailure::Rendering(grax_cli::RenderError::Storage(
                     grax_storage::StorageError::Cancelled,

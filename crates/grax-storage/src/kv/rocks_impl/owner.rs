@@ -1166,14 +1166,43 @@ mod tests {
 
         let database = Database::open(&path).unwrap();
         assert_eq!(database.open_read_txn_count(), 0);
-        for _ in 0..2 {
-            let error = expect_err(database.snapshot_read().map(drop));
+        let mut opened = database.lease_observation_for_test().leases_opened;
+        for attempt in 0..4 {
+            let error = if attempt % 2 == 0 {
+                expect_err(database.snapshot_read().map(drop))
+            } else {
+                expect_err(database.begin_read().map(drop))
+            };
             assert!(
                 matches!(&error, StorageError::Corrupt(reason) if reason.contains("commit_seq")),
                 "{error:?}"
             );
             assert_eq!(database.open_read_txn_count(), 0);
+            let seen = database.lease_observation_for_test();
+            opened += 1;
+            assert_eq!(seen.leases_opened, opened, "the probe lease is opened once");
+            assert_eq!(seen.live_leases, 0, "and released");
+            assert_eq!(seen.engine_snapshots, 0);
         }
+    }
+
+    #[test]
+    fn a_snapshot_over_a_missing_commit_seq_reads_zero_and_releases_cleanly() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        drop(Database::create(&path).unwrap());
+        set_meta(&path, tables::M_COMMIT_SEQ, None);
+
+        let database = Database::open(&path).unwrap();
+        let snapshot = database.snapshot_read().unwrap();
+        assert_eq!(snapshot.commit_seq().unwrap(), 0);
+        assert_eq!(database.open_read_txn_count(), 1);
+        let held = database.lease_observation_for_test();
+        assert_eq!((held.live_leases, held.engine_snapshots), (1, 1));
+        drop(snapshot);
+        assert_eq!(database.open_read_txn_count(), 0);
+        let released = database.lease_observation_for_test();
+        assert_eq!((released.live_leases, released.engine_snapshots), (0, 0));
     }
 
     #[test]

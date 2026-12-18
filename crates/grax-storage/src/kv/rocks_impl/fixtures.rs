@@ -270,6 +270,40 @@ pub(super) fn reopen(dir: &ScratchDir) -> RocksDatabaseOwner {
     RocksDatabaseOwner::open(&resolve(&dir.store()), 0).unwrap()
 }
 
+/// A store whose flushed `Nodes` table files each have one corrupted byte, reopened so that reading
+/// the damaged block is a genuine engine failure.
+pub(super) fn damaged_nodes_store(dir: &ScratchDir) -> RocksDatabaseOwner {
+    let owner = fresh_owner(dir);
+    let session = owner.begin_write().unwrap();
+    for id in 1..=300u64 {
+        session
+            .blind_put(
+                CfId::Nodes,
+                LogicalValue::U64(id),
+                LogicalValue::Bytes(&[0xAB; 100]),
+            )
+            .unwrap();
+    }
+    session.commit().unwrap();
+    let nodes = owner.family_handle(CfId::Nodes).unwrap();
+    owner.inner.flush_cf(&nodes).unwrap();
+    drop(nodes);
+    drop(owner);
+
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(dir.store()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "sst") {
+            let mut contents = std::fs::read(&path).unwrap();
+            contents[50] ^= 0xFF;
+            std::fs::write(&path, contents).unwrap();
+            damaged += 1;
+        }
+    }
+    assert!(damaged > 0, "the flush wrote no table file");
+    reopen(dir)
+}
+
 /// The engine's own count of native snapshots on the owner's database. A cross-check only: it is
 /// not the lease count.
 pub(super) fn native_snapshots(owner: &RocksDatabaseOwner) -> Option<u64> {

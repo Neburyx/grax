@@ -34,6 +34,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 pub(super) struct LeaseRegistry {
     live: AtomicUsize,
+    /// Leases ever opened, released or not.
+    #[cfg(test)]
+    opened: AtomicUsize,
     #[cfg(test)]
     pub(super) trace: Trace,
 }
@@ -41,6 +44,11 @@ pub(super) struct LeaseRegistry {
 impl LeaseRegistry {
     pub(super) fn live(&self) -> usize {
         self.live.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
     }
 }
 
@@ -52,6 +60,8 @@ pub(super) struct Registration {
 impl Registration {
     fn new(registry: &Arc<LeaseRegistry>) -> Self {
         registry.live.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        registry.opened.fetch_add(1, Ordering::SeqCst);
         Self {
             registry: Arc::clone(registry),
         }

@@ -52,6 +52,21 @@ pub(crate) struct RocksDatabaseOwner {
     faults: Option<crate::kv::fault::FaultPlan>,
 }
 
+#[cfg(test)]
+impl RocksDatabaseOwner {
+    pub(crate) fn lease_observation_for_test(&self) -> crate::kv::owner::LeaseObservation {
+        crate::kv::owner::LeaseObservation {
+            live_leases: self.leases.live() as u64,
+            leases_opened: self.leases.opened() as u64,
+            engine_snapshots: self
+                .inner
+                .property_int_value(rocksdb::properties::NUM_SNAPSHOTS.as_c_str())
+                .expect("the engine reports its snapshot count")
+                .expect("the snapshot count is an integer property"),
+        }
+    }
+}
+
 impl RocksDatabaseOwner {
     fn from_native(inner: NativeDb) -> Self {
         Self {

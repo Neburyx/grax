@@ -283,10 +283,10 @@ mod tests {
     use super::super::{
         definitions::default_family_is_empty,
         fixtures::{
-            assert_codec, case_bounds, collect_owned, commit_puts, expect_err, fresh_owner,
-            native_snapshots, owner_without, ranges_over, raw_rows, reopen, samples, stored_rows,
-            write_all_samples, Owned, ENTRY_COUNT, NODE_ID, SESSION_BLIND_PUT, SNAPSHOT_TRAVERSAL,
-            STORED_BYTES,
+            assert_codec, case_bounds, collect_owned, commit_puts, damaged_nodes_store, expect_err,
+            fresh_owner, native_snapshots, owner_without, ranges_over, raw_rows, reopen, samples,
+            stored_rows, write_all_samples, Owned, ENTRY_COUNT, NODE_ID, SESSION_BLIND_PUT,
+            SNAPSHOT_TRAVERSAL, STORED_BYTES,
         },
         lifecycle::RocksDatabaseLifecycle,
         scratch::ScratchDir,
@@ -752,6 +752,68 @@ mod tests {
                 result.unwrap();
             }
         }
+    }
+
+    #[test]
+    fn damaged_blocks_fail_snapshot_reads_and_release_everything() {
+        let dir = ScratchDir::new();
+        let owner = damaged_nodes_store(&dir);
+        let snapshot = owner.begin_read().unwrap();
+        assert_eq!(owner.leases.live(), 1);
+
+        let mut cursor = snapshot
+            .traverse(CfId::Nodes, TraversalBounds::UNBOUNDED)
+            .unwrap();
+        assert!(matches!(cursor.next_entry(), Err(StorageError::Io(_))));
+        let point = snapshot.point_get(CfId::Nodes, LogicalValue::U64(1));
+        assert!(matches!(point, Err(StorageError::Io(_))));
+        assert!(matches!(
+            snapshot.entry_count(CfId::Nodes),
+            Err(StorageError::Io(_))
+        ));
+        assert_eq!(owner.leases.live(), 1, "the failures opened nothing");
+        assert_eq!(native_snapshots(&owner), Some(1));
+
+        drop(cursor);
+        assert_eq!(owner.leases.live(), 1, "the parent still holds the lease");
+        drop(snapshot);
+        assert_eq!(owner.leases.live(), 0);
+        assert_eq!(native_snapshots(&owner), Some(0));
+    }
+
+    #[test]
+    fn a_store_missing_nodes_fails_every_snapshot_read_typed() {
+        let dir = ScratchDir::new();
+        let owner = owner_without(&dir, CfId::Nodes);
+        let snapshot = owner.begin_read().unwrap();
+        let key = || LogicalValue::U64(NODE_ID);
+
+        assert!(matches!(
+            snapshot.point_get(CfId::Nodes, key()),
+            Err(StorageError::Io(_))
+        ));
+        let inspected = snapshot.inspect_point(CfId::Nodes, key(), |_| Ok(()));
+        assert!(matches!(inspected, Err(StorageError::Io(_))));
+        let traversal = snapshot.traverse(CfId::Nodes, TraversalBounds::UNBOUNDED);
+        assert!(matches!(traversal, Err(StorageError::Io(_))));
+        assert!(matches!(
+            snapshot.entry_count(CfId::Nodes),
+            Err(StorageError::Io(_))
+        ));
+        assert!(matches!(
+            snapshot.family_stored_bytes(CfId::Nodes),
+            Err(StorageError::Io(_))
+        ));
+        assert!(matches!(
+            snapshot.validate_family(CfId::Nodes),
+            Err(StorageError::Io(_))
+        ));
+
+        assert_eq!(owner.leases.live(), 1);
+        assert_eq!(native_snapshots(&owner), Some(1));
+        drop(snapshot);
+        assert_eq!(owner.leases.live(), 0);
+        assert_eq!(native_snapshots(&owner), Some(0));
     }
 
     #[test]

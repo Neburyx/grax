@@ -18,6 +18,18 @@ use crate::StorageError;
 
 pub(crate) type SelectedSnapshot<R> = super::rocks_impl::RocksSnapshot<R>;
 
+/// What a test can observe of the owner's snapshot leases, as plain numbers.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LeaseObservation {
+    /// Leases alive now.
+    pub(crate) live_leases: u64,
+    /// Leases ever opened, released or not.
+    pub(crate) leases_opened: u64,
+    /// The engine's own count of snapshots. A cross-check: it also counts snapshots nobody leased.
+    pub(crate) engine_snapshots: u64,
+}
+
 /// One Immediate raw write transaction used only to bring a freshly created database into its
 /// initial, all-families-open, fresh-metadata state, deliberately distinct from [`WriteSession`]
 /// (super::write::WriteSession): ordinary `WriteSession::commit` reads-then-increments the

@@ -232,9 +232,9 @@ mod tests {
 
     use super::super::{
         fixtures::{
-            assert_codec, assert_not_impl, case_bounds, collect_owned, commit_puts, fresh_owner,
-            ranges_over, reopen, samples, stored_rows, write_all_samples, Owned, RangeCase,
-            BATCH_EXTENDED, BATCH_TRAVERSAL, LOCAL_TRAVERSAL,
+            assert_codec, assert_not_impl, case_bounds, collect_owned, commit_puts,
+            damaged_nodes_store, fresh_owner, ranges_over, reopen, samples, stored_rows,
+            write_all_samples, Owned, RangeCase, BATCH_EXTENDED, BATCH_TRAVERSAL, LOCAL_TRAVERSAL,
         },
         scratch::ScratchDir,
     };
@@ -755,36 +755,7 @@ mod tests {
     #[test]
     fn iterator_failure_is_an_error_not_exhaustion() {
         let dir = ScratchDir::new();
-        let owner = fresh_owner(&dir);
-        let session = owner.begin_write().unwrap();
-        for id in 1..=300u64 {
-            session
-                .blind_put(
-                    CfId::Nodes,
-                    LogicalValue::U64(id),
-                    LogicalValue::Bytes(&[0xAB; 100]),
-                )
-                .unwrap();
-        }
-        session.commit().unwrap();
-        let nodes = owner.family_handle(CfId::Nodes).unwrap();
-        owner.inner.flush_cf(&nodes).unwrap();
-        drop(nodes);
-        drop(owner);
-
-        let mut damaged = 0;
-        for entry in std::fs::read_dir(dir.store()).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|extension| extension == "sst") {
-                let mut contents = std::fs::read(&path).unwrap();
-                contents[50] ^= 0xFF;
-                std::fs::write(&path, contents).unwrap();
-                damaged += 1;
-            }
-        }
-        assert!(damaged > 0, "the flush wrote no table file");
-
-        let owner = reopen(&dir);
+        let owner = damaged_nodes_store(&dir);
         let session = owner.begin_write().unwrap();
         let read = session.local_read();
         let mut cursor = read

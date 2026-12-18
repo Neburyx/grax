@@ -1068,6 +1068,12 @@ impl Database {
         })
     }
 
+    /// The owner's lease counts, for tests that prove a path released everything it opened.
+    #[cfg(test)]
+    pub(crate) fn lease_observation_for_test(&self) -> crate::kv::owner::LeaseObservation {
+        self.core.owner.lease_observation_for_test()
+    }
+
     /// Number of currently-open registered read handles (introspection/tests).
     pub fn open_read_txn_count(&self) -> u64 {
         self.core.txn_registry.open_read_count()
@@ -5231,6 +5237,9 @@ fn batch_apply_edge_prop(
     )?;
     Ok(cost)
 }
+
+#[cfg(test)]
+mod snapshot_product_tests;
 
 #[cfg(test)]
 mod phase5_tests {

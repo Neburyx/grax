@@ -691,6 +691,43 @@ fn body<'t>(text: &'t str, header: &str) -> Option<&'t str> {
     None
 }
 
+/// Whether `before` ends with `suffix` at a token boundary: the character ahead of the match is not
+/// part of an identifier or a path, so `notself.txn.` and `other.self.txn.` do not end with
+/// `self.txn.`.
+fn ends_with_token(before: &str, suffix: &str) -> bool {
+    before.ends_with(suffix)
+        && !before[..before.len() - suffix.len()]
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+}
+
+/// Whether the compacted function body holds exactly one `.commit()`, called on exactly `receiver`
+/// (token-bounded) as a statement of the function's own block: not inside a closure, a nested block
+/// or an argument list, and not after an operator. A lexical check: it does not resolve names.
+fn direct_commit(body: &str, receiver: &str) -> bool {
+    let mut calls = body.match_indices(".commit()");
+    let (Some((at, _)), None) = (calls.next(), calls.next()) else {
+        return false;
+    };
+    let head = &body[..at];
+    let Some(start) = head.len().checked_sub(receiver.len()) else {
+        return false;
+    };
+    let (before, tail) = head.split_at(start);
+    let (mut braces, mut parens) = (0_i32, 0_i32);
+    for c in before.chars() {
+        match c {
+            '{' => braces += 1,
+            '}' => braces -= 1,
+            '(' | '[' => parens += 1,
+            ')' | ']' => parens -= 1,
+            _ => {}
+        }
+    }
+    tail == receiver && braces == 1 && parens == 0 && before.ends_with([';', '{', '}'])
+}
+
 /// Records a violation (formatted like `format!`) unless the condition holds. Brace-called, so the
 /// layout of a long condition stays as written.
 macro_rules! check {
@@ -782,6 +819,11 @@ fn native_calls(text: &str) -> Vec<(&'static str, String)> {
 /// a transaction (the batch wrappers excepted), the strict recovery mode reaching both recovering
 /// opens, and the tracked exclusive `commit_seq` read followed by the increment, the put, the fault
 /// decorator and the commit, in the session's `commit`.
+///
+/// The scan is lexical. A commit is permitted only on a token-bounded receiver (`self.txn` in the two
+/// boundaries, `txn` in the planting helper) as a direct statement of that function's own body; it
+/// does not resolve names, so an alias bound to a differently spelled receiver is caught by the total
+/// count of native commits, not by type.
 fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     let mut findings = Vec::new();
     let prod: Vec<(&str, String)> = files.iter().map(|(n, s)| (*n, production(s))).collect();
@@ -801,15 +843,15 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     let planting_helper = body(text("mod.rs"), "fn plant_malformed_node_key_for_test(")
         .map(compact)
         .unwrap_or_default();
-    check! { findings, planting_helper.matches("txn.commit()").count() == 1,
+    check! { findings, direct_commit(&planting_helper, "txn"),
     "the planting helper does not hold exactly one commit" }
     let mut helper_commits = 0;
     for (file, source) in &prod {
         for (name, before) in native_calls(source) {
             if name == "commit" {
                 let boundary =
-                    matches!(*file, "write.rs" | "mod.rs") && before.ends_with("self.txn.");
-                let helper = !boundary && *file == "mod.rs" && before.ends_with("txn.");
+                    matches!(*file, "write.rs" | "mod.rs") && ends_with_token(&before, "self.txn.");
+                let helper = !boundary && *file == "mod.rs" && ends_with_token(&before, "txn.");
                 commits += usize::from(boundary);
                 helper_commits += usize::from(helper);
                 check! { findings, boundary || helper, "{file}: native `commit` outside the two commit boundaries" }
@@ -880,6 +922,8 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         let source = source.unwrap_or_default();
         check! { findings, compact(source).matches(".commit()").count() == 1,
         "{name} does not hold exactly one native commit" }
+        check! { findings, direct_commit(&compact(source), "self.txn"),
+        "{name} does not commit `self.txn` as a direct statement of its own body" }
         check! { findings, !source
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
             .any(|word| matches!(word, "loop" | "while" | "for")),
@@ -985,6 +1029,24 @@ fn commit_path_guard_rejects_each_mutation() {
             "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
             "self.owner.before_commit(&self.txn)?;\n        let txn = self.owner.native_txn();\n        txn.commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
             "the adapter holds a native commit beyond the two boundaries and the planting helper",
+        ),
+        (
+            "write.rs",
+            "let _ = self.txn.rollback();",
+            "let _ = notself.txn.commit();",
+            "write.rs: native `commit` outside the two commit boundaries",
+        ),
+        (
+            "mod.rs",
+            "    txn.commit()\n        .map_err(|error| StorageError::Io(error.to_string()))\n}",
+            "    other.txn.commit()\n        .map_err(|error| StorageError::Io(error.to_string()))\n}",
+            "mod.rs: native `commit` outside the two commit boundaries",
+        ),
+        (
+            "mod.rs",
+            "self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "let run = || {\n            self.txn.commit()\n        };\n        run().map_err(|error| engine_status(&error, Site::InitCommit))",
+            "initialization commit does not commit `self.txn` as a direct statement",
         ),
         (
             "write.rs",

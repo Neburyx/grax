@@ -4882,6 +4882,333 @@ pub(crate) mod phase5_tests {
         abandoned_dispatch(Abandon::CancelQuery, "cancelled_caller_probe").await;
     }
 
+    // ---- the admin owner: storage error after the snapshot, abandonment with a live snapshot ------
+
+    /// The locked admin release order.
+    fn admin_release_order() -> Vec<AdminReadDropStep> {
+        vec![
+            AdminReadDropStep::AdminProjectionLocalsDropped,
+            AdminReadDropStep::ReservationDropped,
+            AdminReadDropStep::SnapshotDropped,
+            AdminReadDropStep::BackendCloneDropped,
+            AdminReadDropStep::ExecutionPermitDropped,
+            AdminReadDropStep::TerminalPublished,
+            AdminReadDropStep::ServingClaimDropped,
+            AdminReadDropStep::TaskRegistrationDropped,
+        ]
+    }
+
+    /// Every admin step recorded so far; called after the completion signal, which follows the last
+    /// step, so a duplicate or extra step would already be queued.
+    fn drain_admin_steps(
+        steps: &std::sync::mpsc::Receiver<AdminReadDropStep>,
+    ) -> Vec<AdminReadDropStep> {
+        steps.try_iter().collect()
+    }
+
+    /// A registered admin work item with its handoff.
+    fn admin_registration(
+        lifecycle: &Lifecycle,
+        token: CancellationToken,
+    ) -> (
+        crate::lifecycle::WorkRegistration,
+        crate::lifecycle::WorkHandoff,
+    ) {
+        lifecycle
+            .register_work_with_handoff(WorkKind::AdminProjection, token)
+            .expect("register the admin work")
+    }
+
+    #[tokio::test]
+    async fn an_admin_projection_scanning_a_malformed_store_reports_the_storage_error_and_releases_in_order(
+    ) {
+        use grax_storage::TraversalScanProduct;
+        const VALID_NODES: i64 = 1_025;
+        const WAIT: Duration = Duration::from_secs(10);
+
+        let db = malformed_store_db("admin-storage-error", VALID_NODES);
+        let lifecycle = Lifecycle::new();
+        let (steps_tx, steps_rx) = std::sync::mpsc::channel::<AdminReadDropStep>();
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel::<()>();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut exec = executor_cfg(&db, 1, 4, 2, 4096);
+        exec.hook.admin_read_drop_steps = Some(steps_tx);
+        exec.hook.admin_completed = Some(completed_tx);
+        exec.hook.admin_projection_invocations = Some(Arc::clone(&invocations));
+        let baseline = ResourceBaseline::capture(&db, &exec, &lifecycle);
+
+        let scanned = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&scanned);
+        let (registration, handoff) = admin_registration(&lifecycle, CancellationToken::new());
+        let result = bounded(
+            "admin read",
+            exec.execute_admin_read_registered(
+                move |view, _reservation| {
+                    for id in view.all_nodes_cursor(None)? {
+                        id?;
+                        seen.fetch_add(1, SeqCst);
+                    }
+                    Ok(())
+                },
+                registration,
+                handoff,
+            ),
+        )
+        .await;
+        match result {
+            Err(error @ ServerReadError::Storage(StorageError::Codec(_))) => {
+                assert_eq!(error.code(), ErrorCode::CodecError);
+            }
+            Err(other) => panic!("expected the codec storage error, got {other:?}"),
+            Ok(_) => panic!("the scan must fail on the planted key"),
+        }
+        assert_eq!(
+            scanned.load(SeqCst),
+            VALID_NODES as usize,
+            "every valid node first"
+        );
+        assert_eq!(
+            invocations.load(SeqCst),
+            1,
+            "the projection ran once, after the snapshot"
+        );
+
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("completion follows the registration drop");
+        assert_eq!(drain_admin_steps(&steps_rx), admin_release_order());
+        baseline.assert_restored(&db, &exec, &lifecycle);
+
+        // A clean follow-up on the same executor: its result keeps only the Query charge and the
+        // registration until it is dropped.
+        let (registration, handoff) = admin_registration(&lifecycle, CancellationToken::new());
+        let read = bounded(
+            "admin follow-up",
+            exec.execute_admin_read_registered(
+                |view, _reservation| view.node_count(),
+                registration,
+                handoff,
+            ),
+        )
+        .await
+        .expect("the executor serves a later admin read");
+        assert_eq!(*read.value(), VALID_NODES as u64);
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("the follow-up completes");
+        assert_eq!(drain_admin_steps(&steps_rx), admin_release_order());
+        // While the result lives: the producer's resources are back, only the Query charge (the
+        // admission budget) and the registration travel with it.
+        baseline.assert_producer_released(&db, &exec);
+        assert_eq!(
+            db.governor().in_use_by(MemoryOwner::Query),
+            baseline.query + 4096,
+            "the travelling Query charge"
+        );
+        assert_eq!(
+            db.governor().in_use_by(MemoryOwner::OutputChannel),
+            baseline.output
+        );
+        assert_eq!(
+            lifecycle.registered_work_count(WorkClass::Reader),
+            baseline.readers + 1,
+            "the live result keeps its registration"
+        );
+        drop(read);
+        baseline.assert_restored(&db, &exec, &lifecycle);
+    }
+
+    /// Records, exactly once when dropped, how many snapshot slots and permits were free at that
+    /// moment, so the test can prove disposal came after reclamation.
+    struct DisposalProbe {
+        drops: Arc<AtomicUsize>,
+        trace: Arc<Mutex<Vec<(u64, usize)>>>,
+        storage: grax_storage::Database,
+        permits: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Drop for DisposalProbe {
+        fn drop(&mut self) {
+            self.trace.lock().unwrap().push((
+                self.storage.open_read_txn_count(),
+                self.permits.available_permits(),
+            ));
+            self.drops.fetch_add(1, SeqCst);
+        }
+    }
+
+    /// A registered admin projection parked after it produced its value (the snapshot and the grown
+    /// reservation are live); its caller leaves, and the blocking task must still run to its end,
+    /// keep everything until then, and dispose of the undeliverable result exactly once.
+    async fn abandoned_admin(cancel_first: bool) {
+        const BUDGET: usize = 4096;
+        const GROW: usize = 1000;
+        const WAIT: Duration = Duration::from_secs(10);
+
+        let db = seeded_db(&format!("admin-abandon-{cancel_first}"));
+        let lifecycle = Lifecycle::new();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+        let latch = Arc::new(CapLatch::new(arrived_tx));
+        let _open = OpenLatchOnDrop(Arc::clone(&latch));
+        let (steps_tx, steps_rx) = std::sync::mpsc::channel::<AdminReadDropStep>();
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel::<()>();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut exec = executor_cfg(&db, 1, 4, 2, BUDGET);
+        exec.hook.admin_after_projection_hold = Some(Arc::clone(&latch));
+        exec.hook.admin_read_drop_steps = Some(steps_tx);
+        exec.hook.admin_completed = Some(completed_tx);
+        exec.hook.admin_projection_invocations = Some(Arc::clone(&invocations));
+        let baseline = ResourceBaseline::capture(&db, &exec, &lifecycle);
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let probe_parts = (
+            Arc::clone(&drops),
+            Arc::clone(&trace),
+            db.storage().clone(),
+            Arc::clone(&exec.sem),
+        );
+        let token = CancellationToken::new();
+        let (registration, handoff) = admin_registration(&lifecycle, token.clone());
+        let mut call = Box::pin(exec.execute_admin_read_registered(
+            move |_view, reservation| {
+                reservation.try_grow(GROW).expect("grow within budget");
+                let (drops, trace, storage, permits) = probe_parts;
+                Ok(DisposalProbe {
+                    drops,
+                    trace,
+                    storage,
+                    permits,
+                })
+            },
+            registration,
+            handoff,
+        ));
+        assert!(
+            poll_once(&mut call).is_pending(),
+            "the caller awaits the blocking task"
+        );
+        arrived_rx
+            .recv_timeout(WAIT)
+            .expect("the task parks after its projection");
+
+        // The state at the hold: the admission bundle already became the surviving Query
+        // reservation, so the in-flight slot and the OutputChannel share are back; the snapshot,
+        // permit, claim, registration and grown reservation are live; the value exists, undisposed.
+        let parked = |db: &Database, exec: &ServerReadExecutor| {
+            assert_eq!(
+                db.storage().open_read_txn_count(),
+                baseline.registry + 1,
+                "snapshot"
+            );
+            assert_eq!(exec.active_reads(), 1, "active reads");
+            assert_eq!(exec.sem.available_permits(), baseline.permits - 1, "permit");
+            assert_eq!(
+                exec.gate.inflight_available(),
+                baseline.inflight,
+                "in-flight slot"
+            );
+            assert_eq!(
+                db.governor().in_use_by(MemoryOwner::OutputChannel),
+                baseline.output,
+                "output reservation"
+            );
+            assert_eq!(
+                db.governor().in_use_by(MemoryOwner::Query),
+                baseline.query + BUDGET + GROW,
+                "Query reservation"
+            );
+            assert_eq!(
+                lifecycle.registered_work_count(WorkClass::Reader),
+                baseline.readers + 1,
+                "registration"
+            );
+            assert_eq!(
+                exec.guard.strong_count(),
+                baseline.guard.map(|count| count + 1),
+                "serving-claim share"
+            );
+            assert_eq!(latch.active.load(SeqCst), 1, "the task is parked");
+            assert!(
+                !*latch.gate_open.lock().unwrap(),
+                "the latch is still closed"
+            );
+            assert_eq!(
+                invocations.load(SeqCst),
+                1,
+                "the projection produced its value"
+            );
+            assert_eq!(
+                drops.load(SeqCst),
+                0,
+                "the value is not disposed while parked"
+            );
+            assert!(steps_rx.try_recv().is_err(), "no release step while parked");
+            assert!(completed_rx.try_recv().is_err(), "the task has not ended");
+        };
+        parked(&db, &exec);
+
+        if cancel_first {
+            // The projection cannot observe cancellation: nothing changes and the caller waits on.
+            token.cancel();
+            assert!(
+                poll_once(&mut call).is_pending(),
+                "cancellation does not resolve the caller"
+            );
+            parked(&db, &exec);
+        }
+        drop(call);
+        parked(&db, &exec);
+
+        latch.open();
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("the released task runs to its end");
+        assert_eq!(drain_admin_steps(&steps_rx), admin_release_order());
+        assert_eq!(
+            drops.load(SeqCst),
+            1,
+            "the undeliverable result is disposed exactly once"
+        );
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![(baseline.registry, baseline.permits)],
+            "it was disposed after the snapshot and the execution permit were reclaimed"
+        );
+        baseline.assert_restored(&db, &exec, &lifecycle);
+
+        let (registration, handoff) = admin_registration(&lifecycle, CancellationToken::new());
+        let read = bounded(
+            "admin follow-up",
+            exec.execute_admin_read_registered(
+                |_view, _reservation| Ok(7u64),
+                registration,
+                handoff,
+            ),
+        )
+        .await
+        .expect("the executor serves a later admin read");
+        assert_eq!(*read.value(), 7);
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("the follow-up completes");
+        assert_eq!(drain_admin_steps(&steps_rx), admin_release_order());
+        drop(read);
+        baseline.assert_restored(&db, &exec, &lifecycle);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_admin_caller_keeps_its_snapshot_until_the_task_ends_and_the_result_is_discarded(
+    ) {
+        abandoned_admin(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_then_dropped_admin_caller_keeps_its_snapshot_until_the_task_ends_and_the_result_is_discarded(
+    ) {
+        abandoned_admin(true).await;
+    }
+
     #[tokio::test]
     async fn a_dispatch_read_over_an_exhausted_storage_cap_is_refused_and_leaks_nothing() {
         const WAIT: Duration = Duration::from_secs(10);

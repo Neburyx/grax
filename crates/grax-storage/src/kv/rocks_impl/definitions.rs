@@ -5,8 +5,8 @@
 use std::path::Path;
 
 use rocksdb::{
-    ColumnFamilyDescriptor, MultiThreaded, OptimisticTransactionDB, Options, Transaction,
-    DEFAULT_COLUMN_FAMILY_NAME,
+    ColumnFamilyDescriptor, DBRecoveryMode, MultiThreaded, OptimisticTransactionDB, Options,
+    Transaction, DEFAULT_COLUMN_FAMILY_NAME,
 };
 
 use crate::kv::{family::CfId, identity::LayoutFinding};
@@ -93,9 +93,19 @@ pub(super) fn listed_families(path: &Path) -> Result<Vec<String>, rocksdb::Error
     NativeDb::list_cf(&Options::default(), path)
 }
 
+/// The options every open that replays the write-ahead log starts from. A clean close does not
+/// flush when the log is enabled, so acknowledged commits may require log replay after a clean
+/// close; under strict consistency a truncated or malformed log record the engine detects fails the open
+/// instead of being skipped, so replay never continues past a damaged record.
+pub(super) fn recovery_options() -> Options {
+    let mut options = Options::default();
+    options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);
+    options
+}
+
 /// Creating open for a path that must not hold a store: the engine itself refuses an existing one.
 pub(super) fn create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
-    let mut options = Options::default();
+    let mut options = recovery_options();
     options.create_if_missing(true);
     options.create_missing_column_families(true);
     options.set_error_if_exists(true);
@@ -183,7 +193,7 @@ pub(super) fn open_native(path: &Path) -> Result<NativeDb, StorageError> {
             path.display()
         )));
     }
-    let mut options = Options::default();
+    let mut options = recovery_options();
     options.create_if_missing(false);
     options.create_missing_column_families(false);
     NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
@@ -199,7 +209,7 @@ pub(super) fn destroy_native(path: &Path) -> Result<(), rocksdb::Error> {
 /// Creating open that also accepts an existing store. Fabricates stores in tests.
 #[cfg(test)]
 pub(super) fn open_or_create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
-    let mut options = Options::default();
+    let mut options = recovery_options();
     options.create_if_missing(true);
     options.create_missing_column_families(true);
     NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())

@@ -37,6 +37,18 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
 - **Crash model precision** — `SIGKILL` tests exercise **process crashes** only. They are not a crash
   qualification, and **power-loss / device** durability is not verified: it rests on the engine's
   synced write-ahead log and on the operating system and device below it.
+- **Recovery of the write-ahead log is strict.** Every open that can replay the log requests the
+  engine's absolute-consistency recovery mode. A clean close does not flush when the log is enabled,
+  so acknowledged commits may require log replay after a clean close. A truncated or malformed log
+  record that the engine detects makes the open fail (today as `StorageError::Io` carrying the
+  engine's text) instead of being skipped. A process killed while a record was half-written can
+  therefore leave a database that refuses to open. There is **no repair or lenient-open path** today:
+  the refusal is the whole behaviour. Nothing is claimed about damage the engine cannot detect.
+- **What the tests cover today.** Injected commit failures and commit-time panics leave the
+  committed state intact on reopen, and process-abort tests reopen to the committed state; the
+  abort tests do not yet hold a transaction live at the abort, and no test yet kills a process while
+  a commit is held. The claim widens only as those tests land. It is not shown for a real I/O error
+  returned by the engine's own commit, which no test here can produce.
 
 ## 3. ACID for the declared model (ADR-018)
 
@@ -161,7 +173,9 @@ implemented.
 
 ## 7. Corruption / monitoring
 
-Corruption detection is delegated to RocksDB with its default options; Grax additionally exposes
+Corruption detection is delegated to RocksDB (its default checksum options, and for the
+write-ahead log the strict recovery mode of §2, under which a detected damaged record fails the open);
+Grax additionally exposes
 **file-growth and oldest-snapshot-age** telemetry (a long-lived reader keeps old versions from being
 compacted away — the registry reports its age).
 

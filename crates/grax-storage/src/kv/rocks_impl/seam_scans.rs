@@ -506,3 +506,453 @@ fn every_seam_scan_rejects_a_mutated_source() {
         assert!(message.contains(expected), "{message}");
     }
 }
+
+/// The adapter's production sources, as the commit-path guard reads them.
+macro_rules! sources {
+    ($($file:literal),*) => { vec![$(($file, include_str!($file).to_owned())),*] };
+}
+
+fn adapter_sources() -> Vec<(&'static str, String)> {
+    sources!(
+        "mod.rs",
+        "write.rs",
+        "batch.rs",
+        "definitions.rs",
+        "owner.rs",
+        "lease.rs",
+        "read.rs",
+        "snapshot.rs",
+        "traversal.rs",
+        "lifecycle.rs",
+        "fault.rs"
+    )
+}
+
+/// `source` with comments, string literals and character literals replaced by spaces (newlines
+/// kept), so a brace or a needle inside one never counts. An unterminated one panics.
+fn blank(source: &str) -> String {
+    let c: Vec<char> = source.chars().collect();
+    let (mut out, mut i) = (String::new(), 0);
+    while i < c.len() {
+        let end = literal_end(&c, i);
+        out.extend(
+            c[i..end.unwrap_or(i + 1)]
+                .iter()
+                .map(|&ch| match (end, ch) {
+                    (None, ch) | (Some(_), ch @ '\n') => ch,
+                    _ => ' ',
+                }),
+        );
+        i = end.unwrap_or(i + 1);
+    }
+    out
+}
+
+/// Where the comment, string or character literal starting at `c[i]` ends, if one starts there.
+fn literal_end(c: &[char], i: usize) -> Option<usize> {
+    let find = |from: usize, pat: &[char]| {
+        (from..c.len())
+            .find(|&j| c[j..].starts_with(pat))
+            .map(|j| j + pat.len())
+    };
+    let unterminated = || -> usize { panic!("unterminated literal or comment at char {i}") };
+    let after_ident = i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_');
+    let r_at = i + usize::from(c[i] == 'b');
+    let hashes = c
+        .get(r_at + 1..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&h| h == '#')
+        .count();
+    match (c[i], c.get(i + 1)) {
+        ('/', Some('/')) => Some((i..c.len()).find(|&j| c[j] == '\n').unwrap_or(c.len())),
+        ('/', Some('*')) => {
+            let (mut j, mut depth) = (i, 0);
+            loop {
+                assert!(j < c.len(), "unterminated block comment");
+                let step = if c[j..].starts_with(&['/', '*']) {
+                    depth += 1;
+                    2
+                } else if c[j..].starts_with(&['*', '/']) {
+                    depth -= 1;
+                    2
+                } else {
+                    1
+                };
+                j += step;
+                if depth == 0 {
+                    break Some(j);
+                }
+            }
+        }
+        ('"', _) => {
+            let mut j = i + 1;
+            while c.get(j) != Some(&'"') {
+                assert!(j < c.len(), "unterminated string literal");
+                j += if c[j] == '\\' { 2 } else { 1 };
+            }
+            Some(j + 1)
+        }
+        ('r' | 'b', _)
+            if !after_ident
+                && c.get(r_at) == Some(&'r')
+                && c.get(r_at + 1 + hashes) == Some(&'"') =>
+        {
+            let close: Vec<char> = std::iter::once('"').chain(vec!['#'; hashes]).collect();
+            Some(find(r_at + 2 + hashes, &close).unwrap_or_else(unterminated))
+        }
+        ('\'', Some('\\')) => Some(find(i + 3, &['\'']).unwrap_or_else(unterminated)),
+        ('\'', _) if c.get(i + 2) == Some(&'\'') => Some(i + 3),
+        _ => None,
+    }
+}
+
+/// Words that begin an item, whose signature may hold commas (`Result<A, B>`); anything else
+/// attributed is a field or variant that a comma ends.
+const ITEM_WORDS: [&str; 13] = [
+    "fn", "mod", "impl", "struct", "enum", "trait", "use", "const", "static", "type", "unsafe",
+    "extern", "async",
+];
+
+/// `source` blanked and without every item attributed `#[cfg(test)]`: the attribute, any further
+/// attributes, and the item up to its `;` at depth zero (a `use`, `mod x;`), its `,` (a field), the
+/// `}` that closes a `{` it opened (a `mod`, `impl`, `fn`), or a `}` that closes the enclosing
+/// block (a last field without a comma; that brace is kept). Code after the item stays: the
+/// attribute is not a cut point. Text after the item's end on its last line, unbalanced angle
+/// brackets in a field, or braces that do not balance afterwards panic as unsupported.
+fn production(source: &str) -> String {
+    let text = blank(source);
+    let mut lines = text.lines();
+    let mut out = String::new();
+    while let Some(line) = lines.next() {
+        if line.trim() != "#[cfg(test)]" {
+            out.push_str(&format!("{line}\n"));
+            continue;
+        }
+        let (mut depth, mut angle, mut previous, mut is_item) = (0_i32, 0_i32, ' ', None);
+        'item: for line in lines.by_ref() {
+            if depth == 0 && is_item.is_none() && line.trim_start().starts_with("#[") {
+                continue;
+            }
+            let head = line.split(':').next().unwrap_or_default();
+            let is_item =
+                *is_item.get_or_insert(head.split_whitespace().any(|w| ITEM_WORDS.contains(&w)));
+            for (pos, ch) in line.char_indices() {
+                angle += i32::from(!is_item && ch == '<')
+                    - i32::from(!is_item && ch == '>' && !"-=".contains(previous));
+                depth += i32::from("([{".contains(ch)) - i32::from(")]}".contains(ch));
+                previous = ch;
+                if ch == '}' && depth < 0 {
+                    out.push_str(&format!("{}\n", &line[pos..]));
+                    break 'item;
+                }
+                if depth == 0 && (ch == ';' || ch == '}' || (ch == ',' && !is_item)) {
+                    let rest = line[pos + 1..].trim();
+                    assert!(
+                        angle == 0 && rest.is_empty(),
+                        "unsupported structure in a test-only item: {line}"
+                    );
+                    break 'item;
+                }
+            }
+        }
+    }
+    let (open, close) = (out.matches('{').count(), out.matches('}').count());
+    assert_eq!(
+        open, close,
+        "unsupported structure: braces do not balance after removing test items"
+    );
+    out
+}
+
+/// Spaces removed, so a wrapped call chain matches as one text.
+fn compact(source: &str) -> String {
+    source.split_whitespace().collect()
+}
+
+/// The text from the first `{` after `header` to its matching `}`.
+fn body<'t>(text: &'t str, header: &str) -> Option<&'t str> {
+    let open = text.find(header)? + text[text.find(header)?..].find('{')?;
+    let mut depth = 0;
+    for (at, ch) in text[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[open..open + at + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Records a violation (formatted like `format!`) unless the condition holds. Brace-called, so the
+/// layout of a long condition stays as written.
+macro_rules! check {
+    ($findings:ident, $holds:expr, $($message:tt)+) => {
+        if !$holds {
+            $findings.push(format!($($message)+));
+        }
+    };
+}
+
+/// Engine settings and types the commit path must not use: none appears in production code.
+const FORBIDDEN: [&str; 8] = [
+    "disable_wal",
+    "set_manual_wal_flush(",
+    "merge",
+    "delete_range",
+    "delete_file",
+    "ingest_external",
+    "_with_ts",
+    "WriteBatch",
+];
+
+/// Every writing, opening and transaction-creating entry point of the pinned binding (rocksdb 0.25.0, database and
+/// transaction), named once so no spelling of a call evades it: a method, a qualified path, a
+/// function path, an explicit generic call, or the bare name.
+const NATIVE_CALLS: [&str; 36] = [
+    "put",
+    "put_cf",
+    "put_opt",
+    "put_cf_opt",
+    "delete",
+    "delete_cf",
+    "delete_opt",
+    "delete_cf_opt",
+    "merge",
+    "merge_cf",
+    "merge_opt",
+    "merge_cf_opt",
+    "write",
+    "write_opt",
+    "write_without_wal",
+    "single_delete",
+    "open",
+    "open_default",
+    "open_as_secondary",
+    "open_cf",
+    "open_cf_as_secondary",
+    "open_cf_descriptors",
+    "open_cf_descriptors_as_secondary",
+    "open_cf_descriptors_read_only",
+    "open_cf_descriptors_with_ttl",
+    "open_cf_for_read_only",
+    "open_cf_with_opts",
+    "open_cf_with_opts_for_read_only",
+    "open_cf_with_ttl",
+    "open_for_read_only",
+    "open_with_ttl",
+    "put_cf_with_ts",
+    "delete_cf_with_ts",
+    "ingest_external_file",
+    "transaction",
+    "transaction_opt",
+];
+
+/// Each use of a native call name in `text` as `(name, the whitespace-free text before it)`: a
+/// call, an explicit generic call, or a path (preceded by `.` or `::`), never a declaration. The
+/// generic name `open` counts only on a database type path.
+fn native_calls(text: &str) -> Vec<(&'static str, String)> {
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let uses = NATIVE_CALLS.iter().flat_map(|&name| {
+        text.match_indices(name).filter_map(move |(at, _)| {
+            let (head, tail) = (&text[..at], text[at + name.len()..].trim_start());
+            let before: String = head.split_whitespace().collect();
+            let used =
+                tail.starts_with('(') || tail.starts_with("::<") || before.ends_with(['.', ':']);
+            let native =
+                name != "open" || ["Db::", "DB::", ">::"].iter().any(|p| before.ends_with(p));
+            let bounded =
+                !ident(head.chars().last()) && !ident(text[at + name.len()..].chars().next());
+            (used && native && bounded && !before.ends_with("fn")).then_some((name, before))
+        })
+    });
+    uses.collect()
+}
+
+/// What the commit path must keep, as violations: one synced optimistic-transaction constructor
+/// whose options reach the engine, the write-ahead log enabled, point deletes, writes only through
+/// a transaction (the batch wrappers excepted), the strict recovery mode reaching both recovering
+/// opens, and the tracked exclusive `commit_seq` read followed by the increment, the put, the fault
+/// decorator and the commit, in the session's `commit`.
+fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
+    let mut findings = Vec::new();
+    let prod: Vec<(&str, String)> = files.iter().map(|(n, s)| (*n, production(s))).collect();
+    let packed: Vec<String> = prod.iter().map(|(_, s)| compact(s)).collect();
+    let count = |needle: &str| -> usize { packed.iter().map(|s| s.matches(needle).count()).sum() };
+    let text = |file: &str| -> &str { &prod.iter().find(|(n, _)| *n == file).expect("a source").1 };
+    let packed_body =
+        |file: &str, header: &str| body(text(file), header).map(compact).unwrap_or_default();
+    for needle in FORBIDDEN {
+        check! { findings, count(needle) == 0, "production code contains `{needle}`" }
+    }
+    let (mut wrappers, mut opens) = (0, 0);
+    for (file, source) in &prod {
+        for (name, before) in native_calls(source) {
+            let txn = matches!(name, "put_cf" | "delete_cf") && before.ends_with("txn.");
+            let wrapper = *file == "batch.rs"
+                && matches!(name, "put" | "delete")
+                && before.ends_with("self.");
+            let ctor =
+                *file == "mod.rs" && name == "transaction_opt" && before.ends_with("self.inner.");
+            let open = *file == "definitions.rs"
+                && name == "open_cf_descriptors"
+                && before.ends_with("NativeDb::");
+            (wrappers, opens) = (wrappers + usize::from(wrapper), opens + usize::from(open));
+            check! { findings, txn || wrapper || open || ctor, "{file}: native `{name}` outside the allowed forms" }
+        }
+    }
+    check! { findings, wrappers == 4 && opens == 2, "the batch wrappers or the two openers changed" }
+    check! { findings,
+    count("transaction_opt(") == 1
+        && packed_body("mod.rs", "fn native_txn(") == "{letmutwrite_options=WriteOptions::default();write_options.set_sync(true);self.inner.transaction_opt(&write_options,&OptimisticTransactionOptions::default())}",
+    "native_txn is not the one constructor, synced, passing its write options to the engine" }
+    check! { findings,
+    count("set_wal_recovery_mode(") == 1
+        && packed_body("definitions.rs", "fn recovery_options(") == "{letmutoptions=Options::default();options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options}",
+    "recovery_options is not exactly the strict recovery mode returned" }
+    for opener in ["fn create_native(", "fn open_native("] {
+        let opened = packed_body("definitions.rs", opener);
+        check! { findings,
+        opened.contains("letmutoptions=recovery_options();") && opened.matches("options=").count() == 1
+            && opened.contains("open_cf_descriptors(&options,") && !opened.contains("Options::default"),
+        "`{opener}` does not open with recovery_options unchanged" }
+    }
+    let write = text("write.rs");
+    let session = write
+        .find("impl WriteSession for RocksWriteSession")
+        .map_or("", |at| &write[at..]);
+    let commit = body(session, "fn commit(self)")
+        .map(compact)
+        .unwrap_or_default();
+    let mut from = 0;
+    for step in [
+        "self.txn.get_for_update_cf(&meta,tables::M_COMMIT_SEQ,true)",
+        "checked_add(1)",
+        "self.txn.put_cf(&meta,tables::M_COMMIT_SEQ",
+        "self.owner.before_commit(&self.txn)",
+        "self.txn.commit()",
+    ] {
+        let in_order = commit[from..]
+            .find(step)
+            .inspect(|at| from += at + step.len())
+            .is_some();
+        check! { findings, in_order && commit.matches(step).count() == 1, "commit does not follow the tracked read order at `{step}`" }
+    }
+    findings
+}
+
+#[test]
+fn commit_path_is_one_synced_transaction_with_a_tracked_sequence_read() {
+    let findings = commit_path_findings(&adapter_sources());
+    assert!(findings.is_empty(), "{findings:#?}");
+}
+
+#[test]
+fn commit_path_guard_rejects_each_mutation() {
+    // (file, text to replace, replacement, text the finding must contain)
+    let mutations = [
+        ("mod.rs", "set_sync(true)", "set_sync(false)", "synced"),
+        ("mod.rs", "set_sync(true);", "set_sync(true);\n        write_options.set_sync(false);", "synced"),
+        ("mod.rs", "transaction_opt(&write_options,", "transaction_opt(&WriteOptions::default(),", "synced"),
+        ("mod.rs", "fn native_txn(&self)", "fn other(&self) -> NativeTxn<'_> {\n        self.inner.transaction()\n    }\n    fn native_txn(&self)", "native `transaction`"),
+        ("mod.rs", "set_sync(true);", "set_sync(true);\n        write_options.disable_wal(true);", "disable_wal"),
+        ("mod.rs", "self.inner\n            .transaction_opt(&write_options,", "NativeDb::transaction_opt(&self.inner, &write_options,", "native `transaction_opt`"),
+        ("definitions.rs", "DBRecoveryMode::AbsoluteConsistency", "DBRecoveryMode::PointInTime", "strict recovery mode"),
+        ("definitions.rs", "    options\n}", "    options.set_manual_wal_flush(true);\n    options\n}", "set_manual_wal_flush"),
+        ("definitions.rs", "let mut options = recovery_options();\n    options.create_if_missing(false);", "let mut options = Options::default();\n    options.create_if_missing(false);", "fn open_native("),
+        ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors())\n        .map_err", "open_cf_descriptors(&Options::default(), path, column_family_descriptors())\n        .map_err", "fn open_native("),
+        ("write.rs", ".delete_cf(&handle", ".delete_range_cf(&handle", "delete_range"),
+        ("write.rs", ".delete_cf(&handle", ".merge_cf(&handle", "merge"),
+        ("write.rs", "self.txn\n            .put_cf(&handle, key.as_bytes()", "self.owner.put_cf(&handle, key.as_bytes()", "native `put_cf`"),
+        ("write.rs", "self.txn\n            .put_cf(&handle, key.as_bytes()", "self.owner.inner.put_cf_opt(&handle, key.as_bytes()", "put_cf_opt"),
+        ("write.rs", "self.txn.delete_cf(&handle, key.as_bytes())", "self.owner.inner.write_opt(batch)", "write_opt"),
+        ("write.rs", "self.txn.delete_cf(&handle, key.as_bytes())", "self.owner.inner.write_without_wal(batch)", "write_without_wal"),
+        ("write.rs", "self.txn.delete_cf(&handle, key.as_bytes())", "self.put(&handle)", "write.rs: native `put`"),
+        ("write.rs", "self.txn.delete_cf(&handle, key.as_bytes())", "NativeDb::put(&self.owner.inner, key)", "native `put`"),
+        ("write.rs", "self.txn.delete_cf(&handle, key.as_bytes())", "self.owner.inner.put_cf::<_, _>(&handle, key)", "native `put_cf`"),
+        ("write.rs", "self.txn.delete_cf(&handle, key.as_bytes())", "Transaction::put_cf(&self.txn, &handle, key)", "native `put_cf`"),
+        ("definitions.rs", "set_error_if_exists(true);\n    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())", "set_error_if_exists(true);\n    NativeDb::open(&options, path)", "native `open`"),
+        ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors())\n        .map_err", "open_default(path)\n        .map_err", "native `open_default`"),
+        ("definitions.rs", "    options\n}", "    return Options::default();\n}", "recovery_options is not exactly"),
+        ("mod.rs", "set_sync(true);", "set_sync(true);\n        write_options = WriteOptions::new();", "synced"),
+        ("definitions.rs", "options.set_error_if_exists(true);", "options.set_error_if_exists(true);\n    options = Options::default();", "fn create_native("),
+        ("write.rs", "current\n            .checked_add(1)", "current\n            .checked_sub(1)", "checked_add(1)"),
+        ("write.rs", "tables::M_COMMIT_SEQ, true)", "tables::M_COMMIT_SEQ, false)", "tracked read order"),
+        (
+            "write.rs",
+            "self.owner.before_commit(&self.txn)?;\n        self.txn.commit().map_err(commit_error)?;",
+            "self.txn.commit().map_err(commit_error)?;\n        self.owner.before_commit(&self.txn)?;",
+            "tracked read order",
+        ),
+    ];
+    for (file, from, to, expected) in mutations {
+        let mut files = adapter_sources();
+        let (_, source) = files.iter_mut().find(|(name, _)| *name == file).unwrap();
+        assert_eq!(
+            source.matches(from).count(),
+            1,
+            "{file}: `{from}` is not unique"
+        );
+        *source = source.replace(from, to);
+        let findings = commit_path_findings(&files);
+        assert!(
+            findings.iter().any(|finding| finding.contains(expected)),
+            "{file}: `{to}` was not caught ({expected}): {findings:#?}"
+        );
+    }
+}
+
+#[test]
+fn production_text_keeps_production_code_around_test_only_items() {
+    let source = r##"
+struct Registry {
+    live: usize,
+    /// Doc with a brace {
+    #[cfg(test)]
+    opened: usize,
+    #[cfg(test)]
+    pub(super) trace: Trace,
+}
+impl Registry {
+    fn production(&self) { self.owner.put_cf_opt(); }
+}
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+impl Gone {
+    fn gone() { let s = "}}"; let c = '}'; let r = r#"{ "}"#; /* } { */ x(); }
+}
+fn kept() { let s = "{"; let c = '{'; call(); }
+/* outer /* inner */ " still a comment */ fn after_comment() { self.owner.put_opt(); }
+fn after_bytes() { let b = br#"{ " }"#; self.owner.write_opt(); }
+"##;
+    let text = compact(&production(source));
+    assert!(
+        text.contains("}implRegistry{fnproduction(&self){self.owner.put_cf_opt();}}"),
+        "{text}"
+    );
+    assert!(text.contains("fnkept()"), "{text}");
+    assert!(
+        text.contains("self.owner.put_opt();") && text.contains("self.owner.write_opt();"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("opened") && !text.contains("trace") && !text.contains("gone"),
+        "{text}"
+    );
+    let committed = adapter_sources();
+    assert!(committed
+        .iter()
+        .all(|(_, source)| !production(source).is_empty()));
+}
+
+#[test]
+#[should_panic(expected = "unsupported structure")]
+fn production_text_refuses_a_test_only_field_it_cannot_delimit() {
+    production("struct A {\n    #[cfg(test)]\n    map: HashMap<u8,\n        u8>,\n}\n");
+}

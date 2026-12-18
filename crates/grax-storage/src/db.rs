@@ -344,11 +344,13 @@ pub struct IndexDdlRowsForTest {
 }
 
 /// A durable Grax database over the selected storage engine (single writer / many snapshot
-/// readers): a cheap, cloneable handle over one shared database core (Phase 5 Slice 01,
-/// ADR-002/018/043/045). Cloning does **not** reopen the backend, reacquire the path lock, or create
+/// readers): a cheap, cloneable handle over one shared database core. Cloning does **not** reopen the backend, reacquire the path lock, or create
 /// another governor/cache/registry/UUID — every clone shares the one `DatabaseInner` via `Arc`.
-/// The backend and path lock stay alive until the last `Database` clone **and** the last live
-/// [`SnapshotLease`] are gone, so a read snapshot can safely outlive the handle it was opened from.
+/// The backend and path lock stay alive until the last `Database` clone **and** every retained
+/// share of a [`SnapshotLease`] are gone: a lease share is held by the snapshot product and by each
+/// unfinished cursor derived from it, so a read snapshot or an unfinished cursor can safely outlive
+/// the handle it was opened from, and the database and its path stay owned until the last of them
+/// finishes or drops.
 /// Independent `open`/`create` calls against the live path still return `DatabaseBusy` (the `Arc`
 /// holds the single [`PathLock`]).
 #[derive(Clone)]
@@ -414,9 +416,9 @@ impl SegmentGate {
 /// The shared, reference-counted database core. Owns the selected backend, the persisted lineage
 /// UUID, the canonical path lock, the memory governor + its fixed store-cache reservation, the
 /// dictionary cache, the write gate, the bounded-write limits, the effects sink, and the transaction
-/// registry. Held alive by every [`Database`] clone and every live [`SnapshotLease`]; dropping the
-/// last of either drops this and releases the backend + path lock. **Crate-private** (Slice 01
-/// review): the selected backend and shared implementation core are never public, and `Database`
+/// registry. Held alive by every [`Database`] clone and every retained [`SnapshotLease`] share,
+/// including the shares held by unfinished cursors derived from a snapshot; dropping the last of
+/// either drops this and releases the backend + path lock. **Crate-private**: the selected backend and shared implementation core are never public, and `Database`
 /// deliberately does not `Deref` to it — its methods reach state explicitly through
 /// `self.core.<field>`.
 struct DatabaseInner {
@@ -440,8 +442,10 @@ struct DatabaseInner {
     /// Process-global advisory lock on this database's canonical path (durability.md §4);
     /// released only when the last clone and last snapshot lease are gone.
     _path_lock: PathLock,
-    /// Open read/write handle registry (phase-1 items 6/11): kind/start-time/`commit_seq`,
-    /// unregistered on handle drop; bounds concurrent reads via `max_open_read_txns`.
+    /// Open read/write handle registry: kind/start-time/`commit_seq`. A read slot is unregistered
+    /// when the last retained share of its snapshot goes (the handle's own, or that of an unfinished
+    /// derived cursor); a write slot when the handle drops. Bounds concurrent reads via
+    /// `max_open_read_txns`.
     txn_registry: TxnRegistry,
     /// Non-owning index-scheduler registration + singleton claim (Slice 02, ADR-060). `Some(weak)`
     /// with a live target means exactly one scheduler is active for this backend; a second
@@ -971,8 +975,9 @@ impl Database {
 
     /// Begin an explicit, registered read transaction: admission-checked against
     /// `max_open_read_txns` **before** opening a snapshot (fast pre-check), captures the
-    /// visible `commit_seq` at open, and registers in the shared handle registry (unregistered on
-    /// drop — durability.md §5/§6, phase-1 item 6).
+    /// visible `commit_seq` at open, and registers in the shared handle registry. The slot is
+    /// unregistered when the last retained share of the snapshot goes: the handle's own, or that of
+    /// an unfinished cursor derived from it, whichever finishes or drops last.
     pub fn begin_read(&self) -> Result<ReadTxn, StorageError> {
         let lease = self.lease_snapshot()?;
         let commit_seq = lease.commit_seq();
@@ -1795,9 +1800,11 @@ impl Drop for ReadSlotGuard<'_> {
 
 /// An explicit, registered read transaction (durability.md §5/§6; phase-1 item 6). Owns its
 /// [`SnapshotLease`] (and therefore an `Arc<DatabaseInner>`), so it no longer borrows the
-/// [`Database`] and is `Send + 'static` for the Phase 5 producer-thread seam. `close`/`Drop` are
-/// idempotent: they drop the snapshot (releasing the read transaction then unregistering the slot,
-/// via the lease's `Drop`) and leave no usable snapshot behind.
+/// [`Database`] and is `Send + 'static`. `close`/`Drop` are idempotent: they drop the
+/// snapshot's own share and leave no usable snapshot behind. The read transaction is released and
+/// the slot unregistered when the last retained share goes: this one, unless an unfinished cursor
+/// derived from the snapshot still holds another, in which case that cursor's terminal event or
+/// drop releases them.
 pub struct ReadTxn {
     /// `Some` while open; `None` after `close` (a closed handle exposes no usable snapshot).
     snapshot: Option<SnapshotRead>,
@@ -1815,9 +1822,10 @@ impl ReadTxn {
         self.snapshot.as_ref()
     }
 
-    /// Idempotently close: drop the snapshot (which releases the read transaction and then
-    /// unregisters the slot, in that order, via the lease's `Drop`) and leave no usable view behind.
-    /// A second call is a no-op — no underflow, double-unregister, or panic.
+    /// Idempotently close: drop the snapshot's own share and leave no usable view behind. The read
+    /// transaction is released and then the slot unregistered (in that order) only when the last
+    /// retained share goes, which may be a derived cursor's terminal event or drop rather than this
+    /// call; an unfinished derived cursor keeps both until then. A second call is a no-op — no underflow, double-unregister, or panic.
     pub fn close(&mut self) {
         self.snapshot = None;
     }
@@ -1825,7 +1833,7 @@ impl ReadTxn {
 
 impl Drop for ReadTxn {
     fn drop(&mut self) {
-        // Delegate to the same idempotent close path; dropping the `Option` releases the lease.
+        // Drop this handle's own share; the last retained share releases the lease.
         self.snapshot = None;
     }
 }

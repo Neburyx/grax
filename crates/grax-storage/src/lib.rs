@@ -1371,9 +1371,11 @@ fn snapshot_out_raw(
     Ok(out)
 }
 
-/// Fixed per-open-cursor governor charge. It bounds the number of concurrent live snapshot or
-/// transaction-local cursor products, and a property-index cursor adds the bytes of the endpoints it
-/// copies and owns (see [`charge_for`]). Native block-cache pages are not part of it: the
+/// Fixed per-open-cursor governor charge. An owned snapshot cursor holds it until its traversal
+/// finishes (exhaustion or first error) or the cursor drops, so a finished snapshot wrapper that is
+/// still alive holds no charge. A transaction-local cursor wrapper holds it until the wrapper
+/// drops, even after its traversal is exhausted. A property-index cursor adds the bytes of the
+/// endpoints it copies and owns (see [`charge_for`]). Native block-cache pages are not part of it: the
 /// selected backend ignores the fixed cache reservation, so those pages are accounted nowhere here.
 const NEIGHBOR_CURSOR_BYTES: usize = 4096;
 

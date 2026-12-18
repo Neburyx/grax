@@ -89,10 +89,10 @@ fn stored_bytes_supported(family: CfId) -> bool {
 
 /// A snapshot lease plus an opaque retention token `R` that every cursor it yields carries a clone
 /// of; a cursor drops its clone at its own terminal result or when it drops, so the token lives
-/// until the last unfinished cursor finishes or drops. Dropping it gives up this share
-/// of the lease and then the token; the native snapshot is released by whoever holds the last
-/// share, so cursors keep reading after the snapshot they came from is gone. A cursor holds its
-/// share until its own terminal result or its drop.
+/// until the live parent snapshot and every unfinished cursor have finished or dropped. Dropping
+/// the parent gives up its share of the lease and then its token clone; the native snapshot is
+/// released by whoever holds the last share, so cursors keep reading after the snapshot they came
+/// from is gone. A cursor holds its share until its own terminal result or its drop.
 pub(crate) struct RocksSnapshot<R> {
     handle: Option<RocksSnapshotHandle>,
     retention: Option<R>,

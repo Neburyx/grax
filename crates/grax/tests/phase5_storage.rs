@@ -8,9 +8,11 @@ mod phase5_storage {
     //!   2. Every public snapshot-producing entry point is admission-checked against `max_open_read_txns`
     //!      (blocker 1) — the full public inventory is enumerated here.
     //!   3. A snapshot-backed cursor shares its source view's refcounted pin (blocker 2/round 3): it
-    //!      charges no second slot, may outlive the view, keeps the slot + path ownership occupied for
-    //!      its whole life, and — crucially — `std::mem::forget`-ing it keeps the slot occupied forever
-    //!      (fail closed), proven in a subprocess. Cursors stay opaque (no range/txn can be extracted).
+    //!      charges no second slot, may outlive the view, and keeps the slot + path ownership occupied
+    //!      until its terminal result or drop. `std::mem::forget`-ing an unfinished cursor keeps the
+    //!      slot occupied forever (fail closed); a finished cursor has already released its share. The
+    //!      forget case runs in a subprocess whose output must show it reached its last assertion.
+    //!      Cursors stay opaque (no range/txn can be extracted).
     //!   4. Closing/dropping is idempotent; concurrent acquisition never exceeds the cap even transiently.
     #![forbid(unsafe_code)]
 
@@ -469,6 +471,8 @@ mod phase5_storage {
     fn forgotten_cursor_pins_slot_fail_closed() {
         const CHILD_ENV: &str = "GRAX_SLICE01_FORGET_CHILD";
         const PATH_ENV: &str = "GRAX_SLICE01_FORGET_PATH";
+        const CHILD_TEST: &str = "phase5_storage::forgotten_cursor_pins_slot_fail_closed";
+        const CHILD_VERIFIED: &str = "forgotten cursor child verified fail-closed";
 
         if std::env::var(CHILD_ENV).is_ok() {
             // ---- CHILD: run the intentional leak; a failed assertion exits nonzero. ----
@@ -502,6 +506,9 @@ mod phase5_storage {
             is_database_busy(Database::open(&path).err()),
             "the forgotten cursor's pin must keep path ownership after all Database handles drop"
         );
+            // Only reached when every assertion above held; the parent requires this line, so a child
+            // that ran no test or returned early cannot pass.
+            println!("{CHILD_VERIFIED}");
             // Child exits normally; the OS reclaims the leaked snapshot/slot on process exit.
             return;
         }
@@ -513,12 +520,7 @@ mod phase5_storage {
         let path = authority.path().unwrap();
         let exe = std::env::current_exe().expect("test binary path");
         let output = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "forgotten_cursor_pins_slot_fail_closed",
-                "--nocapture",
-                "--test-threads=1",
-            ])
+            .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
             .env(CHILD_ENV, "1")
             .env(PATH_ENV, &path)
             .output()
@@ -529,6 +531,13 @@ mod phase5_storage {
             output.status.success(),
             "child (mem::forget fail-closed scenario) failed.\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(CHILD_VERIFIED)
+                && stdout.contains("test result: ok. 1 passed"),
+            "child exited 0 but did not run and pass the fail-closed scenario.\nstdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr),
         );
     }

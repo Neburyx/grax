@@ -47,10 +47,10 @@ impl TxnRegistry {
         }
     }
 
-    /// Fast pre-check — not authoritative under races, but rejects the common case *before* a
-    /// snapshot is opened (durability.md §5: exceeding `max_open_read_txns` returns `Busy` before
-    /// another snapshot is opened). The race-free, authoritative check is
-    /// [`TxnRegistry::register`]. O(1): reads the maintained counter, no lock, no scan.
+    /// An unlocked hint that a read slot is currently unavailable; it can be stale under races and
+    /// has no production caller. The authoritative, race-free check is
+    /// [`TxnRegistry::reserve_read`], which the snapshot lease path uses before it opens anything.
+    /// O(1): reads the maintained counter, no lock, no scan.
     pub fn read_admission_would_block(&self) -> bool {
         self.read_count.load(Ordering::Relaxed) >= self.max_open_read_txns
     }

@@ -2,7 +2,11 @@
 //! failures are typed and return the lease and registry counts to what they were, and one held
 //! product serves the database consumers and its cursors from one state.
 
-use std::{mem::size_of, ops::Bound};
+use std::{
+    mem::size_of,
+    ops::Bound,
+    time::{Duration, Instant},
+};
 
 use grax_core::{EdgeId, LabelId, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
@@ -1422,7 +1426,17 @@ fn observed(db: &Database, live: u64, governor: &MemoryGovernor, charged: usize,
     assert_eq!((seen.live_leases, seen.engine_snapshots), (live, live));
     assert_eq!(seen.leases_opened, opened, "no cursor opens a lease");
     assert_eq!(db.open_read_txn_count(), live);
+    assert_eq!(
+        oldest_age(db).is_some(),
+        live > 0,
+        "the oldest read age is reported exactly while a registration is live"
+    );
     assert_eq!(governor.in_use_by(MemoryOwner::Query), charged);
+}
+
+/// The registry's oldest-read age, read directly: no public accessor exists yet.
+fn oldest_age(db: &Database) -> Option<Duration> {
+    db.core.txn_registry.oldest_read_age()
 }
 
 /// Reads `expected` entries, expects the cursor to still hold everything, then expects the next
@@ -2499,5 +2513,186 @@ fn a_public_property_index_cursor_returns_exactly_the_listed_keys_for_every_endp
         assert_eq!(governor.in_use_by(MemoryOwner::Query), 0);
     }
     nothing_held(db);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_cursor_keeps_the_oldest_read_age_after_its_read_txn_closes_and_drops() {
+    let owned = owned_db("age-after-handle", WriteLimits::default());
+    let db = owned.handle();
+    populate(db);
+    assert_eq!(oldest_age(db), None);
+
+    for close_before_drop in [true, false] {
+        let mut txn = db.begin_read().unwrap();
+        let mut cursor = txn.snapshot().unwrap().all_nodes_cursor(None).unwrap();
+        assert!(oldest_age(db).is_some());
+        if close_before_drop {
+            txn.close();
+            assert!(
+                oldest_age(db).is_some(),
+                "closing the handle keeps the cursor's share"
+            );
+            assert_eq!(db.open_read_txn_count(), 1);
+        }
+        drop(txn);
+        assert!(
+            oldest_age(db).is_some(),
+            "dropping the handle keeps the cursor's share"
+        );
+        assert_eq!(db.open_read_txn_count(), 1);
+        // The share is given up at the poll that reports the end, not at the last row.
+        for row in 0..2 {
+            let entry = cursor.next();
+            assert!(matches!(entry, Some(Ok(_))), "row {row}: {entry:?}");
+            assert!(oldest_age(db).is_some(), "row {row} keeps the age");
+            assert_eq!(db.open_read_txn_count(), 1);
+        }
+        assert!(cursor.next().is_none());
+        assert_eq!(oldest_age(db), None);
+        assert_eq!(db.open_read_txn_count(), 0);
+        assert!(cursor.next().is_none());
+        assert_eq!(oldest_age(db), None);
+        drop(cursor);
+        assert_eq!(oldest_age(db), None);
+    }
+    owned.close().unwrap();
+}
+
+/// Reads the age with the instants bracketing the observation, retrying until the observation is
+/// shorter than the gap between the two registrations, which is what makes the two readers' possible
+/// age ranges disjoint.
+fn observe_with_gap(db: &Database, gap: Duration) -> (Instant, Duration, Instant) {
+    for _ in 0..1000 {
+        let before = Instant::now();
+        let age = oldest_age(db).expect("a reader is registered");
+        let after = Instant::now();
+        if after.saturating_duration_since(before) < gap {
+            return (before, age, after);
+        }
+    }
+    panic!("the process was descheduled around every observation");
+}
+
+#[test]
+fn the_oldest_read_age_follows_the_older_of_two_readers() {
+    let owned = owned_db("age-two-readers", WriteLimits::default());
+    let db = owned.handle();
+
+    let a1 = Instant::now();
+    let first = db.begin_read().unwrap();
+    let b1 = Instant::now();
+    std::thread::sleep(Duration::from_millis(50));
+    let a2 = Instant::now();
+    let second = db.begin_read().unwrap();
+    let b2 = Instant::now();
+    assert!(b1 < a2);
+    let gap = a2.saturating_duration_since(b1);
+
+    // Each entry's age lies within [observed - end of its registration, observed_end - start of it].
+    // The observation is shorter than the gap, so the older reader's lowest possible age is above
+    // the younger reader's highest: only the older reader's age can satisfy the lower bound.
+    let (o1, both, o2) = observe_with_gap(db, gap);
+    assert!(both >= o1.saturating_duration_since(b1), "{both:?}");
+    assert!(both <= o2.saturating_duration_since(a1), "{both:?}");
+    assert!(o2.saturating_duration_since(a2) < o1.saturating_duration_since(b1));
+
+    drop(first);
+    let (p1, alone, p2) = observe_with_gap(db, gap);
+    assert!(alone >= p1.saturating_duration_since(b2), "{alone:?}");
+    assert!(
+        alone <= p2.saturating_duration_since(a2),
+        "the older reader's age must be gone: {alone:?}"
+    );
+    assert_eq!(db.open_read_txn_count(), 1);
+
+    drop(second);
+    assert_eq!(oldest_age(db), None);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_failed_open_leaves_no_oldest_read_age() {
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("age-failed-open").unwrap(),
+    );
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        drop(Database::create_with_limits(path, WriteLimits::default())?);
+        // Every commit re-derives the sequence, so only a raw write leaves it malformed.
+        crate::kv::plant_rows_for_test(
+            path,
+            &[(
+                CfId::Meta,
+                tables::M_COMMIT_SEQ.as_bytes().to_vec(),
+                b"bad".to_vec(),
+            )],
+        );
+        Database::open_with_limits(path, WriteLimits::default())
+    })
+    .unwrap();
+    let db = owned.handle();
+    for attempt in 0..4 {
+        let error = if attempt % 2 == 0 {
+            db.snapshot_read().map(drop)
+        } else {
+            db.begin_read().map(drop)
+        };
+        assert!(matches!(error, Err(StorageError::Corrupt(_))), "{error:?}");
+        assert_eq!(oldest_age(db), None);
+        assert_eq!(db.open_read_txn_count(), 0);
+    }
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_refused_admission_adds_no_registration_to_the_oldest_read_age() {
+    let limits = WriteLimits {
+        max_open_read_txns: 1,
+        ..WriteLimits::default()
+    };
+    let owned = owned_db("age-refused", limits);
+    let db = owned.handle();
+
+    let a = Instant::now();
+    let held = db.begin_read().unwrap();
+    let b = Instant::now();
+    std::thread::sleep(Duration::from_millis(50));
+    let gap = Instant::now().saturating_duration_since(b);
+
+    // A registration created or restarted by a refusal would start after the gap, so its age could
+    // not reach `observed - b`; the observation is shorter than the gap, which keeps the two apart.
+    for refused in 0..2 {
+        let error = if refused == 0 {
+            db.begin_read().map(drop)
+        } else {
+            db.snapshot_read().map(drop)
+        };
+        assert!(matches!(error, Err(StorageError::Busy { .. })), "{error:?}");
+        assert_eq!(db.open_read_txn_count(), 1);
+        let (o1, age, o2) = observe_with_gap(db, gap);
+        assert!(age >= o1.saturating_duration_since(b), "{age:?}");
+        assert!(age <= o2.saturating_duration_since(a), "{age:?}");
+    }
+
+    drop(held);
+    assert_eq!(oldest_age(db), None);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_write_handle_never_counts_toward_the_oldest_read_age() {
+    let owned = owned_db("age-write-handle", WriteLimits::default());
+    let db = owned.handle();
+
+    let writer = db.begin_write().unwrap();
+    assert!(db.write_txn_active());
+    assert_eq!(oldest_age(db), None);
+    let reader = db.begin_read().unwrap();
+    assert!(oldest_age(db).is_some());
+    drop(reader);
+    assert_eq!(oldest_age(db), None);
+    assert!(db.write_txn_active());
+    drop(writer);
+    assert!(!db.write_txn_active());
     owned.close().unwrap();
 }

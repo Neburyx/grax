@@ -998,8 +998,8 @@ impl Database {
         ))
     }
 
-    /// Begin an explicit, registered read transaction: admission-checked against
-    /// `max_open_read_txns` **before** opening a snapshot (fast pre-check), captures the
+    /// Begin an explicit, registered read transaction: reserves a `max_open_read_txns` slot
+    /// atomically **before** opening a snapshot (a full registry refuses with `Busy`), captures the
     /// visible `commit_seq` at open, and registers in the shared handle registry. The slot is
     /// unregistered when the last retained share of the snapshot goes: the handle's own, or that of
     /// an unfinished cursor derived from it, whichever finishes or drops last.

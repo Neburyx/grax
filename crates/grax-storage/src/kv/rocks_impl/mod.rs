@@ -32,7 +32,7 @@ mod write;
 
 use std::{path::Path, sync::Arc};
 
-use rocksdb::{BoundColumnFamily, ErrorKind, OptimisticTransactionOptions, WriteOptions};
+use rocksdb::{BoundColumnFamily, OptimisticTransactionOptions, WriteOptions};
 
 use crate::StorageError;
 
@@ -237,19 +237,6 @@ impl InitializationSession for RocksInitializationSession<'_> {
     }
 }
 
-/// Map a native open, create or destroy error, surfacing a held engine lock as
-/// [`StorageError::DatabaseBusy`], the classification a second open of the same database gets
-/// from the in-process path lock.
-fn busy_or_io(path: &Path, error: &rocksdb::Error) -> StorageError {
-    if is_lock_conflict(&error.kind(), error.as_ref()) {
-        StorageError::DatabaseBusy {
-            path: path.to_path_buf(),
-        }
-    } else {
-        StorageError::Io(error.to_string())
-    }
-}
-
 /// The refusal of a create whose target is already there.
 fn target_exists(path: &Path) -> StorageError {
     StorageError::Io(format!(
@@ -258,26 +245,13 @@ fn target_exists(path: &Path) -> StorageError {
     ))
 }
 
-/// Whether an engine error says the store's `LOCK` file is held. The binding exposes only the
-/// message, so this matches the two lock-acquisition contexts of the pinned engine at the start of
-/// the message (the rest carries the file path): a second open in this process, and a lock the
-/// operating system refuses because another process holds it (`EAGAIN`, or `EACCES` where the
-/// platform reports that instead, as the final errno text). The same context with any other
-/// errno, and the failure to open the lock file at all, are ordinary I/O errors.
-fn is_lock_conflict(kind: &ErrorKind, message: &str) -> bool {
-    *kind == ErrorKind::IOError
-        && (message.starts_with("IO error: lock hold by current process")
-            || (message.starts_with("IO error: While lock file: ")
-                && (message.ends_with(": Resource temporarily unavailable")
-                    || message.ends_with(": Permission denied"))))
-}
-
 fn codec_error(error: CodecError) -> StorageError {
     StorageError::Codec(format!("{error:?}"))
 }
 
 #[cfg(test)]
 mod tests {
+    use rocksdb::ErrorKind;
     use std::io::{BufRead, Read, Write};
     use std::path::{Path, PathBuf};
 
@@ -599,40 +573,5 @@ mod tests {
 
         drop(holder.0.stdin.take());
         assert!(holder.0.wait().unwrap().success());
-    }
-
-    #[test]
-    fn lock_conflict_classification_is_exact() {
-        let same_process = "IO error: lock hold by current process, acquire time 1 acquiring \
-            thread 2: /db/LOCK: No locks available";
-        let other_process = "IO error: While lock file: /db/LOCK: Resource temporarily unavailable";
-        let refused_by_the_platform = "IO error: While lock file: /db/LOCK: Permission denied";
-        assert!(is_lock_conflict(&ErrorKind::IOError, same_process));
-        assert!(is_lock_conflict(&ErrorKind::IOError, other_process));
-        assert!(is_lock_conflict(
-            &ErrorKind::IOError,
-            refused_by_the_platform
-        ));
-
-        for message in [
-            "IO error: While lock file: /db/LOCK: No locks available",
-            "IO error: while open a file for lock: /db/LOCK: Permission denied",
-            "IO error: No such file or directory: While opening a file for sequentially \
-                reading: /db/CURRENT: No such file or directory",
-            "IO error: No such file or directory: While opening a file for sequentially \
-                reading: /While lock file: /CURRENT: Resource temporarily unavailable",
-            "IO error: No such file or directory: While opening a file for sequentially \
-                reading: /lock hold by current process/CURRENT: No such file or directory",
-        ] {
-            assert!(!is_lock_conflict(&ErrorKind::IOError, message), "{message}");
-        }
-        for kind in [
-            ErrorKind::Corruption,
-            ErrorKind::InvalidArgument,
-            ErrorKind::Busy,
-        ] {
-            assert!(!is_lock_conflict(&kind, same_process), "{kind:?}");
-            assert!(!is_lock_conflict(&kind, other_process), "{kind:?}");
-        }
     }
 }

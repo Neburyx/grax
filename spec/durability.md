@@ -40,7 +40,7 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
 - **Recovery of the write-ahead log is strict.** Every open that can replay the log requests the
   engine's absolute-consistency recovery mode. A clean close does not flush when the log is enabled,
   so acknowledged commits may require log replay after a clean close. A truncated or malformed log
-  record that the engine detects makes the open fail (today as `StorageError::Io` carrying the
+  record that the engine detects makes the open fail (as `StorageError::Corrupt`, without the
   engine's text) instead of being skipped. A process killed while a record was half-written can
   therefore leave a database that refuses to open. There is **no repair or lenient-open path** today:
   the refusal is the whole behaviour. Nothing is claimed about damage the engine cannot detect.

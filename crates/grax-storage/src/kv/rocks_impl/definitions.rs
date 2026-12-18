@@ -12,7 +12,10 @@ use rocksdb::{
 use crate::kv::{family::CfId, identity::LayoutFinding};
 use crate::StorageError;
 
-use super::{busy_or_io, target_exists};
+use super::{
+    status::{engine_status, Site},
+    target_exists,
+};
 
 pub(super) type NativeDb = OptimisticTransactionDB<MultiThreaded>;
 pub(super) type NativeTxn<'a> = Transaction<'a, NativeDb>;
@@ -139,7 +142,7 @@ fn create_reserved_with(
     let reservation = Reservation::of(path);
     native(path).map_err(|error| {
         reservation.release(path);
-        busy_or_io(path, &error)
+        engine_status(&error, Site::Create(path))
     })
 }
 
@@ -197,7 +200,7 @@ pub(super) fn open_native(path: &Path) -> Result<NativeDb, StorageError> {
     options.create_if_missing(false);
     options.create_missing_column_families(false);
     NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
-        .map_err(|error| busy_or_io(path, &error))
+        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))
 }
 
 /// Removes the files the engine itself recognises as its own; refuses a store that is open

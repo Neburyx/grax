@@ -2,13 +2,15 @@
 //! kind and its text, and `rocksdb::Error` cannot be constructed outside the crate, so the rules
 //! are a pure function over `(kind, message, site)` that tests drive directly.
 
+use std::path::Path;
+
 use rocksdb::ErrorKind;
 
 use crate::StorageError;
 
 /// Where in the adapter the failing engine call sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Site {
+pub(super) enum Site<'a> {
     /// The write session's native commit.
     Commit,
     /// The initialization session's native commit.
@@ -23,9 +25,15 @@ pub(super) enum Site {
     Flush,
     /// The wait for a maintenance pass's compaction.
     Compact,
+    /// The native open that replays the write-ahead log, of the store at the path.
+    OpenReplay(&'a Path),
+    /// The native create of the store at the path.
+    Create(&'a Path),
+    /// The native destroy of the store at the path, and the family listing that precedes it.
+    Destroy(&'a Path),
 }
 
-impl Site {
+impl<'a> Site<'a> {
     fn failure_text(self) -> &'static str {
         match self {
             Site::Commit => "storage commit failed",
@@ -35,6 +43,9 @@ impl Site {
             Site::Measure => "storage measurement failed",
             Site::Flush => "storage flush failed",
             Site::Compact => "storage compaction failed",
+            Site::OpenReplay(_) => "storage open failed",
+            Site::Create(_) => "storage create failed",
+            Site::Destroy(_) => "storage destroy failed",
         }
     }
 
@@ -47,6 +58,9 @@ impl Site {
             Site::Measure => "engine-reported corruption at measurement",
             Site::Flush => "engine-reported corruption at flush",
             Site::Compact => "engine-reported corruption at compaction",
+            Site::OpenReplay(_) => "engine-reported corruption at open",
+            Site::Create(_) => "engine-reported corruption at create",
+            Site::Destroy(_) => "engine-reported corruption at destroy",
         }
     }
 
@@ -55,7 +69,29 @@ impl Site {
         match self {
             Site::Flush => Some("flush"),
             Site::Compact => Some("compaction"),
-            Site::Commit | Site::InitCommit | Site::Write | Site::Read | Site::Measure => None,
+            Site::Commit
+            | Site::InitCommit
+            | Site::Write
+            | Site::Read
+            | Site::Measure
+            | Site::OpenReplay(_)
+            | Site::Create(_)
+            | Site::Destroy(_) => None,
+        }
+    }
+
+    /// The store path of the sites that act on a whole store, where a held engine lock is a
+    /// busy database rather than an I/O failure.
+    fn store_path(self) -> Option<&'a Path> {
+        match self {
+            Site::OpenReplay(path) | Site::Create(path) | Site::Destroy(path) => Some(path),
+            Site::Commit
+            | Site::InitCommit
+            | Site::Write
+            | Site::Read
+            | Site::Measure
+            | Site::Flush
+            | Site::Compact => None,
         }
     }
 
@@ -90,7 +126,28 @@ fn is_stopped_by_no_space(message: &str) -> bool {
         .is_some_and(is_no_space)
 }
 
+/// Whether an engine error says the store's `LOCK` file is held. The binding exposes only the
+/// message, so this matches the two lock-acquisition contexts of the pinned engine at the start of
+/// the message (the rest carries the file path): a second open in this process, and a lock the
+/// operating system refuses because another process holds it (`EAGAIN`, or `EACCES` where the
+/// platform reports that instead, as the final errno text). The same context with any other
+/// errno, and the failure to open the lock file at all, are ordinary I/O errors.
+fn is_lock_conflict(kind: &ErrorKind, message: &str) -> bool {
+    *kind == ErrorKind::IOError
+        && (message.starts_with("IO error: lock hold by current process")
+            || (message.starts_with("IO error: While lock file: ")
+                && (message.ends_with(": Resource temporarily unavailable")
+                    || message.ends_with(": Permission denied"))))
+}
+
 pub(super) fn classify(kind: &ErrorKind, message: &str, site: Site) -> StorageError {
+    if let Some(path) = site.store_path() {
+        if is_lock_conflict(kind, message) {
+            return StorageError::DatabaseBusy {
+                path: path.to_path_buf(),
+            };
+        }
+    }
     match kind {
         ErrorKind::Busy if site.is_commit() => StorageError::Busy {
             reason: "write conflict at commit".to_owned(),
@@ -132,22 +189,37 @@ mod tests {
 
     const SENTINEL: &str = "SECRET-engine-detail-4c1f";
     const SITES: [Site; 2] = [Site::Commit, Site::InitCommit];
-    const EVERY_SITE: [Site; 7] = [
-        Site::Commit,
-        Site::InitCommit,
-        Site::Write,
-        Site::Read,
-        Site::Measure,
-        Site::Flush,
-        Site::Compact,
-    ];
+    const STORE: &str = "/db";
 
+    fn every_site() -> [Site<'static>; 10] {
+        [
+            Site::Commit,
+            Site::InitCommit,
+            Site::Write,
+            Site::Read,
+            Site::Measure,
+            Site::Flush,
+            Site::Compact,
+            Site::OpenReplay(Path::new(STORE)),
+            Site::Create(Path::new(STORE)),
+            Site::Destroy(Path::new(STORE)),
+        ]
+    }
+
+    fn store_sites() -> [Site<'static>; 3] {
+        [
+            Site::OpenReplay(Path::new(STORE)),
+            Site::Create(Path::new(STORE)),
+            Site::Destroy(Path::new(STORE)),
+        ]
+    }
     fn outcome(kind: ErrorKind, message: &str, site: Site) -> (&'static str, ErrorCode) {
         let error = classify(&kind, message, site);
         let name = match &error {
             StorageError::Busy { .. } => "Busy",
             StorageError::Corrupt(_) => "Corrupt",
             StorageError::NoSpace => "NoSpace",
+            StorageError::DatabaseBusy { .. } => "DatabaseBusy",
             StorageError::WriteStopped => "WriteStopped",
             StorageError::BackgroundFailure(_) => "BackgroundFailure",
             StorageError::Io(_) => "Io",
@@ -252,7 +324,7 @@ mod tests {
 
     #[test]
     fn no_space_is_matched_at_the_subcode_position() {
-        for site in EVERY_SITE {
+        for site in every_site() {
             for message in [
                 "IO error: No space left on device",
                 "IO error: No space left on device: /db/000012.sst",
@@ -273,9 +345,14 @@ mod tests {
             ] {
                 let generic = match site {
                     Site::Flush | Site::Compact => "BackgroundFailure",
-                    Site::Commit | Site::InitCommit | Site::Write | Site::Read | Site::Measure => {
-                        "Io"
-                    }
+                    Site::Commit
+                    | Site::InitCommit
+                    | Site::Write
+                    | Site::Read
+                    | Site::Measure
+                    | Site::OpenReplay(_)
+                    | Site::Create(_)
+                    | Site::Destroy(_) => "Io",
                 };
                 assert_eq!(
                     outcome(ErrorKind::IOError, message, site),
@@ -294,7 +371,7 @@ mod tests {
 
     #[test]
     fn corruption_is_never_downgraded() {
-        for site in EVERY_SITE {
+        for site in every_site() {
             for message in [
                 "Corruption: block checksum mismatch",
                 "Corruption: IO error: No space left on device",
@@ -311,13 +388,17 @@ mod tests {
 
     #[test]
     fn a_nested_no_space_is_never_a_stopped_write_outside_the_commit() {
+        let lifecycle = store_sites();
         for site in [
             Site::Write,
             Site::Read,
             Site::Measure,
             Site::Flush,
             Site::Compact,
-        ] {
+        ]
+        .into_iter()
+        .chain(lifecycle)
+        {
             assert_eq!(
                 outcome(
                     ErrorKind::Incomplete,
@@ -426,7 +507,7 @@ mod tests {
         ]
     }
 
-    fn assert_every_kind(rows: &[Row; 16], sites: &[Site]) {
+    fn assert_every_kind(rows: &[Row; 16], sites: &[Site<'_>]) {
         let distinct: std::collections::HashSet<String> =
             rows.iter().map(|(kind, ..)| format!("{kind:?}")).collect();
         assert_eq!(distinct.len(), 16);
@@ -500,5 +581,69 @@ mod tests {
             matches!(&corrupt, StorageError::Corrupt(text) if text == "engine-reported corruption at write"),
             "{corrupt:?}"
         );
+    }
+
+    #[test]
+    fn every_kind_at_open_create_and_destroy() {
+        assert_every_kind(&rows_with_io("Io"), &store_sites());
+    }
+
+    #[test]
+    fn a_held_lock_is_busy_with_the_context_path_before_every_other_rule() {
+        let held = "IO error: While lock file: /elsewhere/LOCK: Resource temporarily unavailable";
+        for site in store_sites() {
+            let error = classify(&ErrorKind::IOError, held, site);
+            assert!(
+                matches!(&error, StorageError::DatabaseBusy { path } if path == Path::new(STORE)),
+                "{site:?}: {error:?}"
+            );
+            assert_eq!(error.code(), ErrorCode::DatabaseBusy);
+        }
+        for site in [Site::Commit, Site::Write, Site::Read] {
+            assert_eq!(
+                outcome(ErrorKind::IOError, held, site),
+                ("Io", ErrorCode::IoError),
+                "{site:?}"
+            );
+        }
+        assert_eq!(
+            outcome(ErrorKind::IOError, held, Site::Flush),
+            ("BackgroundFailure", ErrorCode::IoError)
+        );
+    }
+
+    #[test]
+    fn lock_conflict_classification_is_exact() {
+        let same_process = "IO error: lock hold by current process, acquire time 1 acquiring \
+            thread 2: /db/LOCK: No locks available";
+        let other_process = "IO error: While lock file: /db/LOCK: Resource temporarily unavailable";
+        let refused_by_the_platform = "IO error: While lock file: /db/LOCK: Permission denied";
+        assert!(is_lock_conflict(&ErrorKind::IOError, same_process));
+        assert!(is_lock_conflict(&ErrorKind::IOError, other_process));
+        assert!(is_lock_conflict(
+            &ErrorKind::IOError,
+            refused_by_the_platform
+        ));
+
+        for message in [
+            "IO error: While lock file: /db/LOCK: No locks available",
+            "IO error: while open a file for lock: /db/LOCK: Permission denied",
+            "IO error: No such file or directory: While opening a file for sequentially \
+                reading: /db/CURRENT: No such file or directory",
+            "IO error: No such file or directory: While opening a file for sequentially \
+                reading: /While lock file: /CURRENT: Resource temporarily unavailable",
+            "IO error: No such file or directory: While opening a file for sequentially \
+                reading: /lock hold by current process/CURRENT: No such file or directory",
+        ] {
+            assert!(!is_lock_conflict(&ErrorKind::IOError, message), "{message}");
+        }
+        for kind in [
+            ErrorKind::Corruption,
+            ErrorKind::InvalidArgument,
+            ErrorKind::Busy,
+        ] {
+            assert!(!is_lock_conflict(&kind, same_process), "{kind:?}");
+            assert!(!is_lock_conflict(&kind, other_process), "{kind:?}");
+        }
     }
 }

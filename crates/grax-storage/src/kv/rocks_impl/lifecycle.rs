@@ -11,8 +11,8 @@ use crate::kv::lifecycle::{
 };
 use crate::StorageError;
 
-use super::busy_or_io;
 use super::definitions::{destroy_native, is_complete_family_set, listed_families};
+use super::status::{engine_status, Site};
 
 pub(crate) struct RocksDatabaseLifecycle;
 
@@ -113,10 +113,13 @@ fn copy_unsupported(path: &Path) -> StorageError {
 /// parent.
 fn destroy_complete_store(path: &Path) -> Result<(), StorageError> {
     let listed = listed_families(path).map_err(|error| {
-        StorageError::Io(format!(
-            "refusing to destroy a directory that is not a Grax store: {}: {error}",
-            path.display()
-        ))
+        match engine_status(&error, Site::Destroy(path)) {
+            StorageError::Io(_) => StorageError::Io(format!(
+                "refusing to destroy a directory that is not a Grax store: {}",
+                path.display()
+            )),
+            classified => classified,
+        }
     })?;
     if !is_complete_family_set(&listed) {
         return Err(StorageError::Io(format!(
@@ -126,7 +129,7 @@ fn destroy_complete_store(path: &Path) -> Result<(), StorageError> {
     }
     #[cfg(unix)]
     require_removable(path)?;
-    destroy_native(path).map_err(|error| busy_or_io(path, &error))?;
+    destroy_native(path).map_err(|error| engine_status(&error, Site::Destroy(path)))?;
     match std::fs::remove_dir(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -424,9 +427,10 @@ mod tests {
     fn destroy_of_a_live_store_is_refused_and_the_store_survives() {
         let dir = ScratchDir::new();
         let owner = RocksDatabaseOwner::create(&resolve(&dir.store()), 0).unwrap();
-        let error = expect_err(RocksDatabaseLifecycle::destroy(&resolve(&dir.store())));
+        let target = resolve(&dir.store());
+        let error = expect_err(RocksDatabaseLifecycle::destroy(&target));
         assert!(
-            matches!(error, StorageError::DatabaseBusy { .. }),
+            matches!(&error, StorageError::DatabaseBusy { path } if path == target.path()),
             "{error:?}"
         );
         drop(owner);

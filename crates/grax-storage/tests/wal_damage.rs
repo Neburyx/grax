@@ -2,7 +2,7 @@
 //! the same bytes restored recover every acknowledged commit. The store is built so that recovery
 //! must replay the log: acknowledged rows exist only there.
 
-use grax_core::{LabelId, NodeId, PropKeyId, PropMap, Value};
+use grax_core::{ErrorCode, LabelId, NodeId, PropKeyId, PropMap, Value};
 use grax_storage::{Database, StorageError};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::ops::Range;
@@ -144,8 +144,12 @@ fn refused_then_recovered(label: &str, damage: impl FnOnce(&Path, &Range<u64>)) 
     );
     for attempt in 1..=2 {
         match Database::open(&built.path).err() {
-            Some(StorageError::Io(text)) => {
-                assert!(text.contains(CORRUPTION), "attempt {attempt}: {text}");
+            Some(error @ StorageError::Corrupt(_)) => {
+                assert_eq!(error.code(), ErrorCode::Corruption, "attempt {attempt}");
+                assert!(
+                    !error.to_string().contains(CORRUPTION),
+                    "attempt {attempt}: engine text leaked: {error}"
+                );
             }
             other => panic!("attempt {attempt}: expected a refused open, got {other:?}"),
         }

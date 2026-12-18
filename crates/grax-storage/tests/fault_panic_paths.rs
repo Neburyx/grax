@@ -146,12 +146,9 @@ fn durability_stage_panic_fires_with_payload_and_reopens_consistent() {
     let db2 = owned2.handle();
     db2.verify_consistency_for_test().unwrap();
     assert!(db2.node(kept).unwrap().is_some());
-    // The panic comes after the commit's writes and before the sync, and whether the new header
-    // survives is up to the backend, so both outcomes are legal; either way the commit is
-    // all-or-nothing: node count and commit sequence move together.
-    let nodes = db2.node_count().unwrap();
-    let seq = db2.commit_seq().unwrap();
-    assert!(nodes == 1 || nodes == 2, "unexpected node count {nodes}");
-    assert_eq!(seq, seq_before + (nodes - 1));
+    // The panic fires in Grax's own pre-commit step, before the native commit, so the
+    // commit is not applied: the node count and the commit sequence are exactly as before.
+    assert_eq!(db2.node_count().unwrap(), 1);
+    assert_eq!(db2.commit_seq().unwrap(), seq_before);
     owned2.close().unwrap();
 }

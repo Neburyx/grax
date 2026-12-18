@@ -9,7 +9,7 @@ use super::{
 use grax_core::{CancellationToken, Deadline};
 use grax_storage::{Catalog, CommitEffects, Database, EffectsSink, FaultPlan, StorageError};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 pub const INTERMITTENT_MARKER: &str = "simulated transient I/O failure (neutral fault plan)";
@@ -107,6 +107,71 @@ pub fn attempt_fails(leg: &Leg, set: &Set, expected: &str) {
             assert_eq!(text, expected, "{}: the injected failure", set.name)
         }
         other => panic!("{}: expected the injected failure, got {other:?}", set.name),
+    }
+}
+
+pub enum Panic {
+    /// The commit panics on a thread with the name [`PANIC_THREAD`].
+    NamedThread,
+    /// The commit panics where the durability step would run.
+    DurabilityStage,
+}
+
+pub const PANIC_THREAD: &str = "commit-matrix-committer";
+
+/// Arms the panic once with `payload`; the receiver gets the named-thread notification.
+pub fn arm_panic(leg: &Leg, kind: &Panic, payload: &str) -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    match kind {
+        Panic::NamedThread => {
+            leg.plan
+                .configure_panic_on_commit_for_named_thread(PANIC_THREAD, payload, tx);
+            leg.plan.arm_commit_panic();
+        }
+        Panic::DurabilityStage => {
+            leg.plan.configure_panic_at_durability_stage(payload);
+            leg.plan.arm_panic_at_durability_stage();
+        }
+    }
+    rx
+}
+
+/// Attempts the set's mutation, which must panic with exactly `payload`.
+pub fn attempt_panics(
+    leg: &Leg,
+    set: &Set,
+    kind: &Panic,
+    payload: &str,
+    notified: &mpsc::Receiver<()>,
+) {
+    let db = leg.owned.handle();
+    let outcome = match kind {
+        Panic::NamedThread => std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name(PANIC_THREAD.to_owned())
+                .spawn_scoped(scope, || apply(db, &set.mutation))
+                .unwrap()
+                .join()
+        }),
+        Panic::DurabilityStage => {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(db, &set.mutation)))
+        }
+    };
+    let thrown = outcome.expect_err("the armed commit must panic");
+    let message = match thrown.downcast::<String>() {
+        Ok(text) => *text,
+        Err(other) => (*other
+            .downcast_ref::<&str>()
+            .expect("a string panic payload"))
+        .to_owned(),
+    };
+    assert_eq!(message, payload, "{}: the injected panic", set.name);
+    if matches!(kind, Panic::NamedThread) {
+        assert!(
+            notified.try_recv().is_ok(),
+            "{}: the panic notified",
+            set.name
+        );
     }
 }
 

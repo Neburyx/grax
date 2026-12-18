@@ -8,9 +8,9 @@
 //! left (a torn `create_edge` must leave zero of its adjacency/pair/degree/self-loop entries — the
 //! Mutation Coordinator writes them all in one durable commit, so that commit is all-or-nothing).
 //!
-//! Also injects a disk-full fault mid-commit (a neutral `FaultPlan` armed with a zero-remaining
-//! semantic byte budget, consumed by the selected backend on every write) and asserts the failed
-//! commit leaves a consistent database.
+//! Also injects a no-space fault (a neutral `FaultPlan` armed with a zero-remaining semantic byte
+//! budget, which refuses every commit before it reaches the engine) and asserts the refused commit
+//! leaves a consistent database.
 #![cfg(unix)]
 
 use grax_core::{RelTypeId, Value};
@@ -246,15 +246,10 @@ fn disk_full_mid_commit_leaves_consistent_db() {
     let nodes_baseline = db.node_count().unwrap();
     db.verify_consistency_for_test().unwrap();
 
-    // Arm: a zero remaining semantic byte budget rejects every subsequent write of any positive
-    // size outright -- not a file-growth rule (a real disk that merely cannot grow would still allow
-    // an in-place rewrite of already-allocated space; this budget allows none at all), but a stronger
-    // and sufficient semantic stand-in for it.
+    // Arm: a zero remaining semantic byte budget refuses every later commit before the engine.
     plan.arm_no_space_after_bytes(0);
 
-    // Keep committing large writes until one fails because the budget is exhausted (the loop and its
-    // assertion message below predate this pass's neutral accounting and are preserved unchanged;
-    // with a zero budget the very first iteration already fails).
+    // Commit large writes until one is refused; with a zero budget the first one already is.
     let mut hit_disk_full = false;
     for _ in 0..10_000 {
         if db.create_node(vec![], big_props()).is_err() {
@@ -264,13 +259,13 @@ fn disk_full_mid_commit_leaves_consistent_db() {
     }
     assert!(
         hit_disk_full,
-        "a commit must eventually fail once the file cannot grow"
+        "a commit must be refused once the budget is exhausted"
     );
     drop(owned); // release the path lock + backend
 
-    // Reopen with the normal file backend: the failed commit left a consistent database. The armed
-    // zero-remaining budget rejects every write after baseline, so no commit can partially succeed --
-    // the reopened state must equal the baseline exactly, not merely never regress.
+    // Reopen without a plan: the refused commit left a consistent database. The zero budget
+    // refused every commit after the baseline, so the reopened state must equal the baseline
+    // exactly, not merely never regress.
     let owned2 = OwnedTemporaryDatabase::create(&authority, |path| Database::open(path))
         .expect("reopen after disk-full");
     let db2 = owned2.handle();

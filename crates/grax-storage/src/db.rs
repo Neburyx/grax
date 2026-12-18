@@ -950,8 +950,9 @@ impl Database {
         self.core.txn_registry.record_commit_seq(reg_id, commit_seq);
         // The one registration + `DatabaseInner`/path ownership live in a shared, reference-counted
         // pin. The lease and every snapshot-backed cursor derived from this view hold a clone of this
-        // `Arc`; the slot is unregistered only when the *last* of them drops (Slice 01 review round
-        // 3 — forget-safe accounting).
+        // `Arc`; a selected traversal gives its share up at its own terminal result (exhaustion or
+        // its first engine or range error) or when it drops. The slot is unregistered when the last
+        // share goes, and a forgotten unfinished cursor keeps it.
         let pin = guard.into_pin(Arc::clone(&self.core)); // step 4: slot ownership transfers to the pin
         Ok(SnapshotLease {
             snapshot: SelectedSnapshot::new(txn, pin),
@@ -1637,14 +1638,16 @@ impl Database {
     }
 }
 
-/// The shared, reference-counted **snapshot pin** (Slice 01 review round 3). Holds the *one*
-/// `max_open_read_txns` registration and an `Arc<DatabaseInner>` (keeping the backend, path lock,
-/// UUID, caches, governor, and registry alive). A [`SnapshotLease`] and every snapshot-backed cursor
-/// derived from it share one `Arc<SnapshotPin>`; the registration is released — exactly once — only
-/// when the **last** of those holders drops. This is runtime ownership, not a compile-time borrow:
-/// `std::mem::forget`-ing a cursor also forgets its `Arc<SnapshotPin>` share, so the slot stays
-/// occupied permanently (fail **closed**), and the leaked selected range still pins the same
-/// snapshot.
+/// The shared, reference-counted **snapshot pin**. Holds the *one* `max_open_read_txns`
+/// registration and an `Arc<DatabaseInner>` (keeping the backend, path lock, UUID, caches,
+/// governor, and registry alive). A [`SnapshotLease`] and every snapshot-backed cursor derived from
+/// it share one `Arc<SnapshotPin>`; the registration is released, exactly once, when the **last**
+/// holder gives its share up. A selected traversal gives its share up at its own terminal result
+/// (exhaustion or its first engine or range error) or when it drops, whichever comes first; a public
+/// cursor wrapper that fails to decode an entry does not by that alone finish its traversal. This is runtime ownership, not a
+/// compile-time borrow: `std::mem::forget`-ing an unfinished cursor also forgets its
+/// `Arc<SnapshotPin>` share, so the slot stays occupied permanently (fail **closed**), and the
+/// leaked selected range still pins the same snapshot.
 pub(crate) struct SnapshotPin {
     owner: Arc<DatabaseInner>,
     reg_id: u64,
@@ -1660,11 +1663,11 @@ impl Drop for SnapshotPin {
     }
 }
 
-/// An owned, counted read snapshot (durability.md §5; Slice 01). Holds a selected owned snapshot
-/// (Phase R Slice 5 sub-slice 5f) carrying the selected read transaction and a share of the
-/// `SnapshotPin` retention token that carries the one registry slot + `DatabaseInner`/path ownership.
-/// Because the pin is shared with any cursor derived from this view, the snapshot's registry slot
-/// stays occupied for as long as the lease **or** any such cursor lives — even after every
+/// An owned, counted read snapshot (durability.md §5). Holds a selected owned snapshot carrying the
+/// selected read transaction and a share of the `SnapshotPin` retention token that carries the one
+/// registry slot + `DatabaseInner`/path ownership. Because the pin is shared with any cursor derived
+/// from this view, the snapshot's registry slot stays occupied for as long as the lease **or** any
+/// such cursor whose traversal has neither finished nor been dropped lives, even after every
 /// [`Database`] clone is dropped. Reads through the lease see one `commit_seq` and one logical
 /// state; the engine's physical-size figures (`SnapshotDiagnostics`) are read from the live engine
 /// and are outside that claim. The selected snapshot's own `Drop` releases its read transaction

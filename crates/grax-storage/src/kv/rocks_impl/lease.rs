@@ -229,14 +229,18 @@ impl LeasedIter {
         })
     }
 
-    pub(super) fn next_entry<'a>(
-        &'a mut self,
-        scan: &mut Scan,
-    ) -> Result<Option<TraversalEntry<'a>>, StorageError> {
+    pub(super) fn advance(&mut self, scan: &mut Scan) -> Result<bool, StorageError> {
         self.inner
             .as_mut()
             .expect("the iterator is present until drop")
-            .with_iter_mut(|iter| scan.step(iter))
+            .with_iter_mut(|iter| scan.advance(iter))
+    }
+
+    pub(super) fn current<'a>(&'a mut self, scan: &Scan) -> TraversalEntry<'a> {
+        self.inner
+            .as_mut()
+            .expect("the iterator is present until drop")
+            .with_iter_mut(|iter| scan.current(iter))
     }
 }
 
@@ -333,13 +337,16 @@ mod tests {
 
     use super::super::{
         fixtures::{
-            assert_codec, assert_not_impl, collect_owned, expect_err, fresh_owner,
-            native_snapshots, reopen, resolve, samples, watched_owner, write_all_samples,
+            assert_codec, assert_not_impl, catalog_row, collect_owned, commit_changes,
+            damaged_nodes_store, edge_record, expect_err, fresh_owner, job_record,
+            native_snapshots, reopen, resolve, samples, watched_owner, write_all_samples, Owned,
         },
         scratch::ScratchDir,
         snapshot::{RocksSnapshot, RocksTraversal},
         RocksDatabaseOwner,
     };
+    use crate::prop_index::{CatalogRow, JobRecord};
+
     use super::*;
 
     enum Holder {
@@ -445,13 +452,20 @@ mod tests {
         assert_eq!(native_snapshots(&owner), Some(1));
         assert!(owner.leases.trace.releases().is_empty());
         assert_eq!(collect_owned(&mut nodes), vec![sample_row(CfId::Nodes)]);
+        assert_eq!(owner.leases.live(), 1);
+        assert!(owner.leases.trace.releases().is_empty());
         drop(nodes);
         assert_eq!(owner.leases.live(), 1);
         assert_eq!(collect_owned(&mut out_adj), vec![sample_row(CfId::OutAdj)]);
-        assert!(owner.leases.trace.releases().is_empty());
-        drop(out_adj);
-        assert_eq!(owner.leases.live(), 0);
+        assert_eq!(owner.leases.live(), 0, "draining the last cursor releases");
+        assert_eq!(native_snapshots(&owner), Some(0));
         assert_released_once_after_every_iterator(&owner, 2);
+        drop(out_adj);
+        let (releases, gone) = owner.leases.trace.take();
+        assert!(
+            releases.is_empty() && gone.is_empty(),
+            "dropping adds nothing"
+        );
     }
 
     #[test]
@@ -508,9 +522,10 @@ mod tests {
                 let registry = Arc::clone(&registry);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    let rows = collect_owned(&mut cursor);
-                    assert_eq!(registry.live(), 1, "N cursors share one lease");
-                    rows
+                    let live = registry.live();
+                    barrier.wait();
+                    assert_eq!(live, 1, "N cursors share one lease");
+                    collect_owned(&mut cursor)
                 })
             })
             .collect();
@@ -579,6 +594,299 @@ mod tests {
         assert_eq!(owner.leases.live(), 1);
         assert_eq!(native_snapshots(&owner), Some(1));
         assert!(owner.leases.trace.releases().is_empty());
+    }
+
+    /// Polls a finished cursor and expects nothing further, and then no change on drop.
+    fn assert_finished_and_inert(owner: &RocksDatabaseOwner, mut cursor: RocksTraversal<()>) {
+        for _ in 0..3 {
+            assert!(cursor.next_entry().unwrap().is_none());
+        }
+        assert_eq!(owner.leases.live(), 0);
+        drop(cursor);
+        let (releases, gone) = owner.leases.trace.take();
+        assert!(releases.is_empty() && gone.is_empty(), "drop adds nothing");
+    }
+
+    #[test]
+    fn a_drained_cursor_releases_the_snapshot_before_it_is_dropped() {
+        let dir = ScratchDir::new();
+        let owner = watched_owner(&dir);
+        let parent = owner.begin_read().unwrap();
+        let mut cursor = parent
+            .traverse(CfId::Nodes, TraversalBounds::UNBOUNDED)
+            .unwrap();
+        drop(parent);
+
+        assert!(cursor.next_entry().unwrap().is_some());
+        assert_eq!(owner.leases.live(), 1, "an unfinished cursor holds");
+        assert!(cursor.next_entry().unwrap().is_none());
+        assert_eq!(owner.leases.live(), 0);
+        assert_eq!(native_snapshots(&owner), Some(0));
+        assert_released_once_after_every_iterator(&owner, 1);
+        assert_finished_and_inert(&owner, cursor);
+    }
+
+    #[test]
+    fn an_empty_cursor_releases_at_its_first_poll() {
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        let parent = owner.begin_read().unwrap();
+        let mut cursor = parent
+            .traverse(CfId::Nodes, TraversalBounds::UNBOUNDED)
+            .unwrap();
+        drop(parent);
+        assert_eq!(owner.leases.live(), 1);
+        assert!(cursor.next_entry().unwrap().is_none());
+        assert_eq!(owner.leases.live(), 0);
+        assert_eq!(native_snapshots(&owner), Some(0));
+        let (releases, gone) = owner.leases.trace.take();
+        assert_eq!((releases.len(), gone.len()), (1, 1));
+        assert_finished_and_inert(&owner, cursor);
+    }
+
+    #[test]
+    fn a_drained_cursor_leaves_its_parent_and_siblings_holding() {
+        let dir = ScratchDir::new();
+        let owner = watched_owner(&dir);
+        let parent = owner.begin_read().unwrap();
+        let mut drained = parent
+            .traverse(CfId::Nodes, TraversalBounds::UNBOUNDED)
+            .unwrap();
+        let sibling = parent
+            .traverse(CfId::OutAdj, TraversalBounds::UNBOUNDED)
+            .unwrap();
+        collect_owned(&mut drained);
+        assert_eq!(owner.leases.live(), 1);
+        assert_eq!(native_snapshots(&owner), Some(1));
+        assert!(owner.leases.trace.releases().is_empty());
+        drop(parent);
+        assert_eq!(owner.leases.live(), 1);
+        std::thread::spawn(move || drop(sibling)).join().unwrap();
+        assert_eq!(owner.leases.live(), 0);
+        assert_released_once_after_every_iterator(&owner, 2);
+    }
+
+    #[test]
+    fn an_advanced_cursor_dropped_on_another_thread_releases_there() {
+        let dir = ScratchDir::new();
+        let owner = watched_owner(&dir);
+        let parent = owner.begin_read().unwrap();
+        let mut cursor = parent
+            .traverse(CfId::Nodes, TraversalBounds::UNBOUNDED)
+            .unwrap();
+        drop(parent);
+        assert!(cursor.next_entry().unwrap().is_some());
+        std::thread::spawn(move || drop(cursor)).join().unwrap();
+        assert_eq!(owner.leases.live(), 0);
+        assert_released_once_after_every_iterator(&owner, 1);
+    }
+
+    #[test]
+    fn the_first_engine_error_releases_and_later_polls_are_empty() {
+        let dir = ScratchDir::new();
+        let owner = damaged_nodes_store(&dir);
+        owner.leases.trace.watch(Arc::clone(&owner.inner));
+        let token = Arc::new(());
+        let handle = owner.begin_read().unwrap().into_txn();
+        let snapshot = RocksSnapshot::new(handle, Arc::clone(&token));
+        let mut cursor = snapshot
+            .traverse(CfId::Nodes, TraversalBounds::UNBOUNDED)
+            .unwrap();
+        drop(snapshot);
+        assert_eq!(owner.leases.live(), 1);
+        assert_eq!(Arc::strong_count(&token), 2);
+        assert!(matches!(
+            cursor.next_entry(),
+            Err(crate::StorageError::Io(_))
+        ));
+        assert_eq!(owner.leases.live(), 0);
+        assert_eq!(native_snapshots(&owner), Some(0));
+        assert_eq!(
+            Arc::strong_count(&token),
+            1,
+            "the token went with the error"
+        );
+        assert_released_once_after_every_iterator(&owner, 1);
+        for _ in 0..3 {
+            assert!(cursor.next_entry().unwrap().is_none());
+        }
+        drop(cursor);
+        let (releases, gone) = owner.leases.trace.take();
+        assert!(releases.is_empty() && gone.is_empty(), "drop adds nothing");
+    }
+
+    /// The families no public cursor reads.
+    const INTERNAL_FAMILIES: [CfId; 12] = [
+        CfId::Degree,
+        CfId::OutPair,
+        CfId::Meta,
+        CfId::Edges,
+        CfId::SelfLoopDegree,
+        CfId::IndexCatalog,
+        CfId::IndexJobs,
+        CfId::LabelRev,
+        CfId::ReltypeRev,
+        CfId::PropkeyRev,
+        CfId::StatReltypeCount,
+        CfId::IndexByDefinition,
+    ];
+
+    /// A well-formed key of the same kind `step` rows after `key`.
+    fn after(key: &Owned, step: u8) -> Owned {
+        match key {
+            Owned::U32(value) => Owned::U32(value + u32::from(step)),
+            Owned::U64(value) => Owned::U64(value + u64::from(step)),
+            Owned::Utf8(_) => Owned::Utf8(
+                ["blob0", "blob1", "blob2", "blob3", "blob4", "blob5"][usize::from(step)],
+            ),
+            Owned::Bytes(bytes) => {
+                let mut bytes = bytes.clone();
+                *bytes.last_mut().unwrap() += step;
+                Owned::Bytes(bytes)
+            }
+            Owned::Unit => Owned::Unit,
+        }
+    }
+
+    /// A different well-formed value for `family`; a unit value has none. The postcard families
+    /// are re-encoded from a changed record so the bytes stay decodable.
+    fn changed(family: CfId, value: &Owned) -> Owned {
+        let record = |bytes: Result<Vec<u8>, crate::StorageError>| Owned::Bytes(bytes.unwrap());
+        match (family, value) {
+            (CfId::Edges, _) => record(crate::record::encode(&crate::record::EdgeRecord {
+                ty: grax_core::RelTypeId(5),
+                ..edge_record()
+            })),
+            (CfId::IndexCatalog, _) => record(crate::record::encode(&CatalogRow {
+                watermark: Some(10),
+                ..catalog_row()
+            })),
+            (CfId::IndexJobs, _) => record(crate::record::encode(&JobRecord {
+                progress: Some(8),
+                ..job_record()
+            })),
+            (_, Owned::U32(value)) => Owned::U32(value + 1),
+            (_, Owned::U64(value)) => Owned::U64(value + 1),
+            (_, Owned::Utf8(_)) => Owned::Utf8("other"),
+            (_, Owned::Bytes(bytes)) => {
+                let mut bytes = bytes.clone();
+                *bytes.last_mut().unwrap() ^= 0xFF;
+                Owned::Bytes(bytes)
+            }
+            (_, Owned::Unit) => Owned::Unit,
+        }
+    }
+
+    fn sample_of(family: CfId) -> (Owned, Owned) {
+        let sample = samples()
+            .into_iter()
+            .find(|sample| sample.family == family)
+            .unwrap();
+        (sample.key, sample.value)
+    }
+
+    /// Empty and then non-empty exhaustion with the finished cursor still held.
+    #[test]
+    fn internal_cursors_release_when_drained_empty_or_not_while_still_held() {
+        for family in INTERNAL_FAMILIES {
+            let dir = ScratchDir::new();
+            let owner = watched_owner(&dir);
+            let (key, _) = sample_of(family);
+            let absent = key.missing();
+            for (bounds, rows) in [
+                (
+                    TraversalBounds {
+                        start: TraversalBound::Included(absent.logical()),
+                        end: TraversalBound::Included(absent.logical()),
+                    },
+                    0,
+                ),
+                (TraversalBounds::UNBOUNDED, 1),
+            ] {
+                let parent = owner.begin_read().unwrap();
+                let mut cursor = parent.traverse(family, bounds).unwrap();
+                drop(parent);
+                assert_eq!(owner.leases.live(), 1, "{family:?}");
+                assert_eq!(native_snapshots(&owner), Some(1), "{family:?}");
+                let drained = collect_owned(&mut cursor);
+                assert!(drained.len() >= rows, "{family:?}");
+                assert_eq!(drained.is_empty(), rows == 0, "{family:?}");
+                assert_eq!(owner.leases.live(), 0, "{family:?}");
+                assert_eq!(native_snapshots(&owner), Some(0), "{family:?}");
+                assert_released_once_after_every_iterator(&owner, 1);
+                assert_finished_and_inert(&owner, cursor);
+            }
+        }
+    }
+
+    #[test]
+    fn internal_cursors_keep_reading_their_snapshot_across_later_commits() {
+        for family in INTERNAL_FAMILIES {
+            for read_before_commit in [0usize, 2] {
+                let dir = ScratchDir::new();
+                let owner = watched_owner(&dir);
+                let (key, value) = sample_of(family);
+                let seeded: Vec<_> = (1..=4)
+                    .map(|step| (family, after(&key, step), value.clone()))
+                    .collect();
+                commit_changes(&owner, &seeded, &[]);
+
+                let parent = owner.begin_read().unwrap();
+                let opened = owner.leases.opened();
+                let mut old_rows = parent.traverse(family, TraversalBounds::UNBOUNDED).unwrap();
+                let mut cursor = parent.traverse(family, TraversalBounds::UNBOUNDED).unwrap();
+                drop(parent);
+                let old = collect_owned(&mut old_rows);
+                drop(old_rows);
+                assert!(old.len() >= 5, "{family:?}");
+                let (releases, gone) = owner.leases.trace.take();
+                assert!(releases.is_empty() && gone.len() == 1, "{family:?}");
+
+                let mut seen = Vec::new();
+                for _ in 0..read_before_commit {
+                    let entry = cursor.next_entry().unwrap().unwrap();
+                    seen.push((entry.key().to_vec(), entry.value().to_vec()));
+                }
+                let updated = (family, after(&key, 3), changed(family, &value));
+                let inserted = (family, after(&key, 5), value.clone());
+                let mut expected: std::collections::BTreeMap<_, _> = old.iter().cloned().collect();
+                if value.expected_bytes().is_empty() {
+                    commit_changes(
+                        &owner,
+                        std::slice::from_ref(&inserted),
+                        &[(family, after(&key, 3))],
+                    );
+                    expected.remove(&after(&key, 3).expected_bytes());
+                } else {
+                    commit_changes(&owner, &[updated.clone(), inserted.clone()], &[]);
+                    expected.insert(updated.1.expected_bytes(), updated.2.expected_bytes());
+                }
+                expected.insert(inserted.1.expected_bytes(), inserted.2.expected_bytes());
+
+                if family == CfId::Meta {
+                    // Every commit advances the stored commit sequence.
+                    let row = expected.get_mut(tables::M_COMMIT_SEQ.as_bytes()).unwrap();
+                    *row = (u64::from_be_bytes(row.as_slice().try_into().unwrap()) + 1)
+                        .to_be_bytes()
+                        .to_vec();
+                }
+                seen.extend(collect_owned(&mut cursor));
+                assert_eq!(seen, old, "{family:?} read {read_before_commit}");
+                assert_eq!(owner.leases.opened(), opened, "{family:?}");
+                assert_eq!(owner.leases.live(), 0, "{family:?}");
+                assert_eq!(native_snapshots(&owner), Some(0), "{family:?}");
+                assert_released_once_after_every_iterator(&owner, 1);
+
+                let fresh = owner.begin_read().unwrap();
+                let now =
+                    collect_owned(&mut fresh.traverse(family, TraversalBounds::UNBOUNDED).unwrap());
+                assert_eq!(owner.leases.opened(), opened + 1, "{family:?}");
+                assert_eq!(now, expected.into_iter().collect::<Vec<_>>(), "{family:?}");
+                drop(fresh);
+                drop(cursor);
+                assert_eq!(owner.leases.live(), 0, "{family:?}");
+            }
+        }
     }
 
     #[test]
@@ -679,14 +987,19 @@ mod tests {
             "the parent and each cursor hold one"
         );
         assert_eq!(collect_owned(&mut first), vec![sample_row(CfId::Nodes)]);
+        assert_eq!(
+            witness.strong_count(),
+            2,
+            "a drained cursor gives up its token clone"
+        );
 
         drop(snapshot);
-        assert_eq!(witness.strong_count(), 2);
+        assert_eq!(witness.strong_count(), 1);
         drop(first);
         assert_eq!(
             witness.strong_count(),
             1,
-            "the token lives as long as a cursor"
+            "the token lives as long as an unfinished cursor"
         );
         assert_eq!(owner.leases.live(), 1);
         drop(second);

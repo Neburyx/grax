@@ -136,10 +136,23 @@ impl Scan {
         &mut self,
         iter: &'i mut DBRawIteratorWithThreadMode<'_, D>,
     ) -> Result<Option<TraversalEntry<'i>>, StorageError> {
+        if self.advance(iter)? {
+            Ok(Some(self.current(iter)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Moves to the next in-range entry. `Ok(true)` means the iterator is valid and
+    /// [`Self::current`] may be read; `Ok(false)` and `Err` leave the scan finished.
+    pub(super) fn advance<D: DBAccess>(
+        &mut self,
+        iter: &mut DBRawIteratorWithThreadMode<'_, D>,
+    ) -> Result<bool, StorageError> {
         match std::mem::replace(&mut self.position, Position::Running) {
             Position::Done => {
                 self.position = Position::Done;
-                return Ok(None);
+                return Ok(false);
             }
             Position::Running => iter.next(),
             Position::Start(Bound::Unbounded) => iter.seek_to_first(),
@@ -154,16 +167,30 @@ impl Scan {
         if !iter.valid() {
             self.position = Position::Done;
             iter.status().map_err(io)?;
-            return Ok(None);
+            return Ok(false);
         }
         if !self.within_end(iter) {
             self.position = Position::Done;
-            return Ok(None);
+            return Ok(false);
         }
-        let unit_values = self.unit_values;
-        Ok(iter
+        Ok(true)
+    }
+
+    /// The entry [`Self::advance`] positioned on.
+    pub(super) fn current<'i, D: DBAccess>(
+        &self,
+        iter: &'i DBRawIteratorWithThreadMode<'_, D>,
+    ) -> TraversalEntry<'i> {
+        let (key, value) = iter
             .item()
-            .map(|(key, value)| TraversalEntry::new(key, if unit_values { &[] } else { value })))
+            .expect("advance reported a valid in-range entry");
+        TraversalEntry::new(key, if self.unit_values { &[] } else { value })
+    }
+
+    /// Ends the scan for good and frees the owned end bound.
+    pub(super) fn finish(&mut self) {
+        self.position = Position::Done;
+        self.end = Bound::Unbounded;
     }
 
     fn within_end<D: DBAccess>(&self, iter: &DBRawIteratorWithThreadMode<'_, D>) -> bool {

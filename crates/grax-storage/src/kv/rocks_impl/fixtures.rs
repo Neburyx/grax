@@ -653,6 +653,44 @@ pub(super) fn commit_puts(owner: &RocksDatabaseOwner, rows: &[(CfId, Owned, Owne
     session.commit().unwrap()
 }
 
+/// Commits `puts` and `deletes` in one write, each through the path its family takes: the session
+/// itself for its own families, a mutation batch for the rest. Returns the commit sequence.
+pub(super) fn commit_changes(
+    owner: &RocksDatabaseOwner,
+    puts: &[(CfId, Owned, Owned)],
+    deletes: &[(CfId, Owned)],
+) -> u64 {
+    let session = owner.begin_write().unwrap();
+    for (family, key, value) in puts {
+        if SESSION_BLIND_PUT.contains(family) {
+            session
+                .blind_put(*family, key.logical(), value.logical())
+                .unwrap();
+        }
+    }
+    for (family, key) in deletes {
+        if SESSION_BLIND_DELETE.contains(family) {
+            session.blind_delete(*family, key.logical()).unwrap();
+        }
+    }
+    {
+        let mut batch = session.mutation_batch().unwrap();
+        for (family, key, value) in puts {
+            if !SESSION_BLIND_PUT.contains(family) {
+                batch
+                    .blind_put(*family, key.logical(), value.logical())
+                    .unwrap();
+            }
+        }
+        for (family, key) in deletes {
+            if !SESSION_BLIND_DELETE.contains(family) {
+                batch.blind_delete(*family, key.logical()).unwrap();
+            }
+        }
+    }
+    session.commit().unwrap()
+}
+
 /// One range read back from stored rows: what it shows, its inclusive ends (`None` is unbounded)
 /// and which of the rows, in key order, fall inside it.
 pub(super) type RangeCase = (

@@ -88,9 +88,11 @@ fn stored_bytes_supported(family: CfId) -> bool {
 }
 
 /// A snapshot lease plus an opaque retention token `R` that every cursor it yields carries a clone
-/// of, so the token stays alive for as long as any of them does. Dropping it gives up this share
+/// of; a cursor drops its clone at its own terminal result or when it drops, so the token lives
+/// until the last unfinished cursor finishes or drops. Dropping it gives up this share
 /// of the lease and then the token; the native snapshot is released by whoever holds the last
-/// share, so cursors keep reading after the snapshot they came from is gone.
+/// share, so cursors keep reading after the snapshot they came from is gone. A cursor holds its
+/// share until its own terminal result or its drop.
 pub(crate) struct RocksSnapshot<R> {
     handle: Option<RocksSnapshotHandle>,
     retention: Option<R>,
@@ -177,26 +179,46 @@ impl<R> PointRead for RocksSnapshot<R> {
 }
 
 /// An owned forward cursor over one family at one snapshot. `Send` and `'static`, and used by one
-/// thread at a time. It gives up its iterator, then its lease share, then its token clone.
+/// thread at a time. It gives up its iterator, then its lease share, then its token clone, and does
+/// so at exhaustion or its first error as well as on drop; later polls return `Ok(None)`.
 pub(crate) struct RocksTraversal<R> {
     iter: Option<LeasedIter>,
     scan: Scan,
     retention: Option<R>,
 }
 
+impl<R> RocksTraversal<R> {
+    fn release(&mut self) {
+        drop(self.iter.take());
+        drop(self.retention.take());
+        self.scan.finish();
+    }
+}
+
 impl<R> OwnedTraversal for RocksTraversal<R> {
     fn next_entry(&mut self) -> Result<Option<TraversalEntry<'_>>, StorageError> {
-        self.iter
-            .as_mut()
-            .expect("traversal iterator accessed after release")
-            .next_entry(&mut self.scan)
+        let Some(iter) = self.iter.as_mut() else {
+            return Ok(None);
+        };
+        match iter.advance(&mut self.scan) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.release();
+                return Ok(None);
+            }
+            Err(error) => {
+                self.release();
+                return Err(error);
+            }
+        }
+        let iter = self.iter.as_mut().expect("the advance kept the iterator");
+        Ok(Some(iter.current(&self.scan)))
     }
 }
 
 impl<R> Drop for RocksTraversal<R> {
     fn drop(&mut self) {
-        drop(self.iter.take());
-        drop(self.retention.take());
+        self.release();
     }
 }
 
@@ -320,6 +342,7 @@ mod tests {
         ));
 
         let rows = collect_owned(&mut cursor);
+        drop(PathLock::acquire(&resolved).unwrap());
         assert_eq!(rows.len(), 1);
         let key: &[u8; 20] = rows[0].0.as_slice().try_into().unwrap();
         assert_eq!(tables::split_out(key), (1, edge.get()));

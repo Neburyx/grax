@@ -2,6 +2,7 @@
 //! spawn, one bounded terminal wait and the exact signal check. Unix only.
 
 use super::{Rows, FAMILIES};
+use grax_storage::Database;
 use grax_testkit::{
     RunningTemporaryProcess, TemporaryCleanupAuthority, TemporaryProcessWaitTimeoutError,
     TerminatedTemporaryProcess,
@@ -14,6 +15,8 @@ use std::time::Duration;
 /// The longest the parent waits for a child to end on its own.
 pub const BOUND: Duration = Duration::from_secs(60);
 pub const SIGABRT: i32 = 6;
+pub const SIGKILL: i32 = 9;
+pub const BASELINE: &str = "baseline.rows";
 
 /// The family names, then records of `(family index, key length, key, value length, value)`.
 /// Refuses rows whose family names are not exactly the 24, in order.
@@ -160,5 +163,62 @@ pub fn assert_aborted(status: ExitStatus) {
         status.signal(),
         Some(SIGABRT),
         "ended by SIGABRT: {status:?}"
+    );
+}
+
+/// Publishes the rows of every family of `db`; the encoder refuses anything but the 24 families.
+pub fn publish_baseline(database: &Path, db: &Database) {
+    let rows = db.store_rows_for_test().unwrap();
+    publish(
+        database,
+        BASELINE,
+        &encode_rows(&rows).expect("all 24 families observed"),
+    );
+}
+
+/// The child's published baseline, decoded and validated against the 24 families.
+pub fn read_baseline(database: &Path) -> Rows {
+    let bytes = read_published(database, BASELINE).expect("the child's baseline");
+    decode_rows(&bytes).expect("a baseline of the 24 families")
+}
+
+/// Polls, in slices, until the child has published `marker`, while keeping the child observable:
+/// a child that ends first fails with its status, and one still without the marker at `bound` is
+/// killed, confirmed terminated, and fails the test.
+pub fn await_marker(
+    mut running: RunningTemporaryProcess,
+    database: &Path,
+    marker: &str,
+    bound: Duration,
+) -> RunningTemporaryProcess {
+    let deadline = std::time::Instant::now() + bound;
+    while read_published(database, marker).is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _terminated = running
+                .kill_and_wait()
+                .expect("the child must be terminated");
+            panic!("the child did not publish {marker} within {bound:?}");
+        }
+        match running.wait_timeout(Duration::from_millis(20)) {
+            Err(TemporaryProcessWaitTimeoutError::TimedOut(still)) => running = still,
+            Ok(ended) => panic!("the child ended before {marker}: {:?}", ended.status()),
+            Err(other) => panic!("waiting for the child failed: {other:?}"),
+        }
+    }
+    // The marker is only evidence of a held child if the child is still running now.
+    match running.wait_timeout(Duration::ZERO) {
+        Err(TemporaryProcessWaitTimeoutError::TimedOut(still)) => still,
+        Ok(ended) => panic!("the child had ended after {marker}: {:?}", ended.status()),
+        Err(other) => panic!("waiting for the child failed: {other:?}"),
+    }
+}
+
+/// The child ended by SIGKILL, with no exit code (its own fallback exits have codes).
+pub fn assert_killed(status: ExitStatus) {
+    assert_eq!(status.code(), None, "ended by a signal: {status:?}");
+    assert_eq!(
+        status.signal(),
+        Some(SIGKILL),
+        "ended by SIGKILL: {status:?}"
     );
 }

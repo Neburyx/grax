@@ -4247,6 +4247,247 @@ pub(crate) mod phase5_tests {
         assert!(restored(&exec));
     }
 
+    // ---- a storage error after a complete batch releases in the locked order ---------------------
+
+    /// A store holding `valid_nodes` `Person` nodes (`age` = index) followed, in key order, by one
+    /// malformed node key, opened with a quiesced scheduler. An unlabeled scan yields every valid
+    /// node and then a typed decode error; a label scan never reads the malformed key.
+    fn malformed_store_db(tag: &str, valid_nodes: i64) -> TemporaryDatabase {
+        let db = TemporaryDatabase::create(tag, |path| {
+            let storage = grax_storage::Database::create(path)?;
+            {
+                let w = storage.begin_write()?;
+                let person = w.intern_label("Person")?;
+                let age = w.intern_propkey("age")?;
+                for value in 0..valid_nodes {
+                    let mut props = PropMap::new();
+                    props.insert(age, Value::Int(value));
+                    w.create_node(vec![person], props)?;
+                }
+                w.commit()?;
+            }
+            drop(storage);
+            grax_storage::Database::plant_malformed_node_key_for_test(path)?;
+            Database::open_with_scheduler_config(path, quiesced_scheduler_config())
+        });
+        wait_for_scheduler_idle(&db);
+        db
+    }
+
+    /// Everything one read must give back, captured before it starts and compared without polling.
+    struct ResourceBaseline {
+        registry: u64,
+        query: usize,
+        output: usize,
+        inflight: usize,
+        queue: usize,
+        permits: usize,
+        readers: usize,
+        guard: Option<usize>,
+    }
+
+    impl ResourceBaseline {
+        fn capture(db: &Database, exec: &ServerReadExecutor, lifecycle: &Lifecycle) -> Self {
+            let governor = db.governor();
+            Self {
+                registry: db.storage().open_read_txn_count(),
+                query: governor.in_use_by(MemoryOwner::Query),
+                output: governor.in_use_by(MemoryOwner::OutputChannel),
+                inflight: exec.gate.inflight_available(),
+                queue: exec.read_queue_depth(),
+                permits: exec.sem.available_permits(),
+                readers: lifecycle.registered_work_count(WorkClass::Reader),
+                guard: exec.guard.strong_count(),
+            }
+        }
+
+        /// Resources a finished producer returns whether or not its handle is still alive.
+        fn assert_producer_released(&self, db: &Database, exec: &ServerReadExecutor) {
+            assert_eq!(
+                db.storage().open_read_txn_count(),
+                self.registry,
+                "registry"
+            );
+            assert_eq!(exec.active_reads(), 0, "active reads");
+            assert_eq!(exec.sem.available_permits(), self.permits, "permits");
+            assert_eq!(
+                exec.gate.inflight_available(),
+                self.inflight,
+                "in-flight slots"
+            );
+            assert_eq!(exec.read_queue_depth(), self.queue, "queue");
+            assert_eq!(exec.guard.strong_count(), self.guard, "serving claim");
+        }
+
+        /// After an error terminal was consumed and the producer finished, the live handle holds
+        /// only its work registration: every charge is already back.
+        fn assert_while_handle_live(
+            &self,
+            db: &Database,
+            exec: &ServerReadExecutor,
+            lifecycle: &Lifecycle,
+        ) {
+            self.assert_producer_released(db, exec);
+            let governor = db.governor();
+            assert_eq!(governor.in_use_by(MemoryOwner::Query), self.query);
+            assert_eq!(governor.in_use_by(MemoryOwner::OutputChannel), self.output);
+            assert_eq!(
+                lifecycle.registered_work_count(WorkClass::Reader),
+                self.readers + 1,
+                "the live handle keeps its registration"
+            );
+        }
+
+        fn assert_restored(&self, db: &Database, exec: &ServerReadExecutor, lifecycle: &Lifecycle) {
+            self.assert_producer_released(db, exec);
+            let governor = db.governor();
+            assert_eq!(
+                governor.in_use_by(MemoryOwner::Query),
+                self.query,
+                "query charge"
+            );
+            assert_eq!(
+                governor.in_use_by(MemoryOwner::OutputChannel),
+                self.output,
+                "output charge"
+            );
+            assert_eq!(
+                lifecycle.registered_work_count(WorkClass::Reader),
+                self.readers,
+                "registration"
+            );
+        }
+    }
+
+    /// The locked streaming release order.
+    fn streaming_release_order() -> Vec<StreamingProducerDropStep> {
+        vec![
+            StreamingProducerDropStep::DriveLocalsDropped,
+            StreamingProducerDropStep::RowSenderDropped,
+            StreamingProducerDropStep::SenderSlotShareDropped,
+            StreamingProducerDropStep::SnapshotDropped,
+            StreamingProducerDropStep::BackendCloneDropped,
+            StreamingProducerDropStep::ExecutionPermitDropped,
+            StreamingProducerDropStep::TerminalPublished,
+            StreamingProducerDropStep::ServingClaimDropped,
+            StreamingProducerDropStep::ProducerRegistrationDropped,
+        ]
+    }
+
+    /// Every step recorded so far. Called after the completion signal, which follows the last step,
+    /// so a duplicate or extra step would already be queued.
+    fn drain_release_steps(
+        steps: &std::sync::mpsc::Receiver<StreamingProducerDropStep>,
+    ) -> Vec<StreamingProducerDropStep> {
+        steps.try_iter().collect()
+    }
+
+    /// A bounded label scan on `exec`, which never reads the malformed node key.
+    async fn recovers_with_a_label_scan(exec: &ServerReadExecutor) {
+        let mut handle = bounded(
+            "recovery submission",
+            exec.execute_read(
+                "MATCH (p:Person) RETURN p.age LIMIT 3".into(),
+                HashMap::new(),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("the executor serves a later read");
+        assert_eq!(
+            bounded("recovery drain", collect_ages(&mut handle)).await,
+            vec![0, 1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_storage_error_after_a_complete_batch_releases_in_order_and_leaves_the_executor_usable(
+    ) {
+        const VALID_NODES: i64 = 1_025;
+        const FIRST_BATCH: i64 = 1_024;
+        const BUDGET: usize = 4096;
+        const CHAN: usize = 2;
+        const WAIT: Duration = Duration::from_secs(10);
+
+        let db = malformed_store_db("streaming-storage-error", VALID_NODES);
+        let lifecycle = Lifecycle::new();
+        let (steps_tx, steps_rx) = std::sync::mpsc::channel::<StreamingProducerDropStep>();
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel::<()>();
+        let mut exec = ServerReadExecutor::new(db.clone(), &cfg(1, 4, CHAN, BUDGET), claim(&db));
+        exec.hook.streaming_producer_drop_steps = Some(steps_tx);
+        exec.hook.completed = Some(completed_tx);
+        let baseline = ResourceBaseline::capture(&db, &exec, &lifecycle);
+        assert_eq!(baseline.registry, 0);
+        assert!(baseline.guard.is_some());
+
+        let (registration, handoff) = lifecycle
+            .register_work_with_handoff(WorkKind::StreamingRead, CancellationToken::new())
+            .expect("register the streaming read");
+        let cancel = registration.cancellation().clone();
+        let mut handle = bounded(
+            "submission",
+            exec.execute_read_registered(
+                "MATCH (p) RETURN p.age".into(),
+                HashMap::new(),
+                cancel,
+                registration,
+                handoff,
+            ),
+        )
+        .await
+        .expect("columns arrive");
+
+        // One complete batch with its values, then the typed storage error.
+        let batch = bounded("first batch", handle.next_batch())
+            .await
+            .expect("the complete batch precedes the error")
+            .expect("a batch, not the end");
+        let ages: Vec<i64> = batch
+            .rows()
+            .iter()
+            .map(|row| match row.as_slice() {
+                [grax_core::ResultCell::Value(Value::Int(age))] => *age,
+                other => panic!("unexpected row: {other:?}"),
+            })
+            .collect();
+        assert_eq!(ages, (0..FIRST_BATCH).collect::<Vec<_>>());
+        drop(batch);
+        let error = match bounded("terminal", handle.next_batch()).await {
+            Err(error) => error,
+            Ok(other) => panic!("expected the storage error, got {:?}", other.map(|_| ())),
+        };
+        match &error {
+            ServerReadError::Query(grax::Error::Exec(grax_query::ExecError::Traverse(source))) => {
+                let storage = std::error::Error::source(source)
+                    .and_then(|cause| cause.downcast_ref::<StorageError>());
+                assert!(
+                    matches!(storage, Some(StorageError::Codec(_))),
+                    "expected a storage decode error, got {source}"
+                );
+            }
+            other => panic!("expected the nested storage error, got {other}"),
+        }
+        assert_eq!(error.code(), ErrorCode::CodecError);
+
+        // The producer finished: completion follows its last release step, so every step is queued.
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("completion follows the producer registration drop");
+        assert_eq!(drain_release_steps(&steps_rx), streaming_release_order());
+
+        // With the handle still alive: the producer's resources are back, the handle's are not.
+        baseline.assert_while_handle_live(&db, &exec, &lifecycle);
+        drop(handle);
+        baseline.assert_restored(&db, &exec, &lifecycle);
+
+        // The same database and executor still serve a read.
+        recovers_with_a_label_scan(&exec).await;
+        completed_rx
+            .recv_timeout(WAIT)
+            .expect("the later read's producer completes");
+        baseline.assert_restored(&db, &exec, &lifecycle);
+    }
+
     // ---- snapshot opens AFTER the permit, never before (poll-to-Pending) ------------------------
 
     #[tokio::test]

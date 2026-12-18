@@ -64,6 +64,20 @@ pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)
     }
 }
 
+/// Writes one row whose key is nine `0xff` bytes into the `Nodes` family of an existing, closed
+/// store. Every valid node key is an eight-byte big-endian id, so this key sorts after all of them
+/// and fails width decoding. A missing store is refused, never created.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(crate) fn plant_malformed_node_key_for_test(store: &Path) -> Result<(), StorageError> {
+    let owner = RocksDatabaseOwner::from_native(definitions::open_native(store)?);
+    let handle = owner.family_handle(CfId::Nodes)?;
+    let txn = owner.native_txn();
+    txn.put_cf(&handle, [0xff_u8; 9], [0xab_u8; 8])
+        .map_err(|error| StorageError::Io(error.to_string()))?;
+    txn.commit()
+        .map_err(|error| StorageError::Io(error.to_string()))
+}
+
 /// Flushes the `Nodes` family of a closed store and flips a byte in each of its table files, so a
 /// later read of a damaged block is a real engine failure. The store must not be open elsewhere.
 #[cfg(test)]

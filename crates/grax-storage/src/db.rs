@@ -590,6 +590,16 @@ impl Database {
         )
     }
 
+    /// **Test seam**: plant one malformed row in the node table of the existing, closed store at
+    /// `path`, so a later scan of every node meets a typed decode failure after the valid rows. It
+    /// never creates a store and is not a native I/O failure. Gated like
+    /// [`Database::create_with_fault_plan_for_test`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn plant_malformed_node_key_for_test(path: impl AsRef<Path>) -> Result<(), StorageError> {
+        crate::kv::plant_malformed_node_key_for_test(path.as_ref())
+    }
+
     /// **Test seam** (crash & disk-full gates): assert the base-storage cross-table invariants that
     /// a torn/partial write or a drifted counter would violate. All hold by construction because
     /// the Mutation Coordinator writes every table in **one** durable commit (ADR-036), so this must

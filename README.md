@@ -4,9 +4,11 @@ Grax is a property-graph database written in Rust. It runs as a server that spea
 comes with an interactive REPL (`grax`, from `grax-cli`), and uses a Cypher-style query language.
 It is a server, not an embeddable database.
 
-The storage layer sits behind a backend-neutral boundary. The current storage engine remains the
-default. RocksDB is being evaluated as a possible alternative backend, and no decision has been made.
-Throwaway evaluation code lives under [`spikes/`](spikes/).
+The storage engine is RocksDB, behind a backend-neutral boundary, and a database is a directory. A
+commit returns only after it has been synced to disk ([`spec/durability.md`](spec/durability.md)).
+
+`main` is a pre-release line. Grax is not yet production-qualified, and there is no supported way to
+copy or back up a database.
 
 ## Key properties
 
@@ -19,7 +21,7 @@ Throwaway evaluation code lives under [`spikes/`](spikes/).
   ([`spec/query-language.md`](spec/query-language.md)).
 - **Interfaces:** HTTP and gRPC, sharing one wire contract
   ([`spec/wire-format.md`](spec/wire-format.md), [`crates/grax-server/proto/grax.proto`](crates/grax-server/proto/grax.proto)).
-- **REPL:** `grax` connects to a running server or opens a database file directly.
+- **REPL:** `grax` connects to a running server or opens a database directly.
 - **Safety:** every crate library sets `#![forbid(unsafe_code)]`.
 
 ## Workspace layout
@@ -48,8 +50,8 @@ Throwaway evaluation code lives under [`spikes/`](spikes/).
 ## Quick start
 
 Requirements: Rust 1.100.1 (pinned in [`rust-toolchain.toml`](rust-toolchain.toml); rustup installs it
-automatically) and `protoc` on `PATH` or in `PROTOC`, which the `grax-server` build script needs to
-generate gRPC code.
+automatically); `protoc` on `PATH` or in `PROTOC`, which the `grax-server` build script needs to
+generate gRPC code; and a C++ compiler and libclang, which building RocksDB needs.
 
 ```sh
 cargo build --workspace
@@ -64,8 +66,8 @@ Start the HTTP server in one terminal
 cargo run -p grax-server --example serve
 ```
 
-It takes two optional positional arguments after `--`: a database path (default `grax.db`, created if
-missing) and a bind address (default `127.0.0.1:8080`). The example serves HTTP only and binds loopback
+It takes two optional positional arguments after `--`: a database path (a directory; default
+`grax.db`, created if missing) and a bind address (default `127.0.0.1:8080`). The example serves HTTP only and binds loopback
 only; it rejects non-loopback addresses.
 
 In a second terminal, connect with the REPL
@@ -86,8 +88,8 @@ Type `:help` in the REPL for its meta-commands. Both modes support, for example,
 `:profile <query>`, `:schema`, `:indexes` and `:quit`. `:begin`, `:commit` and `:rollback` work only
 in a local session, started with `grax open <path>` or entered with `:open <path>`; a REPL connected to a server rejects them.
 
-`grax open <path>` opens an existing database file directly. It cannot open a database that a running
-server holds, so stop the server first.
+`grax open <path>` opens an existing database directory directly. It cannot open a database that a
+running server holds, so stop the server first.
 
 Without the REPL, [`scripts/grax-query.sh`](scripts/grax-query.sh) sends a query to the HTTP server
 (it needs `curl` and `python3`):
@@ -155,6 +157,7 @@ stages ([`xtask/src/main.rs`](xtask/src/main.rs)).
 
 ## Status and invariants
 
+- Pre-release and not yet production-qualified. There is no supported copy or backup of a database.
 - Rust 1.100.1 (minimum supported 1.95); every crate library sets `#![forbid(unsafe_code)]`.
 - Normal (non-dev) dependencies between shipping crates flow one way only, enforced by `cargo xtask feature-policy`. Dev-dependencies, such as between `grax` and `grax-testkit`, are outside that rule.
 - Topology is dispatched by enum, not `dyn Trait`. There is no general join operator in v1.

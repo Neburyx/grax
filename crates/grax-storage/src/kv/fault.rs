@@ -14,7 +14,7 @@ use std::sync::Mutex;
 const DEFAULT_COMMIT_FAILURE_PAYLOAD: &str =
     "injected commit-time write failure (neutral fault plan)";
 
-/// Test-only; re-exported at the crate root, doc-hidden there. Portable -- contains no redb type.
+/// Test-only; re-exported at the crate root, doc-hidden there. Portable -- contains no engine type.
 #[derive(Debug, Default, Clone)]
 pub struct FaultPlan {
     state: Arc<FaultState>,

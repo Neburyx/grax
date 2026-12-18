@@ -1,17 +1,16 @@
 //! Process-local path-ownership registry + advisory lock (durability.md §4).
 //!
 //! This is legitimately **process-global** (unlike the per-`Database` memory governor): the
-//! selected backend's own inode-based file lock already blocks a second OS-level open of the same
-//! file, cross-process *and* same-process (P0B Spike 0 confirmed this empirically). So this
-//! registry is **not** re-locking what the selected backend already locks — it adds three things
-//! the backend does not provide:
+//! engine's own lock file inside the database directory already refuses a second open of the same
+//! store, from this process or another. So this registry is **not** re-locking what the engine
+//! already locks — it adds three things the engine does not provide:
 //!
 //! 1. a clean [`crate::StorageError::DatabaseBusy`] instead of the backend's raw lock-acquisition
 //!    error;
 //! 2. same-process tracking, so an independent `Database::open`/`create` call in *this* process on
 //!    a path already owned by a live `Database` handle is rejected before even touching the
 //!    backend;
-//! 3. one authoritative path identity for the whole Grax `Database` lifetime. Phase R maintenance
+//! 3. one authoritative path identity for the whole Grax `Database` lifetime. Maintenance
 //!    keeps the selected owner and this lock together in the same live database core across success,
 //!    error, and unwind; it does not introduce an engine close/reopen gap.
 #![forbid(unsafe_code)]

@@ -275,22 +275,17 @@ const DICT_CACHE_BUDGET_BYTES: usize = 1 << 20; // 1 MiB
 
 /// Two-knob memory configuration (ADR-070), set at open alongside [`WriteLimits`].
 ///
-/// The selected adapter uses **buffered file I/O** (`std::fs::File`, no `O_DIRECT`; mmap removed in
-/// 0.14.0, ADR-055) — it does not bypass the OS page cache, so `store_cache` is a **second cache layered on
-/// top of the OS page cache** (double-caching). Consequently a large `store_cache` is *not* a
-/// performance win: it starves the OS page cache (the shared, reclaimable cache that actually
-/// holds the file) of RAM and double-stores pages. The performant, scalable posture is a modest
-/// `store_cache` and leaving the bulk of RAM to the OS page cache; the real perf/scale levers are
-/// physical-RAM provisioning (→ OS-cache hit rate), the concurrency budget, and the P7 topology
-/// cache — not this knob. Raise it only if profiling shows a store-cache miss (not an OS-cache miss)
-/// is the bottleneck.
+/// `store_cache` is reserved against `total_ceiling` as a fixed line item, but the RocksDB adapter
+/// does not apply it yet: the engine runs with its default block cache and write buffers, which the
+/// governor does not account for. Until then `store_cache` changes the budget and not the engine.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryConfig {
-    /// The per-`Database` engine-owned RSS budget (HF-5) — the primary knob, enforced by the
-    /// [`grax_core::MemoryGovernor`].
+    /// The per-`Database` memory budget (HF-5) — the primary knob. The [`grax_core::MemoryGovernor`]
+    /// enforces it over the reservations it accounts for; the engine's own memory is not among them
+    /// yet, so the resident-memory ceiling itself is not established.
     pub total_ceiling: usize,
-    /// The selected store's user-space block-cache size — a fixed line item in the budget.
-    /// Kept modest by design (see the struct-level caveat above).
+    /// The store's block-cache figure, a fixed line item in the budget (see the struct-level note
+    /// above: the engine does not receive it yet).
     pub store_cache: usize,
 }
 
@@ -538,7 +533,7 @@ impl Database {
     /// armed to fail via a backend-neutral [`FaultPlan`], with no caller-supplied backend type.
     /// Otherwise identical to [`Database::create`] (default limits/memory/`NoopEffectsSink`).
     /// Portable: the selected owner's fault-plan constructor hands the plan to that backend's
-    /// decorator (`kv::redb::fault` or `kv::rocks_impl::fault`). Gated by the non-default
+    /// decorator (`kv::rocks_impl::fault`). Gated by the non-default
     /// `fault-injection` feature (or `cfg(test)`): this is test-only surface, not part of the
     /// ordinary product build.
     #[cfg(any(test, feature = "fault-injection"))]
@@ -700,7 +695,7 @@ impl Database {
         Ok(())
     }
 
-    /// **Test seam** (space gate): reclaim free pages so the on-disk file reflects live data
+    /// **Test seam** (space gate): reclaim dead space so the on-disk files reflect live data
     /// (space amplification is measured **after compaction**, perf-contract §2). Runs `compact` to a
     /// fixed point (the selected backend may need several passes).
     #[doc(hidden)]
@@ -1936,10 +1931,7 @@ fn codec_error(error: CodecError) -> StorageError {
 /// Allocate the next `u32` dictionary id via the neutral write-session seam: read the current
 /// counter (defaulting to `0` when absent), check the `u32` bound (ADR-052), then write the
 /// incremented counter back through `blind_put`. Distinct from [`ddl_alloc_u32`] only in that this
-/// one is specific to the three interning functions below and returns no `WriteCost`. The raw
-/// `redb::Table`-parameterized `alloc_u32` this mirrors was removed in Phase R Slice 5 sub-slice 5e
-/// Story 1, once `apply_reclaim_failed_generation` (its last remaining caller) was converted onto
-/// [`ddl_alloc_u32`] instead.
+/// one is specific to the three interning functions below and returns no `WriteCost`.
 fn intern_alloc_id(
     session: &SelectedWriteSession<'_>,
     meta_key: &'static str,
@@ -1965,7 +1957,7 @@ fn intern_alloc_id(
 /// Neutral counterpart of raw `alloc_u32` (Phase R Slice 5 sub-slice 5c Story 1): same
 /// default-zero-on-absent read, same checked `u32::MAX` bound (ADR-052), same `CounterOverflow`
 /// key, same one-mutation/eight-byte `WriteCost` -- over the selected write session's `PointRead`
-/// plus `blind_put` instead of a raw `redb::Table`. Distinct from [`intern_alloc_id`] (which is
+/// plus `blind_put`. Distinct from [`intern_alloc_id`] (which is
 /// scoped to the three dictionary-interning functions and returns no `WriteCost`): this one serves
 /// the standalone `WriteTxn::next_index_id`/`next_index_job_id` methods (Story 1),
 /// `apply_create_index`'s own internal calls to the same two counters (Story 4),
@@ -1999,8 +1991,7 @@ fn ddl_alloc_u32(
 /// Neutral counterpart of raw `alloc_generation` (Phase R Slice 5 sub-slice 5c Story 2): same
 /// per-index default-zero-on-absent read, same checked `u32` increment, same `"next_generation"`
 /// `CounterOverflow` key, same one-mutation/eight-byte `WriteCost` -- over the selected write
-/// session's `PointRead` plus `blind_put` for `CfId::IndexNextGeneration` instead of a raw
-/// `redb::Table<u32, u32>`. Serves the standalone `WriteTxn::next_generation` method (Story 2) and,
+/// session's `PointRead` plus `blind_put` for `CfId::IndexNextGeneration`. Serves the standalone `WriteTxn::next_generation` method and,
 /// since Story 4, `apply_create_index`'s own internal per-index generation allocation too.
 fn ddl_alloc_generation(
     session: &SelectedWriteSession<'_>,
@@ -2027,7 +2018,7 @@ fn ddl_alloc_generation(
 
 /// Neutral counterparts of the raw `apply_set_index_definition`/`apply_set_index_catalog`/
 /// `apply_set_index_job` row setters (Phase R Slice 5 sub-slice 5c Story 3): identical key
-/// construction and value encoding, over `blind_put` instead of a raw `redb::Table`. Serve the
+/// construction and value encoding, over `blind_put`. Serve the
 /// three standalone `WriteTxn::set_index_definition`/`set_index_catalog`/`set_index_job` methods
 /// (Story 3), `apply_create_index`'s own internal row writes (Story 4), `apply_drop_index`'s own
 /// internal calls to `ddl_set_index_catalog`/`ddl_set_index_job` (Story 6 -- `DROP` never writes a
@@ -2053,9 +2044,8 @@ fn ddl_set_index_definition(
     Ok(cost)
 }
 
-/// Neutral counterpart of raw `apply_remove_index_definition` (Phase R Slice 5 sub-slice 5c
-/// Story 6): identical key construction, over the new `WriteSession::blind_delete` instead of a
-/// raw `redb::Table`. Serves `apply_drop_index`'s own definition withdrawal and
+/// Neutral counterpart of raw `apply_remove_index_definition`: identical key construction, over
+/// `WriteSession::blind_delete`. Serves `apply_drop_index`'s own definition withdrawal and
 /// `apply_reclaim_failed_generation`'s own still-mapped-only withdrawal (Phase R Slice 5 sub-slice
 /// 5e Story 1).
 fn ddl_remove_index_definition(
@@ -2071,7 +2061,7 @@ fn ddl_remove_index_definition(
 }
 
 /// Neutral counterpart of raw `remove_index_job` (Phase R Slice 5 sub-slice 5e Story 2): identical
-/// key construction, over `WriteSession::blind_delete` instead of a raw `redb::Table`. Serves
+/// key construction, over `WriteSession::blind_delete`. Serves
 /// `prune_index_job_history_inner`'s own terminal-history removal only. Unlike the DDL row
 /// setters/removers above, terminal-history pruning was never charged against `WriteCost` (see
 /// [`Database::prune_index_job_history`]'s own doc comment); this neutral counterpart preserves
@@ -2138,9 +2128,8 @@ fn ddl_read_registered_job(
 
 /// Intern `name` in the dictionary identified by `(fwd, rev, meta_key)`: return the existing id if
 /// present, else allocate one and write both directions. Parameterized by `CfId` (a runtime value)
-/// rather than duplicated per-kind like the raw table-generic predecessor, because `CfId` -- unlike
-/// a `redb::TableDefinition` const -- is exactly the kind of value the neutral seam is designed to
-/// thread through at runtime.
+/// rather than duplicated per kind, because `CfId` is exactly the kind of value the neutral seam is
+/// designed to thread through at runtime.
 fn intern_neutral(
     session: &SelectedWriteSession<'_>,
     fwd: CfId,
@@ -2799,10 +2788,7 @@ pub struct WriteTxn<'db> {
 
 impl<'db> WriteTxn<'db> {
     /// The transaction's own selected write session (Phase R Slice 5 sub-slice 5d Story 7): the
-    /// neutral session itself, not a raw transaction accessor -- 5f Story 2 removed the former raw
-    /// `w()`/`legacy_redb()` escape hatch this method's own doc comment used to compare itself
-    /// against; every one of `w()`'s own callers is now converted to this method (or a further
-    /// neutral operation over it) instead.
+    /// neutral session itself, not a raw transaction accessor.
     fn session(&self) -> &SelectedWriteSession<'_> {
         self.session.as_ref().expect("write txn already finished")
     }
@@ -4895,8 +4881,7 @@ pub enum SegmentOutcome {
 /// transaction — so the batch must not exist yet when either read runs. This ordering also avoids
 /// opening roughly a dozen tables for a job either cheap check is about to reject as a no-op
 /// anyway. Neutral over
-/// the selected write session (Phase R Slice 5 sub-slice 5d Story 7): no raw `redb::WriteTransaction`
-/// remains anywhere in this function.
+/// the selected write session.
 fn run_index_job_segment_txn(
     session: &SelectedWriteSession<'_>,
     job_id: u32,

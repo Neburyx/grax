@@ -25,10 +25,10 @@
 //! Reproduce with `imdb-incremental --base <loaded.db> --arms 1,10,100,1000 --edges-per-arm 20000`;
 //! the report is printed to stdout and, with `--out`, written to that path once every arm has run.
 //!
-//! The two axes are expected to interact rather than act independently: redb's in-place fast path
-//! fires only for a page **already dirtied in the current transaction**, so a 1-edge transaction
-//! can never reuse a dirty page no matter how tight the working set. Locality should therefore pay
-//! only in combination with batching. Measuring the cross product is what tests that.
+//! The two axes were expected to interact on redb, whose in-place fast path fired only for a page
+//! **already dirtied in the current transaction**, so a 1-edge transaction could never reuse a dirty
+//! page no matter how tight the working set. Measuring the cross product is what tests whether
+//! locality pays only in combination with batching.
 #![forbid(unsafe_code)]
 
 use grax::PropMap;
@@ -49,11 +49,10 @@ fn main() {
     let mut ceiling_mib = 11 * 1024usize;
     let mut cache_mib = 4 * 1024usize;
     let mut device = "nvme1n1".to_string();
-    // Durable bytes one edge adds, measured on the bulk ingest run
-    // (`imdb_load_ingest_2m_redb420.json`: 3.50 GiB db growth / 7,154,861 edges). Used as the
-    // amplification denominator because at incremental volumes the FILE barely grows -- redb reuses
-    // freed pages -- so file growth is ~0 and useless as a denominator. Dividing by this reference
-    // reproduces the known 17.7x for the bulk arm, which is what validates the metric.
+    // Durable bytes one edge adds, a fixed reference measured on a redb bulk ingest run
+    // (`imdb_load_ingest_2m_redb420.json`: 3.50 GiB db growth / 7,154,861 edges). A fixed reference,
+    // not the run's own growth, is the amplification denominator: at incremental volumes the growth
+    // was too small to divide by. Pass `--durable-bytes-per-edge` for another engine's figure.
     let mut durable_bytes_per_edge = 525.0f64;
     let mut out: Option<String> = None;
     let mut it = std::env::args().skip(1);

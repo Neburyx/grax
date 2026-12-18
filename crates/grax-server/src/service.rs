@@ -3954,9 +3954,9 @@ mod phase5_tests {
     /// the storage-private `trigger_worker_panic_for_test` cannot be called from this crate — becomes
     /// the exact `ShutdownResult::Failed` slot-5 terminal failure through the PRODUCTION default
     /// coordinator (`ExecutionService::start`), not a synthetic slot-5 closure. This is the flagged
-    /// novel panic-injection point (mid-`redb`-commit, not top-of-worker-tick-loop like the existing
+    /// novel panic-injection point (mid-commit, not top-of-worker-tick-loop like the existing
     /// `grax-storage` scheduler panic test): no grax-owned mutex is held across the commit call and
-    /// redb tolerates a panic during an open write transaction, so `join()` still returns cleanly with
+    /// the panic fires before the engine is asked to commit, so `join()` still returns cleanly with
     /// the typed error rather than deadlocking or leaving the backend uncleanable.
     #[tokio::test(flavor = "current_thread")]
     async fn stop_scheduler_reports_real_worker_panic() {
@@ -4070,22 +4070,11 @@ mod phase5_tests {
             assert_eq!(barrier.outcome, ShutdownStepOutcome::Completed);
         }
 
-        // Teardown-only note (S3o review finding, verified empirically): every assertion above
-        // has ALREADY passed by this point — the adapter's `begin_shutdown`+`join` proxying, the exact
-        // `ShutdownResult::Failed` value, and the complete nine-barrier trace are the test's real
-        // proof. What follows is `redb` 4.1.0's OWN poison-on-panic behavior, orthogonal to that proof:
-        // our backend deliberately panics INSIDE `StorageBackend::write` while `redb` holds its
-        // internal shared page-cache lock (`cached_file::LRUWriteCache`) for the maintenance commit, so
-        // that lock is left poisoned (std `Mutex` semantics) for the rest of the process. `redb::
-        // Database::drop` itself unconditionally runs its own internal close-time housekeeping
-        // (`ensure_allocator_state_table_and_trim`, a fresh internal read/write transaction) and
-        // `.lock().unwrap()`s that SAME now-poisoned mutex, so simply dropping this test's `db`/
-        // `service` after a real mid-commit panic — a scenario that graceful backend release must
-        // handle separately — panics again here, in `redb`'s own code, on close. That is a
-        // real, useful discovery for whichever change eventually implements graceful backend release
-        // after a scheduler panic, but it is not an S3o slot-5 adapter defect, so it is caught and
-        // discarded here rather than failing an otherwise-fully-passing test on unrelated close-time
-        // housekeeping.
+        // Teardown only: every assertion above has ALREADY passed by this point — the adapter's
+        // `begin_shutdown`+`join` proxying, the exact `ShutdownResult::Failed` value, and the complete
+        // nine-barrier trace are the test's real proof. Releasing the database after a mid-commit
+        // panic is not part of that claim, so a panic while dropping is caught and discarded here
+        // rather than failing an otherwise-fully-passing test.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(service);
             drop(db);

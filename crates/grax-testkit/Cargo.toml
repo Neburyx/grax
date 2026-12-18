@@ -10,7 +10,6 @@ description = "Grax dev-only testkit: oracle model, generators, fakes, P0A vecto
 grax-core.workspace = true
 grax-topology = { path = "../grax-topology", default-features = false }
 grax-storage = { path = "../grax-storage", default-features = false }
-grax-index = { path = "../grax-index", default-features = false }
 # Stage S3a, sub-slice S3a-g, Story 6: downstream Rust discovery of the generated fixture corpus
 # (`src/fixtures.rs`). A normal, one-way leaf-to-leaf edge (both `grax-testkit` and `grax-wire` sit
 # over `grax-core` only) -- introduces no cycle.

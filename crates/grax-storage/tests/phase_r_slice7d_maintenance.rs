@@ -37,8 +37,8 @@ fn maintenance_outcome_and_compatibility_signature_are_exact() {
     let _ = maintain;
 }
 
-/// The figures of a database that maintenance has not touched: redb has no live-data or file-count
-/// figure, RocksDB has both and no table file yet. Neither reports WAL bytes.
+/// The figures of a database that maintenance has not touched: live data and file count are zero,
+/// there being no table file yet, and no WAL figure is reported.
 fn assert_measurements_before_maintenance(measurements: &LifecycleMeasurements) {
     let live_and_files = MeasurementAvailability::Available(0);
     assert_eq!(measurements.backend_live_bytes, live_and_files);

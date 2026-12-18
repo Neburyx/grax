@@ -1,10 +1,10 @@
-# Grax `ResultCell` semantics (P0A)
+# Grax `ResultCell` semantics
 
 Specifies the **recursive** result type and the comparison/grouping/ordering rules for graph
 entities, the cross-category total order over *all* result variants, cross-lineage comparison, and
-recursive normalization between stored and runtime containers. Implemented/tested in P0C's
-`grax-core`; consumed by P2 (`EvalCell`), P4 (`RETURN`/`ORDER BY`/`DISTINCT`/`collect`), and P5 (wire
-identity). Builds on `value-semantics.md` (regimes, tag order) and ADR-022/034/043/045.
+recursive normalization between stored and runtime containers. Implemented and tested in
+`grax-core`; consumed by `EvalCell`, by `RETURN`/`ORDER BY`/`DISTINCT`/`collect`, and by wire
+identity. Builds on `value-semantics.md` (regimes, tag order) and ADR-022/034/043/045.
 
 Companion vectors: `../testkit/vectors/entity.json`.
 
@@ -65,9 +65,10 @@ An entity is **never** equal to a scalar/list/map (different category ⇒ `false
 
 ## 2. Cross-lineage comparison (ADR-043/045)
 
-The UUID is **lineage**, not physical instance/opening. A **copied** database file preserves its
-UUID, so two copies share one lineage and corresponding entity ids compare **equal**; a persisted
-UUID deliberately cannot distinguish two *diverged* copies of one original. Entities from **distinct**
+The UUID is **lineage**, not physical instance/opening. A copy of a database would preserve its
+UUID, so two copies would share one lineage and corresponding entity ids compare **equal**; a persisted
+UUID deliberately cannot distinguish two *diverged* copies of one original. (Copying a database is
+refused today, and no copy or backup is supported.) Entities from **distinct**
 lineages (distinct UUIDs) are never equal under predicate/grouping identity, even if their numeric
 ids coincide (e.g. after a wipe/reinit) — but they remain deterministically **ordered** (§3), UUID
 leading.

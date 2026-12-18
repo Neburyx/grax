@@ -313,4 +313,36 @@ mod tests {
         ];
         assert!(proven(&with_error, "crates/k/src/t.rs"));
     }
+
+    const ADAPTER: &str = "crates/k/src/adapter.rs";
+
+    /// Whether `adapter.rs` is proven test-only under the crate root `root`.
+    fn adapter_proven(root: &str) -> bool {
+        proven(&[(LIB, root), (ADAPTER, "fn helper() {}")], ADAPTER)
+    }
+
+    #[test]
+    fn a_differently_cased_declaration_or_competitor_proves_nothing() {
+        for root in [
+            "#[cfg(test)] mod Adapter;",
+            "#[cfg(test)] mod adapter;\nmod Adapter { mod lease; }",
+            "#[cfg(test)] mod adapter;\nmod ADAPTER;",
+        ] {
+            assert!(!adapter_proven(root), "{root}");
+        }
+        // A name that differs by more than case is another module.
+        assert!(adapter_proven("#[cfg(test)] mod adapter;\nmod Adaptor {}"));
+    }
+
+    #[test]
+    fn an_inline_module_of_the_same_name_proves_nothing() {
+        for root in [
+            "#[cfg(test)] mod adapter { }",
+            "mod adapter { pub fn f() {} }\n#[cfg(test)] mod adapter;",
+            "#[cfg(test)] mod adapter;\n#[cfg(not(test))] mod adapter { }",
+        ] {
+            assert!(!adapter_proven(root), "{root}");
+        }
+        assert!(adapter_proven("#[cfg(test)] mod adapter;\nmod other { }"));
+    }
 }

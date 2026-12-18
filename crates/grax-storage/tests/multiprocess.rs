@@ -1,7 +1,7 @@
 //! Multiprocess ownership gate (phase-1, durability.md §4). A **genuine second process** holding the
 //! database makes our `open` report [`StorageError::DatabaseBusy`] — the same error a same-process
-//! second open gets from the advisory `PathLock` (the selected redb implementation's own
-//! cross-process inode lock is mapped to the uniform busy contract). The symlink-alias case is
+//! second open gets from the advisory `PathLock` (the engine's own cross-process lock on the store
+//! is mapped to the uniform busy contract). The symlink-alias case is
 //! checked cross-process too (canonicalization resolves the alias to the same inode).
 #![cfg(unix)]
 

@@ -26,8 +26,8 @@
 //! **Timing genuinely covers the full commit through fsync completion (this story's own acceptance
 //! requirement — "sample through commit completion so no cancellation/timeout can truncate the fsync
 //! interval"):** each sample's `Instant` starts immediately before `begin_write()` and stops immediately
-//! after `commit()` RETURNS — `commit()` is synchronous and does not return until the underlying redb
-//! transaction's own `Durability::Immediate` fsync has completed, and this harness's own direct,
+//! after `commit()` RETURNS — `commit()` is synchronous and does not return until the engine has synced
+//! the commit (`Immediate` durability), and this harness's own direct,
 //! single-threaded dispatch against `grax_storage::Database` has no cancellation token, deadline, or
 //! timeout mechanism anywhere in the call path that could interrupt or truncate that interval (unlike the
 //! SERVER's own bounded writer-lane dispatch, `crates/grax-server/src/writer.rs`, deliberately out of

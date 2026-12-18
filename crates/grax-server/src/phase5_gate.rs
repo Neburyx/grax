@@ -8416,12 +8416,8 @@ async fn write_coalescing_a_storage_poison_with_zero_mutation_delta_is_not_miscl
 /// no "impossible" `CommitEntered`-but-never-taken state to model. A hook that panicked inside
 /// `on_commit_entry` would fire before the take and would not show this.
 ///
-/// Each backend fires the point in its own place:
-///
-/// - redb: in `RedbFaultBackend::sync_data`, the fsync that `WriteTransaction::commit` issues under
-///   `Durability::Immediate`.
-/// - RocksDB: in `RocksDatabaseOwner::before_commit`, after all of the transaction's writes and
-///   immediately before the engine commit is called.
+/// The point fires in `RocksDatabaseOwner::before_commit`, after all of the transaction's writes and
+/// immediately before the engine commit is called.
 #[tokio::test]
 async fn write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_survivor() {
     let path = tmp_path("coalesce-panic-post-entry");
@@ -8514,9 +8510,8 @@ async fn write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_su
 
     // The sole writer thread is still alive and answers the next submission. What it answers is the
     // engine's, because a storage fault at the durable commit, unlike a panic during query execution
-    // (`write_coalescing_a_panicking_member_aborts_every_sibling_and_nothing_commits`), can leave the
-    // backend unusable: redb refuses further commits until the database is reopened and repaired,
-    // RocksDB takes the next one.
+    // (`write_coalescing_a_panicking_member_aborts_every_sibling_and_nothing_commits`), can leave an
+    // engine unusable. This one takes the next submission.
     let post_fault = lane
         .execute_write(
             "CREATE (:AfterFault)".into(),

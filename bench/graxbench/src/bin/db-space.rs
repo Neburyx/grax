@@ -1,14 +1,10 @@
 //! Report a loaded database's **structural** footprint, not its file size.
 //!
-//! `imdb-load`'s `db_bytes` is `fs::metadata().len()`, which redb grows in coarse region tiers —
-//! two loads whose real footprints differ by a few hundred MiB can report byte-identical 2.00 GiB
-//! or 4.00 GiB file sizes, and a load that crosses a tier boundary appears to double. That makes
-//! file size useless for attributing space to a specific table.
+//! A size on disk says nothing about which family holds the space.
 //!
-//! This sums redb's own unadjusted per-table `stored_bytes + metadata_bytes` over the eleven
-//! record, adjacency, index, and counter families Grax measures (so free/fragmented pages, region
-//! slack, and the dictionary/catalog/job families are all excluded) alongside the logical
-//! per-component breakdown, so a layout change's space effect can be measured directly.
+//! This sums the engine's own per-family stored bytes over the eleven record, adjacency, index, and
+//! counter families Grax measures (the dictionary, catalog and job families are excluded) alongside
+//! the logical per-component breakdown, so a layout change's space effect can be measured directly.
 #![forbid(unsafe_code)]
 
 use grax_storage::{copy_database, destroy_database, MeasurementAvailability};

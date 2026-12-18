@@ -17,8 +17,8 @@ mod phase5_ddl {
     //! the first name, after both names, and after the registration writes respectively; and a
     //! backend-neutral `FaultPlan` (Phase R Slice 6 sub-slice 6a) with an armable one-shot commit
     //! failure fails the durable commit after every logical mutation was accepted, via the doc-hidden
-    //! `Database::create_with_fault_plan_for_test` constructor and its canonical `kv::redb`
-    //! implementation. Absent from ordinary product builds -- gated behind the non-default
+    //! `Database::create_with_fault_plan_for_test` constructor and the engine's fault
+    //! decorator. Absent from ordinary product builds -- gated behind the non-default
     //! `fault-injection` feature (or a crate's own unit tests).
     //!
     //! **04c (post-commit cache/wake ordering):** the one successful order is `durable commit → dictionary
@@ -235,9 +235,8 @@ mod phase5_ddl {
 
     // ---- Slice 04b: failure atomicity -----------------------------------------------------------
 
-    /// The in-memory handle invariants that hold after *any* failed attempt — including a backend I/O
-    /// failure, which redb intentionally poisons the whole handle after ("Previous I/O error occurred.
-    /// Please close and re-open the database"), so these must not touch redb. Proves no scheduler wake
+    /// The in-memory handle invariants that hold after *any* failed attempt, a backend I/O failure
+    /// included; none of them reads the store. Proves no scheduler wake
     /// fired, the failed write txn was unregistered, and no queued-waiter permit/reservation leaked on
     /// the shared lane. `post_commit_wake_count` (atomic), `write_txn_active` (registry), and the two
     /// waiter accessors (gate/governor) are all pure in-process reads.
@@ -264,10 +263,10 @@ mod phase5_ddl {
     }
 
     /// The full still-open-handle invariants for a charge-refusal scenario, whose `WriteTxn` aborted
-    /// cleanly (no redb I/O error, so the handle is *not* poisoned and stays fully usable): neither name
+    /// cleanly (no backend I/O error, so the handle stays fully usable): neither name
     /// resolves (the transaction-local overlay was never published), `commit_seq` is unmoved, the
     /// in-memory state is clean, and the write lane is immediately reusable. Not used for the backend
-    /// scenario, where redb refuses these redb-backed reads/writes on the poisoned handle.
+    /// scenario, which makes its own assertions.
     fn assert_failed_attempt_left_handle_clean(db: &Database, before_seq: u64, before_wakes: u64) {
         {
             let cat = db.catalog().unwrap();
@@ -512,8 +511,8 @@ mod phase5_ddl {
         // controlled write on the same handle must not be left waiting: had the permit leaked, the
         // bounded wait would surface `DeadlineExceeded`, so the deadline both proves the point and
         // guarantees the test cannot hang. (`write_waiter_count()` alone can't prove this — it counts
-        // only queued writers, not a still-held active permit.) What the write then meets is the
-        // engine's: redb poisons the handle and refuses it, RocksDB does not.
+        // only queued writers, not a still-held active permit.) The failed commit leaves the handle
+        // usable, so the write also succeeds.
         let durable_seq = {
             let token = CancellationToken::new();
             let deadline = Deadline::after(Duration::from_secs(5));
@@ -1301,7 +1300,7 @@ mod phase5_ddl {
             "a zero mutation cap refuses the drop with WriteTooLarge, got {err:?}"
         );
 
-        // The txn aborted cleanly (no redb poison): assert intact on this handle, then durably on reopen.
+        // The txn aborted cleanly: assert intact on this handle, then durably on reopen.
         assert_drop_rolled_back(db, label, prop, create_job, index_id, generation);
         assert_eq!(
             db.commit_seq().unwrap(),
@@ -1336,8 +1335,8 @@ mod phase5_ddl {
 
     /// The durable-commit boundary drop scenario: every logical drop mutation is accepted (ordinary
     /// limits), but the armed `FaultPlan` fails the durable commit, so `drop_index_registered` returns
-    /// an I/O error and every transition rolls back. Proven durably across a normal-backend reopen
-    /// (redb's poisoned handle cannot be read directly), plus a successful retry.
+    /// an I/O error and every transition rolls back. Proven durably across a normal-backend reopen,
+    /// plus a successful retry.
     fn run_drop_commit_backend_failure_scenario() {
         let authority = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve("drop-rollback-commitfail").unwrap(),

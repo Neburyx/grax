@@ -56,7 +56,7 @@ pub(crate) struct BackendMeasurements {
 /// surface it belongs to (Phase R Slice 6) is test-only, gated behind `cfg(test)`/`fault-injection`.
 /// `begin_read`/`begin_write` name only already-neutral types
 /// (`SelectedSnapshot<()>`/`SelectedWriteSession<'_>`), matching every other contract in this file's
-/// convention of never naming a raw `redb::` symbol directly in a trait signature.
+/// convention of never naming a raw engine symbol directly in a trait signature.
 pub(crate) trait DatabaseOwner: Sized {
     fn create(target: &DatabaseTarget, cache_size: usize) -> Result<Self, StorageError>;
     fn open(target: &DatabaseTarget, cache_size: usize) -> Result<Self, StorageError>;

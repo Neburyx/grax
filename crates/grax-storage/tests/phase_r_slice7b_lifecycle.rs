@@ -316,7 +316,7 @@ fn selected_destroy_refuses_a_directory_and_preserves_its_contents_and_sibling()
 
 #[cfg(unix)]
 #[test]
-fn selected_destroy_refuses_symlink_and_hardlink_spellings_without_unlinking_them() {
+fn selected_destroy_refuses_a_symlink_spelling_without_unlinking_it() {
     use std::os::unix::fs::symlink;
 
     let target = temp_path("linked-target");

@@ -5,12 +5,10 @@
 //! undercount the P0B spike showed).
 //!
 //! **Finding (decomposition of file/logical):** `= framing(stored/logical) × slack(file/stored)`.
-//! On this host framing ≈ **1.06×** (redb stores the full B+E footprint with ~6% B-tree framing
-//! overhead — the layout is space-efficient, ≤3× with wide margin), while slack ≈ **3.96×** is redb
-//! free-page/region space that `compact()` does **not** return to the OS (the file stays near its
-//! build-time high-water mark — a known embedded-store trait, an *ops/reclaim* concern, not a B+E
-//! inefficiency; mitigation = compact-to-a-fresh-file). So the **layout gate** asserts on
-//! framing (≤3×); the file-size figure is reported and guarded only by a loose regression tripwire.
+//! History, measured on redb, which this engine replaced: framing ≈ **1.06×** and slack ≈ **3.96×**,
+//! the slack being free space its compaction did not return to the OS. Those figures do not describe
+//! the current engine. The **layout gate** asserts on framing (≤3×); the file-size figure is reported
+//! and guarded only by a loose regression tripwire.
 #![cfg(unix)]
 
 use grax_core::{LabelId, PropKeyId};
@@ -62,11 +60,11 @@ fn print_report(tag: &str, r: &SpaceReport, stored: u64, file_len: u64) -> (f64,
 }
 
 /// The layout space-amplification gate: the backend's stored footprint vs the schema's logical
-/// size. This is the metric that measures whether **B+E** blows up the data (it doesn't — ~1.06×).
+/// size. This is the metric that measures whether **B+E** blows up the data.
 /// The ≤3× perf-contract §2 figure applies here (comfortably met).
 const FRAMING_GATE: f64 = 3.0;
-/// Loose regression tripwire on the raw on-disk file (dominated by non-shrinking redb free-page
-/// slack, not layout). Not a contract floor — just catches a gross regression.
+/// Loose regression tripwire on the raw on-disk size (the engine's files, not the layout). Not a
+/// contract floor — just catches a gross regression.
 const FILE_TRIPWIRE: f64 = 6.0;
 
 #[test]

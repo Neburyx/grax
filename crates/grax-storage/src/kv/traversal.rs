@@ -97,8 +97,7 @@ pub(crate) trait SnapshotTraversal {
 
     /// The total persisted entry count for `family`, independent of any traversal bound (Phase R
     /// Slice 5 sub-slice 5a Story 4) -- the neutral preflight a charged enumeration reserves its
-    /// complete backing capacity against before allocating, mirroring the redb-specific
-    /// `ReadableTable::len()` call it replaces.
+    /// complete backing capacity against before allocating.
     fn entry_count(&self, family: CfId) -> Result<u64, StorageError>;
 }
 
@@ -111,8 +110,6 @@ pub(crate) trait SnapshotTraversal {
 pub(crate) trait SnapshotDiagnostics {
     /// Bytes the selected backend reports as actually stored for `family`, by its own definition.
     ///
-    /// The scope of the figure differs by backend. redb reports the family's table statistics
-    /// (stored bytes plus metadata bytes) as of this snapshot, so the figure is snapshot-scoped.
     /// RocksDB reports the family's table-file bytes plus its memtable bytes, read from the live
     /// store, so the figure is not snapshot-scoped: it also reflects writes committed after the
     /// snapshot was taken, and changes when the engine flushes or compacts. Compare a figure only

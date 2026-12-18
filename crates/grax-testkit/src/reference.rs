@@ -2,11 +2,10 @@
 //! selected engine with them.
 //!
 //! A row is one named test and one fixture under `testkit/reference/`, which rows may share. A row
-//! test compares what the selected engine produces with that fixture. With
-//! `GRAX_RECORD_REFERENCE=1` and `GRAX_REFERENCE_COMMIT=$(git rev-parse HEAD)` it writes the
-//! fixture and then fails.
+//! test compares what the selected engine produces with that fixture. The fixtures are a fixed
+//! record: redb is no longer in the tree, and nothing here writes them.
 //!
-//! A condition that redb cannot raise through the public surface has a row too, with no test: its
+//! A condition that redb could not raise through the public surface has a row too, with no test: its
 //! fixture states why there is no reference.
 
 use std::collections::BTreeSet;
@@ -23,9 +22,6 @@ pub mod state;
 /// Pinned directory of the committed reference outputs (repo-root `testkit/reference/`).
 pub const REFERENCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testkit/reference");
 
-const LOCKFILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
-const RECORD_VAR: &str = "GRAX_RECORD_REFERENCE";
-const COMMIT_VAR: &str = "GRAX_REFERENCE_COMMIT";
 /// Starts the line that heads one outcome's section in a two-outcome fixture.
 const OUTCOME: &str = "outcome ";
 
@@ -356,10 +352,6 @@ pub enum Refusal {
         expected: Vec<u8>,
         actual: Vec<u8>,
     },
-    NotRedb(EngineIdentity),
-    Write(String),
-    /// The file was written. A recording run never passes.
-    Recorded(PathBuf),
 }
 
 impl fmt::Display for Refusal {
@@ -390,13 +382,6 @@ impl fmt::Display for Refusal {
             } => write!(
                 f,
                 "differs from {}\n  expected: {expected:02x?}\n  actual:   {actual:02x?}",
-                path.display()
-            ),
-            Self::NotRedb(engine) => write!(f, "only redb records references, not {engine:?}"),
-            Self::Write(why) => write!(f, "could not write the reference file: {why}"),
-            Self::Recorded(path) => write!(
-                f,
-                "recorded {}; unset {RECORD_VAR} to compare",
                 path.display()
             ),
         }
@@ -465,37 +450,6 @@ impl Fixture {
             digest,
             lines,
         })
-    }
-
-    /// Written by hand so the field order, and so the file's bytes, do not depend on how
-    /// `serde_json` was built.
-    fn to_text(&self) -> String {
-        let p = &self.provenance;
-        let provenance: Vec<String> = [
-            ("target", &p.target),
-            ("family", &p.family),
-            ("row", &p.row),
-            ("redb", &p.redb),
-            ("grax_commit", &p.grax_commit),
-            ("seed", &p.seed),
-        ]
-        .iter()
-        .map(|(name, value)| format!("    \"{name}\": {}", quote(value)))
-        .collect();
-        let lines: Vec<String> = self
-            .lines
-            .iter()
-            .map(|l| format!("    {}", quote(l)))
-            .collect();
-        let redb_outcome = self.redb_outcome.as_ref().map_or_else(String::new, |name| {
-            format!("  \"redb_outcome\": {},\n", quote(name))
-        });
-        format!(
-            "{{\n  \"provenance\": {{\n{}\n  }},\n{redb_outcome}  \"digest\": {},\n  \"lines\": [\n{}\n  ]\n}}\n",
-            provenance.join(",\n"),
-            quote(&self.digest),
-            lines.join(",\n")
-        )
     }
 
     /// Make the digest match the lines again, so that an altered fixture fails on its values.
@@ -651,15 +605,6 @@ fn verify_run(
     }
 }
 
-enum Mode {
-    Compare,
-    Record {
-        engine: EngineIdentity,
-        commit: String,
-        redb: String,
-    },
-}
-
 fn run_row(
     dir: &Path,
     row: &Row,
@@ -667,7 +612,6 @@ fn run_row(
     produced: &[String],
     bytes: Option<&[u8]>,
     taken: Option<&Taken>,
-    mode: Mode,
 ) -> Result<(), Refusal> {
     assert_eq!(
         row.binary,
@@ -676,46 +620,11 @@ fn run_row(
         row.family,
         row.row
     );
-    let binary = row.binary_path(dir).zip(bytes);
-    let (engine, commit, redb) = match mode {
-        Mode::Compare => {
-            verify_run(&Fixture::read(dir, row)?, row, seed, produced, taken)?;
-            return binary.map_or(Ok(()), |(path, bytes)| verify_binary(path, bytes));
-        }
-        Mode::Record {
-            engine,
-            commit,
-            redb,
-        } => (engine, commit, redb),
-    };
-    if engine != EngineIdentity::Redb {
-        return Err(Refusal::NotRedb(engine));
+    verify_run(&Fixture::read(dir, row)?, row, seed, produced, taken)?;
+    match row.binary_path(dir).zip(bytes) {
+        Some((path, bytes)) => verify_binary(path, bytes),
+        None => Ok(()),
     }
-    let fixture = Fixture {
-        provenance: Provenance {
-            target: row.target.to_owned(),
-            family: row.family.to_owned(),
-            row: row.fixture.to_owned(),
-            redb,
-            grax_commit: commit,
-            seed: seed.map_or_else(|| "none".to_owned(), |s| s.to_string()),
-        },
-        redb_outcome: taken.map(|taken| taken.name.to_owned()),
-        digest: digest(produced),
-        lines: produced.to_vec(),
-    };
-    // Nothing is written that compare mode would refuse.
-    verify_run(&fixture, row, seed, produced, taken)?;
-    let path = row.path(dir);
-    let write = || {
-        std::fs::create_dir_all(path.parent().expect("a row path has a parent"))?;
-        if let Some((path, bytes)) = &binary {
-            std::fs::write(path, bytes)?;
-        }
-        std::fs::write(&path, fixture.to_text())
-    };
-    write().map_err(|error: std::io::Error| Refusal::Write(error.to_string()))?;
-    Err(Refusal::Recorded(path))
 }
 
 fn read_binary(path: &Path) -> Result<Vec<u8>, Refusal> {
@@ -755,40 +664,6 @@ pub fn reference_bytes(family: &str, name: &str) -> Vec<u8> {
         .unwrap_or_else(|why| panic!("reference {family}/{name}: {why}"))
 }
 
-fn redb_version(lockfile: &str) -> Option<String> {
-    let mut versions = lockfile
-        .split("[[package]]")
-        .filter(|package| package.lines().any(|l| l == "name = \"redb\""))
-        .filter_map(|package| {
-            package
-                .lines()
-                .find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"'))
-        });
-    let version = versions.next()?;
-    versions.next().is_none().then(|| version.to_owned())
-}
-
-fn mode_from_environment() -> Mode {
-    if std::env::var(RECORD_VAR).as_deref() != Ok("1") {
-        return Mode::Compare;
-    }
-    let commit = std::env::var(COMMIT_VAR)
-        .unwrap_or_else(|_| panic!("{RECORD_VAR}=1 also needs {COMMIT_VAR}"));
-    let engine = selected_engine();
-    // The lock file is read for redb only; `run_row` refuses every other engine.
-    let redb = if engine == EngineIdentity::Redb {
-        let lockfile = std::fs::read_to_string(LOCKFILE).expect("read Cargo.lock");
-        redb_version(&lockfile).expect("exactly one redb package in Cargo.lock")
-    } else {
-        String::new()
-    };
-    Mode::Record {
-        engine,
-        commit,
-        redb,
-    }
-}
-
 fn check(
     family: &str,
     name: &str,
@@ -810,13 +685,12 @@ fn check(
         "{family}/{name}: wrong test"
     );
     let dir = Path::new(REFERENCE_DIR);
-    let mode = mode_from_environment();
-    if let Err(refusal) = run_row(dir, row, seed, produced, bytes, taken, mode) {
+    if let Err(refusal) = run_row(dir, row, seed, produced, bytes, taken) {
         panic!("reference {family}/{name}: {refusal}");
     }
 }
 
-/// The body of a row test: compare `produced` with the row's reference, or record it. It panics on
+/// The body of a row test: compare `produced` with the row's reference. It panics on
 /// an unregistered row, on a caller that is not the registered test, and on any [`Refusal`].
 pub fn check_row(family: &str, name: &str, target: &str, seed: Option<u64>, produced: &[String]) {
     check(family, name, target, seed, produced, None, None);
@@ -832,33 +706,17 @@ pub fn check_bytes(family: &str, name: &str, target: &str, produced: &[u8]) {
 pub struct Outcomes {
     /// The lines that hold whichever state is left.
     pub common: Vec<String>,
-    /// Each legal outcome's name and lines. Only a recording run reads them.
-    pub states: [(&'static str, Vec<String>); 2],
     /// The outcome this run reached, and the lines read there.
     pub taken: &'static str,
     pub produced: Vec<String>,
 }
 
 impl Outcomes {
-    fn section(&self, name: &str, lines: &[String]) -> Vec<String> {
-        let mut section = vec![format!("{OUTCOME}{name}")];
-        section.extend_from_slice(lines);
-        section
-    }
-
-    /// What a recording run writes: the shared lines and both sections.
-    pub fn recorded_lines(&self) -> Vec<String> {
-        let mut lines = self.common.clone();
-        for (name, state) in &self.states {
-            lines.extend(self.section(name, state));
-        }
-        lines
-    }
-
     /// What this run is compared as: the shared lines and the section it reached.
     pub fn produced_lines(&self) -> Vec<String> {
         let mut lines = self.common.clone();
-        lines.extend(self.section(self.taken, &self.produced));
+        lines.push(format!("{OUTCOME}{}", self.taken));
+        lines.extend_from_slice(&self.produced);
         lines
     }
 }
@@ -877,8 +735,7 @@ pub fn check_outcomes(family: &str, name: &str, target: &str, outcomes: &Outcome
         name: outcomes.taken,
         lines: outcomes.produced_lines(),
     };
-    let recorded = outcomes.recorded_lines();
-    check(family, name, target, None, &recorded, None, Some(&taken));
+    check(family, name, target, None, &taken.lines, None, Some(&taken));
 }
 
 fn listing_difference(listed: &BTreeSet<&str>, expected: &BTreeSet<&str>) -> Option<String> {
@@ -972,45 +829,82 @@ mod tests {
         vec!["commit_seq 1".to_owned(), "node_count 2".to_owned()]
     }
 
-    fn record_as(dir: &Path, engine: EngineIdentity) -> Result<(), Refusal> {
-        let mode = Mode::Record {
-            engine,
-            commit: COMMIT.to_owned(),
-            redb: "4.2.0".to_owned(),
+    /// Written by hand so the field order, and so the file's bytes, do not depend on how
+    /// `serde_json` was built.
+    fn to_text(fixture: &Fixture) -> String {
+        let p = &fixture.provenance;
+        let provenance: Vec<String> = [
+            ("target", &p.target),
+            ("family", &p.family),
+            ("row", &p.row),
+            ("redb", &p.redb),
+            ("grax_commit", &p.grax_commit),
+            ("seed", &p.seed),
+        ]
+        .iter()
+        .map(|(name, value)| format!("    \"{name}\": {}", quote(value)))
+        .collect();
+        let lines: Vec<String> = fixture
+            .lines
+            .iter()
+            .map(|l| format!("    {}", quote(l)))
+            .collect();
+        let redb_outcome = fixture
+            .redb_outcome
+            .as_ref()
+            .map_or_else(String::new, |name| {
+                format!("  \"redb_outcome\": {},\n", quote(name))
+            });
+        format!(
+            "{{\n  \"provenance\": {{\n{}\n  }},\n{redb_outcome}  \"digest\": {},\n  \"lines\": [\n{}\n  ]\n}}\n",
+            provenance.join(",\n"),
+            quote(&fixture.digest),
+            lines.join(",\n")
+        )
+    }
+
+    /// Writes the fixture `row` reads, with `lines` as its recorded lines.
+    fn write_fixture(
+        dir: &Path,
+        row: &Row,
+        lines: &[String],
+        redb_outcome: Option<&str>,
+    ) -> Fixture {
+        let fixture = Fixture {
+            provenance: Provenance {
+                target: row.target.to_owned(),
+                family: row.family.to_owned(),
+                row: row.fixture.to_owned(),
+                redb: "4.2.0".to_owned(),
+                grax_commit: COMMIT.to_owned(),
+                seed: "none".to_owned(),
+            },
+            redb_outcome: redb_outcome.map(str::to_owned),
+            digest: digest(lines),
+            lines: lines.to_vec(),
         };
-        run_row(dir, &ROW, None, &body(), None, None, mode)
+        let path = row.path(dir);
+        std::fs::create_dir_all(path.parent().expect("a row path has a parent")).unwrap();
+        std::fs::write(&path, to_text(&fixture)).unwrap();
+        Fixture::read(dir, row).unwrap()
     }
 
-    fn recorded(dir: &Path) -> Fixture {
-        assert!(matches!(
-            record_as(dir, EngineIdentity::Redb),
-            Err(Refusal::Recorded(_))
-        ));
-        Fixture::read(dir, &ROW).unwrap()
+    fn written(dir: &Path) -> Fixture {
+        write_fixture(dir, &ROW, &body(), None)
     }
 
     #[test]
-    fn recording_writes_a_file_that_then_compares() {
-        let dir = Scratch::new("record");
-        let fixture = recorded(&dir.0);
+    fn a_written_fixture_compares() {
+        let dir = Scratch::new("written");
+        let fixture = written(&dir.0);
         assert_eq!(fixture.lines, body());
-        run_row(&dir.0, &ROW, None, &body(), None, None, Mode::Compare).unwrap();
-    }
-
-    #[test]
-    fn recording_is_refused_on_another_engine() {
-        let dir = Scratch::new("engine");
-        assert!(matches!(
-            record_as(&dir.0, EngineIdentity::RocksDb),
-            Err(Refusal::NotRedb(EngineIdentity::RocksDb))
-        ));
-        assert!(!ROW.path(&dir.0).exists());
+        run_row(&dir.0, &ROW, None, &body(), None, None).unwrap();
     }
 
     #[test]
     fn an_altered_value_is_reported_after_the_digest_is_recomputed() {
         let dir = Scratch::new("altered");
-        let mut fixture = recorded(&dir.0);
+        let mut fixture = written(&dir.0);
         fixture.lines[1] = "node_count 3".to_owned();
         assert!(matches!(
             fixture.verify(&ROW, None, &body()),
@@ -1026,7 +920,7 @@ mod tests {
     #[test]
     fn a_shorter_or_longer_body_is_a_difference() {
         let dir = Scratch::new("length");
-        let fixture = recorded(&dir.0);
+        let fixture = written(&dir.0);
         let mut longer = body();
         longer.push("edge_count 0".to_owned());
         for produced in [&body()[..1], &longer[..]] {
@@ -1084,20 +978,16 @@ mod tests {
         let row = header_row("sample", "sample_matches_reference");
         let bytes = [0x72, 0x0d, 0x0a];
         let lines = byte_lines(&bytes);
-        let run = |mode| run_row(&dir.0, &row, None, &lines, Some(&bytes), None, mode);
-        let record = Mode::Record {
-            engine: EngineIdentity::Redb,
-            commit: COMMIT.to_owned(),
-            redb: "4.2.0".to_owned(),
-        };
-        assert!(matches!(run(record), Err(Refusal::Recorded(_))));
-        run(Mode::Compare).unwrap();
-
+        write_fixture(&dir.0, &row, &lines, None);
         let binary = row.binary_path(&dir.0).unwrap();
+        std::fs::write(&binary, bytes).unwrap();
+        let run = || run_row(&dir.0, &row, None, &lines, Some(&bytes), None);
+        run().unwrap();
+
         std::fs::write(&binary, [0x72, 0x0d, 0x0b]).unwrap();
-        assert!(matches!(run(Mode::Compare), Err(Refusal::Bytes { .. })));
+        assert!(matches!(run(), Err(Refusal::Bytes { .. })));
         std::fs::remove_file(&binary).unwrap();
-        assert!(matches!(run(Mode::Compare), Err(Refusal::Missing(_))));
+        assert!(matches!(run(), Err(Refusal::Missing(_))));
     }
 
     #[test]
@@ -1105,39 +995,36 @@ mod tests {
         let dir = Scratch::new("outcomes");
         let outcomes = |taken, produced: &str| Outcomes {
             common: vec!["lane released".to_owned()],
-            states: [
-                ("first", vec!["node_count 1".to_owned()]),
-                ("second", vec!["node_count 2".to_owned()]),
-            ],
             taken,
             produced: vec![produced.to_owned()],
         };
-        let run = |outcomes: &Outcomes, mode| {
+        let run = |outcomes: &Outcomes| {
             let taken = Taken {
                 name: outcomes.taken,
                 lines: outcomes.produced_lines(),
             };
-            let lines = outcomes.recorded_lines();
-            run_row(&dir.0, &ROW, None, &lines, None, Some(&taken), mode)
+            run_row(&dir.0, &ROW, None, &taken.lines, None, Some(&taken))
         };
-        let record = || Mode::Record {
-            engine: EngineIdentity::Redb,
-            commit: COMMIT.to_owned(),
-            redb: "4.2.0".to_owned(),
-        };
-        // A state that is neither of the two is not recorded.
+        let both = [
+            "lane released",
+            "outcome first",
+            "node_count 1",
+            "outcome second",
+            "node_count 2",
+        ]
+        .map(str::to_owned);
+        write_fixture(&dir.0, &ROW, &both, Some("second"));
+        // A state that is neither of the two does not compare.
         assert!(matches!(
-            run(&outcomes("second", "node_count 3"), record()),
+            run(&outcomes("second", "node_count 3")),
             Err(Refusal::Differs { .. })
         ));
-        assert!(!ROW.path(&dir.0).exists());
 
         let second = outcomes("second", "node_count 2");
-        assert!(matches!(run(&second, record()), Err(Refusal::Recorded(_))));
-        run(&second, Mode::Compare).unwrap();
-        run(&outcomes("first", "node_count 1"), Mode::Compare).unwrap();
+        run(&second).unwrap();
+        run(&outcomes("first", "node_count 1")).unwrap();
         assert!(matches!(
-            run(&outcomes("first", "node_count 2"), Mode::Compare),
+            run(&outcomes("first", "node_count 2")),
             Err(Refusal::Differs { line: 3, .. })
         ));
 
@@ -1167,7 +1054,7 @@ mod tests {
     #[test]
     fn a_single_outcome_comparison_refuses_an_outcome_field() {
         let dir = Scratch::new("outcome-field");
-        let mut fixture = recorded(&dir.0);
+        let mut fixture = written(&dir.0);
         fixture.verify(&ROW, None, &body()).unwrap();
         fixture.redb_outcome = Some("first".to_owned());
         assert!(matches!(
@@ -1180,7 +1067,7 @@ mod tests {
     fn a_missing_file_is_refused() {
         let dir = Scratch::new("missing");
         assert!(matches!(
-            run_row(&dir.0, &ROW, None, &body(), None, None, Mode::Compare),
+            run_row(&dir.0, &ROW, None, &body(), None, None),
             Err(Refusal::Missing(_))
         ));
     }
@@ -1188,8 +1075,8 @@ mod tests {
     #[test]
     fn missing_or_wrong_provenance_is_refused() {
         let dir = Scratch::new("provenance");
-        let fixture = recorded(&dir.0);
-        let without_commit = fixture.to_text().replace("\"grax_commit\"", "\"other\"");
+        let fixture = written(&dir.0);
+        let without_commit = to_text(&fixture).replace("\"grax_commit\"", "\"other\"");
         assert!(matches!(
             Fixture::parse(&without_commit),
             Err(Refusal::Provenance(_))
@@ -1215,7 +1102,7 @@ mod tests {
     #[test]
     fn an_empty_body_is_refused() {
         let dir = Scratch::new("empty");
-        let mut fixture = recorded(&dir.0);
+        let mut fixture = written(&dir.0);
         fixture.lines.clear();
         fixture.reseal();
         assert!(matches!(
@@ -1293,13 +1180,5 @@ mod tests {
             ]
         );
         assert_eq!(listed(false), ["everywhere_matches_reference"]);
-    }
-
-    #[test]
-    fn the_redb_version_needs_exactly_one_package() {
-        let package = "[[package]]\nname = \"redb\"\nversion = \"4.2.0\"\n";
-        assert_eq!(redb_version(package).as_deref(), Some("4.2.0"));
-        assert_eq!(redb_version(""), None);
-        assert_eq!(redb_version(&package.repeat(2)), None);
     }
 }

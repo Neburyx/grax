@@ -18,8 +18,6 @@ mod rocks_impl;
 pub(crate) mod traversal;
 pub(crate) mod write;
 
-// The RocksDB arms also require the other backend to be absent, so selecting both reports only
-// the selection error above.
 pub(crate) type SelectedLocalRead<'txn> = rocks_impl::RocksLocalRead<'txn>;
 pub(crate) type SelectedLocalTraversal<'txn> = rocks_impl::RocksBorrowingTraversal<'txn>;
 pub(crate) type SelectedOwnedTraversal =

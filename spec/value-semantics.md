@@ -1,9 +1,9 @@
-# Grax value semantics (P0A)
+# Grax value semantics
 
 Authoritative specification of the three comparison regimes for the **stored `Value`** type, the
 unified numeric model, null/missing/special-float behavior, and the indexable-type restriction.
-This is the contract P0C's `grax-core` implements and tests against the committed vectors, and that
-P3's `OrderKey` codec and P4's executor must honor.
+This is the contract `grax-core` implements and tests against the committed vectors, and that the
+`OrderKey` codec and the executor must honor.
 
 Scope of this file: **`Value`** only —
 `Null | Bool | Int(i64) | Float(f64) | Str(String) | Bytes(Vec<u8>) | List(Vec<Value>) |
@@ -92,7 +92,7 @@ for the numeric block:
 encode to **distinct**, correctly ordered bytes. **Coercing every number through `f64` is
 forbidden**: two distinct `i64`s that round to the same `f64` (e.g. `2^53` and `2^53+1`) would collide
 onto one key, so an equality seek for one would spuriously return the other — silent index corruption.
-The `OrderKey` codec (P3) must therefore use an **exact canonical form** (e.g. a normalized
+The `OrderKey` codec must therefore use an **exact canonical form** (e.g. a normalized
 sign/exponent/odd-significand triple, or a big-integer/decimal key) — never a lossy `f64` funnel.
 
 **Boundary / large-integer vectors** (pinned in `eq.json` and `order.json`, the crux of the
@@ -140,10 +140,10 @@ v1 property indexes cover **scalar** types only: `Int`, `Float` (unified numeric
 `String`.
 
 - **String collation = byte-order over UTF-8 (`memcmp`)**, explicitly **not** locale/Unicode
-  collation. `"ab" < "abc"` (a terminator, not a length prefix, preserves this — an `OrderKey` detail
-  fixed in P3).
+  collation. `"ab" < "abc"` (a terminator, not a length prefix, preserves this — an `OrderKey`
+  detail).
 - **Maximum encoded key size = `max_index_key_bytes` (provisional default `2048`)**, measured on the
-  final encoded `OrderKey` bytes. Confirmed against the selected store's actual key limit in P0B. A value whose
+  final encoded `OrderKey` bytes. A value whose
   encoded key would exceed the cap is treated as **unencodable** (below).
 - **`List`, `Map`, `Bytes` are not indexable in v1**, and an over-cap `String` is likewise
   unencodable. Because DDL population is asynchronous (ADR-060), an unencodable value is handled by the
@@ -208,4 +208,4 @@ grouping-equal values share a hash.
 - **`group.json`** — `groups`: values within a group are mutually grouping-equal **and** share a hash;
   values in different groups are not grouping-equal. Covers the `NULL`/`NaN`/`±0.0`/`1≡1.0` groups.
 
-These three files are consumed by `phase0c_prop::regimes_match_vectors` (P0C) and re-used by P3/P4.
+These three files are consumed by `phase0c_prop::regimes_match_vectors`.

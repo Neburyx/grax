@@ -9,7 +9,6 @@ description = "Grax index trait (planner-facing): seek/DDL/cardinality. Consumes
 [dependencies]
 grax-core.workspace = true
 grax-storage = { path = "../grax-storage", default-features = false }
-grax-topology = { path = "../grax-topology", default-features = false }
 thiserror.workspace = true
 
 [dev-dependencies]

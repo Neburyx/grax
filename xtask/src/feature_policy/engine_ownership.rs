@@ -15,7 +15,8 @@ use std::collections::BTreeSet;
 use super::resolved_graph::{load_resolved, ResolvedGraph};
 use super::{cargo_stdout, DependencyKind, Violation, REMOVED_ENGINE, ROCKSDB, STORAGE};
 
-/// The packages that depend on `rocksdb`: the storage layer.
+/// The packages that may depend on `rocksdb`: the storage layer alone. The check also requires each
+/// of them in `cargo metadata`, so evidence with no packages cannot pass.
 pub const OWNERS: [&str; 1] = [STORAGE];
 
 /// The engine-free leaves: no path from either reaches an engine.

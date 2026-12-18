@@ -61,7 +61,8 @@ fn snapshot_isolation_under_concurrent_writer() {
 /// adjacency tables + counters always agree (a torn/half-applied commit would fail
 /// `verify_consistency_for_test`), and `commit_seq` never goes backwards. The writer is paced by the
 /// reads: a verification scans the whole database, so a writer left to run would make each one slower
-/// than the last, without bound where an engine commits quickly.
+/// than the last, without bound where an engine commits quickly. Each reader also reads until the
+/// writer has committed while it was reading, so the reads cannot all miss the writer.
 #[test]
 fn readers_never_observe_a_torn_commit() {
     let authority =
@@ -74,20 +75,23 @@ fn readers_never_observe_a_torn_commit() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicU64::new(0));
+    let commits = Arc::new(AtomicU64::new(0));
     let dbw = db.clone();
     let stopw = stop.clone();
     let readsw = reads.clone();
+    let commitsw = commits.clone();
     let writer = thread::spawn(move || {
         let mut prev = None;
         let mut added = 0;
         while !stopw.load(Ordering::Relaxed) {
             // At most this many additions ahead of the reads finished so far.
-            if added > readsw.load(Ordering::Relaxed) + 16 {
+            if added >= readsw.load(Ordering::Relaxed) + 16 {
                 thread::yield_now();
                 continue;
             }
             added += 1;
             let a = dbw.create_node(vec![], Props::new()).unwrap();
+            commitsw.fetch_add(1, Ordering::Release);
             if let Some(p) = prev {
                 let _ = dbw.create_edge(p, a, RelTypeId(0), Props::new());
             }
@@ -99,9 +103,17 @@ fn readers_never_observe_a_torn_commit() {
     for _ in 0..3 {
         let dbr = db.clone();
         let readsr = reads.clone();
+        let commitsr = commits.clone();
         readers.push(thread::spawn(move || {
             let mut last_seq = 0;
-            for _ in 0..400 {
+            let commits_before = commitsr.load(Ordering::Acquire);
+            let mut done = 0;
+            while done < 400 || commitsr.load(Ordering::Acquire) < commits_before + 4 {
+                assert!(
+                    done < 20_000,
+                    "the writer made no progress while this reader read"
+                );
+                done += 1;
                 dbr.verify_consistency_for_test()
                     .expect("a concurrent reader must never see a torn commit");
                 let s = dbr.commit_seq().unwrap();

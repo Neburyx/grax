@@ -26,10 +26,11 @@ every engine/transport combination answers the same questions about the same nod
 
 **Equal outer resource envelope.** Neo4j runs in a container with `--memory=12g`, no additional swap,
 and `--cpus=16` (8 GiB page cache + 3 GiB heap). Every Grax binary, including the HTTP server, runs
-under a `systemd-run` scope with the same 12 GiB/no-swap/16-CPU envelope (11 GiB engine ceiling, 4 GiB
-store cache by default). A verifier inspects the live scope before starting the payload and can record
-the bounded applied facts for evidence. Without this scope, Grax's modest internal cache could use
-the host's remaining page cache while Neo4j stayed capped. Each engine is measured with the other
+under a `systemd-run` scope with the same 12 GiB/no-swap/16-CPU envelope (an 11 GiB reservation budget and
+a 4 GiB store cache setting by default; the RocksDB adapter does not apply that setting, and its own
+block cache and write buffers are outside the budget). A verifier inspects the live scope before starting
+the payload and can record the bounded applied facts for evidence. Without this scope, Grax's own caches
+and the engine's could use the host's remaining page cache while Neo4j stayed capped. Each engine is measured with the other
 stopped.
 
 Relationship-create behavior is identified by `cap.a1.relationship_create.two_anchor` and

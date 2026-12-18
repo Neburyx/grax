@@ -106,7 +106,7 @@ impl SnapshotRead {
 ///
 /// Every `LocalRead` is guarded -- there is no unguarded constructor. Sub-slice 4b's
 /// original closed production audit found six internal storage-coordinator call sites (across
-/// five functions) that had built one from a raw `&redb::WriteTransaction` with no `WriteTxn` to
+/// five functions) that had built one from a raw engine transaction with no `WriteTxn` to
 /// draw a guard signal from; 4b converted all six to build an [`IndexJobRead`] instead, a narrower
 /// type limited to exactly the index/job-catalog surface the audit found safe -- see its own doc
 /// comment. That inventory has since been further reduced by later sub-slices converting some of
@@ -244,8 +244,8 @@ impl<'txn> LocalRead<'txn> {
 /// fail-closed against that class of ordinary Rust maintenance.
 ///
 /// **What this does not close:** this type cannot restrict a caller that abandons it entirely and
-/// reads through some *other* route to the same underlying transaction. `redb::WriteTransaction`
-/// itself implements the crate-visible `PointRead` trait directly, and `read.rs`'s low-level read
+/// reads through some *other* route to the same underlying transaction. The selected write session
+/// implements the crate-visible `PointRead` trait directly, and `read.rs`'s low-level read
 /// primitives (`meta_u64`, `read_u64`, `read_record`, ...) are `pub(crate) fn`s generic over
 /// `&impl PointRead` -- so any code in this crate holding the same underlying read capability the
 /// sole remaining `IndexJobRead` construction site holds for its own reads (`run_index_job_segment_txn`'s

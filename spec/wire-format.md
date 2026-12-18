@@ -1,6 +1,6 @@
 # Grax wire format
 
-> **Version authority:** this document is the Core-P5 baseline. V2-P02 and later may add result or
+> **Version authority:** this document is the baseline. Later versions may add result or
 > operation shapes only by incrementing `format_version` and updating every supported codec,
 > compatibility fixture, range, migration note, and fail-closed negotiation as required by
 > the new shape.
@@ -81,8 +81,8 @@ and `grax-cli` consume — no `grax-query`, `grax-server`, or async-runtime depe
 caller reach the same engine as. Its `consumer` module is the **inward** boundary: it turns an
 already-decoded wire representation into one owned, transport-neutral client result, over entry
 points including `consume_json_response`, `consume_json_ndjson_read`, `consume_proto_terminal`,
-`consume_proto_run`, `consume_json_failure`, `consume_proto_failure`, and — activated by Stage S3a,
-sub-slice S3a-a, Story 6a — `fold_terminal_envelope`, the shared fold both the NDJSON and protobuf
+`consume_proto_run`, `consume_json_failure`, `consume_proto_failure`, and
+`fold_terminal_envelope`, the shared fold both the NDJSON and protobuf
 read-stream consumers reuse for their terminal record.
 
 Every success path produces a `ConsumerOutcome`:
@@ -105,10 +105,10 @@ produced for a mutation that has already fully happened.
 the accumulated rows are still meaningful, tagged with which of the five reasons ended it), or
 `Failure { failure: ConsumerFailure, handle, effective_deadline }` (a decoded, definitive mid-stream
 error — never `OutcomeUnknown`). `handle`/`effective_deadline` mirror the terminal envelope's own
-optional metadata on EVERY arm, including `Failure` (round-4 review fix: an earlier version dropped
-them on the Error path specifically) — carried through rather than discarded; no live producer emits
-a populated effective deadline or a `Reason`/`Error` terminal as of this stage. Live query producers
-echo the request's populated handle.
+optional metadata on EVERY arm, including `Failure` (an earlier version dropped
+them on the Error path specifically) — carried through rather than discarded. Live query producers emit
+a populated effective deadline when one was snapshotted at admission, and a `Reason` or `Error` terminal
+when that is the query's winning outcome; they always echo the request's populated handle.
 
 Three failure concepts are deliberately kept apart:
 
@@ -211,14 +211,14 @@ The payload keys are literal and round-trip unchanged:
 
 Every request and every response carries a top-level `format_version`; `WireVersion::CURRENT` equals
 2 and defines no compatibility range. A request decoder first reads the raw field without
-materializing the remaining request and returns `UnsupportedVersion` for every unequal value (Stage
-S3a, sub-slice S3a-a, Story 6a). An equal value proceeds to control-field and structural decoding.
+materializing the remaining request and returns `UnsupportedVersion` for every unequal value. An
+equal value proceeds to control-field and structural decoding.
 The mandatory query handle is validated immediately after the version check; the optional requested
 deadline is structurally decoded before any parameter is converted. Response decoders perform the
 same client-side check before decoding the response body, so an unsupported response is also
 `UnsupportedVersion`. Response encoders always stamp `WireVersion::CURRENT`.
 
-### Query handle and requested deadline (Stage S3a)
+### Query handle and requested deadline
 
 Every query request must supply `query_handle`: the unpadded base64url encoding of exactly 16 bytes
 produced by a cryptographically secure random number generator (128 CSPRNG bits). Receivers validate
@@ -257,7 +257,7 @@ the V2 loopback/anonymous owner, the response is the same sanitized `InvalidArgu
 existence or ownership detail, handle value, or control metadata appears in the response or access
 log.
 
-### Capability advertisement (Stage S3a, sub-slice S3a-d)
+### Capability advertisement
 
 The `GET /health` response (and its gRPC `HealthResponse` mirror) carries a `capabilities` field: a
 bounded, open advertisement of `{id, metadata}` entries, where `id` is a bounded stable string (never
@@ -273,7 +273,7 @@ The live V2 baseline is exactly:
 | `cap.v2.streaming_terminal` | `grammar=header-rows-terminal` | Streaming results end with the canonical terminal record. |
 | `cap.v2.wire_format` | `version=2` | The wire-version metadata value is exactly 2. |
 
-The encoder emits no Core-P6B/R14 capability entries. R14 may later contribute additive `cap.*` data
+The encoder emits no query-language capability entries. Later work may contribute additive `cap.*` data
 without changing this carrier. Capability output serializes capability metadata and excludes
 statement/parameter/query-handle values, registry contents, configuration values or secrets, and
 operator inventories.
@@ -308,7 +308,7 @@ Limit and validation precedence is fixed:
 4. Response per-cell and per-record limits are enforced during encode. An oversized response cell
    or record is `ResponseBufferOverflow` / 500.
 
-**Buffered JSON terminal (follow-up H, sub-slice H3).** For a plain buffered JSON read, the HTTP
+**Buffered JSON terminal.** For a plain buffered JSON read, the HTTP
 consumer, not the producer, records the read's `Clean` or response-encoding outcome. It does so
 after finalizing the buffered response, and only if no earlier winner is recorded. Producer
 completion only means execution finished. An execution error is still recorded by the producer, as
@@ -327,7 +327,7 @@ Prefix and row encoding failures still record their error before signalling. NDJ
 gRPC `Run` stream, other read paths and writes keep producer-recorded completion.
 
 Serialized-byte accounting is deliberately separate from queued result memory. Core `RowBatch`
-values waiting in the output channel retain their Slice-15 memory-governor charge. Encoded JSON uses
+values waiting in the output channel retain their memory-governor charge. Encoded JSON uses
 the independent capped serialization buffers and the non-allocating cell counter described above.
 There is no additional cumulative counter joining these mechanisms.
 
@@ -389,7 +389,7 @@ from an already-committed PROFILE mutation may fall back to
 mutation to acknowledge, so the same conversion or encoding failure is returned as its typed error,
 never as `committed`.
 
-## Admin index endpoints (Slice 18.1)
+## Admin index endpoints
 
 `POST /indexes` and `DELETE /indexes` are convenience wrappers over query-language index DDL, and
 `GET /index-jobs/{id}` reports one index job's durable status.
@@ -486,7 +486,7 @@ panic → `InternalError` / 500. Admin ERROR envelopes are bounded by constructi
 the allowlisted `code.public_message()`, `partial_plan` is always unset — `MAX_ADMIN_ERROR_BYTES`),
 so they need no runtime cap.
 
-## Admin enumeration endpoints (Slice 18.2)
+## Admin enumeration endpoints
 
 `GET /indexes` and `GET /schema` are read-only enumerations served over ONE governed, counted
 snapshot each (never scanning `prop_index`), with the same correlation (`x-request-id` + one access
@@ -632,7 +632,7 @@ exactly:
 
 It has no `partial_plan` member.
 
-## gRPC protobuf format (`grax.v1`, Slice 19)
+## gRPC protobuf format (`grax.v1`)
 
 The gRPC surface (`crates/grax-server/proto/grax.proto`, package `grax.v1`, service `Grax`) is an
 ALTERNATE encoding of the same logical model as the JSON format above — HTTP/protobuf parity is
@@ -701,8 +701,8 @@ numbers are stable:
 A `RowBatch` carries `uint32 format_version`, an optional top-level query handle, and a `oneof body`.
 Read messages leave the top-level handle absent and carry the mandatory echoed identity in the final
 `TerminalEnvelope`; non-read terminal batches carry it in the top-level field because their body
-variants have no nested terminal envelope. A read produces (Stage S3a, sub-slice S3a-a, Story 6a —
-V2 activates this; V1 used a fixed `RunComplete{rows_returned}` in the same position):
+variants have no nested terminal envelope. A read produces (this is the V2 sequence; V1 used a
+fixed `RunComplete{rows_returned}` in the same position):
 
 ```
 RunHeader{columns}  →  Rows{rows}*  (zero or more, each bounded)  →  TerminalEnvelope{body}
@@ -713,12 +713,12 @@ exactly one of `TerminalStats` (a clean completion), `TerminalError{code, messag
 mid-stream failure — a decoded error terminal is a definitive failure, never treated as a partial
 success), or `TerminalReasonBody{reason, stats}` (an early, non-error completion tagged with one of
 five reasons: deadline, cancellation, disconnect, administrative termination, or commit-critical
-completion). As of this stage no producer emits `TerminalError`/`TerminalReasonBody` yet — every
-live read still completes with `TerminalStats` — but the consumer accepts all three shapes, rejecting
+completion). The server emits `TerminalError` or `TerminalReasonBody` when an admitted read's winning
+outcome is an error or a reason, and `TerminalStats` for a clean one; the consumer accepts all three, rejecting
 only the grammar violations (empty stream, missing terminal, duplicate terminal, a record after the
 terminal). EVERY emitted read message —
-the `header`, each `rows`, and the `terminal` — is measured with `encoded_len` and bounded (Slice
-19.2): one engine batch is split across as many `rows` messages as needed so every emitted message's
+the `header`, each `rows`, and the `terminal` — is measured with `encoded_len` and bounded:
+one engine batch is split across as many `rows` messages as needed so every emitted message's
 encoded length stays within `min(GrpcConfig.max_response_message_bytes, service max batch bytes)`; a
 message that cannot fit (e.g. a long column alias in the `header`) is a `ResponseBufferOverflow` Status,
 never an oversized frame. The stream retains the current engine batch (and its governor reservation) until all of its
@@ -792,7 +792,7 @@ size / entity parameter), then shared deadline normalization, all before executi
 handler's logical nesting check (64) applies only to a request the codec could decode. The codec's
 own recursion limit first rejects any parameter nested deeper than stock prost decodes. With a null
 leaf, the deepest parameters it accepts are 48 list levels or 32 map levels, as measured. That
-rejection is a typed `InvalidArgument` (follow-up H, sub-slice H2; see "Request-size preflight and
+rejection is a typed `InvalidArgument` (see "Request-size preflight and
 correlation"), never an untyped `Internal`. Positive sub-millisecond `grpc-timeout` values round up
 to one canonical millisecond; when metadata and `RunRequest.requested_deadline` are both present,
 their minimum enters the server's 300-second maximum clamp. With neither present, the effective
@@ -813,7 +813,7 @@ over-nested or oversized is a Status (`ResourceExhausted`/`InvalidArgument`, nev
 stream), while a COMMITTED write whose detailed rows overflow falls back to `Committed` (ADR-037), never a
 false error.
 
-**Protobuf carrier depth budget (follow-up H, sub-slice H1).** Stock protobuf decoders, prost among
+**Protobuf carrier depth budget.** Stock protobuf decoders, prost among
 them, stop at 100 nested messages. So the same checked conversion also bounds each response cell's
 protobuf message depth, separately from the logical `MAX_NESTING_DEPTH`, which stays 64. A cell's
 `Value` sits below the `Rows` or `WriteResult` message and a `Row`, so it may span at most 98 nested
@@ -858,7 +858,7 @@ runs during body streaming with the writer lane as the sole pre-commit deadline 
 and protobuf measure their own serialized bytes, exact byte counts are NOT required to match — only the
 defaults, logical cell/depth constraints, stable error semantics, and bounded behavior are identical.
 
-### Request-size preflight and correlation (Slice 19.3)
+### Request-size preflight and correlation
 
 The generated `GraxServer<GrpcAdapter>` is wrapped by one outer Tower service, `GrpcService`
 (`GrpcAdapter::into_service()`), which is the exact service both the in-process harness and the
@@ -885,8 +885,8 @@ decode; steps 3 and 4 act on the codec's response:
    `InvalidArgument` Status. This is a parameter nested past the decoder's depth, or nested unknown
    groups past the same limit. The Status carries the versioned `ErrorDetail`, the public message and
    the minted `x-request-id`, and is trailers-only. It emits exactly one access event. The handler is
-   never reached, so there is no query registration, admission, snapshot or mutation (follow-up H,
-   sub-slice H2). The codec reports this failure as `Internal`. The service tells it apart from other
+   never reached, so there is no query registration, admission, snapshot or
+   mutation. The codec reports this failure as `Internal`. The service tells it apart from other
    codec failures by matching all four of these:
    - the RPC is `Run`;
    - no handler-set request id is present;
@@ -908,9 +908,9 @@ poison the service — the next valid request on the same service succeeds.
 The typed request-depth rejection covers `Run` only. A `Schema`, `Health` or `Cancel` request that
 nests unknown groups past the decoder's recursion limit is undecodable like any other invalid body.
 It keeps the codec's non-OK `Internal` Status, with the request id, one access event and no handler.
-This is an accepted limitation, recorded in the H closeout.
+This is an accepted limitation.
 
-### Listener (`serve_grpc`, Slice 19.3)
+### Listener (`serve_grpc`)
 
 `serve_grpc(Arc<ExecutionService>, GrpcConfig)` mirrors the HTTP `serve_http` listener: it takes an
 ALREADY-started service (it never calls `ExecutionService::start`; a source-scan gate enforces this),
@@ -924,7 +924,7 @@ defaults to loopback (`GrpcConfig.bind_addr = 127.0.0.1:0`). A non-loopback bind
 per-connection protocol tasks with `tokio::spawn` and never constructs a runtime or thread pool, so the
 listener runs on a current-thread runtime with `rt-multi-thread` forbidden everywhere.
 
-This acknowledgement is a Core-P5 development/security-test escape hatch only. The V2-P05 release
+This acknowledgement is a development/security-test escape hatch only. The release
 gate rejects the configuration; a permissive binary carries the release-disabled marker and its
 readiness encoder omits readiness.
 

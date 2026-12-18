@@ -446,8 +446,7 @@ fn scheduler_backs_off_on_transient_failure_without_false_terminal_state_then_re
     );
 
     // Recovery, mirroring `tests/crash.rs`'s disk-full convention: close and reopen with a healthy
-    // backend rather than un-arming the same handle -- redb's own contract for a handle that has
-    // seen a failed commit is "reopen," not "keep using it once the fault clears."
+    // backend rather than un-arming the same handle.
     scheduler.close();
     drop(owned);
     let owned2 =

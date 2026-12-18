@@ -228,8 +228,8 @@ pub(super) fn expected_ordering_proof(family: CfId) -> Option<OrderingProof> {
 
 pub(super) fn ordering_inventory_error(class: &str, detail: impl std::fmt::Display) -> String {
     format!(
-        "ordering proof inventory divergence blocks Slice 2 acceptance under RD-005/RD-013; \
-         proof or family normalization is forbidden: class={class}, {detail}"
+        "ordering proof inventory divergence: proof or family normalization is forbidden: \
+         class={class}, {detail}"
     )
 }
 
@@ -1251,9 +1251,8 @@ mod tests {
                 "{name}: missing {class:?} in {error}"
             );
             for required in [
-                "ordering proof inventory divergence blocks Slice 2 acceptance",
-                "RD-005/RD-013",
-                "normalization is forbidden",
+                "ordering proof inventory divergence",
+                "proof or family normalization is forbidden",
             ] {
                 assert!(
                     error.contains(required),

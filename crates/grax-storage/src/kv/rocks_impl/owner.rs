@@ -1,5 +1,4 @@
-//! The neutral owner contract for the RocksDB database owner. The trait impl is compiled out when
-//! both backends are selected, so that the selection error stands alone.
+//! The neutral owner contract for the RocksDB database owner.
 
 use rocksdb::{properties::ESTIMATE_LIVE_DATA_SIZE, WaitForCompactOptions};
 
@@ -118,8 +117,8 @@ impl DatabaseOwner for RocksDatabaseOwner {
         maintain_to_fixed_point(|| self.maintenance_pass())
     }
 
-    /// The engine's own figures: the stored bytes of the same eleven families redb reports, an
-    /// estimate of live data and the table-file count over every family, and no WAL figure.
+    /// The engine's own figures: the stored bytes of the eleven record, adjacency, index and
+    /// counter families, an estimate of live data and the table-file count over every family, and no WAL figure.
     fn backend_measurements(
         &self,
         snapshot: &impl SnapshotDiagnostics,
@@ -241,7 +240,9 @@ mod tests {
     };
 
     use super::super::{
-        definitions::{family_names, is_complete_family_set, listed_families, open_native},
+        definitions::{
+            column_family_name, family_names, is_complete_family_set, listed_families, open_native,
+        },
         fixtures::{
             assert_layout_rejection, expect_err, fresh_owner, raw_default_put, raw_default_rows,
             raw_delete, raw_put, raw_rows, write_all_samples,
@@ -1173,5 +1174,40 @@ mod tests {
             );
             assert_eq!(database.open_read_txn_count(), 0);
         }
+    }
+
+    #[test]
+    fn the_listed_index_ddl_rows_are_the_stored_rows_byte_for_byte() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        let rows = {
+            let database = Database::create(&path).unwrap();
+            database.create_index_named("Person", "email").unwrap();
+            database.create_index_named("Person", "age").unwrap();
+            database.create_index_named("Movie", "title").unwrap();
+            database.index_ddl_rows_for_test().unwrap()
+        };
+        assert_eq!(rows.definitions.len(), 3);
+        assert_eq!(rows.jobs.len(), 3);
+        let definitions: Vec<_> = rows
+            .definitions
+            .iter()
+            .map(|(key, value)| (key.to_vec(), value.to_vec()))
+            .collect();
+        let jobs: Vec<_> = rows
+            .jobs
+            .into_iter()
+            .map(|(id, value)| (id.to_be_bytes().to_vec(), value))
+            .collect();
+
+        // The stored side is read from the families by name, past the neutral traversal.
+        assert_eq!(
+            column_family_name(CfId::IndexByDefinition),
+            "index_by_definition"
+        );
+        assert_eq!(column_family_name(CfId::IndexJobs), "index_jobs");
+        let stored = open_native(&path).unwrap();
+        assert_eq!(definitions, raw_rows(&stored, CfId::IndexByDefinition));
+        assert_eq!(jobs, raw_rows(&stored, CfId::IndexJobs));
     }
 }

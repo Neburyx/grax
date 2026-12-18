@@ -350,7 +350,7 @@ impl Stats {
 
 /// One phase boundary's write counters, for the write-amplification measurement that
 /// gates any structural write-path work.
-/// The open question it settles: is the edge phase's decay copy-on-write page-rewrite *volume*
+/// The open question it was built to settle, on redb: is the edge phase's decay page-rewrite *volume*
 /// (physical >> logical, IO-bound) or CPU/allocation (physical ~= logical)? Those two have
 /// completely different remedies and are indistinguishable from a throughput curve alone.
 #[derive(Debug, Clone, Copy)]

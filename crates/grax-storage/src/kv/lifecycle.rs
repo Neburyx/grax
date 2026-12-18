@@ -980,7 +980,7 @@ fn measure_directory_physical_bytes(
     not(test),
     expect(
         dead_code,
-        reason = "compiled neutral directory-copy contract; redb selects the file attempt while contract fixtures consume this form"
+        reason = "compiled neutral directory-copy contract; the selected backend refuses copies, so only contract fixtures consume it"
     )
 )]
 fn copy_owned_directory(

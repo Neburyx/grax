@@ -110,8 +110,7 @@ fn copy_unsupported(path: &Path) -> StorageError {
 /// The list is read before the engine takes its lock, and both act on the path, not on a handle to
 /// the directory that was checked. The path must therefore keep naming the same directory for the
 /// duration of the call: a process that can swap the path in that window already controls its
-/// parent. The redb file lifecycle makes the same assumption, resolving the target and removing it
-/// by path after a symlink check.
+/// parent.
 fn destroy_complete_store(path: &Path) -> Result<(), StorageError> {
     let listed = listed_families(path).map_err(|error| {
         StorageError::Io(format!(

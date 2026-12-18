@@ -1,8 +1,9 @@
 //! What a database holds after each injected commit fault, compared with the recorded references,
 //! one test per row.
 //!
-//! redb refuses further writes on a handle whose commit failed or panicked, so those rows take the
-//! next transaction on a reopened database. No line holds message text, a path or a database id.
+//! The references were recorded where a handle whose commit failed or panicked refused further
+//! writes, so those rows take the next transaction on a reopened database. No line holds message
+//! text, a path or a database id.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -85,7 +86,7 @@ impl Subject {
 
     /// Close the faulted handle and open the database without a fault plan.
     fn reopen(self) -> (TemporaryDatabaseTarget, Database) {
-        // redb can panic again while closing a handle whose commit panicked.
+        // A panic while closing the faulted handle is reported and does not stop the row.
         if catch_unwind(AssertUnwindSafe(|| drop(self.db))).is_err() {
             println!("closing the faulted handle panicked");
         }
@@ -513,21 +514,7 @@ fn create_third_node(db: &Database) -> Result<NodeId, StorageError> {
     db.create_node(vec![LabelId(1)], props(2))
 }
 
-/// The same call without a fault, on its own database, then reopened.
-fn committed_state() -> Vec<String> {
-    let target = reserve();
-    let db = Database::create(target.path()).expect("create");
-    baseline(&db);
-    let before = commit_seq(&db);
-    create_third_node(&db).expect("commit without a fault");
-    drop(db);
-    let db = Database::open(target.path()).expect("reopen");
-    let lines = outcome_section(&change(before, commit_seq(&db)), dump(&db));
-    finish(target, db);
-    lines
-}
-
-/// What differs between the two legal outcomes. Neither call returns an error.
+/// The section of the outcome reached: what differs between the two legal ones.
 fn outcome_section(commit_seq_change: &str, state: Vec<String>) -> Vec<String> {
     let mut lines = vec![
         "error code none".to_owned(),
@@ -544,7 +531,6 @@ fn durability_stage_panic() -> Outcomes {
     let [a, b] = subject.nodes;
     let before = commit_seq(&subject.db);
     let nodes_before = subject.db.node_count().expect("node_count");
-    let not_committed = outcome_section("+0", dump(&subject.db));
 
     subject.plan.configure_panic_at_durability_stage(PAYLOAD);
     subject.plan.arm_panic_at_durability_stage();
@@ -578,10 +564,6 @@ fn durability_stage_panic() -> Outcomes {
 
     Outcomes {
         common,
-        states: [
-            ("not_committed", not_committed),
-            ("committed", committed_state()),
-        ],
         taken,
         produced,
     }

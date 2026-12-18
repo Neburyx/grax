@@ -440,23 +440,21 @@ const REQUIRED_LITERALS: &[&str] = &[
     "Self::Store(topology) => topology.neighbors(n, d, t)",
 ];
 
-fn engine_tokens() -> [String; 6] {
-    [
-        ["re", "db"].concat(),
-        ["Re", "db"].concat(),
-        ["RE", "DB"].concat(),
-        ["rocks", "db"].concat(),
-        ["Rocks", "DB"].concat(),
-        ["ROCKS", "DB"].concat(),
-    ]
+/// The engine names no file of the crate may hold, however they are cased.
+fn engine_names() -> [String; 2] {
+    [["re", "db"].concat(), ["rocks", "db"].concat()]
 }
 
-/// The engine tokens in the text of one of the crate's files. No file may hold one.
+/// The spellings of an engine name found in the text of one of the crate's files.
 fn engine_token_hits(text: &str) -> Vec<String> {
-    engine_tokens()
-        .into_iter()
-        .filter(|token| text.contains(token.as_str()))
-        .collect()
+    let lowered = text.to_ascii_lowercase();
+    let mut hits = BTreeSet::new();
+    for name in engine_names() {
+        for (at, _) in lowered.match_indices(&name) {
+            hits.insert(text[at..at + name.len()].to_owned());
+        }
+    }
+    hits.into_iter().collect()
 }
 
 fn crate_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -494,7 +492,17 @@ fn source_text_contract() {
 
 #[test]
 fn engine_token_scan_rejects_a_planted_spelling() {
-    for token in engine_tokens() {
+    for token in [
+        ["re", "db"].concat(),
+        ["Re", "db"].concat(),
+        ["RE", "DB"].concat(),
+        ["Re", "Db"].concat(),
+        ["rocks", "db"].concat(),
+        ["Rocks", "DB"].concat(),
+        ["ROCKS", "DB"].concat(),
+        ["Rocks", "Db"].concat(),
+        ["rocks", "DB"].concat(),
+    ] {
         let planted = format!("fn open_{token}() {{}}\n");
         assert_eq!(engine_token_hits(&planted), [token.as_str()]);
     }

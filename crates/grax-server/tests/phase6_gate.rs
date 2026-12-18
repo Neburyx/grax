@@ -1229,7 +1229,7 @@ fn phase6_server_drop_releases_the_listener_even_if_shutdown_was_not_called() {
 
 /// A **failed** startup joins the runtime thread before propagating — proven *deterministically*.
 ///
-/// Round-2 review finding: an earlier version proved this by reopening the redb database exclusively
+/// An earlier version proved this by reopening the database exclusively
 /// after the panic. That only shows handles were released *by the time of observation*; a detached
 /// thread naturally finishes first, so the old bug could still pass under a different schedule. The
 /// mutation probe demonstrated one schedule, not a structural guarantee.
@@ -1502,7 +1502,7 @@ fn a_silent_thread_exit_before_readiness_fails_closed() {
 /// **distinct** UUIDs, which would make every entity-bearing cell compare unequal — false inequality
 /// rather than the equivalent starting state AC7b-8 requires.
 ///
-/// **Why closed.** redb holds an exclusive file lock. A copy taken while any handle is live is both
+/// **Why closed.** The engine holds an exclusive lock on the store. A copy taken while any handle is live is both
 /// racy and not a durable snapshot, which is why the spec forbids it outright. The ordering below is
 /// asserted step by step rather than assumed.
 struct LineageFixture {

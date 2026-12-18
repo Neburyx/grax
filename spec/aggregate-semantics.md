@@ -1,8 +1,8 @@
-# Grax aggregate semantics (P0A)
+# Grax aggregate semantics
 
 The **six** v1 aggregate functions and their pinned edge-case behavior. `count` covers both
 `count(*)` and `count(expr)` (one function, not two — the "all five" in an earlier draft was a
-counting error, ADR-035). Implemented in P4; edge cases fixed here so P4 implements a spec rather
+counting error, ADR-035). Edge cases are fixed here so that the executor implements a spec rather
 than inventing behavior. Comparison/ordering rules referenced from `value-semantics.md` and
 `resultcell-semantics.md`.
 

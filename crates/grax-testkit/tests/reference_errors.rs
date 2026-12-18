@@ -14,9 +14,9 @@ use grax_core::{
     PropMap, RelTypeId, Value,
 };
 use grax_storage::{
-    selected_database_accepts_existing_target_kind, tables::SCHEMA_VERSION, CommitEffects,
-    Database, DatabaseTargetKind, EffectsSink, Generation, IndexId, IndexJobId, IndexScheduler,
-    MemoryConfig, RecordedEngine, SegmentOutcome, StorageError, WriteLimits, WriteTxn,
+    tables::SCHEMA_VERSION, CommitEffects, Database, EffectsSink, Generation, IndexId, IndexJobId,
+    IndexScheduler, MemoryConfig, RecordedEngine, SegmentOutcome, StorageError, WriteLimits,
+    WriteTxn,
 };
 use grax_testkit::reference::{self, Fixture, Refusal, REFERENCE_DIR};
 use grax_testkit::TemporaryDatabaseTarget;
@@ -332,31 +332,26 @@ fn open_newer_schema() -> Vec<String> {
     open_at_schema(SCHEMA_VERSION + 1)
 }
 
-/// Open the file form or the directory form of a target, whichever the selected engine's databases
-/// are.
-fn open_shaped(file: &[u8], directory: &[(&str, &[u8])]) -> Vec<String> {
+/// Open a directory target holding `entries`.
+fn open_directory(entries: &[(&str, &[u8])]) -> Vec<String> {
     let sandbox = Sandbox::new();
-    if selected_database_accepts_existing_target_kind(DatabaseTargetKind::Directory) {
-        std::fs::create_dir(sandbox.path()).expect("create the directory");
-        for (name, bytes) in directory {
-            std::fs::write(sandbox.path().join(name), bytes).expect("write");
-        }
-    } else {
-        std::fs::write(sandbox.path(), file).expect("write");
+    std::fs::create_dir(sandbox.path()).expect("create the directory");
+    for (name, bytes) in entries {
+        std::fs::write(sandbox.path().join(name), bytes).expect("write");
     }
     untouched(&sandbox, "open", || Database::open(sandbox.path()))
 }
 
 fn open_empty_target() -> Vec<String> {
-    open_shaped(b"", &[])
+    open_directory(&[])
 }
 
 fn open_garbage_target() -> Vec<String> {
-    open_shaped(&JUNK, &[("CURRENT", &JUNK)])
+    open_directory(&[("CURRENT", &JUNK)])
 }
 
 fn open_non_database_target() -> Vec<String> {
-    open_shaped(FOREIGN, &[("notes.txt", FOREIGN), ("data.bin", &JUNK)])
+    open_directory(&[("notes.txt", FOREIGN), ("data.bin", &JUNK)])
 }
 
 // ---- limits and control ----

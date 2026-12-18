@@ -83,7 +83,7 @@ impl LiveReads {
         LiveRead(self)
     }
 
-    /// The class matches what redb reports when a table is still open: an I/O error.
+    /// The refusal is an I/O error, the class callers saw before this engine.
     pub(super) fn refuse_write(&self) -> Result<(), StorageError> {
         if self.0.get() == 0 {
             Ok(())

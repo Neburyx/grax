@@ -1,8 +1,7 @@
 //! Engine-neutral schema: meta keys, the schema version and order-preserving big-endian key codecs.
 //! The persisted table layout itself (B + E)
-//! is private to the redb implementation (`kv/redb/definitions.rs`, Phase R Slice 5 sub-slice 5f
-//! Story 5) -- ordinary storage reaches every family through `CfId` and the neutral `kv` traits, not
-//! a `TableDefinition`.
+//! is private to the engine adapter (`kv/rocks_impl/definitions.rs`): ordinary storage reaches
+//! every family through `CfId` and the neutral `kv` traits.
 
 // ---- meta keys -----------------------------------------------------------------------------
 pub const M_SCHEMA_VERSION: &str = "schema_version";

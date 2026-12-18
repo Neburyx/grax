@@ -2102,9 +2102,8 @@ mod tests {
         authority.checked_cleanup().unwrap();
     }
 
-    /// A database shaped like another engine's is rejected by both open functions with the typed
-    /// diagnostic, hands back no database, and leaves the path free for the next attempt. The
-    /// planted shape, the intended engine and the detected engine follow the selected engine.
+    /// A redb file is rejected by both open functions with the typed diagnostic naming redb, hands
+    /// back no database, and leaves the path free for the next attempt.
     #[test]
     fn another_engines_database_is_rejected_by_the_cli_open_paths_and_releases_the_path() {
         use grax_storage::{DatabaseTargetKind, EngineIdentity};
@@ -2112,43 +2111,10 @@ mod tests {
         /// The nine header bytes of a redb file, written out here rather than imported.
         const REDB_HEADER: [u8; 9] = [0x72, 0x65, 0x64, 0x62, 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
 
-        struct Foreign {
-            selected: EngineIdentity,
-            kind: DatabaseTargetKind,
-            engine: EngineIdentity,
-        }
-
-        // The engine this build selects, read from the intended side of a mismatch the selected
-        // engine builds for itself.
-        let selected = match grax_storage::StorageError::migration_required_for_test(
-            0,
-            grax_storage::tables::SCHEMA_VERSION as u64,
-        ) {
-            grax_storage::StorageError::MigrationRequired { compatibility, .. } => {
-                compatibility.intended.engine
-            }
-            other => panic!("unexpected error {other:?}"),
-        };
-        let opens_a_file =
-            grax_storage::selected_database_accepts_existing_target_kind(DatabaseTargetKind::File);
-        assert_eq!(
-            opens_a_file,
-            selected == EngineIdentity::Redb,
-            "the selected engine and the target kind it accepts disagree"
+        assert!(
+            !grax_storage::selected_database_accepts_existing_target_kind(DatabaseTargetKind::File),
+            "a database is a directory, never a file"
         );
-        let foreign = if opens_a_file {
-            Foreign {
-                selected,
-                kind: DatabaseTargetKind::Directory,
-                engine: EngineIdentity::RocksDb,
-            }
-        } else {
-            Foreign {
-                selected,
-                kind: DatabaseTargetKind::File,
-                engine: EngineIdentity::Redb,
-            }
-        };
 
         let assert_foreign_shape = |error: &grax::Error| {
             assert_eq!(error.code(), grax_core::ErrorCode::MigrationRequired);
@@ -2162,12 +2128,12 @@ mod tests {
                         (*found, *expected),
                         (0, grax_storage::tables::SCHEMA_VERSION as u64)
                     );
-                    assert_eq!(compatibility.intended.engine, foreign.selected);
+                    assert_eq!(compatibility.intended.engine, EngineIdentity::RocksDb);
                     assert_eq!(
                         compatibility.detected,
                         grax_storage::DetectedIdentity {
-                            target_kind: Some(foreign.kind),
-                            engine: grax_storage::RecordedEngine::FromShape(foreign.engine),
+                            target_kind: Some(DatabaseTargetKind::File),
+                            engine: grax_storage::RecordedEngine::FromShape(EngineIdentity::Redb),
                             schema: None,
                             layout: grax_storage::LayoutFinding::NotInspected,
                         }
@@ -2181,16 +2147,7 @@ mod tests {
             TemporaryDatabaseTarget::reserve("cli-shaped-open").unwrap(),
         );
         let path = authority.path().unwrap();
-        match foreign.kind {
-            DatabaseTargetKind::Directory => {
-                std::fs::create_dir(&path).unwrap();
-                std::fs::write(path.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
-            }
-            DatabaseTargetKind::File => std::fs::write(&path, REDB_HEADER).unwrap(),
-            DatabaseTargetKind::Other => {
-                unreachable!("the planted target is a file or a directory")
-            }
-        }
+        std::fs::write(&path, REDB_HEADER).unwrap();
 
         for _ in 0..2 {
             match open_database(&path) {
@@ -2203,21 +2160,9 @@ mod tests {
             }
         }
 
-        // The test, never Grax, removes the planted target; a real store can then take its place.
-        match foreign.kind {
-            DatabaseTargetKind::Directory => {
-                assert!(path.join("CURRENT").is_file());
-                std::fs::remove_file(path.join("CURRENT")).unwrap();
-                std::fs::remove_dir(&path).unwrap();
-            }
-            DatabaseTargetKind::File => {
-                assert_eq!(std::fs::read(&path).unwrap(), REDB_HEADER);
-                std::fs::remove_file(&path).unwrap();
-            }
-            DatabaseTargetKind::Other => {
-                unreachable!("the planted target is a file or a directory")
-            }
-        }
+        // The test, never Grax, removes the planted file; a real store can then take its place.
+        assert_eq!(std::fs::read(&path).unwrap(), REDB_HEADER);
+        std::fs::remove_file(&path).unwrap();
         let owned =
             OwnedTemporaryDatabase::create(&authority, |path| grax_storage::Database::create(path))
                 .unwrap();

@@ -702,7 +702,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn selected_redb_kind_probe_rejects_fifo_as_other() {
+    fn selected_engine_kind_probe_rejects_fifo_as_other() {
         use std::os::unix::fs::FileTypeExt;
         use std::process::Command;
 

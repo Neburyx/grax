@@ -25,7 +25,6 @@ edge grax-cli -> grax-storage
 edge grax-cli -> grax-wire
 edge grax-index -> grax-core
 edge grax-index -> grax-storage
-edge grax-index -> grax-topology
 edge grax-query -> grax-core
 edge grax-query -> grax-index
 edge grax-query -> grax-storage
@@ -39,7 +38,6 @@ edge grax-server -> grax-wire
 edge grax-storage -> fence-windows
 edge grax-storage -> grax-core
 edge grax-testkit -> grax-core
-edge grax-testkit -> grax-index
 edge grax-testkit -> grax-storage
 edge grax-testkit -> grax-topology
 edge grax-testkit -> grax-wire

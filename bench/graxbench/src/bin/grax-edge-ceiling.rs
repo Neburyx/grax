@@ -10,10 +10,10 @@
 //!
 //! **The 2x2 factorial (Core-P6B write-perf investigation).** Under schema v2 every `create_edge`
 //! writes three adjacency rows: `OUT_ADJ`/`OUT_PAIR` keyed by `src`, and `IN_ADJ` keyed by `dst`
-//! (`crates/grax-storage/src/tables.rs`). redb is a copy-on-write B-tree whose in-place fast path
-//! fires only for a page already dirtied in the current transaction, so a commit's cost tracks how
-//! many *distinct* leaves it touches — which makes each direction's key locality an independent
-//! factor. Crossing them separates the two:
+//! (`crates/grax-storage/src/tables.rs`). The experiment and the rates above are history from redb, a
+//! copy-on-write B-tree whose in-place fast path fired only for a page already dirtied in the current
+//! transaction, so a commit's cost tracked how many *distinct* leaves it touched — which made each
+//! direction's key locality an independent factor. Crossing them separates the two:
 //!
 //! | arm | iteration order | destination rule | `OUT_ADJ`/`OUT_PAIR` keys | `IN_ADJ` keys |
 //! |---|---|---|---|---|

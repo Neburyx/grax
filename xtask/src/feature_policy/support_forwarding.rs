@@ -90,16 +90,14 @@ const fn with_features(
 /// its self-reference, which enables the test-only `fault-injection` feature), and each consumer's
 /// edges to `grax-storage` and to the other consumers. An edge that is not listed fails the rule, so
 /// a new one is a reviewed change.
-pub const EDGES: [Edge; 47] = [
+pub const EDGES: [Edge; 45] = [
     edge(STORAGE, "grax-testkit", DependencyKind::Dev),
     edge(STORAGE, "grax-index", DependencyKind::Dev),
     edge(STORAGE, "grax-topology", DependencyKind::Dev),
     with_features(STORAGE, STORAGE, DependencyKind::Dev, &["fault-injection"]),
-    edge("grax-testkit", "grax-index", DependencyKind::Normal),
     edge("grax-testkit", "grax-topology", DependencyKind::Normal),
     edge("grax-testkit", STORAGE, DependencyKind::Normal),
     edge("grax-testkit", "grax", DependencyKind::Dev),
-    edge("grax-index", "grax-topology", DependencyKind::Normal),
     edge("grax-index", STORAGE, DependencyKind::Normal),
     edge("grax-index", "grax-testkit", DependencyKind::Dev),
     edge("grax-topology", STORAGE, DependencyKind::Normal),
@@ -541,7 +539,7 @@ mod tests {
         let mut missing = correct();
         package_mut(&mut missing, "grax-index")["dependencies"] = json!([]);
         let found = messages(violations(&missing));
-        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().all(|message| message
             .starts_with("incomplete graph evidence: no declaration of grax-index -> ")));
 

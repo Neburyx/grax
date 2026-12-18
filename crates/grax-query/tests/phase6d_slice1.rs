@@ -1,7 +1,7 @@
 //! Core-P6B Slice 1, sub-slice 1c, Story 4 gate: atomic/durable exact-set proof for the two-anchor
-//! `ApplySeek`/`Create` path (Stories 1-3) through a real redb failure harness. Proof-only, reason
+//! `ApplySeek`/`Create` path through a real engine failure harness. Proof-only, reason
 //! (b): a successful many-x-many statement commits atomically and remains exact after close/reopen;
-//! a mid-mutation logical-limit rollback and a durable redb commit failure each leave none of their
+//! a mid-mutation logical-limit rollback and a durable commit failure each leave none of their
 //! relationship set durable. This file keeps no shared test-support module with
 //! `phase6b_slice1.rs`/`phase6c_slice1.rs` (established per-file convention in this crate); every
 //! helper it needs is its own copy.
@@ -165,7 +165,7 @@ fn reference_cross_product(driving_tags: &[i64], applied_tags: &[i64]) -> Vec<(i
 
 /// A genuinely **read-only** run: no `WriteTxn`, no commit at all, over a `SnapshotRead`.
 /// Deliberately separate from `run_write_and_commit` -- reusing the write path for a plain `MATCH`
-/// would still call `WriteTxn::commit()` at the end (redb's own `commit_seq` advances on every
+/// would still call `WriteTxn::commit()` at the end (`commit_seq` advances on every
 /// `commit()` call regardless of whether anything was actually mutated), silently inflating
 /// `commit_seq` and this file's own governor-restoration baselines for every read this file issues.
 fn run(db: &Database, src: &str) -> Result<ResultSet, ExecError> {
@@ -276,8 +276,8 @@ fn assert_governor_restored(
 }
 
 /// After a failed durable commit the write lane's permit was released: a deadline-bounded
-/// `begin_write_controlled` is never left waiting for it. What that next write then meets is the
-/// engine's. redb poisons the handle, so it is refused with `Io`. RocksDB does not, so it succeeds,
+/// `begin_write_controlled` is never left waiting for it. The handle stays usable, so that next
+/// write succeeds,
 /// sees no `weight` key, no relationship and only `nodes` nodes, and commits. Returns the
 /// `commit_seq` a reopened database must show. Mirrors `phase5_statement.rs`'s own helper.
 fn assert_write_lane_after_failed_commit(db: &Database, base_seq: u64, nodes: u64) -> u64 {
@@ -305,9 +305,9 @@ fn assert_write_lane_after_failed_commit(db: &Database, base_seq: u64, nodes: u6
     }
 }
 
-/// The in-process handle invariants that must hold after any failed attempt, poisoned or not: no
+/// The in-process handle invariants that must hold after any failed attempt: no
 /// scheduler wake, no leaked write-txn registration, no queued-waiter permit/reservation. Mirrors
-/// `phase5_statement.rs`'s own `assert_no_wake_or_leaked_writer_05f4` exactly.
+/// `phase5_statement.rs`'s own `assert_no_wake_or_leaked_writer` exactly.
 fn assert_no_wake_or_leaked_writer(db: &Database, before_wakes: u64) {
     assert_eq!(
         db.post_commit_wake_count(),
@@ -854,12 +854,12 @@ fn staged_prefix_rolls_back_when_the_logical_write_limit_is_crossed() {
 }
 
 // ================================================================================================
-// Leg 3 (the reason-(b) fixture's own centerpiece): a durable redb commit failure leaves none of
-// its relationship set durable, and cleans up the poisoned handle without leaking anything.
+// Leg 3 (the reason-(b) fixture's own centerpiece): a durable commit failure leaves none of
+// its relationship set durable, and leaks nothing on the handle.
 // ================================================================================================
 
 #[test]
-fn durable_commit_failure_leaves_no_relationship_set_and_cleans_up_the_poisoned_handle() {
+fn durable_commit_failure_leaves_no_relationship_set_and_leaks_nothing() {
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("durable-commit-failure").unwrap(),
     );
@@ -881,11 +881,8 @@ fn durable_commit_failure_leaves_no_relationship_set_and_cleans_up_the_poisoned_
         2,
         "two applied-side persons must be seeded"
     );
-    // Captured *before* arming the plan: `Database::catalog()` unconditionally opens a fresh snapshot
-    // product, and on redb the fault plan's own one-shot self-clearing after the doomed commit fires
-    // does not "unpoison" the handle -- so `rel_type_id` must not be looked up via `db.catalog()`
-    // again after the failure, only before it (mirrors why `driving_ids`/`applied_ids` above are
-    // captured up front rather than re-derived post-failure).
+    // Captured *before* arming the plan, like `driving_ids`/`applied_ids` above, so nothing the checks
+    // compare against is re-derived after the failure.
     let (person_label, base_label_card, rel_type_id) = {
         let cat = db.catalog().unwrap();
         let person_label = cat
@@ -1008,7 +1005,7 @@ fn durable_commit_failure_leaves_no_relationship_set_and_cleans_up_the_poisoned_
         "exact staged (driving_tag, applied_tag) multiset, before the commit ever ran"
     );
 
-    // The first and last of these touch no storage, so they hold on a poisoned handle too.
+    // The first and last of these touch no storage.
     assert_no_wake_or_leaked_writer(db, before_wakes);
     let durable_seq = assert_write_lane_after_failed_commit(db, base_seq, base_nodes);
     assert_governor_restored(&gov, before_gov, "durable commit failure");

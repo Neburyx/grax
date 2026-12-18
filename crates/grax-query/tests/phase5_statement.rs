@@ -3104,9 +3104,9 @@ mod phase5_statement {
 
     /// After a failed durable commit the write lane's permit was released: a deadline-bounded
     /// `begin_write_controlled` is never left waiting for it (mirrors
-    /// `grax-storage/tests/phase5_ddl.rs::run_commit_backend_failure_scenario`). What that next write
-    /// then meets is the engine's. redb poisons the handle, so it is refused with `Io`. RocksDB does
-    /// not, so it succeeds, sees none of `labels` or `propkeys` and only `nodes` nodes, and commits.
+    /// `grax-storage/tests/phase5_ddl.rs::run_commit_backend_failure_scenario`). The handle stays
+    /// usable, so that next write succeeds, sees none of `labels` or `propkeys` and only `nodes`
+    /// nodes, and commits.
     /// Returns the `commit_seq` a reopened database must show.
     fn assert_write_lane_after_failed_commit(
         db: &Database,
@@ -3145,9 +3145,9 @@ mod phase5_statement {
         }
     }
 
-    /// The in-process handle invariants that must hold after any failed attempt, poisoned or not: no
+    /// The in-process handle invariants that must hold after any failed attempt: no
     /// scheduler wake, no leaked write-txn registration, no queued-waiter permit/reservation.
-    fn assert_no_wake_or_leaked_writer_05f4(db: &Database, before_wakes: u64) {
+    fn assert_no_wake_or_leaked_writer(db: &Database, before_wakes: u64) {
         assert_eq!(
             db.post_commit_wake_count(),
             before_wakes,
@@ -3438,7 +3438,7 @@ mod phase5_statement {
 
     /// The sole FI-04 neutral-constructor call site, shared by every commit-failure leg below (each
     /// arms the returned plan with its own unique payload via `arm_next_commit_failure_with_payload`).
-    fn open_backend_05f4(
+    fn open_backend(
         authority: &TemporaryCleanupAuthority,
     ) -> (OwnedTemporaryDatabase<Database>, FaultPlan) {
         let plan = FaultPlan::new();
@@ -3557,7 +3557,7 @@ mod phase5_statement {
         let authority = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve("statement-held-commit").unwrap(),
         );
-        let (owned, plan) = open_backend_05f4(&authority);
+        let (owned, plan) = open_backend(&authority);
         let db = owned.handle();
         let retained = db.catalog().unwrap();
         assert_eq!(retained.label_id("Held").unwrap(), None);
@@ -3632,7 +3632,7 @@ mod phase5_statement {
             let authority = TemporaryCleanupAuthority::new(
                 TemporaryDatabaseTarget::reserve("statement-failed-commit").unwrap(),
             );
-            let (owned, plan) = open_backend_05f4(&authority);
+            let (owned, plan) = open_backend(&authority);
             let db = owned.handle();
             let retained = db.catalog().unwrap();
             assert_eq!(retained.label_id("Unpublished").unwrap(), None);
@@ -3658,7 +3658,7 @@ mod phase5_statement {
             assert_eq!(retained.label_id("Unpublished").unwrap(), None, "`{src}`");
             assert_eq!(retained.propkey_id("field").unwrap(), None, "`{src}`");
             assert_names_unresolved(db, "Unpublished", "field");
-            assert_no_wake_or_leaked_writer_05f4(db, before_wakes);
+            assert_no_wake_or_leaked_writer(db, before_wakes);
             assert_eq!(db.commit_seq().unwrap(), before_seq, "`{src}`");
             assert_nothing_stored(db);
 
@@ -3879,7 +3879,7 @@ mod phase5_statement {
                 base_wakes,
                 "a rolled-back write never wakes the scheduler"
             );
-            assert_no_wake_or_leaked_writer_05f4(db, base_wakes);
+            assert_no_wake_or_leaked_writer(db, base_wakes);
             assert_governor_restored(&governor, base_gov, "leg2 plain write partial");
 
             // Forward direction, live handle, both a fresh catalog and the retained pre-attempt one:
@@ -4343,7 +4343,7 @@ mod phase5_statement {
                 base_seq,
                 "a rolled-back PROFILE write never commits"
             );
-            assert_no_wake_or_leaked_writer_05f4(db, base_wakes);
+            assert_no_wake_or_leaked_writer(db, base_wakes);
             assert_governor_restored(&governor, base_gov, "leg5 profile partial write");
 
             assert_staged_dictionary_absent(
@@ -4518,7 +4518,7 @@ mod phase5_statement {
                 "no mutation before compilation fails"
             );
             assert_eq!(db.commit_seq().unwrap(), base_seq);
-            assert_no_wake_or_leaked_writer_05f4(db, base_wakes);
+            assert_no_wake_or_leaked_writer(db, base_wakes);
             assert_governor_restored(&governor, base_gov, "leg6 profile failed write");
 
             {
@@ -4547,7 +4547,7 @@ mod phase5_statement {
             let authority = TemporaryCleanupAuthority::new(
                 TemporaryDatabaseTarget::reserve("05f4-leg7-plain-write-commit-fail").unwrap(),
             );
-            let (owned, plan) = open_backend_05f4(&authority);
+            let (owned, plan) = open_backend(&authority);
             let borrowed = owned.borrow();
             let db = borrowed.handle();
             let io_payload = "INJECTEDIOPAYLOAD05f4Leg7PlainWriteCommit-2b9e6d".to_string();
@@ -4605,7 +4605,7 @@ mod phase5_statement {
             // reaching a log field.
             assert_one_error_log(&captured, "storage", &[secret, &io_payload]);
 
-            assert_no_wake_or_leaked_writer_05f4(db, base_wakes);
+            assert_no_wake_or_leaked_writer(db, base_wakes);
             assert_eq!(
                 db.open_read_txn_count(),
                 0,
@@ -4659,7 +4659,7 @@ mod phase5_statement {
             let authority = TemporaryCleanupAuthority::new(
                 TemporaryDatabaseTarget::reserve("05f4-leg8-profile-write-commit-fail").unwrap(),
             );
-            let (owned, plan) = open_backend_05f4(&authority);
+            let (owned, plan) = open_backend(&authority);
             let borrowed = owned.borrow();
             let db = borrowed.handle();
             let io_payload = "INJECTEDIOPAYLOAD05f4Leg8ProfileWriteCommit-7f4a31".to_string();
@@ -4775,7 +4775,7 @@ mod phase5_statement {
             );
             assert_one_error_log(&captured, "storage", &[secret, &io_payload]);
 
-            assert_no_wake_or_leaked_writer_05f4(db, base_wakes);
+            assert_no_wake_or_leaked_writer(db, base_wakes);
             assert_eq!(
                 db.open_read_txn_count(),
                 0,
@@ -4903,7 +4903,7 @@ mod phase5_statement {
             );
             assert_eq!(db.open_read_txn_count(), 0);
             assert!(!db.write_txn_active());
-            assert_no_wake_or_leaked_writer_05f4(db, base_wakes);
+            assert_no_wake_or_leaked_writer(db, base_wakes);
             assert_governor_restored(&governor, base_gov, "leg9 duplicate CREATE INDEX");
 
             let view = db.snapshot_read().unwrap();
@@ -4983,7 +4983,7 @@ mod phase5_statement {
             );
             assert_eq!(db.open_read_txn_count(), 0);
             assert!(!db.write_txn_active());
-            assert_no_wake_or_leaked_writer_05f4(db, base_wakes);
+            assert_no_wake_or_leaked_writer(db, base_wakes);
             assert_governor_restored(&governor, base_gov, "leg10 drop index never-seen name");
 
             let view = db.snapshot_read().unwrap();
@@ -5094,7 +5094,7 @@ mod phase5_statement {
             );
             assert_eq!(db.open_read_txn_count(), 0);
             assert!(!db.write_txn_active());
-            assert_no_wake_or_leaked_writer_05f4(db, base_wakes);
+            assert_no_wake_or_leaked_writer(db, base_wakes);
             assert_governor_restored(&governor, base_gov, "leg11 drop index known no definition");
 
             let view = db.snapshot_read().unwrap();
@@ -6878,7 +6878,7 @@ mod phase5_statement {
             let authority = TemporaryCleanupAuthority::new(
                 TemporaryDatabaseTarget::reserve("05f5-fail-commit").unwrap(),
             );
-            let (owned, plan) = open_backend_05f4(&authority);
+            let (owned, plan) = open_backend(&authority);
             let borrowed = owned.borrow();
             let db = borrowed.handle();
             let io_payload = "INJECTEDIOPAYLOAD05f5CommitFail-7c3e9a".to_string();
@@ -6970,7 +6970,7 @@ mod phase5_statement {
                 &[secret, &io_payload],
             );
 
-            assert_no_wake_or_leaked_writer_05f4(db, base_wakes);
+            assert_no_wake_or_leaked_writer(db, base_wakes);
             assert_eq!(
             db.open_read_txn_count(),
             1,

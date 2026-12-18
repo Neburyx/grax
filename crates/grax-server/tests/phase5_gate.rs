@@ -12299,9 +12299,8 @@ mod phase5_gate {
         // reused (a stricter, documented, unrelated restriction). Every remaining storage handle/clone
         // must drop first: while `db`/`svc`/both adapters still hold live storage clones, Grax's
         // process-local path registry (`grax-storage/src/lock.rs`) rejects the reopen with a typed
-        // `DatabaseBusy` before the backend is touched at all. redb's own inode file lock would
-        // refuse the second open too -- P0B Spike 0 confirmed it holds same-process, not just
-        // cross-process -- but the registry answers first, so it is never reached here.
+        // `DatabaseBusy` before the backend is touched at all. The engine's own lock on the store would
+        // refuse the second open too, but the registry answers first, so it is never reached here.
         drop(http_adapter);
         drop(grpc_adapter);
         drop(svc);

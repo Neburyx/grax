@@ -32,8 +32,7 @@ impl RocksDatabaseOwner {
 
 #[cfg(any(test, feature = "fault-injection"))]
 impl RocksDatabaseOwner {
-    /// Runs the plan's armed faults against one pending commit, in the order the redb decorator
-    /// uses.
+    /// Runs the plan's armed faults against one pending commit, in a fixed order.
     pub(super) fn before_commit(&self, txn: &NativeTxn<'_>) -> Result<(), StorageError> {
         let Some(plan) = &self.faults else {
             return Ok(());

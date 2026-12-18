@@ -4529,9 +4529,7 @@ mod embedded_gate {
         // --- Leg 4: a genuine backend I/O failure during the WriteTxn's own durable commit -- proving a
         // real commit-time failure (not merely a pre-commit resource/domain rejection) still exposes no
         // outcome and no durable job/catalog row. Durable state is confirmed on a freshly reopened
-        // (non-backend-injected) handle: redb poisons the whole handle after a backend I/O failure
-        // ("Previous I/O error occurred. Please close and re-open the database"), and an engine that
-        // does not is checked the same way. ---
+        // (non-backend-injected) handle, whether or not the engine leaves the faulted one usable. ---
         {
             const MARKER: &str = "S4DdlCommitFailureMarker";
             let authority = TemporaryCleanupAuthority::new(

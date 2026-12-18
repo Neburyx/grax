@@ -184,7 +184,7 @@ fn read_property<R: QueryReadProduct>(
     // The catalog de-interning lookup stays inside the two branches that can actually use an
     // interned id. It is not free on either path: the execution path's `RefCatalog` deliberately
     // does not consult the shared `DictCache` (ADR-041 snapshot isolation -- see its type doc in
-    // `grax_storage::catalog`), so every call is an unconditional durable B-tree read via
+    // `grax_storage::catalog`), so every call is an unconditional durable point read via
     // `dict_id_raw`; `WriteTxn::catalog`'s `StoreCatalog` takes a `DictCache` mutex and falls
     // through to that same durable read on a miss. A map-valued base -- every `UNWIND $rows AS r`
     // row -- reads its own surface-name keys and needs no interned id at all, yet previously paid

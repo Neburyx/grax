@@ -720,7 +720,6 @@ dependencies = [
  "grax-core",
  "grax-storage",
  "grax-testkit",
- "grax-topology",
  "thiserror",
 ]
 
@@ -803,7 +802,6 @@ dependencies = [
  "getrandom 0.2.17",
  "grax",
  "grax-core",
- "grax-index",
  "grax-storage",
  "grax-topology",
  "grax-wire",

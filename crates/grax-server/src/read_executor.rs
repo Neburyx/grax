@@ -3885,6 +3885,29 @@ pub(crate) mod phase5_tests {
         n
     }
 
+    /// Await `future`, failing the test instead of hanging when it does not finish in time.
+    async fn bounded<T>(what: &str, future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), future)
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    /// Drain a handle to its terminal and return the `p.age` values, sorted. Fails on any error or on
+    /// a cell that is not an integer value.
+    async fn collect_ages(handle: &mut ServerReadHandle) -> Vec<i64> {
+        let mut ages = Vec::new();
+        while let Some(batch) = handle.next_batch().await.expect("clean drain") {
+            for row in batch.into_rows() {
+                match row.as_slice() {
+                    [grax_core::ResultCell::Value(Value::Int(age))] => ages.push(*age),
+                    other => panic!("unexpected row: {other:?}"),
+                }
+            }
+        }
+        ages.sort_unstable();
+        ages
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum PermitWaitCase {
         Streaming,
@@ -4044,6 +4067,184 @@ pub(crate) mod phase5_tests {
             0,
             "every permit returns after completion"
         );
+    }
+
+    // ---- concurrent admitted readers stay independent across a commit ---------------------------
+
+    #[tokio::test]
+    async fn concurrent_admitted_readers_stay_independent_and_stable_across_a_commit() {
+        const READERS: usize = 3;
+        const WAIT: Duration = Duration::from_secs(10);
+        let db = seeded_db("concurrent-readers");
+        let governor = db.governor().clone();
+        let mut exec = executor(&db, READERS, 8);
+        let src = "MATCH (p:Person) RETURN p.age";
+
+        let registry_baseline = db.storage().open_read_txn_count();
+        let query_baseline = governor.in_use_by(MemoryOwner::Query);
+        let output_baseline = governor.in_use_by(MemoryOwner::OutputChannel);
+        let inflight_baseline = exec.gate.inflight_available();
+        let permits_baseline = exec.sem.available_permits();
+        let seq_before = db.storage().commit_seq().expect("commit sequence");
+        let restored = |exec: &ServerReadExecutor| {
+            wait_until(|| {
+                db.storage().open_read_txn_count() == registry_baseline
+                    && exec.active_reads() == 0
+                    && exec.sem.available_permits() == permits_baseline
+                    && exec.gate.inflight_available() == inflight_baseline
+                    && governor.in_use_by(MemoryOwner::Query) == query_baseline
+                    && governor.in_use_by(MemoryOwner::OutputChannel) == output_baseline
+            })
+        };
+
+        // The values every reader opened before the write must keep seeing.
+        let mut first = bounded(
+            "baseline submission",
+            exec.execute_read(src.into(), HashMap::new(), CancellationToken::new()),
+        )
+        .await
+        .expect("baseline read");
+        let before_commit = bounded("baseline drain", collect_ages(&mut first)).await;
+        assert_eq!(before_commit, vec![36, 41, 45]);
+        drop(first);
+        assert!(restored(&exec), "the baseline read returns every resource");
+
+        // Park the readers one at a time, each behind its own gate, so a commit lands while all of
+        // them hold a snapshot that has not read a row yet.
+        let mut gates = Vec::new();
+        let mut handles = Vec::new();
+        for opened in 1..=READERS {
+            let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+            let latch = Arc::new(CapLatch::new(arrived_tx));
+            gates.push(OpenLatchOnDrop(Arc::clone(&latch)));
+            exec.hook.latch = Some(latch);
+            handles.push(
+                bounded(
+                    "reader submission",
+                    exec.execute_read(src.into(), HashMap::new(), CancellationToken::new()),
+                )
+                .await
+                .expect("admitted read"),
+            );
+            arrived_rx
+                .recv_timeout(WAIT)
+                .expect("the drive parks holding its snapshot");
+            assert_eq!(
+                db.storage().open_read_txn_count(),
+                registry_baseline + opened as u64,
+                "each admitted reader is its own registration"
+            );
+            assert_eq!(exec.active_reads(), opened);
+        }
+
+        // One commit that changes an existing value and adds a node, while every reader is held.
+        let changed = (0..16)
+            .map(grax_core::NodeId)
+            .find(|id| matches!(db.storage().node(*id), Ok(Some(_))))
+            .expect("a seeded node");
+        let old_age = db
+            .storage()
+            .node(changed)
+            .unwrap()
+            .unwrap()
+            .props
+            .values()
+            .find_map(|value| match value {
+                Value::Int(age) => Some(*age),
+                _ => None,
+            })
+            .expect("the seeded node has an integer age");
+        // The writer runs on a blocking worker and is awaited with a bound: if a regression made it
+        // wait for the parked readers, the test fails here instead of deadlocking.
+        let writer_db = (*db).clone();
+        let seq_after = bounded(
+            "commit while readers are parked",
+            tokio::task::spawn_blocking(move || {
+                let w = writer_db.storage().begin_write().expect("begin write");
+                let person = w.intern_label("Person").unwrap();
+                let age = w.intern_propkey("age").unwrap();
+                w.set_node_prop(changed, age, Value::Int(100)).unwrap();
+                let mut props = PropMap::new();
+                props.insert(age, Value::Int(99));
+                w.create_node(vec![person], props).unwrap();
+                w.commit().expect("commit")
+            }),
+        )
+        .await
+        .expect("writer task");
+        assert!(seq_after > seq_before, "the commit advances the sequence");
+        assert_eq!(
+            db.storage().open_read_txn_count(),
+            registry_baseline + READERS as u64,
+            "a commit leaves every reader's registration alone"
+        );
+        assert_eq!(exec.active_reads(), READERS);
+
+        // Release the readers out of creation order, one at a time. Each sees exactly what existed
+        // when it opened, and exactly one registration goes with it.
+        let mut released = [false; READERS];
+        for index in [1, 2, 0] {
+            gates[index].0.open();
+            assert_eq!(
+                bounded("drain", collect_ages(&mut handles[index])).await,
+                before_commit,
+                "reader {index} must not see the commit"
+            );
+            released[index] = true;
+            let remaining = released.iter().filter(|done| !**done).count();
+            assert!(
+                wait_until(
+                    || db.storage().open_read_txn_count() == registry_baseline + remaining as u64
+                ),
+                "reader {index} releases exactly its own registration"
+            );
+            assert!(wait_until(|| exec.active_reads() == remaining));
+            // No other reader moved: every unreleased gate is still closed with its drive parked
+            // behind it, so the counts above are exact and not an intermediate of coupled releases.
+            for (other, gate) in gates.iter().enumerate() {
+                let latch = &gate.0;
+                let parked = latch.active.load(SeqCst) == 1;
+                let closed = !*latch.gate_open.lock().unwrap();
+                if released[other] {
+                    assert!(!parked, "released reader {other} is past its gate");
+                } else {
+                    assert!(
+                        parked && closed,
+                        "reader {other} stays parked behind a closed gate"
+                    );
+                }
+            }
+            assert_eq!(
+                db.storage().open_read_txn_count(),
+                registry_baseline + remaining as u64
+            );
+            assert_eq!(exec.active_reads(), remaining);
+        }
+        drop(handles);
+        assert!(restored(&exec), "every reader returns every resource");
+        assert_eq!(db.storage().commit_seq().unwrap(), seq_after);
+
+        // A reader opened after the commit sees it.
+        exec.hook.latch = None;
+        let mut later = bounded(
+            "later submission",
+            exec.execute_read(src.into(), HashMap::new(), CancellationToken::new()),
+        )
+        .await
+        .expect("read after the commit");
+        let mut expected: Vec<i64> = before_commit
+            .iter()
+            .copied()
+            .filter(|age| *age != old_age)
+            .chain([100, 99])
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(
+            bounded("later drain", collect_ages(&mut later)).await,
+            expected
+        );
+        drop(later);
+        assert!(restored(&exec));
     }
 
     // ---- snapshot opens AFTER the permit, never before (poll-to-Pending) ------------------------

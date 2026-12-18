@@ -1,10 +1,9 @@
-//! Compiled witnesses for the obligation map in `BACKEND_ADDITION.md`, for the active backend.
+//! Compiled witnesses for the obligation map in `BACKEND_ADDITION.md`.
 //!
 //! Naming a type in the document proves neither that it implements a trait nor that a `Selected*`
 //! alias is that type, so each recorded binding is also a bound the compiler must prove. The pair
 //! recorded for a row is spelled from the same tokens as its proof, and the pairs must equal the
-//! document's column for the active backend. The other backend's column is checked at source level
-//! by `xtask feature-policy`.
+//! document's column of types.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -86,60 +85,6 @@ fn normalize(name: &str) -> String {
     }
 }
 
-#[cfg(feature = "backend-redb")]
-mod active {
-    use super::*;
-    use crate::kv::redb::{
-        RedbBorrowingTraversal, RedbDatabaseLifecycle, RedbDatabaseOwner,
-        RedbInitializationSession, RedbLocalRead, RedbLocalTraversal, RedbLocalTraversalOwner,
-        RedbMutationBatch, RedbSnapshot, RedbTraversal, RedbValueGuard, RedbWriteSession,
-        RedbWriteValueGuard,
-    };
-
-    pub(super) const COLUMN: usize = 2;
-
-    pub(super) fn trait_rows() -> Vec<Binding> {
-        vec![
-            implements!(DatabaseLifecycle: RedbDatabaseLifecycle),
-            implements!(DatabaseOwner: RedbDatabaseOwner),
-            implements!(InitializationSession: RedbInitializationSession),
-            implements!(WriteSession: RedbWriteSession<'static>),
-            implements!(
-                PointRead: RedbWriteSession<'static>,
-                RedbLocalRead<'static>,
-                redb::WriteTransaction,
-                RedbMutationBatch<'static>,
-                RedbSnapshot<()>
-            ),
-            implements!(ValueGuard: RedbWriteValueGuard, RedbValueGuard),
-            implements!(MutationBatch: RedbMutationBatch<'static>),
-            implements!(
-                BorrowingTraversal: RedbLocalTraversalOwner<'static>,
-                RedbMutationBatch<'static>
-            ),
-            implements!(BorrowingCursor: RedbBorrowingTraversal<'static>),
-            implements!(SnapshotTraversal: RedbSnapshot<()>),
-            implements!(OwnedTraversal: RedbTraversal<()>),
-            implements!(SnapshotDiagnostics: RedbSnapshot<()>),
-        ]
-    }
-
-    pub(super) fn alias_rows() -> Vec<Binding> {
-        vec![
-            alias_is!(SelectedDatabaseLifecycle = RedbDatabaseLifecycle),
-            alias_is!(SelectedDatabaseOwner = RedbDatabaseOwner),
-            alias_is!(SelectedInitializationSession = RedbInitializationSession),
-            alias_is!(SelectedSnapshot<()> = RedbSnapshot<()>),
-            alias_is!(SelectedWriteSession<'static> = RedbWriteSession<'static>),
-            alias_is!(SelectedMutationBatch<'static> = RedbMutationBatch<'static>),
-            alias_is!(SelectedLocalRead<'static> = RedbLocalRead<'static>),
-            alias_is!(SelectedLocalTraversal<'static> = RedbLocalTraversal<'static>),
-            alias_is!(SelectedOwnedTraversal = RedbTraversal<Arc<SnapshotPin>>),
-        ]
-    }
-}
-
-#[cfg(all(feature = "backend-rocksdb", not(feature = "backend-redb")))]
 mod active {
     use super::*;
     use crate::kv::rocks_impl::{
@@ -148,7 +93,7 @@ mod active {
         RocksTraversal, RocksValueGuard, RocksWriteSession,
     };
 
-    pub(super) const COLUMN: usize = 3;
+    pub(super) const COLUMN: usize = 2;
 
     pub(super) fn trait_rows() -> Vec<Binding> {
         vec![
@@ -240,8 +185,7 @@ fn witnessed() -> Vec<Binding> {
     rows
 }
 
-/// The document's obligation table: each row's obligation, with its types in `column` (2 for the
-/// redb selection, 3 for RocksDB).
+/// The document's obligation table: each row's obligation, with its types in `column`.
 fn document_column(document: &str, column: usize) -> Vec<Binding> {
     let mut in_map = false;
     let mut rows = Vec::new();
@@ -259,7 +203,7 @@ fn document_column(document: &str, column: usize) -> Vec<Binding> {
             .split('|')
             .map(str::trim)
             .collect();
-        assert_eq!(cells.len(), 4, "a map row has four cells: {line}");
+        assert_eq!(cells.len(), 3, "a map row has three cells: {line}");
         if cells[0] == "Obligation" || cells[0].chars().all(|c| c == '-') {
             continue;
         }

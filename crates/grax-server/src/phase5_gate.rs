@@ -28,7 +28,6 @@ use grax_core::{
     CancellationToken, Deadline, ErrorCode, MemoryOwner, ResourceLimit, StatementOutcome, Value,
 };
 use grax_query::{parse_statement, ExecError};
-#[cfg(feature = "backend-rocksdb")]
 use grax_storage::Catalog as _;
 use grax_storage::StorageError;
 use grax_testkit::{
@@ -8526,18 +8525,6 @@ async fn write_coalescing_a_panic_after_every_edge_4_win_still_finishes_every_su
             None,
         )
         .await;
-    #[cfg(feature = "backend-redb")]
-    assert!(
-        matches!(
-            post_fault,
-            Err(ServerWriteError::Query(GraxError::Storage(
-                StorageError::Io(_)
-            )))
-        ),
-        "the writer thread is still alive and answers promptly with a clear, typed storage error \
-         -- never a hang, and never a silent success against a corrupted backend: {post_fault:?}"
-    );
-    #[cfg(feature = "backend-rocksdb")]
     {
         assert!(
             post_fault.is_ok(),

@@ -38,10 +38,7 @@ fn open_preserves_uuid_verbatim() {
     reopened.close().unwrap();
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
+#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn byte_copy_preserves_lineage_and_entities_compare_equal() {
     let orig_authority =

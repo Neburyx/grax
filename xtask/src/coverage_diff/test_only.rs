@@ -79,16 +79,7 @@ fn parent_candidates(path: &RepoPath) -> Option<(String, Vec<RepoPath>)> {
 /// The one declaration of the module a file defines, with the parent file that holds it.
 pub(super) struct Declaration {
     pub parent: RepoPath,
-    pub parent_file: syn::File,
     pub attrs: Vec<Attribute>,
-}
-
-/// Whether `path` is a crate root: `crates/<pkg>/src/lib.rs` or `main.rs`.
-pub(super) fn is_crate_root(path: &RepoPath) -> bool {
-    matches!(
-        path.as_str().split('/').collect::<Vec<_>>().as_slice(),
-        ["crates", _, "src", "lib.rs" | "main.rs"]
-    )
 }
 
 /// The declaration of the module `path` defines, or `None` unless it is proven: exactly one
@@ -153,7 +144,6 @@ pub(super) fn declaration(
     Some(Declaration {
         parent: parent.clone(),
         attrs: found.attrs.clone(),
-        parent_file,
     })
 }
 

@@ -1684,7 +1684,6 @@ impl LineageFixture {
 
     /// Build a second database from the seed's writes, for an engine that cannot copy one. The
     /// fixture owns it like a copy, but it has a database id of its own.
-    #[cfg(feature = "backend-rocksdb")]
     fn replay_into(&mut self, tag: &str) -> std::path::PathBuf {
         let target = LineageDatabasePath::reserve(tag);
         let (_, seeded) = seed_database(&target);
@@ -1750,10 +1749,7 @@ impl LineageFixture {
 /// the edge or the nested `Value::List(Value::Map)` were dropped from the seed — while the plan
 /// claimed the required shape's presence was asserted. Stories 8 and 9 depend on exactly that shape
 /// existing, so it is now checked structurally.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
+#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn the_seeds_committed_content_survives_into_a_copy() {
     let mut fixture = LineageFixture::seed("lineage-seed");
@@ -1868,10 +1864,7 @@ fn the_seeds_committed_content_survives_into_a_copy() {
 }
 
 /// Every copy carries the seed's lineage UUID.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
+#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn every_copy_carries_the_seeds_lineage_uuid() {
     let mut fixture = LineageFixture::seed("lineage-uuid");
@@ -1906,10 +1899,7 @@ fn two_independently_created_databases_do_not_share_a_lineage() {
 }
 
 /// One copy's writes never become another copy's starting state (spec line 362).
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
+#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn copies_are_independent_so_one_runs_writes_do_not_become_anothers_starting_state() {
     let mut fixture = LineageFixture::seed("lineage-isolation");
@@ -1946,10 +1936,6 @@ fn lineage_cleanup_preserves_a_live_database_for_closed_retry() {
     let db = guard.create().expect("create the live lineage database");
 
     drop(guard);
-    // A directory database is present while its `CURRENT` file is.
-    #[cfg(feature = "backend-redb")]
-    let marker = path.clone();
-    #[cfg(feature = "backend-rocksdb")]
     let marker = path.join("CURRENT");
     assert!(
         marker.is_file(),
@@ -1981,10 +1967,7 @@ fn the_seed_is_closed_once_the_fixture_returns() {
 
 /// The two-path discipline in practice: a server owns one copy while the test opens the *other*
 /// embedded, with no `DatabaseBusy` lock race, and both are torn down deterministically.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
+#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn a_copy_opens_alongside_the_server_without_a_lock_race() {
     let mut fixture = LineageFixture::seed("lineage-two-path");
@@ -2086,14 +2069,6 @@ fn pair_databases(
     fixture: &mut LineageFixture,
     tag: &str,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
-    #[cfg(feature = "backend-redb")]
-    {
-        (
-            fixture.copy_to(&format!("{tag}-embedded")),
-            fixture.copy_to(&format!("{tag}-remote")),
-        )
-    }
-    #[cfg(feature = "backend-rocksdb")]
     {
         (
             fixture.seed.path.clone(),
@@ -2118,19 +2093,11 @@ fn assert_pair_parity(
     remote: &[CanonicalProjection],
     remote_db: grax_core::DatabaseId,
 ) {
-    // Copies of one database agree as they are.
-    #[cfg(feature = "backend-redb")]
-    assert_eq!(
-        embedded, remote,
-        "the embedded and remote legs must agree on every canonical projection, in order"
-    );
-
     let embedded_erased = erase_database_id(embedded, embedded_db, "embedded");
     let remote_erased = erase_database_id(remote, remote_db, "remote");
 
     // Two separately created databases must be told apart on the mixed node and edge list of the
     // tenth statement, or identity is not taking part in the comparison.
-    #[cfg(feature = "backend-rocksdb")]
     assert_ne!(
         embedded.get(9),
         remote.get(9),
@@ -2940,10 +2907,7 @@ const TIMING_PROBE_BODY: &str = "RETURN 1 AS value;";
 /// two unrelated databases, which ADR-043/045 would give distinct UUIDs and which would make
 /// entity-bearing cells falsely unequal. Where it cannot, [`assert_pair_parity`] accounts for the
 /// two ids instead.
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
+#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn the_pair_uses_two_independent_copies_of_one_lineage() {
     let mut fixture = LineageFixture::seed("pair-lineage");
@@ -3805,16 +3769,6 @@ mod phase6_gate {
         let (embedded_path, remote_path) = pair_databases(&mut fixture, "pair");
         let embedded_db = database_id_of(&fixture, &embedded_path);
         let remote_db = database_id_of(&fixture, &remote_path);
-
-        // Checked before either leg runs: a lineage regression must fail HERE, with a message naming the
-        // cause, rather than surfacing downstream as an inscrutable parity mismatch.
-        #[cfg(feature = "backend-redb")]
-        for (id, which) in [(embedded_db, "embedded"), (remote_db, "remote")] {
-            assert_eq!(
-                id, fixture.lineage,
-                "the {which} copy must be an independent copy of the SEED's lineage"
-            );
-        }
 
         let embedded = embedded_leg(&embedded_path, PAIR_SCRIPT, "pair-embedded");
         let remote = connect_leg(&fixture, &remote_path, PAIR_SCRIPT, "pair-remote");

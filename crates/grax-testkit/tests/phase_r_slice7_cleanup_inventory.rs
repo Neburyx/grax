@@ -78,19 +78,16 @@ const SLICE_7M_STORY_7: SemanticInventory = SemanticInventory::new(9, 0, 6, 16, 
 // The 38D row was spot-checked through ten live selected-destruction consumers.
 const ALREADY_PORTABLE_SELECTED_DESTRUCTION: SemanticInventory =
     SemanticInventory::new(0, 0, 38, 0, 0);
-// Unlike the three larger rows, E is small and acceptance-critical, so its seven identities and
+// Unlike the three larger rows, E is small and acceptance-critical, so its four identities and
 // source witnesses are fully proved below rather than merely cited and sampled.
 const SELECTED_LIFECYCLE_IMPLEMENTATION_TERMINALS: SemanticInventory =
-    SemanticInventory::new(0, 0, 7, 0, 0);
+    SemanticInventory::new(0, 0, 4, 0, 0);
 // The 14D/2C row was spot-checked through four live operations spanning both classifications.
 const COPY_OPERATIONS: SemanticInventory = SemanticInventory::new(0, 0, 14, 2, 0);
 // The 37D/2C/15F row was spot-checked through fifteen live operations spanning all classifications.
 const MEASUREMENT_OPERATIONS: SemanticInventory = SemanticInventory::new(0, 0, 37, 2, 15);
 
-const E_IMPLEMENTATION_SPANS: [&str; 7] = [
-    "redb/mod.rs::SelectedDatabaseLifecycle::destroy/existing-file-remove",
-    "lifecycle.rs::DatabaseCopyAttempt::cleanup/file-staging-remove",
-    "lifecycle.rs::publish_file_no_replace/windows-staging-name-remove",
+const E_IMPLEMENTATION_SPANS: [&str; 4] = [
     "lifecycle.rs::quarantine_and_remove_owned_directory/rename-failure-quarantine-remove",
     "lifecycle.rs::quarantine_and_remove_owned_directory/validation-failure-quarantine-remove",
     "lifecycle.rs::quarantine_and_remove_owned_directory/success-quarantine-remove",
@@ -348,9 +345,9 @@ fn completed_slice7_cohorts_and_7m_increments_are_exact() {
     );
 
     // The complete ledger adds the three cited-and-proportionally-spot-checked broader rows plus
-    // E, whose complete seven-span identity and E ⊆ D proof is executable below. This remains an
+    // E, whose complete four-span identity and E ⊆ D proof is executable below. This remains an
     // arithmetic aggregation of historically verified cohorts, not a new monolithic identity
-    // proof for all 1,889 operations.
+    // proof for all 1,886 operations.
     let complete_operation_ledger = whole_slice7
         .add(ALREADY_PORTABLE_SELECTED_DESTRUCTION)
         .add(SELECTED_LIFECYCLE_IMPLEMENTATION_TERMINALS)
@@ -358,9 +355,9 @@ fn completed_slice7_cohorts_and_7m_increments_are_exact() {
         .add(MEASUREMENT_OPERATIONS);
     assert_eq!(
         complete_operation_ledger,
-        SemanticInventory::new(196, 2_000, 1_642, 157, 90)
+        SemanticInventory::new(196, 2_000, 1_639, 157, 90)
     );
-    assert_eq!(complete_operation_ledger.cleanup(), 1_889);
+    assert_eq!(complete_operation_ledger.cleanup(), 1_886);
 }
 
 #[test]
@@ -484,7 +481,7 @@ fn slice_7m_story_7_external_driver_partition_and_source_ledger_are_exact() {
 }
 
 #[test]
-fn selected_lifecycle_implementation_exception_set_remains_exactly_seven_d_spans() {
+fn selected_lifecycle_implementation_exception_set_remains_exactly_four_d_spans() {
     let database: BTreeSet<_> = E_IMPLEMENTATION_SPANS.into_iter().collect();
     let companion: BTreeSet<&str> = BTreeSet::new();
     let falsification: BTreeSet<&str> = BTreeSet::new();
@@ -514,43 +511,26 @@ fn selected_lifecycle_implementation_exception_set_remains_exactly_seven_d_spans
     );
 
     let root = workspace_root();
-    let redb =
-        std::fs::read_to_string(root.join("crates/grax-storage/src/kv/redb/mod.rs")).unwrap();
     let lifecycle =
         std::fs::read_to_string(root.join("crates/grax-storage/src/kv/lifecycle.rs")).unwrap();
     let source_witnesses = [
         (
             E_IMPLEMENTATION_SPANS[0],
-            &redb,
-            "std::fs::remove_file(target.path()).map_err(io)",
-        ),
-        (
-            E_IMPLEMENTATION_SPANS[1],
-            &lifecycle,
-            "std::fs::remove_file(staging_path).map_err(io_error)",
-        ),
-        (
-            E_IMPLEMENTATION_SPANS[2],
-            &lifecycle,
-            "std::fs::remove_file(source).map_err(io_error)",
-        ),
-        (
-            E_IMPLEMENTATION_SPANS[3],
             &lifecycle,
             "if let Err(error) = rename_no_replace(root, &staged) {\n        let _ = std::fs::remove_dir(&quarantine);",
         ),
         (
-            E_IMPLEMENTATION_SPANS[4],
+            E_IMPLEMENTATION_SPANS[1],
             &lifecycle,
             "let _ = rename_no_replace(&staged, root);\n        let _ = std::fs::remove_dir(&quarantine);",
         ),
         (
-            E_IMPLEMENTATION_SPANS[5],
+            E_IMPLEMENTATION_SPANS[2],
             &lifecycle,
             "std::fs::remove_dir(&quarantine).map_err(|error| StorageError::Io(error.to_string()))",
         ),
         (
-            E_IMPLEMENTATION_SPANS[6],
+            E_IMPLEMENTATION_SPANS[3],
             &lifecycle,
             "std::fs::remove_dir_all(root).map_err(|error| StorageError::Io(error.to_string()))",
         ),

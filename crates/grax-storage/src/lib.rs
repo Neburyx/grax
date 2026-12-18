@@ -25,10 +25,7 @@ pub use db::{
     SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
-#[cfg(all(
-    any(test, feature = "fault-injection"),
-    any(feature = "backend-redb", feature = "backend-rocksdb")
-))]
+#[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::fault::FaultPlan;
 pub use kv::identity::{

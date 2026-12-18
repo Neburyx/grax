@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use grax_core::{DatabaseId, EdgeId, NodeId, PropKeyId, RelTypeId, Value};
-#[cfg(feature = "backend-rocksdb")]
 use grax_storage::MaintenanceOutcome;
 use grax_storage::{destroy_database, Database, MeasurementAvailability};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
@@ -15,10 +14,7 @@ fn temporary_authority(tag: &str) -> TemporaryCleanupAuthority {
     TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap())
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
+#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn reset_closed_database_replaces_stale_lineage_and_content() {
     let base_authority = temporary_authority("grax-r7b-benchmark-base");
@@ -116,7 +112,6 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
     seed_db_space_source(&source_authority);
     // The stored-byte figure is compared across a reopen below. A directory store rewrites its
     // files after one until maintenance has settled it.
-    #[cfg(feature = "backend-rocksdb")]
     settle(&source);
 
     let measurement = Command::new(env!("CARGO_BIN_EXE_db-space"))
@@ -174,12 +169,6 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
         report["per_edge"][LEGACY_LOGICAL_KEY]
     );
     assert!(report["store_wal_bytes"].is_null());
-    #[cfg(feature = "backend-redb")]
-    {
-        assert!(report["store_live_bytes"].is_null());
-        assert!(report["store_file_count"].is_null());
-    }
-    #[cfg(feature = "backend-rocksdb")]
     {
         assert!(report["store_live_bytes"].is_u64());
         assert!(report["store_file_count"].is_u64());
@@ -240,10 +229,7 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
     source_authority.checked_cleanup().unwrap();
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
+#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn db_space_copy_command_preserves_lineage_and_content() {
     let source_authority = temporary_authority("grax-r7b-db-space-copy-source");
@@ -327,7 +313,6 @@ fn seed_db_space_source(authority: &TemporaryCleanupAuthority) -> SeededSource {
 }
 
 /// Maintain the closed database at `path` until there is nothing left to do.
-#[cfg(feature = "backend-rocksdb")]
 fn settle(path: &std::path::Path) {
     let mut database = Database::open(path).unwrap();
     let settled = (0..3).any(|_| {

@@ -3108,7 +3108,6 @@ mod phase5_statement {
     /// then meets is the engine's. redb poisons the handle, so it is refused with `Io`. RocksDB does
     /// not, so it succeeds, sees none of `labels` or `propkeys` and only `nodes` nodes, and commits.
     /// Returns the `commit_seq` a reopened database must show.
-    #[cfg_attr(feature = "backend-redb", allow(unused_variables))]
     fn assert_write_lane_after_failed_commit(
         db: &Database,
         base_seq: u64,
@@ -3125,16 +3124,6 @@ mod phase5_statement {
                  out acquiring the lane)"
             );
         }
-        #[cfg(feature = "backend-redb")]
-        match next {
-            Err(StorageError::Io(_)) => base_seq,
-            Ok(w) => {
-                w.rollback();
-                panic!("begin_write unexpectedly succeeded on a poisoned handle");
-            }
-            Err(other) => panic!("expected Io from the poisoned redb handle, got {other:?}"),
-        }
-        #[cfg(feature = "backend-rocksdb")]
         {
             let w = next.unwrap_or_else(|error| panic!("the next write must succeed: {error:?}"));
             {
@@ -5425,101 +5414,6 @@ mod phase5_statement {
         }
     }
 
-    /// Slice 05f5 review correction, finding 2B: a narrow, test-local source-order proof over the real
-    /// storage terminal boundary (never a loose whole-file grep). Phase R 1c keeps the public
-    /// `WriteTxn::commit` shape, funnels it through `commit_inner`, and moves the redb commit itself into
-    /// the selected adapter. Brace-isolate both production bodies, then require the selected-session
-    /// commit, dictionary publication, effects consumption, and scheduler wake exactly once and in that
-    /// source order, with exactly one real redb commit in the adapter (ADR-041/048).
-    /// This rejects both "effects consumed before/without a durable commit" and "effects published more
-    /// than once" -- either would let a failed durable commit still reach effects consumption, or publish
-    /// one commit's effects twice -- without adding any production hook: it reads and reasons about the
-    /// real source text, never instruments it.
-    #[cfg(feature = "backend-redb")]
-    fn assert_write_txn_commit_publishes_in_order() {
-        const DB_SRC: &str = include_str!("../../grax-storage/src/db.rs");
-        const REDB_SRC: &str = include_str!("../../grax-storage/src/kv/redb/mod.rs");
-
-        fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
-            assert_eq!(
-                source.matches(signature).count(),
-                1,
-                "expected exactly one `{signature}` definition"
-            );
-            let sig_start = source
-                .find(signature)
-                .unwrap_or_else(|| panic!("`{signature}` must be present"));
-            let after_sig = &source[sig_start..];
-            let body_start = after_sig
-                .find('{')
-                .unwrap_or_else(|| panic!("`{signature}` must be followed by a `{{` body"));
-
-            let mut depth: i32 = 0;
-            let mut body_end = None;
-            for (i, c) in after_sig[body_start..].char_indices() {
-                match c {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            body_end = Some(body_start + i + 1);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            &after_sig[body_start..body_end.expect("unbalanced function braces")]
-        }
-
-        const COMMIT_SIGNATURE: &str = "pub fn commit(mut self) -> Result<u64, StorageError>";
-        let wrapper = function_body(DB_SRC, COMMIT_SIGNATURE);
-        assert_eq!(wrapper.matches("self.commit_inner(|| Ok(()))").count(), 1);
-
-        let body = function_body(DB_SRC, "fn commit_inner(");
-
-        const SELECTED_COMMIT: &str = ".commit()?;";
-        const DICT_PUBLISH: &str = "self.dict.publish(";
-        const EFFECTS_CONSUME: &str = ".consume(";
-        const SCHEDULER_WAKE: &str = "self.core.publish_scheduler_wake()";
-
-        for (label, needle) in [
-            ("selected-session commit", SELECTED_COMMIT),
-            ("dictionary publication", DICT_PUBLISH),
-            ("effects consumption", EFFECTS_CONSUME),
-            ("scheduler wake", SCHEDULER_WAKE),
-        ] {
-            let count = body.matches(needle).count();
-            assert_eq!(
-                count, 1,
-                "WriteTxn::commit_inner's body must contain exactly one {label} call ({needle:?}), got \
-             {count} in:\n{body}"
-            );
-        }
-
-        let commit_pos = body.find(SELECTED_COMMIT).unwrap();
-        let publish_pos = body.find(DICT_PUBLISH).unwrap();
-        let consume_pos = body.find(EFFECTS_CONSUME).unwrap();
-        let wake_pos = body.find(SCHEDULER_WAKE).unwrap();
-
-        assert!(
-        commit_pos < publish_pos && publish_pos < consume_pos && consume_pos < wake_pos,
-        "WriteTxn::commit_inner must run selected-session commit -> dictionary publication -> effects \
-         consumption -> scheduler wake, in exactly that source order; got offsets \
-         commit={commit_pos} publish={publish_pos} consume={consume_pos} wake={wake_pos} in:\n{body}"
-        );
-
-        let adapter_commit =
-            function_body(REDB_SRC, "fn commit(self) -> Result<u64, StorageError>");
-        assert_eq!(
-            adapter_commit
-                .matches("self.txn.commit().map_err(io)?;")
-                .count(),
-            1,
-            "selected redb adapter must contain exactly one real durable commit"
-        );
-    }
-
     /// Total table cardinality for `index_by_definition`/`index_jobs` after one successful `CREATE
     /// INDEX` (or a rejected duplicate that must leave that exact state unchanged) -- not merely that
     /// the intended definition/job exists, and not merely that `due_index_jobs()`/the next
@@ -5716,12 +5610,6 @@ mod phase5_statement {
         // executes exactly once, structurally, before any behavioral assertion below -- see this
         // function's own doc comment for why the structural proof is necessary at all.
         assert_execute_statement_dispatches_and_executes_exactly_once();
-
-        // Slice 05f5 review correction, finding 2B: prove `WriteTxn::commit` durably commits before
-        // ever publishing dictionary entries, consuming effects, or waking the scheduler, structurally,
-        // before any behavioral assertion below.
-        #[cfg(feature = "backend-redb")]
-        assert_write_txn_commit_publishes_in_order();
 
         // Slice 05f5 review correction, finding 2: prove the read lane's `EXPLAIN` arm is exactly
         // render-and-drop -- no hidden execution of the read whose discarded result would otherwise be

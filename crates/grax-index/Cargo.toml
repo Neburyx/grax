@@ -6,13 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Grax index trait (planner-facing): seek/DDL/cardinality. Consumes storage's OrderKey."
 
-[features]
-default = ["backend-redb"]
-# Forwards the storage backend selection; the edges below enable no `grax-storage` default, so this
-# feature is how a build of this crate selects one.
-backend-redb = ["grax-storage/backend-redb"]
-backend-rocksdb = ["grax-storage/backend-rocksdb"]
-
 [dependencies]
 grax-core.workspace = true
 grax-storage = { path = "../grax-storage", default-features = false }

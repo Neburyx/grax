@@ -301,11 +301,6 @@ mod tests {
         /// A stand-in for an existing database, in the shape this engine stores one.
         #[cfg(unix)]
         fn database(&self, relative: &str) -> PathBuf {
-            #[cfg(feature = "backend-redb")]
-            {
-                self.file(relative)
-            }
-            #[cfg(feature = "backend-rocksdb")]
             {
                 let path = self.mkdir(relative);
                 set_mode(&path, 0o700);
@@ -315,11 +310,6 @@ mod tests {
 
         /// The shape this engine does not store a database in.
         fn wrong_kind(&self, relative: &str) -> PathBuf {
-            #[cfg(feature = "backend-redb")]
-            {
-                self.mkdir(relative)
-            }
-            #[cfg(feature = "backend-rocksdb")]
             {
                 self.file(relative)
             }
@@ -393,11 +383,6 @@ mod tests {
     /// Whether this process can really read and write the database at `path`.
     #[cfg(unix)]
     fn can_open_read_write(path: &Path) -> bool {
-        #[cfg(feature = "backend-redb")]
-        {
-            OpenOptions::new().read(true).write(true).open(path).is_ok()
-        }
-        #[cfg(feature = "backend-rocksdb")]
         {
             fs::read_dir(path).is_ok() && can_create_file(path)
         }
@@ -622,10 +607,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn open_or_create_permissions_distinguish_existing_targets_and_permission_classes() {
-        // A directory also needs its search bit wherever a file needs none.
-        #[cfg(feature = "backend-redb")]
-        const OWNER_ONLY: u32 = 0o600;
-        #[cfg(feature = "backend-rocksdb")]
         const OWNER_ONLY: u32 = 0o700;
 
         let fixture = Fixture::new("permissions");
@@ -680,7 +661,6 @@ mod tests {
         validate_database_path(Path::new("mismatched-target.db"), &context).unwrap();
 
         // A directory database that can be listed but not searched cannot be opened.
-        #[cfg(feature = "backend-rocksdb")]
         {
             let unsearchable = fixture.database("unsearchable.db");
             set_mode(&unsearchable, 0o600);
@@ -708,10 +688,6 @@ mod tests {
 
     #[test]
     fn selected_kind_probe_can_admit_the_other_kind_without_rewriting_context_policy() {
-        #[cfg(feature = "backend-redb")]
-        const OTHER_KIND: grax_storage::DatabaseTargetKind =
-            grax_storage::DatabaseTargetKind::Directory;
-        #[cfg(feature = "backend-rocksdb")]
         const OTHER_KIND: grax_storage::DatabaseTargetKind = grax_storage::DatabaseTargetKind::File;
 
         let fixture = Fixture::new("selected-other-shape");

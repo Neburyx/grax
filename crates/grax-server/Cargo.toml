@@ -54,11 +54,6 @@ tokio-stream.workspace = true
 rustix.workspace = true
 
 [features]
-# These edges enable no `grax-storage` default, so these features are how a build of this crate selects a
-# storage backend. Each forwards to `grax-storage` alone.
-default = ["backend-redb"]
-backend-redb = ["grax-storage/backend-redb"]
-backend-rocksdb = ["grax-storage/backend-rocksdb"]
 # Test seam, off in every production build: `ExecutionService::hold_reads_until_dropped` parks reads
 # inside their execution permit so a test can hold a cap's worth of reads at one instant. It is
 # unified on for this crate's own test and bench targets by the self dev-dependency below, so no
@@ -91,7 +86,7 @@ http-body-util.workspace = true
 # `phase5_gate.rs` arm the neutral `FaultPlan` seam on a storage handle), under a `--workspace` build.
 grax-storage = { path = "../grax-storage", default-features = false, features = ["fault-injection"] }
 # Unifies the `occupier-hold` feature on for this crate's own test and bench targets. It takes no
-# default, so this edge never selects a storage backend of its own; a normal build never sees it.
+# default; a normal build never sees it.
 grax-server = { path = ".", default-features = false, features = ["occupier-hold"] }
 # Test-only (Slice 13b): `tower::ServiceExt::oneshot` drives the `axum::Router` in-process, with no
 # socket bind. Never a production dependency (Slice 13b builds only the `Router`, not a served

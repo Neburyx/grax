@@ -1,20 +1,21 @@
-//! The source-level check of the storage backend map (`kv/BACKEND_ADDITION.md`), for both
-//! selections at once. It parses the `kv` sources with `syn`, so it never compiles either backend,
-//! and fails when an obligation or a recorded binding names no implementation, or the map names one
-//! that does not exist. It reads `cfg` attributes and does not evaluate them. What only the compiler
-//! can prove (that a recorded type satisfies its trait, that an alias is that type) is checked by the
-//! witnesses in `grax-storage` for the active selection.
+//! The source-level check of the storage backend map (`kv/BACKEND_ADDITION.md`). It parses the `kv`
+//! sources with `syn`, so it never compiles the backend, and fails when an obligation or a recorded
+//! binding names no implementation, or the map names one that does not exist. It reads `cfg`
+//! attributes and does not evaluate them. What only the compiler can prove (that a recorded type
+//! satisfies its trait, that an alias is that type) is checked by the witnesses in `grax-storage`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use syn::{Attribute, Item, Meta, Type};
 
-use super::{workspace_root, Violation, BACKEND_FEATURE, ROCKSDB_BACKEND_FEATURE};
+use super::{workspace_root, Violation};
 
 const KV_DIR: &str = "crates/grax-storage/src/kv";
 const MAP_FILE: &str = "BACKEND_ADDITION.md";
 const MAP_HEADING: &str = "## Obligation map";
+/// The `kv` directory of the backend whose types the map records.
+const BACKEND_DIR: &str = "rocks_impl";
 
 /// The sources the check reads: `kv` files by path relative to the `kv` directory, and the map.
 pub struct Sources {
@@ -22,33 +23,10 @@ pub struct Sources {
     pub map: String,
 }
 
-struct Selection {
-    column: usize,
-    directory: &'static str,
-    predicate: String,
-}
-
-fn selections() -> [Selection; 2] {
-    [
-        Selection {
-            column: 2,
-            directory: concat!("re", "db"),
-            predicate: format!("feature=\"{BACKEND_FEATURE}\""),
-        },
-        Selection {
-            column: 3,
-            directory: "rocks_impl",
-            predicate: format!(
-                "all(feature=\"{ROCKSDB_BACKEND_FEATURE}\",not(feature=\"{BACKEND_FEATURE}\"))"
-            ),
-        },
-    ]
-}
-
 struct Row {
     obligation: String,
     kind: String,
-    cells: [Vec<String>; 2],
+    types: Vec<String>,
 }
 
 /// A name without spaces, backticks or generic arguments.
@@ -77,9 +55,9 @@ fn parse_map(map: &str) -> Result<Vec<Row>, Violation> {
             .split('|')
             .map(str::trim)
             .collect();
-        if cells.len() != 4 {
+        if cells.len() != 3 {
             return Err(Violation(format!(
-                "map row does not have four cells: {line}"
+                "map row does not have three cells: {line}"
             )));
         }
         if cells[0] == "Obligation" || cells[0].chars().all(|c| c == '-') {
@@ -95,7 +73,7 @@ fn parse_map(map: &str) -> Result<Vec<Row>, Violation> {
         rows.push(Row {
             obligation: normalize(cells[0]),
             kind: cells[1].to_owned(),
-            cells: [names(cells[2]), names(cells[3])],
+            types: names(cells[2]),
         });
     }
     if rows.is_empty() {
@@ -274,18 +252,13 @@ fn adapter_tree(
     Ok(tree)
 }
 
-fn one_type<'a>(
-    row: &Row,
-    cell: &'a [String],
-    selection: &Selection,
-    out: &mut Vec<Violation>,
-) -> Option<&'a str> {
-    match cell {
+fn one_type<'a>(row: &'a Row, out: &mut Vec<Violation>) -> Option<&'a str> {
+    match row.types.as_slice() {
         [name] => Some(name),
-        _ => {
+        found => {
             out.push(Violation(format!(
-                "`{}` must record exactly one type for the `{}` selection, found {cell:?}",
-                row.obligation, selection.directory
+                "`{}` must record exactly one type, found {found:?}",
+                row.obligation
             )));
             None
         }
@@ -326,115 +299,103 @@ pub fn violations(sources: &Sources) -> Vec<Violation> {
         }
     }
 
-    for selection in selections() {
-        let tree = match adapter_tree(&sources.files, selection.directory, &neutral.traits) {
-            Ok(tree) => tree,
-            Err(violation) => {
-                out.push(violation);
-                continue;
-            }
-        };
-        fn cell<'r>(row: &'r Row, selection: &Selection) -> &'r [String] {
-            &row.cells[selection.column - 2]
+    let tree = match adapter_tree(&sources.files, BACKEND_DIR, &neutral.traits) {
+        Ok(tree) => tree,
+        Err(violation) => {
+            out.push(violation);
+            return out;
         }
-        let arm_type = |alias: &str| -> Option<String> {
-            let arms = neutral.aliases.get(alias)?;
-            let matching: Vec<_> = arms
-                .iter()
-                .filter(|(predicate, _)| *predicate == selection.predicate)
-                .collect();
-            (matching.len() == 1).then(|| matching[0].1.clone())
-        };
-        for row in &rows {
-            match row.kind.as_str() {
-                "alias" if neutral.aliases.contains_key(&row.obligation) => {
-                    let arms = &neutral.aliases[&row.obligation];
-                    if arms.len() != 2 || arm_type(&row.obligation).is_none() {
-                        out.push(Violation(format!(
-                            "alias `{}` must have exactly one arm per selection and none \
-                             other; the `{}` selection has {arms:?}",
-                            row.obligation, selection.directory
-                        )));
-                    }
-                    let Some(name) = one_type(row, cell(row, &selection), &selection, &mut out)
-                    else {
-                        continue;
-                    };
-                    if arm_type(&row.obligation).is_some_and(|target| target != name) {
-                        out.push(Violation(format!(
-                            "alias `{}` selects another type than the recorded `{name}` for \
-                             the `{}` selection",
-                            row.obligation, selection.directory
-                        )));
-                    }
-                    if !tree.defined.contains(name) {
-                        out.push(Violation(format!(
-                            "`{}` records `{name}`, which `{}/` does not define",
-                            row.obligation, selection.directory
-                        )));
-                    }
+    };
+    // The target of an alias declared once, with no `cfg`.
+    let arm_type = |alias: &str| -> Option<&str> {
+        match neutral.aliases.get(alias)?.as_slice() {
+            [(predicate, target)] if predicate.is_empty() => Some(target),
+            _ => None,
+        }
+    };
+    for row in &rows {
+        match row.kind.as_str() {
+            "alias" if neutral.aliases.contains_key(&row.obligation) => {
+                let arms = &neutral.aliases[&row.obligation];
+                if arm_type(&row.obligation).is_none() {
+                    out.push(Violation(format!(
+                        "alias `{}` must have exactly one arm, with no `cfg`; it has {arms:?}",
+                        row.obligation
+                    )));
                 }
-                "trait" if neutral.traits.contains(&row.obligation) => {
-                    let recorded = cell(row, &selection);
-                    if recorded.is_empty() {
-                        out.push(Violation(format!(
-                            "trait `{}` names no implementation for the `{}` selection",
-                            row.obligation, selection.directory
-                        )));
-                    }
-                    for name in recorded {
-                        if !tree.impls.contains(&(row.obligation.clone(), name.clone())) {
-                            out.push(Violation(format!(
-                                "no `impl {} for {name}` in `{}/`",
-                                row.obligation, selection.directory
-                            )));
-                        }
-                    }
-                    for (_, target) in tree.impls.iter().filter(|(t, _)| *t == row.obligation) {
-                        if !recorded.contains(target) {
-                            out.push(Violation(format!(
-                                "`{}/` implements `{}` for `{target}`, which the map does not record",
-                                selection.directory, row.obligation
-                            )));
-                        }
-                    }
+                let Some(name) = one_type(row, &mut out) else {
+                    continue;
+                };
+                if arm_type(&row.obligation).is_some_and(|target| target != name) {
+                    out.push(Violation(format!(
+                        "alias `{}` selects another type than the recorded `{name}`",
+                        row.obligation
+                    )));
                 }
-                "inherent" => {
-                    let Some((alias, method)) = row.obligation.split_once("::") else {
+                if !tree.defined.contains(name) {
+                    out.push(Violation(format!(
+                        "`{}` records `{name}`, which `{BACKEND_DIR}/` does not define",
+                        row.obligation
+                    )));
+                }
+            }
+            "trait" if neutral.traits.contains(&row.obligation) => {
+                if row.types.is_empty() {
+                    out.push(Violation(format!(
+                        "trait `{}` names no implementation",
+                        row.obligation
+                    )));
+                }
+                for name in &row.types {
+                    if !tree.impls.contains(&(row.obligation.clone(), name.clone())) {
                         out.push(Violation(format!(
-                            "inherent row `{}` is not `Alias::method`",
+                            "no `impl {} for {name}` in `{BACKEND_DIR}/`",
                             row.obligation
                         )));
-                        continue;
-                    };
-                    let Some(name) = one_type(row, cell(row, &selection), &selection, &mut out)
-                    else {
-                        continue;
-                    };
-                    if arm_type(alias).as_deref() != Some(name) {
-                        out.push(Violation(format!(
-                            "`{}` records `{name}`, which alias `{alias}` does not select \
-                             for the `{}` selection",
-                            row.obligation, selection.directory
-                        )));
                     }
-                    if !tree
-                        .inherent
-                        .get(name)
-                        .is_some_and(|methods| methods.contains(method))
-                    {
+                }
+                for (_, target) in tree.impls.iter().filter(|(t, _)| *t == row.obligation) {
+                    if !row.types.contains(target) {
                         out.push(Violation(format!(
-                            "`{name}` has no inherent method `{method}` in `{}/`",
-                            selection.directory
+                            "`{BACKEND_DIR}/` implements `{}` for `{target}`, which the map does \
+                             not record",
+                            row.obligation
                         )));
                     }
                 }
-                "alias" | "trait" => {}
-                other => out.push(Violation(format!(
-                    "`{}` has the unknown kind `{other}`",
-                    row.obligation
-                ))),
             }
+            "inherent" => {
+                let Some((alias, method)) = row.obligation.split_once("::") else {
+                    out.push(Violation(format!(
+                        "inherent row `{}` is not `Alias::method`",
+                        row.obligation
+                    )));
+                    continue;
+                };
+                let Some(name) = one_type(row, &mut out) else {
+                    continue;
+                };
+                if arm_type(alias) != Some(name) {
+                    out.push(Violation(format!(
+                        "`{}` records `{name}`, which alias `{alias}` does not select",
+                        row.obligation
+                    )));
+                }
+                if !tree
+                    .inherent
+                    .get(name)
+                    .is_some_and(|methods| methods.contains(method))
+                {
+                    out.push(Violation(format!(
+                        "`{name}` has no inherent method `{method}` in `{BACKEND_DIR}/`"
+                    )));
+                }
+            }
+            "alias" | "trait" => {}
+            other => out.push(Violation(format!(
+                "`{}` has the unknown kind `{other}`",
+                row.obligation
+            ))),
         }
     }
     out
@@ -481,15 +442,8 @@ pub fn backend_map_violations() -> Vec<Violation> {
 mod tests {
     use super::*;
 
-    const ROCKS_ARM: &str =
-        "#[cfg(all(feature = \"backend-rocksdb\", not(feature = \"BACKEND\")))]";
-
     fn live() -> Sources {
         live_sources().expect("the kv sources and the map are readable")
-    }
-
-    fn rocks_arm() -> String {
-        ROCKS_ARM.replace("BACKEND", BACKEND_FEATURE)
     }
 
     fn edited(sources: &Sources, path: &str, edit: impl Fn(&str) -> String) -> Sources {
@@ -556,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn backend_map_matches_the_sources_for_both_selections() {
+    fn backend_map_matches_the_sources() {
         assert_eq!(rendered(&violations(&live())), "");
         let rows = parse_map(&live().map).unwrap();
         let count = |kind: &str| rows.iter().filter(|row| row.kind == kind).count();
@@ -580,7 +534,7 @@ mod tests {
         let mut orphan = map_edited(&sources, "PointRead", |cells| cells);
         orphan.map = orphan.map.replace(
             "| `PointRead` | trait |",
-            "| `Vanished` | trait | `A` | `B` |\n| `PointRead` | trait |",
+            "| `Vanished` | trait | `A` |\n| `PointRead` | trait |",
         );
         expect(&orphan, "row `Vanished` that is not declared");
     }
@@ -588,15 +542,20 @@ mod tests {
     #[test]
     fn backend_map_rejects_a_missing_alias_arm_and_a_wrong_but_real_type() {
         let sources = live();
-        let arm = rocks_arm();
         let target = "pub(crate) type SelectedDatabaseOwner";
         let missing = edited(&sources, "owner.rs", |text| {
-            let at = text.find(target).unwrap();
-            let start = text[..at].rfind(&arm).unwrap();
-            format!("{}#[cfg(any())]\n{}", &text[..start], &text[at..])
+            text.replace(target, &format!("#[cfg(any())]\n{target}"))
         });
         expect(
             &missing,
+            "alias `SelectedDatabaseOwner` must have exactly one arm",
+        );
+
+        let second = edited(&sources, "owner.rs", |text| {
+            format!("{text}\n{target} = u8;\n")
+        });
+        expect(
+            &second,
             "alias `SelectedDatabaseOwner` must have exactly one arm",
         );
 
@@ -621,28 +580,19 @@ mod tests {
         );
 
         let missing_type = map_edited(&sources, "ValueGuard", |mut cells| {
-            cells[3] = "`RocksNoSuchGuard`".to_owned();
+            cells[2] = "`RocksNoSuchGuard`".to_owned();
             cells
         });
         expect(&missing_type, "no `impl ValueGuard for RocksNoSuchGuard`");
 
         let empty = map_edited(&sources, "DatabaseOwner", |mut cells| {
-            cells[3].clear();
+            cells[2].clear();
             cells
         });
         expect(&empty, "trait `DatabaseOwner` names no implementation");
 
-        let first_selection = map_edited(&sources, "DatabaseLifecycle", |mut cells| {
-            cells[2] = "`PlantedType`".to_owned();
-            cells
-        });
-        expect(
-            &first_selection,
-            "no `impl DatabaseLifecycle for PlantedType`",
-        );
-
         let wrong_real = map_edited(&sources, "DatabaseOwner", |mut cells| {
-            cells[3] = "`RocksDatabaseLifecycle`".to_owned();
+            cells[2] = "`RocksDatabaseLifecycle`".to_owned();
             cells
         });
         expect(

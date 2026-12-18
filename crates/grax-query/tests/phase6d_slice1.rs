@@ -280,7 +280,6 @@ fn assert_governor_restored(
 /// engine's. redb poisons the handle, so it is refused with `Io`. RocksDB does not, so it succeeds,
 /// sees no `weight` key, no relationship and only `nodes` nodes, and commits. Returns the
 /// `commit_seq` a reopened database must show. Mirrors `phase5_statement.rs`'s own helper.
-#[cfg_attr(feature = "backend-redb", allow(unused_variables))]
 fn assert_write_lane_after_failed_commit(db: &Database, base_seq: u64, nodes: u64) -> u64 {
     let token = CancellationToken::new();
     let deadline = Deadline::after(std::time::Duration::from_secs(5));
@@ -291,16 +290,6 @@ fn assert_write_lane_after_failed_commit(db: &Database, base_seq: u64, nodes: u6
              out acquiring the lane)"
         );
     }
-    #[cfg(feature = "backend-redb")]
-    match next {
-        Err(StorageError::Io(_)) => base_seq,
-        Ok(w) => {
-            w.rollback();
-            panic!("begin_write unexpectedly succeeded on a poisoned handle");
-        }
-        Err(other) => panic!("expected Io from the poisoned redb handle, got {other:?}"),
-    }
-    #[cfg(feature = "backend-rocksdb")]
     {
         let w = next.unwrap_or_else(|error| panic!("the next write must succeed: {error:?}"));
         assert!(w.catalog().propkey_id("weight").unwrap().is_none());

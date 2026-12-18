@@ -252,11 +252,6 @@ mod tests {
         /// A stand-in for an existing database, in the shape this engine stores one.
         #[cfg(unix)]
         fn database(&self, relative: &str) -> PathBuf {
-            #[cfg(feature = "backend-redb")]
-            {
-                self.file(relative)
-            }
-            #[cfg(feature = "backend-rocksdb")]
             {
                 let path = self.mkdir(relative);
                 set_mode(&path, 0o700);
@@ -266,11 +261,6 @@ mod tests {
 
         /// The shape this engine does not store a database in.
         fn wrong_kind(&self, relative: &str) -> PathBuf {
-            #[cfg(feature = "backend-redb")]
-            {
-                self.mkdir(relative)
-            }
-            #[cfg(feature = "backend-rocksdb")]
             {
                 self.file(relative)
             }
@@ -299,11 +289,6 @@ mod tests {
     /// Whether this process can really read and write the database at `path`.
     #[cfg(unix)]
     fn can_open_read_write(path: &Path) -> bool {
-        #[cfg(feature = "backend-redb")]
-        {
-            OpenOptions::new().read(true).write(true).open(path).is_ok()
-        }
-        #[cfg(feature = "backend-rocksdb")]
         {
             fs::read_dir(path).is_ok() && can_create_file(path)
         }
@@ -603,11 +588,6 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Modes that leave the owner unable to use the database. A directory also has to be
-            // searchable.
-            #[cfg(feature = "backend-redb")]
-            const UNUSABLE: &[u32] = &[0o400];
-            #[cfg(feature = "backend-rocksdb")]
             const UNUSABLE: &[u32] = &[0o500, 0o600];
 
             let locked_parent = fixture.mkdir("locked-parent");

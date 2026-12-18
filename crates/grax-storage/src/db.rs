@@ -10,10 +10,7 @@ use crate::gate::{WriteGate, WriterClass};
 use crate::kv::batch::{MutationBatch, SelectedMutationBatch};
 use crate::kv::codec::{Codec, CodecError, DecodedValue, LogicalValue};
 use crate::kv::family::CfId;
-#[cfg(all(
-    any(test, feature = "fault-injection"),
-    any(feature = "backend-redb", feature = "backend-rocksdb")
-))]
+#[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::fault::FaultPlan;
 use crate::kv::identity::{
     CompatibilityMismatch, DetectedIdentity, IntendedIdentity, LayoutFinding, RecordedEngine,
@@ -544,10 +541,7 @@ impl Database {
     /// decorator (`kv::redb::fault` or `kv::rocks_impl::fault`). Gated by the non-default
     /// `fault-injection` feature (or `cfg(test)`): this is test-only surface, not part of the
     /// ordinary product build.
-    #[cfg(all(
-        any(test, feature = "fault-injection"),
-        any(feature = "backend-redb", feature = "backend-rocksdb")
-    ))]
+    #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn create_with_fault_plan_for_test(
         path: impl AsRef<Path>,
@@ -5261,8 +5255,6 @@ mod phase5_tests {
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
-    #[cfg(feature = "backend-redb")]
-    use redb::ReadableDatabase;
     use std::sync::atomic::AtomicUsize;
 
     /// Database-core Family B adoption (Phase R Slice 7f Story 6): a checked-cleanup, lease-
@@ -5461,59 +5453,6 @@ mod phase5_tests {
         );
     }
 
-    #[cfg(feature = "backend-redb")]
-    #[test]
-    fn lease_snapshot_with_malformed_commit_seq_releases_the_provisional_slot_exactly_once() {
-        // `WriteSession::commit` re-derives `commit_seq` on every commit, so a malformed value can
-        // never survive a commit made through our own neutral write path -- reaching the durably
-        // malformed state `lease_snapshot` must fail closed against requires writing it directly
-        // through an independent raw selected-engine handle, bypassing `WriteSession` entirely.
-        let authority = TemporaryCleanupAuthority::new(
-            TemporaryDatabaseTarget::reserve("lease-snapshot-malformed-commit-seq").unwrap(),
-        );
-        let path = authority.path().unwrap();
-        {
-            let owned =
-                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
-            drop(owned);
-        }
-        {
-            // `META`'s `TableDefinition` is private to the selected implementation (Phase R Slice
-            // 5 sub-slice 5f Story 5); a standalone one with the same name/types opens the
-            // identical persisted table (the selected engine identifies a table by name and type,
-            // not Rust value identity).
-            let meta_table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
-            let raw = redb::Database::open(&path).unwrap();
-            let w = raw.begin_write().unwrap();
-            {
-                let mut table = w.open_table(meta_table).unwrap();
-                table.insert(M_COMMIT_SEQ, &b"bad"[..]).unwrap();
-            }
-            w.commit().unwrap();
-            drop(raw);
-        }
-
-        let owned =
-            OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
-        let db = owned.handle();
-        assert_eq!(db.open_read_txn_count(), 0);
-        let error = match db.snapshot_read() {
-            Ok(_) => panic!("expected a corrupt commit_seq to fail snapshot_read"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(&error, StorageError::Corrupt(reason) if reason.contains("commit_seq")),
-            "expected a corrupt commit_seq error, got {error:?}"
-        );
-        assert_eq!(
-            db.open_read_txn_count(),
-            0,
-            "a malformed commit_seq must not leak the provisional read slot"
-        );
-
-        owned.close().unwrap();
-    }
-
     #[test]
     fn create_write_reopen_intact() {
         let authority =
@@ -5549,37 +5488,6 @@ mod phase5_tests {
         assert_eq!(neighbors[0].0, eid);
         assert_eq!(db.degree(nid, 0, RelTypeId(0)).unwrap(), 1); // O(1) out-degree
         owned.close().unwrap();
-    }
-
-    #[cfg(feature = "backend-redb")]
-    #[test]
-    fn create_validates_every_family_and_starts_at_commit_seq_zero() {
-        let authority = TemporaryCleanupAuthority::new(
-            TemporaryDatabaseTarget::reserve("create-validates-every-family").unwrap(),
-        );
-        let path = authority.path().unwrap();
-        {
-            let owned =
-                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
-            assert_eq!(
-                owned.handle().commit_seq().unwrap(),
-                0,
-                "a freshly created database's one raw initialization commit must leave commit_seq \
-                 untouched at 0"
-            );
-        }
-        // The raw selected-engine oracle call below is deliberately not adopted onto the generic
-        // lifecycle forms (it is not a Grax fixture constructor); only the single `Database::create`
-        // call above moves onto `OwnedTemporaryDatabase`.
-        let raw = redb::Database::open(&path).unwrap();
-        let read = raw.begin_read().unwrap();
-        let snapshot = SelectedSnapshot::new(read, ());
-        for family in CfId::ALL {
-            snapshot.validate_family(family).unwrap();
-        }
-        drop(snapshot);
-        drop(raw);
-        authority.checked_cleanup().unwrap();
     }
 
     #[test]
@@ -7695,63 +7603,6 @@ mod phase5_tests {
             assert_eq!(&decoded, *expected_record);
         }
         owned.close().unwrap();
-    }
-
-    /// Under the redb selection the seam reports exactly what the persisted `index_by_definition` and
-    /// `index_jobs` tables hold when opened through the engine's own raw interface.
-    #[cfg(feature = "backend-redb")]
-    #[test]
-    fn index_ddl_rows_for_test_matches_the_raw_table_view() {
-        use redb::ReadableTable as _;
-
-        let authority = TemporaryCleanupAuthority::new(
-            TemporaryDatabaseTarget::reserve("index-ddl-rows-raw-view").unwrap(),
-        );
-        let path = authority.path().unwrap();
-        let rows = {
-            let owned =
-                OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
-            let db = owned.handle();
-            db.create_index_named("Person", "email").unwrap();
-            db.create_index_named("Person", "age").unwrap();
-            db.create_index_named("Movie", "title").unwrap();
-            db.index_ddl_rows_for_test().unwrap()
-        };
-        assert_eq!(rows.definitions.len(), 3);
-        assert_eq!(rows.jobs.len(), 3);
-
-        let definitions_table: redb::TableDefinition<&[u8; 8], &[u8; 8]> =
-            redb::TableDefinition::new("index_by_definition");
-        let jobs_table: redb::TableDefinition<u32, &[u8]> =
-            redb::TableDefinition::new("index_jobs");
-        let raw = redb::Database::open(&path).unwrap();
-        let read = raw.begin_read().unwrap();
-        let raw_definitions: Vec<([u8; 8], [u8; 8])> = read
-            .open_table(definitions_table)
-            .unwrap()
-            .iter()
-            .unwrap()
-            .map(|row| {
-                let (k, v) = row.unwrap();
-                (*k.value(), *v.value())
-            })
-            .collect();
-        let raw_jobs: Vec<(u32, Vec<u8>)> = read
-            .open_table(jobs_table)
-            .unwrap()
-            .iter()
-            .unwrap()
-            .map(|row| {
-                let (k, v) = row.unwrap();
-                (k.value(), v.value().to_vec())
-            })
-            .collect();
-        drop(read);
-        drop(raw);
-
-        assert_eq!(rows.definitions, raw_definitions);
-        assert_eq!(rows.jobs, raw_jobs);
-        authority.checked_cleanup().unwrap();
     }
 }
 

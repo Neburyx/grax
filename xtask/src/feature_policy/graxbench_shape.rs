@@ -194,7 +194,7 @@ pub fn graxbench_shape_violations() -> Vec<Violation> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{BACKEND_FEATURE, ENGINE};
+    use super::super::ROCKSDB;
     use super::*;
     use serde_json::{json, Value};
 
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_target_that_gains_required_features_is_rejected() {
-        for required in [json!([BACKEND_FEATURE]), json!(["default", "extra"])] {
+        for required in [json!(["default"]), json!(["default", "extra"])] {
             let mut document = correct();
             package(&mut document)["targets"][1]["required-features"] = required;
             assert!(only_message(&document).contains("target bin db-space requires"));
@@ -306,8 +306,8 @@ mod tests {
         package(&mut document)["dependencies"]
             .as_array_mut()
             .unwrap()
-            .push(json!({ "name": ENGINE, "kind": null }));
-        assert!(only_message(&document).contains(&format!("dependency normal {ENGINE}")));
+            .push(json!({ "name": ROCKSDB, "kind": null }));
+        assert!(only_message(&document).contains(&format!("dependency normal {ROCKSDB}")));
     }
 
     #[test]

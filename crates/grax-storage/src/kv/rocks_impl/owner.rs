@@ -45,7 +45,6 @@ const STORED_BYTES_FAMILIES: [CfId; 11] = [
     CfId::PropIndex,
 ];
 
-#[cfg(not(feature = "backend-redb"))]
 impl DatabaseOwner for RocksDatabaseOwner {
     /// Creates a store at a target that does not exist. The engine also refuses an existing store.
     /// The cache size is accepted and not applied. The path must keep naming the same directory

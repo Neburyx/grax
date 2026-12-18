@@ -35,9 +35,6 @@ fn remove_file(path: &Path) {
 
 /// Removes a closed database by its shape, without the lifecycle's refusal of symlinked parents.
 fn remove_database(path: &Path) {
-    #[cfg(feature = "backend-redb")]
-    std::fs::remove_file(path).unwrap();
-    #[cfg(feature = "backend-rocksdb")]
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -74,9 +71,6 @@ fn create_over_an_existing_file_is_refused_and_reopen_keeps_the_original_lineage
     assert_eq!(reopened.handle().database_id(), first_id);
     drop(reopened);
 
-    #[cfg(feature = "backend-redb")]
-    let (engine, target_kind) = (EngineIdentity::Redb, DatabaseTargetKind::File);
-    #[cfg(feature = "backend-rocksdb")]
     let (engine, target_kind) = (EngineIdentity::RocksDb, DatabaseTargetKind::Directory);
 
     let before = snapshot(&path);
@@ -154,16 +148,6 @@ fn missing_open_is_io_creates_nothing_and_releases_admission_lock() {
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("missing-open").unwrap());
     let path = authority.path().unwrap();
 
-    #[cfg(feature = "backend-redb")]
-    let expected = {
-        let os_error = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap_err();
-        format!("I/O error: {os_error}")
-    };
-    #[cfg(feature = "backend-rocksdb")]
     let expected = format!("database directory does not exist: {}", path.display());
     assert!(matches!(
         expect_error(Database::open(&path)),
@@ -184,18 +168,7 @@ fn directory_create_and_open_preserve_platform_result_and_leave_directory_reusab
 
     let create_error = expect_error(Database::create(&path));
     let open_error = expect_error(Database::open(&path));
-    #[cfg(all(unix, feature = "backend-redb"))]
-    {
-        assert!(matches!(create_error, StorageError::UnsupportedFile));
-        assert!(matches!(open_error, StorageError::UnsupportedFile));
-    }
-    #[cfg(all(not(unix), feature = "backend-redb"))]
-    {
-        assert!(matches!(create_error, StorageError::Io(_)));
-        assert!(matches!(open_error, StorageError::Io(_)));
-    }
     // A directory is the right kind on this engine: it is taken, and an empty one is not a store.
-    #[cfg(feature = "backend-rocksdb")]
     {
         assert!(
             matches!(create_error, StorageError::TargetExists { .. }),
@@ -210,7 +183,6 @@ fn directory_create_and_open_preserve_platform_result_and_leave_directory_reusab
 
     std::fs::remove_dir(&path).unwrap();
     // A regular file is the wrong kind on this engine.
-    #[cfg(feature = "backend-rocksdb")]
     {
         std::fs::write(&path, b"ordinary").unwrap();
         let create_error = expect_error(Database::create(&path));
@@ -228,81 +200,6 @@ fn directory_create_and_open_preserve_platform_result_and_leave_directory_reusab
     }
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
     owned.close().unwrap();
-}
-
-#[cfg(all(unix, feature = "backend-redb"))]
-#[test]
-fn fifo_create_and_open_match_raw_redb_without_replacing_the_fifo() {
-    use std::os::unix::fs::FileTypeExt;
-    use std::process::Command;
-
-    fn make_fifo(path: &Path) {
-        assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
-    }
-    fn raw_error(path: &Path, create: bool) -> String {
-        let mut builder = redb::Builder::new();
-        builder.set_cache_size(1024 * 1024);
-        let result = if create {
-            builder.create(path)
-        } else {
-            builder.open(path)
-        };
-        match result {
-            Ok(_) => panic!("expected raw redb FIFO operation to fail"),
-            Err(error) => error.to_string(),
-        }
-    }
-    fn grax_io_error(result: Result<Database, StorageError>) -> String {
-        match expect_error(result) {
-            StorageError::Io(message) => message,
-            other => panic!(
-                "expected Grax FIFO operation to retain the underlying I/O error, got {other:?}"
-            ),
-        }
-    }
-
-    for (operation, create) in [("create", true), ("open", false)] {
-        let raw = temp_path(&format!("fifo-raw-{operation}"));
-        let grax = temp_path(&format!("fifo-grax-{operation}"));
-        make_fifo(&raw);
-        make_fifo(&grax);
-        let actual = if create {
-            grax_io_error(Database::create(&grax))
-        } else {
-            grax_io_error(Database::open(&grax))
-        };
-        assert_eq!(actual, raw_error(&raw, create));
-        assert!(std::fs::symlink_metadata(&grax)
-            .unwrap()
-            .file_type()
-            .is_fifo());
-        remove_file(&raw);
-        remove_file(&grax);
-    }
-}
-
-#[cfg(all(unix, feature = "backend-redb"))]
-#[test]
-fn hard_link_create_and_open_remain_unsupported_file() {
-    let authority = TemporaryCleanupAuthority::new(
-        TemporaryDatabaseTarget::reserve("hard-link-target").unwrap(),
-    );
-    let path = authority.path().unwrap();
-    let alias = temp_path("hard-link-alias");
-    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
-    drop(owned);
-    std::fs::hard_link(&path, &alias).unwrap();
-
-    for error in [
-        expect_error(Database::create(&alias)),
-        expect_error(Database::open(&alias)),
-    ] {
-        assert!(matches!(error, StorageError::UnsupportedFile));
-        assert_eq!(error.code(), grax_core::ErrorCode::UnsupportedFile);
-    }
-
-    remove_file(&alias);
-    authority.checked_cleanup().unwrap();
 }
 
 #[test]

@@ -96,35 +96,35 @@ Type names are as written in the source; a generic argument list is ignored when
 `redb::WriteTransaction` is the one reviewed implementation on a raw engine type (of the
 crate-private `PointRead`). A `Selected*` alias is bound per backend by the `cfg` arm that selects it.
 
-| Obligation | Kind | redb selection | RocksDB selection |
-|---|---|---|---|
-| `DatabaseLifecycle` | trait | `RedbDatabaseLifecycle` | `RocksDatabaseLifecycle` |
-| `SelectedDatabaseLifecycle` | alias | `RedbDatabaseLifecycle` | `RocksDatabaseLifecycle` |
-| `DatabaseOwner` | trait | `RedbDatabaseOwner` | `RocksDatabaseOwner` |
-| `SelectedDatabaseOwner` | alias | `RedbDatabaseOwner` | `RocksDatabaseOwner` |
-| `InitializationSession` | trait | `RedbInitializationSession` | `RocksInitializationSession` |
-| `SelectedInitializationSession` | alias | `RedbInitializationSession` | `RocksInitializationSession` |
-| `SelectedSnapshot` | alias | `RedbSnapshot` | `RocksSnapshot` |
-| `WriteSession` | trait | `RedbWriteSession` | `RocksWriteSession` |
-| `SelectedWriteSession` | alias | `RedbWriteSession` | `RocksWriteSession` |
-| `PointRead` | trait | `RedbWriteSession`, `RedbLocalRead`, `redb::WriteTransaction`, `RedbMutationBatch`, `RedbSnapshot<R>` | `RocksWriteSession`, `RocksLocalRead`, `RocksMutationBatch`, `RocksSnapshot<R>` |
-| `ValueGuard` | trait | `RedbWriteValueGuard`, `RedbValueGuard` | `RocksValueGuard` |
-| `MutationBatch` | trait | `RedbMutationBatch` | `RocksMutationBatch` |
-| `SelectedMutationBatch` | alias | `RedbMutationBatch` | `RocksMutationBatch` |
-| `BorrowingTraversal` | trait | `RedbLocalTraversalOwner`, `RedbMutationBatch` | `RocksMutationBatch` |
-| `BorrowingCursor` | trait | `RedbBorrowingTraversal` | `RocksBorrowingTraversal` |
-| `SnapshotTraversal` | trait | `RedbSnapshot<R>` | `RocksSnapshot<R>` |
-| `OwnedTraversal` | trait | `RedbTraversal<R>` | `RocksTraversal<R>` |
-| `SnapshotDiagnostics` | trait | `RedbSnapshot<R>` | `RocksSnapshot<R>` |
-| `SelectedLocalRead` | alias | `RedbLocalRead` | `RocksLocalRead` |
-| `SelectedLocalTraversal` | alias | `RedbLocalTraversal` | `RocksBorrowingTraversal` |
-| `SelectedOwnedTraversal` | alias | `RedbTraversal` | `RocksTraversal` |
-| `SelectedInitializationSession::begin` | inherent | `RedbInitializationSession` | `RocksInitializationSession` |
-| `SelectedSnapshot::validate_family` | inherent | `RedbSnapshot` | `RocksSnapshot` |
-| `SelectedSnapshot::into_txn` | inherent | `RedbSnapshot` | `RocksSnapshot` |
-| `SelectedSnapshot::new` | inherent | `RedbSnapshot` | `RocksSnapshot` |
-| `SelectedLocalRead::borrowing_traversal` | inherent | `RedbLocalRead` | `RocksLocalRead` |
-| `SelectedLocalTraversal::next_decoded` | inherent | `RedbLocalTraversal` | `RocksBorrowingTraversal` |
+| Obligation | Kind | RocksDB selection |
+|---|---|---|
+| `DatabaseLifecycle` | trait | `RocksDatabaseLifecycle` |
+| `SelectedDatabaseLifecycle` | alias | `RocksDatabaseLifecycle` |
+| `DatabaseOwner` | trait | `RocksDatabaseOwner` |
+| `SelectedDatabaseOwner` | alias | `RocksDatabaseOwner` |
+| `InitializationSession` | trait | `RocksInitializationSession` |
+| `SelectedInitializationSession` | alias | `RocksInitializationSession` |
+| `SelectedSnapshot` | alias | `RocksSnapshot` |
+| `WriteSession` | trait | `RocksWriteSession` |
+| `SelectedWriteSession` | alias | `RocksWriteSession` |
+| `PointRead` | trait | `RocksWriteSession`, `RocksLocalRead`, `RocksMutationBatch`, `RocksSnapshot<R>` |
+| `ValueGuard` | trait | `RocksValueGuard` |
+| `MutationBatch` | trait | `RocksMutationBatch` |
+| `SelectedMutationBatch` | alias | `RocksMutationBatch` |
+| `BorrowingTraversal` | trait | `RocksMutationBatch` |
+| `BorrowingCursor` | trait | `RocksBorrowingTraversal` |
+| `SnapshotTraversal` | trait | `RocksSnapshot<R>` |
+| `OwnedTraversal` | trait | `RocksTraversal<R>` |
+| `SnapshotDiagnostics` | trait | `RocksSnapshot<R>` |
+| `SelectedLocalRead` | alias | `RocksLocalRead` |
+| `SelectedLocalTraversal` | alias | `RocksBorrowingTraversal` |
+| `SelectedOwnedTraversal` | alias | `RocksTraversal` |
+| `SelectedInitializationSession::begin` | inherent | `RocksInitializationSession` |
+| `SelectedSnapshot::validate_family` | inherent | `RocksSnapshot` |
+| `SelectedSnapshot::into_txn` | inherent | `RocksSnapshot` |
+| `SelectedSnapshot::new` | inherent | `RocksSnapshot` |
+| `SelectedLocalRead::borrowing_traversal` | inherent | `RocksLocalRead` |
+| `SelectedLocalTraversal::next_decoded` | inherent | `RocksBorrowingTraversal` |
 
 The inherent rows are the duck-typed surface: ordinary code calls these methods on a `Selected*`
 type without a trait naming them, so the compiler would only report a change once a backend stopped

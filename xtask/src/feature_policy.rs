@@ -5,22 +5,14 @@
 //! Cargo resolves them. Each rule is a pure function over a parsed projection, which lets the
 //! negative controls run on planted in-memory variants instead of edited manifests.
 //!
-//! One check is not a graph reading: a resolved graph can show that no engine is present but not that
-//! such a build fails, so [`refused_build_violations`] compiles `grax-storage` with no backend
-//! selected and with both selected and expects the marked compile error each time. The RocksDB pin
-//! is read from two sources: the declarations in `cargo metadata` and the resolution in `cargo tree`.
-//! The backend forwarding of every consumer is pinned from its declarations ([`support_forwarding`]), and
-//! how every consumer, and the whole workspace, resolves under each backend selection is read from the
-//! resolved graph ([`propagation`], on the evidence in [`resolved_graph`]). Who may depend on an engine crate
-//! is read in [`engine_ownership`], from the declarations and from the same resolved graph, and the benchmark
-//! harness is compiled with the second backend selected in [`graxbench_selected_build`], a second compile in a
-//! target directory of its own, like the refused builds.
+//! The RocksDB pin is read from two sources: the declarations in `cargo metadata` and the resolution
+//! in `cargo tree`. Who may depend on an engine crate is read in [`engine_ownership`], from the
+//! declarations and from the resolved graph of the whole workspace ([`resolved_graph`]). Which edge or
+//! feature table may turn a test-only feature on is pinned in [`support_forwarding`].
 
 pub mod backend_map;
 pub mod engine_ownership;
-pub mod graxbench_selected_build;
 pub mod graxbench_shape;
-pub mod propagation;
 pub mod resolved_graph;
 pub mod support_forwarding;
 
@@ -758,34 +750,17 @@ pub fn check_tonic_features(facts: &Facts) -> Vec<Violation> {
         .collect()
 }
 
-// The engine's name is spelled only at run time here: `perf_gate::seam_guard` forbids it as text
+// The removed engine's name is spelled only at run time here: `perf_gate::seam_guard` forbids it as text
 // anywhere under `xtask/`, comments and fixtures included.
-const ENGINE: &str = concat!("re", "db");
-pub const BACKEND_FEATURE: &str = concat!("backend-", "re", "db");
-
-pub const ROCKSDB_BACKEND_FEATURE: &str = "backend-rocksdb";
-
-/// The message of the `compile_error!` that `grax-storage` raises when no backend is selected.
-pub const UNSELECTED_MARKER: &str = concat!(
-    "grax-storage: no storage backend selected; enable `backend-",
-    "re",
-    "db` or `backend-rocksdb`"
-);
-
-/// The message of the `compile_error!` that `grax-storage` raises when both backends are selected.
-pub const DUAL_MARKER: &str =
-    "grax-storage: more than one storage backend selected; enable only one";
-
-/// Where the markers must appear in source, so they cannot drift from the strings above.
-pub const UNSELECTED_MARKER_SOURCE: &str = "crates/grax-storage/src/kv/mod.rs";
+const REMOVED_ENGINE: &str = concat!("re", "db");
 
 const STORAGE: &str = "grax-storage";
 
-/// The features `grax-storage` resolves in the ordinary build: the explicit default and its one arm.
-pub const STORAGE_NORMAL_FEATURES: [&str; 2] = [BACKEND_FEATURE, "default"];
+/// The features `grax-storage` resolves in the ordinary build: its explicit, empty default.
+pub const STORAGE_NORMAL_FEATURES: [&str; 1] = ["default"];
 
-/// The same, with dev edges unified in: the test-only `fault-injection` joins, selecting no backend.
-pub const STORAGE_DEV_FEATURES: [&str; 3] = [BACKEND_FEATURE, "default", "fault-injection"];
+/// The same, with dev edges unified in: the test-only `fault-injection` joins.
+pub const STORAGE_DEV_FEATURES: [&str; 2] = ["default", "fault-injection"];
 
 #[rustfmt::skip]
 pub const STORAGE_FEATURE_QUERIES: [RootedQuery; 3] = [
@@ -806,8 +781,8 @@ fn storage_feature_expectations() -> [&'static [&'static str]; 3] {
     ]
 }
 
-/// `grax-storage` resolves exactly the explicit default and its one arm in the normal build, and
-/// additionally `fault-injection` once dev edges are unified.
+/// `grax-storage` resolves exactly the explicit default in the normal build, and additionally
+/// `fault-injection` once dev edges are unified.
 pub fn check_storage_features(facts: &Facts) -> Vec<Violation> {
     let mut violations = Vec::new();
     for (query, expected) in STORAGE_FEATURE_QUERIES
@@ -826,7 +801,7 @@ pub fn check_storage_features(facts: &Facts) -> Vec<Violation> {
         for feature in expected.difference(&actual) {
             violations.push(Violation(if *feature == "default" {
                 format!(
-                    "{STORAGE} no longer enables its explicit `default` backend ({} resolution)",
+                    "{STORAGE} no longer enables its explicit `default` feature ({} resolution)",
                     query.label
                 )
             } else {
@@ -846,180 +821,12 @@ pub fn check_storage_features(facts: &Facts) -> Vec<Violation> {
     violations
 }
 
-#[rustfmt::skip]
-pub const STORAGE_ENGINE_QUERIES: [RootedQuery; 3] = [
-    RootedQuery { label: "default-normal", root: STORAGE, read: Read::Direct,
-        args: &["-p", STORAGE, "-e", "normal", "--target", "all", "--depth", "1"] },
-    RootedQuery { label: "nodefault-normal", root: STORAGE, read: Read::Direct,
-        args: &["-p", STORAGE, "--no-default-features", "--features", "fault-injection",
-                "-e", "normal", "--target", "all", "--depth", "1"] },
-    RootedQuery { label: "rocksdb-test-graph", root: STORAGE, read: Read::All,
-        args: &["-p", STORAGE, "--no-default-features", "--features", ROCKSDB_BACKEND_FEATURE,
-                "-e", "normal,dev", "--target", "all"] },
-];
-
-/// The projection of the engine queries keeps only the two engine crates.
-pub fn engine_relevant(name: &str) -> bool {
-    name == ENGINE || name == ROCKSDB
-}
-
-/// Each build resolves exactly one engine: the default build the first and not the second, the
-/// RocksDB-selected build including its test graph the second and not the first, and the test-only
-/// feature selects neither.
-pub fn check_storage_engine_dependency(facts: &Facts) -> Vec<Violation> {
-    let mut violations = Vec::new();
-    let has = |label: &str, engine: &str| names_with_label(facts, label).any(|name| name == engine);
-    if !has("default-normal", ENGINE) {
-        violations.push(Violation(format!(
-            "{STORAGE}'s default build has no {ENGINE} dependency"
-        )));
+/// The resolved `grax-storage` feature rule over live evidence.
+pub fn storage_feature_violations() -> Vec<Violation> {
+    match live_facts(&STORAGE_FEATURE_QUERIES, keep_all) {
+        Ok(facts) => check_storage_features(&facts),
+        Err(errors) => errors,
     }
-    if has("default-normal", ROCKSDB) {
-        violations.push(Violation(format!(
-            "{ROCKSDB} is a dependency of {STORAGE}'s default build"
-        )));
-    }
-    for engine in [ENGINE, ROCKSDB] {
-        if has("nodefault-normal", engine) {
-            violations.push(Violation(format!(
-                "{engine} is an unconditional dependency of {STORAGE}: present with no backend \
-                 feature selected"
-            )));
-        }
-    }
-    if !has("rocksdb-test-graph", ROCKSDB) {
-        violations.push(Violation(format!(
-            "{STORAGE}'s {ROCKSDB}-selected test graph has no {ROCKSDB} dependency"
-        )));
-    }
-    if has("rocksdb-test-graph", ENGINE) {
-        violations.push(Violation(format!(
-            "{ENGINE} is in {STORAGE}'s {ROCKSDB}-selected test graph"
-        )));
-    }
-    violations
-}
-
-/// Judges one compile of `grax-storage` with a refused backend selection: it must fail, and with
-/// the expected marked error rather than for another reason.
-pub fn check_refused_build(
-    variant: &str,
-    marker: &str,
-    success: bool,
-    stderr: &str,
-) -> Option<Violation> {
-    if success {
-        Some(Violation(format!(
-            "{STORAGE} compiled with a refused backend selection ({variant})"
-        )))
-    } else if !stderr.contains(marker) {
-        Some(Violation(format!(
-            "incomplete evidence: the refused {STORAGE} build ({variant}) failed without the \
-             marked error"
-        )))
-    } else {
-        None
-    }
-}
-
-/// Both backends, the first spelled in pieces.
-const DUAL_FEATURES: &str = concat!("backend-", "re", "db,backend-rocksdb");
-
-/// The refused builds, each with the marker it must raise: no backend (bare, and with the test-only
-/// `fault-injection` feature) and both backends.
-pub const REFUSED_VARIANTS: [(&str, &str, &[&str]); 3] = [
-    ("no features", UNSELECTED_MARKER, &[]),
-    (
-        "fault-injection only",
-        UNSELECTED_MARKER,
-        &["--features", "fault-injection"],
-    ),
-    ("both backends", DUAL_MARKER, &["--features", DUAL_FEATURES]),
-];
-
-/// Compiles `grax-storage` with each refused selection, in a target directory of its own so it
-/// never waits on the build lock of the process that invoked this stage. The dual selection
-/// compiles the RocksDB engine before the guard fires.
-pub fn refused_build_violations() -> Vec<Violation> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let root = workspace_root();
-    let target_dir = root.join("target").join("feature-policy-unselected");
-    let mut violations = Vec::new();
-    for (variant, marker, extra) in REFUSED_VARIANTS {
-        let output = Command::new(&cargo)
-            .args([
-                "check", "--locked", "--color", "never", "-p", STORAGE, "--lib",
-            ])
-            .arg("--no-default-features")
-            .args(extra)
-            .arg("--target-dir")
-            .arg(&target_dir)
-            .current_dir(&root)
-            .output();
-        match output {
-            Ok(output) => violations.extend(check_refused_build(
-                variant,
-                marker,
-                output.status.success(),
-                &String::from_utf8_lossy(&output.stderr),
-            )),
-            Err(error) => violations.push(Violation(format!(
-                "cannot run the refused {STORAGE} build ({variant}): {error}"
-            ))),
-        }
-    }
-    violations
-}
-
-/// Each marker must appear inside a `compile_error!` in the storage source. Whitespace is not
-/// compared: the formatter wraps a long call over several lines.
-pub fn check_markers_in_source(source: &str) -> Vec<Violation> {
-    let squashed: String = source.split_whitespace().collect();
-    [UNSELECTED_MARKER, DUAL_MARKER]
-        .into_iter()
-        .filter_map(|marker| {
-            let call: String = format!("compile_error!(\"{marker}\")")
-                .split_whitespace()
-                .collect();
-            (!squashed.contains(&call)).then(|| {
-                Violation(format!(
-                    "{UNSELECTED_MARKER_SOURCE} has no `compile_error!(\"{marker}\")` for the \
-                     policy's marker"
-                ))
-            })
-        })
-        .collect()
-}
-
-/// The backend-selection rules over `grax-storage`: exact resolved feature sets, each engine as a
-/// conditional dependency, the markers in source, and the refused builds failing.
-pub fn storage_selection_violations() -> Vec<Violation> {
-    let mut violations = Vec::new();
-    for (queries, keep, check) in [
-        (
-            &STORAGE_FEATURE_QUERIES[..],
-            keep_all as fn(&str) -> bool,
-            check_storage_features as fn(&Facts) -> Vec<Violation>,
-        ),
-        (
-            &STORAGE_ENGINE_QUERIES[..],
-            engine_relevant,
-            check_storage_engine_dependency,
-        ),
-    ] {
-        match live_facts(queries, keep) {
-            Ok(facts) => violations.extend(check(&facts)),
-            Err(errors) => violations.extend(errors),
-        }
-    }
-    match std::fs::read_to_string(workspace_root().join(UNSELECTED_MARKER_SOURCE)) {
-        Ok(source) => violations.extend(check_markers_in_source(&source)),
-        Err(error) => violations.push(Violation(format!(
-            "cannot read {UNSELECTED_MARKER_SOURCE}: {error}"
-        ))),
-    }
-    violations.extend(refused_build_violations());
-    violations
 }
 
 const ROCKSDB: &str = "rocksdb";
@@ -1051,13 +858,11 @@ pub enum DependencyKind {
     Build,
 }
 
-/// The workspace packages and every RocksDB declaration among their dependency tables, with the
-/// entries of `grax-storage`'s `backend-rocksdb` feature (`None` when it declares none).
+/// The workspace packages and every RocksDB declaration among their dependency tables.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeclarationEvidence {
     pub packages: BTreeSet<String>,
     pub declarations: Vec<DependencyDeclaration>,
-    pub storage_backend_feature: Option<Vec<String>>,
 }
 
 /// Read `cargo metadata --no-deps` output. Anything missing or ill-typed is a violation, never an
@@ -1075,30 +880,6 @@ pub fn parse_declarations(json: &str) -> Result<DeclarationEvidence, Violation> 
             .as_str()
             .ok_or_else(|| malformed("a package has no name"))?;
         evidence.packages.insert(package_name.to_owned());
-        if package_name == STORAGE {
-            let features = package["features"]
-                .as_object()
-                .ok_or_else(|| malformed(&format!("`{package_name}` has no `features` table")))?;
-            evidence.storage_backend_feature = features
-                .get(ROCKSDB_BACKEND_FEATURE)
-                .map(|entries| {
-                    entries
-                        .as_array()
-                        .and_then(|entries| {
-                            entries
-                                .iter()
-                                .map(|entry| entry.as_str().map(str::to_owned))
-                                .collect::<Option<Vec<_>>>()
-                        })
-                        .ok_or_else(|| {
-                            malformed(&format!(
-                                "`{package_name}` feature {ROCKSDB_BACKEND_FEATURE} is not a list \
-                                 of names"
-                            ))
-                        })
-                })
-                .transpose()?;
-        }
         let dependencies = package["dependencies"]
             .as_array()
             .ok_or_else(|| malformed(&format!("`{package_name}` has no `dependencies` array")))?;
@@ -1152,9 +933,8 @@ pub fn parse_declarations(json: &str) -> Result<DeclarationEvidence, Violation> 
     Ok(evidence)
 }
 
-/// The RocksDB dependency is declared once, by `grax-storage` alone, as an optional normal
-/// dependency enabled only by its `backend-rocksdb` feature, with the exact requirement, default
-/// features off and exactly the four features.
+/// The RocksDB dependency is declared once, by `grax-storage` alone, as an ordinary normal
+/// dependency, with the exact requirement, default features off and exactly the four features.
 pub fn check_rocksdb_declaration(evidence: &DeclarationEvidence) -> Vec<Violation> {
     let mut violations = Vec::new();
     if !evidence.packages.contains(STORAGE) {
@@ -1194,23 +974,13 @@ pub fn check_rocksdb_declaration(evidence: &DeclarationEvidence) -> Vec<Violatio
     let form_ok = declaration.target.is_none()
         && !declaration.renamed
         && declaration.kind == DependencyKind::Normal
-        && declaration.optional;
+        && !declaration.optional;
     if !form_ok {
         violations.push(Violation(format!(
             "{STORAGE} declares {ROCKSDB} as {:?} (optional: {}, target: {:?}, renamed: {}); only a \
-             plain optional normal dependency is allowed",
+             plain normal dependency is allowed",
             declaration.kind, declaration.optional, declaration.target, declaration.renamed
         )));
-    }
-    let expected_feature = [format!("dep:{ROCKSDB}")];
-    match &evidence.storage_backend_feature {
-        None => violations.push(Violation(format!(
-            "{STORAGE} does not declare the {ROCKSDB_BACKEND_FEATURE} feature"
-        ))),
-        Some(entries) if entries[..] != expected_feature => violations.push(Violation(format!(
-            "{STORAGE} feature {ROCKSDB_BACKEND_FEATURE} is {entries:?}, not {expected_feature:?}"
-        ))),
-        Some(_) => {}
     }
     if declaration.requirement != ROCKSDB_REQUIREMENT {
         violations.push(Violation(format!(
@@ -1461,11 +1231,9 @@ fn evaluate() -> Vec<Violation> {
             Err(errors) => violations.extend(errors),
         }
     }
-    violations.extend(storage_selection_violations());
-    violations.extend(graxbench_selected_build::graxbench_selected_build_violations());
+    violations.extend(storage_feature_violations());
     violations.extend(rocksdb_policy_violations());
     violations.extend(support_forwarding::support_forwarding_violations());
-    violations.extend(propagation::propagation_violations());
     violations.extend(engine_ownership::engine_ownership_violations());
     violations.extend(graxbench_shape::graxbench_shape_violations());
     violations.extend(backend_map::backend_map_violations());
@@ -1902,7 +1670,7 @@ mod tests {
 
     #[test]
     fn forbidden_engine_dependency_is_rejected() {
-        for engine in [ENGINE, ROCKSDB] {
+        for engine in [REMOVED_ENGINE, ROCKSDB] {
             assert_eq!(
                 check_wire_leaf(&with_fact(WIRE_BASE, "dev", engine)),
                 vec![Violation(format!(
@@ -2198,8 +1966,6 @@ mod tests {
         )));
     }
 
-    const ENGINE_ARM: &str = BACKEND_FEATURE;
-
     /// The facts a correct tree resolves for the storage feature queries.
     fn storage_feature_facts() -> Facts {
         STORAGE_FEATURE_QUERIES
@@ -2211,15 +1977,6 @@ mod tests {
                     .map(move |feature| (query.label.to_owned(), (*feature).to_owned()))
             })
             .collect()
-    }
-
-    fn storage_engine_facts() -> Facts {
-        [
-            ("default-normal".to_owned(), ENGINE.to_owned()),
-            ("rocksdb-test-graph".to_owned(), ROCKSDB.to_owned()),
-        ]
-        .into_iter()
-        .collect()
     }
 
     fn without_fact(mut facts: Facts, label: &str, name: &str) -> Facts {
@@ -2235,36 +1992,32 @@ mod tests {
     #[test]
     fn a_correct_storage_resolution_passes() {
         assert_eq!(check_storage_features(&storage_feature_facts()), Vec::new());
-        assert_eq!(
-            check_storage_engine_dependency(&storage_engine_facts()),
-            Vec::new()
-        );
     }
 
     #[test]
     fn removing_the_default_is_rejected() {
-        for label in ["own-normal", "workspace-normal", "workspace-dev"] {
+        // It is all a normal resolution holds, so there the query is left with no feature at all.
+        for label in ["own-normal", "workspace-normal"] {
             assert_eq!(
                 check_storage_features(&without_fact(storage_feature_facts(), label, "default")),
                 vec![Violation(format!(
-                    "grax-storage no longer enables its explicit `default` backend ({label} resolution)"
+                    "incomplete graph evidence: no resolved grax-storage feature in the `{label}` query"
                 ))]
             );
         }
+        let without = without_fact(storage_feature_facts(), "workspace-dev", "default");
+        assert_eq!(
+            check_storage_features(&without),
+            vec![Violation(
+                "grax-storage no longer enables its explicit `default` feature \
+                 (workspace-dev resolution)"
+                    .to_owned()
+            )]
+        );
     }
 
     #[test]
-    fn a_missing_backend_arm_or_unexpected_feature_is_rejected() {
-        assert_eq!(
-            check_storage_features(&without_fact(
-                storage_feature_facts(),
-                "own-normal",
-                ENGINE_ARM
-            )),
-            vec![Violation(format!(
-                "grax-storage feature {ENGINE_ARM} is not enabled (own-normal resolution)"
-            ))]
-        );
+    fn an_unexpected_feature_is_rejected() {
         assert_eq!(
             check_storage_features(&with_extra(
                 storage_feature_facts(),
@@ -2294,196 +2047,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unconditional_engine_dependency_is_rejected() {
-        assert_eq!(
-            check_storage_engine_dependency(&with_extra(
-                storage_engine_facts(),
-                "nodefault-normal",
-                ENGINE
-            )),
-            vec![Violation(format!(
-                "{ENGINE} is an unconditional dependency of grax-storage: present with no backend \
-                 feature selected"
-            ))]
-        );
-    }
-
-    #[test]
-    fn a_default_build_without_the_engine_is_rejected() {
-        assert_eq!(
-            check_storage_engine_dependency(&without_fact(
-                storage_engine_facts(),
-                "default-normal",
-                ENGINE
-            )),
-            vec![Violation(format!(
-                "grax-storage's default build has no {ENGINE} dependency"
-            ))]
-        );
-    }
-
-    #[test]
-    fn each_build_resolving_the_other_engine_is_rejected() {
-        assert_eq!(
-            check_storage_engine_dependency(&with_extra(
-                storage_engine_facts(),
-                "default-normal",
-                ROCKSDB
-            )),
-            vec![Violation(
-                "rocksdb is a dependency of grax-storage's default build".to_owned()
-            )]
-        );
-        assert_eq!(
-            check_storage_engine_dependency(&with_extra(
-                storage_engine_facts(),
-                "nodefault-normal",
-                ROCKSDB
-            )),
-            vec![Violation(
-                "rocksdb is an unconditional dependency of grax-storage: present with no backend \
-                 feature selected"
-                    .to_owned()
-            )]
-        );
-        assert_eq!(
-            check_storage_engine_dependency(&with_extra(
-                storage_engine_facts(),
-                "rocksdb-test-graph",
-                ENGINE
-            )),
-            vec![Violation(format!(
-                "{ENGINE} is in grax-storage's rocksdb-selected test graph"
-            ))]
-        );
-        assert_eq!(
-            check_storage_engine_dependency(&without_fact(
-                storage_engine_facts(),
-                "rocksdb-test-graph",
-                ROCKSDB
-            )),
-            vec![Violation(
-                "grax-storage's rocksdb-selected test graph has no rocksdb dependency".to_owned()
-            )]
-        );
-    }
-
-    #[test]
-    fn the_rocksdb_test_graph_query_selects_that_backend_with_its_test_edges() {
-        let query = &STORAGE_ENGINE_QUERIES[2];
-        assert_eq!(query.label, "rocksdb-test-graph");
-        assert_eq!(query.read, Read::All);
-        let args = query.command_args().join(" ");
-        assert!(
-            args.contains("-p grax-storage --no-default-features --features backend-rocksdb"),
-            "{args}"
-        );
-        assert!(args.contains("-e normal,dev --target all"), "{args}");
-    }
-
-    #[test]
     fn storage_projections_from_raw_trees() {
         // `(command-line)` and `(*)` suffixes follow the feature name in a real inverse tree.
-        let raw = format!(
-            "0grax-storage v0.1.0 (/w)\n1grax-storage feature \"{ENGINE_ARM}\"\n\
-             2grax-storage feature \"default\" (command-line)\n\
-             3grax v0.1.0 (/w)\n4grax feature \"default\" (command-line)\n\
-             1grax-storage feature \"default\" (command-line) (*)\n"
-        );
-        let nodes = parse_feature_tree(&raw).expect("parses");
+        let raw = "0grax-storage v0.1.0 (/w)\n\
+                   1grax-storage feature \"default\" (command-line)\n\
+                   2grax v0.1.0 (/w)\n3grax feature \"default\" (command-line)\n\
+                   1grax-storage feature \"default\" (command-line) (*)\n";
+        let nodes = parse_feature_tree(raw).expect("parses");
         let facts = query_facts(&nodes, &STORAGE_FEATURE_QUERIES[0], keep_all).expect("rooted");
-        assert_eq!(
-            render_facts(&facts),
-            format!("own-normal {ENGINE_ARM}\nown-normal default\n")
-        );
-        let direct = format!(
-            "0grax-storage v0.1.0 (/w)\n1grax-core v0.1.0 (/w)\n1{ENGINE} v4.2.0\n1serde v1.0.0\n"
-        );
-        let nodes = parse_depth_tree(&direct).expect("parses");
-        let facts =
-            query_facts(&nodes, &STORAGE_ENGINE_QUERIES[0], engine_relevant).expect("rooted");
-        assert_eq!(render_facts(&facts), format!("default-normal {ENGINE}\n"));
-    }
-
-    #[test]
-    fn a_refused_build_that_succeeds_is_rejected() {
-        assert_eq!(
-            check_refused_build("no features", UNSELECTED_MARKER, true, ""),
-            Some(Violation(
-                "grax-storage compiled with a refused backend selection (no features)".to_owned()
-            ))
-        );
-    }
-
-    #[test]
-    fn a_refused_build_failing_for_another_reason_is_incomplete_evidence() {
-        assert_eq!(
-            check_refused_build(
-                "no features",
-                UNSELECTED_MARKER,
-                false,
-                "error: failed to select a version"
-            ),
-            Some(Violation(
-                "incomplete evidence: the refused grax-storage build (no features) failed \
-                 without the marked error"
-                    .to_owned()
-            ))
-        );
-    }
-
-    #[test]
-    fn a_refused_build_failing_with_its_own_marker_passes_and_with_the_other_does_not() {
-        let unselected = format!("error: {UNSELECTED_MARKER}\n");
-        let dual = format!("error: {DUAL_MARKER}\n");
-        assert_eq!(
-            check_refused_build("no features", UNSELECTED_MARKER, false, &unselected),
-            None
-        );
-        assert_eq!(
-            check_refused_build("both backends", DUAL_MARKER, false, &dual),
-            None
-        );
-        assert!(check_refused_build("no features", UNSELECTED_MARKER, false, &dual).is_some());
-        assert!(check_refused_build("both backends", DUAL_MARKER, false, &unselected).is_some());
-    }
-
-    #[test]
-    fn the_refused_variants_pair_each_selection_with_its_marker() {
-        assert_eq!(REFUSED_VARIANTS.len(), 3);
-        for (variant, marker, extra) in REFUSED_VARIANTS {
-            let both = extra.contains(&DUAL_FEATURES);
-            assert_eq!(marker == DUAL_MARKER, both, "{variant}");
-            assert_eq!(marker == UNSELECTED_MARKER, !both, "{variant}");
-        }
-        assert_eq!(
-            DUAL_FEATURES.split(',').collect::<Vec<_>>(),
-            [BACKEND_FEATURE, ROCKSDB_BACKEND_FEATURE]
-        );
-    }
-
-    #[test]
-    fn the_markers_are_raised_by_the_storage_source() {
-        let source = std::fs::read_to_string(workspace_root().join(UNSELECTED_MARKER_SOURCE))
-            .expect("storage source readable");
-        assert_eq!(check_markers_in_source(&source), Vec::new());
-        for marker in [UNSELECTED_MARKER, DUAL_MARKER] {
-            let perturbed = source.replace(marker, "grax-storage: no backend");
-            assert_ne!(perturbed, source);
-            let violations = check_markers_in_source(&perturbed);
-            assert_eq!(violations.len(), 1, "{marker}");
-            assert!(violations[0].0.contains(marker), "{violations:?}");
-        }
-    }
-
-    #[test]
-    fn a_wrapped_compile_error_call_still_counts() {
-        let source = format!(
-            "compile_error!(\n    \"{UNSELECTED_MARKER}\"\n);\ncompile_error!(\"{DUAL_MARKER}\");\n"
-        );
-        assert_eq!(check_markers_in_source(&source), Vec::new());
-        let only_a_string = format!("const A: &str = \"{UNSELECTED_MARKER}\";\n");
-        assert_eq!(check_markers_in_source(&only_a_string).len(), 2);
+        assert_eq!(render_facts(&facts), "own-normal default\n");
     }
 
     fn declaration(package: &str) -> DependencyDeclaration {
@@ -2491,7 +2063,7 @@ mod tests {
             package: package.to_owned(),
             requirement: ROCKSDB_REQUIREMENT.to_owned(),
             kind: DependencyKind::Normal,
-            optional: true,
+            optional: false,
             default_features: false,
             features: ROCKSDB_FEATURES.map(str::to_owned).into_iter().collect(),
             target: None,
@@ -2506,7 +2078,6 @@ mod tests {
                 .into_iter()
                 .collect(),
             declarations,
-            storage_backend_feature: Some(vec![format!("dep:{ROCKSDB}")]),
         }
     }
 
@@ -2525,30 +2096,13 @@ mod tests {
     }
 
     #[test]
-    fn the_backend_feature_must_enable_exactly_the_optional_dependency() {
-        for entries in [
-            Some(Vec::new()),
-            Some(vec![ROCKSDB.to_owned()]),
-            Some(vec![format!("dep:{ROCKSDB}"), BACKEND_FEATURE.to_owned()]),
-            Some(vec![ROCKSDB_BACKEND_FEATURE.to_owned()]),
-        ] {
-            let mut planted = evidence(vec![declaration(STORAGE)]);
-            planted.storage_backend_feature = entries.clone();
-            let violations = check_rocksdb_declaration(&planted);
-            assert_eq!(violations.len(), 1, "{entries:?}: {violations:?}");
-            assert!(
-                violations[0]
-                    .0
-                    .starts_with("grax-storage feature backend-rocksdb is "),
-                "{violations:?}"
-            );
-        }
-        let mut undeclared = evidence(vec![declaration(STORAGE)]);
-        undeclared.storage_backend_feature = None;
+    fn rocksdb_declared_optional_is_rejected() {
         assert_eq!(
-            check_rocksdb_declaration(&undeclared),
+            storage_declaration_with(|planted| planted.optional = true),
             vec![Violation(
-                "grax-storage does not declare the backend-rocksdb feature".to_owned()
+                "grax-storage declares rocksdb as Normal (optional: true, target: None, renamed: \
+                 false); only a plain normal dependency is allowed"
+                    .to_owned()
             )]
         );
     }
@@ -2636,11 +2190,8 @@ mod tests {
 
     #[test]
     fn a_second_declaration_inside_the_storage_package_is_rejected() {
-        let mut normal = declaration(STORAGE);
-        normal.kind = DependencyKind::Normal;
-        normal.optional = true;
         assert_eq!(
-            check_rocksdb_declaration(&evidence(vec![declaration(STORAGE), normal])),
+            check_rocksdb_declaration(&evidence(vec![declaration(STORAGE), declaration(STORAGE)])),
             vec![Violation(
                 "grax-storage declares rocksdb 2 times (exactly once is allowed)".to_owned()
             )]
@@ -2652,19 +2203,18 @@ mod tests {
         for change in [
             (|planted: &mut DependencyDeclaration| {
                 planted.kind = DependencyKind::Dev;
-                planted.optional = false;
+                planted.optional = true;
             }) as fn(&mut DependencyDeclaration),
             |planted| planted.kind = DependencyKind::Dev,
             |planted| planted.kind = DependencyKind::Build,
             |planted| planted.target = Some("cfg(unix)".to_owned()),
             |planted| planted.renamed = true,
-            |planted| planted.optional = false,
         ] {
             let violations = storage_declaration_with(change);
             assert_eq!(violations.len(), 1, "{violations:?}");
             assert!(violations[0]
                 .0
-                .contains("only a plain optional normal dependency is allowed"));
+                .contains("only a plain normal dependency is allowed"));
         }
     }
 
@@ -2683,8 +2233,7 @@ mod tests {
 
     fn metadata_json(storage_dependency: serde_json::Value) -> String {
         serde_json::json!({"packages": [
-            {"name": "grax-storage", "features": {"backend-rocksdb": ["dep:rocksdb"]},
-             "dependencies": [
+            {"name": "grax-storage", "dependencies": [
                 {"name": "serde", "kind": null},
                 storage_dependency,
             ]},
@@ -2696,7 +2245,7 @@ mod tests {
     fn metadata_dependency() -> serde_json::Value {
         serde_json::json!({
             "name": "rocksdb", "req": "=0.25.0", "kind": null, "rename": null,
-            "optional": true, "uses_default_features": false,
+            "optional": false, "uses_default_features": false,
             "features": ["lz4", "zstd", "multi-threaded-cf", "bindgen-runtime"],
             "target": null,
         })
@@ -2761,13 +2310,6 @@ mod tests {
                 parse_declarations(&metadata_json(planted)).is_err(),
                 "missing `{key}`"
             );
-        }
-        for planted in [
-            r#"{"packages": [{"name": "grax-storage", "dependencies": []}]}"#,
-            r#"{"packages": [{"name": "grax-storage", "features": {"backend-rocksdb": 7}, "dependencies": []}]}"#,
-            r#"{"packages": [{"name": "grax-storage", "features": {"backend-rocksdb": [7]}, "dependencies": []}]}"#,
-        ] {
-            assert!(parse_declarations(planted).is_err(), "{planted}");
         }
         let mut unknown_kind = metadata_dependency();
         unknown_kind["kind"] = serde_json::json!("other");

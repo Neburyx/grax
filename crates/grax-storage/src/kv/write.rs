@@ -4,10 +4,6 @@ use crate::StorageError;
 
 use super::{batch::MutationBatch, codec::LogicalValue, family::CfId, point::PointRead};
 
-/// Compile-time-selected product write session.
-#[cfg(feature = "backend-redb")]
-pub(crate) type SelectedWriteSession<'db> = super::redb::RedbWriteSession<'db>;
-#[cfg(all(feature = "backend-rocksdb", not(feature = "backend-redb")))]
 pub(crate) type SelectedWriteSession<'db> = super::rocks_impl::RocksWriteSession<'db>;
 
 /// Consuming terminals for one exclusively owned write session.

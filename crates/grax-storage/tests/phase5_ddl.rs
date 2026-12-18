@@ -524,19 +524,6 @@ mod phase5_ddl {
                      transaction leaked its write-gate permit"
                 );
             }
-            #[cfg(feature = "backend-redb")]
-            match next {
-                Err(StorageError::Io(_)) => before_seq,
-                Ok(w) => {
-                    w.rollback();
-                    panic!("scenario {tag}: begin_write unexpectedly succeeded on the poisoned handle");
-                }
-                Err(other) => panic!(
-                    "scenario {tag}: expected Io from poisoned redb after acquiring the released lane, \
-                     got {other:?}"
-                ),
-            }
-            #[cfg(feature = "backend-rocksdb")]
             {
                 let w = next.unwrap_or_else(|error| {
                     panic!("scenario {tag}: the next write must succeed, got {error:?}")

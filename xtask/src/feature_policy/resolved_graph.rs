@@ -1,75 +1,16 @@
-//! A backend selection and the dependency graph Cargo resolves for the whole workspace under it.
+//! The dependency graph Cargo resolves for the whole workspace.
 //!
-//! This is evidence only, with no policy: [`Selection`] names the two selections a build can make
-//! (the default, and `--no-default-features --features backend-rocksdb`), and [`ResolvedGraph`] is
-//! the `resolve` section of `cargo metadata` under one of them, with every direct dependency edge
-//! and its kind. Unlike `cargo tree -i`, `cargo metadata` reports a package that is absent from a
-//! selection as an empty set and not as a failed query, and it names each direct dependent with
-//! its edge kind (normal, dev or build), which a rule that must say who brought a crate in needs.
+//! This is evidence only, with no policy: [`ResolvedGraph`] is the `resolve` section of
+//! `cargo metadata`, with every direct dependency edge and its kind. Unlike `cargo tree -i`,
+//! `cargo metadata` reports a package that is absent as an empty set and not as a failed query, and
+//! it names each direct dependent with its edge kind (normal, dev or build), which a rule that must
+//! say who brought a crate in needs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{
-    cargo_stdout, DependencyKind, Violation, BACKEND_FEATURE, ENGINE, ROCKSDB,
-    ROCKSDB_BACKEND_FEATURE,
-};
+use super::{cargo_stdout, DependencyKind, Violation};
 
-/// A backend selection: the default build, or the RocksDB selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Selection {
-    Default,
-    Rocksdb,
-}
-
-impl Selection {
-    pub const ALL: [Selection; 2] = [Selection::Default, Selection::Rocksdb];
-
-    /// The cargo arguments that make the selection.
-    pub fn args(self) -> &'static [&'static str] {
-        match self {
-            Selection::Default => &[],
-            Selection::Rocksdb => &[
-                "--no-default-features",
-                "--features",
-                ROCKSDB_BACKEND_FEATURE,
-            ],
-        }
-    }
-
-    /// The `grax-storage` feature the selection forwards.
-    pub fn backend(self) -> &'static str {
-        match self {
-            Selection::Default => BACKEND_FEATURE,
-            Selection::Rocksdb => ROCKSDB_BACKEND_FEATURE,
-        }
-    }
-
-    /// The engine crate the selection must resolve.
-    pub fn engine(self) -> &'static str {
-        match self {
-            Selection::Default => ENGINE,
-            Selection::Rocksdb => ROCKSDB,
-        }
-    }
-
-    /// The engine crate the selection must not resolve.
-    pub fn other_engine(self) -> &'static str {
-        match self {
-            Selection::Default => ROCKSDB,
-            Selection::Rocksdb => ENGINE,
-        }
-    }
-
-    /// The selection's name in messages.
-    pub fn label(self) -> &'static str {
-        match self {
-            Selection::Default => "default",
-            Selection::Rocksdb => "rocksdb",
-        }
-    }
-}
-
-/// The resolved dependency graph of the whole workspace under one selection: the packages it
+/// The resolved dependency graph of the whole workspace: the packages it
 /// contains and each direct dependency edge with its kind, as `(dependent, dependency, kind)`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolvedGraph {
@@ -144,15 +85,15 @@ pub fn parse_resolved(json: &str) -> Result<ResolvedGraph, Violation> {
     Ok(graph)
 }
 
-/// The resolved graph of the whole workspace under a selection, from `cargo metadata --locked`.
-pub fn load_resolved(selection: Selection) -> Result<ResolvedGraph, Violation> {
-    let mut args = vec!["metadata", "--locked", "--format-version", "1"];
-    args.extend(selection.args());
+/// The resolved graph of the whole workspace, from `cargo metadata --locked`.
+pub fn load_resolved() -> Result<ResolvedGraph, Violation> {
+    let args = ["metadata", "--locked", "--format-version", "1"];
     parse_resolved(&cargo_stdout(&args)?)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::ROCKSDB;
     use super::*;
     use serde_json::json;
 
@@ -175,33 +116,6 @@ mod tests {
                 { "id": "c 1.0.0", "deps": [] },
             ] },
         })
-    }
-
-    #[test]
-    fn a_selection_names_its_flags_backend_and_engines() {
-        assert!(Selection::Default.args().is_empty());
-        assert_eq!(
-            Selection::Rocksdb.args(),
-            [
-                "--no-default-features",
-                "--features",
-                ROCKSDB_BACKEND_FEATURE
-            ]
-        );
-        for selection in Selection::ALL {
-            assert_ne!(selection.engine(), selection.other_engine());
-            assert_eq!(
-                selection.other_engine(),
-                Selection::ALL
-                    .into_iter()
-                    .find(|other| *other != selection)
-                    .unwrap()
-                    .engine()
-            );
-        }
-        assert_eq!(Selection::Default.backend(), BACKEND_FEATURE);
-        assert_eq!(Selection::Rocksdb.backend(), ROCKSDB_BACKEND_FEATURE);
-        assert_eq!(Selection::Rocksdb.engine(), ROCKSDB);
     }
 
     #[test]

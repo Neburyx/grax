@@ -4,18 +4,18 @@
 //! applied a commit, or a partial sync, is not modeled. Every item is test or fault-injection
 //! surface.
 
-#[cfg(all(not(feature = "backend-redb"), any(test, feature = "fault-injection")))]
+#[cfg(any(test, feature = "fault-injection"))]
 use std::path::Path;
 
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::{kv::fault::FaultPlan, StorageError};
 
-#[cfg(all(not(feature = "backend-redb"), any(test, feature = "fault-injection")))]
+#[cfg(any(test, feature = "fault-injection"))]
 use super::definitions::create_reserved;
 #[cfg(any(test, feature = "fault-injection"))]
 use super::{definitions::NativeTxn, RocksDatabaseOwner};
 
-#[cfg(all(not(feature = "backend-redb"), any(test, feature = "fault-injection")))]
+#[cfg(any(test, feature = "fault-injection"))]
 impl RocksDatabaseOwner {
     /// Creates a store as `create` does and hands it `plan`, so the initialization commit is the
     /// first one the plan sees. The cache size is accepted and not applied.

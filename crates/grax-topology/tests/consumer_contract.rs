@@ -451,30 +451,8 @@ fn engine_tokens() -> [String; 6] {
     ]
 }
 
-/// The manifest lines that may name an engine: the features that forward the backend selection to
-/// `grax-storage`. Nothing else in the crate may.
-fn allowed_manifest_lines() -> [String; 3] {
-    let feature = ["backend-", "re", "db"].concat();
-    let second = ["backend-", "rocks", "db"].concat();
-    [
-        format!("default = [\"{feature}\"]"),
-        format!("{feature} = [\"grax-storage/{feature}\"]"),
-        format!("{second} = [\"grax-storage/{second}\"]"),
-    ]
-}
-
-/// The engine tokens in one of the crate's files. Only a `Cargo.toml` is read without the allowed
-/// forwarding lines.
-fn engine_token_hits(file: &Path, text: &str) -> Vec<String> {
-    let mut text = text.to_owned();
-    if file.file_name().is_some_and(|name| name == "Cargo.toml") {
-        let allowed = allowed_manifest_lines();
-        text = text
-            .lines()
-            .filter(|line| !allowed.iter().any(|allowed| allowed == line.trim()))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
+/// The engine tokens in the text of one of the crate's files. No file may hold one.
+fn engine_token_hits(text: &str) -> Vec<String> {
     engine_tokens()
         .into_iter()
         .filter(|token| text.contains(token.as_str()))
@@ -506,7 +484,7 @@ fn source_text_contract() {
     for file in files {
         let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
         assert_eq!(
-            engine_token_hits(&file, &text),
+            engine_token_hits(&text),
             Vec::<String>::new(),
             "engine-named token in {}",
             file.display()
@@ -516,21 +494,19 @@ fn source_text_contract() {
 
 #[test]
 fn engine_token_scan_rejects_a_planted_spelling() {
-    let source = Path::new("src/lib.rs");
-    let manifest = Path::new("Cargo.toml");
     for token in engine_tokens() {
         let planted = format!("fn open_{token}() {{}}\n");
-        assert_eq!(engine_token_hits(source, &planted), [token.as_str()]);
+        assert_eq!(engine_token_hits(&planted), [token.as_str()]);
     }
-
-    let allowed = allowed_manifest_lines().join("\n");
-    assert_eq!(engine_token_hits(manifest, &allowed), Vec::<String>::new());
+    // A manifest line has no exemption: neither a dependency nor a forwarding feature.
     for engine in [["re", "db"].concat(), ["rocks", "db"].concat()] {
-        let planted = format!("{allowed}\n{engine} = \"1\"\n");
-        assert_eq!(engine_token_hits(manifest, &planted), [engine.as_str()]);
+        for line in [
+            format!("{engine} = \"1\""),
+            format!("backend-{engine} = [\"grax-storage/backend-{engine}\"]"),
+        ] {
+            assert_eq!(engine_token_hits(&line), [engine.as_str()]);
+        }
     }
-    // The same lines in any other file are still hits.
-    assert!(!engine_token_hits(source, &allowed).is_empty());
 }
 
 // ---- macro allowlist and module graph -----------------------------------------------------------

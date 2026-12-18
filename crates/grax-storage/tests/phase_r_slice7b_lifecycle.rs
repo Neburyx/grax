@@ -34,17 +34,11 @@ fn assert_refused(error: StorageError, reason: &str) {
     );
 }
 
-/// How a source that is not the engine's database shape is refused.
-#[cfg(all(unix, feature = "backend-redb"))]
-const WRONG_SOURCE_KIND: &str = "copy source is not a file";
-#[cfg(all(unix, feature = "backend-rocksdb"))]
+#[cfg(unix)]
 const WRONG_SOURCE_KIND: &str = "copying a directory database is not supported";
 
 /// Whether `path` holds a database in the selected engine's shape: a file, or a store directory.
 fn assert_database_present(path: &Path) {
-    #[cfg(feature = "backend-redb")]
-    assert!(path.is_file(), "no database file at {}", path.display());
-    #[cfg(feature = "backend-rocksdb")]
     assert!(
         path.join("CURRENT").is_file(),
         "no store directory at {}",
@@ -125,10 +119,7 @@ fn selected_copy_refuses_live_endpoints_and_releases_both_locks_for_retry() {
     destroy_database(source).unwrap();
 }
 
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
+#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn selected_copy_succeeds_after_live_endpoints_close() {
     let source = temp_path("copy-closed-source");
@@ -175,18 +166,6 @@ fn selected_copy_refuses_same_alias_and_wrong_kind_endpoints() {
     assert_eq!(snapshot(&source), before);
     assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
     std::fs::remove_file(alias).unwrap();
-    // A directory cannot be hard linked.
-    #[cfg(feature = "backend-redb")]
-    {
-        let hardlink = temp_path("copy-source-hardlink");
-        std::fs::hard_link(&source, &hardlink).unwrap();
-        assert!(matches!(
-            copy_error(&source, &missing_destination),
-            StorageError::UnsupportedFile
-        ));
-        assert!(!missing_destination.exists());
-        std::fs::remove_file(hardlink).unwrap();
-    }
 
     let directory = temp_path("copy-source-directory");
     std::fs::create_dir(&directory).unwrap();
@@ -252,10 +231,7 @@ fn selected_copy_refuses_symlinked_parent_spellings_without_mutation() {
 }
 
 #[cfg(unix)]
-#[cfg_attr(
-    feature = "backend-rocksdb",
-    ignore = "copying a directory database is not implemented on this engine, and this test copies one"
-)]
+#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn selected_copy_permission_failure_preserves_source_and_releases_locks_when_enforced() {
     use std::os::unix::fs::PermissionsExt;
@@ -345,8 +321,6 @@ fn selected_destroy_refuses_symlink_and_hardlink_spellings_without_unlinking_the
 
     let target = temp_path("linked-target");
     let symlink_path = temp_path("symlink");
-    #[cfg(feature = "backend-redb")]
-    let hardlink_path = temp_path("hardlink");
     let database = Database::create(&target).unwrap();
     drop(database);
     let before = snapshot(&target);
@@ -360,19 +334,6 @@ fn selected_destroy_refuses_symlink_and_hardlink_spellings_without_unlinking_the
         .is_symlink());
     assert_database_present(&target);
     assert_eq!(snapshot(&target), before);
-
-    // A directory cannot be hard linked.
-    #[cfg(feature = "backend-redb")]
-    {
-        std::fs::hard_link(&target, &hardlink_path).unwrap();
-        assert!(matches!(
-            destroy_error(&target),
-            StorageError::UnsupportedFile
-        ));
-        assert!(target.is_file());
-        assert!(hardlink_path.is_file());
-        std::fs::remove_file(hardlink_path).unwrap();
-    }
 
     std::fs::remove_file(symlink_path).unwrap();
     destroy_database(target).unwrap();
@@ -464,7 +425,6 @@ fn selected_destroy_refuses_dot_suffixed_spellings_without_removing_anything() {
     std::fs::create_dir(&parent).unwrap();
     drop(Database::create(&target).unwrap());
     // Gives `..` something to climb out of; a database file cannot hold one.
-    #[cfg(feature = "backend-rocksdb")]
     std::fs::create_dir(target.join("inner")).unwrap();
     let before = snapshot(&target);
 
@@ -474,7 +434,6 @@ fn selected_destroy_refuses_dot_suffixed_spellings_without_removing_anything() {
         assert_eq!(snapshot(&target), before, "{suffix}");
     }
 
-    #[cfg(feature = "backend-rocksdb")]
     std::fs::remove_dir(target.join("inner")).unwrap();
     destroy_database(&target).unwrap();
     std::fs::remove_dir(parent).unwrap();
@@ -487,21 +446,12 @@ fn selected_destroy_with_a_trailing_slash_follows_the_database_shape() {
     let target = temp_path("trailing-slash");
     drop(Database::create(&target).unwrap());
 
-    #[cfg(feature = "backend-redb")]
-    {
-        let before = snapshot(&target);
-        let error = destroy_error(spelled(&target, "/"));
-        assert!(matches!(error, StorageError::Io(_)), "{error:?}");
-        assert_eq!(snapshot(&target), before);
-        destroy_database(&target).unwrap();
-    }
-    #[cfg(feature = "backend-rocksdb")]
     destroy_database(spelled(&target, "/")).unwrap();
     assert!(!target.exists());
 }
 
 /// The working directory belongs to the process, so a child makes each call.
-#[cfg(all(unix, feature = "backend-rocksdb"))]
+#[cfg(unix)]
 #[test]
 fn selected_destroy_refuses_the_current_directory_without_removing_anything() {
     const SPELLING: &str = "GRAX_DESTROY_SPELLING";

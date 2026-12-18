@@ -399,13 +399,9 @@ mod tests {
 
     const CHILD_OUTPUT: &str = "GRAX_TESTKIT_RESERVATION_CHILD_OUTPUT";
 
-    /// Whether `path` holds a database in the selected engine's shape: a file, or a store
-    /// directory.
+    /// Whether `path` holds a database: a store directory.
     fn database_is_present(path: &Path) -> bool {
-        #[cfg(feature = "backend-redb")]
-        return path.is_file();
-        #[cfg(feature = "backend-rocksdb")]
-        return path.join("CURRENT").is_file();
+        path.join("CURRENT").is_file()
     }
 
     fn release_empty(mut authority: TemporaryDatabaseTarget) {

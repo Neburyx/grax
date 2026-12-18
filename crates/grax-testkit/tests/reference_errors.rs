@@ -57,7 +57,7 @@ rows! {
     open_older_schema: open_older_schema_matches_reference;
     open_newer_schema: open_newer_schema_matches_reference;
     open_empty_target: open_empty_target_matches_reference;
-    #[cfg_attr(feature = "backend-rocksdb", ignore = "known defect: opening a directory with a garbage CURRENT file reports MigrationRequired on this engine, not the recorded IoError")]
+    #[ignore = "known defect: opening a directory with a garbage CURRENT file reports MigrationRequired on this engine, not the recorded IoError"]
     open_garbage_target: open_garbage_target_matches_reference;
     open_non_database_target: open_non_database_target_matches_reference;
     invalid_memory_config: invalid_memory_config_matches_reference;

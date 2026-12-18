@@ -453,20 +453,6 @@ mod tests {
         assert!(result.is_err());
         assert!(!panicked.exists());
 
-        // A constructor that panics leaves the prepared target to the unwind.
-        #[cfg(feature = "backend-redb")]
-        {
-            let partial = scratch_path("constructor");
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                OwnedWorkTarget::<()>::create(partial.clone(), |path| {
-                    std::fs::write(path, b"partial").unwrap();
-                    panic!("constructor panicked");
-                })
-            }));
-            assert!(result.is_err());
-            assert!(!partial.exists());
-        }
-        #[cfg(feature = "backend-rocksdb")]
         {
             let complete = scratch_path("constructor-complete");
             let result = catch_unwind(AssertUnwindSafe(|| {

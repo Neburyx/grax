@@ -1,71 +1,55 @@
-//! The storage-backend forwarding of every package that reaches `grax-storage`: the consumers
+//! Confinement of the test-only features along the packages that reach `grax-storage`: the consumers
 //! (`grax-testkit`, `grax-index`, `grax-topology`, `grax-traverse`, `grax-query`, `grax`, `grax-cli`,
 //! `grax-server` and the benchmark harness), and `grax-storage`'s own dev edges.
 //!
-//! These edges are written out as path dependencies with `default-features = false`, because a
-//! member's `default-features = false` on a `workspace = true` inherit is ignored. Each consumer
-//! then selects the backend through its own `default` feature, which forwards `grax-storage`'s
-//! backend feature, and through one non-default feature per further backend, which forwards that
-//! backend's feature the same way. Every consumer's forwarding is pinned from its declarations in
-//! `cargo metadata` (an edge that enables defaults, an edge that is not pinned, or a feature table
-//! that drifts, is visible there). The support crates' default-selection builds are also read here
-//! from the resolved graph in `cargo tree` (what `grax-storage` actually resolves in their
-//! per-package builds); how every consumer resolves under each selection is read in
-//! [`super::propagation`].
+//! A test-only feature (`fault-injection`, `control-test`, `occupier-hold`) is requested only by a
+//! pinned dependency edge, and no feature table turns one on. Both are read from the declarations in
+//! `cargo metadata`, so an unreviewed edge, a feature request on an edge, or a `default` that enables
+//! a test feature is visible there. The support crates' own builds are also read from the resolved
+//! graph in `cargo tree`: what `grax-storage` actually resolves in them.
 //!
-//! Naming an engine crate as a dependency is not compared here. The one consumer that makes its
-//! engine dependency optional (the benchmark harness) may carry a `dep:<engine>` entry in its
-//! backend feature; every other consumer's members are compared exactly.
+//! The edges are written as path dependencies with `default-features = false`, because a member's
+//! `default-features = false` on a `workspace = true` inherit is ignored.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     cargo_stdout, keep_all, live_facts, names_with_label, DependencyKind, Facts, Read, RootedQuery,
-    Violation, BACKEND_FEATURE, ENGINE, ROCKSDB, ROCKSDB_BACKEND_FEATURE, STORAGE,
+    Violation, STORAGE,
 };
 
-/// A package that forwards the backend selection to `grax-storage`, with the features it may
-/// carry besides `default` and the two backend features. Each extra is test-only and must forward
-/// nothing, so it can never re-enable a backend.
+/// A package that reaches `grax-storage`, with the test-only features it declares. Each must forward
+/// nothing, and the package may declare no other feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Consumer {
     pub name: &'static str,
-    pub extras: &'static [&'static str],
-    /// Whether a backend feature may also enable an optional engine dependency (`dep:<engine>`).
-    pub engine_entry: bool,
+    pub features: &'static [&'static str],
 }
 
 const fn consumer(name: &'static str) -> Consumer {
     Consumer {
         name,
-        extras: &[],
-        engine_entry: false,
+        features: &[],
     }
 }
 
-/// The packages that forward the backend selection to `grax-storage`.
+/// The packages that reach `grax-storage`.
 pub const CONSUMERS: [Consumer; 9] = [
     consumer("grax-testkit"),
     consumer("grax-index"),
     consumer("grax-topology"),
     Consumer {
         name: "grax-traverse",
-        extras: &["control-test"],
-        engine_entry: false,
+        features: &["control-test"],
     },
     consumer("grax-query"),
     consumer("grax"),
     consumer("grax-cli"),
     Consumer {
         name: "grax-server",
-        extras: &["occupier-hold"],
-        engine_entry: false,
+        features: &["occupier-hold"],
     },
-    Consumer {
-        name: "graxbench",
-        extras: &[],
-        engine_entry: true,
-    },
+    consumer("graxbench"),
 ];
 
 /// Whether a dependency on `name` makes the dependent backend-aware: `grax-storage` and every
@@ -284,45 +268,16 @@ pub fn parse_manifest_evidence(json: &str) -> Result<ManifestEvidence, Violation
 }
 
 fn expected_feature_table(consumer: &Consumer) -> BTreeMap<String, BTreeSet<String>> {
-    let mut table = BTreeMap::from([
-        (
-            "default".to_owned(),
-            BTreeSet::from([BACKEND_FEATURE.to_owned()]),
-        ),
-        (
-            BACKEND_FEATURE.to_owned(),
-            BTreeSet::from([format!("{STORAGE}/{BACKEND_FEATURE}")]),
-        ),
-        (
-            ROCKSDB_BACKEND_FEATURE.to_owned(),
-            BTreeSet::from([format!("{STORAGE}/{ROCKSDB_BACKEND_FEATURE}")]),
-        ),
-    ]);
-    for extra in consumer.extras {
-        table.insert((*extra).to_owned(), BTreeSet::new());
-    }
-    table
-}
-
-/// A feature's members, without the entries that only enable an engine dependency when the
-/// consumer may carry them.
-fn comparable_members(consumer: &Consumer, members: &BTreeSet<String>) -> BTreeSet<String> {
-    members
+    consumer
+        .features
         .iter()
-        .filter(|member| {
-            !(consumer.engine_entry
-                && [ENGINE, ROCKSDB]
-                    .iter()
-                    .any(|engine| **member == format!("dep:{engine}")))
-        })
-        .cloned()
+        .map(|feature| ((*feature).to_owned(), BTreeSet::new()))
         .collect()
 }
 
-/// Each consumer has exactly the `default` feature, the two backend features and its named
-/// test-only extras, each backend feature forwarding `grax-storage`'s and each extra forwarding
-/// nothing. Every pinned edge is declared once, plainly, without defaults and with only the features
-/// it is allowed, and no other edge reaches a backend-aware package.
+/// Each consumer declares exactly its named test-only features, each forwarding nothing. Every pinned
+/// edge is declared once, plainly, without defaults and with only the features it is allowed, and no
+/// other edge reaches a package that reaches `grax-storage`.
 pub fn check_support_forwarding(evidence: &ManifestEvidence) -> Vec<Violation> {
     let mut violations = Vec::new();
     for consumer in &CONSUMERS {
@@ -335,12 +290,9 @@ pub fn check_support_forwarding(evidence: &ManifestEvidence) -> Vec<Violation> {
         };
         let expected = expected_feature_table(consumer);
         for (feature, members) in &expected {
-            match table
-                .get(feature)
-                .map(|members| comparable_members(consumer, members))
-            {
+            match table.get(feature) {
                 None => violations.push(Violation(format!("{name} lacks feature `{feature}`"))),
-                Some(actual) if actual != *members => violations.push(Violation(format!(
+                Some(actual) if actual != members => violations.push(Violation(format!(
                     "{name} feature `{feature}` is {actual:?}, not {members:?}"
                 ))),
                 Some(_) => {}
@@ -418,8 +370,7 @@ pub fn check_support_forwarding(evidence: &ManifestEvidence) -> Vec<Violation> {
 
 /// `grax-storage`'s inverse feature tree in the per-package builds of the support crates. The
 /// dev-inclusive builds are the ones that reach `grax-testkit` (from `grax-index`) and the facade
-/// (from `grax-testkit`); both dev edges are written without defaults, so neither build resolves
-/// anything but the selected backend.
+/// (from `grax-testkit`); neither may resolve a feature of `grax-storage`.
 #[rustfmt::skip]
 pub const RESOLUTION_QUERIES: [RootedQuery; 5] = [
     RootedQuery { label: "grax-testkit-normal", root: STORAGE, read: Read::RootFeatures,
@@ -434,26 +385,12 @@ pub const RESOLUTION_QUERIES: [RootedQuery; 5] = [
         args: &["-p", "grax-testkit", "-e", "normal,dev,features", "--target", "all", "-i", STORAGE] },
 ];
 
-/// In each pinned build `grax-storage` resolves its backend feature and nothing else: not its
-/// `default`, and no test feature.
+/// In each pinned build `grax-storage` resolves no feature: neither its `default` nor a test feature.
+/// A query that does not reach `grax-storage` fails as incomplete evidence before this rule.
 pub fn check_support_resolution(facts: &Facts) -> Vec<Violation> {
     let mut violations = Vec::new();
     for query in &RESOLUTION_QUERIES {
-        let actual: BTreeSet<&str> = names_with_label(facts, query.label).collect();
-        if actual.is_empty() {
-            violations.push(Violation(format!(
-                "incomplete graph evidence: no resolved {STORAGE} feature in the `{}` query",
-                query.label
-            )));
-            continue;
-        }
-        if !actual.contains(BACKEND_FEATURE) {
-            violations.push(Violation(format!(
-                "{STORAGE} feature {BACKEND_FEATURE} is not enabled ({} resolution)",
-                query.label
-            )));
-        }
-        for feature in actual.iter().filter(|feature| **feature != BACKEND_FEATURE) {
+        for feature in names_with_label(facts, query.label) {
             violations.push(Violation(format!(
                 "{STORAGE} feature {feature} is enabled but not allowed ({} resolution)",
                 query.label
@@ -481,6 +418,7 @@ pub fn support_forwarding_violations() -> Vec<Violation> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{parse_feature_tree, query_facts};
     use super::*;
     use serde_json::{json, Value};
 
@@ -503,20 +441,12 @@ mod tests {
     }
 
     fn package(name: &str) -> Value {
-        let features = match CONSUMERS.iter().find(|consumer| consumer.name == name) {
-            Some(consumer) => {
-                let mut features = json!({
-                    "default": [BACKEND_FEATURE],
-                    BACKEND_FEATURE: [format!("{STORAGE}/{BACKEND_FEATURE}")],
-                    ROCKSDB_BACKEND_FEATURE: [format!("{STORAGE}/{ROCKSDB_BACKEND_FEATURE}")],
-                });
-                for extra in consumer.extras {
-                    features[*extra] = json!([]);
-                }
-                features
+        let mut features = json!({});
+        if let Some(consumer) = CONSUMERS.iter().find(|consumer| consumer.name == name) {
+            for feature in consumer.features {
+                features[*feature] = json!([]);
             }
-            None => json!({}),
-        };
+        }
         let dependencies: Vec<Value> = EDGES
             .iter()
             .filter(|edge| edge.from == name)
@@ -660,73 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_default_or_forward_is_rejected() {
-        for consumer in CONSUMERS {
-            let name = consumer.name;
-            for feature in ["default", BACKEND_FEATURE] {
-                let mut document = correct();
-                package_mut(&mut document, name)["features"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove(feature);
-                assert_eq!(
-                    messages(violations(&document)),
-                    [format!("{name} lacks feature `{feature}`")]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_forward_to_the_wrong_member_is_rejected() {
-        let mut document = correct();
-        package_mut(&mut document, "grax-testkit")["features"][BACKEND_FEATURE] =
-            json!(["grax-index/other"]);
-        let found = messages(violations(&document));
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].starts_with(&format!("grax-testkit feature `{BACKEND_FEATURE}` is")));
-    }
-
-    #[test]
-    fn a_missing_second_backend_forward_is_rejected() {
-        for name in CONSUMERS.iter().map(|consumer| consumer.name) {
-            let mut document = correct();
-            package_mut(&mut document, name)["features"]
-                .as_object_mut()
-                .unwrap()
-                .remove(ROCKSDB_BACKEND_FEATURE);
-            assert_eq!(
-                messages(violations(&document)),
-                [format!("{name} lacks feature `{ROCKSDB_BACKEND_FEATURE}`")]
-            );
-        }
-    }
-
-    #[test]
-    fn a_second_backend_forward_to_the_wrong_member_is_rejected() {
-        for wrong in [
-            json!(["grax-index/other"]),
-            json!([format!("{STORAGE}/{BACKEND_FEATURE}")]),
-            json!([
-                format!("{STORAGE}/{ROCKSDB_BACKEND_FEATURE}"),
-                format!("{STORAGE}/{BACKEND_FEATURE}")
-            ]),
-        ] {
-            let mut document = correct();
-            package_mut(&mut document, "grax-index")["features"][ROCKSDB_BACKEND_FEATURE] =
-                wrong.clone();
-            let found = messages(violations(&document));
-            assert_eq!(found.len(), 1, "{wrong}: {found:?}");
-            assert!(
-                found[0].starts_with(&format!(
-                    "grax-index feature `{ROCKSDB_BACKEND_FEATURE}` is"
-                )),
-                "{found:?}"
-            );
-        }
-    }
-
-    #[test]
     fn an_extra_feature_in_a_consumer_is_rejected() {
         for consumer in CONSUMERS {
             let name = consumer.name;
@@ -745,53 +608,70 @@ mod tests {
     fn a_named_extra_must_exist_and_forward_nothing() {
         for consumer in CONSUMERS
             .iter()
-            .filter(|consumer| !consumer.extras.is_empty())
+            .filter(|consumer| !consumer.features.is_empty())
         {
             let name = consumer.name;
-            for extra in consumer.extras {
+            for feature in consumer.features {
                 let mut missing = correct();
                 package_mut(&mut missing, name)["features"]
                     .as_object_mut()
                     .unwrap()
-                    .remove(*extra);
+                    .remove(*feature);
                 assert_eq!(
                     messages(violations(&missing)),
-                    [format!("{name} lacks feature `{extra}`")]
+                    [format!("{name} lacks feature `{feature}`")]
                 );
-                for backend in [BACKEND_FEATURE, ROCKSDB_BACKEND_FEATURE] {
-                    let mut forwarding = correct();
-                    package_mut(&mut forwarding, name)["features"][*extra] =
-                        json!([format!("{STORAGE}/{backend}")]);
-                    let found = messages(violations(&forwarding));
-                    assert_eq!(found.len(), 1, "{name} {extra}: {found:?}");
-                    assert!(
-                        found[0].starts_with(&format!("{name} feature `{extra}` is")),
-                        "{found:?}"
-                    );
-                }
+                let mut forwarding = correct();
+                package_mut(&mut forwarding, name)["features"][*feature] =
+                    json!([format!("{STORAGE}/fault-injection")]);
+                let found = messages(violations(&forwarding));
+                assert_eq!(found.len(), 1, "{name} {feature}: {found:?}");
+                assert!(
+                    found[0].starts_with(&format!("{name} feature `{feature}` is")),
+                    "{found:?}"
+                );
             }
         }
     }
 
     #[test]
-    fn an_engine_dependency_entry_in_a_forward_is_not_compared_for_the_benchmark_crate_only() {
-        for entry in [ENGINE, ROCKSDB] {
+    fn a_default_that_turns_on_a_test_feature_is_rejected() {
+        for (name, member) in [
+            ("grax-server", "occupier-hold".to_owned()),
+            ("grax-traverse", "control-test".to_owned()),
+            ("grax-query", format!("{STORAGE}/fault-injection")),
+        ] {
             let mut document = correct();
-            package_mut(&mut document, "graxbench")["features"][BACKEND_FEATURE] = json!([
-                format!("dep:{entry}"),
-                format!("{STORAGE}/{BACKEND_FEATURE}")
-            ]);
-            assert_eq!(violations(&document), Vec::new());
-
-            let mut other = correct();
-            package_mut(&mut other, "grax-query")["features"][BACKEND_FEATURE] = json!([
-                format!("dep:{entry}"),
-                format!("{STORAGE}/{BACKEND_FEATURE}")
-            ]);
-            let found = messages(violations(&other));
-            assert_eq!(found.len(), 1, "{found:?}");
-            assert!(found[0].starts_with(&format!("grax-query feature `{BACKEND_FEATURE}` is")));
+            package_mut(&mut document, name)["features"]["default"] = json!([member]);
+            assert_eq!(
+                messages(violations(&document)),
+                [format!(
+                    "{name} declares feature `default`, which is not allowed"
+                )]
+            );
         }
+    }
+
+    #[test]
+    fn a_new_edge_that_requests_fault_injection_is_rejected() {
+        let mut document = correct();
+        package_mut(&mut document, "grax-topology")["dependencies"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": STORAGE, "req": "*", "kind": "dev", "optional": false,
+                "uses_default_features": false, "features": ["fault-injection"], "target": null,
+                "rename": null,
+            }));
+        let found = messages(violations(&document));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(
+                "grax-topology -> grax-storage (Dev) is an edge to a backend-aware package that is \
+                 not pinned"
+            ),
+            "{found:?}"
+        );
     }
 
     #[test]
@@ -894,56 +774,62 @@ mod tests {
         ));
     }
 
-    fn resolution_facts() -> Facts {
-        RESOLUTION_QUERIES
-            .iter()
-            .map(|query| (query.label.to_owned(), BACKEND_FEATURE.to_owned()))
-            .collect()
-    }
-
     #[test]
     fn the_expected_support_resolution_passes() {
-        assert_eq!(check_support_resolution(&resolution_facts()), Vec::new());
+        assert_eq!(check_support_resolution(&Facts::new()), Vec::new());
     }
 
     #[test]
     fn a_resolved_default_or_test_feature_is_rejected() {
         for extra in ["default", "fault-injection"] {
-            let mut facts = resolution_facts();
-            facts.insert(("grax-index-normal".to_owned(), extra.to_owned()));
+            let facts = Facts::from([("grax-index-dev".to_owned(), extra.to_owned())]);
             assert_eq!(
                 messages(check_support_resolution(&facts)),
                 [format!(
-                    "{STORAGE} feature {extra} is enabled but not allowed (grax-index-normal resolution)"
+                    "{STORAGE} feature {extra} is enabled but not allowed (grax-index-dev resolution)"
                 )]
             );
         }
     }
 
+    /// The facts of one support query over a tree as `cargo tree` prints it.
+    fn read_tree(query: &RootedQuery, tree: &str) -> Result<Facts, Violation> {
+        query_facts(&parse_feature_tree(tree)?, query, keep_all)
+    }
+
     #[test]
-    fn a_missing_backend_is_rejected() {
-        let mut facts = resolution_facts();
-        assert!(facts.remove(&("grax-index-dev".to_owned(), BACKEND_FEATURE.to_owned())));
-        facts.insert(("grax-index-dev".to_owned(), "default".to_owned()));
+    fn a_planted_tree_that_resolves_fault_injection_fails_from_raw_text() {
+        let tree = format!(
+            "0{STORAGE} v0.1.0 (/w)\n\
+             1{STORAGE} feature \"fault-injection\"\n\
+             2grax-index v0.1.0 (/w)\n"
+        );
+        let query = &RESOLUTION_QUERIES[3];
+        let facts = read_tree(query, &tree).expect("rooted");
         assert_eq!(
-            messages(check_support_resolution(&facts)),
-            [
-                format!("{STORAGE} feature {BACKEND_FEATURE} is not enabled (grax-index-dev resolution)"),
-                format!("{STORAGE} feature default is enabled but not allowed (grax-index-dev resolution)"),
-            ]
+            check_support_resolution(&facts),
+            [Violation(format!(
+                "{STORAGE} feature fault-injection is enabled but not allowed (grax-index-dev \
+                 resolution)"
+            ))]
         );
     }
 
     #[test]
-    fn an_empty_query_is_incomplete_evidence() {
-        let mut facts = resolution_facts();
-        assert!(facts.remove(&(
-            "grax-topology-normal".to_owned(),
-            BACKEND_FEATURE.to_owned()
-        )));
+    fn a_query_that_does_not_reach_storage_is_incomplete_evidence() {
+        let query = &RESOLUTION_QUERIES[2];
         assert_eq!(
-            messages(check_support_resolution(&facts)),
-            ["incomplete graph evidence: no resolved grax-storage feature in the `grax-topology-normal` query"]
+            read_tree(query, &format!("0{STORAGE} v0.1.0 (/w)\n")),
+            Ok(Facts::new())
+        );
+        assert_eq!(
+            read_tree(query, ""),
+            Err(Violation("cargo tree produced no package lines".to_owned()))
+        );
+        let elsewhere = read_tree(query, "0grax-topology v0.1.0 (/w)\n").expect_err("another root");
+        assert!(
+            elsewhere.0.starts_with("incomplete graph evidence"),
+            "{elsewhere:?}"
         );
     }
 

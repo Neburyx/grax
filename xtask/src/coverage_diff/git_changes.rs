@@ -5,10 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::backend_gated::is_backend_gated;
 use super::git_base::{git_stdout, resolve_commit};
 use super::path_identity::RepoPath;
-use super::scope_policy::{classify, Scope, BACKEND_GATED, DELETED, TEST_ONLY};
+use super::scope_policy::{classify, Scope, DELETED, TEST_ONLY};
 use super::test_only::is_test_only;
 use crate::coverage::profile::Profile;
 
@@ -128,21 +127,13 @@ pub fn changed_lines(root: &Path, base_rev: &str, profile: &Profile) -> Result<C
                 Scope::Production => {
                     let mut read = |path: &RepoPath| read_blob_if_present(root, &head, path);
                     // Any read error leaves the file unproven: it stays production.
-                    let reason = if is_test_only(&repo_path, &mut read) {
-                        Some(TEST_ONLY)
-                    } else if is_backend_gated(&repo_path, &mut read) {
-                        Some(BACKEND_GATED)
-                    } else {
-                        None
-                    };
-                    match reason {
-                        Some(reason) => exclusions.push(Exclusion {
+                    if is_test_only(&repo_path, &mut read) {
+                        exclusions.push(Exclusion {
                             path: path.to_owned(),
-                            reason: reason.to_owned(),
-                        }),
-                        None => {
-                            added.insert(repo_path, BTreeSet::new());
-                        }
+                            reason: TEST_ONLY.to_owned(),
+                        });
+                    } else {
+                        added.insert(repo_path, BTreeSet::new());
                     }
                 }
                 Scope::Excluded(reason) => exclusions.push(Exclusion {
@@ -276,7 +267,6 @@ mod tests {
     use crate::coverage::profile::A5;
     use crate::coverage_diff::scope_policy::{NOT_RUST, OUTSIDE_PACKAGES, OUTSIDE_SRC};
     use crate::coverage_diff::test_repo::TempRepo;
-    use crate::feature_policy::BACKEND_FEATURE;
 
     fn lines(set: &BTreeSet<u32>) -> Vec<u32> {
         set.iter().copied().collect()
@@ -434,197 +424,6 @@ mod tests {
             .exclusions
             .iter()
             .any(|e| e.path == "crates/grax/src/checks.rs" && e.reason == TEST_ONLY));
-    }
-
-    const STORAGE: &str = "crates/grax-storage/src";
-
-    #[test]
-    fn changed_lines_excludes_only_listed_files_gated_solely_on_the_backend_feature() {
-        let engine = BACKEND_FEATURE;
-        let repo = TempRepo::new("backendgate");
-        repo.write(&format!("{STORAGE}/lib.rs"), "pub mod kv;\n");
-        repo.write(&format!("{STORAGE}/kv/mod.rs"), "pub mod plain;\n");
-        repo.write(&format!("{STORAGE}/kv/plain.rs"), "pub fn f() {}\n");
-        let base = repo.commit("base");
-        repo.write(
-            &format!("{STORAGE}/kv/mod.rs"),
-            &format!(
-                "pub mod plain;\n\
-                 #[cfg(feature = \"backend-rocksdb\")]\nmod rocks_impl;\n\
-                 #[cfg(feature = \"backend-rocksdb\")]\nmod unlisted;\n\
-                 #[cfg(any(feature = \"backend-rocksdb\", unix))]\nmod mixed;\n\
-                 #[cfg(feature = \"{engine}\")]\nmod other_engine;\n\
-                 #[cfg(all(test, feature = \"backend-rocksdb\"))]\nmod checks;\n"
-            ),
-        );
-        repo.write(
-            &format!("{STORAGE}/kv/plain.rs"),
-            "pub fn f() {}\npub fn g() {}\n",
-        );
-        repo.write(&format!("{STORAGE}/kv/rocks_impl/mod.rs"), "mod lease;\n");
-        repo.write(
-            &format!("{STORAGE}/kv/rocks_impl/lease.rs"),
-            "pub fn l() {}\n",
-        );
-        repo.write(&format!("{STORAGE}/kv/unlisted.rs"), "pub fn u() {}\n");
-        repo.write(&format!("{STORAGE}/kv/mixed.rs"), "pub fn m() {}\n");
-        repo.write(&format!("{STORAGE}/kv/other_engine.rs"), "pub fn o() {}\n");
-        repo.write(&format!("{STORAGE}/kv/checks.rs"), "fn t() {}\n");
-        repo.commit("head");
-
-        let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
-        let added: Vec<String> = changes.added.keys().map(ToString::to_string).collect();
-        let kv = |name: &str| format!("{STORAGE}/kv/{name}");
-        assert_eq!(
-            added,
-            [
-                kv("mixed.rs"),
-                kv("mod.rs"),
-                kv("other_engine.rs"),
-                kv("plain.rs"),
-                kv("unlisted.rs"),
-            ],
-            "only the listed, proven files leave the changed set"
-        );
-        let exclusions: Vec<(&str, &str)> = changes
-            .exclusions
-            .iter()
-            .map(|e| (e.path.as_str(), e.reason.as_str()))
-            .collect();
-        assert_eq!(
-            exclusions,
-            [
-                (kv("checks.rs").as_str(), TEST_ONLY),
-                (kv("rocks_impl/lease.rs").as_str(), BACKEND_GATED),
-                (kv("rocks_impl/mod.rs").as_str(), BACKEND_GATED),
-            ],
-            "a combined `all(test, ..)` keeps the test-only reason"
-        );
-        assert_eq!(BACKEND_GATED, "gated solely on feature \"backend-rocksdb\"");
-        assert_eq!(A5.min_lines, 80, "the exclusion never moves the floor");
-    }
-
-    /// Commits the adapter tree under `kv_mod` and `extra`, and returns the gated exclusions.
-    fn gated_exclusions(tag: &str, kv_mod: &str, extra: &[(&str, &str)]) -> Vec<String> {
-        let repo = TempRepo::new(tag);
-        repo.write(&format!("{STORAGE}/lib.rs"), "pub mod kv;\n");
-        repo.write(&format!("{STORAGE}/kv/mod.rs"), "pub fn base() {}\n");
-        let base = repo.commit("base");
-        repo.write(&format!("{STORAGE}/kv/mod.rs"), kv_mod);
-        repo.write(&format!("{STORAGE}/kv/rocks_impl/mod.rs"), "mod lease;\n");
-        repo.write(
-            &format!("{STORAGE}/kv/rocks_impl/lease.rs"),
-            "pub fn l() {}\n",
-        );
-        for (path, text) in extra {
-            repo.write(path, text);
-        }
-        repo.commit("head");
-        let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
-        changes
-            .exclusions
-            .iter()
-            .filter(|e| e.reason == BACKEND_GATED)
-            .map(|e| e.path.clone())
-            .collect()
-    }
-
-    #[test]
-    fn a_listed_file_is_excluded_only_on_an_exact_unopposed_declaration() {
-        let both = [
-            format!("{STORAGE}/kv/rocks_impl/lease.rs"),
-            format!("{STORAGE}/kv/rocks_impl/mod.rs"),
-        ];
-        let gate = "#[cfg(feature = \"backend-rocksdb\")]";
-        let off = "#[cfg(not(feature = \"backend-rocksdb\"))]";
-        let excluded = |tag: &str, kv: String| {
-            let mut found = gated_exclusions(tag, &kv, &[]);
-            found.sort();
-            found
-        };
-        assert_eq!(
-            excluded("exact", format!("{gate}\nmod rocks_impl;\n")),
-            both
-        );
-        // `compile_error!` declares nothing, as in the real parent file.
-        assert_eq!(
-            excluded(
-                "compile_error",
-                format!("compile_error!(\"no\");\n{gate}\nmod rocks_impl;\n")
-            ),
-            both
-        );
-        assert_eq!(
-            excluded(
-                "unrelated",
-                format!("{gate}\nmod rocks_impl;\nmod Rocks_Implx {{}}\n")
-            ),
-            both
-        );
-        for (name, kv) in [
-            (
-                "lone mixed-case declaration",
-                format!("{gate}\nmod Rocks_Impl;\n"),
-            ),
-            (
-                "mixed-case inline competitor",
-                format!("{gate}\nmod rocks_impl;\n{off}\nmod Rocks_Impl {{\n    mod lease;\n}}\n"),
-            ),
-            (
-                "exact-case inline competitor",
-                format!("{gate}\nmod rocks_impl;\n{off}\nmod rocks_impl {{\n    mod lease;\n}}\n"),
-            ),
-            (
-                "mixed gating",
-                "#[cfg(all(feature = \"backend-rocksdb\", unix))]\nmod rocks_impl;\n".to_owned(),
-            ),
-            ("no gating", "mod rocks_impl;\n".to_owned()),
-            (
-                "macro-declared competitor",
-                format!(
-                    "macro_rules! m {{ ($n:ident) => {{ mod $n; }} }}\n{gate}\nmod rocks_impl;\n{off}\nm!(rocks_impl);\n"
-                ),
-            ),
-            (
-                "macro invocation alone",
-                format!("{gate}\nmod rocks_impl;\nm!(rocks_impl);\n"),
-            ),
-            (
-                "redirected",
-                format!("{gate}\n#[path = \"rocks_impl/mod.rs\"]\nmod rocks_impl;\n"),
-            ),
-        ] {
-            assert_eq!(excluded("kept", kv), Vec::<String>::new(), "{name}");
-        }
-        // A manifest target naming the file keeps it in scope.
-        let manifest = "[package]\nname = \"grax-storage\"\n\n[[test]]\nname = \"t\"\npath = \"src/kv/rocks_impl/lease.rs\"\n";
-        assert_eq!(
-            gated_exclusions(
-                "manifest",
-                &format!("{gate}\nmod rocks_impl;\n"),
-                &[("crates/grax-storage/Cargo.toml", manifest)]
-            ),
-            Vec::<String>::new()
-        );
-        // A gated tree that is not listed stays in scope, whatever its chain.
-        let repo = TempRepo::new("unlisted");
-        repo.write(&format!("{STORAGE}/lib.rs"), "pub mod kv;\n");
-        repo.write(&format!("{STORAGE}/kv/mod.rs"), "pub fn base() {}\n");
-        let base = repo.commit("base");
-        repo.write(
-            &format!("{STORAGE}/kv/mod.rs"),
-            &format!("{gate}\nmod other_tree;\n"),
-        );
-        repo.write(
-            &format!("{STORAGE}/kv/other_tree/mod.rs"),
-            "pub fn o() {}\n",
-        );
-        repo.commit("head");
-        let changes = changed_lines(repo.path(), &base, &A5).expect("changes");
-        assert!(changes.exclusions.iter().all(|e| e.reason != BACKEND_GATED));
-        assert!(changes
-            .added
-            .contains_key(&RepoPath::parse(&format!("{STORAGE}/kv/other_tree/mod.rs")).unwrap()));
     }
 
     #[cfg(unix)]

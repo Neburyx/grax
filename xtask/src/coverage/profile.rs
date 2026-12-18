@@ -2,8 +2,6 @@
 //! constant here, never a command-line argument, so a shell invocation cannot relax it (ADR-072).
 //! The A6 residue budget (ADR-074) is read only by qualification; the strict command ignores it.
 
-use crate::feature_policy::BACKEND_FEATURE;
-
 /// Which acceptance criterion a run measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileId {
@@ -125,21 +123,10 @@ pub const A5_PACKAGES: [&str; 6] = [
 
 /// Every feature the A5 packages declare, `default` aside, less [`A5_EXCLUDED_FEATURES`]; a test holds
 /// this to the manifests.
-pub const A5_FEATURES: [&str; 4] = [
-    BACKEND_FEATURE,
-    "control-test",
-    "fault-injection",
-    "occupier-hold",
-];
+pub const A5_FEATURES: [&str; 3] = ["control-test", "fault-injection", "occupier-hold"];
 
-/// Declared features the A5 selection deliberately leaves out, each with its reason. A5 measures the
-/// default backend; the other backend is mutually exclusive with it, so selecting both fails to
-/// compile, and its adapter is kept out of the changed-line scope by the gating proof instead.
-pub const A5_EXCLUDED_FEATURES: [(&str, &str); 1] = [(
-    "backend-rocksdb",
-    "selecting it with the default backend is a compile error, and the adapter it enables has no \
-     coverage selection of its own",
-)];
+/// Declared features the A5 selection deliberately leaves out, each with its reason. None is.
+pub const A5_EXCLUDED_FEATURES: [(&str, &str); 0] = [];
 
 pub const A5: Profile = Profile {
     id: ProfileId::A5,
@@ -277,11 +264,9 @@ mod tests {
     fn selection_identity_is_stable() {
         assert_eq!(
             selection_identity(&A5),
-            format!(
-                "profile=a5 packages=grax,grax-index,grax-query,grax-server,grax-storage,grax-traverse \
-                 filter=kind(test) compile=all-package-targets \
-                 features={BACKEND_FEATURE},control-test,fault-injection,occupier-hold"
-            )
+            "profile=a5 packages=grax,grax-index,grax-query,grax-server,grax-storage,grax-traverse \
+             filter=kind(test) compile=all-package-targets \
+             features=control-test,fault-injection,occupier-hold"
         );
         assert_eq!(
             selection_identity(&A6),

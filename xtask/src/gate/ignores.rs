@@ -4,8 +4,8 @@
 //!
 //! * Before each runtime leg, the ignored tests that nextest lists for the leg's own selection must be
 //!   exactly a recorded set, compared by binary and test name. A surplus, a gap or a swap fails the leg.
-//!   The RocksDB legs record, on top of the default legs' sets, two named lists of tests that fail on
-//!   that backend: those that need a directory database to be copied, and the open differences.
+//!   The set holds the tests run by hand and two named lists of tests that fail for now: those that
+//!   need a directory database to be copied, and the open differences.
 //! * Across the workspace sources, a line carrying the skip marker is an error, apart from one exact line
 //!   in one `grax-server` test file that checks no such marker is ever emitted. The single conditional pass
 //!   that is allowed (a Windows-only measurement test) is also pinned by file and name.
@@ -16,7 +16,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::runtime::{Backend, RuntimeLeg};
+use super::runtime::RuntimeLeg;
 
 /// The skip marker, assembled so this file never contains it contiguously and so cannot match its own
 /// scan.
@@ -25,32 +25,31 @@ pub fn marker() -> String {
 }
 
 /// The ignored tests each leg is expected to list, as `binary_id test_name`.
-pub fn expected_ignored(leg: RuntimeLeg, backend: Backend) -> Vec<&'static str> {
-    let mut expected = ignored_on_every_backend(leg).to_vec();
-    if backend == Backend::Rocksdb {
-        expected.extend(ignored_on_rocksdb_only(leg));
-    }
+pub fn expected_ignored(leg: RuntimeLeg) -> Vec<&'static str> {
+    let mut expected = run_by_hand(leg).to_vec();
+    expected.extend(ignored_until_fixed(leg));
     expected
 }
 
-fn ignored_on_every_backend(leg: RuntimeLeg) -> &'static [&'static str] {
+fn run_by_hand(leg: RuntimeLeg) -> &'static [&'static str] {
     match leg {
-        // The checked-corpus writer: run by hand to regenerate the committed fixtures.
-        RuntimeLeg::Workspace => &["grax-wire::fixture_corpus regenerate_checked_corpus"],
-        // The Neo4j differential: needs an external server.
+        RuntimeLeg::Workspace => &[CHECKED_CORPUS_WRITER],
         RuntimeLeg::Bench => &[BENCH_NEO4J_DIFFERENTIAL],
         RuntimeLeg::Query | RuntimeLeg::ControlTest => &[],
     }
 }
 
-/// The bench leg's one test ignored on every backend: the differential against a live Neo4j server.
+/// The checked-corpus writer: run by hand to regenerate the committed fixtures.
+const CHECKED_CORPUS_WRITER: &str = "grax-wire::fixture_corpus regenerate_checked_corpus";
+
+/// The differential against a live Neo4j server, which the bench leg does not have.
 pub const BENCH_NEO4J_DIFFERENTIAL: &str =
     "graxbench::phase6b_diff phase6b_diff::unbound_create_vs_neo4j";
 
-/// The RocksDB-only ignores of a leg: the entries of the two named lists below whose package the leg
-/// selects. Each such test carries `cfg_attr(feature = "backend-rocksdb", ignore = "...")` saying what
-/// is missing; the change that makes one pass removes the attribute and its entry.
-fn ignored_on_rocksdb_only(leg: RuntimeLeg) -> impl Iterator<Item = &'static str> {
+/// The entries of the two named lists below whose package the leg selects. Each such test carries
+/// `ignore = "..."` saying what is missing; the change that makes one pass removes the attribute and
+/// its entry.
+fn ignored_until_fixed(leg: RuntimeLeg) -> impl Iterator<Item = &'static str> {
     COPY_CONTRACT
         .into_iter()
         .chain(OPEN_DIFFERENCES)
@@ -96,12 +95,8 @@ const OPEN_DIFFERENCES: [&str; 1] =
 
 /// `nextest list` arguments for the ignored tests of a leg: the leg's own listing selection with only
 /// the ignored tests shown.
-pub fn ignored_list_args(
-    leg: RuntimeLeg,
-    backend: Backend,
-    selection: &super::targets::Selection,
-) -> Vec<String> {
-    let mut args = super::runtime::list_args(leg, backend, selection, true);
+pub fn ignored_list_args(leg: RuntimeLeg, selection: &super::targets::Selection) -> Vec<String> {
+    let mut args = super::runtime::list_args(leg, selection, true);
     // The run pins the `default` profile; the listing pins it too so an inherited NEXTEST_PROFILE cannot
     // change which tests count as ignored.
     args.extend(["--profile", super::runtime::NEXTEST[4]].map(String::from));
@@ -314,25 +309,25 @@ mod tests {
 
     #[test]
     fn the_expected_sets_are_the_recorded_ones() {
-        let default = |leg| expected_ignored(leg, Backend::Default);
         assert_eq!(
-            default(RuntimeLeg::Workspace),
+            run_by_hand(RuntimeLeg::Workspace),
             ["grax-wire::fixture_corpus regenerate_checked_corpus"]
         );
-        assert_eq!(default(RuntimeLeg::Bench), [BENCH_NEO4J_DIFFERENTIAL]);
-        assert!(default(RuntimeLeg::Query).is_empty());
-        assert!(default(RuntimeLeg::ControlTest).is_empty());
-        // The RocksDB sets add to the default ones, without repeats, and together the legs hold every
-        // entry of the two named lists.
-        let mut added = 0;
+        assert_eq!(run_by_hand(RuntimeLeg::Bench), [BENCH_NEO4J_DIFFERENTIAL]);
+        assert!(run_by_hand(RuntimeLeg::Query).is_empty());
+        assert!(run_by_hand(RuntimeLeg::ControlTest).is_empty());
+        // Together the legs hold the two run by hand and every entry of the two named lists, each
+        // in one leg and once.
+        let mut all = Vec::new();
         for leg in RuntimeLeg::ALL {
-            let rocksdb = expected_ignored(leg, Backend::Rocksdb);
-            assert_eq!(rocksdb[..default(leg).len()], default(leg)[..], "{leg:?}");
-            let unique: BTreeSet<&str> = rocksdb.iter().copied().collect();
-            assert_eq!(unique.len(), rocksdb.len(), "{leg:?}");
-            added += rocksdb.len() - default(leg).len();
+            let expected = expected_ignored(leg);
+            assert_eq!(expected[..run_by_hand(leg).len()], run_by_hand(leg)[..]);
+            all.extend(expected);
         }
-        assert_eq!(added, COPY_CONTRACT.len() + OPEN_DIFFERENCES.len());
+        let unique: BTreeSet<&str> = all.iter().copied().collect();
+        assert_eq!(unique.len(), all.len());
+        assert_eq!(all.len(), 2 + COPY_CONTRACT.len() + OPEN_DIFFERENCES.len());
+        assert!(expected_ignored(RuntimeLeg::ControlTest).is_empty());
     }
 
     /// The reason every test of the copy-contract list gives, as the source spells it.
@@ -353,18 +348,19 @@ mod tests {
             .last()
     }
 
-    /// The names of the tests in `stream` that carry the RocksDB-only ignore, each with its reason:
-    /// a `fn`, or the test named by a `row: test;` entry of a table macro. Comments and strings are
-    /// not tokens of either form.
+    /// The names of the ignored tests in `stream`, each with its reason: a `fn`, or the test named
+    /// by a `row: test;` entry of a table macro. Comments and strings are not tokens of either form.
     fn marked_tests(stream: TokenStream, found: &mut Vec<(String, String)>) {
         let tokens: Vec<TokenTree> = stream.into_iter().collect();
         let mut marked = None;
         for (at, token) in tokens.iter().enumerate() {
             match token {
                 TokenTree::Group(group) => {
+                    let attribute = at > 0 && tokens[at - 1].to_string() == "#";
                     let text: String = group.stream().to_string().split_whitespace().collect();
-                    if text.starts_with("cfg_attr(feature=\"backend-rocksdb\",ignore=") {
-                        marked = last_literal(group.stream());
+                    if attribute && (text == "ignore" || text.starts_with("ignore=")) {
+                        // A bare `ignore` has no literal: the empty reason is on no list.
+                        marked = Some(last_literal(group.stream()).unwrap_or_default());
                     } else {
                         marked_tests(group.stream(), found);
                     }
@@ -383,9 +379,9 @@ mod tests {
         }
     }
 
-    /// The two named lists partition the RocksDB-only ignores of the sources: a test's reason says
-    /// which list holds it, and a test missing from its list, an entry no source marks, a repeated
-    /// entry and any other reason all fail.
+    /// The recorded lists partition the ignores of the sources: a test's reason says which list
+    /// holds it, and a test missing from its list, an entry no source marks, a repeated entry and an
+    /// unrecorded reason all fail.
     #[test]
     fn the_named_lists_are_exactly_the_tests_the_sources_mark() {
         let root = crate::feature_policy::workspace_root();
@@ -413,7 +409,8 @@ mod tests {
                 } else if reason.starts_with(DEFECT_REASON) {
                     "open difference"
                 } else {
-                    panic!("{shown}: {name} is ignored for a reason no list records: {reason}")
+                    // Only the two recorded by identity below may give any other reason.
+                    "run by hand"
                 };
                 marked.push((owner.to_owned(), name, list));
             }
@@ -429,6 +426,10 @@ mod tests {
         };
         let mut recorded = listed(&COPY_CONTRACT, "copy contract");
         recorded.extend(listed(&OPEN_DIFFERENCES, "open difference"));
+        recorded.extend(listed(
+            &[CHECKED_CORPUS_WRITER, BENCH_NEO4J_DIFFERENTIAL],
+            "run by hand",
+        ));
         marked.sort();
         recorded.sort();
         assert_eq!(
@@ -444,21 +445,19 @@ mod tests {
             bench_tests: vec!["b".to_owned()],
             bench_examples: vec![],
         };
-        for backend in Backend::ALL {
-            for leg in RuntimeLeg::ALL {
-                let args = ignored_list_args(leg, backend, &selection);
-                let plain = super::super::runtime::list_args(leg, backend, &selection, true);
-                assert_eq!(args[..plain.len()], plain[..], "{leg:?}");
-                assert_eq!(
-                    args[plain.len()..],
-                    ["--profile", "default", "--run-ignored", "ignored-only"],
-                    "{leg:?}"
-                );
-                // The run's own profile argument is the one the listing uses.
-                let run = super::super::runtime::nextest_args(leg, backend, &selection);
-                let at = run.iter().position(|arg| arg == "--profile").unwrap();
-                assert_eq!(run[at + 1], "default", "{leg:?}");
-            }
+        for leg in RuntimeLeg::ALL {
+            let args = ignored_list_args(leg, &selection);
+            let plain = super::super::runtime::list_args(leg, &selection, true);
+            assert_eq!(args[..plain.len()], plain[..], "{leg:?}");
+            assert_eq!(
+                args[plain.len()..],
+                ["--profile", "default", "--run-ignored", "ignored-only"],
+                "{leg:?}"
+            );
+            // The run's own profile argument is the one the listing uses.
+            let run = super::super::runtime::nextest_args(leg, &selection);
+            let at = run.iter().position(|arg| arg == "--profile").unwrap();
+            assert_eq!(run[at + 1], "default", "{leg:?}");
         }
     }
 

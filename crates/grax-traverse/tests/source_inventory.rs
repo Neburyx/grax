@@ -312,36 +312,14 @@ fn module_graph_mismatch(src: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// The only manifest lines that may name an engine: the features that forward the backend
-/// selection to `grax-storage`, and the `default` feature that enables one of them.
-fn allowed_manifest_lines() -> [String; 3] {
-    let feature = concat!("backend-", "re", "db");
-    let second = concat!("backend-", "rocks", "db");
-    [
-        format!("default = [\"{feature}\"]"),
-        format!("{feature} = [\"grax-storage/{feature}\"]"),
-        format!("{second} = [\"grax-storage/{second}\"]"),
-    ]
-}
-
-/// `(file, needle)` for every engine spelling found, ASCII-case-insensitively, under `root`. The
-/// crate's own `Cargo.toml` is read without its allowed forwarding lines; every other line of
-/// it, and every other file, is scanned in full.
+/// `(file, needle)` for every engine spelling found, ASCII-case-insensitively, under `root`, the
+/// crate's manifest included.
 fn engine_spellings(root: &Path) -> Vec<(String, &'static str)> {
     let mut hits = Vec::new();
     for file in sorted_files(root) {
-        let mut bytes = std::fs::read(&file)
-            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", file.display()));
-        if relative(root, &file) == "Cargo.toml" {
-            let allowed = allowed_manifest_lines();
-            bytes = String::from_utf8_lossy(&bytes)
-                .lines()
-                .filter(|line| !allowed.iter().any(|allowed| allowed == line.trim()))
-                .collect::<Vec<_>>()
-                .join("\n")
-                .into_bytes();
-        }
-        let bytes = bytes.to_ascii_lowercase();
+        let bytes = std::fs::read(&file)
+            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", file.display()))
+            .to_ascii_lowercase();
         for needle in ENGINE_NEEDLES {
             if bytes
                 .windows(needle.len())
@@ -801,14 +779,8 @@ fn j5_manifest_is_exactly_the_ov3_manifest() {
     syn_features.sort();
     assert_eq!(syn_features, ["full", "visit"]);
 
-    let feature = concat!("backend-", "re", "db");
-    let second = concat!("backend-", "rocks", "db");
-    let expected_features: BTreeMap<String, Vec<String>> = BTreeMap::from([
-        ("control-test".to_owned(), Vec::new()),
-        ("default".to_owned(), vec![feature.to_owned()]),
-        (feature.to_owned(), vec![format!("grax-storage/{feature}")]),
-        (second.to_owned(), vec![format!("grax-storage/{second}")]),
-    ]);
+    let expected_features: BTreeMap<String, Vec<String>> =
+        BTreeMap::from([("control-test".to_owned(), Vec::new())]);
     assert_eq!(
         features.into_iter().collect::<BTreeMap<_, _>>(),
         expected_features
@@ -952,45 +924,31 @@ fn j3_self_test() {
 }
 
 #[test]
-fn j3_manifest_allows_only_the_forwarding_lines() {
-    let allowed_lines = allowed_manifest_lines().join("\n");
-    let manifest = |extra: &str| format!("[features]\n{allowed_lines}\n{extra}");
-
-    let allowed = TempTree::new("manifest-allowed");
-    allowed.write("Cargo.toml", &manifest(""));
-    assert!(engine_spellings(&allowed.0).is_empty());
-
-    for (extra, needle) in [
+fn j3_manifest_may_name_no_engine() {
+    for (line, needle) in [
         (concat!("# selects Re", "dB\n"), ENGINE_NEEDLES[0]),
         (
-            concat!("other = [\"grax-storage/backend-re", "db\"]\n"),
+            concat!("backend-re", "db = [\"grax-storage/backend-re", "db\"]\n"),
             ENGINE_NEEDLES[0],
         ),
         (concat!("# selects Rocks", "DB\n"), ENGINE_NEEDLES[3]),
         (
-            concat!("other = [\"grax-storage/backend-rocks", "db\"]\n"),
+            concat!(
+                "backend-rocks",
+                "db = [\"grax-storage/backend-rocks",
+                "db\"]\n"
+            ),
             ENGINE_NEEDLES[3],
         ),
     ] {
         let planted = TempTree::new("manifest-planted");
-        planted.write("Cargo.toml", &manifest(extra));
+        planted.write("Cargo.toml", &format!("[features]\n{line}"));
         assert_eq!(
             engine_spellings(&planted.0),
             [("Cargo.toml".to_owned(), needle)],
-            "{extra}"
+            "{line}"
         );
     }
-
-    // Only the crate's own manifest is exempt: the same lines elsewhere are still a hit.
-    let nested = TempTree::new("manifest-nested");
-    nested.write("sub/Cargo.toml", &manifest(""));
-    assert_eq!(
-        engine_spellings(&nested.0),
-        [
-            ("sub/Cargo.toml".to_owned(), ENGINE_NEEDLES[0]),
-            ("sub/Cargo.toml".to_owned(), ENGINE_NEEDLES[3]),
-        ]
-    );
 }
 
 #[test]

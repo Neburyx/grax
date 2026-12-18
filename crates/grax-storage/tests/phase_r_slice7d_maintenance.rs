@@ -40,9 +40,6 @@ fn maintenance_outcome_and_compatibility_signature_are_exact() {
 /// The figures of a database that maintenance has not touched: redb has no live-data or file-count
 /// figure, RocksDB has both and no table file yet. Neither reports WAL bytes.
 fn assert_measurements_before_maintenance(measurements: &LifecycleMeasurements) {
-    #[cfg(feature = "backend-redb")]
-    let live_and_files = MeasurementAvailability::Unavailable;
-    #[cfg(feature = "backend-rocksdb")]
     let live_and_files = MeasurementAvailability::Available(0);
     assert_eq!(measurements.backend_live_bytes, live_and_files);
     assert_eq!(measurements.wal_bytes, MeasurementAvailability::Unavailable);
@@ -50,9 +47,6 @@ fn assert_measurements_before_maintenance(measurements: &LifecycleMeasurements) 
 }
 
 fn assert_measurements_after_maintenance(measurements: &LifecycleMeasurements) {
-    #[cfg(feature = "backend-redb")]
-    assert_measurements_before_maintenance(measurements);
-    #[cfg(feature = "backend-rocksdb")]
     {
         assert!(matches!(
             measurements.backend_live_bytes,
@@ -102,14 +96,8 @@ fn repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measure
     assert_measurements_after_maintenance(&after_first);
     assert_eq!(after_first.logical, before.logical);
 
-    #[cfg(feature = "backend-redb")]
-    assert_eq!(
-        db.maintain().unwrap(),
-        MaintenanceOutcome::AlreadyAtFixedPoint
-    );
     // Releasing a measurement's snapshot can leave one more round of work, so the fixed point is
     // allowed three calls in all, the first above included.
-    #[cfg(feature = "backend-rocksdb")]
     {
         let reached = (0..2).any(|_| {
             let outcome = db.maintain().unwrap();
@@ -123,7 +111,6 @@ fn repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measure
     assert_eq!(after_fixed_point.logical, before.logical);
     // The fixed point holds across a further measurement, so an engine that alternated between
     // work and none would be caught here.
-    #[cfg(feature = "backend-rocksdb")]
     assert_eq!(
         db.maintain().unwrap(),
         MaintenanceOutcome::AlreadyAtFixedPoint

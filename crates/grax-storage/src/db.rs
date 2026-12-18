@@ -6752,6 +6752,7 @@ mod phase5_tests {
         assert_eq!(w.next_index_id().unwrap(), IndexId(u32::MAX));
         let err = w.next_index_id().unwrap_err();
         assert!(matches!(err, StorageError::CounterOverflow(M_NEXT_INDEX)));
+        assert_eq!(err.code(), grax_core::ErrorCode::CapacityError);
         w.rollback();
 
         owned.close().unwrap();

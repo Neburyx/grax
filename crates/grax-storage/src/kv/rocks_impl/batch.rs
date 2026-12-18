@@ -19,8 +19,8 @@ use crate::{
 use super::{
     codec_error,
     definitions::NativeTxn,
-    io,
     read::{read_guard, RocksValueGuard},
+    status::{engine_status, Site},
     traversal::{
         batch_traversal_supported, unsupported_borrowing_family, LiveReads, RocksBorrowingTraversal,
     },
@@ -129,7 +129,7 @@ impl<'session> RocksMutationBatch<'session> {
         };
         self.txn
             .put_cf(handle, key.as_bytes(), value.as_bytes())
-            .map_err(io)?;
+            .map_err(|error| engine_status(&error, Site::Write))?;
         Ok(prior)
     }
 
@@ -147,7 +147,9 @@ impl<'session> RocksMutationBatch<'session> {
         } else {
             None
         };
-        self.txn.delete_cf(handle, key.as_bytes()).map_err(io)?;
+        self.txn
+            .delete_cf(handle, key.as_bytes())
+            .map_err(|error| engine_status(&error, Site::Write))?;
         Ok(prior)
     }
 }

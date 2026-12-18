@@ -28,9 +28,9 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   Grax calls this `Immediate` durability.
 - **Failed commit** → a transaction is committed as one engine write batch, so a commit that is refused
   before the engine applies it leaves **no partial state** and the database stays consistent. A failure
-  surfaces as an `Err(StorageError::Io)` for an I/O failure (a commit conflict is a different error, such as
-  `Busy`) — v1 has no distinct `DiskFull` error. What is demonstrated is
-  that case: a simulated no-space condition, injected after the commit's writes are pending and before
+  surfaces as an `Err(StorageError::Io)` for an I/O failure, as `Err(StorageError::NoSpace)` when the
+  device has no space left (a commit conflict is a different error, such as `Busy`). What is demonstrated
+  is that case: a simulated no-space condition, injected after the commit's writes are pending and before
   the engine commit (test: `disk_full_mid_commit_leaves_consistent_db`). A failure after the engine
   applied a commit, a partial sync, and how a handle behaves after a real device failure are **not
   qualified**; a caller should be prepared to close and reopen the database.

@@ -3,7 +3,7 @@
 //! one failing or held commit, and shows that the arm is spent or persists by handing the same plan
 //! to a fresh database.
 
-use grax_core::{NodeId, PropMap};
+use grax_core::{ErrorCode, NodeId, PropMap};
 use grax_storage::{Database, FaultPlan, StorageError};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::sync::mpsc;
@@ -116,7 +116,9 @@ fn zero_no_space_budget_rejects_a_commit_that_writes() {
     commit_node(owned.handle()).unwrap();
 
     plan.arm_no_space_after_bytes(0);
-    commit_node(owned.handle()).expect_err("a zero budget must reject the commit");
+    let refused = commit_node(owned.handle()).expect_err("a zero budget must reject the commit");
+    assert!(matches!(refused, StorageError::NoSpace), "{refused:?}");
+    assert_eq!(refused.code(), ErrorCode::IoError);
     drop(owned);
 
     let fresh = target("mechanics-no-space-fresh");

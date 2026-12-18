@@ -16,7 +16,6 @@ use super::{
     batch::RocksMutationBatch,
     codec_error,
     definitions::NativeTxn,
-    io,
     read::{read_guard, RocksLocalRead, RocksValueGuard},
     status::{engine_status, Site},
     traversal::LiveReads,
@@ -106,7 +105,7 @@ impl WriteSession for RocksWriteSession<'_> {
         self.live.refuse_write()?;
         self.txn
             .put_cf(&handle, key.as_bytes(), value.as_bytes())
-            .map_err(io)
+            .map_err(|error| engine_status(&error, Site::Write))
     }
 
     fn blind_delete(&self, family: CfId, key: LogicalValue<'_>) -> Result<(), StorageError> {
@@ -118,7 +117,9 @@ impl WriteSession for RocksWriteSession<'_> {
         }
         let handle = self.owner.family_handle(family)?;
         self.live.refuse_write()?;
-        self.txn.delete_cf(&handle, key.as_bytes()).map_err(io)
+        self.txn
+            .delete_cf(&handle, key.as_bytes())
+            .map_err(|error| engine_status(&error, Site::Write))
     }
 
     /// Reads `commit_seq` through this transaction, writes it back one higher and commits once.
@@ -128,16 +129,16 @@ impl WriteSession for RocksWriteSession<'_> {
         let current = self
             .txn
             .get_for_update_cf(&meta, tables::M_COMMIT_SEQ, true)
-            .map_err(io)?
+            .map_err(|error| engine_status(&error, Site::Write))?
             .map(|bytes| decode_commit_seq(&bytes))
             .transpose()?
             .unwrap_or(0);
         let next = current
             .checked_add(1)
-            .ok_or(StorageError::CounterOverflow(tables::M_COMMIT_SEQ))?;
+            .ok_or(StorageError::CommitSequenceExhausted)?;
         self.txn
             .put_cf(&meta, tables::M_COMMIT_SEQ, next.to_be_bytes())
-            .map_err(io)?;
+            .map_err(|error| engine_status(&error, Site::Write))?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.owner.before_commit(&self.txn)?;
         self.txn
@@ -561,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_at_the_counter_maximum_is_counter_overflow_and_writes_nothing() {
+    fn commit_at_the_counter_maximum_is_commit_sequence_exhausted_and_writes_nothing() {
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         raw_put(
@@ -578,10 +579,9 @@ mod tests {
                 LogicalValue::Bytes(b"row"),
             )
             .unwrap();
-        assert!(matches!(
-            expect_err(session.commit()),
-            StorageError::CounterOverflow(name) if name == tables::M_COMMIT_SEQ
-        ));
+        let error = expect_err(session.commit());
+        assert!(matches!(error, StorageError::CommitSequenceExhausted));
+        assert_eq!(error.code(), grax_core::ErrorCode::CapacityError);
         assert_eq!(
             raw_get(&owner.inner, CfId::Nodes, &1u64.to_be_bytes()),
             None

@@ -321,7 +321,12 @@ fn no_space_write_rejected() -> Vec<String> {
         None,
         |db, plan| {
             plan.arm_no_space_after_bytes(0);
-            db.create_node(vec![LabelId(1)], props(2))
+            let result = db.create_node(vec![LabelId(1)], props(2));
+            assert!(
+                matches!(result, Err(StorageError::NoSpace)),
+                "the no-space fault is a typed outcome: {result:?}"
+            );
+            result
         },
     )
 }

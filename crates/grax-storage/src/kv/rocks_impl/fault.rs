@@ -43,9 +43,7 @@ impl RocksDatabaseOwner {
         // A budget rejects only a length above what remains, so the charge must never be zero: the
         // pending batch has a positive size even for the smallest commit.
         if plan.check_no_space_budget(txn.get_writebatch().size_in_bytes() as u64) {
-            return Err(StorageError::Io(
-                "simulated no-space (neutral fault plan)".to_owned(),
-            ));
+            return Err(StorageError::NoSpace);
         }
         if plan.check_intermittent_failure() {
             return Err(StorageError::Io(

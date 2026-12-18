@@ -16,8 +16,8 @@
 mod commit_matrix;
 
 use commit_matrix::process::{assert_aborted, terminate_within, BOUND};
-use grax_core::{RelTypeId, Value};
-use grax_storage::Database;
+use grax_core::{ErrorCode, RelTypeId, Value};
+use grax_storage::{Database, StorageError};
 use grax_testkit::{
     OwnedTemporaryDatabase, RunningTemporaryProcess, TemporaryCleanupAuthority,
     TemporaryDatabaseTarget,
@@ -253,7 +253,12 @@ fn disk_full_mid_commit_leaves_consistent_db() {
     // Commit large writes until one is refused; with a zero budget the first one already is.
     let mut hit_disk_full = false;
     for _ in 0..10_000 {
-        if db.create_node(vec![], big_props()).is_err() {
+        if let Err(error) = db.create_node(vec![], big_props()) {
+            assert!(
+                matches!(error, StorageError::NoSpace),
+                "the refusal is a typed no-space outcome: {error:?}"
+            );
+            assert_eq!(error.code(), ErrorCode::IoError);
             hit_disk_full = true;
             break;
         }

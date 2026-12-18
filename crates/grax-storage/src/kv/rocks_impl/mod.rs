@@ -219,7 +219,7 @@ impl InitializationSession for RocksInitializationSession<'_> {
                 let handle = self.owner.family_handle(family)?;
                 self.txn
                     .put_cf(&handle, key.as_bytes(), value.as_bytes())
-                    .map_err(io)
+                    .map_err(|error| engine_status(&error, Site::Write))
             }
             _ => Err(StorageError::Codec(format!(
                 "initialization logical put is unsupported for family {}",

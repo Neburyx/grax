@@ -13,6 +13,8 @@ pub(super) enum Site {
     Commit,
     /// The initialization session's native commit.
     InitCommit,
+    /// A write staged in a transaction before its commit.
+    Write,
 }
 
 impl Site {
@@ -20,6 +22,7 @@ impl Site {
         match self {
             Site::Commit => "storage commit failed",
             Site::InitCommit => "storage initialization commit failed",
+            Site::Write => "storage write failed",
         }
     }
 
@@ -27,7 +30,13 @@ impl Site {
         match self {
             Site::Commit => "engine-reported corruption at commit",
             Site::InitCommit => "engine-reported corruption at initialization commit",
+            Site::Write => "engine-reported corruption at write",
         }
+    }
+
+    /// Only the commit decides a conflict or a stopped write; a staged write cannot meet either.
+    fn is_commit(self) -> bool {
+        matches!(self, Site::Commit | Site::InitCommit)
     }
 }
 
@@ -58,16 +67,20 @@ fn is_stopped_by_no_space(message: &str) -> bool {
 
 pub(super) fn classify(kind: &ErrorKind, message: &str, site: Site) -> StorageError {
     match kind {
-        ErrorKind::Busy => StorageError::Busy {
+        ErrorKind::Busy if site.is_commit() => StorageError::Busy {
             reason: "write conflict at commit".to_owned(),
         },
-        ErrorKind::TryAgain => StorageError::Busy {
+        ErrorKind::TryAgain if site.is_commit() => StorageError::Busy {
             reason: "write conflict at commit: not enough history to validate".to_owned(),
         },
         ErrorKind::Corruption => StorageError::Corrupt(site.corruption_text().to_owned()),
         ErrorKind::IOError if is_no_space(message) => StorageError::NoSpace,
-        ErrorKind::Incomplete if is_stopped_by_no_space(message) => StorageError::WriteStopped,
-        ErrorKind::IOError
+        ErrorKind::Incomplete if site.is_commit() && is_stopped_by_no_space(message) => {
+            StorageError::WriteStopped
+        }
+        ErrorKind::Busy
+        | ErrorKind::TryAgain
+        | ErrorKind::IOError
         | ErrorKind::Incomplete
         | ErrorKind::NotFound
         | ErrorKind::NotSupported
@@ -91,6 +104,7 @@ mod tests {
 
     const SENTINEL: &str = "SECRET-engine-detail-4c1f";
     const SITES: [Site; 2] = [Site::Commit, Site::InitCommit];
+    const EVERY_SITE: [Site; 3] = [Site::Commit, Site::InitCommit, Site::Write];
 
     fn outcome(kind: ErrorKind, message: &str, site: Site) -> (&'static str, ErrorCode) {
         let error = classify(&kind, message, site);
@@ -201,7 +215,7 @@ mod tests {
 
     #[test]
     fn no_space_is_matched_at_the_subcode_position() {
-        for site in SITES {
+        for site in EVERY_SITE {
             for message in [
                 "IO error: No space left on device",
                 "IO error: No space left on device: /db/000012.sst",
@@ -226,6 +240,8 @@ mod tests {
                     "{message}"
                 );
             }
+        }
+        for site in SITES {
             assert_eq!(
                 outcome(ErrorKind::Busy, "IO error: No space left on device", site),
                 ("Busy", ErrorCode::Busy)
@@ -235,7 +251,7 @@ mod tests {
 
     #[test]
     fn corruption_is_never_downgraded() {
-        for site in SITES {
+        for site in EVERY_SITE {
             for message in [
                 "Corruption: block checksum mismatch",
                 "Corruption: IO error: No space left on device",
@@ -288,5 +304,97 @@ mod tests {
                 ("Io", ErrorCode::IoError)
             );
         }
+    }
+
+    #[test]
+    fn every_kind_at_write() {
+        use ErrorCode::{Corruption, IoError};
+        let rows: [(ErrorKind, &str, &str, ErrorCode); 16] = [
+            (ErrorKind::NotFound, "NotFound: ", "Io", IoError),
+            (ErrorKind::Corruption, "Corruption: ", "Corrupt", Corruption),
+            (ErrorKind::NotSupported, "Not implemented: ", "Io", IoError),
+            (
+                ErrorKind::InvalidArgument,
+                "Invalid argument: ",
+                "Io",
+                IoError,
+            ),
+            (ErrorKind::IOError, "IO error: ", "Io", IoError),
+            (
+                ErrorKind::MergeInProgress,
+                "Merge in progress: ",
+                "Io",
+                IoError,
+            ),
+            (ErrorKind::Incomplete, "Result incomplete: ", "Io", IoError),
+            (
+                ErrorKind::ShutdownInProgress,
+                "Shutdown in progress: ",
+                "Io",
+                IoError,
+            ),
+            (ErrorKind::TimedOut, "Operation timed out: ", "Io", IoError),
+            (ErrorKind::Aborted, "Operation aborted: ", "Io", IoError),
+            (ErrorKind::Busy, "Resource busy: ", "Io", IoError),
+            (ErrorKind::Expired, "Operation expired: ", "Io", IoError),
+            (
+                ErrorKind::TryAgain,
+                "Operation failed. Try again.: ",
+                "Io",
+                IoError,
+            ),
+            (
+                ErrorKind::CompactionTooLarge,
+                "Compaction too large: ",
+                "Io",
+                IoError,
+            ),
+            (
+                ErrorKind::ColumnFamilyDropped,
+                "Column family dropped: ",
+                "Io",
+                IoError,
+            ),
+            (ErrorKind::Unknown, "unrecognised: ", "Io", IoError),
+        ];
+        let distinct: std::collections::HashSet<String> =
+            rows.iter().map(|(kind, ..)| format!("{kind:?}")).collect();
+        assert_eq!(distinct.len(), 16);
+        for (kind, prefix, variant, code) in &rows {
+            let message = format!("{prefix}{SENTINEL}");
+            assert_eq!(
+                outcome(kind.clone(), &message, Site::Write),
+                (*variant, *code),
+                "{kind:?}"
+            );
+            let rendered = classify(kind, &message, Site::Write);
+            assert!(
+                !format!("{rendered} {rendered:?}").contains(SENTINEL),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_staged_write_has_no_conflict_or_stopped_write_outcome() {
+        for (kind, message) in [
+            (ErrorKind::Busy, "Resource busy: Write Conflict"),
+            (ErrorKind::TryAgain, "Operation failed. Try again.: x"),
+            (
+                ErrorKind::Incomplete,
+                "Result incomplete: IO error: No space left on device",
+            ),
+        ] {
+            let error = classify(&kind, message, Site::Write);
+            assert!(
+                matches!(&error, StorageError::Io(text) if text == "storage write failed"),
+                "{kind:?}: {error:?}"
+            );
+        }
+        let corrupt = classify(&ErrorKind::Corruption, "Corruption: x", Site::Write);
+        assert!(
+            matches!(&corrupt, StorageError::Corrupt(text) if text == "engine-reported corruption at write"),
+            "{corrupt:?}"
+        );
     }
 }

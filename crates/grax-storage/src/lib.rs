@@ -123,7 +123,8 @@ pub enum StorageError {
     /// identifier and index counters, statistics counts, degree and self-loop arithmetic and
     /// aggregate sums; an incomplete deferred-counter flush (an ingest closure that unwound before
     /// its counters were written poisons the transaction with this variant although no arithmetic
-    /// overflowed); and, currently, exhaustion of the commit sequence counter.
+    /// overflowed). Exhaustion of the commit sequence counter is
+    /// [`StorageError::CommitSequenceExhausted`] instead.
     #[error("checked counter overflow: {0}")]
     CounterOverflow(&'static str),
     #[error("database already open in this process: {}", path.display())]
@@ -203,9 +204,8 @@ pub enum StorageError {
     #[error("the storage engine is refusing writes because of a background error")]
     WriteStopped,
     /// The commit sequence counter has reached its maximum, so no further commit can succeed.
-    /// Reopening the store does not clear it. This is the outcome intended for that condition;
-    /// until the commit path returns it, that condition is reported as
-    /// [`StorageError::CounterOverflow`].
+    /// Reopening the store does not clear it. The write session's commit returns this outcome
+    /// before it stages the new counter value, so nothing is applied.
     #[error("the commit sequence counter is exhausted; no further commit can succeed")]
     CommitSequenceExhausted,
 }

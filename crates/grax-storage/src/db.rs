@@ -551,6 +551,18 @@ impl Database {
         path: impl AsRef<Path>,
         plan: FaultPlan,
     ) -> Result<Self, StorageError> {
+        Self::create_with_fault_plan_and_sink_for_test(path, plan, Box::new(NoopEffectsSink))
+    }
+
+    /// [`Database::create_with_fault_plan_for_test`] with a caller-supplied post-commit effects
+    /// sink, so a test can observe whether a failed commit delivered any effect.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn create_with_fault_plan_and_sink_for_test(
+        path: impl AsRef<Path>,
+        plan: FaultPlan,
+        effects_sink: Box<dyn EffectsSink>,
+    ) -> Result<Self, StorageError> {
         let memory = MemoryConfig::default();
         memory.validate()?;
         let path = path.as_ref().to_path_buf();
@@ -573,7 +585,7 @@ impl Database {
             path,
             WriteLimits::default(),
             memory,
-            Box::new(NoopEffectsSink),
+            effects_sink,
             path_lock,
         )
     }

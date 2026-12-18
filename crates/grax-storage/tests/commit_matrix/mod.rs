@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod failure;
 pub mod sets;
 
 use std::collections::BTreeMap;

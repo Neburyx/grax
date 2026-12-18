@@ -1644,8 +1644,9 @@ impl Database {
 /// it share one `Arc<SnapshotPin>`; the registration is released, exactly once, when the **last**
 /// holder gives its share up. A selected traversal gives its share up at its own terminal result
 /// (exhaustion or its first engine or range error) or when it drops, whichever comes first; a public
-/// cursor wrapper that fails to decode an entry does not by that alone finish its traversal. This is runtime ownership, not a
-/// compile-time borrow: `std::mem::forget`-ing an unfinished cursor also forgets its
+/// cursor wrapper finishes its traversal when it is exhausted, but one that fails to decode an entry
+/// does not by that alone finish it. This is runtime ownership, not a
+/// compile-time borrow: `std::mem::forget`-ing a cursor while its underlying traversal is unfinished also forgets its
 /// `Arc<SnapshotPin>` share, so the slot stays occupied permanently (fail **closed**), and the
 /// leaked selected range still pins the same snapshot.
 pub(crate) struct SnapshotPin {

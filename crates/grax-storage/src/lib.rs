@@ -1486,35 +1486,63 @@ impl Iterator for LocalNodeCursor<'_> {
     }
 }
 
+/// The owned traversal and governor charge behind one public snapshot cursor. Both are given up
+/// when the cursor is exhausted, the traversal first, so a finished cursor that is still held pins
+/// nothing and holds no charge.
+struct OwnedCursorCore {
+    cursor: Option<Box<SelectedOwnedTraversal>>,
+    charge: Option<Reservation>,
+}
+
+impl OwnedCursorCore {
+    fn new(cursor: SelectedOwnedTraversal, charge: Option<Reservation>) -> Self {
+        Self {
+            cursor: Some(Box::new(cursor)),
+            charge,
+        }
+    }
+
+    fn next<T>(
+        &mut self,
+        decode: impl FnOnce(TraversalEntry<'_>) -> Result<T, StorageError>,
+    ) -> Option<Result<T, StorageError>> {
+        let item = self
+            .cursor
+            .as_mut()?
+            .next_entry()
+            .transpose()
+            .map(|result| result.and_then(decode));
+        if item.is_none() {
+            self.cursor = None;
+            self.charge = None;
+        }
+        item
+    }
+}
+
 /// A streaming cursor over a node's base-adjacency entries, yielding `(edge, other, type)`. On a
 /// snapshot backing it is a live owned selected-engine range (no full materialization on the
 /// traversal hot path). Transaction-local products use the distinct lifetime-bound
-/// [`LocalAdjCursor`]. Any held governor reservation releases on drop.
+/// [`LocalAdjCursor`].
 ///
-/// **Opaque + pinned (Slice 01 review).** The snapshot backing owns the compile-time-selected neutral
-/// cursor, whose private adapter retains its range and a share of the source snapshot's pin. The one
-/// registry slot therefore remains occupied while this cursor lives, even after its source product
-/// drops. The adapter releases its current entry and range before the pin; `std::mem::forget` leaks
-/// them together and leaves the slot occupied forever (fail **closed**).
+/// **Opaque + pinned.** The snapshot backing owns the compile-time-selected neutral traversal,
+/// whose private adapter retains its range and a share of the source snapshot's pin until the
+/// traversal reaches its own terminal result (exhaustion or its first engine or range error) or
+/// drops. The one registry slot therefore remains occupied while that traversal is unfinished, even
+/// after its source product drops. When the cursor is exhausted, polling it again returns `None` and
+/// it has already given up its traversal and any governor reservation, so a finished cursor that is
+/// still held pins nothing. An early drop releases the same things. After an engine error the
+/// traversal has released its range and pin share, while the cursor keeps any governor reservation
+/// until it is exhausted or dropped. `std::mem::forget` on a cursor while its underlying traversal is unfinished leaks the traversal
+/// and the reservation together and leaves the slot occupied forever (fail **closed**).
 pub struct AdjCursor {
-    inner: AdjInner,
-}
-
-enum AdjInner {
-    /// The selected owned traversal adapter over a snapshot, including its range and pin share.
-    Stream {
-        cursor: Box<SelectedOwnedTraversal>,
-        _charge: Option<Reservation>,
-    },
+    inner: OwnedCursorCore,
 }
 
 impl AdjCursor {
     fn stream(cursor: SelectedOwnedTraversal, charge: Option<Reservation>) -> Self {
         AdjCursor {
-            inner: AdjInner::Stream {
-                cursor: Box::new(cursor),
-                _charge: charge,
-            },
+            inner: OwnedCursorCore::new(cursor, charge),
         }
     }
 }
@@ -1523,35 +1551,20 @@ impl Iterator for AdjCursor {
     /// `(edge, other, type)` — `other` is `dst` for an outgoing cursor, `src` for an incoming one.
     type Item = Result<(u64, u64, u32), StorageError>;
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.inner {
-            AdjInner::Stream { cursor, .. } => cursor
-                .next_entry()
-                .transpose()
-                .map(|result| result.and_then(decode_adj_entry)),
-        }
+        self.inner.next(decode_adj_entry)
     }
 }
 
 /// A streaming cursor over `label_index`'s prefix range for one label, yielding node ids. Opaque
 /// (private backing) and pin-sharing — see [`AdjCursor`].
 pub struct LabelCursor {
-    inner: LabelInner,
-}
-
-enum LabelInner {
-    Stream {
-        cursor: Box<SelectedOwnedTraversal>,
-        _charge: Option<Reservation>,
-    },
+    inner: OwnedCursorCore,
 }
 
 impl LabelCursor {
     fn stream(cursor: SelectedOwnedTraversal, charge: Option<Reservation>) -> Self {
         LabelCursor {
-            inner: LabelInner::Stream {
-                cursor: Box::new(cursor),
-                _charge: charge,
-            },
+            inner: OwnedCursorCore::new(cursor, charge),
         }
     }
 }
@@ -1559,35 +1572,20 @@ impl LabelCursor {
 impl Iterator for LabelCursor {
     type Item = Result<u64, StorageError>;
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.inner {
-            LabelInner::Stream { cursor, .. } => cursor
-                .next_entry()
-                .transpose()
-                .map(|result| result.and_then(decode_label_entry)),
-        }
+        self.inner.next(decode_label_entry)
     }
 }
 
 /// A streaming cursor over an explicit `prop_index` byte range, yielding node ids. Opaque (private
 /// backing) and pin-sharing — see [`AdjCursor`].
 pub struct PropIndexCursor {
-    inner: PropIndexInner,
-}
-
-enum PropIndexInner {
-    Stream {
-        cursor: Box<SelectedOwnedTraversal>,
-        _charge: Option<Reservation>,
-    },
+    inner: OwnedCursorCore,
 }
 
 impl PropIndexCursor {
     fn stream(cursor: SelectedOwnedTraversal, charge: Option<Reservation>) -> Self {
         PropIndexCursor {
-            inner: PropIndexInner::Stream {
-                cursor: Box::new(cursor),
-                _charge: charge,
-            },
+            inner: OwnedCursorCore::new(cursor, charge),
         }
     }
 }
@@ -1595,12 +1593,7 @@ impl PropIndexCursor {
 impl Iterator for PropIndexCursor {
     type Item = Result<u64, StorageError>;
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.inner {
-            PropIndexInner::Stream { cursor, .. } => cursor
-                .next_entry()
-                .transpose()
-                .map(|result| result.and_then(decode_prop_index_entry)),
-        }
+        self.inner.next(decode_prop_index_entry)
     }
 }
 
@@ -1608,23 +1601,13 @@ impl Iterator for PropIndexCursor {
 /// [`TraversalScanProduct::all_nodes_cursor`].
 /// Opaque (private backing) and pin-sharing — see [`AdjCursor`].
 pub struct NodeCursor {
-    inner: NodeInner,
-}
-
-enum NodeInner {
-    Stream {
-        cursor: Box<SelectedOwnedTraversal>,
-        _charge: Option<Reservation>,
-    },
+    inner: OwnedCursorCore,
 }
 
 impl NodeCursor {
     fn stream(cursor: SelectedOwnedTraversal, charge: Option<Reservation>) -> Self {
         NodeCursor {
-            inner: NodeInner::Stream {
-                cursor: Box::new(cursor),
-                _charge: charge,
-            },
+            inner: OwnedCursorCore::new(cursor, charge),
         }
     }
 }
@@ -1632,12 +1615,7 @@ impl NodeCursor {
 impl Iterator for NodeCursor {
     type Item = Result<u64, StorageError>;
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.inner {
-            NodeInner::Stream { cursor, .. } => cursor
-                .next_entry()
-                .transpose()
-                .map(|result| result.and_then(decode_node_entry)),
-        }
+        self.inner.next(decode_node_entry)
     }
 }
 

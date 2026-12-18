@@ -1377,3 +1377,293 @@ fn counters_with_a_malformed_value_are_decode_errors_when_read_by_exact_key() {
     scalar_fails!(db, |parent| parent.self_loop_degree(1000, None));
     owned.close().unwrap();
 }
+
+const CURSOR_CHARGE: usize = crate::NEIGHBOR_CURSOR_BYTES;
+
+/// How many leases the database has ever opened.
+fn opened_so_far(db: &Database) -> u64 {
+    db.lease_observation_for_test().leases_opened
+}
+
+/// Valid rows for every public cursor kind: three out and three in edges for node 1000, three nodes
+/// for label 999 and three property entries. Cursors over node 1001, label 998 and a generation
+/// nobody wrote are empty. A test that needs a malformed row adds it before these in key order and
+/// keeps these as the valid rows that follow it.
+fn lifecycle_rows() -> Vec<Row> {
+    let mut rows = Vec::new();
+    for edge in 1..=3u64 {
+        rows.push((
+            CfId::OutAdj,
+            tables::k_out(1000, 1, edge).to_vec(),
+            counter(2000 + edge),
+        ));
+        rows.push((
+            CfId::InAdj,
+            tables::k_out(1000, 1, edge).to_vec(),
+            counter(3000 + edge),
+        ));
+        rows.push((
+            CfId::LabelIndex,
+            tables::k_label(999, edge).to_vec(),
+            Vec::new(),
+        ));
+        rows.push((
+            CfId::PropIndex,
+            tables::k_prop_index(1, 1, &order_key(Value::Int(edge as i64)), edge),
+            Vec::new(),
+        ));
+    }
+    rows
+}
+
+fn observed(db: &Database, live: u64, governor: &MemoryGovernor, charged: usize, opened: u64) {
+    let seen = db.lease_observation_for_test();
+    assert_eq!((seen.live_leases, seen.engine_snapshots), (live, live));
+    assert_eq!(seen.leases_opened, opened, "no cursor opens a lease");
+    assert_eq!(db.open_read_txn_count(), live);
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), charged);
+}
+
+/// Reads `expected` entries, expects the cursor to still hold everything, then expects the next
+/// poll to release everything while the cursor is still held, and later polls and the drop to
+/// change nothing.
+macro_rules! drains_and_releases_while_held {
+    ($db:expr, $expected:expr, |$parent:ident, $governor:ident| $open:expr) => {{
+        let db: &Database = $db;
+        let $governor = MemoryGovernor::new(1 << 20);
+        let $parent = db.snapshot_read().unwrap();
+        let opened = opened_so_far(db);
+        let mut cursor = $open.unwrap();
+        drop($parent);
+        observed(db, 1, &$governor, CURSOR_CHARGE, opened);
+        let expected: usize = $expected;
+        for _ in 0..expected {
+            let entry = cursor.next();
+            assert!(matches!(entry, Some(Ok(_))), "{entry:?}");
+        }
+        observed(db, 1, &$governor, CURSOR_CHARGE, opened);
+        assert!(cursor.next().is_none());
+        observed(db, 0, &$governor, 0, opened);
+        for _ in 0..3 {
+            assert!(cursor.next().is_none());
+        }
+        observed(db, 0, &$governor, 0, opened);
+        drop(cursor);
+        observed(db, 0, &$governor, 0, opened);
+    }};
+}
+
+/// Drops a cursor after `advance` entries, on this thread or another, and expects baseline.
+macro_rules! early_drop_releases {
+    ($db:expr, $advance:expr, $thread:expr, |$parent:ident, $governor:ident| $open:expr) => {{
+        let db: &Database = $db;
+        let $governor = MemoryGovernor::new(1 << 20);
+        let $parent = db.snapshot_read().unwrap();
+        let opened = opened_so_far(db);
+        let mut cursor = $open.unwrap();
+        drop($parent);
+        let advance: usize = $advance;
+        for _ in 0..advance {
+            assert!(matches!(cursor.next(), Some(Ok(_))));
+        }
+        observed(db, 1, &$governor, CURSOR_CHARGE, opened);
+        if $thread {
+            std::thread::spawn(move || drop(cursor)).join().unwrap();
+        } else {
+            drop(cursor);
+        }
+        observed(db, 0, &$governor, 0, opened);
+    }};
+}
+
+#[test]
+fn every_public_cursor_releases_when_drained_while_still_held() {
+    let owned = planted_db("cursor-drained", &lifecycle_rows());
+    let db = owned.handle();
+    drains_and_releases_while_held!(db, 3, |p, g| p.out_cursor(1000, None, Some(&g)));
+    drains_and_releases_while_held!(db, 3, |p, g| p.in_cursor(1000, None, Some(&g)));
+    drains_and_releases_while_held!(db, 3, |p, g| p.label_cursor(999, Some(&g)));
+    drains_and_releases_while_held!(db, 2, |p, g| p.all_nodes_cursor(Some(&g)));
+    drains_and_releases_while_held!(db, 3, |p, g| {
+        p.prop_index_cursor(Bound::Unbounded, Bound::Unbounded, Some(&g))
+    });
+    owned.close().unwrap();
+}
+
+#[test]
+fn every_public_cursor_over_an_empty_range_releases_at_its_first_poll() {
+    let owned = planted_db("cursor-empty", &lifecycle_rows());
+    let db = owned.handle();
+    drains_and_releases_while_held!(db, 0, |p, g| p.out_cursor(1001, None, Some(&g)));
+    drains_and_releases_while_held!(db, 0, |p, g| p.in_cursor(1001, None, Some(&g)));
+    drains_and_releases_while_held!(db, 0, |p, g| p.label_cursor(998, Some(&g)));
+    let (lo, hi) = (tables::k_gen(9, 9), tables::k_gen(9, 10));
+    drains_and_releases_while_held!(db, 0, |p, g| {
+        p.prop_index_cursor(Bound::Included(&lo[..]), Bound::Excluded(&hi[..]), Some(&g))
+    });
+    owned.close().unwrap();
+
+    let empty = owned_db("cursor-empty-nodes", WriteLimits::default());
+    drains_and_releases_while_held!(empty.handle(), 0, |p, g| p.all_nodes_cursor(Some(&g)));
+    empty.close().unwrap();
+}
+
+#[test]
+fn a_public_cursor_dropped_early_releases_on_either_thread() {
+    let owned = planted_db("cursor-early-drop", &lifecycle_rows());
+    let db = owned.handle();
+    for advance in [0, 1] {
+        for thread in [false, true] {
+            early_drop_releases!(db, advance, thread, |p, g| p.out_cursor(
+                1000,
+                None,
+                Some(&g)
+            ));
+            early_drop_releases!(db, advance, thread, |p, g| p.in_cursor(
+                1000,
+                None,
+                Some(&g)
+            ));
+            early_drop_releases!(db, advance, thread, |p, g| p.label_cursor(999, Some(&g)));
+            early_drop_releases!(db, advance, thread, |p, g| p.all_nodes_cursor(Some(&g)));
+            early_drop_releases!(db, advance, thread, |p, g| {
+                p.prop_index_cursor(Bound::Unbounded, Bound::Unbounded, Some(&g))
+            });
+        }
+    }
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_drained_cursor_leaves_its_unfinished_sibling_holding_the_snapshot_and_its_charge() {
+    let owned = planted_db("cursor-sibling", &lifecycle_rows());
+    let db = owned.handle();
+    let governor = MemoryGovernor::new(1 << 20);
+    let parent = db.snapshot_read().unwrap();
+    let opened = opened_so_far(db);
+    let mut drained = parent.out_cursor(1000, None, Some(&governor)).unwrap();
+    let mut sibling = parent.label_cursor(999, Some(&governor)).unwrap();
+    drop(parent);
+    observed(db, 1, &governor, 2 * CURSOR_CHARGE, opened);
+
+    assert_eq!(
+        drained
+            .by_ref()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .len(),
+        3
+    );
+    observed(db, 1, &governor, CURSOR_CHARGE, opened);
+    assert!(matches!(sibling.next(), Some(Ok(_))));
+    assert!(drained.next().is_none());
+    observed(db, 1, &governor, CURSOR_CHARGE, opened);
+    assert_eq!(
+        sibling
+            .by_ref()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .len(),
+        2
+    );
+    observed(db, 0, &governor, 0, opened);
+    drop((drained, sibling));
+    observed(db, 0, &governor, 0, opened);
+    owned.close().unwrap();
+}
+
+#[test]
+fn seven_cursors_on_seven_threads_share_one_snapshot_until_each_finishes() {
+    use std::sync::{Arc, Barrier};
+    let owned = planted_db("cursor-seven", &lifecycle_rows());
+    let db = owned.handle();
+    let governor = Arc::new(MemoryGovernor::new(1 << 20));
+    let parent = db.snapshot_read().unwrap();
+    let opened = opened_so_far(db);
+    let g = Some(&*governor);
+    let unbounded = (Bound::Unbounded, Bound::Unbounded);
+    let cursors: Vec<Box<dyn FnOnce() -> usize + Send>> = vec![
+        boxed(parent.out_cursor(1000, None, g).unwrap()),
+        boxed(parent.in_cursor(1000, None, g).unwrap()),
+        boxed(parent.label_cursor(999, g).unwrap()),
+        boxed(parent.all_nodes_cursor(g).unwrap()),
+        boxed(
+            parent
+                .prop_index_cursor(unbounded.0, unbounded.1, g)
+                .unwrap(),
+        ),
+        boxed(parent.out_cursor(1000, Some(1), g).unwrap()),
+        boxed(parent.label_cursor(999, g).unwrap()),
+    ];
+    drop(parent);
+    observed(db, 1, &governor, 7 * CURSOR_CHARGE, opened);
+
+    let barrier = Arc::new(Barrier::new(cursors.len()));
+    let threads: Vec<_> = cursors
+        .into_iter()
+        .map(|drain| {
+            let (barrier, db) = (Arc::clone(&barrier), db.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                let seen = db.lease_observation_for_test();
+                barrier.wait();
+                assert_eq!(seen.live_leases, 1);
+                drain()
+            })
+        })
+        .collect();
+    let counts: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(counts, [3, 3, 3, 2, 3, 3, 3]);
+    observed(db, 0, &governor, 0, opened);
+    owned.close().unwrap();
+}
+
+fn boxed<T: 'static>(
+    cursor: impl Iterator<Item = Result<T, StorageError>> + Send + 'static,
+) -> Box<dyn FnOnce() -> usize + Send> {
+    Box::new(move || cursor.map(|entry| entry.map(|_| ()).unwrap()).count())
+}
+
+#[test]
+fn a_panic_while_cursors_are_held_releases_them_on_unwind() {
+    let owned = planted_db("cursor-unwind", &lifecycle_rows());
+    let db = owned.handle();
+    let governor = MemoryGovernor::new(1 << 20);
+    let intended = |payload: Box<dyn std::any::Any + Send>, text: &str| {
+        assert_eq!(payload.downcast_ref::<&str>().copied(), Some(text));
+    };
+
+    let parent = db.snapshot_read().unwrap();
+    let opened = opened_so_far(db);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut cursor = parent.out_cursor(1000, None, Some(&governor)).unwrap();
+        let _sibling = parent.label_cursor(999, Some(&governor)).unwrap();
+        assert!(matches!(cursor.next(), Some(Ok(_))));
+        observed(db, 1, &governor, 2 * CURSOR_CHARGE, opened);
+        panic!("a cursor holder panicked");
+    }));
+    intended(unwound.unwrap_err(), "a cursor holder panicked");
+    observed(db, 1, &governor, 0, opened);
+    drop(parent);
+    observed(db, 0, &governor, 0, opened);
+
+    let parent = db.snapshot_read().unwrap();
+    let opened = opened_so_far(db);
+    let mut cursor = parent.in_cursor(1000, None, Some(&governor)).unwrap();
+    let sibling = parent.label_cursor(999, Some(&governor)).unwrap();
+    drop(parent);
+    let worker_db = db.clone();
+    let worker_governor = governor.clone();
+    let panicked = std::thread::spawn(move || {
+        assert!(matches!(cursor.next(), Some(Ok(_))));
+        observed(&worker_db, 1, &worker_governor, 2 * CURSOR_CHARGE, opened);
+        let _held = cursor;
+        panic!("a worker panicked");
+    })
+    .join();
+    intended(panicked.unwrap_err(), "a worker panicked");
+    observed(db, 1, &governor, CURSOR_CHARGE, opened);
+    drop(sibling);
+    observed(db, 0, &governor, 0, opened);
+    owned.close().unwrap();
+}

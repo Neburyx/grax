@@ -465,6 +465,36 @@ fn both_products_keep_point_values_bounded_and_all_cursor_families_streaming() {
         assert_streaming(name, small_stats, large_stats, extra);
     }
 
+    // A refused cursor copies none of its endpoints: the refusal comes before the scan owns them.
+    // The ceiling is below the fixed charge, so the old order (copy and open, then charge) would
+    // have copied the endpoint before it was refused.
+    let endpoint = vec![0x7Fu8; 1 << 20];
+    let refusing = MemoryGovernor::new(4095);
+    let held = large.owned.handle().snapshot_read().unwrap();
+    let (refused, refusal) = measure(|| {
+        held.prop_index_cursor(
+            Bound::Included(&endpoint[..]),
+            Bound::Unbounded,
+            Some(&refusing),
+        )
+        .err()
+    });
+    assert_refused_without_copying("snapshot", refused, refusal, &endpoint, &refusing);
+    drop(held);
+    let write = large.owned.handle().begin_write().unwrap();
+    let local = write.local_read();
+    let (refused, refusal) = measure(|| {
+        local
+            .prop_index_cursor(
+                Bound::Included(&endpoint[..]),
+                Bound::Unbounded,
+                Some(&refusing),
+            )
+            .err()
+    });
+    assert_refused_without_copying("local", refused, refusal, &endpoint, &refusing);
+    drop(write);
+
     let Fixture {
         owned: small_owned, ..
     } = small;
@@ -473,4 +503,24 @@ fn both_products_keep_point_values_bounded_and_all_cursor_families_streaming() {
     } = large;
     small_owned.close().unwrap();
     large_owned.close().unwrap();
+}
+
+fn assert_refused_without_copying(
+    name: &str,
+    refused: Option<StorageError>,
+    refusal: AllocationStats,
+    endpoint: &[u8],
+    governor: &MemoryGovernor,
+) {
+    assert!(
+        matches!(refused, Some(StorageError::Resource(_))),
+        "{name}: {refused:?}"
+    );
+    assert!(
+        refusal.bytes < endpoint.len() as u64 / 8,
+        "{name}: a refused cursor allocated {} bytes for a {} byte endpoint",
+        refusal.bytes,
+        endpoint.len()
+    );
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), 0, "{name}");
 }

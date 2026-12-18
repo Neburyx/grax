@@ -88,6 +88,12 @@ pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
 
 #[cfg(test)]
 impl RocksDatabaseOwner {
+    /// Leased snapshot iterators requested so far (not transaction-local ones). Kept apart from the lease observation, whose equality
+    /// other tests compare across successful traversals.
+    pub(crate) fn iterators_opened_for_test(&self) -> u64 {
+        self.leases.iterators() as u64
+    }
+
     pub(crate) fn lease_observation_for_test(&self) -> crate::kv::owner::LeaseObservation {
         crate::kv::owner::LeaseObservation {
             live_leases: self.leases.live() as u64,

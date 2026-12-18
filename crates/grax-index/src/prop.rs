@@ -371,8 +371,12 @@ pub fn prepare_prop_seek<R: IndexReadProduct>(
 /// Seek `key`'s property index for `predicate` through the selected product's transaction view.
 /// `Ok(None)` means no
 /// `Online` generation exists for `key` — the caller should fall back to a scan, exactly as
-/// [`crate::Index::is_online`] would have told it. `governor`, when present, charges a fixed per-cursor
-/// reservation held for the seek's life (mirrors [`crate::label_seek`]/`Topology::neighbors`).
+/// [`crate::Index::is_online`] would have told it. `governor`, when present, charges one reservation per cursor: a
+/// fixed amount plus the bytes of the range endpoints the cursor copies, so a seek
+/// is refused, before anything is opened, when the governor's remaining budget cannot cover its
+/// endpoints. The charge is released at the seek's terminal result (exhaustion or its first error)
+/// or when the seek is dropped, whichever comes first (the label and neighbour seeks charge only the
+/// fixed amount).
 /// Callers that need to distinguish an oversized ordered endpoint from an empty predicate use
 /// [`prepare_prop_seek`] directly.
 pub fn prop_seek<'read, R: IndexReadProduct>(

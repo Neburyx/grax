@@ -954,8 +954,8 @@ fn snapshot_all_nodes_cursor(
     lease: &SnapshotLease,
     governor: Option<&MemoryGovernor>,
 ) -> Result<NodeCursor, StorageError> {
-    let cursor = lease.traverse(CfId::Nodes, TraversalBounds::UNBOUNDED)?;
     let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
+    let cursor = lease.traverse(CfId::Nodes, TraversalBounds::UNBOUNDED)?;
     Ok(NodeCursor::stream(cursor, charge))
 }
 
@@ -963,10 +963,10 @@ fn local_all_nodes_cursor<'read>(
     read: &'read LocalRead<'_>,
     governor: Option<&MemoryGovernor>,
 ) -> Result<LocalNodeCursor<'read>, StorageError> {
+    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     let cursor = read
         .selected()
         .borrowing_traversal(CfId::Nodes, TraversalBounds::UNBOUNDED)?;
-    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     Ok(LocalNodeCursor::new(cursor, charge))
 }
 
@@ -977,6 +977,7 @@ fn snapshot_adj_cursor(
     ty: Option<u32>,
     governor: Option<&MemoryGovernor>,
 ) -> Result<AdjCursor, StorageError> {
+    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     let family = if outgoing { CfId::OutAdj } else { CfId::InAdj };
     let lo = tables::k_out(node, ty.unwrap_or(0), 0);
     let hi = tables::k_out(node, ty.unwrap_or(u32::MAX), u64::MAX);
@@ -987,7 +988,6 @@ fn snapshot_adj_cursor(
             end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
         },
     )?;
-    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     Ok(AdjCursor::stream(cursor, charge))
 }
 
@@ -998,6 +998,7 @@ fn local_adj_cursor<'read>(
     ty: Option<u32>,
     governor: Option<&MemoryGovernor>,
 ) -> Result<LocalAdjCursor<'read>, StorageError> {
+    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     let family = if outgoing { CfId::OutAdj } else { CfId::InAdj };
     let lo = tables::k_out(node, ty.unwrap_or(0), 0);
     let hi = tables::k_out(node, ty.unwrap_or(u32::MAX), u64::MAX);
@@ -1008,7 +1009,6 @@ fn local_adj_cursor<'read>(
             end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
         },
     )?;
-    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     Ok(LocalAdjCursor::new(cursor, charge))
 }
 
@@ -1248,6 +1248,7 @@ fn snapshot_label_cursor(
     label: u32,
     governor: Option<&MemoryGovernor>,
 ) -> Result<LabelCursor, StorageError> {
+    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     let lo = tables::k_label(label, 0);
     let hi = tables::k_label(label, u64::MAX);
     let cursor = lease.traverse(
@@ -1257,7 +1258,6 @@ fn snapshot_label_cursor(
             end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
         },
     )?;
-    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     Ok(LabelCursor::stream(cursor, charge))
 }
 
@@ -1266,6 +1266,7 @@ fn local_label_cursor<'read>(
     label: u32,
     governor: Option<&MemoryGovernor>,
 ) -> Result<LocalLabelCursor<'read>, StorageError> {
+    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     let lo = tables::k_label(label, 0);
     let hi = tables::k_label(label, u64::MAX);
     let cursor = read.selected().borrowing_traversal(
@@ -1275,7 +1276,6 @@ fn local_label_cursor<'read>(
             end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
         },
     )?;
-    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     Ok(LocalLabelCursor::new(cursor, charge))
 }
 
@@ -1285,6 +1285,7 @@ fn snapshot_prop_index_cursor(
     hi: std::ops::Bound<&[u8]>,
     governor: Option<&MemoryGovernor>,
 ) -> Result<PropIndexCursor, StorageError> {
+    let charge = reserve_endpoint_cursor(governor, lo, hi)?;
     let cursor = lease.traverse(
         CfId::PropIndex,
         TraversalBounds {
@@ -1292,7 +1293,6 @@ fn snapshot_prop_index_cursor(
             end: traversal_bound(hi),
         },
     )?;
-    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     Ok(PropIndexCursor::stream(cursor, charge))
 }
 
@@ -1310,6 +1310,7 @@ fn local_prop_index_cursor<'read>(
     hi: std::ops::Bound<&[u8]>,
     governor: Option<&MemoryGovernor>,
 ) -> Result<LocalPropIndexCursor<'read>, StorageError> {
+    let charge = reserve_endpoint_cursor(governor, lo, hi)?;
     let cursor = read.selected().borrowing_traversal(
         CfId::PropIndex,
         TraversalBounds {
@@ -1317,7 +1318,6 @@ fn local_prop_index_cursor<'read>(
             end: traversal_bound(hi),
         },
     )?;
-    let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
     Ok(LocalPropIndexCursor::new(cursor, charge))
 }
 
@@ -1371,10 +1371,56 @@ fn snapshot_out_raw(
     Ok(out)
 }
 
-/// Fixed per-open-cursor governor charge. The selected adapter's pages are already covered by the
-/// fixed backend-cache reservation (ADR-058/070); this bounds the number of concurrent live
-/// snapshot or transaction-local cursor products, not the page cache.
+/// Fixed per-open-cursor governor charge. It bounds the number of concurrent live snapshot or
+/// transaction-local cursor products, and a property-index cursor adds the bytes of the endpoints it
+/// copies and owns (see [`charge_for`]). Native block-cache pages are not part of it: the
+/// selected backend ignores the fixed cache reservation, so those pages are accounted nowhere here.
 const NEIGHBOR_CURSOR_BYTES: usize = 4096;
+
+/// The payload length of one endpoint: only `Included` and `Excluded` bounds are copied.
+fn endpoint_len(bound: std::ops::Bound<&[u8]>) -> usize {
+    match bound {
+        std::ops::Bound::Included(value) | std::ops::Bound::Excluded(value) => value.len(),
+        std::ops::Bound::Unbounded => 0,
+    }
+}
+
+/// The governor charge for one cursor owning endpoints of the given lengths: the fixed charge plus
+/// both lengths, each addition checked. An unrepresentable charge is a typed refusal, so a governor
+/// with a huge ceiling is never handed a wrapped or clamped figure.
+fn charge_for(
+    lo_len: usize,
+    hi_len: usize,
+    governor: &MemoryGovernor,
+) -> Result<usize, StorageError> {
+    lo_len
+        .checked_add(hi_len)
+        .and_then(|endpoints| endpoints.checked_add(NEIGHBOR_CURSOR_BYTES))
+        .ok_or_else(|| {
+            StorageError::Resource(grax_core::ResourceLimit {
+                owner: MemoryOwner::Query,
+                requested: usize::MAX,
+                in_use: governor.in_use(),
+                cap: governor.cap(),
+            })
+        })
+}
+
+/// Reserves the charge of a cursor over `lo`..`hi` before anything is copied or opened. With no
+/// governor nothing is computed.
+fn reserve_endpoint_cursor(
+    governor: Option<&MemoryGovernor>,
+    lo: std::ops::Bound<&[u8]>,
+    hi: std::ops::Bound<&[u8]>,
+) -> Result<Option<Reservation>, StorageError> {
+    match governor {
+        Some(g) => {
+            let bytes = charge_for(endpoint_len(lo), endpoint_len(hi), g)?;
+            reserve_cursor(governor, bytes)
+        }
+        None => Ok(None),
+    }
+}
 
 fn reserve_cursor(
     governor: Option<&MemoryGovernor>,
@@ -1386,6 +1432,8 @@ fn reserve_cursor(
     }
 }
 
+/// The transaction-local counterpart. It keeps its reservation until the wrapper is dropped, even
+/// after exhaustion or an error: release at a terminal result belongs to the owned snapshot cursors.
 struct LocalCursorCore<'txn> {
     cursor: Option<SelectedLocalTraversal<'txn>>,
     _charge: Option<Reservation>,

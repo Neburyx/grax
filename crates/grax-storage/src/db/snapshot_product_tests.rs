@@ -1429,20 +1429,24 @@ fn observed(db: &Database, live: u64, governor: &MemoryGovernor, charged: usize,
 /// poll to release everything while the cursor is still held, and later polls and the drop to
 /// change nothing.
 macro_rules! drains_and_releases_while_held {
-    ($db:expr, $expected:expr, |$parent:ident, $governor:ident| $open:expr) => {{
+    ($db:expr, $expected:expr, |$parent:ident, $governor:ident| $open:expr) => {
+        drains_and_releases_while_held!($db, $expected, plus 0, |$parent, $governor| $open)
+    };
+    ($db:expr, $expected:expr, plus $extra:expr, |$parent:ident, $governor:ident| $open:expr) => {{
         let db: &Database = $db;
         let $governor = MemoryGovernor::new(1 << 20);
         let $parent = db.snapshot_read().unwrap();
         let opened = opened_so_far(db);
+        let extra: usize = $extra;
         let mut cursor = $open.unwrap();
         drop($parent);
-        observed(db, 1, &$governor, CURSOR_CHARGE, opened);
+        observed(db, 1, &$governor, CURSOR_CHARGE + extra, opened);
         let expected: usize = $expected;
         for _ in 0..expected {
             let entry = cursor.next();
             assert!(matches!(entry, Some(Ok(_))), "{entry:?}");
         }
-        observed(db, 1, &$governor, CURSOR_CHARGE, opened);
+        observed(db, 1, &$governor, CURSOR_CHARGE + extra, opened);
         assert!(cursor.next().is_none());
         observed(db, 0, &$governor, 0, opened);
         for _ in 0..3 {
@@ -1499,7 +1503,8 @@ fn every_public_cursor_over_an_empty_range_releases_at_its_first_poll() {
     drains_and_releases_while_held!(db, 0, |p, g| p.in_cursor(1001, None, Some(&g)));
     drains_and_releases_while_held!(db, 0, |p, g| p.label_cursor(998, Some(&g)));
     let (lo, hi) = (tables::k_gen(9, 9), tables::k_gen(9, 10));
-    drains_and_releases_while_held!(db, 0, |p, g| {
+    // Its two copied endpoints are part of the charge.
+    drains_and_releases_while_held!(db, 0, plus 16, |p, g| {
         p.prop_index_cursor(Bound::Included(&lo[..]), Bound::Excluded(&hi[..]), Some(&g))
     });
     owned.close().unwrap();
@@ -2028,5 +2033,291 @@ fn a_damaged_table_finishes_a_public_cursor_at_its_first_engine_error() {
     observed(db, 0, &governor, 0, opened);
     drop(cursor);
     observed(db, 0, &governor, 0, opened);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_refused_endpoint_charge_opens_no_native_iterator_in_any_snapshot_constructor() {
+    let owned = planted_db("refused-endpoint-charge", &lifecycle_rows());
+    let db = owned.handle();
+    let big = vec![0x55u8; 8192];
+    let below_the_fixed_charge = MemoryGovernor::new(CURSOR_CHARGE - 1);
+    let fits_only_the_fixed_charge = MemoryGovernor::new(CURSOR_CHARGE + 100);
+    let nothing = MemoryGovernor::new(0);
+    let parent = db.snapshot_read().unwrap();
+    let (opened, iterators) = (opened_so_far(db), db.iterators_opened_for_test());
+
+    fn refused<T>(result: Result<T, StorageError>) -> bool {
+        matches!(result, Err(StorageError::Resource(_)))
+    }
+    // Refused even by the old fixed charge, so only a reservation made before the endpoint is copied
+    // or the iterator opened leaves the counter unchanged.
+    assert!(refused(parent.prop_index_cursor(
+        Bound::Included(&big[..]),
+        Bound::Unbounded,
+        Some(&below_the_fixed_charge),
+    )));
+    assert!(refused(parent.prop_index_cursor(
+        Bound::Unbounded,
+        Bound::Excluded(&big[..]),
+        Some(&below_the_fixed_charge),
+    )));
+    assert_eq!(
+        db.iterators_opened_for_test(),
+        iterators,
+        "a refusal opens no iterator"
+    );
+    for result in [
+        parent.out_cursor(1000, None, Some(&nothing)).map(drop),
+        parent.in_cursor(1000, None, Some(&nothing)).map(drop),
+        parent.label_cursor(999, Some(&nothing)).map(drop),
+        parent.all_nodes_cursor(Some(&nothing)).map(drop),
+        parent
+            .prop_index_cursor(Bound::Unbounded, Bound::Unbounded, Some(&nothing))
+            .map(drop),
+    ] {
+        assert!(refused(result));
+    }
+    assert_eq!(
+        db.iterators_opened_for_test(),
+        iterators,
+        "a refusal opens no iterator"
+    );
+    observed(db, 1, &below_the_fixed_charge, 0, opened);
+    observed(db, 1, &nothing, 0, opened);
+
+    // The raised admission boundary: the old fixed charge would admit these.
+    assert!(refused(parent.prop_index_cursor(
+        Bound::Included(&big[..]),
+        Bound::Unbounded,
+        Some(&fits_only_the_fixed_charge),
+    )));
+    assert!(refused(parent.prop_index_cursor(
+        Bound::Unbounded,
+        Bound::Excluded(&big[..]),
+        Some(&fits_only_the_fixed_charge),
+    )));
+    observed(db, 1, &fits_only_the_fixed_charge, 0, opened);
+
+    let admitted = parent
+        .out_cursor(1000, None, Some(&fits_only_the_fixed_charge))
+        .unwrap();
+    assert_eq!(
+        db.iterators_opened_for_test(),
+        iterators + 1,
+        "the counter sees an open"
+    );
+    drop(admitted);
+    drop(parent);
+    owned.close().unwrap();
+}
+
+#[test]
+fn endpoint_charges_are_checked_not_wrapped_or_saturated() {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    assert_eq!(crate::endpoint_len(Included(&[1, 2, 3])), 3);
+    assert_eq!(crate::endpoint_len(Excluded(&[4])), 1);
+    assert_eq!(crate::endpoint_len(Unbounded), 0);
+
+    let governor = MemoryGovernor::new(usize::MAX);
+    let charge = |lo, hi| crate::charge_for(lo, hi, &governor);
+    assert_eq!(charge(0, 0).unwrap(), CURSOR_CHARGE);
+    assert_eq!(charge(3, 1).unwrap(), CURSOR_CHARGE + 4);
+    let exact = usize::MAX - CURSOR_CHARGE;
+    assert_eq!(charge(exact, 0).unwrap(), usize::MAX);
+    assert_eq!(charge(0, exact).unwrap(), usize::MAX);
+    assert_eq!(charge(exact / 2, exact - exact / 2).unwrap(), usize::MAX);
+    for (lo, hi) in [
+        (exact + 1, 0),
+        (0, exact + 1),
+        (usize::MAX, 0),
+        (usize::MAX, usize::MAX),
+        (usize::MAX / 2 + 1, usize::MAX / 2 + 1),
+        (exact, 1),
+    ] {
+        let refused = charge(lo, hi);
+        assert!(
+            matches!(refused, Err(StorageError::Resource(_))),
+            "{lo} + {hi}: {refused:?}"
+        );
+    }
+
+    // An exactly representable charge is admitted by a governor with the largest ceiling and
+    // released in full; the unrepresentable one never reaches the governor.
+    let admitted = crate::reserve_cursor(Some(&governor), charge(exact, 0).unwrap()).unwrap();
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), usize::MAX);
+    drop(admitted);
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), 0);
+    assert_eq!(governor.in_use(), 0);
+}
+
+#[test]
+fn a_property_index_cursor_charges_4096_plus_its_endpoints_until_it_finishes() {
+    let owned = planted_db("endpoint-charge", &lifecycle_rows());
+    let db = owned.handle();
+    let (lo, hi) = (tables::k_gen(1, 1), tables::k_gen(1, 2));
+    let cases = [
+        (Bound::Included(&lo[..]), Bound::Excluded(&hi[..]), 16),
+        (Bound::Excluded(&lo[..]), Bound::Unbounded, 8),
+        (Bound::Unbounded, Bound::Unbounded, 0),
+    ];
+    for (start, end, endpoint) in cases {
+        let required = CURSOR_CHARGE + endpoint;
+        let governor = MemoryGovernor::new(1 << 20);
+        let parent = db.snapshot_read().unwrap();
+        let opened = opened_so_far(db);
+        let mut cursor = parent
+            .prop_index_cursor(start, end, Some(&governor))
+            .unwrap();
+        drop(parent);
+        observed(db, 1, &governor, required, opened);
+        for _ in 0..3 {
+            assert!(matches!(cursor.next(), Some(Ok(_))));
+            observed(db, 1, &governor, required, opened);
+        }
+        assert!(cursor.next().is_none());
+        observed(db, 0, &governor, 0, opened);
+        for _ in 0..3 {
+            assert!(cursor.next().is_none());
+        }
+        observed(db, 0, &governor, 0, opened);
+        drop(cursor);
+        observed(db, 0, &governor, 0, opened);
+
+        let parent = db.snapshot_read().unwrap();
+        let opened = opened_so_far(db);
+        let early = parent
+            .prop_index_cursor(start, end, Some(&governor))
+            .unwrap();
+        drop(parent);
+        observed(db, 1, &governor, required, opened);
+        drop(early);
+        observed(db, 0, &governor, 0, opened);
+
+        // Admission is exactly the required charge.
+        let exact = MemoryGovernor::new(required);
+        let parent = db.snapshot_read().unwrap();
+        let opened = opened_so_far(db);
+        let admitted = parent.prop_index_cursor(start, end, Some(&exact)).unwrap();
+        observed(db, 1, &exact, required, opened);
+        drop(admitted);
+        observed(db, 1, &exact, 0, opened);
+        if endpoint > 0 {
+            let short = MemoryGovernor::new(required - 1);
+            let refused = parent.prop_index_cursor(start, end, Some(&short)).err();
+            assert!(
+                matches!(refused, Some(StorageError::Resource(_))),
+                "{refused:?}"
+            );
+            observed(db, 1, &short, 0, opened);
+        }
+        drop(parent);
+    }
+    owned.close().unwrap();
+
+    let mut rows = lifecycle_rows();
+    rows.push((CfId::PropIndex, vec![0u8; 10], Vec::new()));
+    let owned = planted_db("endpoint-charge-error", &rows);
+    let db = owned.handle();
+    let governor = MemoryGovernor::new(1 << 20);
+    let parent = db.snapshot_read().unwrap();
+    let opened = opened_so_far(db);
+    let start = [0u8];
+    let mut cursor = parent
+        .prop_index_cursor(
+            Bound::Included(&start[..]),
+            Bound::Unbounded,
+            Some(&governor),
+        )
+        .unwrap();
+    drop(parent);
+    observed(db, 1, &governor, CURSOR_CHARGE + 1, opened);
+    assert!(matches!(cursor.next(), Some(Err(StorageError::Codec(_)))));
+    observed(db, 0, &governor, 0, opened);
+    for _ in 0..3 {
+        assert!(cursor.next().is_none());
+    }
+    observed(db, 0, &governor, 0, opened);
+    drop(cursor);
+    observed(db, 0, &governor, 0, opened);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_local_property_index_cursor_charges_its_endpoints_until_the_wrapper_drops() {
+    let owned = planted_db("endpoint-charge-local", &lifecycle_rows());
+    let db = owned.handle();
+    let (lo, hi) = (tables::k_gen(1, 1), tables::k_gen(1, 2));
+    let governor = MemoryGovernor::new(1 << 20);
+    let write = db.begin_write().unwrap();
+    let local = write.local_read();
+    let mut cursor = local
+        .prop_index_cursor(
+            Bound::Included(&lo[..]),
+            Bound::Excluded(&hi[..]),
+            Some(&governor),
+        )
+        .unwrap();
+    let required = CURSOR_CHARGE + 16;
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), required);
+    assert!(matches!(cursor.next(), Some(Ok(_))));
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), required);
+    for _ in 0..2 {
+        assert!(matches!(cursor.next(), Some(Ok(_))));
+    }
+    // A transaction-local cursor keeps its reservation until the wrapper is dropped.
+    assert!(cursor.next().is_none());
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), required);
+    drop(cursor);
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), 0);
+
+    let exact = MemoryGovernor::new(required);
+    let admitted = local
+        .prop_index_cursor(
+            Bound::Included(&lo[..]),
+            Bound::Excluded(&hi[..]),
+            Some(&exact),
+        )
+        .unwrap();
+    assert_eq!(exact.in_use_by(MemoryOwner::Query), required);
+    drop(admitted);
+    assert_eq!(exact.in_use_by(MemoryOwner::Query), 0);
+    let short = MemoryGovernor::new(required - 1);
+    let refused = local
+        .prop_index_cursor(
+            Bound::Included(&lo[..]),
+            Bound::Excluded(&hi[..]),
+            Some(&short),
+        )
+        .err();
+    assert!(
+        matches!(refused, Some(StorageError::Resource(_))),
+        "{refused:?}"
+    );
+    assert_eq!(short.in_use_by(MemoryOwner::Query), 0);
+    drop(write);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_cursor_without_a_governor_is_unchanged() {
+    let owned = planted_db("no-governor", &lifecycle_rows());
+    let db = owned.handle();
+    let parent = db.snapshot_read().unwrap();
+    let big = vec![0x55u8; 1 << 16];
+    let nodes = parent
+        .prop_index_cursor(Bound::Included(&big[..]), Bound::Unbounded, None)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(nodes.is_empty());
+    let all = parent
+        .prop_index_cursor(Bound::Unbounded, Bound::Unbounded, None)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(all, [1, 2, 3]);
+    drop(parent);
+    nothing_held(db);
     owned.close().unwrap();
 }

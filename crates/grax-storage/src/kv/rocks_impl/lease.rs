@@ -37,6 +37,10 @@ pub(super) struct LeaseRegistry {
     /// Leases ever opened, released or not.
     #[cfg(test)]
     opened: AtomicUsize,
+    /// Leased snapshot iterators ever requested, whether or not the open succeeded. Transaction-local
+    /// iterators are not counted.
+    #[cfg(test)]
+    iterators: AtomicUsize,
     #[cfg(test)]
     pub(super) trace: Trace,
 }
@@ -49,6 +53,11 @@ impl LeaseRegistry {
     #[cfg(test)]
     pub(super) fn opened(&self) -> usize {
         self.opened.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn iterators(&self) -> usize {
+        self.iterators.load(Ordering::SeqCst)
     }
 }
 
@@ -212,6 +221,12 @@ pub(super) struct LeasedIter {
 impl LeasedIter {
     pub(super) fn open(handle: &RocksSnapshotHandle, family: CfId) -> Result<Self, StorageError> {
         let lease = Arc::clone(&handle.lease);
+        #[cfg(test)]
+        lease
+            ._registration
+            .registry
+            .iterators
+            .fetch_add(1, Ordering::SeqCst);
         let db = Arc::clone(lease.db());
         let read_options = lease.read_options();
         let inner = CursorInnerTryBuilder {

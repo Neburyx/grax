@@ -988,6 +988,13 @@ impl Database {
         self.core.owner.lease_observation_for_test()
     }
 
+    /// Leased snapshot iterators requested on the owner so far, for tests that prove a refusal came
+    /// first.
+    #[cfg(test)]
+    pub(crate) fn iterators_opened_for_test(&self) -> u64 {
+        self.core.owner.iterators_opened_for_test()
+    }
+
     /// Number of currently-open registered read handles (introspection/tests).
     pub fn open_read_txn_count(&self) -> u64 {
         self.core.txn_registry.open_read_count()

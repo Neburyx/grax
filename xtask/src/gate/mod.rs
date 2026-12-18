@@ -129,6 +129,21 @@ pub fn stages(release: bool) -> Vec<Stage> {
             name: "wire-corpus-clean",
             action: Action::WireCorpusClean,
         },
+        // The compile-fail test builds its own dependency graph, including the storage engine,
+        // under its own flags. Run on a cold build folder inside the workspace leg, that build
+        // outlasts the nextest slow-test limit. Building it here, outside any limit, leaves the
+        // leg a warm cache to reuse; the limit and the test are unchanged.
+        Stage {
+            name: "trybuild-warm",
+            action: Action::Cargo(vec![
+                "test",
+                "--locked",
+                "-p",
+                "grax-testkit",
+                "--test",
+                "trybuild",
+            ]),
+        },
         Stage {
             name: "runtime-workspace",
             action: Action::Runtime(RuntimeLeg::Workspace),
@@ -609,6 +624,7 @@ mod tests {
                 "feature-policy",
                 "wire-contract",
                 "wire-corpus-clean",
+                "trybuild-warm",
                 "runtime-workspace",
                 "runtime-bench",
                 "runtime-query",
@@ -632,6 +648,24 @@ mod tests {
             assert_eq!(count(Action::Runtime(leg)), 1, "{leg:?}");
         }
         assert_eq!(count(Action::Doctests), 1);
+    }
+
+    #[test]
+    fn the_compile_fail_dependencies_are_built_once_before_the_workspace_leg() {
+        let recipe = stages(false);
+        let position = |name: &str| recipe.iter().position(|stage| stage.name == name).unwrap();
+        assert_eq!(position("trybuild-warm") + 1, position("runtime-workspace"));
+        assert_eq!(
+            recipe[position("trybuild-warm")].action,
+            Action::Cargo(vec![
+                "test",
+                "--locked",
+                "-p",
+                "grax-testkit",
+                "--test",
+                "trybuild",
+            ])
+        );
     }
 
     #[test]

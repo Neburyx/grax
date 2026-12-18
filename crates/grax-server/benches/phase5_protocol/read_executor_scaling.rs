@@ -590,6 +590,17 @@ pub(crate) fn run_audited_concurrency_point(
                 )
             });
 
+            // One sample taken here, while the occupiers are still held inside their permits, so the
+            // audit always sees live work. The sampler task alone cannot promise that: on this
+            // current-thread runtime it need not run between the occupiers' admission and the release
+            // below, and reads finishing on blocking threads can drain before it next runs.
+            let held_sample = BoundSample {
+                active_reads: service.active_reads(),
+                read_queue_depth: service.read_queue_depth(),
+                open_read_txns: db.storage().open_read_txn_count(),
+                governor_in_use: db.governor().in_use(),
+            };
+
             // Every occupier was admitted at one instant; let them run. Reads dispatched from here on
             // (the queued batch) are not held.
             drop(occupier_hold);
@@ -618,9 +629,11 @@ pub(crate) fn run_audited_concurrency_point(
                 latencies_nanos.push(latency_nanos);
             }
             let elapsed_nanos = dispatch_started.elapsed().as_nanos() as u64;
-            let samples = sampler
+            let mut samples = sampler
                 .await
                 .expect("the sampler task completes without panicking");
+            // Appended, not interleaved: no bound depends on the order of the samples.
+            samples.push(held_sample);
             (results, samples, latencies_nanos, elapsed_nanos)
         });
 

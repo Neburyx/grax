@@ -94,7 +94,7 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
         if !COPY_ENABLED {
             return Err(copy_unsupported(destination.path()));
         }
-        DatabaseCopyAttempt::create_store(destination.path())
+        DatabaseCopyAttempt::create_store(destination.lock_identity())
     }
 
     fn copy_closed(

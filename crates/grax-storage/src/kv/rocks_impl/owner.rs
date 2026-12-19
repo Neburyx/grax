@@ -115,6 +115,8 @@ impl DatabaseOwner for RocksDatabaseOwner {
                 reason: "maintenance requires that no snapshot lease is alive".to_owned(),
             });
         }
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::InRun);
         maintain_to_fixed_point(|| self.maintenance_pass())
     }
 

@@ -177,6 +177,11 @@ the commit's writes are pending and before the engine commit. The no-space budge
 write batch, and the durability-stage panic fires before the engine commit. It cannot model a failure
 after the engine applied a commit, or a partial sync.
 
+The maintenance hold is consulted at two points of a run, not at a commit: inside the owner's
+maintenance (the lane held, new reads refused) and just after the lane is released, before the
+maintenance claim ends. Each arm is consumed by one run, and its controller releases it when
+dropped.
+
 The one-shot commit failure holds one slot with two forms: a payload returned verbatim, or a neutral status
 kind with a message that the backend classifies as it would a real status at its commit. A later arm of
 either form replaces the earlier.
@@ -189,6 +194,7 @@ either form replaces the earlier.
 | `blocked_commit` | `arm_blocked_commit` | (none) | `release_blocked_commit`, `blocked_commit_arrivals`, `wait_until_blocked_commit_arrived` |
 | `commit_panic` | `arm_commit_panic` | `configure_panic_on_commit_for_named_thread` | (none) |
 | `durability_stage_panic` | `arm_panic_at_durability_stage` | `configure_panic_at_durability_stage` | (none) |
+| `maintenance_pause` | `arm_maintenance_pause` | (none) | `MaintenancePause::release` (also on drop), `MaintenancePause::wait_until_paused` |
 
 The decorator is gated by `grax-storage`'s own non-default `fault-injection` Cargo feature. Every
 edge that requests it is a reviewed dev-only edge: `grax-storage`'s own `[dev-dependencies]`

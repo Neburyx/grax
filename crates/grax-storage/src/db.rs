@@ -565,8 +565,9 @@ impl Database {
     }
 
     /// **Test/fault-injection seam**: create a fresh database whose commits, and the steps of the
-    /// create itself, can be armed to fail (or, in a child process, to end the process) via a
-    /// backend-neutral [`FaultPlan`], with no caller-supplied backend type.
+    /// create itself, can be armed to fail (or, in a child process, to end the process), and whose
+    /// maintenance runs can be held at two points, via a backend-neutral [`FaultPlan`], with no
+    /// caller-supplied backend type.
     /// Otherwise identical to [`Database::create`] (default limits/memory/`NoopEffectsSink`).
     /// Portable: the selected owner's fault-plan constructor hands the plan to that backend's
     /// decorator (`kv::rocks_impl::fault`). Gated by the non-default
@@ -6595,6 +6596,7 @@ mod phase5_tests {
             let database_id = owned.handle().database_id();
             let commit_seq = owned.handle().commit_seq().unwrap();
             let canonical = std::fs::canonicalize(&path).unwrap();
+            let waiters = owned.handle().write_gate_waiters();
 
             let previous_hook = if matches!(terminal, MaintenanceTerminalForTest::Panic) {
                 let hook = std::panic::take_hook();
@@ -6637,6 +6639,19 @@ mod phase5_tests {
             assert_eq!(owned.handle().database_id(), database_id);
             assert_eq!(owned.handle().commit_seq().unwrap(), commit_seq);
             assert_database_busy_at(Database::open(&path), &canonical);
+            let handle = owned.handle();
+            let within = Some(Deadline::after(std::time::Duration::from_secs(2)));
+            handle
+                .begin_write_controlled(&CancellationToken::new(), within)
+                .unwrap()
+                .rollback();
+            drop(handle.snapshot_read().unwrap());
+            assert_eq!(handle.write_gate_waiters(), waiters);
+            handle
+                .maintain_with(MaintenanceLimits {
+                    drain_timeout: std::time::Duration::ZERO,
+                })
+                .unwrap();
 
             drop(owned);
             let reopened_owned =

@@ -1022,4 +1022,39 @@ mod phase5_tests {
         assert_eq!(governor.in_use_by(MemoryOwner::WriteWaiter), 0);
         drop(held);
     }
+
+    #[test]
+    fn a_controlled_waiter_that_expires_leaves_the_other_ticket_and_its_exact_charge() {
+        let g = gov();
+        let gate = WriteGate::new(8, g.clone());
+        // The held permit and both workers live in the scope, so a failed assertion releases the
+        // lane and the workers finish before the scope joins them.
+        std::thread::scope(|scope| {
+            let held = gate.acquire(WriterClass::Foreground, None, None).unwrap();
+            let preserved = scope.spawn(|| {
+                drop(gate.acquire(WriterClass::Foreground, None, None).unwrap());
+            });
+            assert!(wait_until(|| gate.waiter_count() == 1));
+            assert_eq!(g.in_use_by(MemoryOwner::WriteWaiter), WAITER_BYTES);
+            let controlled = scope.spawn(|| {
+                let deadline = Some(Deadline::after(Duration::from_secs(60)));
+                gate.acquire(WriterClass::Foreground, None, deadline).err()
+            });
+            assert!(wait_until(|| gate.waiter_count() == 2));
+            assert_eq!(g.in_use_by(MemoryOwner::WriteWaiter), 2 * WAITER_BYTES);
+
+            gate.force_deadline_expired_for_test();
+            assert!(matches!(
+                controlled.join().unwrap(),
+                Some(GateError::DeadlineExceeded)
+            ));
+            assert_eq!(gate.waiter_count(), 1);
+            assert_eq!(g.in_use_by(MemoryOwner::WriteWaiter), WAITER_BYTES);
+
+            drop(held);
+            preserved.join().unwrap();
+        });
+        assert_eq!(gate.waiter_count(), 0);
+        assert_eq!(g.in_use_by(MemoryOwner::WriteWaiter), 0);
+    }
 }

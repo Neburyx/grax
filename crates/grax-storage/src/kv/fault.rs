@@ -1,18 +1,20 @@
 //! Backend-neutral fault-injection vocabulary. A `FaultPlan` is a live, `Clone`-able handle: a test
 //! arms it after construction, and the selected implementation consumes it at its own create steps
 //! (before the leaf is reserved, after it is reserved, after the engine has created the store, and
-//! after the initialization commit is durable) and at its commit boundary.
-//! Inactive by default. Eight capabilities exist: a one-shot failure or process abort at a step of
+//! after the initialization commit is durable), at its commit boundary, and at two points of a
+//! maintenance run (inside the run, and just after its write lane is released).
+//! Inactive by default. Nine capabilities exist: a one-shot failure or process abort at a step of
 //! the create (an abort publishes a marker file beside the target first, and is for a child process
 //! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
 //! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both
 //! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot
-//! durability-stage panic. Each capability landed alongside its own first real caller -- no unused
+//! durability-stage panic, and a one-shot hold of a maintenance run at one of two points. Each capability landed alongside its own first real caller -- no unused
 //! capability was ever added ahead of its consumer.
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// The default injected error text when no caller-supplied payload is given.
 const DEFAULT_COMMIT_FAILURE_PAYLOAD: &str =
@@ -39,6 +41,63 @@ pub enum CreateStep {
     AfterReservation,
     AfterEngineCreate,
     AfterInitCommit,
+}
+
+/// Where a maintenance run can be held for a test: inside the run, with the lane held and new reads
+/// refused, or just after the lane is released, before the maintenance claim ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenancePoint {
+    InRun,
+    AfterLaneRelease,
+}
+
+impl MaintenancePoint {
+    fn slot(self) -> usize {
+        match self {
+            Self::InRun => 0,
+            Self::AfterLaneRelease => 1,
+        }
+    }
+}
+
+/// One arm of a hold: the run that consumes it parks here until it is released.
+#[derive(Debug, Default)]
+struct Rendezvous {
+    // (arrived, released)
+    state: Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+/// The controller of one armed hold. Dropping it releases the hold, so a test that fails before
+/// its explicit release never leaves a run parked.
+#[derive(Debug)]
+pub struct MaintenancePause {
+    rendezvous: Arc<Rendezvous>,
+}
+
+impl MaintenancePause {
+    /// Waits up to `within` for the run that consumed this arm to park; `false` if none did.
+    pub fn wait_until_paused(&self, within: Duration) -> bool {
+        let state = self.rendezvous.state.lock().unwrap();
+        let (state, _) = self
+            .rendezvous
+            .changed
+            .wait_timeout_while(state, within, |state| !state.0)
+            .unwrap();
+        state.0
+    }
+
+    /// Lets the run parked on this arm go on; a run that reaches it later passes at once.
+    pub fn release(&self) {
+        self.rendezvous.state.lock().unwrap().1 = true;
+        self.rendezvous.changed.notify_all();
+    }
+}
+
+impl Drop for MaintenancePause {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// What an armed create step does when the create reaches it.
@@ -79,6 +138,7 @@ struct FaultState {
     commit_panic_fired: std::sync::atomic::AtomicBool,
     durability_stage_panic_payload: Mutex<Option<String>>,
     durability_stage_panic_armed: std::sync::atomic::AtomicBool,
+    maintenance_pauses: Mutex<[Option<Arc<Rendezvous>>; 2]>,
 }
 
 #[derive(Debug, Default)]
@@ -382,5 +442,34 @@ impl FaultPlan {
         let payload = payload.clone();
         drop(guard);
         panic!("{payload}");
+    }
+
+    /// Arm a hold at `point`: exactly one future maintenance run to reach it, on any database
+    /// sharing this plan, parks there until the returned controller releases it (or is dropped).
+    /// The consult takes the arm, so a second run passes while the first is parked, and arming
+    /// again never recaptures a run already released.
+    pub fn arm_maintenance_pause(&self, point: MaintenancePoint) -> MaintenancePause {
+        let rendezvous = Arc::new(Rendezvous::default());
+        self.state.maintenance_pauses.lock().unwrap()[point.slot()] = Some(rendezvous.clone());
+        MaintenancePause { rendezvous }
+    }
+
+    /// Consumed by the selected implementation where a run reaches `point`: takes the armed hold,
+    /// if any, records the arrival and parks the caller until it is released. `pub(crate)` --
+    /// never called from outside `grax-storage`.
+    pub(crate) fn pause_maintenance_at(&self, point: MaintenancePoint) {
+        let armed = self.state.maintenance_pauses.lock().unwrap()[point.slot()].take();
+        let Some(rendezvous) = armed else {
+            return;
+        };
+        let mut state = rendezvous.state.lock().unwrap();
+        if state.1 {
+            return;
+        }
+        state.0 = true;
+        rendezvous.changed.notify_all();
+        while !state.1 {
+            state = rendezvous.changed.wait(state).unwrap();
+        }
     }
 }

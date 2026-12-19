@@ -23,12 +23,17 @@ use crate::{
 struct Admitted<'a> {
     permit: Option<WritePermit>,
     hold: MaintenanceHold<'a>,
+    #[cfg(any(test, feature = "fault-injection"))]
+    owner: &'a SelectedDatabaseOwner,
 }
 
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
         self.hold.reopen_reads();
         drop(self.permit.take());
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.owner
+            .pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::AfterLaneRelease);
     }
 }
 
@@ -94,6 +99,8 @@ impl Database {
         let admitted = Admitted {
             permit: Some(permit),
             hold,
+            #[cfg(any(test, feature = "fault-injection"))]
+            owner: &self.core.owner,
         };
         let seen = admitted.hold.close_reads();
         if seen.open_reads > 0 {

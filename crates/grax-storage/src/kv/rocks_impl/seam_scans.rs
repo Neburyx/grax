@@ -11,6 +11,7 @@ struct Sources {
     database: String,
     database_maintenance: String,
     maintenance_vocabulary: String,
+    fault_vocabulary: String,
     library: String,
     read: String,
     adapter_batch: String,
@@ -27,6 +28,7 @@ impl Sources {
             database: include_str!("../../db.rs").to_owned(),
             database_maintenance: include_str!("../../db/maintenance.rs").to_owned(),
             maintenance_vocabulary: include_str!("../../maintenance.rs").to_owned(),
+            fault_vocabulary: include_str!("../fault.rs").to_owned(),
             library: include_str!("../../lib.rs").to_owned(),
             read: include_str!("../../read.rs").to_owned(),
             adapter_batch: include_str!("batch.rs").to_owned(),
@@ -286,6 +288,7 @@ fn check_selected_write_session_owns_no_neutral_rocksdb_vocabulary(sources: &Sou
         (database, "db.rs"),
         (sources.database_maintenance.as_str(), "db/maintenance.rs"),
         (sources.maintenance_vocabulary.as_str(), "maintenance.rs"),
+        (sources.fault_vocabulary.as_str(), "kv/fault.rs"),
     ] {
         assert_free_of(
             &code(part),
@@ -302,6 +305,7 @@ fn check_selected_write_session_owns_no_neutral_rocksdb_vocabulary(sources: &Sou
     for (part, what) in [
         (&sources.database_maintenance, "db/maintenance.rs"),
         (&sources.maintenance_vocabulary, "maintenance.rs"),
+        (&sources.fault_vocabulary, "kv/fault.rs"),
     ] {
         assert_free_of(part, &["rocksdb::"], what);
     }
@@ -451,7 +455,7 @@ fn check_focused_node_consumer_contains_no_column_family_or_slice_mechanics(sour
 #[test]
 fn every_seam_scan_rejects_a_mutated_source() {
     type Case = (fn(&Sources), fn(&mut Sources), &'static str);
-    let cases: [Case; 11] = [
+    let cases: [Case; 13] = [
         (
             check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal,
             |s| s.batch_contract.push_str("\nfn f(_: rocksdb::Error) {}\n"),
@@ -494,6 +498,16 @@ struct RocksWriteSession;
                     .push_str("\nstruct RocksWriteSession;\n")
             },
             "maintenance.rs: found `RocksWriteSession`",
+        ),
+        (
+            check_selected_write_session_owns_no_neutral_rocksdb_vocabulary,
+            |s| s.fault_vocabulary.push_str("\nuse rocksdb::DB;\n"),
+            "kv/fault.rs: found `rocksdb::`",
+        ),
+        (
+            check_selected_write_session_owns_no_neutral_rocksdb_vocabulary,
+            |s| s.fault_vocabulary.push_str("\nstruct NativeTxn;\n"),
+            "kv/fault.rs: found `NativeTxn`",
         ),
         (
             check_owner_contracts_are_backend_neutral_and_use_only_selected_aliases,

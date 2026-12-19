@@ -269,6 +269,7 @@ fn a_source_lock_linked_to_an_incumbent_store_is_refused_and_the_incumbent_stays
 fn probe<'a>(hook: impl FnMut(&Path) -> Result<(), StorageError> + 'a) -> CopyProbe<'a> {
     CopyProbe {
         after_source_locked: Some(Box::new(hook)),
+        ..CopyProbe::default()
     }
 }
 

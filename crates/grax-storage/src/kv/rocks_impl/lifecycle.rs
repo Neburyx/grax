@@ -16,6 +16,10 @@ use super::status::{engine_status, Site};
 
 pub(crate) struct RocksDatabaseLifecycle;
 
+/// Whether the copy operations below do their work. The bodies are built and called, and this
+/// stays off until copying is enabled as a whole.
+const COPY_ENABLED: bool = false;
+
 impl DatabaseLifecycle for RocksDatabaseLifecycle {
     const ENGINE: EngineIdentity = EngineIdentity::RocksDb;
 
@@ -87,7 +91,10 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
     fn create_copy_attempt(
         destination: &DatabaseTarget,
     ) -> Result<DatabaseCopyAttempt, StorageError> {
-        Err(copy_unsupported(destination.path()))
+        if !COPY_ENABLED {
+            return Err(copy_unsupported(destination.path()));
+        }
+        DatabaseCopyAttempt::create_store(destination.path())
     }
 
     fn copy_closed(

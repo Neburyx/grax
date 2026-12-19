@@ -11,7 +11,7 @@ use rocksdb::ErrorKind;
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::{
     kv::{
-        fault::{CommitFailure, CreateStep, FaultPlan, FaultStatusKind},
+        fault::{CommitFailure, CreateAction, CreateStep, FaultPlan, FaultStatusKind},
         lifecycle::DatabaseTarget,
     },
     StorageError,
@@ -35,13 +35,15 @@ impl RocksDatabaseOwner {
         _cache_size: usize,
         plan: FaultPlan,
     ) -> Result<Self, StorageError> {
-        let step = |step: CreateStep| {
-            if plan.take_create_step_failure(step) {
-                return Err(StorageError::Io(format!(
-                    "injected create failure at {step:?}"
-                )));
+        let step = |step: CreateStep| match plan.take_create_step(step) {
+            None => Ok(()),
+            Some(CreateAction::Fail) => Err(StorageError::Io(format!(
+                "injected create failure at {step:?}"
+            ))),
+            Some(CreateAction::Abort(marker)) => {
+                publish_marker(&marker, step)?;
+                std::process::abort()
             }
-            Ok(())
         };
         let native = create_reserved_around(
             target.path(),
@@ -53,6 +55,31 @@ impl RocksDatabaseOwner {
         owner.faults = Some(plan);
         Ok(owner)
     }
+}
+
+/// Writes `marker` so that a reader never sees it half written: a synced temporary file renamed
+/// into place, then the directory synced. A failure is an error, so a process that could not
+/// publish never aborts as if it had.
+#[cfg(any(test, feature = "fault-injection"))]
+fn publish_marker(marker: &std::path::Path, step: CreateStep) -> Result<(), StorageError> {
+    use std::io::Write;
+    let fail =
+        |error: std::io::Error| StorageError::Io(format!("marker {}: {error}", marker.display()));
+    let mut temporary = marker.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = std::path::PathBuf::from(temporary);
+    let mut file = std::fs::File::create(&temporary).map_err(fail)?;
+    file.write_all(format!("{step:?}").as_bytes())
+        .map_err(fail)?;
+    file.sync_all().map_err(fail)?;
+    std::fs::rename(&temporary, marker).map_err(fail)?;
+    let parent = marker
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(fail)
 }
 
 /// The engine status kind an injected neutral kind stands for.

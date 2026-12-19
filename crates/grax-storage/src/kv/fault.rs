@@ -1,7 +1,7 @@
 //! Backend-neutral fault-injection vocabulary. A `FaultPlan` is a live, `Clone`-able handle: a test
 //! arms it after construction, and the selected implementation consumes it at its own create steps
 //! (after the leaf is reserved, after the engine has created the store) and at its commit boundary.
-//! Inactive by default. Seven capabilities exist: a one-shot failure at a step of the create, a
+//! Inactive by default. Eight capabilities exist: a one-shot failure or process abort at a step of the create, a
 //! one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
 //! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both
@@ -36,6 +36,14 @@ pub enum CreateStep {
     AfterEngineCreate,
 }
 
+/// What an armed create step does when the create reaches it.
+#[derive(Debug)]
+pub(crate) enum CreateAction {
+    Fail,
+    /// Publishes the marker beside the target, then ends the process.
+    Abort(std::path::PathBuf),
+}
+
 /// The one-shot commit failure that is armed: a payload returned verbatim, or a status the backend
 /// classifies. The two forms share one slot, so arming either replaces whichever was armed.
 #[derive(Debug)]
@@ -56,7 +64,7 @@ pub struct FaultPlan {
 #[derive(Debug, Default)]
 struct FaultState {
     commit_failure: Mutex<Option<CommitFailure>>,
-    create_step_failure: Mutex<Option<CreateStep>>,
+    create_step: Mutex<Option<(CreateStep, CreateAction)>>,
     no_space_remaining_bytes: Mutex<Option<u64>>,
     intermittent_commit_failure_armed: std::sync::atomic::AtomicBool,
     blocked_commit: Mutex<BlockedCommitState>,
@@ -94,18 +102,27 @@ impl FaultPlan {
     /// Arm exactly one future create to fail at `step`. One-shot: the create that reaches the step
     /// consumes it, so a later create on the same plan is unaffected. A later call replaces it.
     pub fn arm_create_step_failure(&self, step: CreateStep) {
-        *self.state.create_step_failure.lock().unwrap() = Some(step);
+        *self.state.create_step.lock().unwrap() = Some((step, CreateAction::Fail));
     }
 
-    /// Consumed by the selected implementation at each create step: whether the armed failure is
-    /// for `step`. A different armed step stays armed.
-    pub(crate) fn take_create_step_failure(&self, step: CreateStep) -> bool {
-        let mut armed = self.state.create_step_failure.lock().unwrap();
-        if *armed == Some(step) {
-            *armed = None;
-            return true;
+    /// Arm exactly one future create to end its process at `step`, after publishing a marker file
+    /// at `marker` (beside the target, never inside it). For a child process only: the abort ends
+    /// the process that reaches the step. One-shot, and it replaces any earlier arm.
+    pub fn arm_create_step_abort(&self, step: CreateStep, marker: impl Into<std::path::PathBuf>) {
+        *self.state.create_step.lock().unwrap() = Some((step, CreateAction::Abort(marker.into())));
+    }
+
+    /// Consumed by the selected implementation at each create step: the armed action when it is for
+    /// `step`. A different armed step stays armed.
+    pub(crate) fn take_create_step(&self, step: CreateStep) -> Option<CreateAction> {
+        let mut armed = self.state.create_step.lock().unwrap();
+        match armed.take() {
+            Some((armed_step, action)) if armed_step == step => Some(action),
+            other => {
+                *armed = other;
+                None
+            }
         }
-        false
     }
 
     /// Arm exactly one future commit to fail with the default neutral I/O classification. One-shot:

@@ -5,8 +5,8 @@
 use std::path::Path;
 
 use rocksdb::{
-    ColumnFamilyDescriptor, DBRecoveryMode, MultiThreaded, OptimisticTransactionDB, Options,
-    Transaction, DEFAULT_COLUMN_FAMILY_NAME,
+    ColumnFamilyDescriptor, DBRecoveryMode, InfoLogger, LogLevel, MultiThreaded,
+    OptimisticTransactionDB, Options, Transaction, DEFAULT_COLUMN_FAMILY_NAME,
 };
 
 use crate::kv::{family::CfId, identity::LayoutFinding};
@@ -202,10 +202,16 @@ pub(super) fn open_native(path: &Path) -> Result<NativeDb, StorageError> {
         .map_err(|error| engine_status(&error, Site::OpenReplay(path)))
 }
 
-/// Removes the files the engine itself recognises as its own; refuses a store that is open
-/// anywhere because it takes the engine's `LOCK`.
+/// Removes the files the engine itself recognises as its own, `LOG` and `LOG.old.*` included;
+/// refuses a store that is open anywhere because it takes the engine's `LOCK`.
+///
+/// The engine opens the store's own information log before it takes that lock, which renames the
+/// log of a live holder when the destroy is then refused. A logger that discards everything keeps
+/// the destroy from touching it.
 pub(super) fn destroy_native(path: &Path) -> Result<(), rocksdb::Error> {
-    NativeDb::destroy(&Options::default(), path)
+    let mut options = Options::default();
+    options.set_info_logger(InfoLogger::new_callback_logger(LogLevel::Fatal, |_, _| {}));
+    NativeDb::destroy(&options, path)
 }
 
 /// Creating open that also accepts an existing store. Fabricates stores in tests.

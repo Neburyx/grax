@@ -213,6 +213,8 @@ pub(crate) trait DatabaseLifecycle {
     fn validate_create(target: &DatabaseTarget) -> Result<(), StorageError>;
     fn validate_open(target: &DatabaseTarget) -> Result<(), StorageError>;
     fn accepts_existing_target_kind(kind: DatabaseTargetKind) -> bool;
+    /// Locks `source` as a closed store for the whole copy; the guard releases the lock on drop.
+    fn admit_closed_source(source: &DatabaseTarget) -> Result<ClosedSourceGuard, StorageError>;
     fn validate_copy_source(source: &DatabaseTarget) -> Result<(), StorageError>;
     fn create_copy_attempt(
         destination: &DatabaseTarget,
@@ -332,11 +334,27 @@ pub fn destroy_database(path: impl AsRef<Path>) -> Result<(), StorageError> {
 /// refuses a directory database, which is the only kind there is, so a call that passes the
 /// preflight validation (which can itself return other errors, such as a busy database) returns the
 /// unsupported-copy error until directory copy exists.
+///
+/// Before anything is created, the call takes this process's exclusive engine lock on the source
+/// store's `LOCK` file, through a descriptor opened by name without following links, and holds it
+/// until it returns. The file is classified by status before it is opened and must be a
+/// single-link, empty, regular file; another process holding the lock is `DatabaseBusy`.
+///
+/// What the guard does not cover (accepted residue):
+/// 1. Two stores in one process whose `LOCK` names reach one inode by symlink or hard link,
+///    including a nonempty file serving as a lock inode.
+/// 2. Bind mounts and other aliases that give one directory two canonical paths.
+/// 3. Engine behaviour that places no emptiness requirement on a lock inode.
+/// 4. Non-Grax code in the process that opens and closes lock inodes.
+/// 5. An external `ln` to the source `LOCK` during the copy.
+/// 6. A failed native open by another process can create or rotate `LOG` and `LOG.old.<n>` before
+///    it reaches the lock, so changes to those files are not evidence of a copy fault.
 pub fn copy_database(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
 ) -> Result<(), StorageError> {
     copy_database_with(
+        directory_copy_supported(),
         source.as_ref(),
         destination.as_ref(),
         &mut SelectedDatabaseLifecycle::copy_closed,
@@ -346,12 +364,18 @@ pub fn copy_database(
 }
 
 fn copy_database_with(
+    supported: bool,
     source_path: &Path,
     destination_path: &Path,
     copy_payload: &mut impl FnMut(&DatabaseTarget, &mut DatabaseCopyAttempt) -> Result<(), StorageError>,
     create_attempt: &mut impl FnMut(&DatabaseTarget) -> Result<DatabaseCopyAttempt, StorageError>,
     cleanup: &mut impl FnMut(&mut DatabaseCopyAttempt) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
+    if !supported {
+        return Err(StorageError::Io(
+            "safe anchored directory copy is unavailable on this platform".to_owned(),
+        ));
+    }
     let source = SelectedDatabaseLifecycle::resolve_target(source_path)?;
     let destination = SelectedDatabaseLifecycle::resolve_target(destination_path)?;
     if source.lock_identity() == destination.lock_identity() {
@@ -384,6 +408,7 @@ fn copy_database_with(
             locked_destination.path().display()
         )));
     }
+    let _closed_source = SelectedDatabaseLifecycle::admit_closed_source(&locked_source)?;
     SelectedDatabaseLifecycle::validate_copy_source(&locked_source)?;
 
     let mut attempt = create_attempt(&locked_destination)?;
@@ -1324,6 +1349,145 @@ fn copy_owned_directory_payload(
     ))
 }
 
+/// While this value lives, this process holds the engine's exclusive lock on the source's `LOCK`
+/// inode, taken through a descriptor opened by name without following links, and the source
+/// directory is pinned. A `LOCK` that is not a single-link, empty, regular file is refused by
+/// status before it is opened. `revalidate` detects replacement of the named directory or `LOCK`
+/// and so prevents successful completion. The path is assumed to keep naming the same directory.
+/// Whether the directory is a valid store is a separate step, and same-process aliasing between
+/// stores and bind mounts are accepted residue (see `copy_database`). Dropping the value closes
+/// the descriptor and releases the lock.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+pub(crate) struct ClosedSourceGuard {
+    path: PathBuf,
+    lock_name: &'static str,
+    directory: std::os::fd::OwnedFd,
+    lock: std::os::fd::OwnedFd,
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+impl ClosedSourceGuard {
+    /// Pins `source`, checks the lock file's shape by status, opens and locks it, and revalidates.
+    /// A lock held elsewhere is `DatabaseBusy`; a source that is not a closed store is refused.
+    pub(crate) fn acquire(
+        source: &DatabaseTarget,
+        lock_name: &'static str,
+    ) -> Result<Self, StorageError> {
+        use rustix::fs::{
+            fcntl_lock, fstat, openat, statat, AtFlags, FlockOperation, Mode, OFlags,
+        };
+        use rustix::io::Errno;
+        let path = source.path();
+        let Some(TargetIdentity::Unix(expected)) = source.identity() else {
+            return Err(source_changed(path, "directory"));
+        };
+        let directory = open_unix_measurement_path(path, directory_flags())?;
+        let pinned = fstat(&directory).map_err(io_error)?;
+        if (widen_identity(pinned.st_dev), pinned.st_ino) != (expected.volume, expected.object) {
+            return Err(source_changed(path, "directory"));
+        }
+        let named = match statat(&directory, lock_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(named) => named,
+            Err(Errno::NOENT) => return Err(not_closed(path, "is missing")),
+            Err(error) => return Err(io_error(error)),
+        };
+        ensure_lock_shape(&named, path)?;
+        let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let lock = openat(&directory, lock_name, flags, Mode::empty()).map_err(io_error)?;
+        let held = fstat(&lock).map_err(io_error)?;
+        if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) {
+            return Err(source_changed(path, "LOCK"));
+        }
+        ensure_lock_shape(&held, path)?;
+        match fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(Errno::AGAIN | Errno::ACCESS) => {
+                return Err(StorageError::DatabaseBusy {
+                    path: path.to_path_buf(),
+                })
+            }
+            Err(error) => return Err(io_error(error)),
+        }
+        let guard = Self {
+            path: path.to_path_buf(),
+            lock_name,
+            directory,
+            lock,
+        };
+        guard.revalidate()?;
+        Ok(guard)
+    }
+
+    /// The path still names the pinned directory, and the name still reaches the locked file as its
+    /// only link. A failure means the lock held is no longer the one a new opener would meet.
+    pub(crate) fn revalidate(&self) -> Result<(), StorageError> {
+        use rustix::fs::{fstat, statat, AtFlags};
+        let pinned = fstat(&self.directory).map_err(io_error)?;
+        let named_directory = open_unix_measurement_path(&self.path, directory_flags())
+            .and_then(|named| fstat(&named).map_err(io_error))
+            .map_err(|_| source_changed(&self.path, "directory"))?;
+        if (pinned.st_dev, pinned.st_ino) != (named_directory.st_dev, named_directory.st_ino) {
+            return Err(source_changed(&self.path, "directory"));
+        }
+        let held = fstat(&self.lock).map_err(io_error)?;
+        let named = statat(&self.directory, self.lock_name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| source_changed(&self.path, "LOCK"))?;
+        if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) || named.st_nlink != 1 {
+            return Err(source_changed(&self.path, "LOCK"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+pub(crate) struct ClosedSourceGuard;
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+impl ClosedSourceGuard {
+    pub(crate) fn acquire(_: &DatabaseTarget, _: &'static str) -> Result<Self, StorageError> {
+        Err(StorageError::Io(
+            "safe anchored directory copy is unavailable on this platform".to_owned(),
+        ))
+    }
+}
+
+/// A closed store's lock file is a regular file with one link and no bytes.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn ensure_lock_shape(status: &rustix::fs::Stat, path: &Path) -> Result<(), StorageError> {
+    use rustix::fs::FileType;
+    if !FileType::from_raw_mode(status.st_mode).is_file() {
+        Err(not_closed(path, "is not a regular file"))
+    } else if status.st_nlink != 1 {
+        Err(not_closed(path, "has other links"))
+    } else if status.st_size != 0 {
+        Err(not_closed(path, "is not empty"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn not_closed(path: &Path, reason: &str) -> StorageError {
+    StorageError::Io(format!(
+        "copy source is not a closed store, its LOCK {reason}: {}",
+        path.display()
+    ))
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn source_changed(path: &Path, what: &str) -> StorageError {
+    StorageError::Io(format!(
+        "copy source {what} changed while it was held: {}",
+        path.display()
+    ))
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn directory_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
 fn acquire_copy_locks(
     source: &DatabaseTarget,
     destination: &DatabaseTarget,
@@ -2048,6 +2212,7 @@ fn canonical_lock_identity(path: &Path) -> Result<PathBuf, StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv::identity::rejection_support::ScratchRoot;
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2283,6 +2448,70 @@ mod tests {
             if !std::thread::panicking() {
                 removed.unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn an_unsupported_platform_is_refused_before_any_lock_or_allocation() {
+        let root = ScratchRoot::new();
+        let (source, destination) = (root.child("source"), root.child("destination"));
+        std::fs::create_dir(&source).unwrap();
+        let held = PathLock::acquire(&resolve_portable_target(&source).unwrap()).unwrap();
+        let mut refuse = |_: &DatabaseTarget, _: &mut DatabaseCopyAttempt| unreachable!();
+        let mut allocate =
+            |_: &DatabaseTarget| -> Result<DatabaseCopyAttempt, StorageError> { unreachable!() };
+        let mut clean = |_: &mut DatabaseCopyAttempt| unreachable!();
+        // A lock held on the source would answer busy if the platform were checked after it.
+        let error = copy_database_with(
+            false,
+            &source,
+            &destination,
+            &mut refuse,
+            &mut allocate,
+            &mut clean,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Io(text) if text.contains("unavailable on this platform"))
+        );
+        assert!(!destination.exists());
+        drop(held);
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn revalidation_refuses_a_replaced_directory_lock_or_extra_link() {
+        let root = temp_path("guard-revalidate");
+        std::fs::create_dir(&root).unwrap();
+        let _tree = Tree::new(&root);
+        let store = root.join("store");
+        for case in ["lock", "link", "directory"] {
+            std::fs::create_dir(&store).unwrap();
+            std::fs::write(store.join("LOCK"), b"").unwrap();
+            let target = resolve_portable_target(&store).unwrap();
+            let guard = ClosedSourceGuard::acquire(&target, "LOCK").unwrap();
+            guard.revalidate().unwrap();
+            match case {
+                "lock" => {
+                    std::fs::rename(store.join("LOCK"), root.join("old")).unwrap();
+                    std::fs::write(store.join("LOCK"), b"").unwrap();
+                }
+                "link" => std::fs::hard_link(store.join("LOCK"), root.join("alias")).unwrap(),
+                _ => std::fs::rename(&store, root.join("moved")).unwrap(),
+            }
+            let error = guard.revalidate().unwrap_err();
+            let what = if case == "directory" {
+                "directory"
+            } else {
+                "LOCK"
+            };
+            assert!(
+                matches!(&error, StorageError::Io(text) if text.contains(&format!("copy source {what} changed while it was held"))),
+                "{case}: {error:?}"
+            );
+            drop(guard);
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::create_dir(&root).unwrap();
         }
     }
 
@@ -3658,6 +3887,7 @@ mod tests {
         };
 
         let result = copy_database_with(
+            directory_copy_supported(),
             &fixture.source,
             &fixture.destination,
             &mut partial,
@@ -3687,6 +3917,7 @@ mod tests {
         };
 
         let result = copy_database_with(
+            directory_copy_supported(),
             &fixture.source,
             &fixture.destination,
             &mut partial,
@@ -3724,6 +3955,7 @@ mod tests {
         };
 
         let result = copy_database_with(
+            directory_copy_supported(),
             &fixture.source,
             &fixture.destination,
             &mut payload,
@@ -3751,6 +3983,7 @@ mod tests {
         };
 
         let result = copy_database_with(
+            directory_copy_supported(),
             &fixture.source,
             &fixture.destination,
             &mut payload,

@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::kv::identity::{refuse_existing_target, reject_foreign_shape, EngineIdentity};
 use crate::kv::lifecycle::{
     measure_target_physical_bytes, path_traverses_symlink, resolve_portable_target,
-    DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
+    ClosedSourceGuard, DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
 };
 use crate::StorageError;
 
@@ -47,6 +47,13 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
 
     fn accepts_existing_target_kind(kind: DatabaseTargetKind) -> bool {
         kind == DatabaseTargetKind::Directory
+    }
+
+    fn admit_closed_source(source: &DatabaseTarget) -> Result<ClosedSourceGuard, StorageError> {
+        match source {
+            DatabaseTarget::ExistingDirectory { .. } => ClosedSourceGuard::acquire(source, "LOCK"),
+            _ => Err(copy_unsupported(source.path())),
+        }
     }
 
     fn validate_copy_source(source: &DatabaseTarget) -> Result<(), StorageError> {

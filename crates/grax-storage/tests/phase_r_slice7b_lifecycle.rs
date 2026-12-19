@@ -26,7 +26,7 @@ fn copy_error(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> Storag
 
 /// Asserts an I/O refusal for the stated reason. The variant alone does not tell the refusals
 /// apart, and an engine without directory copy refuses every copy that gets that far.
-#[cfg(unix)]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 fn assert_refused(error: StorageError, reason: &str) {
     assert!(
         matches!(&error, StorageError::Io(text) if text.contains(reason)),
@@ -34,8 +34,10 @@ fn assert_refused(error: StorageError, reason: &str) {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 const WRONG_SOURCE_KIND: &str = "copying a directory database is not supported";
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+const NOT_A_CLOSED_STORE: &str = "not a closed store";
 
 /// Whether `path` holds a database in the selected engine's shape: a file, or a store directory.
 fn assert_database_present(path: &Path) {
@@ -94,6 +96,7 @@ fn selected_copy_requires_an_existing_source_and_absent_destination() {
     std::fs::remove_file(existing).unwrap();
 }
 
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn selected_copy_refuses_live_endpoints_and_releases_both_locks_for_retry() {
     let source = temp_path("copy-live-source");
@@ -147,7 +150,7 @@ fn selected_copy_succeeds_after_live_endpoints_close() {
     destroy_database(live_destination).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn selected_copy_refuses_same_alias_and_wrong_kind_endpoints() {
     use std::os::unix::fs::symlink;
@@ -171,7 +174,7 @@ fn selected_copy_refuses_same_alias_and_wrong_kind_endpoints() {
     std::fs::create_dir(&directory).unwrap();
     assert_refused(
         copy_error(&directory, &missing_destination),
-        WRONG_SOURCE_KIND,
+        NOT_A_CLOSED_STORE,
     );
     assert!(!missing_destination.exists());
 
@@ -199,7 +202,7 @@ fn selected_copy_refuses_same_alias_and_wrong_kind_endpoints() {
     destroy_database(source).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn selected_copy_refuses_symlinked_parent_spellings_without_mutation() {
     use std::os::unix::fs::symlink;

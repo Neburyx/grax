@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use grax_core::MemoryOwner;
 use grax_storage::{
-    Database, MaintenanceBusy, MaintenanceCause, MaintenanceError, MaintenanceLimits,
-    MaintenanceOutcome, Observed, StorageError, WriteLimits,
+    Database, MaintenanceBusy, MaintenanceCause, MaintenanceError, MaintenanceLimits, Observed,
+    StorageError, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -24,7 +24,7 @@ fn within(bound: Duration) -> MaintenanceLimits {
     }
 }
 
-fn refusal(result: Result<MaintenanceOutcome, MaintenanceError>) -> MaintenanceBusy {
+fn refusal<T: std::fmt::Debug>(result: Result<T, MaintenanceError>) -> MaintenanceBusy {
     match result {
         Err(MaintenanceError::Busy(busy)) => busy,
         other => panic!("expected a maintenance refusal, got {other:?}"),

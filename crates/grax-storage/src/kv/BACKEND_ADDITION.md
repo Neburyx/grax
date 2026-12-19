@@ -28,7 +28,9 @@ engine's database is refused with the typed migration diagnostic, and any other 
 the typed existing-target refusal. The call comes before the native create.
 
 `DatabaseOwner` includes backend measurements taken through the caller's already-admitted neutral
-`SnapshotDiagnostics` capability, and bounded semantic maintenance. Its implementation must report
+`SnapshotDiagnostics` capability, bounded semantic maintenance, and the figures of a maintenance
+report (reclaimable bytes, bytes awaiting compaction, free disk bytes), each read independently,
+unavailable as a whole when the engine has no value for any part, and never opening a read. Its implementation must report
 only facts the selected engine actually exposes, distinguish unsupported metrics from available
 zeroes, propagate attempted measurement failures, and never open a second transaction for them.
 Maintenance must distinguish work from an already-reached fixed point and must propagate an error

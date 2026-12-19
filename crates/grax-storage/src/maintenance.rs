@@ -3,7 +3,10 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::StorageError;
+use crate::{
+    kv::lifecycle::{MaintenanceOutcome, MeasurementAvailability},
+    StorageError,
+};
 
 /// What a maintenance run may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +24,58 @@ impl Default for MaintenanceLimits {
             drain_timeout: Duration::from_secs(30),
         }
     }
+}
+
+/// One figure of a [`MaintenanceReport`]: its value in bytes, `Unavailable` when the backend
+/// has no such figure (never a partial one), or the error that kept it from being read. A figure
+/// that failed does not discard the run: the report still carries how the run ended.
+pub type MaintenanceFigure = Result<MeasurementAvailability<u64>, StorageError>;
+
+/// How a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MaintenanceEnd {
+    /// Every family was flushed and compacted until a pass left the table files as it found them,
+    /// or the pass limit was reached.
+    Completed(MaintenanceOutcome),
+}
+
+/// Where a run can be stopped before it finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CancellationBoundary {
+    /// Nowhere: once the run has begun it is not stopped part-way; it ends as a whole or fails.
+    WholeRun,
+}
+
+/// What a run that was admitted and ran to its end reports. A run that was refused, or whose
+/// flush or compaction failed, returns an error and no report.
+///
+/// The three byte figures are read after the run, while it still holds the write lane and reads
+/// are still refused, so they describe the store the run left. Each is an engine estimate or a
+/// file-system reading, not a measurement of the logical data, and none is comparable with the
+/// stored-byte figure of the lifecycle measurements, which covers fewer families.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct MaintenanceReport {
+    pub end: MaintenanceEnd,
+    /// From the instant the call began (the instant its deadline is counted from) until the run
+    /// began: the wait for the write lane and for open reads to end, never the run itself.
+    pub waited: Duration,
+    /// From the same instant until the figures were read, so the wait, the run and the figures. It
+    /// does not include handing the lane back.
+    pub duration: Duration,
+    /// The bytes a compaction could still give back: the engine's table-file bytes summed over
+    /// every family, minus its estimate of live data summed over every family, clamped at zero once
+    /// at the end.
+    pub reclaimable_estimate: MaintenanceFigure,
+    /// The engine's estimate of the bytes still waiting to be compacted, summed over every
+    /// family. The run does not wait for them.
+    pub pending_compaction: MaintenanceFigure,
+    /// The bytes free to an unprivileged writer on the file system holding the store. `Unavailable`
+    /// where the platform has no such reading. Informational: it never refuses a run.
+    pub disk_headroom: MaintenanceFigure,
+    pub cancellation: CancellationBoundary,
 }
 
 /// Why a run was refused.

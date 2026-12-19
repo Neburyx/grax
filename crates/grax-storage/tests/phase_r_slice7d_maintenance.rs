@@ -7,7 +7,8 @@ use grax_core::{LabelId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{
     order_key, tables, Database, IndexReadProduct, IndexScheduler, IndexState,
     LifecycleMeasurements, MaintenanceError, MaintenanceLimits, MaintenanceOutcome,
-    MeasurementAvailability, SchedulerConfig, SegmentOutcome, StorageError, TraversalScanProduct,
+    MaintenanceReport, MeasurementAvailability, SchedulerConfig, SegmentOutcome, StorageError,
+    TraversalScanProduct,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -36,7 +37,7 @@ fn maintenance_outcome_and_compatibility_signature_are_exact() {
     let maintain_with: fn(
         &Database,
         MaintenanceLimits,
-    ) -> Result<MaintenanceOutcome, MaintenanceError> = Database::maintain_with;
+    ) -> Result<MaintenanceReport, MaintenanceError> = Database::maintain_with;
     let _ = compact;
     let _ = maintain;
     let _ = maintain_with;

@@ -179,7 +179,18 @@ still open, and the refusal then names no read age). Read admission is restored 
 released. Writers that arrive meanwhile queue in the same FIFO with their own deadlines
 (`DeadlineExceeded` or `Cancelled` when controlled; uncontrolled writers wait; a full `Foreground`
 queue is still `Busy`, and a run that would queue behind a full queue is refused rather than
-waiting). Scheduler pause, cache builds and reset and effect-consumer quiescence remain the design.
+waiting). A run that ends returns a report: how it ended, how long it waited before it began and its
+whole duration, an estimate of the bytes a compaction could still reclaim (the table-file bytes of
+every family summed, minus the engine's estimate of live data summed the same way, clamped at zero
+once at the end), the engine's estimate of bytes awaiting compaction (the run does not wait for
+them) and the bytes free to an unprivileged writer on the store's file system. Both times are
+counted from the instant the call began, which is also where the deadline starts: `waited` ends
+when the run begins, `duration` when the figures are read, before the lane is handed back. A run
+is not stopped part-way once begun (the report says `WholeRun`). A figure the engine or platform has
+no value for is `Unavailable` as a whole; one whose reading failed is an error inside the report,
+which still carries the rest. A failed flush or compaction returns an error and no report. Each
+figure is read before the lane is handed back. `maintain` returns the outcome alone. Scheduler pause, cache builds
+and reset and effect-consumer quiescence remain the design.
 
 - **Backup and copy — not implemented.** There is **no supported way to copy or back up a database**:
   the copy operation refuses a directory database, and copying the files by hand is not supported.

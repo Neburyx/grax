@@ -16,7 +16,7 @@ use crate::{
             DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind, MaintenanceOutcome,
             MeasurementAvailability,
         },
-        owner::{BackendMeasurements, DatabaseOwner},
+        owner::{BackendMeasurements, DatabaseOwner, MaintenanceFigures},
         traversal::SnapshotDiagnostics,
     },
     tables, StorageError,
@@ -118,6 +118,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
         #[cfg(any(test, feature = "fault-injection"))]
         self.pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::InRun);
         maintain_to_fixed_point(|| self.maintenance_pass())
+    }
+
+    fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
+        self.collect_maintenance_figures(store)
     }
 
     /// The engine's own figures: the stored bytes of the eleven record, adjacency, index and

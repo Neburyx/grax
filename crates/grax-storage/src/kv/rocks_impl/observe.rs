@@ -16,6 +16,11 @@ impl RocksDatabaseOwner {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Sets of maintenance figures read so far.
+    pub(crate) fn figure_reads_for_test(&self) -> u64 {
+        self.figure_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Every row of the 24 families, read at one snapshot, in `CfId::ALL` order. The `default`
     /// family, which Grax never writes, is not read.
     pub(crate) fn store_rows_for_test(&self) -> Result<StoreRows, StorageError> {

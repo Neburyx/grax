@@ -724,7 +724,7 @@ impl Database {
                         .to_string(),
             });
         }
-        Ok(self.maintain_admitted(MaintenanceLimits::default(), operation)?)
+        Ok(self.maintain_admitted(MaintenanceLimits::default(), |owner, _| operation(owner))?)
     }
 
     #[cfg(test)]
@@ -1097,6 +1097,13 @@ impl Database {
     #[doc(hidden)]
     pub fn read_drain_waits_for_test(&self) -> u64 {
         self.core.txn_registry.drain_waits()
+    }
+
+    /// How many times a run has read the figures of a maintenance report.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn maintenance_figure_reads_for_test(&self) -> u64 {
+        self.core.owner.figure_reads_for_test()
     }
 
     /// Number of currently-open registered read handles (introspection/tests).

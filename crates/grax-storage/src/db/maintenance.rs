@@ -11,7 +11,8 @@ use crate::{
         owner::{DatabaseOwner, SelectedDatabaseOwner},
     },
     maintenance::{
-        MaintenanceBusy, MaintenanceCause, MaintenanceError, MaintenanceLimits, Observed,
+        CancellationBoundary, MaintenanceBusy, MaintenanceCause, MaintenanceEnd, MaintenanceError,
+        MaintenanceLimits, MaintenanceReport, Observed,
     },
     registry::{Drain, MaintenanceHold},
     Database, StorageError,
@@ -39,10 +40,15 @@ impl Drop for Admitted<'_> {
 
 impl Database {
     /// Flushes and compacts every family on the live database, with the default
-    /// [`MaintenanceLimits`]. Refusals are [`StorageError::Busy`] with the same text as
+    /// [`MaintenanceLimits`], and returns only how the run ended; it reads none of the figures a
+    /// [`MaintenanceReport`] carries. Refusals are [`StorageError::Busy`] with the same text as
     /// [`MaintenanceError`] gives.
     pub fn maintain(&self) -> Result<MaintenanceOutcome, StorageError> {
-        Ok(self.maintain_with(MaintenanceLimits::default())?)
+        Ok(
+            self.maintain_admitted(MaintenanceLimits::default(), |owner, _| {
+                DatabaseOwner::maintain(owner)
+            })?,
+        )
     }
 
     /// Flushes and compacts every family on the live database.
@@ -56,17 +62,35 @@ impl Database {
     /// not count as drained, even if it ended before the lane was held. Read admission is restored
     /// before the lane is released, on every route out, including a panic. A refusal names the ages
     /// it saw. A bound too large to represent as a deadline means neither wait has a limit.
+    ///
+    /// A run that ends returns a [`MaintenanceReport`]. Its figures are read before the lane is
+    /// handed back, and both of its times are counted from the instant the call began, which is also
+    /// the start of the deadline. A figure that cannot be read is an error in the report, not in
+    /// the call. A flush or compaction that fails is an error and no report.
     pub fn maintain_with(
         &self,
         limits: MaintenanceLimits,
-    ) -> Result<MaintenanceOutcome, MaintenanceError> {
-        self.maintain_admitted(limits, DatabaseOwner::maintain)
+    ) -> Result<MaintenanceReport, MaintenanceError> {
+        self.maintain_admitted(limits, |owner, entered| {
+            let waited = entered.elapsed();
+            let outcome = DatabaseOwner::maintain(owner)?;
+            let figures = owner.maintenance_figures(&self.core.path);
+            Ok(MaintenanceReport {
+                end: MaintenanceEnd::Completed(outcome),
+                waited,
+                duration: entered.elapsed(),
+                reclaimable_estimate: figures.reclaimable_estimate,
+                pending_compaction: figures.pending_compaction,
+                disk_headroom: figures.disk_headroom,
+                cancellation: CancellationBoundary::WholeRun,
+            })
+        })
     }
 
     pub(super) fn maintain_admitted<T>(
         &self,
         limits: MaintenanceLimits,
-        operation: impl FnOnce(&SelectedDatabaseOwner) -> Result<T, StorageError>,
+        operation: impl FnOnce(&SelectedDatabaseOwner, Instant) -> Result<T, StorageError>,
     ) -> Result<T, MaintenanceError> {
         let started = Instant::now();
         let hold = self.core.txn_registry.begin_maintenance().map_err(|seen| {
@@ -132,7 +156,7 @@ impl Database {
                 oldest_read_age,
             ));
         }
-        operation(&self.core.owner).map_err(MaintenanceError::Storage)
+        operation(&self.core.owner, started).map_err(MaintenanceError::Storage)
     }
 }
 

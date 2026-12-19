@@ -16,7 +16,7 @@ use super::family::CfId;
 use super::lifecycle::{DatabaseTarget, MaintenanceOutcome, MeasurementAvailability};
 use super::traversal::SnapshotDiagnostics;
 use super::write::SelectedWriteSession;
-use crate::StorageError;
+use crate::{maintenance::MaintenanceFigure, StorageError};
 
 pub(crate) type SelectedSnapshot<R> = super::rocks_impl::RocksSnapshot<R>;
 
@@ -64,6 +64,14 @@ pub(crate) struct BackendMeasurements {
     pub(crate) store_file_count: MeasurementAvailability<u64>,
 }
 
+/// The figures a maintenance run reports, each read independently: one that cannot be read is an
+/// error here and does not stop the others.
+pub(crate) struct MaintenanceFigures {
+    pub(crate) reclaimable_estimate: MaintenanceFigure,
+    pub(crate) pending_compaction: MaintenanceFigure,
+    pub(crate) disk_headroom: MaintenanceFigure,
+}
+
 /// The selected database owner's create/open/acquisition surface (Phase R Slice 5 sub-slice 5f
 /// Stories 6a-6b). `create_with_fault_plan_for_test`'s own neutral `FaultPlan` parameter is a
 /// per-backend inherent method of the owner, not a trait method, since the wider fault-injection
@@ -77,6 +85,9 @@ pub(crate) trait DatabaseOwner: Sized {
     fn begin_read(&self) -> Result<SelectedSnapshot<()>, StorageError>;
     fn begin_write(&self) -> Result<SelectedWriteSession<'_>, StorageError>;
     fn maintain(&self) -> Result<MaintenanceOutcome, StorageError>;
+    /// The figures of a maintenance report, read after a run while the lane is still held. A
+    /// figure the backend has no value for is `Unavailable` as a whole, never a partial sum.
+    fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures;
     fn backend_measurements(
         &self,
         snapshot: &impl SnapshotDiagnostics,

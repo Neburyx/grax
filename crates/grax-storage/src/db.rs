@@ -566,7 +566,7 @@ impl Database {
 
     /// **Test/fault-injection seam**: create a fresh database whose commits, and the steps of the
     /// create itself, can be armed to fail (or, in a child process, to end the process), and whose
-    /// maintenance runs can be held at two points, via a backend-neutral [`FaultPlan`], with no
+    /// maintenance runs can be held at four points, via a backend-neutral [`FaultPlan`], with no
     /// caller-supplied backend type.
     /// Otherwise identical to [`Database::create`] (default limits/memory/`NoopEffectsSink`).
     /// Portable: the selected owner's fault-plan constructor hands the plan to that backend's
@@ -1089,6 +1089,14 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn iterators_opened_for_test(&self) -> u64 {
         self.core.owner.iterators_opened_for_test()
+    }
+
+    /// How many times a maintenance run has gone to sleep waiting for open reads to end; read
+    /// under the registry lock, so a nonzero value means the waiter has released it by sleeping.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn read_drain_waits_for_test(&self) -> u64 {
+        self.core.txn_registry.drain_waits()
     }
 
     /// Number of currently-open registered read handles (introspection/tests).
@@ -6558,9 +6566,13 @@ mod phase5_tests {
         database
             .with_read_slot(|| {
                 assert_eq!(database.open_read_txn_count(), 1);
+                let no_wait = MaintenanceLimits {
+                    drain_timeout: std::time::Duration::ZERO,
+                };
                 assert!(matches!(
-                    database.maintain(),
-                    Err(StorageError::Busy { reason }) if reason.contains("reads are open")
+                    database.maintain_with(no_wait),
+                    Err(crate::maintenance::MaintenanceError::Busy(busy))
+                        if busy.cause == crate::maintenance::MaintenanceCause::ReadsOpen
                 ));
                 Ok(())
             })

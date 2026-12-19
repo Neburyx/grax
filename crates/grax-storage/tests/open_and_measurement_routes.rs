@@ -430,9 +430,12 @@ fn a_failed_measurement_releases_its_snapshot_and_the_store_stays_usable() {
     // released.
     let held = database.snapshot_read().unwrap();
     assert_eq!(database.open_read_txn_count(), prior + 1);
+    let no_wait = grax_storage::MaintenanceLimits {
+        drain_timeout: Duration::ZERO,
+    };
     assert!(matches!(
-        database.maintain(),
-        Err(StorageError::Busy { .. })
+        database.maintain_with(no_wait),
+        Err(grax_storage::MaintenanceError::Busy(_))
     ));
     drop(held);
     assert_eq!(database.open_read_txn_count(), prior);

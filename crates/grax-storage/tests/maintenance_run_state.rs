@@ -121,7 +121,9 @@ fn a_reader_and_a_writer_admitted_during_the_lane_wait_leave_a_typed_refusal() {
         let (outcome, outcome_rx) = mpsc::channel();
         let (finish, finish_rx) = mpsc::channel::<()>();
         scope.spawn(move || {
-            let _ = outcome.send(db.maintain_with(MaintenanceLimits::default()));
+            let _ = outcome.send(db.maintain_with(MaintenanceLimits {
+                drain_timeout: Duration::from_secs(2),
+            }));
         });
         wait_until("the run never queued", || {
             db.write_gate_waiters().foreground == 1

@@ -13,7 +13,7 @@ use crate::{
     maintenance::{
         MaintenanceBusy, MaintenanceCause, MaintenanceError, MaintenanceLimits, Observed,
     },
-    registry::MaintenanceHold,
+    registry::{Drain, MaintenanceHold},
     Database, StorageError,
 };
 
@@ -51,9 +51,11 @@ impl Database {
     /// write lane, behind any queued writer, until `limits.drain_timeout` after the call began
     /// (a zero timeout takes the lane only if it is free at once). Reads stay admitted during
     /// that wait. Once the lane is held, new reads are refused until the call returns, and the
-    /// call is refused if a read is already open. Read admission is restored before the lane is
-    /// released, on every route out, including a panic. A refusal names the ages it saw. A bound too
-    /// large to represent as a deadline means the wait for the lane has no limit.
+    /// call waits, against the same deadline and not a fresh one, for the reads already open to
+    /// end; a zero timeout refuses an open read at once. A read that ends after the deadline does
+    /// not count as drained, even if it ended before the lane was held. Read admission is restored
+    /// before the lane is released, on every route out, including a panic. A refusal names the ages
+    /// it saw. A bound too large to represent as a deadline means neither wait has a limit.
     pub fn maintain_with(
         &self,
         limits: MaintenanceLimits,
@@ -74,18 +76,19 @@ impl Database {
                 seen.oldest_read_age,
             )
         })?;
+        let deadline = started.checked_add(limits.drain_timeout);
         let mut lane = LaneSeen::default();
         let acquired = if limits.drain_timeout.is_zero() {
             self.core
                 .gate
                 .try_acquire(WriterClass::Foreground, &mut lane)
         } else {
-            let deadline = started
-                .checked_add(limits.drain_timeout)
-                .map(Deadline::at_instant);
-            self.core
-                .gate
-                .acquire_observed(WriterClass::Foreground, None, deadline, &mut lane)
+            self.core.gate.acquire_observed(
+                WriterClass::Foreground,
+                None,
+                deadline.map(Deadline::at_instant),
+                &mut lane,
+            )
         };
         let permit = acquired.map_err(|error| {
             let cause = match error {
@@ -102,12 +105,31 @@ impl Database {
             #[cfg(any(test, feature = "fault-injection"))]
             owner: &self.core.owner,
         };
+        #[cfg(any(test, feature = "fault-injection"))]
+        admitted
+            .owner
+            .pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::LaneHeld);
         let seen = admitted.hold.close_reads();
-        if seen.open_reads > 0 {
+        #[cfg(any(test, feature = "fault-injection"))]
+        admitted
+            .owner
+            .pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::ReadsClosed);
+        // A zero bound is decided by the reads the close counted. Any other bound is decided by the
+        // registry against the deadline, even when no read is open now: the last one may have
+        // ended after the deadline.
+        let expired = if limits.drain_timeout.is_zero() {
+            (seen.open_reads > 0).then_some(seen.oldest_read_age)
+        } else {
+            match admitted.hold.wait_reads_drained(deadline) {
+                Drain::Drained => None,
+                Drain::Expired { oldest_read_age } => Some(oldest_read_age),
+            }
+        };
+        if let Some(oldest_read_age) = expired {
             return Err(refused(
                 MaintenanceCause::ReadsOpen,
                 Observed::Absent,
-                seen.oldest_read_age,
+                oldest_read_age,
             ));
         }
         operation(&self.core.owner).map_err(MaintenanceError::Storage)

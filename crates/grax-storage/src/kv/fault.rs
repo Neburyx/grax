@@ -1,15 +1,16 @@
 //! Backend-neutral fault-injection vocabulary. A `FaultPlan` is a live, `Clone`-able handle: a test
 //! arms it after construction, and the selected implementation consumes it at its own create steps
 //! (before the leaf is reserved, after it is reserved, after the engine has created the store, and
-//! after the initialization commit is durable), at its commit boundary, and at two points of a
-//! maintenance run (inside the run, and just after its write lane is released).
+//! after the initialization commit is durable), at its commit boundary, and at four points of a
+//! maintenance run (once its write lane is held, once reads are closed, inside the run, and just
+//! after its write lane is released).
 //! Inactive by default. Nine capabilities exist: a one-shot failure or process abort at a step of
 //! the create (an abort publishes a marker file beside the target first, and is for a child process
 //! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
 //! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both
 //! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot
-//! durability-stage panic, and a one-shot hold of a maintenance run at one of two points. Each capability landed alongside its own first real caller -- no unused
+//! durability-stage panic, and a one-shot hold of a maintenance run at one of four points. Each capability landed alongside its own first real caller -- no unused
 //! capability was ever added ahead of its consumer.
 
 use std::sync::Arc;
@@ -43,10 +44,14 @@ pub enum CreateStep {
     AfterInitCommit,
 }
 
-/// Where a maintenance run can be held for a test: inside the run, with the lane held and new reads
-/// refused, or just after the lane is released, before the maintenance claim ends.
+/// Where a maintenance run can be held for a test, in the order a run reaches them: with the lane
+/// just won and reads still admitted, with reads just closed and the open reads counted but not yet
+/// judged, inside the run with the lane held and new reads refused, or just after the lane is
+/// released, before the maintenance claim ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenancePoint {
+    LaneHeld,
+    ReadsClosed,
     InRun,
     AfterLaneRelease,
 }
@@ -56,6 +61,8 @@ impl MaintenancePoint {
         match self {
             Self::InRun => 0,
             Self::AfterLaneRelease => 1,
+            Self::LaneHeld => 2,
+            Self::ReadsClosed => 3,
         }
     }
 }
@@ -138,7 +145,7 @@ struct FaultState {
     commit_panic_fired: std::sync::atomic::AtomicBool,
     durability_stage_panic_payload: Mutex<Option<String>>,
     durability_stage_panic_armed: std::sync::atomic::AtomicBool,
-    maintenance_pauses: Mutex<[Option<Arc<Rendezvous>>; 2]>,
+    maintenance_pauses: Mutex<[Option<Arc<Rendezvous>>; 4]>,
 }
 
 #[derive(Debug, Default)]

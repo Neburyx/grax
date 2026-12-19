@@ -169,14 +169,17 @@ restore admission, and return **`Busy { reason, oldest_snapshot_age?, current_wr
 hang, never forcibly invalidate a retained Rust handle. This protocol is the design; it is only partly
 implemented. **Manual compaction implements this much today.** It claims the single maintenance
 slot, waits in the gate's FIFO for the write lane until a bound counted from its entry (default
-30 s; a zero bound takes only a free lane with nobody queued), then refuses new reads with `Busy` and
-runs while the lane is held. Reads stay admitted during the wait. It is refused `Busy`, naming the
-ages it saw, when another run holds the slot, the lane is not acquired within the bound, the queue is
-full, or a read is open. Read admission is restored before the lane is released. Writers that
-arrive meanwhile queue in the same FIFO with their own deadlines (`DeadlineExceeded` or `Cancelled`
-when controlled; uncontrolled writers wait; a full `Foreground` queue is still `Busy`, and a run
-that would queue behind a full queue is refused rather than waiting). Scheduler pause, cache builds
-and reset, effect-consumer quiescence and the read drain remain the design.
+30 s; a zero bound takes only a free lane with nobody queued), then refuses new reads with `Busy`,
+waits against the same deadline, never a fresh one, for the reads already open to end, and runs
+while the lane is held. Reads stay admitted during the lane wait, and one admitted then is drained
+like any other. It is refused `Busy`, naming the ages it saw, when another run holds the slot, the
+lane is not acquired within the bound, the queue is full, or a read is still open when the bound
+ends (a zero bound refuses an open read at once; a read that ended only after the bound counts as
+still open, and the refusal then names no read age). Read admission is restored before the lane is
+released. Writers that arrive meanwhile queue in the same FIFO with their own deadlines
+(`DeadlineExceeded` or `Cancelled` when controlled; uncontrolled writers wait; a full `Foreground`
+queue is still `Busy`, and a run that would queue behind a full queue is refused rather than
+waiting). Scheduler pause, cache builds and reset and effect-consumer quiescence remain the design.
 
 - **Backup and copy — not implemented.** There is **no supported way to copy or back up a database**:
   the copy operation refuses a directory database, and copying the files by hand is not supported.
@@ -187,7 +190,9 @@ and reset, effect-consumer quiescence and the read drain remain the design.
   verifies it before open. A momentary "no writer active" check is **insufficient** — hence offline.
   (Online/hot backup + PITR remain deferred.)
 - **Compaction** — RocksDB compacts in the background. Maintenance additionally flushes and compacts
-  every column family on a live database (clones allowed); refused while a read is open.
+  every column family on a live database (clones allowed); a read still open when its bound ends
+  refuses it (`Busy`, `ReadsOpen`), and so does one that ended only after the bound, which leaves
+  the refusal with no read age.
   - **History:** a measurement on redb, which RocksDB replaced, found the file at ~4× logical after
     in-place compaction, against ~1.06× layout framing. It does not describe the current engine, whose
     on-disk footprint is still to be measured.
@@ -239,7 +244,7 @@ compacted away — the registry reports its age).
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |
 | `max_write_batch_size` | `32` | server plain-write coalescing; `1` disables (ADR-087) |
-| `maintenance_drain_timeout` | `30s` | **Partly available**: `MaintenanceLimits::drain_timeout` bounds the wait for the write lane only (see §6); a bound too large to represent is unlimited. The read drain under the same deadline is planned. `Busy` on timeout |
+| `maintenance_drain_timeout` | `30s` | **Partly available**: `MaintenanceLimits::drain_timeout` bounds the wait for the write lane and then the wait for open reads to end, one deadline counted from entry (see §6); zero waits for neither, and a bound too large to represent is unlimited. `Busy` on timeout |
 | `max_index_key_bytes` | `2_048` | encoded `OrderKey`; oversize ⇒ unencodable. A fixed constant today, not configurable |
 | `max_result_nesting_depth` | `64` | `ResultCell` recursion; `ResourceLimit` above. A fixed constant today, not configurable |
 | `max_log_event_bytes` | `16_384` (16 KiB) | logging record ceiling (ADR-054) |

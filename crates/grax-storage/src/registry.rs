@@ -9,7 +9,7 @@
 use crate::StorageError;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const MAINTENANCE_IDLE: u8 = 0;
@@ -41,6 +41,15 @@ pub struct TxnRegistry {
     read_count: AtomicU64,
     /// Maintenance state; read and written only while `open` is locked.
     maintenance: AtomicU8,
+    /// Signalled, with `open` held, when the open-read count reaches zero.
+    drained: Condvar,
+    created: Instant,
+    /// Nanoseconds after `created` at which the open-read count last reached zero; written only
+    /// while `open` is locked and meaningful only while the count is zero.
+    zero_since_nanos: AtomicU64,
+    /// Times a drain wait was about to sleep, counted under `open`.
+    #[cfg(any(test, feature = "fault-injection"))]
+    drain_waits: AtomicU64,
 }
 
 impl TxnRegistry {
@@ -51,6 +60,11 @@ impl TxnRegistry {
             max_open_read_txns,
             read_count: AtomicU64::new(0),
             maintenance: AtomicU8::new(MAINTENANCE_IDLE),
+            drained: Condvar::new(),
+            created: Instant::now(),
+            zero_since_nanos: AtomicU64::new(0),
+            #[cfg(any(test, feature = "fault-injection"))]
+            drain_waits: AtomicU64::new(0),
         }
     }
 
@@ -137,8 +151,10 @@ impl TxnRegistry {
     pub fn unregister(&self, id: u64) {
         let mut map = self.open.lock().unwrap();
         if let Some(entry) = map.remove(&id) {
-            if entry.kind == TxnKind::Read {
-                self.read_count.fetch_sub(1, Ordering::Relaxed);
+            if entry.kind == TxnKind::Read && self.read_count.fetch_sub(1, Ordering::Relaxed) == 1 {
+                let nanos = u64::try_from(self.created.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.zero_since_nanos.store(nanos, Ordering::Relaxed);
+                self.drained.notify_all();
             }
         }
     }
@@ -188,6 +204,14 @@ impl TxnRegistry {
         Ok(MaintenanceHold { registry: self })
     }
 
+    /// Drain waits that went to sleep so far; taking the lock first means a waiter counted here has
+    /// released it by sleeping.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn drain_waits(&self) -> u64 {
+        let _open = self.open.lock().unwrap();
+        self.drain_waits.load(Ordering::Relaxed)
+    }
+
     /// The open reads now, without changing admission.
     pub(crate) fn view(&self) -> ReadView {
         let open = self.open.lock().unwrap();
@@ -219,6 +243,17 @@ pub(crate) struct ReadView {
     pub(crate) oldest_read_age: Option<Duration>,
 }
 
+/// How a wait for the open reads ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Drain {
+    Drained,
+    /// The deadline passed first. The age is that of the oldest read still open, or `None` when the
+    /// last read ended after the deadline.
+    Expired {
+        oldest_read_age: Option<Duration>,
+    },
+}
+
 /// The maintenance claim. Dropping it, on every route, lets a later run claim again.
 pub(crate) struct MaintenanceHold<'a> {
     registry: &'a TxnRegistry,
@@ -233,6 +268,43 @@ impl MaintenanceHold<'_> {
             .maintenance
             .store(MAINTENANCE_READS_CLOSED, Ordering::Relaxed);
         self.registry.view_locked(&open)
+    }
+
+    /// Waits until no read is open, or until `deadline` (never, for `None`). The last read counts as
+    /// ended in time only if it ended at or before the deadline, however late this call observes it.
+    pub(crate) fn wait_reads_drained(&self, deadline: Option<Instant>) -> Drain {
+        let registry = self.registry;
+        let mut open = registry.open.lock().unwrap();
+        loop {
+            if registry.read_count.load(Ordering::Relaxed) == 0 {
+                let ended = registry.created
+                    + Duration::from_nanos(registry.zero_since_nanos.load(Ordering::Relaxed));
+                return match deadline {
+                    Some(deadline) if ended > deadline => Drain::Expired {
+                        oldest_read_age: None,
+                    },
+                    _ => Drain::Drained,
+                };
+            }
+            open = match deadline {
+                None => {
+                    #[cfg(any(test, feature = "fault-injection"))]
+                    registry.drain_waits.fetch_add(1, Ordering::Relaxed);
+                    registry.drained.wait(open).unwrap()
+                }
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Drain::Expired {
+                            oldest_read_age: registry.view_locked(&open).oldest_read_age,
+                        };
+                    }
+                    #[cfg(any(test, feature = "fault-injection"))]
+                    registry.drain_waits.fetch_add(1, Ordering::Relaxed);
+                    registry.drained.wait_timeout(open, left).unwrap().0
+                }
+            };
+        }
     }
 
     /// Admits reads again while the claim stays held.
@@ -343,5 +415,88 @@ mod phase5_tests {
         assert!(seen.oldest_read_age.is_some());
         drop(hold);
         assert!(reg.begin_maintenance().is_ok());
+    }
+
+    const WITHIN: Duration = Duration::from_secs(10);
+
+    /// A claim whose reads are closed with one reserved read open.
+    fn closed_with_one_read(reg: &TxnRegistry) -> (MaintenanceHold<'_>, u64) {
+        let hold = reg.begin_maintenance().unwrap();
+        let read = reg.reserve_read().unwrap();
+        assert_eq!(hold.close_reads().open_reads, 1);
+        (hold, read)
+    }
+
+    #[test]
+    fn a_read_that_ended_before_the_deadline_drains_though_observed_after_it() {
+        let reg = TxnRegistry::new(8);
+        let (hold, read) = closed_with_one_read(&reg);
+        reg.unregister(read);
+        // Taken after the read ended, so the read ended at or before it; then the clock is spun
+        // past it, so the deadline has passed when the wait looks.
+        let deadline = Instant::now();
+        while Instant::now() <= deadline {
+            std::hint::spin_loop();
+        }
+        assert_eq!(hold.wait_reads_drained(Some(deadline)), Drain::Drained);
+        assert_eq!(hold.wait_reads_drained(None), Drain::Drained);
+    }
+
+    #[test]
+    fn a_read_that_ends_after_the_deadline_is_expired_without_an_age() {
+        let reg = TxnRegistry::new(8);
+        let (hold, read) = closed_with_one_read(&reg);
+        let deadline = Instant::now();
+        while Instant::now() <= deadline {
+            std::hint::spin_loop();
+        }
+        reg.unregister(read);
+        assert_eq!(
+            hold.wait_reads_drained(Some(deadline)),
+            Drain::Expired {
+                oldest_read_age: None
+            }
+        );
+    }
+
+    #[test]
+    fn an_open_read_at_the_deadline_is_expired_with_its_age() {
+        let reg = TxnRegistry::new(8);
+        let (hold, _read) = closed_with_one_read(&reg);
+        let drain = hold.wait_reads_drained(Some(Instant::now()));
+        assert!(matches!(
+            drain,
+            Drain::Expired {
+                oldest_read_age: Some(_)
+            }
+        ));
+        assert_eq!(reg.open_read_count(), 1);
+    }
+
+    #[test]
+    fn the_last_read_ending_wakes_a_parked_waiter_with_or_without_a_deadline() {
+        for deadline in [Some(Instant::now() + 6 * WITHIN), None] {
+            let reg = TxnRegistry::new(8);
+            let (hold, read) = closed_with_one_read(&reg);
+            let (done, done_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| done.send(hold.wait_reads_drained(deadline)));
+                // The count is read under the registry lock, so a waiter it counts is asleep.
+                let watchdog = Instant::now() + WITHIN;
+                while reg.drain_waits() == 0 && Instant::now() < watchdog {
+                    std::thread::yield_now();
+                }
+                let parked = reg.drain_waits() > 0;
+                // The read ends, and a waiter that missed it is woken under the lock, before any
+                // assertion can unwind into the scope's join.
+                reg.unregister(read);
+                let drain = done_rx.recv_timeout(WITHIN);
+                let open = reg.open.lock().unwrap();
+                reg.drained.notify_all();
+                drop(open);
+                assert!(parked, "the waiter never slept");
+                assert_eq!(drain, Ok(Drain::Drained));
+            });
+        }
     }
 }

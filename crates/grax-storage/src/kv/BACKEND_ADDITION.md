@@ -177,9 +177,10 @@ the commit's writes are pending and before the engine commit. The no-space budge
 write batch, and the durability-stage panic fires before the engine commit. It cannot model a failure
 after the engine applied a commit, or a partial sync.
 
-The maintenance hold is consulted at two points of a run, not at a commit: inside the owner's
-maintenance (the lane held, new reads refused) and just after the lane is released, before the
-maintenance claim ends. Each arm is consumed by one run, and its controller releases it when
+The maintenance hold is consulted at four points of a run, not at a commit: once the lane is held
+and before reads are closed, once reads are closed and before the open reads are judged, inside the
+owner's maintenance (the lane held, new reads refused) and just after the lane is released, before
+the maintenance claim ends. Each arm is consumed by one run, and its controller releases it when
 dropped.
 
 The one-shot commit failure holds one slot with two forms: a payload returned verbatim, or a neutral status

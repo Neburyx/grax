@@ -8,10 +8,10 @@ use crate::StorageError;
 /// What a maintenance run may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaintenanceLimits {
-    /// How long the run may wait, counted from its entry, for the write lane. Zero means do not
-    /// wait: the lane must be free, with nobody queued, at that moment. A bound too large to add
-    /// to the entry instant is no bound: the wait is then unlimited. It bounds admission to the
-    /// lane only; an open read is refused at once.
+    /// How long the run may wait, counted from its entry, for the write lane and then for the
+    /// reads already open to end; both waits end at the one deadline. Zero means do not wait: the
+    /// lane must be free, with nobody queued, and no read open, at that moment. A bound too large
+    /// to add to the entry instant is no bound: the waits are then unlimited.
     pub drain_timeout: Duration,
 }
 
@@ -32,6 +32,8 @@ pub enum MaintenanceCause {
     WriterOutlivedBound,
     #[error("the write queue is full")]
     WriteQueueFull,
+    /// A read was still open when the bound ended, or at once under a zero bound. A read that
+    /// ended after the bound but before the run looked is refused too, with no read age.
     #[error("reads are open")]
     ReadsOpen,
 }

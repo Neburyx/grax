@@ -197,12 +197,12 @@ fn a_full_write_queue_refuses_the_run_at_once_and_spares_the_queued_writer() {
 }
 
 #[test]
-fn an_open_read_refuses_the_run_at_once_with_its_age_and_leaves_the_lane_free() {
+fn an_open_read_refuses_a_zero_bound_run_at_once_with_its_age_and_leaves_the_lane_free() {
     let mut owned = create("admission-read", WriteLimits::default());
     let db = owned.handle_mut();
     let snapshot = db.snapshot_read().unwrap();
     let started = Instant::now();
-    let busy = refusal(db.maintain_with(MaintenanceLimits::default()));
+    let busy = refusal(db.maintain_with(within(Duration::ZERO)));
     assert!(started.elapsed() < PROMPT);
     assert_eq!(busy.cause, MaintenanceCause::ReadsOpen);
     assert_eq!(busy.writer_age, Observed::Absent);

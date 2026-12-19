@@ -139,8 +139,12 @@ fn repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measure
     owned.close().unwrap();
 }
 
-fn busy_reason(result: Result<MaintenanceOutcome, StorageError>) -> String {
-    match result {
+/// The refusal of a run that gives open reads 100 ms to end.
+fn refused_after_100ms(db: &Database) -> String {
+    let limits = MaintenanceLimits {
+        drain_timeout: Duration::from_millis(100),
+    };
+    match db.maintain_with(limits).map_err(StorageError::from) {
         Err(StorageError::Busy { reason }) => reason,
         other => panic!("expected a Busy refusal, got {other:?}"),
     }
@@ -181,7 +185,7 @@ fn maintenance_runs_on_a_shared_handle_and_refuses_what_it_cannot_drain() {
     scheduler.close();
 
     let snapshot = db.snapshot_read().unwrap();
-    let reason = busy_reason(db.maintain());
+    let reason = refused_after_100ms(db);
     assert!(reason.contains("reads are open"));
     assert!(age_after(&reason, "oldest read age: ").ends_with('s'));
     drop(snapshot);
@@ -191,7 +195,7 @@ fn maintenance_runs_on_a_shared_handle_and_refuses_what_it_cannot_drain() {
     let mut cursor = snapshot.all_nodes_cursor(None).unwrap();
     assert_eq!(cursor.next().unwrap().unwrap(), node.get());
     drop(snapshot);
-    let reason = busy_reason(db.maintain());
+    let reason = refused_after_100ms(db);
     assert!(reason.contains("reads are open"));
     assert!(age_after(&reason, "oldest read age: ").ends_with('s'));
     drop(cursor);

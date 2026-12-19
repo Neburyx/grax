@@ -6,8 +6,8 @@
 //! unfinished store in the first case, a complete one in the second. At the commit boundary, after
 //! every write of the commit is pending and before the engine commit, a refusal applies nothing and
 //! a panic unwinds through Grax's own frames only. A failure after the engine applied a commit, or a partial sync,
-//! is not modeled. A maintenance run parks at an armed hold inside its run and just after its write
-//! lane is released. Every item is test or fault-injection surface.
+//! is not modeled. A maintenance run parks at an armed hold once its lane is held, once reads are
+//! closed, inside its run and just after its write lane is released. Every item is test or fault-injection surface.
 
 #[cfg(any(test, feature = "fault-injection"))]
 use rocksdb::ErrorKind;

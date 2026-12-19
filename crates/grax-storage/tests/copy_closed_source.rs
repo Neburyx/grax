@@ -14,8 +14,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use contender::{run_open_contender, Outcome};
-use grax_storage::{copy_database, Database, StorageError};
+use contender::{run_contender, run_open_contender, Outcome};
+use grax_storage::{
+    copy_database, copy_database_probed, database_physical_bytes, CopyProbe, Database, StorageError,
+};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use holder::Holder;
 use tree_snapshot::{assert_same, await_quiet, observe, snapshot, Observation, Sandbox, Snapshot};
@@ -67,6 +69,10 @@ fn inventory(store: &Path) -> Vec<std::ffi::OsString> {
 /// A store's tree without its information logs, which a failed open by another process may rotate.
 fn data_files(store: &Path) -> Snapshot {
     let mut tree = snapshot(store);
+    // Rotated logs change the directory's own length; its identity and mode are kept.
+    if let Some(root) = tree.get_mut(Path::new(".")) {
+        root.length = 0;
+    }
     tree.retain(|name, _| {
         let file = name
             .file_name()
@@ -255,4 +261,90 @@ fn a_source_lock_linked_to_an_incumbent_store_is_refused_and_the_incumbent_stays
     );
     sandbox.finish().unwrap();
     incumbent_authority.checked_cleanup().unwrap();
+}
+
+fn probe<'a>(hook: impl FnMut(&Path) -> Result<(), StorageError> + 'a) -> CopyProbe<'a> {
+    CopyProbe {
+        after_source_locked: Some(Box::new(hook)),
+    }
+}
+
+/// While the copy holds its source, no other process can open or destroy it, and
+/// measuring it from this process does not release the hold; when the call returns another process
+/// is admitted. Failed attempts by the children may rotate `LOG`, so only data files are compared.
+#[test]
+fn a_copy_holds_its_source_against_other_processes_and_releases_it_on_return() {
+    // Children run here, so cleanup goes through the authority that honours their leases and
+    // the store is destroyed only after the copy has released it.
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("copy-hold").unwrap());
+    drop(OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap());
+    let path = authority.path().unwrap();
+    // The destination is reserved on its own and removed by unlinking, whatever happens to the
+    // source's authority.
+    let destination_authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("copy-hold-destination").unwrap(),
+    );
+    let mut destination_sandbox = Sandbox::new(destination_authority.clone());
+    let destination = destination_authority.path().unwrap();
+    let before = data_files(&path);
+    let (source_names, destination_names) = (inventory(&path), inventory(&destination));
+
+    let held = |source: &Path| {
+        assert_eq!(
+            run_open_contender(&authority, CONTENDER_ENTRY),
+            Outcome::Busy
+        );
+        assert_eq!(
+            run_contender(&authority, CONTENDER_ENTRY, true),
+            Outcome::Busy
+        );
+        database_physical_bytes(source).unwrap();
+        assert_eq!(database_physical_bytes(source.join("LOCK")).unwrap(), 0);
+        assert_eq!(
+            run_open_contender(&authority, CONTENDER_ENTRY),
+            Outcome::Busy
+        );
+        Ok(())
+    };
+    let error = copy_database_probed(&path, &destination, probe(held)).unwrap_err();
+    assert!(
+        matches!(&error, StorageError::Io(text) if text.contains(ADMITTED)),
+        "{error:?}"
+    );
+    assert!(!destination.exists());
+    assert_eq!(
+        (inventory(&path), inventory(&destination)),
+        (source_names, destination_names)
+    );
+    assert_same(&before, &data_files(&path), "source data");
+    assert_eq!(
+        run_open_contender(&authority, CONTENDER_ENTRY),
+        Outcome::Opened
+    );
+    authority.checked_cleanup().unwrap();
+    destination_sandbox.finish().unwrap();
+}
+
+/// A lock replaced while the hold is in force is caught where revalidation next runs, with the
+/// changed-lock diagnostic and not the unsupported one. Cleanup unlinks; nothing is destroyed.
+#[test]
+fn a_lock_replaced_while_the_copy_holds_it_is_refused_as_a_changed_lock() {
+    let (authority, mut sandbox) = closed_store("copy-lock-replaced");
+    let path = authority.path().unwrap();
+    let destination = path.with_extension("copy");
+    sandbox.record(&destination);
+
+    let replace = |source: &Path| {
+        std::fs::rename(source.join("LOCK"), source.join("LOCK.replaced")).unwrap();
+        plain_lock(&source.join("LOCK"));
+        Ok(())
+    };
+    let error = copy_database_probed(&path, &destination, probe(replace)).unwrap_err();
+    assert!(
+        matches!(&error, StorageError::Io(text) if text.contains("copy source LOCK changed while it was held")),
+        "{error:?}"
+    );
+    assert!(!destination.exists());
+    sandbox.finish().unwrap();
 }

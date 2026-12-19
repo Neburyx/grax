@@ -360,6 +360,44 @@ pub fn copy_database(
         &mut SelectedDatabaseLifecycle::copy_closed,
         &mut SelectedDatabaseLifecycle::create_copy_attempt,
         &mut DatabaseCopyAttempt::cleanup,
+        &mut |_| Ok(()),
+    )
+}
+
+/// A test closure run with the source path while the copy holds the source.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub type SourceLockedHook<'a> = Box<dyn FnMut(&Path) -> Result<(), StorageError> + 'a>;
+
+/// What a test runs inside one copy call.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+#[derive(Default)]
+pub struct CopyProbe<'a> {
+    /// Runs with the source path once the source is locked as a closed store, while the lock is
+    /// held; an error ends the copy.
+    pub after_source_locked: Option<SourceLockedHook<'a>>,
+}
+
+/// [`copy_database`] with a probe, for tests that need to act while the source is held.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub fn copy_database_probed(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    mut probe: CopyProbe<'_>,
+) -> Result<(), StorageError> {
+    copy_database_with(
+        directory_copy_supported(),
+        source.as_ref(),
+        destination.as_ref(),
+        &mut SelectedDatabaseLifecycle::copy_closed,
+        &mut SelectedDatabaseLifecycle::create_copy_attempt,
+        &mut DatabaseCopyAttempt::cleanup,
+        &mut |path| match probe.after_source_locked.as_mut() {
+            Some(hook) => hook(path),
+            None => Ok(()),
+        },
     )
 }
 
@@ -370,6 +408,7 @@ fn copy_database_with(
     copy_payload: &mut impl FnMut(&DatabaseTarget, &mut DatabaseCopyAttempt) -> Result<(), StorageError>,
     create_attempt: &mut impl FnMut(&DatabaseTarget) -> Result<DatabaseCopyAttempt, StorageError>,
     cleanup: &mut impl FnMut(&mut DatabaseCopyAttempt) -> Result<(), StorageError>,
+    after_source_locked: &mut impl FnMut(&Path) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     if !supported {
         return Err(StorageError::Io(
@@ -408,7 +447,10 @@ fn copy_database_with(
             locked_destination.path().display()
         )));
     }
-    let _closed_source = SelectedDatabaseLifecycle::admit_closed_source(&locked_source)?;
+    let closed_source = SelectedDatabaseLifecycle::admit_closed_source(&locked_source)?;
+    after_source_locked(locked_source.path())?;
+    // Nothing run while the lock was held may have replaced the named directory or lock.
+    closed_source.revalidate()?;
     SelectedDatabaseLifecycle::validate_copy_source(&locked_source)?;
 
     let mut attempt = create_attempt(&locked_destination)?;
@@ -1449,6 +1491,10 @@ impl ClosedSourceGuard {
             "safe anchored directory copy is unavailable on this platform".to_owned(),
         ))
     }
+
+    pub(crate) fn revalidate(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
 }
 
 /// A closed store's lock file is a regular file with one link and no bytes.
@@ -2469,6 +2515,7 @@ mod tests {
             &mut refuse,
             &mut allocate,
             &mut clean,
+            &mut |_| Ok(()),
         )
         .unwrap_err();
         assert!(
@@ -3893,6 +3940,7 @@ mod tests {
             &mut partial,
             &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
             &mut DatabaseCopyAttempt::cleanup,
+            &mut |_| Ok(()),
         );
         assert!(matches!(result, Err(StorageError::Io(message)) if message.contains("mid-copy")));
         assert!(!staging.expect("the payload ran").exists());
@@ -3923,6 +3971,7 @@ mod tests {
             &mut partial,
             &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
             &mut cleanup,
+            &mut |_| Ok(()),
         );
         assert!(matches!(
             result,
@@ -3961,6 +4010,7 @@ mod tests {
             &mut payload,
             &mut fail_staging,
             &mut |_staging| Ok(()),
+            &mut |_| Ok(()),
         );
         assert!(matches!(
             result,
@@ -3989,6 +4039,7 @@ mod tests {
             &mut payload,
             &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
             &mut DatabaseCopyAttempt::cleanup,
+            &mut |_| Ok(()),
         );
         assert!(matches!(result, Err(StorageError::Io(_))));
         assert_eq!(

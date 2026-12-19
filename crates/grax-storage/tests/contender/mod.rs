@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use grax_storage::{Database, StorageError};
+use grax_storage::{destroy_database, Database, StorageError};
 use grax_testkit::{
     RunningTemporaryProcess, TemporaryCleanupAuthority, TemporaryProcessWaitTimeoutError,
 };
@@ -24,21 +24,25 @@ pub enum Outcome {
     Other(String),
 }
 
-/// The child: opens `GRAX_CONTENDER_DB` and exits with the code for what happened. An unexpected
+/// The child: opens `GRAX_CONTENDER_DB`, or destroys it when `GRAX_CONTENDER_DESTROY` is set, and
+/// exits with the code for what happened (`Opened` means the action succeeded). An unexpected
 /// error is printed to the inherited standard error, so no file is left behind. Without the
 /// variable it does nothing, so a bare run of the entry point is a trivial pass.
 pub fn child_body() {
     let Ok(path) = std::env::var("GRAX_CONTENDER_DB") else {
         return;
     };
-    let code = match Database::open(PathBuf::from(path)) {
-        Ok(database) => {
-            drop(database);
-            OPENED
-        }
+    let path = PathBuf::from(path);
+    let result = if std::env::var_os("GRAX_CONTENDER_DESTROY").is_some() {
+        destroy_database(&path)
+    } else {
+        Database::open(&path).map(drop)
+    };
+    let code = match result {
+        Ok(()) => OPENED,
         Err(StorageError::DatabaseBusy { .. }) => BUSY,
         Err(error) => {
-            eprintln!("contender: unexpected open error: {error:?}");
+            eprintln!("contender: unexpected error: {error:?}");
             FAILED
         }
     };
@@ -49,13 +53,24 @@ pub fn child_body() {
 /// reserves, and reports what its open did. A child that does not finish in time is killed and
 /// reaped before the test fails.
 pub fn run_open_contender(authority: &TemporaryCleanupAuthority, entry: &str) -> Outcome {
+    run_contender(authority, entry, false)
+}
+
+/// As [`run_open_contender`], and with `destroy` the child tries to destroy the store instead.
+pub fn run_contender(authority: &TemporaryCleanupAuthority, entry: &str, destroy: bool) -> Outcome {
     let exe = std::env::current_exe().expect("current_exe");
     let running = RunningTemporaryProcess::spawn(authority, |path| {
-        Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .args(["--exact", entry, "--nocapture", "--test-threads=1"])
             .env("GRAX_CONTENDER_DB", path)
-            .stdout(Stdio::null())
-            .spawn()
+            .stdout(Stdio::null());
+        if destroy {
+            command.env("GRAX_CONTENDER_DESTROY", "1");
+        } else {
+            command.env_remove("GRAX_CONTENDER_DESTROY");
+        }
+        command.spawn()
     })
     .expect("spawn contender");
     match running.wait_timeout(BOUND) {

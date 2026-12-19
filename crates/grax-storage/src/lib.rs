@@ -37,6 +37,9 @@ pub use kv::lifecycle::{
     selected_database_accepts_existing_target_kind, DatabaseTargetKind, MaintenanceOutcome,
     MeasurementAvailability,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use kv::lifecycle::{copy_database_probed, CopyProbe};
 pub use lock::PathLock;
 pub use prop_index::{
     CatalogRow, Generation, IndexDefinitionRow, IndexId, IndexJobId, IndexJobProjection,

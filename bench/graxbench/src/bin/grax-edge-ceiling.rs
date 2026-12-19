@@ -36,7 +36,7 @@
 #![forbid(unsafe_code)]
 
 use grax::{NodeId, PropMap};
-use grax_storage::{destroy_database, StorageError};
+use grax_storage::destroy_database;
 use graxbench::{
     create_db, hash2, intern, load_limits, load_nodes_batch, splitmix64, Budget, Spec,
 };
@@ -104,55 +104,66 @@ const ARMS: &[Arm] = &[
     },
 ];
 
-/// The on-disk side of one arm's work target: the path it owns and whether its destruction is
-/// still outstanding. Dropping a target that is still live destroys it best-effort, so an arm that
-/// panics after preparation does not leave its database behind.
-struct WorkTarget {
-    path: PathBuf,
+/// One arm's private work area: a directory reserved under `parent` by exclusive creation, so
+/// nothing that already exists is reused, adopted or removed. The database lives at `<area>/db`.
+/// Dropping a live area removes the whole of it, which covers a panic during construction (when a
+/// partial database that `destroy_database` would refuse is all there is) and any later panic.
+struct WorkArea {
+    area: PathBuf,
     live: bool,
 }
 
-impl WorkTarget {
-    /// Clear whatever an interrupted earlier run left at `path` (a missing target is a no-op), then
-    /// own the path.
-    fn prepare(path: PathBuf) -> WorkTarget {
-        destroy_database(&path).expect("clear the arm's work target before creating it");
-        WorkTarget { path, live: true }
+impl WorkArea {
+    fn reserve(parent: &Path, name: &str) -> WorkArea {
+        for attempt in 0..16 {
+            let area = parent.join(format!(
+                "grax-edge-ceiling-{}-{name}-{attempt}",
+                std::process::id()
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(false);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&area) {
+                Ok(()) => return WorkArea { area, live: true },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("reserve the arm's work area: {error}"),
+            }
+        }
+        panic!("no free work area name under {}", parent.display());
     }
 
-    /// Destroy the target through the selected storage lifecycle. Runs at most once: from
-    /// `OwnedWorkTarget::close` (checked) or from `Drop` (best-effort).
-    fn destroy(&mut self) -> Result<(), StorageError> {
-        self.live = false;
-        destroy_database(&self.path)
+    fn database(&self) -> PathBuf {
+        self.area.join("db")
     }
 }
 
-impl Drop for WorkTarget {
+impl Drop for WorkArea {
     fn drop(&mut self) {
         if self.live {
-            let _ = self.destroy();
+            let _ = std::fs::remove_dir_all(&self.area);
         }
     }
 }
 
-/// One arm's database handle bound to the work target it lives in. `handle` is declared before
-/// `target`, so on panic or early return ordinary field-order drop releases the handle before the
-/// target's best-effort destruction; `close` does the same explicitly and checks the result.
+/// One arm's database handle bound to the work area it lives in. `handle` is declared before
+/// `area`, so on panic or early return ordinary field-order drop releases the handle before the
+/// area is removed; `close` does the same explicitly, destroys the database through the storage
+/// lifecycle (checked) and removes the then-empty area.
 struct OwnedWorkTarget<H> {
     handle: Option<H>,
-    target: WorkTarget,
+    area: WorkArea,
 }
 
 impl<H> OwnedWorkTarget<H> {
-    /// Prepare `path`, then construct the handle there. A panicking `constructor` leaves the
-    /// prepared target owned by this frame, so unwinding destroys it.
-    fn create(path: PathBuf, constructor: impl FnOnce(&Path) -> H) -> Self {
-        let target = WorkTarget::prepare(path);
-        let handle = constructor(&target.path);
+    /// Reserve an area under `parent`, then construct the handle in it. A panicking `constructor`
+    /// leaves the reserved area owned by this frame, so unwinding removes it.
+    fn create(parent: &Path, name: &str, constructor: impl FnOnce(&Path) -> H) -> Self {
+        let area = WorkArea::reserve(parent, name);
+        let handle = constructor(&area.database());
         OwnedWorkTarget {
             handle: Some(handle),
-            target,
+            area,
         }
     }
 
@@ -162,12 +173,13 @@ impl<H> OwnedWorkTarget<H> {
             .expect("the handle is present until close")
     }
 
-    /// Release the handle, then destroy the target, panicking if destruction fails.
+    /// Release the handle, destroy the database, then remove the empty area, panicking on failure.
+    /// The area stays live until its removal has succeeded, so a failure here is cleaned on unwind.
     fn close(mut self) {
         drop(self.handle.take());
-        self.target
-            .destroy()
-            .expect("destroy the arm's work target");
+        destroy_database(self.area.database()).expect("destroy the arm's work target");
+        std::fs::remove_dir(&self.area.area).expect("remove the arm's work area");
+        self.area.live = false;
     }
 }
 
@@ -198,6 +210,11 @@ fn main() {
         cache_mib,
     };
     let spec = Spec::new(nodes, 1);
+    // Canonicalize the OS temp-dir root before deriving any database path from it: on macOS,
+    // `std::env::temp_dir()` resolves under `/var`, itself a symlink to `/private/var`, which
+    // `destroy_database`'s own symlink-safety check rejects.
+    let parent = std::fs::canonicalize(std::env::temp_dir())
+        .expect("canonicalize the OS temp directory root");
 
     let mut arms = serde_json::Map::new();
     let mut rates: Vec<(&str, f64)> = Vec::new();
@@ -206,7 +223,8 @@ fn main() {
             continue;
         }
         eprintln!("=== arm {} ===", arm.name);
-        let (edge_secs, node_secs) = run_edge_phase(&budget, &spec, node_batch, edge_batch, arm);
+        let (edge_secs, node_secs) =
+            run_edge_phase(&parent, &budget, &spec, node_batch, edge_batch, arm);
         let rate = nodes as f64 / edge_secs;
         eprintln!(
             "{}: {:.1}s edges, {:.0} edges/s (OUT {}, IN {})",
@@ -268,24 +286,14 @@ fn permutation(n: u64, seed: u64) -> Vec<u64> {
 /// the edge-creation phase for `arm`. Every arm creates exactly `spec.nodes` edges — one per source
 /// node — so the arms differ *only* in key locality, never in work volume.
 fn run_edge_phase(
+    parent: &Path,
     budget: &Budget,
     spec: &Spec,
     node_batch: u64,
     edge_batch: u64,
     arm: &Arm,
 ) -> (f64, f64) {
-    // Canonicalize the OS temp-dir root before deriving the database path from it: on macOS,
-    // `std::env::temp_dir()` resolves under `/var`, itself a symlink to `/private/var`, which
-    // `destroy_database`'s own symlink-safety check rejects. Resolving once here keeps the
-    // derived path already-canonical; canonicalization runs outside the measured phase below.
-    let temp_root = std::fs::canonicalize(std::env::temp_dir())
-        .expect("canonicalize the OS temp directory root");
-    let path = temp_root.join(format!(
-        "grax-edge-ceiling-{}-{}.db",
-        std::process::id(),
-        arm.name
-    ));
-    let owned = OwnedWorkTarget::create(path, |path| {
+    let owned = OwnedWorkTarget::create(parent, arm.name, |path| {
         create_db(
             &path.to_string_lossy(),
             *budget,
@@ -357,13 +365,36 @@ mod tests {
         cache_mib: 64,
     };
 
-    fn scratch_path(name: &str) -> PathBuf {
-        std::fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!(
-                "grax-edge-ceiling-test-{}-{name}.db",
-                std::process::id()
-            ))
+    /// A unique, empty parent for one test, removed with whatever is left in it.
+    struct Parent(PathBuf);
+
+    impl Parent {
+        fn new(name: &str) -> Parent {
+            let path = std::fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!(
+                    "grax-edge-ceiling-test-{}-{name}",
+                    std::process::id()
+                ));
+            std::fs::create_dir(&path).unwrap();
+            Parent(path)
+        }
+
+        /// Every name in the parent, sorted.
+        fn inventory(&self) -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Parent {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn small_db(path: &Path) -> grax::Database {
@@ -421,63 +452,99 @@ mod tests {
     }
 
     #[test]
-    fn every_arm_commits_one_edge_per_node_and_removes_its_target() {
+    fn every_arm_commits_one_edge_per_node_and_removes_its_work_area() {
         let spec = Spec::new(64, 1);
-        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let parent = Parent::new("arms");
         for arm in ARMS {
-            let (edge_secs, node_secs) = run_edge_phase(&TEST_BUDGET, &spec, 16, 8, arm);
+            let (edge_secs, node_secs) = run_edge_phase(&parent.0, &TEST_BUDGET, &spec, 16, 8, arm);
             assert!(edge_secs > 0.0 && node_secs > 0.0, "{}", arm.name);
-            let path = root.join(format!(
-                "grax-edge-ceiling-{}-{}.db",
-                std::process::id(),
+            assert!(
+                parent.inventory().is_empty(),
+                "{} left its work area",
                 arm.name
-            ));
-            assert!(!path.exists(), "{} left its work target", arm.name);
+            );
         }
     }
 
+    /// Runs a scenario that must panic with a message starting `expected`, so a failed
+    /// reservation, construction or fixture write cannot pass for the intended panic.
+    fn expect_panic<T>(expected: &str, scenario: impl FnOnce() -> T) {
+        let payload = catch_unwind(AssertUnwindSafe(scenario))
+            .err()
+            .expect("the scenario must panic");
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .expect("a string panic payload");
+        assert!(message.starts_with(expected), "{message}");
+    }
+
     #[test]
-    fn work_target_is_destroyed_on_close_and_on_panic() {
-        let closed = scratch_path("close");
-        let owned = OwnedWorkTarget::create(closed.clone(), small_db);
-        assert!(closed.exists());
-        owned.close();
-        assert!(!closed.exists());
-
-        let panicked = scratch_path("panic");
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let _owned = OwnedWorkTarget::create(panicked.clone(), small_db);
-            assert!(panicked.exists());
-            panic!("arm panicked after construction");
-        }));
-        assert!(result.is_err());
-        assert!(!panicked.exists());
-
-        {
-            let complete = scratch_path("constructor-complete");
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                OwnedWorkTarget::<()>::create(complete.clone(), |path| {
-                    let _database = small_db(path);
-                    panic!("constructor panicked");
-                })
-            }));
-            assert!(result.is_err());
-            assert!(!complete.exists());
-
-            // Destroy refuses a directory that is not a complete store, and `Drop` has nowhere to
-            // report that, so a partial target stays behind.
-            let partial = scratch_path("constructor-partial");
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                OwnedWorkTarget::<()>::create(partial.clone(), |path| {
-                    std::fs::create_dir(path).unwrap();
-                    std::fs::write(path.join("partial"), b"partial").unwrap();
-                    panic!("constructor panicked");
-                })
-            }));
-            assert!(result.is_err());
-            assert!(destroy_database(&partial).is_err());
-            assert_eq!(std::fs::read(partial.join("partial")).unwrap(), b"partial");
-            std::fs::remove_dir_all(&partial).unwrap();
+    fn work_area_is_removed_on_close_on_panic_and_on_a_partial_constructor() {
+        let parent = Parent::new("outcomes");
+        // Paths an earlier scheme or run may have left: never reused, adopted or removed.
+        let pid = std::process::id();
+        let old_scheme = parent.0.join(format!("grax-edge-ceiling-{pid}-close.db"));
+        let taken = parent.0.join(format!("grax-edge-ceiling-{pid}-close-0"));
+        for (path, sentinel) in [(&old_scheme, "old scheme"), (&taken, "collision")] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("sentinel"), sentinel).unwrap();
         }
+        let baseline = parent.inventory();
+        let untouched = || {
+            assert_eq!(parent.inventory(), baseline);
+            assert_eq!(
+                std::fs::read(old_scheme.join("sentinel")).unwrap(),
+                b"old scheme"
+            );
+            assert_eq!(std::fs::read(taken.join("sentinel")).unwrap(), b"collision");
+        };
+
+        let owned = OwnedWorkTarget::create(&parent.0, "close", small_db);
+        let area = owned.area.area.clone();
+        assert_ne!(area, taken);
+        assert_eq!(parent.inventory().len(), baseline.len() + 1);
+        assert!(area.join("db").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&area).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        owned.close();
+        untouched();
+
+        expect_panic("arm panicked after construction", || {
+            let _owned = OwnedWorkTarget::create(&parent.0, "panic", small_db);
+            panic!("arm panicked after construction");
+        });
+        untouched();
+
+        expect_panic("constructor panicked after a complete database", || {
+            OwnedWorkTarget::<()>::create(&parent.0, "complete", |path| {
+                let _database = small_db(path);
+                panic!("constructor panicked after a complete database");
+            })
+        });
+        untouched();
+
+        // Destroy refuses a directory that is not a complete store; the area guard does not need it.
+        expect_panic("constructor panicked after a partial database", || {
+            OwnedWorkTarget::<()>::create(&parent.0, "partial", |path| {
+                std::fs::create_dir(path).unwrap();
+                std::fs::write(path.join("partial"), b"partial").unwrap();
+                panic!("constructor panicked after a partial database");
+            })
+        });
+        untouched();
+
+        // A failed checked removal keeps the area live, so unwinding still removes it.
+        let owned = OwnedWorkTarget::create(&parent.0, "stuck", small_db);
+        std::fs::write(owned.area.area.join("extra"), b"extra").unwrap();
+        expect_panic("remove the arm's work area", move || owned.close());
+        untouched();
     }
 }

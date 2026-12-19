@@ -109,7 +109,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
     /// is weaker than a proof that nothing was left to compact: the engine can decline or abort a
     /// manual compaction without recording an error, and the pinned binding does not expose the
     /// status of a compaction call.
-    fn maintain(&mut self) -> Result<MaintenanceOutcome, StorageError> {
+    fn maintain(&self) -> Result<MaintenanceOutcome, StorageError> {
         if self.leases.live() > 0 {
             return Err(StorageError::Busy {
                 reason: "maintenance requires that no snapshot lease is alive".to_owned(),
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn maintain_reaches_a_fixed_point_and_keeps_every_row() {
         let dir = ScratchDir::new();
-        let mut owner = fresh_owner(&dir);
+        let owner = fresh_owner(&dir);
         write_all_samples(&owner);
         let before = all_rows(&owner);
 
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(all_rows(&owner), before);
 
         drop(owner);
-        let mut reopened =
+        let reopened =
             RocksDatabaseOwner::open(&super::super::fixtures::resolve(&dir.store()), 0).unwrap();
         assert_eq!(
             reopened.maintain().unwrap(),
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn maintain_returns_the_error_of_a_compaction_that_fails() {
         let dir = ScratchDir::new();
-        let mut owner = fresh_owner(&dir);
+        let owner = fresh_owner(&dir);
         two_overlapping_table_files(&owner);
         let files_before = owner.table_files().unwrap();
         block_the_next_table_files(&dir.store());
@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn maintain_compacts_overlapping_table_files_when_nothing_blocks_it() {
         let dir = ScratchDir::new();
-        let mut owner = fresh_owner(&dir);
+        let owner = fresh_owner(&dir);
         two_overlapping_table_files(&owner);
         let files_before = owner.table_files().unwrap();
 
@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn maintain_is_refused_while_a_snapshot_lease_is_alive() {
         let dir = ScratchDir::new();
-        let mut owner = fresh_owner(&dir);
+        let owner = fresh_owner(&dir);
         let snapshot = owner.begin_read().unwrap();
         assert!(matches!(owner.maintain(), Err(StorageError::Busy { .. })));
         drop(snapshot);
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn backend_measurements_are_the_engines_own_figures() {
         let dir = ScratchDir::new();
-        let mut owner = fresh_owner(&dir);
+        let owner = fresh_owner(&dir);
         write_all_samples(&owner);
         owner.maintain().unwrap();
         let snapshot = owner.begin_read().unwrap();

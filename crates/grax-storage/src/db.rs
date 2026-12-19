@@ -30,6 +30,8 @@ use crate::kv::traversal::{
     TraversalBound, TraversalBounds, TraversalEntry,
 };
 use crate::kv::write::{SelectedWriteSession, WriteSession};
+mod maintenance;
+
 use crate::lock::{DatabaseAdmission, PathLock};
 use crate::order_key;
 use crate::prop_index::{
@@ -625,7 +627,22 @@ impl Database {
     #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn store_rows_for_test(&self) -> Result<StoreRows, StorageError> {
-        self.core.owner.store_rows_for_test()
+        self.with_read_slot(|| self.core.owner.store_rows_for_test())
+    }
+
+    /// Holds a registry read slot for exactly `read`, so a bypassing read is counted and refused.
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn with_read_slot<T>(
+        &self,
+        read: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let reg_id = self.core.txn_registry.reserve_read()?;
+        let _slot = ReadSlotGuard {
+            registry: &self.core.txn_registry,
+            reg_id,
+            committed: false,
+        };
+        read()
     }
 
     /// **Test seam** (schema-rejection proofs): every row of every family of a closed store, read
@@ -689,25 +706,23 @@ impl Database {
     #[doc(hidden)]
     pub fn compact_for_test(&mut self) -> Result<bool, StorageError> {
         Ok(matches!(
-            self.maintain()?,
+            self.run_exclusive_maintenance_operation(DatabaseOwner::maintain)?,
             MaintenanceOutcome::WorkPerformed
         ))
     }
 
-    /// Run bounded physical maintenance on the live selected database owner.
-    pub fn maintain(&mut self) -> Result<MaintenanceOutcome, StorageError> {
-        self.run_exclusive_maintenance_operation(DatabaseOwner::maintain)
-    }
-
     fn run_exclusive_maintenance_operation<T>(
         &mut self,
-        operation: impl FnOnce(&mut SelectedDatabaseOwner) -> Result<T, StorageError>,
+        operation: impl FnOnce(&SelectedDatabaseOwner) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let core = Arc::get_mut(&mut self.core).ok_or_else(|| StorageError::Busy {
-            reason: "compact_for_test requires exclusive ownership (no live clones or snapshots)"
-                .to_string(),
-        })?;
-        operation(&mut core.owner)
+        if Arc::get_mut(&mut self.core).is_none() {
+            return Err(StorageError::Busy {
+                reason:
+                    "compact_for_test requires exclusive ownership (no live clones or snapshots)"
+                        .to_string(),
+            });
+        }
+        self.maintain_admitted(operation)
     }
 
     #[cfg(test)]
@@ -6528,6 +6543,38 @@ mod phase5_tests {
             result,
             Err(StorageError::DatabaseBusy { path }) if path == canonical
         ));
+    }
+
+    #[test]
+    fn the_test_row_read_takes_a_read_slot_and_obeys_read_admission() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("test-rows-read-slot").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let database = owned.handle();
+        database
+            .with_read_slot(|| {
+                assert_eq!(database.open_read_txn_count(), 1);
+                assert!(matches!(
+                    database.maintain(),
+                    Err(StorageError::Busy { reason }) if reason.contains("reads are open")
+                ));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(database.open_read_txn_count(), 0);
+        assert!(database.store_rows_for_test().is_ok());
+        assert_eq!(database.open_read_txn_count(), 0);
+        let hold = database.core.txn_registry.begin_maintenance().unwrap();
+        hold.close_reads();
+        assert!(matches!(
+            database.store_rows_for_test(),
+            Err(StorageError::Busy { reason }) if reason.contains("new reads are refused")
+        ));
+        drop(hold);
+        assert!(database.store_rows_for_test().is_ok());
+        owned.close().unwrap();
     }
 
     #[test]

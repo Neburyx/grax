@@ -167,7 +167,14 @@ the `WriteGate`, quiesce the scheduler/effect consumer, and **drain the transact
 `maintenance_drain_timeout`**. On timeout, reverse the steps (incl. the gate-held cache reset),
 restore admission, and return **`Busy { reason, oldest_snapshot_age?, current_write_age? }`** — never
 hang, never forcibly invalidate a retained Rust handle. This protocol is the design; it is only partly
-implemented.
+implemented. **Manual compaction implements this much today.** It claims the single maintenance
+slot, takes the write lane without waiting, then refuses new reads with `Busy` and runs while the
+lane is held. It is refused `Busy`, naming the ages it saw, when another run holds the slot, a
+writer holds or waits for the lane, or a read is open. Read admission is restored before the lane
+is released. Writers that arrive meanwhile queue in the gate's FIFO with their own deadlines
+(`DeadlineExceeded` or `Cancelled` when controlled; uncontrolled writers wait; a full `Foreground`
+queue is still `Busy`). Scheduler pause, cache builds and reset, effect-consumer quiescence and the
+drain timeout remain the design.
 
 - **Backup and copy — not implemented.** There is **no supported way to copy or back up a database**:
   the copy operation refuses a directory database, and copying the files by hand is not supported.
@@ -178,7 +185,7 @@ implemented.
   verifies it before open. A momentary "no writer active" check is **insufficient** — hence offline.
   (Online/hot backup + PITR remain deferred.)
 - **Compaction** — RocksDB compacts in the background. Maintenance additionally flushes and compacts
-  every column family; it needs exclusive ownership and no live read snapshot.
+  every column family on a live database (clones allowed); refused while a read is open.
   - **History:** a measurement on redb, which RocksDB replaced, found the file at ~4× logical after
     in-place compaction, against ~1.06× layout framing. It does not describe the current engine, whose
     on-disk footprint is still to be measured.

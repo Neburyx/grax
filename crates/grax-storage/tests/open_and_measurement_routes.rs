@@ -377,7 +377,7 @@ fn a_native_open_followed_by_a_schema_rejection_preserves_the_rows_and_the_famil
 fn a_failed_measurement_releases_its_snapshot_and_the_store_stays_usable() {
     let (authority, mut sandbox) = reserve("failed-measurement");
     let store = authority.path().unwrap();
-    let mut database = Database::create(&store).unwrap();
+    let database = Database::create(&store).unwrap();
     populate(&database);
     await_quiet(&store);
     let prior = database.open_read_txn_count();

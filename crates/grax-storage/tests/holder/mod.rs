@@ -30,7 +30,7 @@ pub fn child_body() {
         return;
     };
     let path = PathBuf::from(path);
-    let mut database = Database::open(&path).expect("child failed to open database");
+    let database = Database::open(&path).expect("child failed to open database");
     if std::env::var_os("GRAX_HOLD_MAINTAINED").is_some() {
         let quiet =
             (0..3).any(|_| database.maintain().unwrap() == MaintenanceOutcome::AlreadyAtFixedPoint);

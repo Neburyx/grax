@@ -76,7 +76,7 @@ pub(crate) trait DatabaseOwner: Sized {
     fn open(target: &DatabaseTarget, cache_size: usize) -> Result<Self, StorageError>;
     fn begin_read(&self) -> Result<SelectedSnapshot<()>, StorageError>;
     fn begin_write(&self) -> Result<SelectedWriteSession<'_>, StorageError>;
-    fn maintain(&mut self) -> Result<MaintenanceOutcome, StorageError>;
+    fn maintain(&self) -> Result<MaintenanceOutcome, StorageError>;
     fn backend_measurements(
         &self,
         snapshot: &impl SnapshotDiagnostics,

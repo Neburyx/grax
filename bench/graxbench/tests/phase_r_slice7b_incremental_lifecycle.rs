@@ -314,7 +314,7 @@ fn seed_db_space_source(authority: &TemporaryCleanupAuthority) -> SeededSource {
 
 /// Maintain the closed database at `path` until there is nothing left to do.
 fn settle(path: &std::path::Path) {
-    let mut database = Database::open(path).unwrap();
+    let database = Database::open(path).unwrap();
     let settled = (0..3).any(|_| {
         let outcome = database.maintain().unwrap();
         // Releasing a snapshot can leave one more round of work.

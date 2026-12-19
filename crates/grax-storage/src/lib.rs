@@ -130,8 +130,9 @@ pub enum StorageError {
     #[error("database already open in this process: {}", path.display())]
     DatabaseBusy { path: std::path::PathBuf },
     /// A transient refusal that the storage layer never retries. Producers: refused admission to
-    /// the write lane; read admission at the open-transaction cap; maintenance refused while the
-    /// handle is shared or a snapshot lease is live; and an engine commit refused as a write
+    /// the write lane; read admission at the open-transaction cap or while maintenance runs;
+    /// maintenance refused by another run, a writer or an open read (the test-only exclusive
+    /// route also while the handle is shared); and an engine commit refused as a write
     /// conflict or because it could not validate conflicts for lack of history.
     #[error("busy: {reason}")]
     Busy { reason: String },

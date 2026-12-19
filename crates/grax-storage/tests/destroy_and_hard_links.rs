@@ -54,7 +54,7 @@ fn names_in(dir: &Path) -> Vec<String> {
 
 /// A store holding some rows and flushed to table files; returns the sorted names of its live tables.
 fn store_with_tables(path: &Path) -> Vec<String> {
-    let mut database = Database::create(path).unwrap();
+    let database = Database::create(path).unwrap();
     for _ in 0..200 {
         database.create_node(Vec::new(), BTreeMap::new()).unwrap();
     }

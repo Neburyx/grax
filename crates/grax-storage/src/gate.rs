@@ -43,6 +43,7 @@ use grax_core::{
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Fixed per-queued-waiter governor charge (`MemoryOwner::WriteWaiter`): bounds the aggregate
 /// bookkeeping of queued write waiters (a ticket + a closure-free wake latch). Small and fixed — the
@@ -116,6 +117,8 @@ struct QueuedWaiter {
 struct Inner {
     /// Whether a permit is currently held.
     active: bool,
+    /// When the current permit was granted.
+    active_since: Option<Instant>,
     /// Next ticket id (checked progression; a wrap would panic rather than mint a colliding id).
     next_ticket: u64,
     /// FIFO queue of waiters (front = next to be granted). A waiter's admission class is tracked in
@@ -128,7 +131,7 @@ struct Inner {
     /// Foreground waiter cap.
     max_waiters: usize,
     /// Passive grant introspection (Slice 20.1): the next global grant sequence and per-class grant
-    /// counts/marks. Updated under this lock at each of the two grant sites; O(1) scalar writes, never
+    /// counts/marks. Updated under this lock at each of the three grant sites; O(1) scalar writes, never
     /// allocates, and requires no governor reservation.
     grant_seq: u64,
     total_grants: u64,
@@ -187,6 +190,7 @@ impl WriteGate {
             shared: Arc::new(Shared {
                 m: Mutex::new(Inner {
                     active: false,
+                    active_since: None,
                     next_ticket: 0,
                     queue: VecDeque::new(),
                     foreground_waiters: 0,
@@ -452,7 +456,7 @@ impl WriteGate {
     }
 
     /// Record a grant for passive read-only fairness introspection (Slice 20.1). Called under the held
-    /// `Inner` lock at each of the two grant sites; O(1) scalar updates, no allocation. Checked
+    /// `Inner` lock at each of the three grant sites; O(1) scalar updates, no allocation. Checked
     /// increments (matching `next_ticket`) so overflow panics rather than silently wrapping.
     fn record_grant(inner: &mut Inner, class: WriterClass) {
         let seq = inner.grant_seq;
@@ -480,6 +484,39 @@ impl WriteGate {
                 inner.last_maintenance_seq = Some(seq);
             }
         }
+        inner.active_since = Some(Instant::now());
+    }
+}
+
+/// What an immediate acquisition saw of the lane when it was refused, read under the gate lock.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LaneSeen {
+    /// How long the current holder has held the lane; `None` when the lane was idle.
+    pub(crate) holder_age: Option<Duration>,
+    /// Whether a ticket was queued.
+    pub(crate) queued: bool,
+}
+
+impl WriteGate {
+    /// Takes the lane only when it is free and nobody is queued; never waits and never overtakes
+    /// a queued ticket. A refusal is `DeadlineExceeded` (a zero bound is over at once) and
+    /// records what was seen, read under the same lock.
+    pub(crate) fn try_acquire(
+        &self,
+        class: WriterClass,
+        seen: &mut LaneSeen,
+    ) -> Result<WritePermit, GateError> {
+        let mut inner = lock_inner(&self.shared);
+        if inner.active || !inner.queue.is_empty() {
+            seen.holder_age = inner.active_since.map(|since| since.elapsed());
+            seen.queued = !inner.queue.is_empty();
+            return Err(GateError::DeadlineExceeded);
+        }
+        inner.active = true;
+        Self::record_grant(&mut inner, class);
+        Ok(WritePermit {
+            shared: self.shared.clone(),
+        })
     }
 }
 
@@ -499,6 +536,7 @@ impl Drop for WritePermit {
     fn drop(&mut self) {
         let mut inner = lock_inner(&self.shared);
         inner.active = false;
+        inner.active_since = None;
         // Wake all queued waiters (bounded, closure-free latch signals): the front ticket acquires,
         // the rest re-park (no barging). Done under the lock so no wake is lost.
         inner.wake_all();
@@ -849,5 +887,65 @@ mod phase5_tests {
             .acquire(WriterClass::Foreground, Some(&token), Some(past))
             .unwrap_err();
         assert!(matches!(err, GateError::Cancelled));
+    }
+
+    #[test]
+    fn try_acquire_refuses_a_busy_lane_with_its_holder_age() {
+        let gate = WriteGate::new(8, gov());
+        let held = gate.acquire(WriterClass::Foreground, None, None).unwrap();
+        let mut seen = LaneSeen::default();
+        assert!(matches!(
+            gate.try_acquire(WriterClass::Foreground, &mut seen),
+            Err(GateError::DeadlineExceeded)
+        ));
+        assert!(seen.holder_age.is_some() && !seen.queued);
+        assert_eq!(gate.waiters().foreground, 0);
+        drop(held);
+        assert!(lock_inner(&gate.shared).active_since.is_none());
+        let mut seen = LaneSeen::default();
+        assert!(gate.try_acquire(WriterClass::Foreground, &mut seen).is_ok());
+    }
+
+    #[test]
+    fn try_acquire_never_overtakes_a_queued_ticket_on_an_idle_lane() {
+        let governor = gov();
+        let gate = WriteGate::new(8, governor.clone());
+        drop(gate.acquire(WriterClass::Foreground, None, None).unwrap());
+        let _charge = governor
+            .try_reserve(MemoryOwner::WriteWaiter, WAITER_BYTES)
+            .unwrap();
+        {
+            let mut inner = lock_inner(&gate.shared);
+            let ticket = inner.next_ticket;
+            inner.next_ticket += 1;
+            inner.foreground_waiters += 1;
+            inner.queue.push_back(QueuedWaiter {
+                ticket,
+                waker: CancelWaker::new(),
+            });
+        }
+        let state = || {
+            let inner = lock_inner(&gate.shared);
+            let queue: Vec<u64> = inner.queue.iter().map(|waiter| waiter.ticket).collect();
+            let lane = (
+                inner.active,
+                inner.active_since.is_some(),
+                inner.next_ticket,
+            );
+            drop(inner);
+            let charged = governor.in_use_by(MemoryOwner::WriteWaiter);
+            (gate.turns(), gate.waiters(), lane, queue, charged)
+        };
+        let before = state();
+        let mut seen = LaneSeen::default();
+        assert!(matches!(
+            gate.try_acquire(WriterClass::Foreground, &mut seen),
+            Err(GateError::DeadlineExceeded)
+        ));
+        assert_eq!((seen.holder_age, seen.queued), (None, true));
+        assert_eq!(state(), before);
+        assert_eq!(before.2, (false, false, 1));
+        assert_eq!(before.3, vec![0]);
+        assert_eq!(before.4, WAITER_BYTES);
     }
 }

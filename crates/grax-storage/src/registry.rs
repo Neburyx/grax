@@ -8,9 +8,13 @@
 
 use crate::StorageError;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+const MAINTENANCE_IDLE: u8 = 0;
+const MAINTENANCE_ADMITTING: u8 = 1;
+const MAINTENANCE_READS_CLOSED: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnKind {
@@ -35,6 +39,8 @@ pub struct TxnRegistry {
     /// handle map — `begin_read` calls this on every read-txn open, so under a server with
     /// hundreds of concurrent snapshots an O(n) scan-per-open would be a real hot-path cost.
     read_count: AtomicU64,
+    /// Maintenance state; read and written only while `open` is locked.
+    maintenance: AtomicU8,
 }
 
 impl TxnRegistry {
@@ -44,6 +50,7 @@ impl TxnRegistry {
             open: Mutex::new(HashMap::new()),
             max_open_read_txns,
             read_count: AtomicU64::new(0),
+            maintenance: AtomicU8::new(MAINTENANCE_IDLE),
         }
     }
 
@@ -72,6 +79,7 @@ impl TxnRegistry {
                 reason: format!("max_open_read_txns ({}) reached", self.max_open_read_txns),
             });
         }
+        self.refuse_read_when_closed(kind)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         map.insert(
             id,
@@ -102,6 +110,7 @@ impl TxnRegistry {
                 reason: format!("max_open_read_txns ({}) reached", self.max_open_read_txns),
             });
         }
+        self.refuse_read_when_closed(TxnKind::Read)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         map.insert(
             id,
@@ -152,6 +161,83 @@ impl TxnRegistry {
             .unwrap()
             .values()
             .any(|e| e.kind == TxnKind::Write)
+    }
+}
+
+impl TxnRegistry {
+    fn refuse_read_when_closed(&self, kind: TxnKind) -> Result<(), StorageError> {
+        if kind == TxnKind::Read
+            && self.maintenance.load(Ordering::Relaxed) == MAINTENANCE_READS_CLOSED
+        {
+            return Err(StorageError::Busy {
+                reason: "maintenance is running: new reads are refused".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Claims the one maintenance slot. Reads stay admitted until
+    /// [`MaintenanceHold::close_reads`]. `Err` carries what the registry saw when it refused.
+    pub(crate) fn begin_maintenance(&self) -> Result<MaintenanceHold<'_>, ReadView> {
+        let open = self.open.lock().unwrap();
+        if self.maintenance.load(Ordering::Relaxed) != MAINTENANCE_IDLE {
+            return Err(self.view_locked(&open));
+        }
+        self.maintenance
+            .store(MAINTENANCE_ADMITTING, Ordering::Relaxed);
+        Ok(MaintenanceHold { registry: self })
+    }
+
+    fn view_locked(&self, open: &HashMap<u64, Entry>) -> ReadView {
+        ReadView {
+            open_reads: self.read_count.load(Ordering::Relaxed),
+            oldest_read_age: open
+                .values()
+                .filter(|entry| entry.kind == TxnKind::Read)
+                .map(|entry| entry.start.elapsed())
+                .max(),
+        }
+    }
+
+    fn set_maintenance(&self, state: u8) {
+        let _open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        self.maintenance.store(state, Ordering::Relaxed);
+    }
+}
+
+/// The open reads as one decision saw them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReadView {
+    /// Open reads, counting a reservation whose snapshot is not open yet.
+    pub(crate) open_reads: u64,
+    pub(crate) oldest_read_age: Option<Duration>,
+}
+
+/// The maintenance claim. Dropping it, on every route, lets a later run claim again.
+pub(crate) struct MaintenanceHold<'a> {
+    registry: &'a TxnRegistry,
+}
+
+impl MaintenanceHold<'_> {
+    /// Refuses new reads from now on and reports the reads still open, under the lock that admits
+    /// a read.
+    pub(crate) fn close_reads(&self) -> ReadView {
+        let open = self.registry.open.lock().unwrap();
+        self.registry
+            .maintenance
+            .store(MAINTENANCE_READS_CLOSED, Ordering::Relaxed);
+        self.registry.view_locked(&open)
+    }
+
+    /// Admits reads again while the claim stays held.
+    pub(crate) fn reopen_reads(&self) {
+        self.registry.set_maintenance(MAINTENANCE_ADMITTING);
+    }
+}
+
+impl Drop for MaintenanceHold<'_> {
+    fn drop(&mut self) {
+        self.registry.set_maintenance(MAINTENANCE_IDLE);
     }
 }
 
@@ -215,5 +301,41 @@ mod phase5_tests {
         assert_eq!(reg.open_read_count(), 1);
         reg.unregister(r2);
         assert_eq!(reg.open_read_count(), 0);
+    }
+
+    #[test]
+    fn both_admission_routes_admit_reads_until_the_close_and_after_a_reopen() {
+        let reg = TxnRegistry::new(8);
+        let hold = reg.begin_maintenance().unwrap();
+        let reserved = reg.reserve_read().unwrap();
+        let registered = reg.register(TxnKind::Read, 0).unwrap();
+        let view = hold.close_reads();
+        assert_eq!(view.open_reads, 2);
+        assert!(view.oldest_read_age.is_some());
+        assert!(matches!(reg.reserve_read(), Err(StorageError::Busy { .. })));
+        assert!(matches!(
+            reg.register(TxnKind::Read, 0),
+            Err(StorageError::Busy { .. })
+        ));
+        assert!(reg.register(TxnKind::Write, 0).is_ok());
+        hold.reopen_reads();
+        reg.unregister(reserved);
+        reg.unregister(registered);
+        assert!(reg.reserve_read().is_ok());
+        assert!(reg.register(TxnKind::Read, 0).is_ok());
+    }
+
+    #[test]
+    fn the_claim_outlives_reopened_reads_and_ends_on_drop() {
+        let reg = TxnRegistry::new(8);
+        let hold = reg.begin_maintenance().unwrap();
+        let _read = reg.reserve_read().unwrap();
+        hold.close_reads();
+        hold.reopen_reads();
+        let seen = reg.begin_maintenance().err().unwrap();
+        assert_eq!(seen.open_reads, 1);
+        assert!(seen.oldest_read_age.is_some());
+        drop(hold);
+        assert!(reg.begin_maintenance().is_ok());
     }
 }

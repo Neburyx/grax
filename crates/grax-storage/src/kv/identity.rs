@@ -173,6 +173,11 @@ impl fmt::Display for CompatibilityMismatch {
 pub(crate) fn shaped_engine(target: &DatabaseTarget) -> Option<EngineIdentity> {
     match target {
         DatabaseTarget::ExistingFile { path, .. } => {
+            // A file too short to hold the header is never opened. A store's `LOCK` is empty, and
+            // closing a descriptor on it would release the lock this process may hold on it.
+            if std::fs::metadata(path).ok()?.len() < FILE_MAGIC.len() as u64 {
+                return None;
+            }
             let mut header = [0u8; FILE_MAGIC.len()];
             std::fs::File::open(path)
                 .and_then(|mut file| file.read_exact(&mut header))

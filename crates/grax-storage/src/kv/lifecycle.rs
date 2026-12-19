@@ -303,6 +303,10 @@ pub fn selected_database_accepts_existing_target_kind(kind: DatabaseTargetKind) 
 /// Files report their exact length. Directories sum contained regular files through a bounded,
 /// no-follow traversal; aliases do not contribute their targets' bytes.
 ///
+/// On Unix a regular file's size is read through metadata and the file is never opened, so a
+/// measurement cannot release a lock this process holds on it, and a regular file the process could
+/// not open for reading is measured too, a file target included. Other platforms are unchanged.
+///
 /// A directory may be changing while it is walked, so its figure is an observation, not a snapshot:
 /// an entry that disappears is left out, and one that is replaced is either left out or counted as
 /// it is found. The directory named by `path` must be the same one before and after the walk.
@@ -555,11 +559,9 @@ fn measure_file_physical_bytes(
     before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
     map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
 ) -> Result<u64, StorageError> {
-    use rustix::fs::{fstat, FileType, OFlags};
+    use rustix::fs::FileType;
     before_open(path)?;
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = open_unix_measurement_path(path, flags)?;
-    let observed = fstat(&file).map_err(|error| StorageError::Io(error.to_string()))?;
+    let observed = stat_unix_measurement_path(path)?;
     ensure_unix_target_identity(expected_identity, &observed, path)?;
     if !FileType::from_raw_mode(observed.st_mode).is_file() {
         return Err(StorageError::Io(format!(
@@ -573,10 +575,8 @@ fn measure_file_physical_bytes(
             path.display()
         ))
     })?;
-    let after = fstat(&file).map_err(|error| StorageError::Io(error.to_string()))?;
-    ensure_unix_stat_unchanged(&observed, &after, path)?;
-    let reopened = open_unix_measurement_path(path, flags)?;
-    let current = fstat(&reopened).map_err(|error| StorageError::Io(error.to_string()))?;
+    // A second, independent walk: the path must still name what was observed, parents included.
+    let current = stat_unix_measurement_path(path)?;
     ensure_unix_stat_unchanged(&observed, &current, path)?;
     map_file_size(path, bytes)
 }
@@ -603,6 +603,29 @@ fn measure_directory_physical_bytes(
     let current = fstat(&reopened).map_err(|error| StorageError::Io(error.to_string()))?;
     ensure_unix_target_identity(expected_identity, &current, root)?;
     Ok(total)
+}
+
+/// The no-follow status of the final name of `path`, read through a fresh walk of its parents. No
+/// descriptor survives the call, and the file itself is never opened.
+#[cfg(unix)]
+fn stat_unix_measurement_path(path: &Path) -> Result<rustix::fs::Stat, StorageError> {
+    use rustix::fs::{statat, AtFlags, OFlags};
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().ok_or_else(|| {
+        StorageError::Io(format!(
+            "database measurement target has no final name: {}",
+            path.display()
+        ))
+    })?;
+    let directory = open_unix_measurement_path(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+    )?;
+    statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|error| StorageError::Io(error.to_string()))
 }
 
 #[cfg(unix)]
@@ -670,7 +693,7 @@ fn measure_open_directory_bytes(
     before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
     map_file_size: &mut impl FnMut(&Path, u64) -> Result<u64, StorageError>,
 ) -> Result<u64, StorageError> {
-    use rustix::fs::{fstat, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
     use rustix::io::Errno;
     use std::os::unix::ffi::OsStrExt;
     // `NOENT` while listing means this directory was removed after it was opened.
@@ -704,17 +727,26 @@ fn measure_open_directory_bytes(
         if !listed_kind.is_file() && !listed_kind.is_dir() {
             return Err(unsupported_measurement_entry(&entry_path));
         }
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let child = match openat(directory, name, flags, Mode::empty()) {
-            Ok(child) => child,
-            // Removed, or replaced by a link, which `NOFOLLOW` refuses with `LOOP`.
-            Err(Errno::NOENT | Errno::LOOP) => continue,
+        // The entry is observed anew after the hook, so what it has become is what is counted. A
+        // regular file is never opened: closing a descriptor on it could release a lock the process
+        // holds on that inode.
+        let observed = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(observed) => observed,
+            Err(Errno::NOENT) => continue,
             Err(error) => return Err(io_error(error)),
         };
-        // The name may have been reused since it was looked up: only the descriptor is trusted.
-        let opened = fstat(&child).map_err(io_error)?;
-        let opened_kind = FileType::from_raw_mode(opened.st_mode);
-        if opened_kind.is_dir() {
+        let observed_kind = FileType::from_raw_mode(observed.st_mode);
+        if observed_kind.is_symlink() {
+            continue;
+        }
+        if observed_kind.is_dir() {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let child = match openat(directory, name, flags, Mode::empty()) {
+                Ok(child) => child,
+                // Removed, or replaced by something else since it was observed.
+                Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => continue,
+                Err(error) => return Err(io_error(error)),
+            };
             let child_depth = budget.descend(depth, &entry_path)?;
             let bytes = measure_open_directory_bytes(
                 &child,
@@ -730,8 +762,8 @@ fn measure_open_directory_bytes(
                     entry_path.display()
                 ))
             })?;
-        } else if opened_kind.is_file() {
-            let bytes = u64::try_from(opened.st_size).map_err(|_| {
+        } else if observed_kind.is_file() {
+            let bytes = u64::try_from(observed.st_size).map_err(|_| {
                 StorageError::Io(format!(
                     "database measurement reported a negative file size: {}",
                     entry_path.display()
@@ -2220,6 +2252,107 @@ mod tests {
             before_open,
             &mut |_, bytes| Ok(bytes),
         )
+    }
+
+    /// Restores access to the one deliberately sealed file (if any) and removes the tree however
+    /// the test ends. Directories are left as they are and no link is followed.
+    #[cfg(unix)]
+    struct Tree {
+        root: PathBuf,
+        sealed: Option<PathBuf>,
+    }
+
+    #[cfg(unix)]
+    impl Tree {
+        fn new(root: &Path) -> Self {
+            Self {
+                root: root.to_path_buf(),
+                sealed: None,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(sealed) = &self.sealed {
+                let _ = std::fs::set_permissions(sealed, std::fs::Permissions::from_mode(0o600));
+            }
+            let removed = std::fs::remove_dir_all(&self.root);
+            if !std::thread::panicking() {
+                removed.unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_and_file_measurement_count_a_regular_file_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_path("unreadable");
+        std::fs::create_dir(&root).unwrap();
+        let mut tree = Tree::new(&root);
+        std::fs::write(root.join("open"), b"12345").unwrap();
+        let sealed = root.join("sealed");
+        std::fs::write(&sealed, b"1234567").unwrap();
+        tree.sealed = Some(sealed.clone());
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // The premise is asserted: a privileged run would read the file and prove nothing.
+        assert_eq!(
+            std::fs::File::open(&sealed).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let directory = resolve_portable_target(&root).unwrap();
+        assert_eq!(measure_with_hook(&directory, &mut |_| Ok(())).unwrap(), 12);
+        let file = resolve_portable_target(&sealed).unwrap();
+        assert_eq!(measure_with_hook(&file, &mut |_| Ok(())).unwrap(), 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_parent_observation_follows_the_path_not_a_held_directory() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp_path("fresh-parent");
+        std::fs::create_dir(&root).unwrap();
+        let _tree = Tree::new(&root);
+        let parent = root.join("p");
+        let file = parent.join("f");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&file, b"first").unwrap();
+
+        // The status follows the path: a replaced parent shows a different file.
+        let before = stat_unix_measurement_path(&file).unwrap();
+        std::fs::rename(&parent, root.join("moved")).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&file, b"second").unwrap();
+        let after = stat_unix_measurement_path(&file).unwrap();
+        assert_ne!(
+            (widen_identity(before.st_dev), before.st_ino),
+            (widen_identity(after.st_dev), after.st_ino)
+        );
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), after.st_ino);
+
+        // A bare relative name resolves against the working directory (the crate root under test); a symlinked parent component is refused.
+        assert!(stat_unix_measurement_path(Path::new("Cargo.toml")).is_ok());
+        std::os::unix::fs::symlink(&parent, root.join("link")).unwrap();
+        assert!(stat_unix_measurement_path(&root.join("link").join("f")).is_err());
+
+        // Measuring a resolved file whose parent is replaced afterwards is refused.
+        let target = resolve_portable_target(&file).unwrap();
+        std::fs::rename(&parent, root.join("moved-again")).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&file, b"third").unwrap();
+        match measure_with_hook(&target, &mut |_| Ok(())) {
+            Err(StorageError::Io(text)) => {
+                assert!(
+                    text.contains("database measurement target identity changed"),
+                    "{text}"
+                )
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[cfg(unix)]

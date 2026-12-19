@@ -30,7 +30,17 @@ fn fingerprint(path: &Path) -> Entry {
     let fail = |error: std::io::Error| -> ! { panic!("{}: {error}", path.display()) };
     let metadata = std::fs::symlink_metadata(path).unwrap_or_else(|error| fail(error));
     let file_type = metadata.file_type();
-    let (device, inode, mode, length, bytes) = if file_type.is_file() {
+    let (device, inode, mode, length, bytes) = if file_type.is_file() && metadata.len() == 0 {
+        // An empty file has nothing to read, and a store's `LOCK` is always empty: opening it in
+        // this process would release the lock the process may hold on it.
+        (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.mode(),
+            0,
+            Some(Vec::new()),
+        )
+    } else if file_type.is_file() {
         // The file is read through one handle, so its identity, mode and length describe the same
         // observation even while an incumbent appends; a link swapped in since the classification
         // makes the no-follow open fail.

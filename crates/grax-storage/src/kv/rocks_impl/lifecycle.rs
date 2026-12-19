@@ -8,6 +8,7 @@ use crate::kv::identity::{refuse_existing_target, reject_foreign_shape, EngineId
 use crate::kv::lifecycle::{
     measure_target_physical_bytes, path_traverses_symlink, resolve_portable_target,
     ClosedSourceGuard, DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
+    PayloadStep,
 };
 use crate::StorageError;
 
@@ -102,15 +103,16 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
         guard: &ClosedSourceGuard,
         attempt: &mut DatabaseCopyAttempt,
         before_entry: &mut dyn FnMut(&Path) -> Result<(), StorageError>,
+        step: &mut dyn FnMut(PayloadStep, &Path) -> std::io::Result<()>,
     ) -> Result<(), StorageError> {
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
         {
             let staging = attempt.staging_directory()?;
-            super::copy_files::copy_owned_files(source.path(), guard, staging, before_entry)
+            super::copy_files::copy_owned_files(source.path(), guard, staging, before_entry, step)
         }
         #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
         {
-            let _ = (guard, attempt, before_entry);
+            let _ = (guard, attempt, before_entry, step);
             Err(copy_unsupported(source.path()))
         }
     }
@@ -531,8 +533,13 @@ mod tests {
             RocksDatabaseLifecycle::validate_copy_source(&source, &guard).unwrap();
             // An attempt without a staging directory has nowhere to copy to.
             let mut attempt = DatabaseCopyAttempt::Directory { ownership: None };
-            let copied =
-                RocksDatabaseLifecycle::copy_closed(&source, &guard, &mut attempt, &mut |_| Ok(()));
+            let copied = RocksDatabaseLifecycle::copy_closed(
+                &source,
+                &guard,
+                &mut attempt,
+                &mut |_| Ok(()),
+                &mut |_, _| Ok(()),
+            );
             assert!(copied.is_err());
         }
         let target = resolve(&destination);

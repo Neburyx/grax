@@ -12,7 +12,7 @@ use std::path::Path;
 use rustix::fs::{fstat, openat, statat, AtFlags, Dir, FileType, Mode, OFlags, Stat};
 
 use super::copy_inventory::{owned_name, refused};
-use crate::kv::lifecycle::{io_error, ClosedSourceGuard};
+use crate::kv::lifecycle::{copy_io_error, ClosedSourceGuard, PayloadStep};
 use crate::StorageError;
 
 /// Copies each engine file of the pinned source directory into `staging`, flushing each through
@@ -23,10 +23,11 @@ pub(super) fn copy_owned_files(
     guard: &ClosedSourceGuard,
     staging: BorrowedFd<'_>,
     before_entry: &mut dyn FnMut(&Path) -> Result<(), StorageError>,
+    step: &mut dyn FnMut(PayloadStep, &Path) -> std::io::Result<()>,
 ) -> Result<(), StorageError> {
     let directory = guard.directory();
-    for entry in Dir::read_from(directory).map_err(io_error)? {
-        let entry = entry.map_err(io_error)?;
+    for entry in Dir::read_from(directory).map_err(copy_io_error)? {
+        let entry = entry.map_err(copy_io_error)?;
         let name = entry.file_name();
         if matches!(name.to_bytes(), b"." | b".." | b"LOCK") {
             continue;
@@ -34,8 +35,12 @@ pub(super) fn copy_owned_files(
         let path = source.join(OsStr::from_bytes(name.to_bytes()));
         // What the hook may change is looked at again after it ran, before anything is opened.
         let observe = || {
-            let status = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|error| refused(&path, &format!("entry cannot be examined: {error}")))?;
+            let status = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
+                match copy_io_error(error) {
+                    StorageError::NoSpace => StorageError::NoSpace,
+                    _ => refused(&path, &format!("entry cannot be examined: {error}")),
+                }
+            })?;
             match FileType::from_raw_mode(status.st_mode).is_file()
                 && name.to_str().is_ok_and(owned_name)
             {
@@ -44,26 +49,33 @@ pub(super) fn copy_owned_files(
             }
         };
         let examined = observe()?;
+        let key = |status: &Stat| (status.st_dev, status.st_ino, status.st_size);
+        // Whatever ran since it was looked at may have replaced it: nothing is decided or opened
+        // on what an earlier look found.
+        let unchanged = || match observe() {
+            Ok(status) if key(&status) == key(&examined) => Ok(status),
+            Ok(_) => Err(refused(&path, "entry changed while the copy was paused")),
+            Err(error) => Err(error),
+        };
         before_entry(&path)?;
-        let status = observe()?;
-        if (status.st_dev, status.st_ino, status.st_size)
-            != (examined.st_dev, examined.st_ino, examined.st_size)
-        {
-            return Err(refused(&path, "entry changed while the copy was paused"));
-        }
+        unchanged()?;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW;
+        step(PayloadStep::Create, &path).map_err(copy_io_error)?;
         let created = openat(
             staging,
             name,
             flags | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )
-        .map_err(io_error)?;
+        .map_err(copy_io_error)?;
         let mut created = std::fs::File::from(created);
-        if status.st_size > 0 {
-            copy_bytes(directory, name, &status, &path, &mut created)?;
+        if unchanged()?.st_size > 0 {
+            step(PayloadStep::Copy, &path).map_err(copy_io_error)?;
+            unchanged()?;
+            copy_bytes(directory, name, &examined, &path, &mut created)?;
         }
-        created.sync_all().map_err(io_error)?;
+        step(PayloadStep::Flush, &path).map_err(copy_io_error)?;
+        created.sync_all().map_err(copy_io_error)?;
     }
     Ok(())
 }
@@ -78,13 +90,13 @@ fn copy_bytes(
     created: &mut std::fs::File,
 ) -> Result<(), StorageError> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let opened = openat(directory, name, flags, Mode::empty()).map_err(io_error)?;
-    let held = fstat(&opened).map_err(io_error)?;
+    let opened = openat(directory, name, flags, Mode::empty()).map_err(copy_io_error)?;
+    let held = fstat(&opened).map_err(copy_io_error)?;
     if (held.st_dev, held.st_ino) != (examined.st_dev, examined.st_ino)
         || !FileType::from_raw_mode(held.st_mode).is_file()
     {
         return Err(refused(path, "entry changed while it was copied"));
     }
-    std::io::copy(&mut std::fs::File::from(opened), created).map_err(io_error)?;
+    std::io::copy(&mut std::fs::File::from(opened), created).map_err(copy_io_error)?;
     Ok(())
 }

@@ -122,14 +122,24 @@ impl DatabaseCopyAttempt {
 
     /// Flushes a store attempt's lock file through its held descriptor, then the staging directory.
     fn finish_payload(&mut self) -> Result<(), StorageError> {
+        self.finish_payload_with(&mut |_| Ok(()))
+    }
+
+    /// [`Self::finish_payload`] with a step that runs with the staging directory once the lock is
+    /// flushed and before the directory is.
+    fn finish_payload_with(
+        &mut self,
+        before_directory: &mut dyn FnMut(&Path) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         match self {
             Self::Directory { ownership } => {
                 let Some(owned) = ownership.as_ref() else {
                     return Ok(());
                 };
                 if let Some(lock) = owned.lock.as_ref() {
-                    lock.sync_all().map_err(io_error)?;
+                    lock.sync_all().map_err(copy_io_error)?;
                 }
+                before_directory(&owned.path)?;
                 owned.pin.sync()
             }
         }
@@ -147,10 +157,12 @@ impl DatabaseCopyAttempt {
                 })?;
                 validate_owned_directory(&owned.path, owned)?;
                 rename_no_replace(&owned.path, destination).map_err(|error| {
-                    StorageError::Io(format!(
-                        "copy publication to {} failed: {error}",
-                        destination.display()
-                    ))
+                    with_context(error, |error| {
+                        format!(
+                            "copy publication to {} failed: {error}",
+                            destination.display()
+                        )
+                    })
                 })?;
                 owned.path = destination.to_path_buf();
                 owned.lock_identity = destination_lock_identity.to_path_buf();
@@ -270,12 +282,14 @@ pub(crate) trait DatabaseLifecycle {
         destination: &DatabaseTarget,
     ) -> Result<DatabaseCopyAttempt, StorageError>;
     /// Copies the closed source's files into the attempt's staging directory, calling
-    /// `before_entry` with each source file's path before anything is opened or created for it.
+    /// `before_entry` with each source file's path before anything is opened or created for it,
+    /// and `step` at the places [`PayloadStep`] names.
     fn copy_closed(
         source: &DatabaseTarget,
         guard: &ClosedSourceGuard,
         attempt: &mut DatabaseCopyAttempt,
         before_entry: &mut dyn FnMut(&Path) -> Result<(), StorageError>,
+        step: &mut dyn FnMut(PayloadStep, &Path) -> std::io::Result<()>,
     ) -> Result<(), StorageError>;
     fn destroy(target: &DatabaseTarget) -> Result<(), StorageError>;
     fn physical_bytes(target: &DatabaseTarget) -> Result<u64, StorageError>;
@@ -347,7 +361,7 @@ impl DirectoryPin {
 
     #[cfg(unix)]
     fn sync(&self) -> Result<(), StorageError> {
-        rustix::fs::fsync(&self.0).map_err(io_error)
+        rustix::fs::fsync(&self.0).map_err(copy_io_error)
     }
 
     #[cfg(not(unix))]
@@ -436,13 +450,43 @@ pub fn copy_database(
         source.as_ref(),
         destination.as_ref(),
         &mut |source, guard, attempt| {
-            SelectedDatabaseLifecycle::copy_closed(source, guard, attempt, &mut |_| Ok(()))
+            SelectedDatabaseLifecycle::copy_closed(
+                source,
+                guard,
+                attempt,
+                &mut |_| Ok(()),
+                &mut |_, _| Ok(()),
+            )
         },
         &mut SelectedDatabaseLifecycle::create_copy_attempt,
         &mut DatabaseCopyAttempt::cleanup,
-        &mut |_| Ok(()),
+        &mut |_, _| Ok(()),
     )
 }
+
+/// A place in copying a file where a test may act or fail the copy, with an error as the system
+/// would give it: a full device is the one the copy classifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadStep {
+    /// The destination file is about to be created.
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    Create,
+    /// The destination exists and the source's bytes are about to be read and written.
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    Copy,
+    /// The file's bytes are written and it is about to be flushed.
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    Flush,
+    /// Every file is copied, the staging lock is flushed and the staging directory is next.
+    #[cfg(any(test, feature = "fault-injection"))]
+    Directory,
+}
+
+/// A test closure run at each [`PayloadStep`] with the file's path (the staging directory's for
+/// the last); an error ends the copy as if the system had given it.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub type PayloadHook<'a> = Box<dyn FnMut(PayloadStep, &Path) -> std::io::Result<()> + 'a>;
 
 /// A test closure run with the source path while the copy holds the source.
 #[cfg(any(test, feature = "fault-injection"))]
@@ -467,6 +511,8 @@ pub struct CopyProbe<'a> {
     /// Runs with each source file's path before the copy opens or creates anything for it; an
     /// error ends the copy.
     pub before_entry: Option<SourceLockedHook<'a>>,
+    /// Runs at each place in copying a file, with the file's path; see [`PayloadStep`].
+    pub at_payload: Option<PayloadHook<'a>>,
     /// With `state_only`: fail the attempt at this step.
     pub fail_at: Option<AttemptStep>,
     /// When the probe makes the attempt: runs with the staging directory once it exists, while it
@@ -474,6 +520,9 @@ pub struct CopyProbe<'a> {
     pub after_attempt_created: Option<AttemptHook<'a>>,
     /// Runs with the destination once published and flushed, before the last check of the source.
     pub after_published: Option<AttemptHook<'a>>,
+    /// Runs with the staging directory when a failed attempt that was not published is about to be
+    /// removed; a published attempt's rollback has no hook here.
+    pub before_cleanup: Option<AttemptHook<'a>>,
 }
 
 /// A closure run with a path.
@@ -501,6 +550,7 @@ pub fn copy_database_probed(
     mut probe: CopyProbe<'_>,
 ) -> Result<(), StorageError> {
     let (state_only, direct) = (probe.state_only, probe.state_only || probe.copy_files);
+    let at_payload = std::cell::RefCell::new(probe.at_payload.take());
     copy_database_with(
         directory_copy_supported(),
         source.as_ref(),
@@ -512,7 +562,13 @@ pub fn copy_database_probed(
                     Some(hook) => hook(path),
                     None => Ok(()),
                 };
-                SelectedDatabaseLifecycle::copy_closed(source, guard, attempt, &mut entry)
+                let mut step = |step, path: &Path| match at_payload.borrow_mut().as_mut() {
+                    Some(hook) => hook(step, path),
+                    None => Ok(()),
+                };
+                SelectedDatabaseLifecycle::copy_closed(
+                    source, guard, attempt, &mut entry, &mut step,
+                )
             }
         },
         &mut |destination| {
@@ -535,10 +591,22 @@ pub fn copy_database_probed(
             }
             Ok(attempt)
         },
-        &mut DatabaseCopyAttempt::cleanup,
-        &mut |point| match point {
+        &mut |attempt| {
+            let staged = attempt
+                .directory_ownership()
+                .is_ok_and(|owned| owned.registration.is_some());
+            if let Some(hook) = probe.before_cleanup.as_mut().filter(|_| staged) {
+                hook(attempt.staging_path());
+            }
+            DatabaseCopyAttempt::cleanup(attempt)
+        },
+        &mut |point, path| match point {
             CopyPoint::SourceLocked => match probe.after_source_locked.as_mut() {
                 Some(hook) => hook(source.as_ref()),
+                None => Ok(()),
+            },
+            CopyPoint::Directory => match at_payload.borrow_mut().as_mut() {
+                Some(hook) => hook(PayloadStep::Directory, path).map_err(copy_io_error),
                 None => Ok(()),
             },
             CopyPoint::Published => {
@@ -551,12 +619,14 @@ pub fn copy_database_probed(
     )
 }
 
-/// A point in a copy at which the caller may act, and fail the copy.
+/// A point in a copy at which the caller may act, and fail the copy, given the path it concerns.
 enum CopyPoint {
     /// The source is locked as a closed store.
     SourceLocked,
     /// Published and the parent flushed; the last check of the source is still to come.
     Published,
+    /// The payload and the staging lock are flushed; the staging directory is next.
+    Directory,
 }
 
 fn copy_database_with(
@@ -570,7 +640,7 @@ fn copy_database_with(
     ) -> Result<(), StorageError>,
     create_attempt: &mut impl FnMut(&DatabaseTarget) -> Result<DatabaseCopyAttempt, StorageError>,
     cleanup: &mut impl FnMut(&mut DatabaseCopyAttempt) -> Result<(), StorageError>,
-    at: &mut impl FnMut(CopyPoint) -> Result<(), StorageError>,
+    at: &mut impl FnMut(CopyPoint, &Path) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     if !supported {
         return Err(StorageError::Io(
@@ -619,14 +689,16 @@ fn copy_database_with(
         )));
     }
     let closed_source = SelectedDatabaseLifecycle::admit_closed_source(&locked_source)?;
-    at(CopyPoint::SourceLocked)?;
+    at(CopyPoint::SourceLocked, locked_source.path())?;
     // Nothing run while the lock was held may have replaced the named directory or lock.
     closed_source.revalidate()?;
     SelectedDatabaseLifecycle::validate_copy_source(&locked_source, &closed_source)?;
 
     let mut attempt = create_attempt(&locked_destination)?;
     let payload_result = copy_payload(&locked_source, &closed_source, &mut attempt)
-        .and_then(|()| attempt.finish_payload())
+        .and_then(|()| {
+            attempt.finish_payload_with(&mut |staging| at(CopyPoint::Directory, staging))
+        })
         .and_then(|()| closed_source.revalidate());
     if let Err(error) = payload_result {
         return cleanup_after_copy_failure(error, &mut attempt, cleanup);
@@ -636,7 +708,7 @@ fn copy_database_with(
             locked_destination.path(),
             locked_destination.lock_identity(),
         )
-        .and_then(|()| at(CopyPoint::Published))
+        .and_then(|()| at(CopyPoint::Published, locked_destination.path()))
         .and_then(|()| closed_source.revalidate());
     if let Err(error) = published {
         return cleanup_after_copy_failure(error, &mut attempt, cleanup);
@@ -1800,7 +1872,7 @@ fn create_owned_directory_attempt_with(
         match builder.create(&staging) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(io_error(error)),
+            Err(error) => return Err(copy_io_error(error)),
         }
         let (pin, identity) = match before_pin(&staging).and_then(|()| open_directory_pin(&staging))
         {
@@ -1873,7 +1945,7 @@ fn install_marker(
 fn create_store_lock(pin: &DirectoryPin) -> Result<std::fs::File, StorageError> {
     use rustix::fs::{fcntl_lock, openat, FlockOperation, Mode, OFlags};
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = openat(&pin.0, "LOCK", flags, Mode::from_raw_mode(0o600)).map_err(io_error)?;
+    let fd = openat(&pin.0, "LOCK", flags, Mode::from_raw_mode(0o600)).map_err(copy_io_error)?;
     let lock = std::fs::File::from(fd);
     fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(io_error)?;
     Ok(lock)
@@ -1924,6 +1996,28 @@ fn copy_failure_with_cleanup(
 
 pub(super) fn io_error(error: impl std::fmt::Display) -> StorageError {
     StorageError::Io(error.to_string())
+}
+
+/// A failed system call as a storage error: a full device is [`StorageError::NoSpace`], so the
+/// copy reports it as the store-degraded condition it is; anything else keeps its text.
+pub(super) fn copy_io_error(error: impl Into<std::io::Error>) -> StorageError {
+    let error = error.into();
+    match error.kind() {
+        std::io::ErrorKind::StorageFull => StorageError::NoSpace,
+        _ => StorageError::Io(error.to_string()),
+    }
+}
+
+/// A failure with the context a message gives it, except a full device, which stays the typed
+/// error it is.
+fn with_context(
+    error: StorageError,
+    context: impl FnOnce(&StorageError) -> String,
+) -> StorageError {
+    match error {
+        StorageError::NoSpace => error,
+        other => StorageError::Io(context(&other)),
+    }
 }
 
 #[cfg_attr(
@@ -2003,7 +2097,11 @@ fn flush_parent(path: &Path) -> Result<(), StorageError> {
         .unwrap_or_else(|| Path::new("."));
     open_directory_pin(parent)
         .and_then(|(pin, _)| pin.sync())
-        .map_err(|error| StorageError::Io(format!("flush of {}: {error}", parent.display())))
+        .map_err(|error| {
+            with_context(error, |error| {
+                format!("flush of {}: {error}", parent.display())
+            })
+        })
 }
 
 /// Removes a published attempt under the copy's own claim on it, never restoring; flushes after.
@@ -2404,8 +2502,12 @@ fn create_private_staging(parent: &Path, prefix: &str) -> Result<PathBuf, Storag
 ))]
 fn rename_no_replace(source: &Path, destination: &Path) -> Result<(), StorageError> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
-    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)
-        .map_err(|error| StorageError::Io(error.to_string()))
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(
+        |error| match error {
+            rustix::io::Errno::NOSPC => StorageError::NoSpace,
+            other => StorageError::Io(other.to_string()),
+        },
+    )
 }
 
 #[cfg(windows)]
@@ -2719,6 +2821,23 @@ mod tests {
 
     static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn a_full_device_stays_typed_and_other_failures_keep_their_context() {
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert!(matches!(copy_io_error(full), StorageError::NoSpace));
+        let other = copy_io_error(std::io::Error::other("refused"));
+        assert!(matches!(&other, StorageError::Io(text) if text == "refused"));
+        let context = |error: &StorageError| format!("flush of /x: {error}");
+        assert!(matches!(
+            with_context(StorageError::NoSpace, context),
+            StorageError::NoSpace
+        ));
+        let described = with_context(other, context);
+        assert!(
+            matches!(&described, StorageError::Io(text) if text == "flush of /x: io error: refused")
+        );
+    }
+
     fn temp_path(tag: &str) -> PathBuf {
         std::env::temp_dir().canonicalize().unwrap().join(format!(
             "grax-r7a-lifecycle-{}-{tag}-{}",
@@ -2971,7 +3090,7 @@ mod tests {
             &mut refuse,
             &mut allocate,
             &mut clean,
-            &mut |_| Ok(()),
+            &mut |_, _| Ok(()),
         )
         .unwrap_err();
         assert!(
@@ -4804,7 +4923,7 @@ mod tests {
             &mut partial,
             &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
             &mut DatabaseCopyAttempt::cleanup,
-            &mut |_| Ok(()),
+            &mut |_, _| Ok(()),
         );
         assert!(matches!(result, Err(StorageError::Io(message)) if message.contains("mid-copy")));
         assert!(!staging.expect("the payload ran").exists());
@@ -4836,7 +4955,7 @@ mod tests {
             &mut partial,
             &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
             &mut cleanup,
-            &mut |_| Ok(()),
+            &mut |_, _| Ok(()),
         );
         assert!(matches!(
             result,
@@ -4876,7 +4995,7 @@ mod tests {
             &mut payload,
             &mut fail_staging,
             &mut |_staging| Ok(()),
-            &mut |_| Ok(()),
+            &mut |_, _| Ok(()),
         );
         assert!(matches!(
             result,
@@ -4906,7 +5025,7 @@ mod tests {
             &mut payload,
             &mut |destination| DatabaseCopyAttempt::create_directory(destination.path()),
             &mut DatabaseCopyAttempt::cleanup,
-            &mut |_| Ok(()),
+            &mut |_, _| Ok(()),
         );
         assert!(matches!(result, Err(StorageError::Io(_))));
         assert_eq!(

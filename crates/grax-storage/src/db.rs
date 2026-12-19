@@ -11,7 +11,7 @@ use crate::kv::batch::{MutationBatch, SelectedMutationBatch};
 use crate::kv::codec::{Codec, CodecError, DecodedValue, LogicalValue};
 use crate::kv::family::CfId;
 #[cfg(any(test, feature = "fault-injection"))]
-use crate::kv::fault::FaultPlan;
+use crate::kv::fault::{CreateStep, FaultPlan};
 use crate::kv::identity::{
     refuse_unresolved_target, CompatibilityMismatch, DetectedIdentity, IntendedIdentity,
     LayoutFinding, RecordedEngine,
@@ -533,6 +533,7 @@ impl Database {
             memory,
             effects_sink,
             SelectedDatabaseOwner::create,
+            |_| Ok(()),
         )
     }
 
@@ -544,6 +545,7 @@ impl Database {
         memory: MemoryConfig,
         effects_sink: Box<dyn EffectsSink>,
         build_owner: impl FnOnce(&DatabaseTarget, usize) -> Result<SelectedDatabaseOwner, StorageError>,
+        after_initialization: impl FnOnce(&SelectedDatabaseOwner) -> Result<(), StorageError>,
     ) -> Result<Self, StorageError> {
         memory.validate()?;
         let target = resolve_for_create(path)?;
@@ -552,6 +554,7 @@ impl Database {
         let owner = build_owner(admission.target(), memory.store_cache)?;
         let uuid = DatabaseId(random_u128()?);
         initialize_fresh_database(&owner, uuid)?;
+        after_initialization(&owner)?;
         let path = admission.target().lock_identity().to_path_buf();
         let path_lock = admission.into_path_lock();
 
@@ -591,6 +594,7 @@ impl Database {
             |target, cache| {
                 SelectedDatabaseOwner::create_with_fault_plan_for_test(target, cache, plan)
             },
+            |owner| owner.create_step_for_test(CreateStep::AfterInitCommit),
         )
     }
 

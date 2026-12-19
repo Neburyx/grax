@@ -70,8 +70,8 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   **Not shown:** power loss, an operating-system crash, a partially synced log, or a crash at an
   arbitrary point in time (the kills are at fixed, deterministic points). The behaviour when the
   engine's own commit returns an I/O error is **not demonstrated**: no test here can produce one, and
-  it is carried to a later file-system or device-level fault harness. Initialization of a fresh store
-  is not claimed. A full-store flush at close is not provided, so recovery after a clean close may
+  it is carried to a later file-system or device-level fault harness. A create that is ended at the fixed points
+  tested leaves one of the states section 4 lists; a kill inside the engine's own create is not shown. A full-store flush at close is not provided, so recovery after a clean close may
   still replay the log.
 
 ## 3. ACID for the declared model (ADR-018)
@@ -93,6 +93,17 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
 - **Canonical-path / symlink** aliases are resolved so they cannot bypass the lock.
 - **Hard links are not refused:** a database is a directory, and nothing checks for hard links to the
   files inside it. Size figures count a shared file in each directory that holds it.
+- **An interrupted create** leaves, at the points the tests end it, one of three things: no directory
+  (ended before the directory was reserved); an empty directory, or one holding only engine files
+  without the Grax initialization, which `open` rejects (as not a Grax store, or as lacking its
+  schema); or a complete store (ended after the initialization commit was durable). `destroy` removes
+  a directory only if the engine can read its family inventory and it is exactly the Grax families
+  plus the engine's own `default` family (24 plus `default`); it refuses anything else, and `create`
+  never adopts any of them. A directory that `destroy` refuses because it is empty or its inventory
+  is incomplete or unreadable is **deleted by hand**; Grax writes no marker file in it. That differs
+  from a refusal because the store is held elsewhere (busy) or the directory is not removable
+  (permission), which clear when the holder ends or the permission is fixed. A crash leaves no
+  process-held state: the engine's lock goes with the process.
 
 ## 5. Transaction admission & bounded writes
 

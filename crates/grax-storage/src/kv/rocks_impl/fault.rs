@@ -35,16 +35,8 @@ impl RocksDatabaseOwner {
         _cache_size: usize,
         plan: FaultPlan,
     ) -> Result<Self, StorageError> {
-        let step = |step: CreateStep| match plan.take_create_step(step) {
-            None => Ok(()),
-            Some(CreateAction::Fail) => Err(StorageError::Io(format!(
-                "injected create failure at {step:?}"
-            ))),
-            Some(CreateAction::Abort(marker)) => {
-                publish_marker(&marker, step)?;
-                std::process::abort()
-            }
-        };
+        let step = |step: CreateStep| perform_create_step(&plan, step);
+        step(CreateStep::BeforeReservation)?;
         let native = create_reserved_around(
             target.path(),
             || step(CreateStep::AfterReservation),
@@ -54,6 +46,30 @@ impl RocksDatabaseOwner {
         let mut owner = Self::from_native(native);
         owner.faults = Some(plan);
         Ok(owner)
+    }
+
+    /// Runs what the owner's own plan armed for a create step that comes after the owner is built.
+    pub(crate) fn create_step_for_test(&self, step: CreateStep) -> Result<(), StorageError> {
+        match &self.faults {
+            Some(plan) => perform_create_step(plan, step),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Does what the plan armed for `step`: nothing, an injected failure, or a marker followed by the
+/// end of the process.
+#[cfg(any(test, feature = "fault-injection"))]
+fn perform_create_step(plan: &FaultPlan, step: CreateStep) -> Result<(), StorageError> {
+    match plan.take_create_step(step) {
+        None => Ok(()),
+        Some(CreateAction::Fail) => Err(StorageError::Io(format!(
+            "injected create failure at {step:?}"
+        ))),
+        Some(CreateAction::Abort(marker)) => {
+            publish_marker(&marker, step)?;
+            std::process::abort()
+        }
     }
 }
 

@@ -163,6 +163,7 @@ stages ([`xtask/src/main.rs`](xtask/src/main.rs)).
 - Topology is dispatched by enum, not `dyn Trait`. There is no general join operator in v1.
 - In the shipping crates, tokio is used only in `grax-server`, and never with `rt-multi-thread`.
 - `grax-wire` stays a leaf crate. The in-process `grax` library stays runtime-free.
+- A directory left by an interrupted create that `destroy` refuses because its family inventory is incomplete or unreadable is deleted by hand and carries no Grax marker file; a refusal because the store is held or not removable is a different case ([`spec/durability.md`](spec/durability.md) section 4).
 - Windows is not supported yet; `fence-windows` is a placeholder stub.
 
 ## License

@@ -27,13 +27,16 @@ pub enum FaultStatusKind {
     Incomplete,
 }
 
-/// A point inside the create of a store where a plan can inject a failure: once the leaf directory
-/// is reserved and before the engine is asked to create the store, or once the engine has created
-/// it and before the store is initialised.
+/// A point inside the create of a store where a plan can inject a failure or end the process, in
+/// the order the create reaches them: before the leaf directory is reserved, once it is reserved
+/// and before the engine is asked to create the store, once the engine has created the store and
+/// before it is initialised, and once the initialization commit is durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateStep {
+    BeforeReservation,
     AfterReservation,
     AfterEngineCreate,
+    AfterInitCommit,
 }
 
 /// What an armed create step does when the create reaches it.

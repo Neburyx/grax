@@ -204,8 +204,11 @@ implemented.
     replaces, truncates, re-keys or adopts an existing target. A redb file is refused with the same
     migration-required diagnostic (no schema); any other existing target (complete, incomplete, empty
     or unrecognised) is refused with an invalid-argument refusal carrying the intended identity and
-    the target's kind, once admission has passed: while another handle or process holds the path's
-    registration, `create` returns `DatabaseBusy` instead, before the target is examined. No automatic or in-place migration ships; the explicit offline migration
+    the target's kind. Path admission comes after the target is resolved and before the existing target
+    is examined, and its registry is process-local: while another handle in the same process holds the
+    path, `create` returns `DatabaseBusy` instead. An existing store held by another process is
+    refused with the invalid-argument refusal like any other existing target; `create` does not
+    attempt the engine's lock. No automatic or in-place migration ships; the explicit offline migration
     command remains a later deliverable. Until then, keep an older database together with the build
     that wrote it, and build a fresh database through the supported ingest path.
 

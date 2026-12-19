@@ -60,7 +60,8 @@ fn a_store_attempt_is_published_holding_only_its_lock() {
 }
 
 /// A destination, spelt as `spelling`, that an independent actor creates during the copy is kept
-/// and the attempt removed: the no-replace rename is what fails, with nothing appended.
+/// and the attempt removed: the no-replace rename is what fails, with nothing appended. The copy is
+/// the public one, through the lifecycle and with its files.
 fn keeps_an_independent_destination(tag: &str, spelling: impl FnOnce(&Path) -> PathBuf) {
     let (root, mut sandbox) = closed_store(tag);
     let (source, destination) = (root.join("source"), root.join("copy"));
@@ -74,7 +75,6 @@ fn keeps_an_independent_destination(tag: &str, spelling: impl FnOnce(&Path) -> P
                 .and_then(|()| std::fs::write(planted.join("theirs"), b"theirs"))
                 .map_err(|error| StorageError::Io(error.to_string()))
         })),
-        state_only: true,
         ..CopyProbe::default()
     };
 

@@ -29,8 +29,8 @@ const HOLD_ENTRY: &str = "hold_db_child_entrypoint";
 const CONTENDER_ENTRY: &str = "contender_child_entrypoint";
 const READY: Duration = Duration::from_secs(10);
 const RELEASE: Duration = Duration::from_secs(15);
-/// What a copy of a closed store says until directory copy is enabled.
-const ADMITTED: &str = "copying a directory database is not supported";
+/// What a copy says of a source that is a file or a pipe.
+const NOT_A_DIRECTORY: &str = "copy source is not a directory database";
 
 #[test]
 fn hold_db_child_entrypoint() {
@@ -40,6 +40,29 @@ fn hold_db_child_entrypoint() {
 #[test]
 fn contender_child_entrypoint() {
     contender::child_body();
+}
+
+/// What a copy carries, by name: kind, length and bytes of every entry but the directory itself and
+/// the lock file, which each store makes for itself. Nothing is followed or read through a link,
+/// and an empty file is not read.
+fn carried(store: &Path) -> std::collections::BTreeMap<PathBuf, (String, u64, Option<Vec<u8>>)> {
+    let mut tree = snapshot(store);
+    tree.retain(|name, _| name != Path::new(".") && name != Path::new("LOCK"));
+    let entry = |(name, entry): (PathBuf, tree_snapshot::Entry)| {
+        (name, (entry.kind, entry.length, entry.bytes))
+    };
+    tree.into_iter().map(entry).collect()
+}
+
+/// An admitted source copies every entry it holds, byte for byte, beside a lock file of its own (a
+/// regular, empty, single-link file, by status); the copy is then removed, so what follows sees no
+/// destination.
+fn copies(source: &Path, destination: &Path) {
+    copy_database(source, destination).unwrap();
+    assert_eq!(carried(destination), carried(source));
+    let lock = std::fs::symlink_metadata(destination.join("LOCK")).unwrap();
+    assert!(lock.is_file() && lock.len() == 0 && lock.nlink() == 1);
+    std::fs::remove_dir_all(destination).unwrap();
 }
 
 fn refusal(source: &Path, destination: &Path) -> String {
@@ -167,8 +190,7 @@ fn a_store_held_by_another_process_is_refused_and_nothing_is_created() {
     ));
 
     holder.release_and_reap(RELEASE);
-    assert!(refusal(&path, &destination).contains(ADMITTED));
-    assert!(!destination.exists());
+    copies(&path, &destination);
     holder.finish().unwrap();
 }
 
@@ -183,7 +205,7 @@ fn a_lock_file_that_is_not_a_single_empty_regular_file_is_refused_untouched() {
     let lock = store.join("LOCK");
     sandbox.record(&destination);
     sandbox.record(&alias);
-    assert!(refusal(&store, &destination).contains(ADMITTED));
+    copies(&store, &destination);
 
     for name in ["absent", "directory", "symlink", "fifo", "bytes", "linked"] {
         let reason = malform(name, &lock, &alias);
@@ -207,7 +229,7 @@ fn a_lock_file_that_is_not_a_single_empty_regular_file_is_refused_untouched() {
         }
         plain_lock(&lock);
     }
-    assert!(refusal(&store, &destination).contains(ADMITTED));
+    copies(&store, &destination);
     sandbox.finish().unwrap();
 }
 
@@ -256,8 +278,7 @@ fn a_source_lock_linked_to_an_incumbent_store_is_refused_and_the_incumbent_stays
     // so an independent process can open it. The authority that honours the child's lease stays.
     drop(incumbent);
     std::fs::remove_file(&lock).unwrap();
-    assert!(refusal(&incumbent_path, &destination).contains(ADMITTED));
-    assert!(!destination.exists());
+    copies(&incumbent_path, &destination);
     assert_eq!(
         run_open_contender(&incumbent_authority, CONTENDER_ENTRY),
         Outcome::Opened
@@ -292,7 +313,7 @@ fn a_copy_holds_its_source_against_other_processes_and_releases_it_on_return() {
     let mut destination_sandbox = Sandbox::new(destination_authority.clone());
     let destination = destination_authority.path().unwrap();
     let before = data_files(&path);
-    let (source_names, destination_names) = (inventory(&path), inventory(&destination));
+    let source_names = inventory(&path);
 
     let held = |source: &Path| {
         assert_eq!(
@@ -311,16 +332,9 @@ fn a_copy_holds_its_source_against_other_processes_and_releases_it_on_return() {
         );
         Ok(())
     };
-    let error = copy_database_probed(&path, &destination, probe(held)).unwrap_err();
-    assert!(
-        matches!(&error, StorageError::Io(text) if text.contains(ADMITTED)),
-        "{error:?}"
-    );
-    assert!(!destination.exists());
-    assert_eq!(
-        (inventory(&path), inventory(&destination)),
-        (source_names, destination_names)
-    );
+    copy_database_probed(&path, &destination, probe(held)).unwrap();
+    assert_eq!(inventory(&path), source_names);
+    assert_eq!(inventory(&destination), [destination.file_name().unwrap()]);
     assert_same(&before, &data_files(&path), "source data");
     assert_eq!(
         run_open_contender(&authority, CONTENDER_ENTRY),
@@ -402,7 +416,7 @@ fn an_entry_the_engine_does_not_own_is_refused_by_name_and_nothing_changes() {
         assert_same(&before, &around(&store), name);
         clear(&entry);
     }
-    assert!(refusal(&store, &destination).contains(ADMITTED));
+    copies(&store, &destination);
     sandbox.finish().unwrap();
 }
 
@@ -433,7 +447,7 @@ fn a_source_that_is_not_a_store_is_refused_and_only_a_directory_reaches_the_lock
 
     for kind in ["file", "fifo"] {
         plant(kind, &source, &source);
-        attempt(ADMITTED, false);
+        attempt(NOT_A_DIRECTORY, false);
         clear(&source);
     }
     std::fs::create_dir(&source).unwrap();
@@ -494,7 +508,7 @@ fn current_and_its_manifest_must_be_nonempty_regular_files() {
         clear(&path);
         std::fs::write(path, bytes).unwrap();
     }
-    assert!(refusal(&store, &destination).contains(ADMITTED));
+    copies(&store, &destination);
     sandbox.finish().unwrap();
 }
 
@@ -517,7 +531,7 @@ fn only_a_complete_family_set_is_admitted_whatever_the_metadata() {
     drop(rocksdb::DB::open(&options, &default_only).unwrap());
     drop(rocksdb::DB::open_cf(&options, &store, names().chain(["extra"])).unwrap());
 
-    assert!(refusal(&incomplete, &destination).contains(ADMITTED));
+    copies(&incomplete, &destination);
     for source in [&default_only, &store] {
         let before = around(source);
         let text = refusal(source, &destination);
@@ -538,16 +552,15 @@ fn engine_file_names_are_matched_whole_with_numbers_of_one_to_twenty_digits() {
         COMPACTION_PROGRESS-5.dbtmp";
     let refused = "18446744073709551616.sst 000000000000000000001.sst .sst MANIFEST- LOG.old. \
         12a.sst 12.SST 12.sst.bak MANIFEST-1.dbtmp manifest-18446744073709551615 \u{661}.sst";
-    for (names, reason) in [(admitted, ADMITTED), (refused, "not an engine file")] {
+    for (names, admit) in [(admitted, true), (refused, false)] {
         for name in names.split_whitespace() {
             let entry = store.join(name);
-            std::fs::File::create_new(&entry).unwrap();
+            let mut file = std::fs::File::create_new(&entry).unwrap();
+            std::io::Write::write_all(&mut file, name.as_bytes()).unwrap();
             let before = around(&store);
-            let text = refusal(&store, &destination);
-            if reason == ADMITTED {
-                assert!(text.contains(reason), "{name}: {text}");
-            } else {
-                assert_names(&text, &entry, reason);
+            match admit {
+                true => copies(&store, &destination),
+                false => assert_names(&refusal(&store, &destination), &entry, "not an engine file"),
             }
             assert_same(&before, &around(&store), name);
             std::fs::remove_file(&entry).unwrap();

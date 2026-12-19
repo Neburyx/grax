@@ -35,7 +35,7 @@ fn assert_refused(error: StorageError, reason: &str) {
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-const WRONG_SOURCE_KIND: &str = "copying a directory database is not supported";
+const WRONG_SOURCE_KIND: &str = "copy source is not a directory database";
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 const NOT_A_CLOSED_STORE: &str = "not a closed store";
 
@@ -122,7 +122,7 @@ fn selected_copy_refuses_live_endpoints_and_releases_both_locks_for_retry() {
     destroy_database(source).unwrap();
 }
 
-#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn selected_copy_succeeds_after_live_endpoints_close() {
     let source = temp_path("copy-closed-source");
@@ -233,8 +233,7 @@ fn selected_copy_refuses_symlinked_parent_spellings_without_mutation() {
     std::fs::remove_dir(parent).unwrap();
 }
 
-#[cfg(unix)]
-#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn selected_copy_permission_failure_preserves_source_and_releases_locks_when_enforced() {
     use std::os::unix::fs::PermissionsExt;

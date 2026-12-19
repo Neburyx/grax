@@ -92,6 +92,7 @@ pub(crate) enum DatabaseCopyAttempt {
 }
 
 impl DatabaseCopyAttempt {
+    #[cfg(test)]
     fn create_directory(destination: &Path) -> Result<Self, StorageError> {
         Ok(Self::Directory {
             ownership: Some(create_owned_directory_attempt(destination)?),
@@ -121,6 +122,7 @@ impl DatabaseCopyAttempt {
     }
 
     /// Flushes a store attempt's lock file through its held descriptor, then the staging directory.
+    #[cfg(test)]
     fn finish_payload(&mut self) -> Result<(), StorageError> {
         self.finish_payload_with(&mut |_| Ok(()))
     }
@@ -145,6 +147,7 @@ impl DatabaseCopyAttempt {
         }
     }
 
+    #[cfg(test)]
     fn publish(
         &mut self,
         destination: &Path,
@@ -187,7 +190,7 @@ impl DatabaseCopyAttempt {
     }
 
     /// Removes what the attempt made: under its staging claim, or once published under the copy's.
-    fn cleanup(&mut self) -> Result<(), StorageError> {
+    pub(crate) fn cleanup(&mut self) -> Result<(), StorageError> {
         self.cleanup_with(&mut |_, _| Ok(()))
     }
 
@@ -228,6 +231,13 @@ impl DatabaseCopyAttempt {
         }
     }
 
+    #[cfg(any(
+        test,
+        feature = "fault-injection",
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android"
+    ))]
     fn directory_ownership(&self) -> Result<&OwnedDirectoryTarget, StorageError> {
         match self {
             Self::Directory {
@@ -239,6 +249,7 @@ impl DatabaseCopyAttempt {
         }
     }
 
+    #[cfg(test)]
     fn into_directory_ownership(mut self) -> Result<OwnedDirectoryTarget, StorageError> {
         match &mut self {
             Self::Directory { ownership } => ownership.take().ok_or_else(|| {
@@ -441,19 +452,29 @@ pub fn destroy_database(path: impl AsRef<Path>) -> Result<(), StorageError> {
     SelectedDatabaseLifecycle::destroy(&target)
 }
 
-/// Copy one closed database through the selected storage lifecycle. The retained API currently
-/// refuses a directory database, which is the only kind there is, so a call that passes the
-/// preflight validation (which can itself return other errors, such as a busy database) returns the
-/// unsupported-copy error until directory copy exists.
+/// Copy one closed database through the selected storage lifecycle, into a new directory that
+/// holds only the engine's own files; the copy of a complete Grax store opens as the same
+/// database. A platform that cannot anchor the copy refuses it before anything is locked or
+/// created; a failed copy removes only its own staging directory.
 ///
 /// Before anything is created, the call takes this process's exclusive engine lock on the source
 /// store's `LOCK` file, through a descriptor opened by name without following links, and holds it
 /// until it returns. The file is classified by status before it is opened and must be a
-/// single-link, empty, regular file; another process holding the lock is `DatabaseBusy`.
+/// single-link, empty, regular file, or the source is refused as not a closed store; another
+/// process holding the lock is `DatabaseBusy`. Once the lock is held, before publication and after
+/// the final flush, the call checks that the source path still names the directory it pinned and
+/// that the name `LOCK` still reaches the locked file as its only link. A replacement it detects
+/// keeps the copy from completing, but a process that opens a replacement lock file may be
+/// admitted before the check detects it. These checks, like the rest of the copy, assume that the
+/// source and destination parents name the same directories for the whole call.
 ///
 /// The source directory must hold only files the engine owns, found by status without following
 /// links. Any other entry, a symlink or a subdirectory included, is refused by name, and so is a
-/// destination inside the source.
+/// destination inside the source. A directory that holds a complete set of column families copies
+/// as it is: a complete Grax store opens as the same database, while a directory left by an
+/// interrupted create copies as one and need not open. Source files other than `LOCK` that are
+/// hard-linked elsewhere are copied by content and do not stop the copy, so another clone that
+/// still writes a shared file is not detected.
 ///
 /// What the guard does not cover (accepted residue):
 /// 1. Two stores in one process whose `LOCK` names reach one inode by symlink or hard link,
@@ -464,6 +485,24 @@ pub fn destroy_database(path: impl AsRef<Path>) -> Result<(), StorageError> {
 /// 5. An external `ln` to the source `LOCK` during the copy.
 /// 6. A failed native open by another process can create or rotate `LOG` and `LOG.old.<n>` before
 ///    it reaches the lock, so changes to those files are not evidence of a copy fault.
+///
+/// A failure before publication removes only the attempt's own staging directory. After
+/// publication the destination is rolled back, and ends absent and durable; absent with durability
+/// unproven, when the parent flush fails; partly removed, with the rest left in a
+/// `.grax-destroy-<id>` directory and never put back; retained as the filled attempt directory,
+/// whose contents and durability are not asserted, when the rollback rename fails; or in a state
+/// the error calls unknown. A cleanup failure is reported with the failure that caused it and names
+/// what is kept (`retained at <path>`). A destination that another actor created independently is
+/// not removed: an object found not to be the attempt's directory before it is moved aside stays
+/// in place and the error says it was replaced; one found after it was moved aside is put back by
+/// a no-replace rename, and when that fails it stays at the `.grax-destroy-<id>` location the error
+/// names. When the content is removed but its `.grax-destroy-<id>` directory cannot be, that
+/// directory remains, empty. A full device is `NoSpace` when cleanup succeeded, and an I/O error
+/// naming both failures when it did not.
+///
+/// A `.grax-copy-dir-*` or `.grax-destroy-*` directory beside the destination is deleted by hand
+/// only after confirming that its attempt is abandoned; an unlocked or absent `LOCK` alone is not
+/// enough.
 pub fn copy_database(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
@@ -528,8 +567,8 @@ pub struct CopyProbe<'a> {
     /// manifest, the copy makes the staging store directory and publishes it as it is, for tests
     /// of what an attempt leaves. No source file is opened for the copy itself.
     pub state_only: bool,
-    /// Copies the source's files for real into an attempt made here, as `copy_database` will once
-    /// it is enabled; until then the adapter refuses to make the attempt. Ignored with `state_only`.
+    /// Copies the source's files into an attempt made here, where a step can fail it, instead of
+    /// one made through the lifecycle. Ignored with `state_only`.
     pub copy_files: bool,
     /// Runs with each source file's path before the copy opens or creates anything for it; an
     /// error ends the copy.
@@ -1445,13 +1484,7 @@ fn measure_directory_physical_bytes(
     )))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "compiled neutral directory-copy contract; the selected backend refuses copies, so only contract fixtures consume it"
-    )
-)]
+#[cfg(test)]
 fn copy_owned_directory(
     source: &OwnedDirectoryTarget,
     destination: &Path,
@@ -1467,6 +1500,7 @@ fn copy_owned_directory(
     )
 }
 
+#[cfg(test)]
 fn copy_owned_directory_with(
     source_ownership: &OwnedDirectoryTarget,
     destination_path: &Path,
@@ -1532,7 +1566,10 @@ const fn directory_copy_supported() -> bool {
     ))
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(all(
+    test,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 fn copy_owned_directory_payload(
     source: &OwnedDirectoryTarget,
     destination: &OwnedDirectoryTarget,
@@ -1555,7 +1592,10 @@ fn copy_owned_directory_payload(
     )
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(all(
+    test,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 fn validate_open_owned_directory(
     directory: &impl std::os::fd::AsFd,
     ownership: &OwnedDirectoryTarget,
@@ -1603,7 +1643,10 @@ fn validate_open_owned_directory(
     Ok(())
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(all(
+    test,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
 fn copy_open_directory_contents(
     source: &impl std::os::fd::AsFd,
     destination: &impl std::os::fd::AsFd,
@@ -1703,7 +1746,10 @@ fn copy_open_directory_contents(
     Ok(())
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+#[cfg(all(
+    test,
+    not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
+))]
 fn copy_owned_directory_payload(
     _source: &OwnedDirectoryTarget,
     _destination: &OwnedDirectoryTarget,
@@ -1892,6 +1938,7 @@ fn validate_locked_copy_target(
     Ok(())
 }
 
+#[cfg(test)]
 fn create_owned_directory_attempt(
     destination: &Path,
 ) -> Result<OwnedDirectoryTarget, StorageError> {
@@ -4536,6 +4583,7 @@ mod tests {
 
     /// A closed database made by the selected engine, beside the path a copy is to publish and a
     /// file the copy does not own.
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     struct CopyFixture {
         root: super::super::identity::rejection_support::ScratchRoot,
         source: PathBuf,
@@ -4543,6 +4591,7 @@ mod tests {
         source_before: std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
     }
 
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     impl CopyFixture {
         fn new() -> Self {
             let root = super::super::identity::rejection_support::ScratchRoot::new();
@@ -4575,8 +4624,10 @@ mod tests {
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
                 .filter(|path| {
-                    path.file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with(".grax-copy-"))
+                    path.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        name.starts_with(".grax-copy-") || name.starts_with(".grax-destroy-")
+                    })
                 })
                 .collect()
         }
@@ -4987,11 +5038,12 @@ mod tests {
         names
     }
 
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     fn write_partial_payload(attempt: &DatabaseCopyAttempt) -> Result<(), StorageError> {
         std::fs::write(attempt.staging_path().join("partial"), b"partial").map_err(io_error)
     }
 
-    #[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
     fn failed_partial_directory_copy_removes_only_its_staging_directory_and_releases_locks() {
         let fixture = CopyFixture::new();
@@ -5020,7 +5072,7 @@ mod tests {
         fixture.assert_copies_now();
     }
 
-    #[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
     fn directory_cleanup_failure_never_publishes_or_removes_the_requested_destination() {
         let fixture = CopyFixture::new();
@@ -5059,7 +5111,7 @@ mod tests {
         fixture.assert_copies_now();
     }
 
-    #[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
     fn staging_failure_on_a_real_store_preserves_it_and_lock_reuse() {
         let fixture = CopyFixture::new();
@@ -5095,7 +5147,7 @@ mod tests {
         fixture.assert_copies_now();
     }
 
-    #[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
     fn destination_created_during_a_directory_payload_is_preserved_and_staging_is_cleaned() {
         let fixture = CopyFixture::new();

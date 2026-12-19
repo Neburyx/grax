@@ -39,6 +39,8 @@ use crate::StorageError;
 use super::{
     codec::{CodecError, LogicalValue},
     family::CfId,
+    identity::{refuse_existing_target, refuse_unresolved_target},
+    lifecycle::{resolve_portable_target, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind},
     owner::InitializationSession,
 };
 pub(crate) use batch::RocksMutationBatch;
@@ -237,12 +239,22 @@ impl InitializationSession for RocksInitializationSession<'_> {
     }
 }
 
-/// The refusal of a create whose target is already there.
+/// The refusal of a create whose reservation met an existing entry. The target is resolved again, so
+/// the refusal is the one admission would have given. An entry that does not resolve is classified
+/// from a no-follow look taken afterwards: `Other` for a symlink that was seen, otherwise no kind.
+/// Inspection that fails here never replaces the typed refusal.
 fn target_exists(path: &Path) -> StorageError {
-    StorageError::Io(format!(
-        "database target already exists: {}",
-        path.display()
-    ))
+    let intended = RocksDatabaseLifecycle::ENGINE;
+    match resolve_portable_target(path) {
+        Ok(existing) if !matches!(existing, DatabaseTarget::Missing { .. }) => {
+            refuse_existing_target(&existing, intended)
+        }
+        Ok(_) | Err(_) => {
+            let seen_link = std::fs::symlink_metadata(path)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink());
+            refuse_unresolved_target(intended, seen_link.then_some(DatabaseTargetKind::Other))
+        }
+    }
 }
 
 fn codec_error(error: CodecError) -> StorageError {
@@ -262,7 +274,9 @@ mod tests {
     use super::fixtures::{assert_layout_rejection, expect_err, owner_without, raw_rows, resolve};
     use super::scratch::{fabricate_store, tree_contents, ScratchDir};
     use super::*;
-    use crate::kv::identity::rejection_support::assert_target_exists;
+    #[cfg(unix)]
+    use crate::kv::identity::rejection_support::assert_target_exists_observed;
+    use crate::kv::identity::rejection_support::{self, assert_target_exists};
     use crate::kv::identity::{EngineIdentity, LayoutFinding, RecordedEngine};
     use crate::kv::lifecycle::{DatabaseLifecycle, DatabaseTargetKind};
     use crate::kv::owner::DatabaseOwner;
@@ -397,25 +411,122 @@ mod tests {
     }
 
     #[test]
-    fn create_refuses_a_directory_that_appears_after_the_check() {
+    fn create_refuses_a_target_that_appears_after_the_check() {
         let dir = ScratchDir::new();
-        let empty = dir.root().join("empty-directory");
-        let foreign = dir.root().join("foreign-directory");
-        let targets = [resolve(&empty), resolve(&foreign)];
+        let names = ["empty", "foreign", "file", "engine-shaped", "other-engine"];
+        let [empty, foreign, file, engine_shaped, other_engine] =
+            names.map(|name| dir.root().join(name));
+        let targets = [&empty, &foreign, &file, &engine_shaped, &other_engine].map(|p| resolve(p));
         std::fs::create_dir(&empty).unwrap();
         std::fs::create_dir(&foreign).unwrap();
         std::fs::write(foreign.join("keep"), b"foreign bytes").unwrap();
+        std::fs::write(&file, b"not a store").unwrap();
+        std::fs::create_dir(&engine_shaped).unwrap();
+        std::fs::write(engine_shaped.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+        std::fs::write(&other_engine, rejection_support::REDB_HEADER).unwrap();
         let before = tree_contents(dir.root());
 
-        for target in &targets {
+        let intended = EngineIdentity::RocksDb;
+        let expected = [
+            (DatabaseTargetKind::Directory, RecordedEngine::NotRead),
+            (DatabaseTargetKind::Directory, RecordedEngine::NotRead),
+            (DatabaseTargetKind::File, RecordedEngine::NotRead),
+            (
+                DatabaseTargetKind::Directory,
+                RecordedEngine::FromShape(intended),
+            ),
+        ];
+        for (target, (kind, engine)) in targets.iter().zip(expected) {
             let error = expect_err(RocksDatabaseOwner::create(target, 0));
-            assert!(
-                matches!(&error, StorageError::Io(text)
-                    if text.starts_with("database target already exists: ")),
-                "{error:?}"
-            );
+            assert_target_exists(&error, intended, kind, engine);
         }
+        let error = expect_err(RocksDatabaseOwner::create(&targets[4], 0));
+        rejection_support::assert_shape_migration_required(
+            &error,
+            intended,
+            DatabaseTargetKind::File,
+            EngineIdentity::Redb,
+        );
         assert_eq!(tree_contents(dir.root()), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_exists_stays_typed_when_the_target_cannot_be_resolved() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let intended = EngineIdentity::RocksDb;
+        let dir = ScratchDir::new();
+
+        let absent = dir.root().join("absent");
+        assert_target_exists_observed(
+            &target_exists(&absent),
+            intended,
+            None,
+            RecordedEngine::NotRead,
+        );
+
+        let (first, second) = (dir.root().join("first"), dir.root().join("second"));
+        symlink(&second, &first).unwrap();
+        symlink(&first, &second).unwrap();
+        assert!(resolve_portable_target(&first).is_err());
+        assert_target_exists_observed(
+            &target_exists(&first),
+            intended,
+            Some(DatabaseTargetKind::Other),
+            RecordedEngine::NotRead,
+        );
+        assert_eq!(std::fs::read_link(&first).unwrap(), second);
+        assert_eq!(std::fs::read_link(&second).unwrap(), first);
+
+        /// Puts a directory's saved permissions back: checked on the normal path, and retried
+        /// without panicking if the test unwinds first.
+        struct Restore {
+            path: PathBuf,
+            original: Option<std::fs::Permissions>,
+        }
+        impl Restore {
+            fn apply(&mut self) -> std::io::Result<()> {
+                if let Some(original) = &self.original {
+                    std::fs::set_permissions(&self.path, original.clone())?;
+                    self.original = None;
+                }
+                Ok(())
+            }
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Err(error) = self.apply() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "permissions not restored on {}: {error}",
+                        self.path.display()
+                    );
+                }
+            }
+        }
+        let locked = dir.root().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let hidden = locked.join("target");
+        let mut restore = Restore {
+            original: Some(std::fs::metadata(&locked).unwrap().permissions()),
+            path: locked.clone(),
+        };
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let enforced = std::fs::symlink_metadata(&hidden)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+            && resolve_portable_target(&hidden).is_err();
+        assert!(
+            enforced,
+            "directory permissions are not enforced for this user"
+        );
+        assert_target_exists_observed(
+            &target_exists(&hidden),
+            intended,
+            None,
+            RecordedEngine::NotRead,
+        );
+        restore.apply().unwrap();
     }
 
     #[test]

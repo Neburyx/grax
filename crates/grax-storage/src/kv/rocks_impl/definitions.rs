@@ -232,6 +232,9 @@ mod tests {
 
     use super::super::scratch::{tree_contents, ScratchDir};
     use super::*;
+    use crate::kv::identity::rejection_support::assert_target_exists;
+    use crate::kv::identity::{EngineIdentity, RecordedEngine};
+    use crate::kv::lifecycle::DatabaseTargetKind;
 
     const EXPECTED_NAMES: [&str; 24] = [
         "meta",
@@ -538,10 +541,12 @@ mod tests {
         std::fs::create_dir(dir.store()).unwrap();
         let before = tree_contents(dir.root());
 
-        let text = text_of(create_reserved(&dir.store()).err().unwrap());
-        assert!(
-            text.starts_with("database target already exists: "),
-            "{text}"
+        let error = create_reserved(&dir.store()).err().unwrap();
+        assert_target_exists(
+            &error,
+            EngineIdentity::RocksDb,
+            DatabaseTargetKind::Directory,
+            RecordedEngine::NotRead,
         );
         assert!(dir.store().is_dir());
         assert_eq!(tree_contents(dir.root()), before);
@@ -558,11 +563,16 @@ mod tests {
         std::fs::write(&file, b"not a store").unwrap();
         let before = tree_contents(dir.root());
 
-        for path in [&foreign, &file] {
-            let text = text_of(create_reserved(path).err().unwrap());
-            assert!(
-                text.starts_with("database target already exists: "),
-                "{text}"
+        for (path, kind) in [
+            (&foreign, DatabaseTargetKind::Directory),
+            (&file, DatabaseTargetKind::File),
+        ] {
+            let error = create_reserved(path).err().unwrap();
+            assert_target_exists(
+                &error,
+                EngineIdentity::RocksDb,
+                kind,
+                RecordedEngine::NotRead,
             );
         }
         assert_eq!(tree_contents(dir.root()), before);

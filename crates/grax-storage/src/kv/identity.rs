@@ -196,18 +196,36 @@ fn shape_mismatch(
     intended: EngineIdentity,
     engine: RecordedEngine,
 ) -> CompatibilityMismatch {
+    shape_mismatch_of(target.kind(), intended, engine)
+}
+
+fn shape_mismatch_of(
+    kind: Option<DatabaseTargetKind>,
+    intended: EngineIdentity,
+    engine: RecordedEngine,
+) -> CompatibilityMismatch {
     CompatibilityMismatch {
         intended: IntendedIdentity {
             engine: intended,
             schema: u64::from(tables::SCHEMA_VERSION),
         },
         detected: DetectedIdentity {
-            target_kind: target.kind(),
+            target_kind: kind,
             engine,
             schema: None,
             layout: LayoutFinding::NotInspected,
         },
     }
+}
+
+/// The refusal for a create whose target exists but could not be resolved. `kind` is `Some(Other)`
+/// only when an existing symlink was observed, and `None` when no target was observed or its kind
+/// could not be established. The engine is not read and no layout is inspected.
+pub(crate) fn refuse_unresolved_target(
+    intended: EngineIdentity,
+    kind: Option<DatabaseTargetKind>,
+) -> StorageError {
+    StorageError::target_exists(shape_mismatch_of(kind, intended, RecordedEngine::NotRead))
 }
 
 /// Refuse a target whose shape belongs to an engine other than `intended`, before that engine
@@ -451,6 +469,33 @@ pub(crate) mod rejection_support {
             StorageError::TargetExists { compatibility } => {
                 assert_eq!(**compatibility, shape_only_value(intended, kind, engine));
             }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    /// [`assert_target_exists`] for a refusal whose target kind may be unknown.
+    #[cfg(unix)]
+    pub(crate) fn assert_target_exists_observed(
+        error: &StorageError,
+        intended: EngineIdentity,
+        kind: Option<DatabaseTargetKind>,
+        engine: RecordedEngine,
+    ) {
+        assert_eq!(error.code(), ErrorCode::InvalidArgument, "{error:?}");
+        let expected = CompatibilityMismatch {
+            intended: IntendedIdentity {
+                engine: intended,
+                schema: u64::from(tables::SCHEMA_VERSION),
+            },
+            detected: DetectedIdentity {
+                target_kind: kind,
+                engine,
+                schema: None,
+                layout: LayoutFinding::NotInspected,
+            },
+        };
+        match error {
+            StorageError::TargetExists { compatibility } => assert_eq!(**compatibility, expected),
             other => panic!("unexpected error {other:?}"),
         }
     }

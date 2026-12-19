@@ -13,11 +13,12 @@ use crate::kv::family::CfId;
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::fault::FaultPlan;
 use crate::kv::identity::{
-    CompatibilityMismatch, DetectedIdentity, IntendedIdentity, LayoutFinding, RecordedEngine,
+    refuse_unresolved_target, CompatibilityMismatch, DetectedIdentity, IntendedIdentity,
+    LayoutFinding, RecordedEngine,
 };
 use crate::kv::lifecycle::{
-    database_physical_bytes, DatabaseLifecycle, DatabaseTargetKind, MaintenanceOutcome,
-    MeasurementAvailability, SelectedDatabaseLifecycle,
+    database_physical_bytes, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
+    MaintenanceOutcome, MeasurementAvailability, SelectedDatabaseLifecycle,
 };
 use crate::kv::owner::{
     DatabaseOwner, InitializationSession, SelectedDatabaseOwner, SelectedInitializationSession,
@@ -493,7 +494,8 @@ pub type StoreRows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
 
 impl Database {
     /// Create a new database, generating and persisting a fresh lineage UUID. It refuses a target
-    /// that already exists: it never replaces, truncates, re-keys or adopts one.
+    /// that already exists, whatever its kind, with a typed refusal: it never replaces, truncates,
+    /// re-keys or adopts one.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::create_with_limits(path, WriteLimits::default())
     }
@@ -527,7 +529,7 @@ impl Database {
     ) -> Result<Self, StorageError> {
         memory.validate()?;
         let path = path.as_ref().to_path_buf();
-        let target = SelectedDatabaseLifecycle::resolve_target(&path)?;
+        let target = resolve_for_create(&path)?;
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_create(admission.target())?;
         let owner = SelectedDatabaseOwner::create(admission.target(), memory.store_cache)?;
@@ -567,7 +569,7 @@ impl Database {
         let memory = MemoryConfig::default();
         memory.validate()?;
         let path = path.as_ref().to_path_buf();
-        let target = SelectedDatabaseLifecycle::resolve_target(&path)?;
+        let target = resolve_for_create(&path)?;
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_create(admission.target())?;
         let owner = SelectedDatabaseOwner::create_with_fault_plan_for_test(
@@ -2122,6 +2124,21 @@ fn intern_neutral(
     session.blind_put(rev, LogicalValue::U32(id), LogicalValue::Utf8(name))?;
     cost.add(1, name.len() as u64 + 4);
     Ok((id, cost))
+}
+
+/// Resolve the target of a create. A path that is itself a symlink the resolver cannot follow (a
+/// loop) is an existing target, so it gets the same typed refusal as one that resolves; any other
+/// resolution failure is reported unchanged.
+fn resolve_for_create(path: &Path) -> Result<DatabaseTarget, StorageError> {
+    SelectedDatabaseLifecycle::resolve_target(path).map_err(
+        |error| match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => refuse_unresolved_target(
+                SelectedDatabaseLifecycle::ENGINE,
+                Some(DatabaseTargetKind::Other),
+            ),
+            _ => error,
+        },
+    )
 }
 
 /// Initialize a freshly created, empty database: open every family once (auto-creating it) and

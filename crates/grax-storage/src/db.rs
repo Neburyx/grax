@@ -622,6 +622,25 @@ impl Database {
         self.core.owner.store_rows_for_test()
     }
 
+    /// **Test seam** (schema-rejection proofs): every row of every family of a closed store, read
+    /// after a native open that does not validate the schema. Admission, the family inventory and
+    /// the empty-`default` check still apply. It opens the engine itself, so it must not be called
+    /// while any process holds the store, and it leaves its own residue in the directory.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn closed_store_rows_for_test(path: impl AsRef<Path>) -> Result<StoreRows, StorageError> {
+        let target = SelectedDatabaseLifecycle::resolve_target(path.as_ref())?;
+        let admission = DatabaseAdmission::acquire(target)?;
+        SelectedDatabaseLifecycle::validate_open(admission.target())?;
+        let owner =
+            SelectedDatabaseOwner::open(admission.target(), MemoryConfig::default().store_cache)?;
+        let rows = owner.store_rows_for_test();
+        // The engine closes before the path registration is released.
+        drop(owner);
+        drop(admission);
+        rows
+    }
+
     /// **Test seam** (live-read refusal proofs): how many writes this database has refused because a
     /// cursor or read callback was still live on the write session that attempted them.
     #[cfg(any(test, feature = "fault-injection"))]

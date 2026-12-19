@@ -191,3 +191,69 @@ fn an_attempt_that_fails_at_allocation_or_pin_leaves_exactly_what_it_made() {
     assert_eq!(observe(&before, &snapshot(&source)), Observation::Exact);
     sandbox.finish().unwrap();
 }
+
+#[test]
+fn a_source_lock_replaced_before_the_rename_is_refused_before_anything_is_published() {
+    let (root, mut sandbox) = closed_store("attempt-recheck");
+    let (source, destination) = (root.join("source"), root.join("copy"));
+    sandbox.record(&destination);
+    // After the attempt exists and before it is published, the source's lock is swapped and an
+    // independent destination appears: only a check before the rename can fail with the lock's
+    // diagnostic, since the rename itself would be refused and say so.
+    let swap = |_: &Path| {
+        std::fs::rename(source.join("LOCK"), source.join("LOCK.held")).unwrap();
+        std::fs::File::create_new(source.join("LOCK")).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+    };
+    let probe = CopyProbe {
+        state_only: true,
+        after_attempt_created: Some(Box::new(swap)),
+        ..CopyProbe::default()
+    };
+
+    let error = copy_database_probed(&source, &destination, probe);
+
+    assert!(matches!(error, Err(StorageError::Io(text)) if text.contains("LOCK changed")));
+    assert_eq!(names(&root), ["copy", "source"]);
+    assert!(names(&destination).is_empty());
+    std::fs::remove_file(source.join("LOCK")).unwrap();
+    std::fs::rename(source.join("LOCK.held"), source.join("LOCK")).unwrap();
+    sandbox.finish().unwrap();
+}
+
+#[test]
+fn a_source_lock_replaced_after_publication_rolls_the_copy_back() {
+    let (root, mut sandbox) = closed_store("attempt-rollback");
+    let (source, destination) = (root.join("source"), root.join("copy"));
+    sandbox.record(&destination);
+    let before = snapshot(&source);
+    // The destination is published and its parent flushed; the source's lock is swapped before
+    // the last check of the source.
+    let swap = |published: &Path| {
+        assert_eq!(names(published), ["LOCK"]);
+        let lock = std::fs::symlink_metadata(published.join("LOCK")).unwrap();
+        assert!(lock.is_file() && lock.len() == 0 && lock.nlink() == 1);
+        std::fs::rename(source.join("LOCK"), source.join("LOCK.held")).unwrap();
+        std::fs::File::create_new(source.join("LOCK")).unwrap();
+    };
+    let probe = CopyProbe {
+        state_only: true,
+        after_published: Some(Box::new(swap)),
+        ..CopyProbe::default()
+    };
+
+    let error = copy_database_probed(&source, &destination, probe);
+
+    let Err(StorageError::Io(text)) = error else {
+        panic!("a source changed after publication must fail the copy");
+    };
+    assert!(
+        text.contains("LOCK changed") && !text.contains("also failed"),
+        "{text}"
+    );
+    assert_eq!(names(&root), ["source"]);
+    std::fs::remove_file(source.join("LOCK")).unwrap();
+    std::fs::rename(source.join("LOCK.held"), source.join("LOCK")).unwrap();
+    assert_eq!(observe(&before, &snapshot(&source)), Observation::Exact);
+    sandbox.finish().unwrap();
+}

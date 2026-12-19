@@ -120,14 +120,18 @@ impl DatabaseCopyAttempt {
         })
     }
 
-    /// Flushes a store attempt's lock file through the descriptor the attempt holds.
+    /// Flushes a store attempt's lock file through its held descriptor, then the staging directory.
     fn finish_payload(&mut self) -> Result<(), StorageError> {
         match self {
-            Self::Directory { ownership } => match ownership.as_ref().and_then(|o| o.lock.as_ref())
-            {
-                Some(lock) => lock.sync_all().map_err(io_error),
-                None => Ok(()),
-            },
+            Self::Directory { ownership } => {
+                let Some(owned) = ownership.as_ref() else {
+                    return Ok(());
+                };
+                if let Some(lock) = owned.lock.as_ref() {
+                    lock.sync_all().map_err(io_error)?;
+                }
+                owned.pin.sync()
+            }
         }
     }
 
@@ -151,18 +155,22 @@ impl DatabaseCopyAttempt {
                 owned.path = destination.to_path_buf();
                 owned.lock_identity = destination_lock_identity.to_path_buf();
                 owned.registration = None;
-                Ok(())
+                flush_parent(destination_lock_identity)
             }
         }
     }
 
+    /// Removes what the attempt made: under its staging claim, or once published under the copy's.
     fn cleanup(&mut self) -> Result<(), StorageError> {
         match self {
             Self::Directory { ownership } => {
                 let owned = ownership.as_ref().ok_or_else(|| {
                     StorageError::Io("directory copy attempt was already consumed".to_owned())
                 })?;
-                destroy_owned_directory(owned)
+                match owned.registration {
+                    Some(_) => destroy_owned_directory(owned),
+                    None => roll_back_published(owned),
+                }
             }
         }
     }
@@ -275,6 +283,9 @@ pub struct OwnedDirectoryTarget {
     pin: DirectoryPin,
     /// The engine lock a store attempt creates once, takes, and holds until the token is dropped.
     lock: Option<std::fs::File>,
+    /// Quarantined pathnames still holding residue; released after the lock descriptor above.
+    #[cfg(not(windows))]
+    quarantine: std::sync::Mutex<Vec<PathLock>>,
     /// This process's claim on the staging pathname, held from allocation until publication. A
     /// token that holds it is its own cleanup authority and does not claim the path again.
     registration: Option<PathLock>,
@@ -321,6 +332,16 @@ impl DirectoryPin {
 
     #[cfg(not(unix))]
     fn verify(&self, _expected: DirectoryIdentity) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn sync(&self) -> Result<(), StorageError> {
+        rustix::fs::fsync(&self.0).map_err(io_error)
+    }
+
+    #[cfg(not(unix))]
+    fn sync(&self) -> Result<(), StorageError> {
         Ok(())
     }
 
@@ -433,6 +454,8 @@ pub struct CopyProbe<'a> {
     /// With `state_only`: runs with the staging directory once the attempt exists, while it holds
     /// the directory.
     pub after_attempt_created: Option<AttemptHook<'a>>,
+    /// Runs with the destination once published and flushed, before the last check of the source.
+    pub after_published: Option<AttemptHook<'a>>,
 }
 
 /// A closure run with a path.
@@ -489,11 +512,27 @@ pub fn copy_database_probed(
             Ok(attempt)
         },
         &mut DatabaseCopyAttempt::cleanup,
-        &mut |path| match probe.after_source_locked.as_mut() {
-            Some(hook) => hook(path),
-            None => Ok(()),
+        &mut |point| match point {
+            CopyPoint::SourceLocked => match probe.after_source_locked.as_mut() {
+                Some(hook) => hook(source.as_ref()),
+                None => Ok(()),
+            },
+            CopyPoint::Published => {
+                if let Some(hook) = probe.after_published.as_mut() {
+                    hook(destination.as_ref());
+                }
+                Ok(())
+            }
         },
     )
+}
+
+/// A point in a copy at which the caller may act, and fail the copy.
+enum CopyPoint {
+    /// The source is locked as a closed store.
+    SourceLocked,
+    /// Published and the parent flushed; the last check of the source is still to come.
+    Published,
 }
 
 fn copy_database_with(
@@ -503,7 +542,7 @@ fn copy_database_with(
     copy_payload: &mut impl FnMut(&DatabaseTarget, &mut DatabaseCopyAttempt) -> Result<(), StorageError>,
     create_attempt: &mut impl FnMut(&DatabaseTarget) -> Result<DatabaseCopyAttempt, StorageError>,
     cleanup: &mut impl FnMut(&mut DatabaseCopyAttempt) -> Result<(), StorageError>,
-    after_source_locked: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    at: &mut impl FnMut(CopyPoint) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     if !supported {
         return Err(StorageError::Io(
@@ -552,21 +591,26 @@ fn copy_database_with(
         )));
     }
     let closed_source = SelectedDatabaseLifecycle::admit_closed_source(&locked_source)?;
-    after_source_locked(locked_source.path())?;
+    at(CopyPoint::SourceLocked)?;
     // Nothing run while the lock was held may have replaced the named directory or lock.
     closed_source.revalidate()?;
     SelectedDatabaseLifecycle::validate_copy_source(&locked_source, &closed_source)?;
 
     let mut attempt = create_attempt(&locked_destination)?;
-    let payload_result =
-        copy_payload(&locked_source, &mut attempt).and_then(|()| attempt.finish_payload());
+    let payload_result = copy_payload(&locked_source, &mut attempt)
+        .and_then(|()| attempt.finish_payload())
+        .and_then(|()| closed_source.revalidate());
     if let Err(error) = payload_result {
         return cleanup_after_copy_failure(error, &mut attempt, cleanup);
     }
-    if let Err(error) = attempt.publish(
-        locked_destination.path(),
-        locked_destination.lock_identity(),
-    ) {
+    let published = attempt
+        .publish(
+            locked_destination.path(),
+            locked_destination.lock_identity(),
+        )
+        .and_then(|()| at(CopyPoint::Published))
+        .and_then(|()| closed_source.revalidate());
+    if let Err(error) = published {
         return cleanup_after_copy_failure(error, &mut attempt, cleanup);
     }
     Ok(())
@@ -1758,6 +1802,8 @@ fn create_owned_directory_attempt_with(
             identity,
             pin,
             lock,
+            #[cfg(not(windows))]
+            quarantine: Default::default(),
             registration: Some(registration),
         };
         if let Err(error) = validate_owned_directory(&staging, &ownership) {
@@ -1913,10 +1959,31 @@ pub fn claim_owned_directory(path: &Path) -> Result<OwnedDirectoryTarget, Storag
         identity,
         pin,
         lock: None,
+        #[cfg(not(windows))]
+        quarantine: Default::default(),
         registration: None,
     };
     validate_owned_directory(path, &ownership)?;
     Ok(ownership)
+}
+
+/// Flushes the directory holding `path`; only a directory is opened (never a file put there).
+fn flush_parent(path: &Path) -> Result<(), StorageError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    open_directory_pin(parent)
+        .and_then(|(pin, _)| pin.sync())
+        .map_err(|error| StorageError::Io(format!("flush of {}: {error}", parent.display())))
+}
+
+/// Removes a published attempt under the copy's own claim on it, never restoring; flushes after.
+fn roll_back_published(owned: &OwnedDirectoryTarget) -> Result<(), StorageError> {
+    let target = resolve_portable_target(&owned.path)
+        .map_err(|error| unverified(error, &owned.path, owned))?;
+    destroy_directory_payload_with(&target, owned, false, &mut |_| Ok(()))?;
+    flush_parent(&owned.lock_identity)
 }
 
 pub fn destroy_owned_directory(ownership: &OwnedDirectoryTarget) -> Result<(), StorageError> {
@@ -1933,7 +2000,9 @@ fn destroy_owned_directory_with_hook(
         Some(_) => None,
         None => Some(PathLock::acquire(&target)?),
     };
-    destroy_directory_payload_with(&target, ownership, before_remove)
+    // A sealed fixture directory that is part removed is put back; a store attempt never is.
+    let restore = ownership.seal.is_some();
+    destroy_directory_payload_with(&target, ownership, restore, before_remove)
 }
 
 pub(super) fn path_traverses_symlink(path: &Path) -> Result<bool, StorageError> {
@@ -1968,38 +2037,38 @@ pub(super) fn destroy_directory_target(
             target.path().display()
         )));
     };
-    destroy_directory_payload_with(target, ownership, &mut |_| Ok(()))
+    destroy_directory_payload_with(target, ownership, ownership.seal.is_some(), &mut |_| Ok(()))
 }
 
 fn destroy_directory_payload_with(
     target: &DatabaseTarget,
     ownership: &OwnedDirectoryTarget,
+    restore: bool,
     before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
-    if path_traverses_symlink(target.path()).map_err(|error| retained_at(error, target.path()))?
+    // Every check made before anything is moved reports what is at the path, or that it is unknown.
+    let unchecked = |error| unverified(error, target.path(), ownership);
+    if path_traverses_symlink(target.path()).map_err(unchecked)?
         || target.path() != ownership.path
         || target.lock_identity() != ownership.lock_identity
         || target.path().parent().is_none()
     {
-        return Err(StorageError::Io(format!(
+        return Err(unchecked(StorageError::Io(format!(
             "directory ownership does not match exact target {}",
             target.path().display()
-        )));
+        ))));
     }
     match target {
         DatabaseTarget::Missing { .. } => Ok(()),
         DatabaseTarget::ExistingDirectory { .. } => {
-            validate_owned_directory(target.path(), ownership)
-                .map_err(|error| retained_at(error, target.path()))?;
-            // A store attempt has no seal, and what it leaves part-removed is never put back.
-            let restore = ownership.seal.is_some();
+            validate_owned_directory(target.path(), ownership).map_err(unchecked)?;
             quarantine_and_remove_owned_directory(target.path(), ownership, restore, before_remove)
         }
         DatabaseTarget::ExistingFile { .. } | DatabaseTarget::ExistingOther { .. } => {
-            Err(StorageError::Io(format!(
+            Err(unchecked(StorageError::Io(format!(
                 "owned directory target changed kind: {}",
                 target.path().display()
-            )))
+            ))))
         }
     }
 }
@@ -2048,25 +2117,46 @@ fn quarantine_and_remove_owned_directory(
     let quarantine = create_private_staging(parent, ".grax-destroy")
         .map_err(|error| retained_at(error, root))?;
     let staged = quarantine.join("database-root");
+    // Claimed before anything is moved in; if residue is left, the token keeps the claim.
+    let registration = register_quarantine(ownership, &quarantine, &staged)
+        .map_err(|error| unmoved(error, root, ownership, &quarantine))?;
     if let Err(error) = rename_no_replace(root, &staged) {
         let _ = std::fs::remove_dir(&quarantine);
-        return Err(retained_if_present(retained_at(error, root), &quarantine));
+        return Err(unmoved(error, root, ownership, &quarantine));
     }
     if let Err(error) = validate_owned_directory(&staged, ownership) {
-        let _ = rename_no_replace(&staged, root);
-        let _ = std::fs::remove_dir(&quarantine);
-        return Err(error);
+        let result = settle_removal(Err(error), &staged, root, ownership.identity, restore);
+        let removed = std::fs::remove_dir(&quarantine);
+        let result = after_quarantine(
+            result,
+            removed.map_err(|error| StorageError::Io(error.to_string())),
+            &quarantine,
+        );
+        keep_claim(ownership, registration, &staged);
+        return result;
     }
 
     let result = remove_and_settle(&staged, root, ownership, restore, before_remove);
     let quarantine_result =
         std::fs::remove_dir(&quarantine).map_err(|error| StorageError::Io(error.to_string()));
-    match (result, quarantine_result) {
+    let result = after_quarantine(result, quarantine_result, &quarantine);
+    keep_claim(ownership, registration, &staged);
+    result
+}
+
+/// Composes the outcome of the removal with that of removing the quarantine directory.
+#[cfg(not(windows))]
+fn after_quarantine(
+    result: Result<(), StorageError>,
+    removed: Result<(), StorageError>,
+    quarantine: &Path,
+) -> Result<(), StorageError> {
+    match (result, removed) {
         (result, Ok(())) => result,
-        (Ok(()), Err(error)) => Err(retained_at(error, &quarantine)),
+        (Ok(()), Err(error)) => Err(retained_at(error, quarantine)),
         (Err(first), Err(error)) => Err(StorageError::Io(format!(
             "{first}; quarantine removal also failed: {}",
-            retained_at(error, &quarantine)
+            retained_at(error, quarantine)
         ))),
     }
 }
@@ -2094,6 +2184,25 @@ fn quarantine_and_remove_owned_directory(
     remove_and_settle(&staged, root, ownership, restore, before_remove)
 }
 
+/// Claims `staged` inside `quarantine` under the owned directory's canonical parent.
+#[cfg(not(windows))]
+fn register_quarantine(
+    ownership: &OwnedDirectoryTarget,
+    quarantine: &Path,
+    staged: &Path,
+) -> Result<PathLock, StorageError> {
+    let canonical = ownership
+        .lock_identity
+        .parent()
+        .zip(quarantine.file_name())
+        .map(|(parent, name)| parent.join(name).join("database-root"))
+        .ok_or_else(|| StorageError::Io("quarantine has no canonical parent".to_owned()))?;
+    PathLock::acquire(&DatabaseTarget::Missing {
+        path: staged.to_path_buf(),
+        lock_identity: canonical,
+    })
+}
+
 /// Removes the quarantined tree. A failure leaves it for [`settle_removal`] to classify.
 fn remove_and_settle(
     staged: &Path,
@@ -2108,8 +2217,7 @@ fn remove_and_settle(
 
 /// After a failed removal, what is at `staged` decides. Nothing there: done. An object that is not
 /// the attempt's directory, or any object when `restore`, is put back at `root` without replacing
-/// anything. The attempt's own half-removed directory stays where it is, and is named; so does a
-/// directory whose identity cannot be read.
+/// anything, and a failed putting back is reported. Its own half-removed directory stays, named.
 fn settle_removal(
     result: Result<(), StorageError>,
     staged: &Path,
@@ -2117,19 +2225,53 @@ fn settle_removal(
     identity: DirectoryIdentity,
     restore: bool,
 ) -> Result<(), StorageError> {
-    if result.is_ok() || is_gone(staged) {
-        return result;
-    }
-    let other = match std::fs::symlink_metadata(staged) {
-        Ok(metadata) if !metadata.is_dir() => true,
-        Ok(_) => matches!(open_directory_pin(staged), Ok((_, found)) if found != identity),
-        Err(_) => false,
+    let Err(error) = result else {
+        return Ok(());
     };
-    if other || restore {
-        let _ = rename_no_replace(staged, root);
-        return result;
+    match (is_gone(staged), is_not_ours(staged, identity) || restore) {
+        (true, _) => Err(error),
+        (false, true) => Err(restoration_report(
+            error,
+            rename_no_replace(staged, root),
+            root,
+            staged,
+            identity,
+        )),
+        (false, false) => Err(retained_at(error, staged)),
     }
-    result.map_err(|error| retained_at(error, staged))
+}
+
+/// Whether `path` is known not to be the directory with `identity` (unreadable is not known).
+fn is_not_ours(path: &Path, identity: DirectoryIdentity) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_dir() => true,
+        Ok(_) => matches!(open_directory_pin(path), Ok((_, found)) if found != identity),
+        Err(_) => false,
+    }
+}
+
+/// `error`, and if putting `staged` back at `root` failed: that failure, what it is, where it is.
+fn restoration_report(
+    error: StorageError,
+    restored: Result<(), StorageError>,
+    root: &Path,
+    staged: &Path,
+    identity: DirectoryIdentity,
+) -> StorageError {
+    let Err(failure) = restored else {
+        return error;
+    };
+    let what = match is_not_ours(staged, identity) {
+        true => "an object that is not the attempt's directory",
+        false => "an object whose identity is not established",
+    };
+    retained_at(
+        StorageError::Io(format!(
+            "{error}; restoring {what} to {} failed: {failure}",
+            root.display()
+        )),
+        staged,
+    )
 }
 
 /// `error`, with where what it was acting on remains.
@@ -2143,6 +2285,45 @@ fn retained_if_present(error: StorageError, location: &Path) -> StorageError {
     match is_gone(location) {
         true => error,
         false => retained_at(error, location),
+    }
+}
+
+/// `error` for a failed check before the move: `replaced` if known not ours, else state unknown.
+fn unverified(error: StorageError, path: &Path, ownership: &OwnedDirectoryTarget) -> StorageError {
+    let what = match ownership.registration {
+        Some(_) => "staging directory",
+        None => "destination",
+    };
+    match is_not_ours(path, ownership.identity) {
+        true => StorageError::Io(format!("{what} replaced: {error}")),
+        false => StorageError::Io(format!("{error}; state of {} unknown", path.display())),
+    }
+}
+
+/// `error` for a failure before the move: where the directory remains, and the quarantine if any.
+#[cfg(not(windows))]
+fn unmoved(
+    error: StorageError,
+    root: &Path,
+    ownership: &OwnedDirectoryTarget,
+    quarantine: &Path,
+) -> StorageError {
+    let error = match opened_directory_identity(root) {
+        Ok(found) if found == ownership.identity => retained_at(error, root),
+        _ => StorageError::Io(format!("{error}; state of {} unknown", root.display())),
+    };
+    retained_if_present(error, quarantine)
+}
+
+/// Hands the claim on the quarantined pathname to the token when something remains at `staged`.
+#[cfg(not(windows))]
+fn keep_claim(ownership: &OwnedDirectoryTarget, claim: PathLock, staged: &Path) {
+    if !is_gone(staged) {
+        let mut kept = ownership
+            .quarantine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        kept.push(claim);
     }
 }
 
@@ -3723,6 +3904,8 @@ mod tests {
             identity: other.identity,
             pin: other.pin.try_clone().unwrap(),
             lock: None,
+            #[cfg(not(windows))]
+            quarantine: Default::default(),
             registration: None,
         };
         assert!(copy_owned_directory(&mismatched, &destination_root).is_err());
@@ -4031,6 +4214,8 @@ mod tests {
             },
             pin: fixture_pin(),
             lock: None,
+            #[cfg(not(windows))]
+            quarantine: Default::default(),
             registration: None,
         };
 
@@ -4342,11 +4527,14 @@ mod tests {
         assert!(PathLock::acquire(&resolve_portable_target(&staging).unwrap()).is_ok());
     }
 
-    /// Lets one entry be removed and refuses the rest.
+    /// Lets one entry be removed and refuses the rest; each call checks the quarantine is claimed.
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     fn fail_after_one() -> impl FnMut(&Path) -> Result<(), StorageError> {
         let mut calls = 0;
-        move |_| {
+        move |entry| {
+            let quarantined = resolve_portable_target(entry.parent().unwrap())?;
+            let claim = PathLock::acquire(&quarantined);
+            assert!(matches!(claim, Err(StorageError::DatabaseBusy { .. })));
             calls += 1;
             match calls {
                 1 => Ok(()),
@@ -4416,6 +4604,76 @@ mod tests {
         expected.extend(quarantine);
         expected.sort();
         assert_eq!(names(&root), expected);
+        // The residue keeps its pathname claimed for as long as the attempt holds its lock.
+        let claim = || PathLock::acquire(&resolve_portable_target(&residue).unwrap());
+        assert!(matches!(claim(), Err(StorageError::DatabaseBusy { .. })));
+        drop(store);
+        assert!(claim().is_ok());
+
+        // A rollback never puts part-removed content back, even for a sealed token.
+        let sealed = create_owned_directory_attempt(&fixture.destination).unwrap();
+        plant(&sealed.path);
+        let target = resolve_portable_target(&sealed.path).unwrap();
+        let result = destroy_directory_payload_with(&target, &sealed, false, &mut fail_after_one());
+        assert!(matches!(result, Err(StorageError::Io(text)) if text.contains("retained at")));
+        assert!(!sealed.path.exists());
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_published_attempt_is_rolled_back_under_the_claim_the_copy_holds() {
+        let fixture = CopyFixture::new();
+        let before = names(&fixture.root.child(""));
+        let mut attempt = DatabaseCopyAttempt::create_store(&fixture.destination).unwrap();
+        attempt.finish_payload().unwrap();
+        let held = PathLock::acquire(&resolve_portable_target(&fixture.destination).unwrap());
+        attempt
+            .publish(&fixture.destination, &fixture.destination)
+            .unwrap();
+        assert_eq!(names(&fixture.destination), ["LOCK"]);
+        // A removal that claims the path itself would refuse itself against the copy's claim.
+        let claiming = destroy_owned_directory(attempt.directory_ownership().unwrap());
+        assert!(matches!(claiming, Err(StorageError::DatabaseBusy { .. })));
+
+        attempt.cleanup().unwrap();
+
+        drop(held);
+        assert_eq!(names(&fixture.root.child("")), before);
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_rollback_never_removes_a_destination_that_was_replaced() {
+        let fixture = CopyFixture::new();
+        let mut attempt = DatabaseCopyAttempt::create_store(&fixture.destination).unwrap();
+        attempt
+            .publish(&fixture.destination, &fixture.destination)
+            .unwrap();
+        let moved = fixture.root.child("moved");
+        std::fs::rename(&fixture.destination, &moved).unwrap();
+        std::fs::create_dir(&fixture.destination).unwrap();
+        std::fs::write(fixture.destination.join("theirs"), b"theirs").unwrap();
+
+        let refused = |attempt: &mut DatabaseCopyAttempt| {
+            let result = attempt.cleanup();
+            assert!(
+                matches!(result, Err(StorageError::Io(text)) if text.contains("destination replaced"))
+            );
+            assert_eq!(names(&moved), ["LOCK"]);
+        };
+
+        refused(&mut attempt);
+        assert_eq!(names(&fixture.destination), ["theirs"]);
+
+        // A regular file, then a symbolic link, put there instead: refused the same way.
+        std::fs::remove_dir_all(&fixture.destination).unwrap();
+        std::fs::write(&fixture.destination, b"theirs").unwrap();
+        refused(&mut attempt);
+        assert_eq!(std::fs::read(&fixture.destination).unwrap(), b"theirs");
+        std::fs::remove_file(&fixture.destination).unwrap();
+        std::os::unix::fs::symlink(&moved, &fixture.destination).unwrap();
+        refused(&mut attempt);
+        assert_eq!(std::fs::read_link(&fixture.destination).unwrap(), moved);
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
@@ -4435,6 +4693,53 @@ mod tests {
         );
         assert!(!staged.exists());
         assert_eq!(std::fs::read(origin.join("theirs")).unwrap(), b"theirs");
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_mismatched_object_goes_back_and_a_failed_putting_back_reports_its_error() {
+        let fixture = CopyFixture::new();
+        let store = DatabaseCopyAttempt::create_store(&fixture.destination).unwrap();
+        let owned = store.directory_ownership().unwrap();
+        // Found after the quarantine rename: the object goes back where it was.
+        let other = fixture.root.child("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("theirs"), b"theirs").unwrap();
+        let result = quarantine_and_remove_owned_directory(&other, owned, false, &mut |_| Ok(()));
+        assert!(matches!(result, Err(StorageError::Io(text)) if text.contains("identity changed")));
+        assert_eq!(std::fs::read(other.join("theirs")).unwrap(), b"theirs");
+        assert!(!fixture.root.child("").read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".grax-destroy-")
+        }));
+
+        // Found after a failed removal, with the origin taken: the failure is reported.
+        let (origin, staged) = (fixture.root.child("origin"), fixture.root.child("staged"));
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("theirs"), b"theirs").unwrap();
+        std::fs::create_dir(&origin).unwrap();
+
+        let result = remove_and_settle(&staged, &origin, owned, false, &mut |_| Ok(()));
+        let Err(StorageError::Io(text)) = result else {
+            panic!("a refused restoration must fail");
+        };
+        assert!(text.contains("identity changed"), "{text}");
+        assert!(
+            text.contains("an object that is not the attempt's directory"),
+            "{text}"
+        );
+        let exist = rustix::io::Errno::EXIST.to_string();
+        let failed = format!("to {} failed: io error: {exist}", origin.display());
+        assert!(text.contains(&failed), "{text}");
+        assert!(
+            text.ends_with(&format!("; retained at {}", staged.display())),
+            "{text}"
+        );
+        assert_eq!(std::fs::read(staged.join("theirs")).unwrap(), b"theirs");
+        assert!(names(&origin).is_empty());
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]

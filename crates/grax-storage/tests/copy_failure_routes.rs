@@ -347,7 +347,7 @@ fn lock_down(staging: &Path) -> Reopened {
 /// What a refused cleanup reports of `top`, the one residue in the root: it is the held directory
 /// or holds it as `database-root`, the last `retained at` path is `top`, and a quarantined residue
 /// is reported first, by its complete path, followed by the quarantine's own diagnostic.
-fn assert_residue(top: &Path, held: &Reopened, text: &str, expected: &[OsString]) {
+fn assert_residue(top: &Path, held: &Reopened, text: &str, expected: &[OsString]) -> PathBuf {
     let holds = |dir: &Path| dir.metadata().unwrap().ino() == held.0.metadata().unwrap().ino();
     let residue = match holds(top) {
         true => top.to_path_buf(),
@@ -364,6 +364,18 @@ fn assert_residue(top: &Path, held: &Reopened, text: &str, expected: &[OsString]
         );
         assert!(text.contains(&first), "{text}");
         assert_eq!(text.matches("retained at ").count(), 2, "{text}");
+    }
+    residue
+}
+
+impl Fixture {
+    /// The complete store a refused cleanup kept opens once its directory is writable again: a
+    /// child process opens it, so no engine lock is held, and so does this process, so no claim on
+    /// its path is.
+    fn assert_retained_store_free(&self, held: Reopened, residue: &Path) {
+        drop(held);
+        assert_eq!(self.opens(residue), Outcome::Opened);
+        drop(Database::open(residue).unwrap());
     }
 }
 
@@ -399,7 +411,7 @@ fn a_refused_cleanup_after_a_payload_failure_names_what_it_kept() {
     let [top] = &names(&fixture.root)[..] else {
         panic!("{:?}", names(&fixture.root));
     };
-    assert_residue(
+    let residue = assert_residue(
         &fixture.root.join(top),
         &held,
         text,
@@ -411,7 +423,7 @@ fn a_refused_cleanup_after_a_payload_failure_names_what_it_kept() {
     );
     // The destination's claim is free beside the residue.
     fixture.assert_destination_claim_free();
-    drop(held);
+    fixture.assert_retained_store_free(held, &residue);
     fixture.finish();
 }
 
@@ -493,10 +505,13 @@ fn an_independent_destination_is_kept_when_the_cleanup_is_refused() {
     let fixture = fixture("failure-independent");
     let before = snapshot(&fixture.source);
     let mut held = None;
+    let theirs = RefCell::new(None);
     let mut probe = publishing(|step, _| match step {
         PublicationStep::Rename => acting(|| {
             std::fs::create_dir(&fixture.destination)?;
-            std::fs::write(fixture.destination.join("theirs"), b"theirs")
+            std::fs::write(fixture.destination.join("theirs"), b"theirs")?;
+            theirs.replace(Some(snapshot(&fixture.destination)));
+            Ok(())
         }),
         _ => Ok(()),
     });
@@ -512,7 +527,8 @@ fn an_independent_destination_is_kept_when_the_cleanup_is_refused() {
         Error::from(Errno::EXIST)
     );
     assert!(text.starts_with(&primary), "{text}");
-    assert_eq!(names(&fixture.destination), ["theirs"]);
+    // Their directory is the one they made, with the bytes they wrote, after the cleanup.
+    assert_eq!(Some(snapshot(&fixture.destination)), theirs.into_inner());
     let residues: Vec<_> = names(&fixture.root)
         .into_iter()
         .filter(|name| name != "copy")
@@ -520,14 +536,14 @@ fn an_independent_destination_is_kept_when_the_cleanup_is_refused() {
     let [top] = &residues[..] else {
         panic!("{residues:?}");
     };
-    assert_residue(
+    let residue = assert_residue(
         &fixture.root.join(top),
         &held,
         text,
         &names(&fixture.source),
     );
     assert_eq!(snapshot(&fixture.source), before);
-    drop(held);
+    fixture.assert_retained_store_free(held, &residue);
     fixture.finish();
 }
 
@@ -539,10 +555,13 @@ fn a_rollback_flush_reports_both_failures_and_leaves_no_copied_file_public() {
     for recreated in [false, true] {
         let fixture = fixture("failure-rollback-flush");
         let before = snapshot(&fixture.source);
+        let theirs = RefCell::new(None);
         let probe = publishing(|step, _| match step {
             PublicationStep::RollbackFlush if recreated => acting(|| {
                 std::fs::create_dir(&fixture.destination)?;
-                std::fs::write(fixture.destination.join("theirs"), b"theirs")
+                std::fs::write(fixture.destination.join("theirs"), b"theirs")?;
+                theirs.replace(Some(snapshot(&fixture.destination)));
+                Ok(())
             }),
             PublicationStep::RollbackFlush => {
                 assert!(!fixture.destination.exists());
@@ -563,12 +582,49 @@ fn a_rollback_flush_reports_both_failures_and_leaves_no_copied_file_public() {
             true => {
                 assert_eq!(text, "injected");
                 assert_eq!(names(&fixture.root), ["copy"]);
-                assert_eq!(names(&fixture.destination), ["theirs"]);
+                assert_eq!(Some(snapshot(&fixture.destination)), theirs.into_inner());
                 assert_eq!(snapshot(&fixture.source), before);
             }
         }
         fixture.finish();
     }
+}
+
+/// A source lock replaced at the rename step is caught before anything is published: the flush
+/// that follows a rename is never reached.
+#[test]
+fn a_source_lock_replaced_at_the_rename_step_is_caught_before_publication() {
+    let fixture = fixture("failure-rename-lock");
+    let before = snapshot(&fixture.source);
+    let (lock, held) = (
+        fixture.source.join("LOCK"),
+        fixture.source.join("LOCK.held"),
+    );
+    let flushed = Cell::new(false);
+    let probe = publishing(|step, _| match step {
+        PublicationStep::Rename => acting(|| {
+            std::fs::rename(&lock, &held)?;
+            std::fs::File::create_new(&lock).map(drop)
+        }),
+        PublicationStep::ParentFlush => {
+            flushed.set(true);
+            Ok(())
+        }
+        _ => Ok(()),
+    });
+
+    let error = fixture.fail(probe);
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::rename(&held, &lock).unwrap();
+
+    let text = io_text(&error);
+    assert!(
+        text.contains("LOCK changed") && !text.contains("also failed"),
+        "{text}"
+    );
+    assert!(!flushed.get(), "the copy was published");
+    fixture.assert_nothing_left(&before);
+    fixture.finish();
 }
 
 /// A source lock replaced while the parent is flushed is caught by the check after it.
@@ -698,6 +754,50 @@ fn a_rollback_that_cannot_reach_its_quarantine_leaves_the_destination_named() {
         assert_eq!(fixture.opens(&fixture.destination), Outcome::Opened);
         fixture.finish();
     }
+}
+
+/// A rollback that cannot reach its quarantine and cannot remove the directory it made for it
+/// reports the removal failure beside the refused move, and names the quarantine it left.
+#[test]
+fn a_rollback_that_cannot_remove_its_unused_quarantine_reports_both_failures() {
+    let fixture = fixture("failure-quarantine-removal");
+    let before = snapshot(&fixture.source);
+    let quarantine = RefCell::new(PathBuf::new());
+    let probe = publishing(|step, path| match step {
+        PublicationStep::QuarantineRegistration => {
+            quarantine.replace(path.to_path_buf());
+            Ok(())
+        }
+        PublicationStep::QuarantineRename => {
+            acting(|| std::fs::write(quarantine.borrow().join("blocker"), b"blocker"))?;
+            Err(StorageError::Io("quarantine refused".to_owned()))
+        }
+        step => flush_fails(step),
+    });
+
+    let error = fixture.fail(probe);
+
+    let (text, quarantine) = (io_text(&error), quarantine.into_inner());
+    assert!(text.starts_with(&injected(false).to_string()), "{text}");
+    assert!(text.contains("quarantine refused"), "{text}");
+    let removal = format!(
+        "retained at {}; retained at {}; quarantine removal also failed: {}",
+        fixture.destination.display(),
+        quarantine.display(),
+        Error::from(Errno::NOTEMPTY)
+    );
+    assert!(text.ends_with(&removal), "{text}");
+    assert_eq!(names(&quarantine), ["blocker"]);
+    let mut parent = vec![
+        fixture.destination.file_name().unwrap().to_owned(),
+        quarantine.file_name().unwrap().to_owned(),
+    ];
+    parent.sort();
+    assert_eq!(names(&fixture.root), parent);
+    assert_eq!(names(&fixture.destination), names(&fixture.source));
+    assert_eq!(snapshot(&fixture.source), before);
+    assert_eq!(fixture.opens(&fixture.destination), Outcome::Opened);
+    fixture.finish();
 }
 
 /// A rollback that cannot finish removing what it moved keeps it where it is and names it, never

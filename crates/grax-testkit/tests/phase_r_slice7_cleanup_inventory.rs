@@ -517,7 +517,7 @@ fn selected_lifecycle_implementation_exception_set_remains_exactly_four_d_spans(
         (
             E_IMPLEMENTATION_SPANS[0],
             &lifecycle,
-            "if let Err(error) = moved {\n        let _ = std::fs::remove_dir(&quarantine);",
+            "if let Err(error) = moved {\n        let removed = std::fs::remove_dir(&quarantine);",
         ),
         (
             E_IMPLEMENTATION_SPANS[1],

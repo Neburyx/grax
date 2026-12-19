@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use grax_core::{LabelId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{
     order_key, tables, Database, IndexReadProduct, IndexScheduler, IndexState,
-    LifecycleMeasurements, MaintenanceOutcome, MeasurementAvailability, SchedulerConfig,
-    SegmentOutcome, StorageError, TraversalScanProduct,
+    LifecycleMeasurements, MaintenanceError, MaintenanceLimits, MaintenanceOutcome,
+    MeasurementAvailability, SchedulerConfig, SegmentOutcome, StorageError, TraversalScanProduct,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -33,8 +33,13 @@ fn maintenance_outcome_and_compatibility_signature_are_exact() {
 
     let compact: fn(&mut Database) -> Result<bool, StorageError> = Database::compact_for_test;
     let maintain: fn(&Database) -> Result<MaintenanceOutcome, StorageError> = Database::maintain;
+    let maintain_with: fn(
+        &Database,
+        MaintenanceLimits,
+    ) -> Result<MaintenanceOutcome, MaintenanceError> = Database::maintain_with;
     let _ = compact;
     let _ = maintain;
+    let _ = maintain_with;
 }
 
 /// The figures of a database that maintenance has not touched: live data and file count are zero,
@@ -192,13 +197,6 @@ fn maintenance_runs_on_a_shared_handle_and_refuses_what_it_cannot_drain() {
     drop(cursor);
     db.maintain().unwrap();
 
-    let writer = db.begin_write().unwrap();
-    let reason = busy_reason(db.maintain());
-    assert!(reason.contains("a writer holds the write lane"));
-    assert!(age_after(&reason, "writer age: ").ends_with('s'));
-    assert!(reason.contains("oldest read age: not examined"));
-    drop(writer);
-    db.maintain().unwrap();
     assert!(db.snapshot_read().is_ok());
 
     owned.close().unwrap();

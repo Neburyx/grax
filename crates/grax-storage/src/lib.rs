@@ -10,6 +10,7 @@ mod db;
 mod gate;
 mod kv;
 mod lock;
+mod maintenance;
 pub mod order_key;
 pub mod prop_index;
 mod read;
@@ -38,6 +39,9 @@ pub use kv::lifecycle::{
     MeasurementAvailability,
 };
 pub use lock::PathLock;
+pub use maintenance::{
+    MaintenanceBusy, MaintenanceCause, MaintenanceError, MaintenanceLimits, Observed,
+};
 pub use prop_index::{
     CatalogRow, Generation, IndexDefinitionRow, IndexId, IndexJobId, IndexJobProjection,
     IndexRegistration, IndexState, JobKind, JobRecord, JobStatus,
@@ -131,8 +135,9 @@ pub enum StorageError {
     DatabaseBusy { path: std::path::PathBuf },
     /// A transient refusal that the storage layer never retries. Producers: refused admission to
     /// the write lane; read admission at the open-transaction cap or while maintenance runs;
-    /// maintenance refused by another run, a writer or an open read (the test-only exclusive
-    /// route also while the handle is shared); and an engine commit refused as a write
+    /// maintenance refused by another run, a write lane not acquired within its bound, a full write
+    /// queue or an open read (the test-only exclusive route also while the handle is shared); and an
+    /// engine commit refused as a write
     /// conflict or because it could not validate conflicts for lack of history.
     #[error("busy: {reason}")]
     Busy { reason: String },

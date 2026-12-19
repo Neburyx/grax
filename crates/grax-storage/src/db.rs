@@ -33,6 +33,7 @@ use crate::kv::write::{SelectedWriteSession, WriteSession};
 mod maintenance;
 
 use crate::lock::{DatabaseAdmission, PathLock};
+use crate::maintenance::MaintenanceLimits;
 use crate::order_key;
 use crate::prop_index::{
     CatalogRow, Generation, IndexId, IndexJobId, IndexRegistration, IndexState, JobKind, JobRecord,
@@ -722,7 +723,7 @@ impl Database {
                         .to_string(),
             });
         }
-        self.maintain_admitted(operation)
+        Ok(self.maintain_admitted(MaintenanceLimits::default(), operation)?)
     }
 
     #[cfg(test)]

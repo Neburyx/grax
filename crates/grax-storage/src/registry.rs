@@ -188,6 +188,12 @@ impl TxnRegistry {
         Ok(MaintenanceHold { registry: self })
     }
 
+    /// The open reads now, without changing admission.
+    pub(crate) fn view(&self) -> ReadView {
+        let open = self.open.lock().unwrap();
+        self.view_locked(&open)
+    }
+
     fn view_locked(&self, open: &HashMap<u64, Entry>) -> ReadView {
         ReadView {
             open_reads: self.read_count.load(Ordering::Relaxed),

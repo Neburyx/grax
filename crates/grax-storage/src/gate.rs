@@ -271,6 +271,18 @@ impl WriteGate {
         token: Option<&CancellationToken>,
         deadline: Option<Deadline>,
     ) -> Result<WritePermit, GateError> {
+        self.acquire_observed(class, token, deadline, &mut LaneSeen::default())
+    }
+
+    /// [`Self::acquire`], recording in `seen`, under the gate lock, how long the lane's holder had
+    /// held it whenever the refusal is a deadline or a full queue.
+    pub(crate) fn acquire_observed(
+        &self,
+        class: WriterClass,
+        token: Option<&CancellationToken>,
+        deadline: Option<Deadline>,
+        seen: &mut LaneSeen,
+    ) -> Result<WritePermit, GateError> {
         let shared = &self.shared;
         let mut inner = lock_inner(shared);
 
@@ -279,6 +291,7 @@ impl WriteGate {
             return Err(GateError::Cancelled);
         }
         if deadline.is_some_and(|d| d.is_expired()) {
+            seen.holder_age = Self::holder_age(&inner);
             return Err(GateError::DeadlineExceeded);
         }
         // Free lane: immediate grant. No ticket, no reservation, no listener.
@@ -293,6 +306,7 @@ impl WriteGate {
         match class {
             WriterClass::Foreground => {
                 if inner.foreground_waiters >= inner.max_waiters {
+                    seen.holder_age = Self::holder_age(&inner);
                     return Err(GateError::Busy {
                         max: inner.max_waiters,
                     });
@@ -302,6 +316,7 @@ impl WriteGate {
                 if inner.maintenance_waiting {
                     // The single reserved maintenance slot is taken; a second one does not create
                     // another reserved waiter.
+                    seen.holder_age = Self::holder_age(&inner);
                     return Err(GateError::Busy { max: 1 });
                 }
             }
@@ -398,6 +413,7 @@ impl WriteGate {
                         Self::remove_waiter(&mut inner, ticket, class);
                         drop(charge_slot.take());
                         inner.wake_all();
+                        seen.holder_age = Self::holder_age(&inner);
                         return Err(GateError::DeadlineExceeded);
                     }
                     let is_front = inner.queue.front().map(|w| w.ticket) == Some(ticket);
@@ -440,6 +456,10 @@ impl WriteGate {
                 std::panic::resume_unwind(payload);
             }
         }
+    }
+
+    fn holder_age(inner: &Inner) -> Option<Duration> {
+        inner.active_since.map(|since| since.elapsed())
     }
 
     /// Remove a still-queued waiter (cancellation/deadline paths only) and fix its class counter.
@@ -488,13 +508,11 @@ impl WriteGate {
     }
 }
 
-/// What an immediate acquisition saw of the lane when it was refused, read under the gate lock.
+/// What a refused acquisition saw of the lane, read under the gate lock.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LaneSeen {
     /// How long the current holder has held the lane; `None` when the lane was idle.
     pub(crate) holder_age: Option<Duration>,
-    /// Whether a ticket was queued.
-    pub(crate) queued: bool,
 }
 
 impl WriteGate {
@@ -508,8 +526,7 @@ impl WriteGate {
     ) -> Result<WritePermit, GateError> {
         let mut inner = lock_inner(&self.shared);
         if inner.active || !inner.queue.is_empty() {
-            seen.holder_age = inner.active_since.map(|since| since.elapsed());
-            seen.queued = !inner.queue.is_empty();
+            seen.holder_age = Self::holder_age(&inner);
             return Err(GateError::DeadlineExceeded);
         }
         inner.active = true;
@@ -898,7 +915,7 @@ mod phase5_tests {
             gate.try_acquire(WriterClass::Foreground, &mut seen),
             Err(GateError::DeadlineExceeded)
         ));
-        assert!(seen.holder_age.is_some() && !seen.queued);
+        assert!(seen.holder_age.is_some());
         assert_eq!(gate.waiters().foreground, 0);
         drop(held);
         assert!(lock_inner(&gate.shared).active_since.is_none());
@@ -942,10 +959,67 @@ mod phase5_tests {
             gate.try_acquire(WriterClass::Foreground, &mut seen),
             Err(GateError::DeadlineExceeded)
         ));
-        assert_eq!((seen.holder_age, seen.queued), (None, true));
+        assert_eq!(seen.holder_age, None);
         assert_eq!(state(), before);
         assert_eq!(before.2, (false, false, 1));
         assert_eq!(before.3, vec![0]);
         assert_eq!(before.4, WAITER_BYTES);
+    }
+
+    #[test]
+    fn a_queued_waiter_that_expires_reports_the_holder_and_releases_its_charge() {
+        let governor = gov();
+        let gate = Arc::new(WriteGate::new(8, governor.clone()));
+        let held = gate.acquire(WriterClass::Foreground, None, None).unwrap();
+        let waiter = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let mut seen = LaneSeen::default();
+                let deadline = Some(Deadline::after(Duration::from_secs(60)));
+                let result =
+                    gate.acquire_observed(WriterClass::Foreground, None, deadline, &mut seen);
+                (result.err(), seen)
+            })
+        };
+        let watchdog = Instant::now() + Duration::from_secs(10);
+        while governor.in_use_by(MemoryOwner::WriteWaiter) != WAITER_BYTES {
+            assert!(Instant::now() < watchdog, "the waiter never queued");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(gate.waiters().foreground, 1);
+        std::thread::sleep(Duration::from_millis(50));
+        let floor = lock_inner(&gate.shared).active_since.unwrap().elapsed();
+        gate.force_deadline_expired_for_test();
+        let (error, seen) = waiter.join().unwrap();
+        assert!(matches!(error, Some(GateError::DeadlineExceeded)));
+        assert!(seen.holder_age.unwrap() >= floor);
+        assert_eq!(gate.waiters().foreground, 0);
+        assert_eq!(governor.in_use_by(MemoryOwner::WriteWaiter), 0);
+        drop(held);
+        assert!(gate.acquire(WriterClass::Foreground, None, None).is_ok());
+    }
+
+    #[test]
+    fn refusals_before_queueing_report_the_holder_and_charge_nothing() {
+        let governor = gov();
+        let gate = WriteGate::new(0, governor.clone());
+        let held = gate.acquire(WriterClass::Foreground, None, None).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let mut full = LaneSeen::default();
+        assert!(matches!(
+            gate.acquire_observed(WriterClass::Foreground, None, None, &mut full),
+            Err(GateError::Busy { max: 0 })
+        ));
+        let mut expired = LaneSeen::default();
+        let deadline = Some(Deadline::after(Duration::ZERO));
+        assert!(matches!(
+            gate.acquire_observed(WriterClass::Foreground, None, deadline, &mut expired),
+            Err(GateError::DeadlineExceeded)
+        ));
+        assert!(full.holder_age.unwrap() >= Duration::from_millis(20));
+        assert!(expired.holder_age.unwrap() >= Duration::from_millis(20));
+        assert_eq!(gate.waiters().foreground, 0);
+        assert_eq!(governor.in_use_by(MemoryOwner::WriteWaiter), 0);
+        drop(held);
     }
 }

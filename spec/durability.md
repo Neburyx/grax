@@ -161,8 +161,17 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   pending charge: reads during an active bulk `ingest` remain refused, and a counter-related
   poison (a failed counter flush, or a refused counter reservation, even when the flush succeeds)
   keeps blocking reads and keeps its own error. Inside a bulk `ingest` a failing counter flush
-  also replaces the pending-charge error. Maintenance transactions are not charged for the
-  pending batch, and admission of a queued writer is unchanged.
+  also replaces the pending-charge error. A refused write changes no committed row or counter:
+  the poisoned transaction's reservation is released when it ends, and a later write that is
+  funded and admitted can commit normally (a governor that is still full continues to refuse it).
+  Maintenance transactions (index backfill and cleanup segments, failed-generation reclaim and
+  job-history pruning) are not charged for a pending batch. They make progress with no free
+  memory when the write lane admits them immediately; a maintenance writer that must queue
+  reserves its waiter charge, as before, and can still be refused. The exemption is not a small
+  fixed bound on the memory those writes use: an index segment is bounded by the scheduler batch
+  size, reclaim's pending changes scale with the number of eligible failed generations (each
+  retired generation performs several writes), and pruning's scale with the number of terminal
+  job rows above the history cap.
 - **Maintenance jobs** (index build/drop) have a **separate bounded-batch contract** (ADR-060), one
   bounded transaction per `WriteGate` acquisition.
 

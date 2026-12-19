@@ -1,8 +1,10 @@
 //! Backend-neutral fault-injection vocabulary. A `FaultPlan` is a live, `Clone`-able handle: a test
 //! arms it after construction, and the selected implementation consumes it at its own create steps
-//! (after the leaf is reserved, after the engine has created the store) and at its commit boundary.
-//! Inactive by default. Eight capabilities exist: a one-shot failure or process abort at a step of the create, a
-//! one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
+//! (before the leaf is reserved, after it is reserved, after the engine has created the store, and
+//! after the initialization commit is durable) and at its commit boundary.
+//! Inactive by default. Eight capabilities exist: a one-shot failure or process abort at a step of
+//! the create (an abort publishes a marker file beside the target first, and is for a child process
+//! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
 //! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both
 //! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot

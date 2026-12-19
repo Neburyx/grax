@@ -517,6 +517,11 @@ fn measurement_succeeds_under_turnover_of_unrecognised_files() {
         }
         calls += 1;
     }
+    // The bound holds whatever the last iteration achieved: a final one that ended late fails.
+    assert!(
+        Instant::now() <= deadline,
+        "the turnover measurement ended after its bound"
+    );
 
     let finished = worker.finish();
     let after = database_physical_bytes(&store).unwrap();

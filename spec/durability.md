@@ -99,10 +99,12 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   schema); or a complete store (ended after the initialization commit was durable). `destroy` removes
   a directory only if the engine can read its family inventory and it is exactly the Grax families
   plus the engine's own `default` family (24 plus `default`); it refuses anything else, and `create`
-  never adopts any of them. A directory that `destroy` refuses because it is empty or its inventory
-  is incomplete or unreadable is **deleted by hand**; Grax writes no marker file in it. That differs
-  from a refusal because the store is held elsewhere (busy) or the directory is not removable
-  (permission), which clear when the holder ends or the permission is fixed. A crash leaves no
+  never adopts any of them. Only a directory confirmed to be the leftover of an interrupted create
+  (empty, or engine files without the Grax initialization, as described above) that `destroy`
+  refuses is **deleted by hand**; Grax writes no marker file in it. A refusal because the store is
+  held elsewhere (busy), because the directory is not removable (permission), or because an
+  inventory could not be read for lack of permission does not show a leftover: those clear when the
+  holder ends or the permission is fixed, and nothing is deleted by hand on that evidence. A crash leaves no
   process-held state: the engine's lock goes with the process.
 
 ## 5. Transaction admission & bounded writes
@@ -202,7 +204,8 @@ implemented.
     replaces, truncates, re-keys or adopts an existing target. A redb file is refused with the same
     migration-required diagnostic (no schema); any other existing target (complete, incomplete, empty
     or unrecognised) is refused with an invalid-argument refusal carrying the intended identity and
-    the target's kind. No automatic or in-place migration ships; the explicit offline migration
+    the target's kind, once admission has passed: while another handle or process holds the path's
+    registration, `create` returns `DatabaseBusy` instead, before the target is examined. No automatic or in-place migration ships; the explicit offline migration
     command remains a later deliverable. Until then, keep an older database together with the build
     that wrote it, and build a fresh database through the supported ingest path.
 

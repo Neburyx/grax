@@ -1,8 +1,11 @@
 //! The RocksDB fault decorator: an armed [`FaultPlan`] is consulted at two kinds of place. A create
-//! step (after the leaf is reserved, after the engine has created the store) fails the create there:
-//! the first takes the ordinary cleanup of the reservation, the second leaves the store the engine made. At the commit boundary, after every write of the
-//! commit is pending and before the engine commit, a refusal applies nothing and a panic unwinds
-//! through Grax's own frames only. A failure after the engine applied a commit, or a partial sync,
+//! step either fails the create there or, armed as an abort, publishes a marker beside the target
+//! and ends the process. Before the leaf is reserved nothing exists to clean up. After it is
+//! reserved the failure takes the ordinary cleanup of the reservation. After the engine has created
+//! the store, and after the initialization commit is durable, the failure leaves what is on disk: an
+//! unfinished store in the first case, a complete one in the second. At the commit boundary, after
+//! every write of the commit is pending and before the engine commit, a refusal applies nothing and
+//! a panic unwinds through Grax's own frames only. A failure after the engine applied a commit, or a partial sync,
 //! is not modeled. Every item is test or fault-injection surface.
 
 #[cfg(any(test, feature = "fault-injection"))]

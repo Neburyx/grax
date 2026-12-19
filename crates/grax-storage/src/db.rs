@@ -561,8 +561,9 @@ impl Database {
         Self::assemble(owner, uuid, path, limits, memory, effects_sink, path_lock)
     }
 
-    /// **Test/fault-injection seam** (Phase R Slice 6): create a fresh database whose commits can be
-    /// armed to fail via a backend-neutral [`FaultPlan`], with no caller-supplied backend type.
+    /// **Test/fault-injection seam**: create a fresh database whose commits, and the steps of the
+    /// create itself, can be armed to fail (or, in a child process, to end the process) via a
+    /// backend-neutral [`FaultPlan`], with no caller-supplied backend type.
     /// Otherwise identical to [`Database::create`] (default limits/memory/`NoopEffectsSink`).
     /// Portable: the selected owner's fault-plan constructor hands the plan to that backend's
     /// decorator (`kv::rocks_impl::fault`). Gated by the non-default

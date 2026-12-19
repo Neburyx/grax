@@ -99,9 +99,20 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
 
     fn copy_closed(
         source: &DatabaseTarget,
-        _attempt: &mut DatabaseCopyAttempt,
+        guard: &ClosedSourceGuard,
+        attempt: &mut DatabaseCopyAttempt,
+        before_entry: &mut dyn FnMut(&Path) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        Err(copy_unsupported(source.path()))
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        {
+            let staging = attempt.staging_directory()?;
+            super::copy_files::copy_owned_files(source.path(), guard, staging, before_entry)
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        {
+            let _ = (guard, attempt, before_entry);
+            Err(copy_unsupported(source.path()))
+        }
     }
 
     fn destroy(target: &DatabaseTarget) -> Result<(), StorageError> {
@@ -518,11 +529,14 @@ mod tests {
         {
             let guard = ClosedSourceGuard::acquire(&source, "LOCK").unwrap();
             RocksDatabaseLifecycle::validate_copy_source(&source, &guard).unwrap();
+            // An attempt without a staging directory has nowhere to copy to.
+            let mut attempt = DatabaseCopyAttempt::Directory { ownership: None };
+            let copied =
+                RocksDatabaseLifecycle::copy_closed(&source, &guard, &mut attempt, &mut |_| Ok(()));
+            assert!(copied.is_err());
         }
         let target = resolve(&destination);
         assert!(RocksDatabaseLifecycle::create_copy_attempt(&target).is_err());
-        let mut attempt = DatabaseCopyAttempt::Directory { ownership: None };
-        assert!(RocksDatabaseLifecycle::copy_closed(&source, &mut attempt).is_err());
 
         assert!(!destination.exists());
         assert_eq!(tree_contents(dir.root()), before);

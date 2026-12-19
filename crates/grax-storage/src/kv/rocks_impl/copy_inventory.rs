@@ -28,7 +28,7 @@ fn number(text: &str) -> bool {
 
 /// Whether the engine writes a file of this whole name, or leaves it behind as recognised residue.
 /// `LOCK` belongs to the guard and is not asked about.
-fn owned_name(name: &str) -> bool {
+pub(super) fn owned_name(name: &str) -> bool {
     let numbered = |prefix: &str, temporary: bool| {
         name.strip_prefix(prefix).is_some_and(|rest| {
             number(rest) || (temporary && rest.strip_suffix(".dbtmp").is_some_and(number))
@@ -45,7 +45,7 @@ fn owned_name(name: &str) -> bool {
 }
 
 /// The path is written escaped, so names that are not UTF-8 stay distinct in the message.
-fn refused(path: &Path, reason: &str) -> StorageError {
+pub(super) fn refused(path: &Path, reason: &str) -> StorageError {
     StorageError::Io(format!(
         "copy source is not a copyable store, {reason}: {path:?}"
     ))

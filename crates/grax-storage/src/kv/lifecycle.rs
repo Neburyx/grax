@@ -175,6 +175,12 @@ impl DatabaseCopyAttempt {
         }
     }
 
+    /// The pinned staging directory of a store attempt, to create the copied files in.
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    pub(crate) fn staging_directory(&self) -> Result<std::os::fd::BorrowedFd<'_>, StorageError> {
+        Ok(std::os::fd::AsFd::as_fd(&self.directory_ownership()?.pin.0))
+    }
+
     #[cfg(any(test, feature = "fault-injection"))]
     fn staging_path(&self) -> &Path {
         match self {
@@ -263,9 +269,13 @@ pub(crate) trait DatabaseLifecycle {
     fn create_copy_attempt(
         destination: &DatabaseTarget,
     ) -> Result<DatabaseCopyAttempt, StorageError>;
+    /// Copies the closed source's files into the attempt's staging directory, calling
+    /// `before_entry` with each source file's path before anything is opened or created for it.
     fn copy_closed(
         source: &DatabaseTarget,
+        guard: &ClosedSourceGuard,
         attempt: &mut DatabaseCopyAttempt,
+        before_entry: &mut dyn FnMut(&Path) -> Result<(), StorageError>,
     ) -> Result<(), StorageError>;
     fn destroy(target: &DatabaseTarget) -> Result<(), StorageError>;
     fn physical_bytes(target: &DatabaseTarget) -> Result<u64, StorageError>;
@@ -425,7 +435,9 @@ pub fn copy_database(
         directory_copy_supported(),
         source.as_ref(),
         destination.as_ref(),
-        &mut SelectedDatabaseLifecycle::copy_closed,
+        &mut |source, guard, attempt| {
+            SelectedDatabaseLifecycle::copy_closed(source, guard, attempt, &mut |_| Ok(()))
+        },
         &mut SelectedDatabaseLifecycle::create_copy_attempt,
         &mut DatabaseCopyAttempt::cleanup,
         &mut |_| Ok(()),
@@ -449,10 +461,16 @@ pub struct CopyProbe<'a> {
     /// manifest, the copy makes the staging store directory and publishes it as it is, for tests
     /// of what an attempt leaves. No source file is opened for the copy itself.
     pub state_only: bool,
+    /// Copies the source's files for real into an attempt made here, as `copy_database` will once
+    /// it is enabled; until then the adapter refuses to make the attempt. Ignored with `state_only`.
+    pub copy_files: bool,
+    /// Runs with each source file's path before the copy opens or creates anything for it; an
+    /// error ends the copy.
+    pub before_entry: Option<SourceLockedHook<'a>>,
     /// With `state_only`: fail the attempt at this step.
     pub fail_at: Option<AttemptStep>,
-    /// With `state_only`: runs with the staging directory once the attempt exists, while it holds
-    /// the directory.
+    /// When the probe makes the attempt: runs with the staging directory once it exists, while it
+    /// holds the directory.
     pub after_attempt_created: Option<AttemptHook<'a>>,
     /// Runs with the destination once published and flushed, before the last check of the source.
     pub after_published: Option<AttemptHook<'a>>,
@@ -482,17 +500,23 @@ pub fn copy_database_probed(
     destination: impl AsRef<Path>,
     mut probe: CopyProbe<'_>,
 ) -> Result<(), StorageError> {
-    let state_only = probe.state_only;
+    let (state_only, direct) = (probe.state_only, probe.state_only || probe.copy_files);
     copy_database_with(
         directory_copy_supported(),
         source.as_ref(),
         destination.as_ref(),
-        &mut |source, attempt| match state_only {
+        &mut |source, guard, attempt| match state_only {
             true => Ok(()),
-            false => SelectedDatabaseLifecycle::copy_closed(source, attempt),
+            false => {
+                let mut entry = |path: &Path| match probe.before_entry.as_mut() {
+                    Some(hook) => hook(path),
+                    None => Ok(()),
+                };
+                SelectedDatabaseLifecycle::copy_closed(source, guard, attempt, &mut entry)
+            }
         },
         &mut |destination| {
-            if !state_only {
+            if !direct {
                 return SelectedDatabaseLifecycle::create_copy_attempt(destination);
             }
             let injected = |step| StorageError::Io(format!("injected failure at {step:?}"));
@@ -539,7 +563,11 @@ fn copy_database_with(
     supported: bool,
     source_path: &Path,
     destination_path: &Path,
-    copy_payload: &mut impl FnMut(&DatabaseTarget, &mut DatabaseCopyAttempt) -> Result<(), StorageError>,
+    copy_payload: &mut impl FnMut(
+        &DatabaseTarget,
+        &ClosedSourceGuard,
+        &mut DatabaseCopyAttempt,
+    ) -> Result<(), StorageError>,
     create_attempt: &mut impl FnMut(&DatabaseTarget) -> Result<DatabaseCopyAttempt, StorageError>,
     cleanup: &mut impl FnMut(&mut DatabaseCopyAttempt) -> Result<(), StorageError>,
     at: &mut impl FnMut(CopyPoint) -> Result<(), StorageError>,
@@ -597,7 +625,7 @@ fn copy_database_with(
     SelectedDatabaseLifecycle::validate_copy_source(&locked_source, &closed_source)?;
 
     let mut attempt = create_attempt(&locked_destination)?;
-    let payload_result = copy_payload(&locked_source, &mut attempt)
+    let payload_result = copy_payload(&locked_source, &closed_source, &mut attempt)
         .and_then(|()| attempt.finish_payload())
         .and_then(|()| closed_source.revalidate());
     if let Err(error) = payload_result {
@@ -2930,7 +2958,8 @@ mod tests {
         let (source, destination) = (root.child("source"), root.child("destination"));
         std::fs::create_dir(&source).unwrap();
         let held = PathLock::acquire(&resolve_portable_target(&source).unwrap()).unwrap();
-        let mut refuse = |_: &DatabaseTarget, _: &mut DatabaseCopyAttempt| unreachable!();
+        let mut refuse =
+            |_: &DatabaseTarget, _: &ClosedSourceGuard, _: &mut DatabaseCopyAttempt| unreachable!();
         let mut allocate =
             |_: &DatabaseTarget| -> Result<DatabaseCopyAttempt, StorageError> { unreachable!() };
         let mut clean = |_: &mut DatabaseCopyAttempt| unreachable!();
@@ -4761,11 +4790,12 @@ mod tests {
     fn failed_partial_directory_copy_removes_only_its_staging_directory_and_releases_locks() {
         let fixture = CopyFixture::new();
         let mut staging = None;
-        let mut partial = |_source: &DatabaseTarget, attempt: &mut DatabaseCopyAttempt| {
-            write_partial_payload(attempt)?;
-            staging = Some(attempt.staging_path().to_path_buf());
-            Err(StorageError::Io("injected mid-copy failure".to_owned()))
-        };
+        let mut partial =
+            |_: &DatabaseTarget, _: &ClosedSourceGuard, attempt: &mut DatabaseCopyAttempt| {
+                write_partial_payload(attempt)?;
+                staging = Some(attempt.staging_path().to_path_buf());
+                Err(StorageError::Io("injected mid-copy failure".to_owned()))
+            };
 
         let result = copy_database_with(
             directory_copy_supported(),
@@ -4789,10 +4819,11 @@ mod tests {
     fn directory_cleanup_failure_never_publishes_or_removes_the_requested_destination() {
         let fixture = CopyFixture::new();
         let mut residue = None;
-        let mut partial = |_source: &DatabaseTarget, attempt: &mut DatabaseCopyAttempt| {
-            write_partial_payload(attempt)?;
-            Err(StorageError::Io("injected payload failure".to_owned()))
-        };
+        let mut partial =
+            |_: &DatabaseTarget, _: &ClosedSourceGuard, attempt: &mut DatabaseCopyAttempt| {
+                write_partial_payload(attempt)?;
+                Err(StorageError::Io("injected payload failure".to_owned()))
+            };
         let mut cleanup = |attempt: &mut DatabaseCopyAttempt| {
             residue = Some(attempt.staging_path().to_path_buf());
             Err(StorageError::Io("injected cleanup failure".to_owned()))
@@ -4827,10 +4858,11 @@ mod tests {
     fn staging_failure_on_a_real_store_preserves_it_and_lock_reuse() {
         let fixture = CopyFixture::new();
         let mut payload_called = false;
-        let mut payload = |_source: &DatabaseTarget, _attempt: &mut DatabaseCopyAttempt| {
-            payload_called = true;
-            Ok(())
-        };
+        let mut payload =
+            |_: &DatabaseTarget, _: &ClosedSourceGuard, _: &mut DatabaseCopyAttempt| {
+                payload_called = true;
+                Ok(())
+            };
         let mut fail_staging = |_destination: &DatabaseTarget| {
             Err(StorageError::Io(
                 "injected staging permission failure".to_owned(),
@@ -4861,10 +4893,11 @@ mod tests {
     #[test]
     fn destination_created_during_a_directory_payload_is_preserved_and_staging_is_cleaned() {
         let fixture = CopyFixture::new();
-        let mut payload = |_source: &DatabaseTarget, attempt: &mut DatabaseCopyAttempt| {
-            write_partial_payload(attempt)?;
-            std::fs::write(&fixture.destination, b"sentinel destination").map_err(io_error)
-        };
+        let mut payload =
+            |_: &DatabaseTarget, _: &ClosedSourceGuard, attempt: &mut DatabaseCopyAttempt| {
+                write_partial_payload(attempt)?;
+                std::fs::write(&fixture.destination, b"sentinel destination").map_err(io_error)
+            };
 
         let result = copy_database_with(
             directory_copy_supported(),

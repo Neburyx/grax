@@ -182,6 +182,10 @@ pub(crate) enum PoisonReason {
     /// safely ordinary/retryable), there is no safe non-poisoning outcome here: the edge
     /// structurally exists but its counter contribution may be partial.
     CounterResourceFailed(grax_core::ResourceLimit),
+    /// Growing the transaction's governed memory reservation for its logical byte charge was
+    /// refused. The refused operation's writes already landed in the uncommitted transaction, so it
+    /// is rollback-only like `WriteTooLarge`; the counters stay complete, so reads stay available.
+    WriteMemoryRefused(grax_core::ResourceLimit),
 }
 
 impl PoisonReason {
@@ -201,6 +205,7 @@ impl PoisonReason {
             },
             PoisonReason::CounterFlushFailed(name) => StorageError::CounterOverflow(name),
             PoisonReason::CounterResourceFailed(limit) => StorageError::Resource(limit),
+            PoisonReason::WriteMemoryRefused(limit) => StorageError::Resource(limit),
         }
     }
 }
@@ -1179,6 +1184,7 @@ impl Database {
         let reg_id = self.core.txn_registry.register(TxnKind::Write, 0)?;
         Ok(WriteTxn {
             session: Some(session),
+            pending: std::cell::RefCell::new(None),
             _permit: permit,
             dict: &self.core.dict,
             governor: &self.core.governor,
@@ -2764,6 +2770,10 @@ impl Batch<'_, '_> {
 /// Dropping without `commit` aborts.
 pub struct WriteTxn<'db> {
     session: Option<SelectedWriteSession<'db>>,
+    /// Governed memory (`MemoryOwner::WriteOverlay`) behind this transaction's logical byte charge,
+    /// grown by `charge`. Declared before `_permit` so that even without `Drop`'s explicit release
+    /// it is freed before the write lane is handed to the next writer.
+    pending: std::cell::RefCell<Option<Reservation>>,
     _permit: crate::gate::WritePermit,
     dict: &'db DictCache,
     governor: &'db MemoryGovernor,
@@ -2775,8 +2785,8 @@ pub struct WriteTxn<'db> {
     /// Cumulative logical mutation/byte counts, checked against `limits` on every mutating call.
     mutation_count: std::cell::Cell<u64>,
     byte_count: std::cell::Cell<u64>,
-    /// Set once a cap is crossed or an `Online` index encoding fails; the txn is rollback-only from
-    /// then on (durability.md §5, ADR-030).
+    /// Set once a cap is crossed, a governed growth is refused, or an `Online` index encoding
+    /// fails; the txn is rollback-only from then on (durability.md §5, ADR-030).
     poisoned: std::cell::RefCell<Option<PoisonReason>>,
     /// Set by [`IngestGuard::acquire`] for the exact duration of one [`WriteTxn::ingest`] call
     /// (the borrowing-batch acquisition attempt itself, through the unconditional deferred-counter
@@ -2884,22 +2894,42 @@ impl<'db> WriteTxn<'db> {
         err
     }
 
-    /// Charge a mutation's deterministic logical cost. Crossing either cap poisons the txn
-    /// (rollback-only) and returns `WriteTooLarge`; the counters are left at their pre-charge
-    /// values on failure (the crossing operation's own writes already landed in the uncommitted
-    /// write transaction, but `commit()` will refuse — durability.md §5).
+    /// Charge a mutation's deterministic logical cost. Crossing either cap (or overflowing the
+    /// cumulative counters) poisons the txn (rollback-only) and returns `WriteTooLarge`; the
+    /// counters are left at their pre-charge values on failure (the crossing operation's own
+    /// writes already landed in the uncommitted write transaction, but `commit()` will refuse —
+    /// durability.md §5). Once the caps pass, the byte cost grows the governed reservation behind
+    /// this transaction; a refusal there poisons with `WriteMemoryRefused` and returns the typed
+    /// resource error, counters unchanged. The caps are checked first, so `WriteTooLarge` always
+    /// wins over a governor refusal.
     fn charge(&self, cost: WriteCost) -> Result<(), StorageError> {
-        let new_mutations = self.mutation_count.get() + cost.mutations;
-        let new_bytes = self.byte_count.get() + cost.bytes;
-        if new_mutations > self.limits.max_write_mutations
-            || new_bytes > self.limits.max_write_bytes
-        {
-            let reason = format!(
-                "cumulative write exceeds cap: mutations {new_mutations}/{} bytes {new_bytes}/{}",
-                self.limits.max_write_mutations, self.limits.max_write_bytes
-            );
-            *self.poisoned.borrow_mut() = Some(PoisonReason::WriteTooLarge(reason.clone()));
-            return Err(StorageError::WriteTooLarge { reason });
+        let totals = self
+            .mutation_count
+            .get()
+            .checked_add(cost.mutations)
+            .zip(self.byte_count.get().checked_add(cost.bytes));
+        let (new_mutations, new_bytes) = match totals {
+            Some((m, b))
+                if m <= self.limits.max_write_mutations && b <= self.limits.max_write_bytes =>
+            {
+                (m, b)
+            }
+            Some((m, b)) => {
+                let reason = format!(
+                    "cumulative write exceeds cap: mutations {m}/{} bytes {b}/{}",
+                    self.limits.max_write_mutations, self.limits.max_write_bytes
+                );
+                return Err(self.poison_write_too_large(reason));
+            }
+            None => {
+                return Err(self.poison_write_too_large(
+                    "cumulative write overflows the write counters".to_string(),
+                ));
+            }
+        };
+        if let Err(limit) = self.grow_pending(cost.bytes) {
+            *self.poisoned.borrow_mut() = Some(PoisonReason::WriteMemoryRefused(limit.clone()));
+            return Err(StorageError::Resource(limit));
         }
         self.mutation_count.set(new_mutations);
         self.byte_count.set(new_bytes);
@@ -2910,6 +2940,36 @@ impl<'db> WriteTxn<'db> {
             self.wake_on_commit.set(true);
         }
         Ok(())
+    }
+
+    /// Poison the txn as `WriteTooLarge` (rollback-only) and return that error.
+    fn poison_write_too_large(&self, reason: String) -> StorageError {
+        *self.poisoned.borrow_mut() = Some(PoisonReason::WriteTooLarge(reason.clone()));
+        StorageError::WriteTooLarge { reason }
+    }
+
+    /// Grow the governed reservation behind this transaction's byte charge by `bytes`. Reports only;
+    /// the caller poisons. A `bytes` that does not fit `usize` is refused as a request of
+    /// `usize::MAX` ("at least"): an opened database always holds a positive reservation, so such a
+    /// request can never fit, even under a `usize::MAX` cap.
+    fn grow_pending(&self, bytes: u64) -> Result<(), grax_core::ResourceLimit> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let n = usize::try_from(bytes).map_err(|_| grax_core::ResourceLimit {
+            owner: MemoryOwner::WriteOverlay,
+            requested: usize::MAX,
+            in_use: self.governor.in_use(),
+            cap: self.governor.cap(),
+        })?;
+        let mut pending = self.pending.borrow_mut();
+        match pending.as_mut() {
+            Some(held) => held.try_grow(n),
+            None => {
+                *pending = Some(self.governor.try_reserve(MemoryOwner::WriteOverlay, n)?);
+                Ok(())
+            }
+        }
     }
 
     /// Charge a mutation's cost on success; on an `Online`-generation encoding failure, poison the
@@ -2972,8 +3032,8 @@ impl<'db> WriteTxn<'db> {
     /// ([`PoisonReason::into_error`]), permanently, for the rest of this transaction's life. The
     /// cleared active interval must never be read as "safe to read this transaction's
     /// structurally-written-but-counter-incomplete state." Every *other* poison reason
-    /// (`WriteTooLarge`, `IndexEncoding`) is unrelated to counter integrity and does not block
-    /// reads here. See
+    /// (`WriteTooLarge`, `WriteMemoryRefused`, `IndexEncoding`) is unrelated to counter integrity
+    /// and does not block reads here. See
     /// `local_read_every_operation_matrix_rejects_during_active_ingest_regardless_of_construction_time`
     /// / `ingest_captured_read_view_during_batch_fails_with_typed_policy_not_silently_stale` /
     /// `local_read_rejects_torn_edge_view_after_caught_unwind_leaves_counters_incomplete` /
@@ -3002,6 +3062,12 @@ impl<'db> WriteTxn<'db> {
     /// comment for the one deliberate difference, immediate vs. deferred edge-counter writes and
     /// the poisoning classification that follows from it); this is an additive path for callers
     /// doing many creates in one transaction, not a replacement for the single-op methods.
+    ///
+    /// The batch charge and the accumulator's 64 bytes per new distinct key share one governed
+    /// class (`MemoryOwner::WriteOverlay`) and one cap, so either can be the one the governor
+    /// refuses. A refused growth of the batch charge leaves the stored refusal and readable state
+    /// of an ordinary poisoned transaction only when the deferred-counter flush succeeds; a failing
+    /// flush keeps its own error, its poison reason and its read restriction.
     pub fn ingest<F, T>(&self, f: F) -> Result<T, StorageError>
     where
         F: FnOnce(&mut Batch<'_, 'db>) -> Result<T, StorageError>,
@@ -3579,18 +3645,20 @@ impl<'db> WriteTxn<'db> {
     /// purely from a zero mutation-progress delta would silently misclassify this case as ordinary
     /// when it is actually poisoning-grade (population c) — this accessor closes that gap. Check
     /// both: an ordinary failure is safe to isolate only when its mutation-progress delta is zero
-    /// **and** the txn is not poisoned.
+    /// **and** the txn is not poisoned. A refused governed growth poisons the same way.
     #[doc(hidden)]
     pub fn is_poisoned(&self) -> bool {
         self.poisoned.borrow().is_some()
     }
 
     /// Advance `commit_seq` by one and fsync (`Immediate`). Returns the new `commit_seq`. Refuses
-    /// (`WriteTooLarge`) before consuming the selected session if the transaction was poisoned by
-    /// an earlier over-cap mutation, so commit never preserves an earlier prefix (durability.md
-    /// §5). After a successful commit, and while the `WriteGate` permit is still held, interned
-    /// names are published and accumulated [`CommitEffects`] are delivered. Both are
-    /// best-effort/infallible and cannot turn the `Ok` into an `Err` (ADR-036/041/048).
+    /// (`WriteTooLarge`, or the typed resource error of a refused governed growth) before consuming
+    /// the selected session if the transaction was poisoned by an earlier refused mutation, so
+    /// commit never preserves an earlier prefix (durability.md §5). The transaction's governed
+    /// reservation is released when it ends, before the write lane is handed on. After a
+    /// successful commit, and while the `WriteGate` permit is still held, interned names are
+    /// published and accumulated [`CommitEffects`] are delivered. Both are best-effort/infallible
+    /// and cannot turn the `Ok` into an `Err` (ADR-036/041/048).
     pub fn commit(mut self) -> Result<u64, StorageError> {
         self.commit_inner(|| Ok(()))
     }
@@ -3608,6 +3676,9 @@ impl Drop for WriteTxn<'_> {
         if let Some(session) = self.session.take() {
             session.rollback();
         }
+        // Released after the rollback and before the registration and the lane permit, whatever the
+        // field layout: the next writer must never observe this transaction's reservation.
+        self.pending.get_mut().take();
         self.registry.unregister(self.reg_id);
     }
 }
@@ -7734,6 +7805,116 @@ mod phase5_tests {
             let decoded: JobRecord = decode(bytes).unwrap();
             assert_eq!(&decoded, *expected_record);
         }
+        owned.close().unwrap();
+    }
+
+    fn charge_fixture(tag: &str, limits: WriteLimits) -> OwnedTemporaryDatabase<Database> {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .unwrap()
+    }
+
+    fn synthetic_cost(mutations: u64, bytes: u64) -> WriteCost {
+        WriteCost {
+            mutations,
+            bytes,
+            scheduler_work: false,
+        }
+    }
+
+    /// Charge `cost` on a transaction that already carries a positive charge and assert the
+    /// cumulative sum is refused as an overflow with nothing changed.
+    fn assert_overflow_refused(db: &Database, w: WriteTxn<'_>, cost: WriteCost) {
+        let before = w.mutation_progress();
+        let held = db.governor().in_use_by(MemoryOwner::WriteOverlay);
+        assert!(before.0 > 0 && before.1 > 0 && held > 0);
+        let err = w.charge(cost).unwrap_err();
+        let StorageError::WriteTooLarge { reason } = &err else {
+            panic!("expected WriteTooLarge, got {err:?}");
+        };
+        assert!(reason.contains("overflows"), "{reason}");
+        assert!(w.is_poisoned());
+        assert_eq!(w.mutation_progress(), before);
+        assert_eq!(db.governor().in_use_by(MemoryOwner::WriteOverlay), held);
+        let Err(StorageError::WriteTooLarge { reason: stored }) = w.commit() else {
+            panic!("commit must return the stored refusal");
+        };
+        assert_eq!(&stored, reason);
+    }
+
+    #[test]
+    fn mutation_count_overflow_is_write_too_large_and_leaves_counters() {
+        let limits = WriteLimits {
+            max_write_mutations: u64::MAX,
+            ..WriteLimits::default()
+        };
+        let owned = charge_fixture("charge-mutation-overflow", limits);
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        w.charge(synthetic_cost(1, 1)).unwrap();
+        assert_overflow_refused(db, w, synthetic_cost(u64::MAX, 0));
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn byte_count_overflow_is_write_too_large_and_leaves_counters() {
+        let owned = charge_fixture("charge-byte-overflow", WriteLimits::default());
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        w.charge(synthetic_cost(1, 1)).unwrap();
+        assert_overflow_refused(db, w, synthetic_cost(0, u64::MAX));
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn write_too_large_wins_over_a_governor_refusal() {
+        let limits = WriteLimits {
+            max_write_bytes: 64,
+            ..WriteLimits::default()
+        };
+        let owned = charge_fixture("charge-cap-precedence", limits);
+        let db = owned.handle();
+        let gov = db.governor();
+        let w = db.begin_write().unwrap();
+        let _hold = gov
+            .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use())
+            .unwrap();
+        assert!(gov.try_reserve(MemoryOwner::WriteOverlay, 65).is_err());
+        let err = w.charge(synthetic_cost(1, 65)).unwrap_err();
+        assert!(
+            matches!(&err, StorageError::WriteTooLarge { reason } if reason.contains("exceeds cap")),
+            "{err:?}"
+        );
+        assert!(w.is_poisoned());
+        assert_eq!(gov.in_use_by(MemoryOwner::WriteOverlay), 0);
+        drop(w);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn governor_refusal_poisons_leaves_counters_and_commit_returns_the_stored_error() {
+        let owned = charge_fixture("charge-governor-refusal", WriteLimits::default());
+        let db = owned.handle();
+        let gov = db.governor();
+        let w = db.begin_write().unwrap();
+        let _hold = gov
+            .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use())
+            .unwrap();
+        let err = w.charge(synthetic_cost(1, 8)).unwrap_err();
+        let StorageError::Resource(limit) = &err else {
+            panic!("expected Resource, got {err:?}");
+        };
+        assert_eq!(limit.owner, MemoryOwner::WriteOverlay);
+        assert!(w.is_poisoned());
+        assert_eq!(w.mutation_progress(), (0, 0));
+        assert_eq!(gov.in_use_by(MemoryOwner::WriteOverlay), 0);
+        let Err(StorageError::Resource(stored)) = w.commit() else {
+            panic!("commit must return the stored refusal");
+        };
+        assert_eq!(&stored, limit);
         owned.close().unwrap();
     }
 }

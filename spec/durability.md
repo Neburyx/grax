@@ -150,6 +150,19 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   mutation caps; an unbounded single-statement bulk update (`MATCH (n) SET …` over a whole large
   graph) exceeds those bounds, so callers use batches (e.g. `SKIP`/`LIMIT` windows). This is a
   documented v1 user-facing limit.
+- **Governed memory for the pending write.** A foreground `WriteTxn` reserves its logical byte
+  charge on the per-`Database` governor (the write-overlay class) as the charge grows, and releases
+  the reservation when the transaction ends (commit, rollback, drop, failure, panic or unwind),
+  before the write lane is handed to the next writer, so a queued writer never observes a previous
+  transaction's reservation. A growth the governor refuses poisons the transaction exactly like a
+  crossed cap (rollback-only, typed resource error, counters unchanged); the caps are checked
+  first, so `WriteTooLarge` wins over a governor refusal. A refusal of this pending charge leaves
+  reads on the transaction available, as a crossed cap does. That guarantee is limited to the
+  pending charge: reads during an active bulk `ingest` remain refused, and a counter-related
+  poison (a failed counter flush, or a refused counter reservation, even when the flush succeeds)
+  keeps blocking reads and keeps its own error. Inside a bulk `ingest` a failing counter flush
+  also replaces the pending-charge error. Maintenance transactions are not charged for the
+  pending batch, and admission of a queued writer is unchanged.
 - **Maintenance jobs** (index build/drop) have a **separate bounded-batch contract** (ADR-060), one
   bounded transaction per `WriteGate` acquisition.
 

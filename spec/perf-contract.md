@@ -74,7 +74,8 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
     configuration is rejected before the service opens**.
   - **Elastic** (reserve-before-grow, checked, released on drop): per-query/operator buffers, output
     channels, cache-build allocations, write-txn dictionary overlays, effect sets, eager-write
-    frontier buffers, bounded detach/job staging.
+    frontier buffers, bounded detach/job staging, and a foreground write transaction's pending
+    batch (accounted as its logical byte charge).
 - **Engine-owned only**: a result already handed to an embedding host is **host-owned** and outside
   the ceiling; queued/server `RowBatch` memory remains **engine-owned and charged until
   serialization/drop**. Because the engine owns its block cache, Grax **reserves the configured store

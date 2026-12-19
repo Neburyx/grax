@@ -4,8 +4,8 @@
 //!
 //! * Before each runtime leg, the ignored tests that nextest lists for the leg's own selection must be
 //!   exactly a recorded set, compared by binary and test name. A surplus, a gap or a swap fails the leg.
-//!   The set holds the tests run by hand and two named lists of tests that fail for now: those that
-//!   need a directory database to be copied, and the open differences.
+//!   The set holds the tests run by hand and two named lists of tests that fail for now, both empty
+//!   while nothing fails: those that need a directory database to be copied, and the open differences.
 //! * Across the workspace sources, a line carrying the skip marker is an error, apart from one exact line
 //!   in one `grax-server` test file that checks no such marker is ever emitted. The single conditional pass
 //!   that is allowed (a Windows-only measurement test) is also pinned by file and name.
@@ -70,17 +70,8 @@ fn leg_of(identity: &str) -> RuntimeLeg {
     }
 }
 
-/// Tests that copy a directory database and are not run yet: the storage copy works, and these
-/// are the server's and the benchmark harness's, which wait for their own fixtures.
-const COPY_CONTRACT: [&str; 7] = [
-    "graxbench::phase_r_slice7b_incremental_lifecycle db_space_copy_command_preserves_lineage_and_content",
-    "graxbench::phase_r_slice7b_incremental_lifecycle reset_closed_database_replaces_stale_lineage_and_content",
-    "grax-server::phase6_gate a_copy_opens_alongside_the_server_without_a_lock_race",
-    "grax-server::phase6_gate copies_are_independent_so_one_runs_writes_do_not_become_anothers_starting_state",
-    "grax-server::phase6_gate every_copy_carries_the_seeds_lineage_uuid",
-    "grax-server::phase6_gate the_pair_uses_two_independent_copies_of_one_lineage",
-    "grax-server::phase6_gate the_seeds_committed_content_survives_into_a_copy",
-];
+/// Tests that copy a directory database and are not run yet. None remains.
+const COPY_CONTRACT: [&str; 0] = [];
 
 /// Tests whose RocksDB behaviour is a known defect against the recorded reference. None remains.
 const OPEN_DIFFERENCES: [&str; 0] = [];

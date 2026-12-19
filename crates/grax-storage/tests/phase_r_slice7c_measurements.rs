@@ -30,6 +30,25 @@ fn sum_of_files(store: &std::path::Path) -> u64 {
         .sum()
 }
 
+/// The bytes of the top-level regular `<digits>.log` files of a store directory.
+fn wal_sum(store: &std::path::Path) -> u64 {
+    std::fs::read_dir(store)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            let name = entry.file_name().into_string().unwrap_or_default();
+            name.strip_suffix(".log").is_some_and(|digits| {
+                !digits.is_empty()
+                    && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    && digits.parse::<u64>().is_ok()
+            })
+        })
+        .map(|entry| entry.metadata().unwrap())
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
 #[test]
 fn lifecycle_measurement_compatibility_signatures_are_exact() {
     let _: fn(&Database) -> Result<LifecycleMeasurements, StorageError> =
@@ -63,7 +82,7 @@ fn closed_store_physical_bytes_are_the_sum_of_its_files() {
 }
 
 #[test]
-fn unified_live_measurements_preserve_compatibility_values_and_backend_unavailability() {
+fn unified_live_measurements_preserve_compatibility_values_and_report_wal_bytes() {
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("unified-live").unwrap());
     let path = authority.path().unwrap();
@@ -92,7 +111,13 @@ fn unified_live_measurements_preserve_compatibility_values_and_backend_unavailab
         }
     }
 
+    let wal_before = wal_sum(&path);
     let measurements = database.lifecycle_measurements().unwrap();
+    assert_eq!(
+        wal_before,
+        wal_sum(&path),
+        "the log files changed while measuring"
+    );
     assert!(measurements.logical.node_records > 0);
     assert!(measurements.logical.edge_records > 0);
     assert!(measurements.logical.b_adjacency > 0);
@@ -115,7 +140,11 @@ fn unified_live_measurements_preserve_compatibility_values_and_backend_unavailab
     );
     let live_and_files = MeasurementAvailability::Available(0);
     assert_eq!(measurements.backend_live_bytes, live_and_files);
-    assert_eq!(measurements.wal_bytes, MeasurementAvailability::Unavailable);
+    assert!(wal_before > 0);
+    assert_eq!(
+        measurements.wal_bytes,
+        MeasurementAvailability::Available(wal_before)
+    );
     assert_eq!(measurements.store_file_count, live_and_files);
 
     owned.close().unwrap();
@@ -148,10 +177,16 @@ fn live_measurements_use_the_admitted_canonical_target_behind_an_ancestor_alias(
         public_error.to_string().contains("through symlink"),
         "public caller path must retain the no-alias boundary: {public_error}"
     );
+    let wal_before = wal_sum(&canonical_path);
     let measurements = database.lifecycle_measurements().unwrap();
     // The database is open and idle: nothing has been flushed or compacted.
     let expected = sum_of_files(&canonical_path);
     assert_eq!(measurements.physical_bytes, expected);
+    assert_eq!(wal_before, wal_sum(&canonical_path));
+    assert_eq!(
+        measurements.wal_bytes,
+        MeasurementAvailability::Available(wal_before)
+    );
 
     owned.close().unwrap();
     std::fs::remove_file(alias_parent).unwrap();

@@ -1001,7 +1001,7 @@ fn lifecycle_measurements_read_the_logical_report_through_one_lease() {
     ));
     assert!(matches!(
         measured.wal_bytes,
-        MeasurementAvailability::Unavailable
+        MeasurementAvailability::Available(_)
     ));
 
     drop(fresh);

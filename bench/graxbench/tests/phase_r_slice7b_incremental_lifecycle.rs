@@ -168,7 +168,7 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
         report["per_edge"]["store_logical_bytes"],
         report["per_edge"][LEGACY_LOGICAL_KEY]
     );
-    assert!(report["store_wal_bytes"].is_null());
+    assert!(report["store_wal_bytes"].is_u64());
     {
         assert!(report["store_live_bytes"].is_u64());
         assert!(report["store_file_count"].is_u64());

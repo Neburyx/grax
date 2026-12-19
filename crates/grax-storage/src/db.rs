@@ -83,8 +83,9 @@ pub struct SpaceReport {
 /// Storage-neutral physical, logical, and backend-provided lifecycle measurements.
 ///
 /// `physical_bytes` is an observational filesystem value. `logical` is read from one counted MVCC
-/// snapshot; the backend-provided fields are read from the live engine and are not snapshot-scoped.
-/// Unsupported backend metrics are explicit and remain
+/// snapshot; the stored, live-byte and file-count fields are read from the live engine and are not
+/// snapshot-scoped. `wal_bytes` is a filesystem observation of the store directory, exact only for
+/// a quiet store. Unsupported backend metrics are explicit and remain
 /// distinct from both a real zero and an attempted measurement error.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct LifecycleMeasurements {
@@ -707,7 +708,10 @@ impl Database {
         let snapshot = self.snapshot_read()?;
         let lease = snapshot.lease();
         let logical = Self::logical_space_report(lease)?;
-        let backend = self.core.owner.backend_measurements(lease)?;
+        let backend = self
+            .core
+            .owner
+            .backend_measurements(lease, &self.core.path)?;
         let physical_bytes = database_physical_bytes(&self.core.path)?;
         Ok(LifecycleMeasurements {
             physical_bytes,

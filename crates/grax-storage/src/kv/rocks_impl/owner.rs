@@ -1,5 +1,7 @@
 //! The neutral owner contract for the RocksDB database owner.
 
+use std::path::Path;
+
 use rocksdb::{properties::ESTIMATE_LIVE_DATA_SIZE, WaitForCompactOptions};
 
 use crate::{
@@ -10,8 +12,9 @@ use crate::{
             LayoutFinding, RecordedEngine,
         },
         lifecycle::{
-            maintain_to_fixed_point, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
-            MaintenanceOutcome, MeasurementAvailability,
+            maintain_to_fixed_point, measure_target_wal_bytes, resolve_portable_target,
+            DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind, MaintenanceOutcome,
+            MeasurementAvailability,
         },
         owner::{BackendMeasurements, DatabaseOwner},
         traversal::SnapshotDiagnostics,
@@ -116,10 +119,12 @@ impl DatabaseOwner for RocksDatabaseOwner {
     }
 
     /// The engine's own figures: the stored bytes of the eleven record, adjacency, index and
-    /// counter families, an estimate of live data and the table-file count over every family, and no WAL figure.
+    /// counter families, an estimate of live data and the table-file count over every family, and the
+    /// write-ahead-log bytes of the canonical store directory, observed last and exact for a quiet store.
     fn backend_measurements(
         &self,
         snapshot: &impl SnapshotDiagnostics,
+        canonical_store: &Path,
     ) -> Result<BackendMeasurements, StorageError> {
         let mut stored_bytes = 0u64;
         for family in STORED_BYTES_FAMILIES {
@@ -152,10 +157,11 @@ impl DatabaseOwner for RocksDatabaseOwner {
             .live_files()
             .map_err(|error| engine_status(&error, Site::Measure))?
             .len() as u64;
+        let wal = measure_target_wal_bytes(&resolve_portable_target(canonical_store)?)?;
         Ok(BackendMeasurements {
             stored_bytes: MeasurementAvailability::Available(stored_bytes),
             live_bytes: MeasurementAvailability::Available(live_bytes),
-            wal_bytes: MeasurementAvailability::Unavailable,
+            wal_bytes: MeasurementAvailability::Available(wal),
             store_file_count: MeasurementAvailability::Available(files),
         })
     }
@@ -373,7 +379,8 @@ mod tests {
         owner.maintain().unwrap();
         let snapshot = owner.begin_read().unwrap();
 
-        let measured = owner.backend_measurements(&snapshot).unwrap();
+        let store = dir.store();
+        let measured = owner.backend_measurements(&snapshot, &store).unwrap();
         let expected_stored: u64 = STORED_BYTES_FAMILIES
             .into_iter()
             .map(|family| snapshot.family_stored_bytes(family).unwrap())
@@ -391,7 +398,56 @@ mod tests {
             measured.store_file_count,
             MeasurementAvailability::Available(owner.inner.live_files().unwrap().len() as u64)
         );
-        assert_eq!(measured.wal_bytes, MeasurementAvailability::Unavailable);
+        // Maintenance may leave an empty log, so zero is accepted exactly when the files sum to zero.
+        let mut agreed = false;
+        for _ in 0..20 {
+            let before = wal_inventory(&store);
+            let wal = owner
+                .backend_measurements(&snapshot, &store)
+                .unwrap()
+                .wal_bytes;
+            if let Some(files) =
+                before.filter(|files| Some(files) == wal_inventory(&store).as_ref())
+            {
+                let sum = files.iter().map(|(_, len)| len).sum();
+                assert_eq!(wal, MeasurementAvailability::Available(sum));
+                agreed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(agreed, "the log file inventory never stabilised");
+    }
+
+    /// `None` when a file vanished (an unstable observation); any other failure fails the test.
+    fn present<T>(result: std::io::Result<T>) -> Option<T> {
+        result
+            .map_err(|error| assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}"))
+            .ok()
+    }
+
+    /// The `(name, length)` of every top-level regular `<digits>.log` file, or `None` when an
+    /// entry vanishes while it is listed.
+    fn wal_inventory(store: &Path) -> Option<Vec<(String, u64)>> {
+        let mut files = Vec::new();
+        for entry in present(std::fs::read_dir(store))? {
+            let entry = present(entry)?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let digits = name.strip_suffix(".log").unwrap_or("");
+            if !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && digits.parse::<u64>().is_ok()
+            {
+                let metadata = present(entry.metadata())?;
+                if metadata.is_file() {
+                    files.push((name, metadata.len()));
+                }
+            }
+        }
+        files.sort();
+        Some(files)
     }
 
     #[test]
@@ -401,12 +457,12 @@ mod tests {
 
         let failing = Diagnostics(|| Err(StorageError::Io("observation failed".to_owned())));
         assert!(matches!(
-            owner.backend_measurements(&failing),
+            owner.backend_measurements(&failing, &dir.store()),
             Err(StorageError::Io(text)) if text == "observation failed"
         ));
         let overflowing = Diagnostics(|| Ok(u64::MAX));
         assert!(matches!(
-            owner.backend_measurements(&overflowing),
+            owner.backend_measurements(&overflowing, &dir.store()),
             Err(StorageError::Io(text)) if text == "backend stored-byte total overflowed"
         ));
     }

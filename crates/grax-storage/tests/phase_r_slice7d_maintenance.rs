@@ -38,11 +38,14 @@ fn maintenance_outcome_and_compatibility_signature_are_exact() {
 }
 
 /// The figures of a database that maintenance has not touched: live data and file count are zero,
-/// there being no table file yet, and no WAL figure is reported.
+/// there being no table file yet, and the write-ahead log holds the written data.
 fn assert_measurements_before_maintenance(measurements: &LifecycleMeasurements) {
     let live_and_files = MeasurementAvailability::Available(0);
     assert_eq!(measurements.backend_live_bytes, live_and_files);
-    assert_eq!(measurements.wal_bytes, MeasurementAvailability::Unavailable);
+    assert!(matches!(
+        measurements.wal_bytes,
+        MeasurementAvailability::Available(bytes) if bytes > 0
+    ));
     assert_eq!(measurements.store_file_count, live_and_files);
 }
 
@@ -52,7 +55,11 @@ fn assert_measurements_after_maintenance(measurements: &LifecycleMeasurements) {
             measurements.backend_live_bytes,
             MeasurementAvailability::Available(bytes) if bytes > 0
         ));
-        assert_eq!(measurements.wal_bytes, MeasurementAvailability::Unavailable);
+        // Maintenance may leave an empty log, so only availability is asserted here.
+        assert!(matches!(
+            measurements.wal_bytes,
+            MeasurementAvailability::Available(_)
+        ));
         assert!(matches!(
             measurements.store_file_count,
             MeasurementAvailability::Available(files) if files > 0

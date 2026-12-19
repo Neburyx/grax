@@ -9,6 +9,8 @@
 //! lives, independent of the snapshot's own lifetime. Ordinary storage supplies `Arc<SnapshotPin>` as
 //! `R`; open-time family validation supplies `()`.
 
+use std::path::Path;
+
 use super::codec::LogicalValue;
 use super::family::CfId;
 use super::lifecycle::{DatabaseTarget, MaintenanceOutcome, MeasurementAvailability};
@@ -78,6 +80,7 @@ pub(crate) trait DatabaseOwner: Sized {
     fn backend_measurements(
         &self,
         snapshot: &impl SnapshotDiagnostics,
+        canonical_store: &Path,
     ) -> Result<BackendMeasurements, StorageError>;
 }
 

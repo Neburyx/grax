@@ -439,16 +439,66 @@ impl MeasurementBudget {
     }
 }
 
+fn production_limits() -> MeasurementLimits {
+    MeasurementLimits {
+        max_depth: MAX_MEASUREMENT_DEPTH,
+        max_entries: MAX_MEASUREMENT_ENTRIES,
+    }
+}
+
 pub(super) fn measure_target_physical_bytes(target: &DatabaseTarget) -> Result<u64, StorageError> {
     measure_target_physical_bytes_with(
         target,
-        MeasurementLimits {
-            max_depth: MAX_MEASUREMENT_DEPTH,
-            max_entries: MAX_MEASUREMENT_ENTRIES,
-        },
+        production_limits(),
         &mut |_| Ok(()),
         &mut |_, bytes| Ok(bytes),
     )
+}
+
+/// Whether `name` is a live write-ahead-log file name of the engine: a nonempty run of ASCII digits
+/// that fits a `u64`, then `.log`.
+fn is_wal_file_name(name: &str) -> bool {
+    match name.strip_suffix(".log") {
+        Some(digits) => {
+            !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && digits.parse::<u64>().is_ok()
+        }
+        None => false,
+    }
+}
+
+/// Size mapper that keeps the bytes of write-ahead-log files directly under `root` and maps every
+/// other file (other names, nested files, non-UTF-8 names) to zero.
+fn wal_size_mapper<'a>(root: &'a Path) -> impl FnMut(&Path, u64) -> Result<u64, StorageError> + 'a {
+    move |path, bytes| {
+        let is_wal = path.parent() == Some(root)
+            && path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(is_wal_file_name);
+        Ok(if is_wal { bytes } else { 0 })
+    }
+}
+
+fn measure_target_wal_bytes_with(
+    target: &DatabaseTarget,
+    limits: MeasurementLimits,
+    before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+) -> Result<u64, StorageError> {
+    measure_target_physical_bytes_with(
+        target,
+        limits,
+        before_open,
+        &mut wal_size_mapper(target.path()),
+    )
+}
+
+/// Bytes of the write-ahead-log files directly under the store directory, through the same bounded,
+/// no-follow walk as the physical measurement. Like it, an observation of a live directory rather
+/// than a snapshot: exact for a quiet store.
+pub(super) fn measure_target_wal_bytes(target: &DatabaseTarget) -> Result<u64, StorageError> {
+    measure_target_wal_bytes_with(target, production_limits(), &mut |_| Ok(()))
 }
 
 fn measure_target_physical_bytes_with(
@@ -2284,6 +2334,182 @@ mod tests {
 
         std::fs::remove_dir_all(&root).unwrap();
         authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn wal_names_follow_the_engine_grammar() {
+        for name in "000007.log 7.log 18446744073709551615.log".split(' ') {
+            assert!(is_wal_file_name(name), "{name}");
+        }
+        let refused =
+            ".log 7.log.bak 7abc.log +7.log 18446744073709551616.log LOG LOG.old.1 notes.log 7.sst";
+        for name in refused.split(' ') {
+            assert!(!is_wal_file_name(name), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn wal_root(tag: &str) -> PathBuf {
+        let root = temp_path(tag);
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    fn wal_bytes_with(
+        root: &Path,
+        limits: MeasurementLimits,
+        before_open: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    ) -> Result<u64, StorageError> {
+        measure_target_wal_bytes_with(&resolve_portable_target(root).unwrap(), limits, before_open)
+    }
+
+    #[cfg(unix)]
+    fn limits(max_depth: usize, max_entries: usize) -> MeasurementLimits {
+        MeasurementLimits {
+            max_depth,
+            max_entries,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_measurement_counts_only_top_level_grammar_files() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = wal_root("wal-top-level");
+        for (name, len) in [("1.log", 3), ("000007.log", 5)] {
+            std::fs::write(root.join(name), vec![0u8; len]).unwrap();
+        }
+        for name in [".log", "7.log.bak", "7abc.log", "LOG", "notes.log"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/3.log"), [0u8; 100]).unwrap();
+        std::fs::create_dir(root.join("9.log")).unwrap();
+        std::fs::write(root.join("9.log/10.log"), [0u8; 100]).unwrap();
+
+        let bytes = wal_bytes_with(&root, limits(8, 64), &mut |_| Ok(())).unwrap();
+        assert_eq!(bytes, 8);
+
+        // Some file systems refuse such a name, so the mapper is asked directly.
+        let odd = root.join(std::ffi::OsStr::from_bytes(b"\xff7.log"));
+        assert_eq!(wal_size_mapper(&root)(&odd, 100).unwrap(), 0);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_measurement_counts_surviving_files_when_one_is_removed_during_the_walk() {
+        let root = wal_root("wal-removed");
+        for (name, len) in [("000001.log", 3), ("000002.log", 5), ("000003.log", 7)] {
+            std::fs::write(root.join(name), vec![0u8; len]).unwrap();
+        }
+        let doomed = root.join("000001.log");
+        let mut removed = false;
+
+        let bytes = wal_bytes_with(&root, limits(8, 8), &mut |path| {
+            if path == doomed {
+                std::fs::remove_file(path).unwrap();
+                removed = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(removed && !doomed.exists());
+        assert_eq!(bytes, 12);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_measurement_does_not_follow_a_wal_named_file_replaced_by_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let outside = temp_path("wal-swap-outside");
+        std::fs::write(&outside, [0u8; 100]).unwrap();
+        let root = wal_root("wal-swap");
+        std::fs::write(root.join("000001.log"), [0u8; 3]).unwrap();
+        std::fs::write(root.join("000002.log"), [0u8; 5]).unwrap();
+        let swapped_path = root.join("000002.log");
+        let mut swapped = false;
+
+        let bytes = wal_bytes_with(&root, limits(8, 8), &mut |path| {
+            if path == swapped_path {
+                std::fs::remove_file(path).unwrap();
+                symlink(&outside, path).unwrap();
+                swapped = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(swapped);
+        assert!(std::fs::symlink_metadata(&swapped_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(bytes, 3);
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_file(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_measurement_counts_excluded_entries_toward_the_entry_bound() {
+        let root = wal_root("wal-entries");
+        std::fs::write(root.join("1.log"), [0u8; 2]).unwrap();
+        for name in ["LOG", "LOG.old.1", "notes.log", "a.sst"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(root.join("d")).unwrap();
+        let entries = std::fs::read_dir(&root).unwrap().count();
+        assert!(entries > 1);
+
+        assert_eq!(
+            wal_bytes_with(&root, limits(8, entries), &mut |_| Ok(())).unwrap(),
+            2
+        );
+        let error = wal_bytes_with(&root, limits(8, entries - 1), &mut |_| Ok(())).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Io(text)
+                if text.contains("database measurement entry bound exceeded")),
+            "{error:?}"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_measurement_enforces_the_depth_bound_through_the_wal_helper() {
+        let production = production_limits();
+        assert_eq!(production.max_depth, MAX_MEASUREMENT_DEPTH);
+        assert_eq!(production.max_entries, MAX_MEASUREMENT_ENTRIES);
+
+        let root = wal_root("wal-depth");
+        std::fs::write(root.join("1.log"), [0u8; 4]).unwrap();
+        let mut nested = root.clone();
+        for _ in 0..3 {
+            nested.push("d");
+            std::fs::create_dir(&nested).unwrap();
+        }
+        assert_eq!(
+            wal_bytes_with(&root, limits(3, 64), &mut |_| Ok(())).unwrap(),
+            4
+        );
+        nested.push("d");
+        std::fs::create_dir(&nested).unwrap();
+        let error = wal_bytes_with(&root, limits(3, 64), &mut |_| Ok(())).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Io(text)
+                if text.contains("database measurement depth bound exceeded")),
+            "{error:?}"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

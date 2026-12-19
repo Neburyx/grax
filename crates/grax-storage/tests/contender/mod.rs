@@ -1,7 +1,7 @@
 //! A second process that tries to open a store, to check that the first still holds it. The child's
 //! body runs from a test binary's own entry point and the parent's helper owns the child. Unix only.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -58,12 +58,23 @@ pub fn run_open_contender(authority: &TemporaryCleanupAuthority, entry: &str) ->
 
 /// As [`run_open_contender`], and with `destroy` the child tries to destroy the store instead.
 pub fn run_contender(authority: &TemporaryCleanupAuthority, entry: &str, destroy: bool) -> Outcome {
+    run_contender_at(authority, entry, destroy, None)
+}
+
+/// As [`run_contender`], and with `target` the child acts on that path, which the caller keeps
+/// beneath the store `authority` reserves, instead of on the reserved store itself.
+pub fn run_contender_at(
+    authority: &TemporaryCleanupAuthority,
+    entry: &str,
+    destroy: bool,
+    target: Option<&Path>,
+) -> Outcome {
     let exe = std::env::current_exe().expect("current_exe");
     let running = RunningTemporaryProcess::spawn(authority, |path| {
         let mut command = Command::new(exe);
         command
             .args(["--exact", entry, "--nocapture", "--test-threads=1"])
-            .env("GRAX_CONTENDER_DB", path)
+            .env("GRAX_CONTENDER_DB", target.unwrap_or(path))
             .stdout(Stdio::null());
         if destroy {
             command.env("GRAX_CONTENDER_DESTROY", "1");

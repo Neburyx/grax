@@ -39,7 +39,9 @@ pub use kv::lifecycle::{
 };
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
-pub use kv::lifecycle::{copy_database_probed, AttemptStep, CopyProbe, PayloadStep};
+pub use kv::lifecycle::{
+    copy_database_probed, AttemptStep, CopyProbe, PayloadStep, PublicationStep,
+};
 pub use lock::PathLock;
 pub use prop_index::{
     CatalogRow, Generation, IndexDefinitionRow, IndexId, IndexJobId, IndexJobProjection,

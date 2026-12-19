@@ -150,30 +150,53 @@ impl DatabaseCopyAttempt {
         destination: &Path,
         destination_lock_identity: &Path,
     ) -> Result<(), StorageError> {
+        self.publish_with(destination, destination_lock_identity, &mut |_, _| Ok(()))
+    }
+
+    /// [`Self::publish`] with a step run at each place in publishing, before the system call.
+    fn publish_with(
+        &mut self,
+        destination: &Path,
+        destination_lock_identity: &Path,
+        at: &mut impl FnMut(PublicationStep, &Path) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         match self {
             Self::Directory { ownership } => {
                 let owned = ownership.as_mut().ok_or_else(|| {
                     StorageError::Io("directory copy attempt was already consumed".to_owned())
                 })?;
-                validate_owned_directory(&owned.path, owned)?;
-                rename_no_replace(&owned.path, destination).map_err(|error| {
+                let failed = |error| {
                     with_context(error, |error| {
                         format!(
                             "copy publication to {} failed: {error}",
                             destination.display()
                         )
                     })
-                })?;
+                };
+                // What the step did is looked at before the rename: it may have replaced the directory.
+                at(PublicationStep::Rename, &owned.path).map_err(failed)?;
+                validate_owned_directory(&owned.path, owned)?;
+                rename_no_replace(&owned.path, destination).map_err(failed)?;
                 owned.path = destination.to_path_buf();
                 owned.lock_identity = destination_lock_identity.to_path_buf();
                 owned.registration = None;
-                flush_parent(destination_lock_identity)
+                at(PublicationStep::ParentFlush, destination)
+                    .and_then(|()| flush_parent(destination_lock_identity))
             }
         }
     }
 
     /// Removes what the attempt made: under its staging claim, or once published under the copy's.
     fn cleanup(&mut self) -> Result<(), StorageError> {
+        self.cleanup_with(&mut |_, _| Ok(()))
+    }
+
+    /// [`Self::cleanup`] with a step run at each place in a published attempt's rollback; the
+    /// removal of an attempt not yet published runs none.
+    fn cleanup_with(
+        &mut self,
+        at: &mut impl FnMut(PublicationStep, &Path) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         match self {
             Self::Directory { ownership } => {
                 let owned = ownership.as_ref().ok_or_else(|| {
@@ -181,7 +204,7 @@ impl DatabaseCopyAttempt {
                 })?;
                 match owned.registration {
                     Some(_) => destroy_owned_directory(owned),
-                    None => roll_back_published(owned),
+                    None => roll_back_published(owned, at),
                 }
             }
         }
@@ -520,10 +543,19 @@ pub struct CopyProbe<'a> {
     pub after_attempt_created: Option<AttemptHook<'a>>,
     /// Runs with the destination once published and flushed, before the last check of the source.
     pub after_published: Option<AttemptHook<'a>>,
+    /// Runs at each [`PublicationStep`], with the path it concerns; an error fails that step. The
+    /// steps of a rollback run only for an attempt that was published.
+    pub at_publication: Option<PublicationHook<'a>>,
     /// Runs with the staging directory when a failed attempt that was not published is about to be
     /// removed; a published attempt's rollback has no hook here.
     pub before_cleanup: Option<AttemptHook<'a>>,
 }
+
+/// A test closure run at each [`PublicationStep`].
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub type PublicationHook<'a> =
+    Box<dyn FnMut(PublicationStep, &Path) -> Result<(), StorageError> + 'a>;
 
 /// A closure run with a path.
 #[cfg(any(test, feature = "fault-injection"))]
@@ -551,6 +583,11 @@ pub fn copy_database_probed(
 ) -> Result<(), StorageError> {
     let (state_only, direct) = (probe.state_only, probe.state_only || probe.copy_files);
     let at_payload = std::cell::RefCell::new(probe.at_payload.take());
+    let at_publication = std::cell::RefCell::new(probe.at_publication.take());
+    let publication = |step, path: &Path| match at_publication.borrow_mut().as_mut() {
+        Some(hook) => hook(step, path),
+        None => Ok(()),
+    };
     copy_database_with(
         directory_copy_supported(),
         source.as_ref(),
@@ -598,13 +635,14 @@ pub fn copy_database_probed(
             if let Some(hook) = probe.before_cleanup.as_mut().filter(|_| staged) {
                 hook(attempt.staging_path());
             }
-            DatabaseCopyAttempt::cleanup(attempt)
+            attempt.cleanup_with(&mut |step, path| publication(step, path))
         },
         &mut |point, path| match point {
             CopyPoint::SourceLocked => match probe.after_source_locked.as_mut() {
                 Some(hook) => hook(source.as_ref()),
                 None => Ok(()),
             },
+            CopyPoint::Publication(step) => publication(step, path),
             CopyPoint::Directory => match at_payload.borrow_mut().as_mut() {
                 Some(hook) => hook(PayloadStep::Directory, path).map_err(copy_io_error),
                 None => Ok(()),
@@ -619,8 +657,34 @@ pub fn copy_database_probed(
     )
 }
 
+/// A place in publishing a copy, or in rolling a published one back, where a test may act or fail
+/// the step before its system call runs; the default does nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicationStep {
+    /// The no-replace rename of the staging directory to the destination.
+    Rename,
+    /// The destination exists; the directory holding it is about to be flushed.
+    ParentFlush,
+    /// A rollback made its quarantine directory and is about to claim the pathname inside it.
+    #[cfg(not(windows))]
+    QuarantineRegistration,
+    /// The pathname is claimed; the destination is about to be renamed into the quarantine.
+    #[cfg(not(windows))]
+    QuarantineRename,
+    /// The attempt's directory is in the quarantine and has not been checked.
+    #[cfg(not(windows))]
+    Quarantined,
+    /// An entry of the quarantined tree is about to be removed (the entry's path).
+    Removal,
+    /// The tree is removed; the parent directory is about to be flushed.
+    RollbackFlush,
+}
+
 /// A point in a copy at which the caller may act, and fail the copy, given the path it concerns.
 enum CopyPoint {
+    /// A step of publishing the copy.
+    #[cfg(any(test, feature = "fault-injection"))]
+    Publication(PublicationStep),
     /// The source is locked as a closed store.
     SourceLocked,
     /// Published and the parent flushed; the last check of the source is still to come.
@@ -703,10 +767,15 @@ fn copy_database_with(
     if let Err(error) = payload_result {
         return cleanup_after_copy_failure(error, &mut attempt, cleanup);
     }
+    #[cfg(any(test, feature = "fault-injection"))]
+    let mut publication = |step, path: &Path| at(CopyPoint::Publication(step), path);
+    #[cfg(not(any(test, feature = "fault-injection")))]
+    let mut publication = |_, _: &Path| Ok(());
     let published = attempt
-        .publish(
+        .publish_with(
             locked_destination.path(),
             locked_destination.lock_identity(),
+            &mut publication,
         )
         .and_then(|()| at(CopyPoint::Published, locked_destination.path()))
         .and_then(|()| closed_source.revalidate());
@@ -2105,20 +2174,24 @@ fn flush_parent(path: &Path) -> Result<(), StorageError> {
 }
 
 /// Removes a published attempt under the copy's own claim on it, never restoring; flushes after.
-fn roll_back_published(owned: &OwnedDirectoryTarget) -> Result<(), StorageError> {
+fn roll_back_published(
+    owned: &OwnedDirectoryTarget,
+    at: &mut impl FnMut(PublicationStep, &Path) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
     let target = resolve_portable_target(&owned.path)
         .map_err(|error| unverified(error, &owned.path, owned))?;
-    destroy_directory_payload_with(&target, owned, false, &mut |_| Ok(()))?;
-    flush_parent(&owned.lock_identity)
+    destroy_directory_payload_with(&target, owned, false, at)?;
+    at(PublicationStep::RollbackFlush, &owned.path)
+        .and_then(|()| flush_parent(&owned.lock_identity))
 }
 
 pub fn destroy_owned_directory(ownership: &OwnedDirectoryTarget) -> Result<(), StorageError> {
-    destroy_owned_directory_with_hook(ownership, &mut |_| Ok(()))
+    destroy_owned_directory_with_hook(ownership, &mut |_, _| Ok(()))
 }
 
 fn destroy_owned_directory_with_hook(
     ownership: &OwnedDirectoryTarget,
-    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    at: &mut impl FnMut(PublicationStep, &Path) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     let target = resolve_portable_target(&ownership.path)
         .map_err(|error| retained_at(error, &ownership.path))?;
@@ -2128,7 +2201,7 @@ fn destroy_owned_directory_with_hook(
     };
     // A sealed fixture directory that is part removed is put back; a store attempt never is.
     let restore = ownership.seal.is_some();
-    destroy_directory_payload_with(&target, ownership, restore, before_remove)
+    destroy_directory_payload_with(&target, ownership, restore, at)
 }
 
 pub(super) fn path_traverses_symlink(path: &Path) -> Result<bool, StorageError> {
@@ -2163,14 +2236,16 @@ pub(super) fn destroy_directory_target(
             target.path().display()
         )));
     };
-    destroy_directory_payload_with(target, ownership, ownership.seal.is_some(), &mut |_| Ok(()))
+    destroy_directory_payload_with(target, ownership, ownership.seal.is_some(), &mut |_, _| {
+        Ok(())
+    })
 }
 
 fn destroy_directory_payload_with(
     target: &DatabaseTarget,
     ownership: &OwnedDirectoryTarget,
     restore: bool,
-    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    at: &mut impl FnMut(PublicationStep, &Path) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     // Every check made before anything is moved reports what is at the path, or that it is unknown.
     let unchecked = |error| unverified(error, target.path(), ownership);
@@ -2188,7 +2263,7 @@ fn destroy_directory_payload_with(
         DatabaseTarget::Missing { .. } => Ok(()),
         DatabaseTarget::ExistingDirectory { .. } => {
             validate_owned_directory(target.path(), ownership).map_err(unchecked)?;
-            quarantine_and_remove_owned_directory(target.path(), ownership, restore, before_remove)
+            quarantine_and_remove_owned_directory(target.path(), ownership, restore, at)
         }
         DatabaseTarget::ExistingFile { .. } | DatabaseTarget::ExistingOther { .. } => {
             Err(unchecked(StorageError::Io(format!(
@@ -2232,7 +2307,7 @@ fn quarantine_and_remove_owned_directory(
     root: &Path,
     ownership: &OwnedDirectoryTarget,
     restore: bool,
-    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    at: &mut impl FnMut(PublicationStep, &Path) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     let parent = root.parent().ok_or_else(|| {
         StorageError::Io(format!(
@@ -2244,13 +2319,18 @@ fn quarantine_and_remove_owned_directory(
         .map_err(|error| retained_at(error, root))?;
     let staged = quarantine.join("database-root");
     // Claimed before anything is moved in; if residue is left, the token keeps the claim.
-    let registration = register_quarantine(ownership, &quarantine, &staged)
+    let registration = at(PublicationStep::QuarantineRegistration, &quarantine)
+        .and_then(|()| register_quarantine(ownership, &quarantine, &staged))
         .map_err(|error| unmoved(error, root, ownership, &quarantine))?;
-    if let Err(error) = rename_no_replace(root, &staged) {
+    let moved =
+        at(PublicationStep::QuarantineRename, root).and_then(|()| rename_no_replace(root, &staged));
+    if let Err(error) = moved {
         let _ = std::fs::remove_dir(&quarantine);
         return Err(unmoved(error, root, ownership, &quarantine));
     }
-    if let Err(error) = validate_owned_directory(&staged, ownership) {
+    let checked = at(PublicationStep::Quarantined, &staged)
+        .and_then(|()| validate_owned_directory(&staged, ownership));
+    if let Err(error) = checked {
         let result = settle_removal(Err(error), &staged, root, ownership.identity, restore);
         let removed = std::fs::remove_dir(&quarantine);
         let result = after_quarantine(
@@ -2262,7 +2342,7 @@ fn quarantine_and_remove_owned_directory(
         return result;
     }
 
-    let result = remove_and_settle(&staged, root, ownership, restore, before_remove);
+    let result = remove_and_settle(&staged, root, ownership, restore, at);
     let quarantine_result =
         std::fs::remove_dir(&quarantine).map_err(|error| StorageError::Io(error.to_string()));
     let result = after_quarantine(result, quarantine_result, &quarantine);
@@ -2292,7 +2372,7 @@ fn quarantine_and_remove_owned_directory(
     root: &Path,
     ownership: &OwnedDirectoryTarget,
     restore: bool,
-    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    at: &mut impl FnMut(PublicationStep, &Path) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
     let parent = root.parent().ok_or_else(|| {
         StorageError::Io(format!(
@@ -2307,7 +2387,7 @@ fn quarantine_and_remove_owned_directory(
         return Err(error);
     }
 
-    remove_and_settle(&staged, root, ownership, restore, before_remove)
+    remove_and_settle(&staged, root, ownership, restore, at)
 }
 
 /// Claims `staged` inside `quarantine` under the owned directory's canonical parent.
@@ -2335,9 +2415,11 @@ fn remove_and_settle(
     root: &Path,
     ownership: &OwnedDirectoryTarget,
     restore: bool,
-    before_remove: &mut impl FnMut(&Path) -> Result<(), StorageError>,
+    at: &mut impl FnMut(PublicationStep, &Path) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
-    let result = remove_owned_directory_in_place(staged, ownership.identity, before_remove);
+    let result = remove_owned_directory_in_place(staged, ownership.identity, &mut |entry| {
+        at(PublicationStep::Removal, entry)
+    });
     settle_removal(result, staged, root, ownership.identity, restore)
 }
 
@@ -3755,8 +3837,8 @@ mod tests {
         std::fs::write(root.join("first"), b"first payload").unwrap();
         std::fs::write(root.join("second"), b"second payload").unwrap();
         let mut visited = 0;
-        let mut fail = |_path: &Path| {
-            visited += 1;
+        let mut fail = |step, _path: &Path| {
+            visited += usize::from(step == PublicationStep::Removal);
             if visited == 2 {
                 Err(StorageError::Io("injected in-traversal failure".to_owned()))
             } else {
@@ -3793,10 +3875,11 @@ mod tests {
         std::fs::write(&outside, b"outside").unwrap();
         let ownership = claim_owned_directory(&root).unwrap();
         std::fs::write(root.join("payload"), b"payload").unwrap();
-        let mut fail = |_path: &Path| {
-            Err(StorageError::Io(
+        let mut fail = |step, _path: &Path| match step {
+            PublicationStep::Removal => Err(StorageError::Io(
                 "injected post-quarantine failure".to_owned(),
-            ))
+            )),
+            _ => Ok(()),
         };
 
         assert!(destroy_owned_directory_with_hook(&ownership, &mut fail).is_err());
@@ -4677,9 +4760,12 @@ mod tests {
 
     /// Lets one entry be removed and refuses the rest; each call checks the quarantine is claimed.
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-    fn fail_after_one() -> impl FnMut(&Path) -> Result<(), StorageError> {
+    fn fail_after_one() -> impl FnMut(PublicationStep, &Path) -> Result<(), StorageError> {
         let mut calls = 0;
-        move |entry| {
+        move |step, entry| {
+            if step != PublicationStep::Removal {
+                return Ok(());
+            }
             let quarantined = resolve_portable_target(entry.parent().unwrap())?;
             let claim = PathLock::acquire(&quarantined);
             assert!(matches!(claim, Err(StorageError::DatabaseBusy { .. })));
@@ -4834,7 +4920,7 @@ mod tests {
         std::fs::create_dir(&staged).unwrap();
         std::fs::write(staged.join("theirs"), b"theirs").unwrap();
 
-        let result = remove_and_settle(&staged, &origin, owned, false, &mut |_| Ok(()));
+        let result = remove_and_settle(&staged, &origin, owned, false, &mut |_, _| Ok(()));
 
         assert!(
             matches!(result, Err(StorageError::Io(text)) if text.contains("identity changed") && !text.contains("retained"))
@@ -4853,7 +4939,8 @@ mod tests {
         let other = fixture.root.child("other");
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("theirs"), b"theirs").unwrap();
-        let result = quarantine_and_remove_owned_directory(&other, owned, false, &mut |_| Ok(()));
+        let result =
+            quarantine_and_remove_owned_directory(&other, owned, false, &mut |_, _| Ok(()));
         assert!(matches!(result, Err(StorageError::Io(text)) if text.contains("identity changed")));
         assert_eq!(std::fs::read(other.join("theirs")).unwrap(), b"theirs");
         assert!(!fixture.root.child("").read_dir().unwrap().any(|entry| {
@@ -4870,7 +4957,7 @@ mod tests {
         std::fs::write(staged.join("theirs"), b"theirs").unwrap();
         std::fs::create_dir(&origin).unwrap();
 
-        let result = remove_and_settle(&staged, &origin, owned, false, &mut |_| Ok(()));
+        let result = remove_and_settle(&staged, &origin, owned, false, &mut |_, _| Ok(()));
         let Err(StorageError::Io(text)) = result else {
             panic!("a refused restoration must fail");
         };

@@ -1,23 +1,24 @@
-//! The RocksDB fault decorator: an armed [`FaultPlan`] is consulted at the commit boundary, after
-//! every write of the commit is pending and before the engine commit. A refusal there applies
-//! nothing, and a panic there unwinds through Grax's own frames only. A failure after the engine
-//! applied a commit, or a partial sync, is not modeled. Every item is test or fault-injection
-//! surface.
-
-#[cfg(any(test, feature = "fault-injection"))]
-use std::path::Path;
+//! The RocksDB fault decorator: an armed [`FaultPlan`] is consulted at two kinds of place. A create
+//! step (after the leaf is reserved, after the engine has created the store) fails the create there:
+//! the first takes the ordinary cleanup of the reservation, the second leaves the store the engine made. At the commit boundary, after every write of the
+//! commit is pending and before the engine commit, a refusal applies nothing and a panic unwinds
+//! through Grax's own frames only. A failure after the engine applied a commit, or a partial sync,
+//! is not modeled. Every item is test or fault-injection surface.
 
 #[cfg(any(test, feature = "fault-injection"))]
 use rocksdb::ErrorKind;
 
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::{
-    kv::fault::{CommitFailure, FaultPlan, FaultStatusKind},
+    kv::{
+        fault::{CommitFailure, CreateStep, FaultPlan, FaultStatusKind},
+        lifecycle::DatabaseTarget,
+    },
     StorageError,
 };
 
 #[cfg(any(test, feature = "fault-injection"))]
-use super::definitions::create_reserved;
+use super::definitions::{create_native, create_reserved_around};
 #[cfg(any(test, feature = "fault-injection"))]
 use super::{
     definitions::NativeTxn,
@@ -30,11 +31,25 @@ impl RocksDatabaseOwner {
     /// Creates a store as `create` does and hands it `plan`, so the initialization commit is the
     /// first one the plan sees. The cache size is accepted and not applied.
     pub(crate) fn create_with_fault_plan_for_test(
-        path: &Path,
+        target: &DatabaseTarget,
         _cache_size: usize,
         plan: FaultPlan,
     ) -> Result<Self, StorageError> {
-        let mut owner = Self::from_native(create_reserved(path)?);
+        let step = |step: CreateStep| {
+            if plan.take_create_step_failure(step) {
+                return Err(StorageError::Io(format!(
+                    "injected create failure at {step:?}"
+                )));
+            }
+            Ok(())
+        };
+        let native = create_reserved_around(
+            target.path(),
+            || step(CreateStep::AfterReservation),
+            create_native,
+            || step(CreateStep::AfterEngineCreate),
+        )?;
+        let mut owner = Self::from_native(native);
         owner.faults = Some(plan);
         Ok(owner)
     }

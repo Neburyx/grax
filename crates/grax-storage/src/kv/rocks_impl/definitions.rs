@@ -131,6 +131,20 @@ fn create_reserved_with(
     path: &Path,
     native: impl FnOnce(&Path) -> Result<NativeDb, rocksdb::Error>,
 ) -> Result<NativeDb, StorageError> {
+    create_reserved_around(path, || Ok(()), native, || Ok(()))
+}
+
+/// The one create sequence. `before_native` runs once the leaf is reserved and `after_native` once the
+/// engine has created the store; each is a place where a test can fail the create. A failure before or
+/// inside the native create takes the ordinary cleanup of the reservation. A failure after it drops the
+/// engine handle first, so the engine's lock is released, and leaves the directory: it is the leftover
+/// of a create that got as far as the engine.
+pub(super) fn create_reserved_around(
+    path: &Path,
+    before_native: impl FnOnce() -> Result<(), StorageError>,
+    native: impl FnOnce(&Path) -> Result<NativeDb, rocksdb::Error>,
+    after_native: impl FnOnce() -> Result<(), StorageError>,
+) -> Result<NativeDb, StorageError> {
     match std::fs::create_dir(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -139,10 +153,11 @@ fn create_reserved_with(
         Err(error) => return Err(StorageError::Io(error.to_string())),
     }
     let reservation = Reservation::of(path);
-    native(path).map_err(|error| {
-        reservation.release(path);
-        engine_status(&error, Site::Create(path))
-    })
+    let created = before_native()
+        .and_then(|()| native(path).map_err(|error| engine_status(&error, Site::Create(path))));
+    let handle = created.inspect_err(|_| reservation.release(path))?;
+    after_native()?;
+    Ok(handle)
 }
 
 /// The identity of the directory a create reserved, so that cleanup removes only that directory.

@@ -1,12 +1,13 @@
-//! Backend-neutral fault-injection vocabulary (RD-009, Phase R Slice 6). A `FaultPlan` is a live,
-//! `Clone`-able handle: a test arms it after construction, and the selected implementation consumes
-//! it at its own commit boundary. Inactive by default. Six capabilities exist: a one-shot commit
-//! failure (with a caller-supplied payload, or with an engine-shaped status the backend classifies
-//! as it would a real one), a persistent semantic no-space byte budget, a
-//! persistent intermittent commit failure, a persistent blocked-commit barrier with both counter-poll
-//! and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot durability-
-//! stage panic. Each capability landed alongside its own first real caller -- no unused capability
-//! was ever added ahead of its consumer.
+//! Backend-neutral fault-injection vocabulary. A `FaultPlan` is a live, `Clone`-able handle: a test
+//! arms it after construction, and the selected implementation consumes it at its own create steps
+//! (after the leaf is reserved, after the engine has created the store) and at its commit boundary.
+//! Inactive by default. Seven capabilities exist: a one-shot failure at a step of the create, a
+//! one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
+//! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
+//! persistent intermittent commit failure, a persistent blocked-commit barrier with both
+//! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot
+//! durability-stage panic. Each capability landed alongside its own first real caller -- no unused
+//! capability was ever added ahead of its consumer.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -24,6 +25,15 @@ pub enum FaultStatusKind {
     Busy,
     TryAgain,
     Incomplete,
+}
+
+/// A point inside the create of a store where a plan can inject a failure: once the leaf directory
+/// is reserved and before the engine is asked to create the store, or once the engine has created
+/// it and before the store is initialised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateStep {
+    AfterReservation,
+    AfterEngineCreate,
 }
 
 /// The one-shot commit failure that is armed: a payload returned verbatim, or a status the backend
@@ -46,6 +56,7 @@ pub struct FaultPlan {
 #[derive(Debug, Default)]
 struct FaultState {
     commit_failure: Mutex<Option<CommitFailure>>,
+    create_step_failure: Mutex<Option<CreateStep>>,
     no_space_remaining_bytes: Mutex<Option<u64>>,
     intermittent_commit_failure_armed: std::sync::atomic::AtomicBool,
     blocked_commit: Mutex<BlockedCommitState>,
@@ -78,6 +89,23 @@ impl FaultPlan {
     /// A fresh, inactive plan.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Arm exactly one future create to fail at `step`. One-shot: the create that reaches the step
+    /// consumes it, so a later create on the same plan is unaffected. A later call replaces it.
+    pub fn arm_create_step_failure(&self, step: CreateStep) {
+        *self.state.create_step_failure.lock().unwrap() = Some(step);
+    }
+
+    /// Consumed by the selected implementation at each create step: whether the armed failure is
+    /// for `step`. A different armed step stays armed.
+    pub(crate) fn take_create_step_failure(&self, step: CreateStep) -> bool {
+        let mut armed = self.state.create_step_failure.lock().unwrap();
+        if *armed == Some(step) {
+            *armed = None;
+            return true;
+        }
+        false
     }
 
     /// Arm exactly one future commit to fail with the default neutral I/O classification. One-shot:

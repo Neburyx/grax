@@ -527,12 +527,29 @@ impl Database {
         memory: MemoryConfig,
         effects_sink: Box<dyn EffectsSink>,
     ) -> Result<Self, StorageError> {
+        Self::create_admitted(
+            path.as_ref(),
+            limits,
+            memory,
+            effects_sink,
+            SelectedDatabaseOwner::create,
+        )
+    }
+
+    /// The one create sequence, shared by the ordinary and the fault-injecting constructors, which
+    /// differ only in how the owner is built from the admitted target.
+    fn create_admitted(
+        path: &Path,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        effects_sink: Box<dyn EffectsSink>,
+        build_owner: impl FnOnce(&DatabaseTarget, usize) -> Result<SelectedDatabaseOwner, StorageError>,
+    ) -> Result<Self, StorageError> {
         memory.validate()?;
-        let path = path.as_ref().to_path_buf();
-        let target = resolve_for_create(&path)?;
+        let target = resolve_for_create(path)?;
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_create(admission.target())?;
-        let owner = SelectedDatabaseOwner::create(admission.target(), memory.store_cache)?;
+        let owner = build_owner(admission.target(), memory.store_cache)?;
         let uuid = DatabaseId(random_u128()?);
         initialize_fresh_database(&owner, uuid)?;
         let path = admission.target().lock_identity().to_path_buf();
@@ -566,30 +583,14 @@ impl Database {
         plan: FaultPlan,
         effects_sink: Box<dyn EffectsSink>,
     ) -> Result<Self, StorageError> {
-        let memory = MemoryConfig::default();
-        memory.validate()?;
-        let path = path.as_ref().to_path_buf();
-        let target = resolve_for_create(&path)?;
-        let admission = DatabaseAdmission::acquire(target)?;
-        SelectedDatabaseLifecycle::validate_create(admission.target())?;
-        let owner = SelectedDatabaseOwner::create_with_fault_plan_for_test(
-            admission.target().lock_identity(),
-            memory.store_cache,
-            plan,
-        )?;
-        let uuid = DatabaseId(random_u128()?);
-        initialize_fresh_database(&owner, uuid)?;
-        let path = admission.target().lock_identity().to_path_buf();
-        let path_lock = admission.into_path_lock();
-
-        Self::assemble(
-            owner,
-            uuid,
-            path,
+        Self::create_admitted(
+            path.as_ref(),
             WriteLimits::default(),
-            memory,
+            MemoryConfig::default(),
             effects_sink,
-            path_lock,
+            |target, cache| {
+                SelectedDatabaseOwner::create_with_fault_plan_for_test(target, cache, plan)
+            },
         )
     }
 

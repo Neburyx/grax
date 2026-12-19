@@ -3,8 +3,12 @@
 //! ends, before the next writer can be admitted.
 #![cfg(unix)]
 
-use grax_core::MemoryOwner;
-use grax_storage::Database;
+mod commit_matrix;
+
+use commit_matrix::failure::{arm, arm_panic, assert_lane_free, start, Arm, Panic, PANIC_THREAD};
+use commit_matrix::sets::{commit, stage, SETS};
+use grax_core::{CancellationToken, Deadline, MemoryOwner, RelTypeId};
+use grax_storage::{Database, StorageError, WriteLimits, WriteTxn};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -137,4 +141,235 @@ fn a_queued_writer_never_sees_the_previous_reservation_when_it_is_admitted() {
     }
     drop(db);
     owned.close().unwrap();
+}
+
+fn open_with_limits(tag: &str, limits: WriteLimits) -> OwnedTemporaryDatabase<Arc<Database>> {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    OwnedTemporaryDatabase::create(&authority, |path| {
+        Database::create_with_limits(path, limits).map(Arc::new)
+    })
+    .unwrap()
+}
+
+/// Puts a positive reservation on `w` and asserts it, so the exit route taken next cannot succeed
+/// vacuously.
+fn charged<'a>(db: &Database, w: WriteTxn<'a>) -> WriteTxn<'a> {
+    w.create_node(vec![], Props::new()).unwrap();
+    assert!(
+        overlay(db) > 0,
+        "the reservation is positive before the exit route"
+    );
+    w
+}
+
+fn panic_message(thrown: Box<dyn std::any::Any + Send>) -> String {
+    match thrown.downcast::<String>() {
+        Ok(text) => *text,
+        Err(other) => (*other
+            .downcast_ref::<&str>()
+            .expect("a string panic payload"))
+        .to_owned(),
+    }
+}
+
+#[test]
+fn rollback_returns_every_owner_to_its_prior_value() {
+    let owned = open("reservation-rollback");
+    let db = owned.handle();
+    let before = snapshot(db);
+    charged(db, db.begin_write().unwrap()).rollback();
+    assert_eq!(snapshot(db), before);
+    owned.close().unwrap();
+}
+
+#[test]
+fn drop_returns_every_owner_to_its_prior_value() {
+    let owned = open("reservation-drop");
+    let db = owned.handle();
+    let before = snapshot(db);
+    drop(charged(db, db.begin_write().unwrap()));
+    assert_eq!(snapshot(db), before);
+    owned.close().unwrap();
+}
+
+#[test]
+fn cancelled_expired_and_refused_entry_release_the_reservation() {
+    let owned = open("reservation-control");
+    let db = owned.handle();
+    let before = snapshot(db);
+
+    let token = CancellationToken::new();
+    let w = charged(db, db.begin_write_controlled(&token, None).unwrap());
+    token.cancel();
+    assert!(overlay(db) > 0);
+    assert!(matches!(w.commit(), Err(StorageError::Cancelled)));
+    assert_eq!(snapshot(db), before, "cancelled");
+
+    let deadline = Deadline::after(Duration::from_millis(30));
+    let w = charged(
+        db,
+        db.begin_write_controlled(&CancellationToken::new(), Some(deadline))
+            .unwrap(),
+    );
+    while !deadline.is_expired() {
+        thread::yield_now();
+    }
+    assert!(overlay(db) > 0);
+    assert!(matches!(w.commit(), Err(StorageError::DeadlineExceeded)));
+    assert_eq!(snapshot(db), before, "expired");
+
+    let w = charged(db, db.begin_write().unwrap());
+    let refused =
+        w.commit_with_fallible_entry(|| Err(StorageError::Corrupt("entry refused".into())));
+    assert!(matches!(refused, Err(StorageError::Corrupt(reason)) if reason == "entry refused"));
+    assert_eq!(snapshot(db), before, "refused entry");
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_failed_commit_releases_a_positive_reservation() {
+    let set = &SETS[0];
+    let leg = start(set, "reservation-failed-commit");
+    let db = leg.owned.handle();
+    let before = snapshot(db);
+    let expected = arm(&leg, &Arm::OneShot("injected commit failure".to_owned()));
+    let txn = stage(db, &set.mutation);
+    assert!(overlay(db) > 0, "the reservation is positive before commit");
+    match commit(txn) {
+        Err(StorageError::Io(text)) => assert_eq!(text, expected),
+        other => panic!("expected the injected failure, got {other:?}"),
+    }
+    assert_eq!(snapshot(db), before);
+    assert_lane_free(&leg);
+}
+
+fn panic_releases(kind: Panic, tag: &str) {
+    let set = &SETS[0];
+    let leg = start(set, tag);
+    let db = leg.owned.handle();
+    let before = snapshot(db);
+    let payload = format!("injected panic: {tag}");
+    let notified = arm_panic(&leg, &kind, &payload);
+    let attempt = || {
+        let txn = stage(db, &set.mutation);
+        assert!(overlay(db) > 0, "the reservation is positive before commit");
+        commit(txn)
+    };
+    let outcome = match kind {
+        Panic::NamedThread => thread::scope(|scope| {
+            thread::Builder::new()
+                .name(PANIC_THREAD.to_owned())
+                .spawn_scoped(scope, attempt)
+                .unwrap()
+                .join()
+        }),
+        Panic::DurabilityStage => std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt)),
+    };
+    let thrown = outcome.expect_err("the armed commit must panic");
+    assert_eq!(panic_message(thrown), payload);
+    if matches!(kind, Panic::NamedThread) {
+        assert!(notified.try_recv().is_ok(), "the panic notified");
+    }
+    assert_eq!(snapshot(db), before);
+    assert_lane_free(&leg);
+}
+
+#[test]
+fn a_commit_panic_on_a_named_thread_releases_a_positive_reservation() {
+    panic_releases(Panic::NamedThread, "reservation-panic-thread");
+}
+
+#[test]
+fn a_commit_panic_at_the_durability_stage_releases_a_positive_reservation() {
+    panic_releases(Panic::DurabilityStage, "reservation-panic-durability");
+}
+
+#[test]
+fn an_in_flight_unwind_releases_a_positive_reservation() {
+    let owned = open("reservation-unwind");
+    let db = owned.handle();
+    let before = snapshot(db);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _w = charged(db, db.begin_write().unwrap());
+        panic!("statement unwind");
+    }));
+    let thrown = outcome.expect_err("the closure panics");
+    assert_eq!(panic_message(thrown), "statement unwind");
+    assert_eq!(snapshot(db), before);
+    let deadline = Deadline::after(Duration::from_secs(5));
+    db.begin_write_controlled(&CancellationToken::new(), Some(deadline))
+        .unwrap()
+        .rollback();
+    owned.close().unwrap();
+}
+
+#[test]
+fn successful_ingest_holds_batch_and_accumulator_then_only_the_batch_charge() {
+    let owned = open("reservation-ingest");
+    let db = owned.handle();
+    let before = snapshot(db);
+    let w = db.begin_write().unwrap();
+    let a = w.create_node(vec![], Props::new()).unwrap();
+    let b = w.create_node(vec![], Props::new()).unwrap();
+    let charged_before = w.mutation_progress().1 as usize;
+    assert!(charged_before > 0);
+    assert_eq!(overlay(db), charged_before);
+    w.ingest(|batch| {
+        batch.create_edge(a, b, RelTypeId(0), Props::new())?;
+        let batch_charge = w.mutation_progress().1 as usize;
+        assert!(batch_charge > charged_before, "the edge raised the charge");
+        assert!(
+            overlay(db) > batch_charge,
+            "the accumulator shares the class on top of the charge"
+        );
+        Ok(())
+    })
+    .unwrap();
+    let remaining = w.mutation_progress().1 as usize;
+    assert_eq!(
+        overlay(db),
+        remaining,
+        "only the transaction charge remains"
+    );
+    assert!(overlay(db) > 0);
+    w.commit().unwrap();
+    assert_eq!(snapshot(db), before);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_commit_refused_by_an_earlier_cap_crossing_releases_the_reservation_it_kept() {
+    let limits = WriteLimits {
+        max_write_mutations: 6,
+        ..WriteLimits::default()
+    };
+    let owned = open_with_limits("reservation-poisoned", limits);
+    let db = owned.handle();
+    let before = snapshot(db);
+    let w = charged(db, db.begin_write().unwrap());
+    let refused = (0..8).find_map(|_| w.create_node(vec![], Props::new()).err());
+    assert!(matches!(refused, Some(StorageError::WriteTooLarge { .. })));
+    assert!(
+        overlay(db) > 0,
+        "a poisoned transaction keeps its reservation"
+    );
+    assert!(matches!(
+        w.commit(),
+        Err(StorageError::WriteTooLarge { .. })
+    ));
+    assert_eq!(snapshot(db), before);
+    owned.close().unwrap();
+}
+
+#[test]
+fn dropping_every_handle_leaves_a_retained_governor_at_zero() {
+    let owned = open("reservation-close");
+    let db = owned.handle();
+    let governor = db.governor().clone();
+    let before = snapshot(db);
+    drop(charged(db, db.begin_write().unwrap()));
+    assert_eq!(snapshot(db), before, "restored while the database is open");
+    owned.close().unwrap();
+    assert_eq!(governor.in_use(), 0);
+    assert!(OWNERS.iter().all(|owner| governor.in_use_by(*owner) == 0));
 }

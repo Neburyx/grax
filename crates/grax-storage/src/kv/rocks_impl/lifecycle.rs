@@ -56,8 +56,32 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
         }
     }
 
-    fn validate_copy_source(source: &DatabaseTarget) -> Result<(), StorageError> {
-        Err(copy_unsupported(source.path()))
+    fn validate_copy_source(
+        source: &DatabaseTarget,
+        guard: &ClosedSourceGuard,
+    ) -> Result<(), StorageError> {
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        {
+            let path = source.path();
+            super::copy_inventory::require_owned_files(path, guard)?;
+            let site = Site::ManifestListing {
+                shape_recognised: true,
+                path,
+            };
+            let listed = listed_families(path).map_err(|error| engine_status(&error, site))?;
+            if !is_complete_family_set(&listed) {
+                return Err(StorageError::Io(format!(
+                    "copy source column families are not exactly the Grax set: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        {
+            let _ = guard;
+            Err(copy_unsupported(source.path()))
+        }
     }
 
     fn create_copy_attempt(
@@ -483,7 +507,11 @@ mod tests {
         let before = tree_contents(dir.root());
 
         let source = resolve(&dir.store());
-        assert!(RocksDatabaseLifecycle::validate_copy_source(&source).is_err());
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        {
+            let guard = ClosedSourceGuard::acquire(&source, "LOCK").unwrap();
+            RocksDatabaseLifecycle::validate_copy_source(&source, &guard).unwrap();
+        }
         let target = resolve(&destination);
         assert!(RocksDatabaseLifecycle::create_copy_attempt(&target).is_err());
         let mut attempt = DatabaseCopyAttempt::Directory { ownership: None };

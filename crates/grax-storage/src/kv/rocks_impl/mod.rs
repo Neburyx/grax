@@ -5,6 +5,8 @@
 #[cfg(test)]
 mod auto_traits;
 mod batch;
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+mod copy_inventory;
 mod definitions;
 #[cfg(test)]
 mod discarded_writes;

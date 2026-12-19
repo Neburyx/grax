@@ -215,7 +215,10 @@ pub(crate) trait DatabaseLifecycle {
     fn accepts_existing_target_kind(kind: DatabaseTargetKind) -> bool;
     /// Locks `source` as a closed store for the whole copy; the guard releases the lock on drop.
     fn admit_closed_source(source: &DatabaseTarget) -> Result<ClosedSourceGuard, StorageError>;
-    fn validate_copy_source(source: &DatabaseTarget) -> Result<(), StorageError>;
+    fn validate_copy_source(
+        source: &DatabaseTarget,
+        guard: &ClosedSourceGuard,
+    ) -> Result<(), StorageError>;
     fn create_copy_attempt(
         destination: &DatabaseTarget,
     ) -> Result<DatabaseCopyAttempt, StorageError>;
@@ -340,6 +343,10 @@ pub fn destroy_database(path: impl AsRef<Path>) -> Result<(), StorageError> {
 /// until it returns. The file is classified by status before it is opened and must be a
 /// single-link, empty, regular file; another process holding the lock is `DatabaseBusy`.
 ///
+/// The source directory must hold only files the engine owns, found by status without following
+/// links. Any other entry, a symlink or a subdirectory included, is refused by name, and so is a
+/// destination inside the source.
+///
 /// What the guard does not cover (accepted residue):
 /// 1. Two stores in one process whose `LOCK` names reach one inode by symlink or hard link,
 ///    including a nonempty file serving as a lock inode.
@@ -423,6 +430,15 @@ fn copy_database_with(
             source.lock_identity().display()
         )));
     }
+    if destination
+        .lock_identity()
+        .starts_with(source.lock_identity())
+    {
+        return Err(StorageError::Io(format!(
+            "copy destination is inside the source: {}",
+            destination.path().display()
+        )));
+    }
     let (_first_lock, _second_lock) = acquire_copy_locks(&source, &destination)?;
     let locked_source = SelectedDatabaseLifecycle::resolve_target(source.path())?;
     let locked_destination = SelectedDatabaseLifecycle::resolve_target(destination.path())?;
@@ -451,7 +467,7 @@ fn copy_database_with(
     after_source_locked(locked_source.path())?;
     // Nothing run while the lock was held may have replaced the named directory or lock.
     closed_source.revalidate()?;
-    SelectedDatabaseLifecycle::validate_copy_source(&locked_source)?;
+    SelectedDatabaseLifecycle::validate_copy_source(&locked_source, &closed_source)?;
 
     let mut attempt = create_attempt(&locked_destination)?;
     let payload_result =
@@ -1460,6 +1476,11 @@ impl ClosedSourceGuard {
         Ok(guard)
     }
 
+    /// The pinned source directory, for scans that must not follow a link out of it.
+    pub(crate) fn directory(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.directory)
+    }
+
     /// The path still names the pinned directory, and the name still reaches the locked file as its
     /// only link. A failure means the lock held is no longer the one a new opener would meet.
     pub(crate) fn revalidate(&self) -> Result<(), StorageError> {
@@ -1676,7 +1697,7 @@ fn copy_failure_with_cleanup(
     }
 }
 
-fn io_error(error: impl std::fmt::Display) -> StorageError {
+pub(super) fn io_error(error: impl std::fmt::Display) -> StorageError {
     StorageError::Io(error.to_string())
 }
 

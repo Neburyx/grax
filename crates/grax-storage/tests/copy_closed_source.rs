@@ -1,6 +1,8 @@
 //! A copy is refused unless the source is a closed store: its engine lock is held by no one else
 //! and its lock file is a single-link, empty, regular file. A refusal creates nothing and leaves
-//! the source, and any other store's lock, as it was. Platforms with anchored copy only.
+//! the source, and any other store's lock, as it was. The directory may hold only files the engine
+//! owns, and the engine must list exactly the Grax column families. Platforms with anchored copy
+//! only.
 #![cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #![forbid(unsafe_code)]
 
@@ -9,8 +11,9 @@ mod holder;
 mod tree_snapshot;
 
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, MetadataExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -346,5 +349,262 @@ fn a_lock_replaced_while_the_copy_holds_it_is_refused_as_a_changed_lock() {
         "{error:?}"
     );
     assert!(!destination.exists());
+    sandbox.finish().unwrap();
+}
+
+/// A refusal for `reason` that names `entry`.
+fn assert_names(text: &str, entry: &Path, reason: &str) {
+    assert!(text.contains(reason), "{text}");
+    assert!(text.contains(&format!("{entry:?}")), "{text}");
+}
+
+/// Plants `kind` at `entry`, which must not exist; a symlink points at `target`.
+fn plant(kind: &str, entry: &Path, target: &Path) {
+    match kind {
+        "file" => drop(std::fs::File::create_new(entry).unwrap()),
+        "directory" => std::fs::create_dir(entry).unwrap(),
+        "symlink" => symlink(target, entry).unwrap(),
+        _ => {
+            let made = Command::new("mkfifo").arg(entry).status().unwrap();
+            assert!(made.success());
+        }
+    }
+}
+
+/// Everything in the store's private parent: the store, the destination and any staging entry.
+fn around(store: &Path) -> Snapshot {
+    snapshot(store.parent().unwrap())
+}
+
+#[test]
+fn an_entry_the_engine_does_not_own_is_refused_by_name_and_nothing_changes() {
+    let (authority, mut sandbox) = closed_store("copy-unowned");
+    let store = authority.path().unwrap();
+    let destination = store.with_extension("copy");
+    let target = store.with_extension("target");
+    sandbox.record(&destination);
+    sandbox.record(&target);
+    std::fs::write(&target, b"target").unwrap();
+
+    for (name, kind, reason) in [
+        ("notes.txt", "file", "not an engine file"),
+        ("METADB-1", "directory", "subdirectory"),
+        ("000009.sst", "directory", "subdirectory"),
+        ("000009.log", "symlink", "symlink"),
+        ("000011.log", "fifo", "not a regular file"),
+    ] {
+        let entry = store.join(name);
+        plant(kind, &entry, &target);
+        let before = around(&store);
+        let text = refusal(&store, &destination);
+        assert_names(&text, &entry, reason);
+        assert_same(&before, &around(&store), name);
+        clear(&entry);
+    }
+    assert!(refusal(&store, &destination).contains(ADMITTED));
+    sandbox.finish().unwrap();
+}
+
+/// Whether a source reached the lock is whether the probe's hook ran.
+#[test]
+fn a_source_that_is_not_a_store_is_refused_and_only_a_directory_reaches_the_lock() {
+    let (authority, mut sandbox) = closed_store("copy-not-a-store");
+    let parent = authority.path().unwrap().parent().unwrap().to_path_buf();
+    let (source, destination) = (parent.join("source"), parent.join("destination"));
+    sandbox.record(&source);
+    sandbox.record(&destination);
+    let attempt = |reason: &str, locked: bool| {
+        let before = snapshot(&parent);
+        let reached = std::cell::Cell::new(false);
+        let hook = probe(|_| {
+            reached.set(true);
+            Ok(())
+        });
+        let error = copy_database_probed(&source, &destination, hook).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Io(text) if text.contains(reason)),
+            "{error:?}"
+        );
+        assert_eq!(reached.get(), locked, "{error:?}");
+        assert!(!destination.exists());
+        assert_same(&before, &snapshot(&parent), reason);
+    };
+
+    for kind in ["file", "fifo"] {
+        plant(kind, &source, &source);
+        attempt(ADMITTED, false);
+        clear(&source);
+    }
+    std::fs::create_dir(&source).unwrap();
+    attempt("not a closed store", false);
+    std::fs::File::create_new(source.join("notes.txt")).unwrap();
+    attempt("not a closed store", false);
+    plain_lock(&source.join("LOCK"));
+    attempt("not an engine file", true);
+    clear(&source.join("notes.txt"));
+    attempt("CURRENT is missing", true);
+    sandbox.finish().unwrap();
+}
+
+/// `CURRENT` and its manifest are checked by status first, so a link to a valid copy is refused.
+#[test]
+fn current_and_its_manifest_must_be_nonempty_regular_files() {
+    let (authority, mut sandbox) = closed_store("copy-manifest");
+    let store = authority.path().unwrap();
+    let destination = store.with_extension("copy");
+    let target = store.with_extension("target");
+    sandbox.record(&destination);
+    sandbox.record(&target);
+    let current = std::fs::read_to_string(store.join("CURRENT")).unwrap();
+    let manifest = current.trim_end();
+
+    for (name, how, reason) in [
+        ("CURRENT", "symlink", "symlink"),
+        (manifest, "symlink", "symlink"),
+        ("CURRENT", "absent", "CURRENT is missing"),
+        ("CURRENT", "empty", "CURRENT is empty"),
+        ("CURRENT", "junk", "CURRENT does not name a manifest"),
+        (manifest, "absent", "is missing"),
+        (manifest, "empty", "is empty"),
+        (manifest, "corrupt", "cannot read the store layout"),
+    ] {
+        let path = store.join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        clear(&path);
+        match how {
+            "symlink" => {
+                std::fs::write(&target, &bytes).unwrap();
+                symlink(&target, &path).unwrap();
+            }
+            "empty" => std::fs::write(&path, b"").unwrap(),
+            "junk" => std::fs::write(&path, b"junk\n").unwrap(),
+            // One byte of the first record inverted, the length kept: a checksum mismatch.
+            "corrupt" => {
+                let mut copy = bytes.clone();
+                copy[9] ^= 0xff;
+                std::fs::write(&path, copy).unwrap();
+            }
+            _ => {}
+        }
+        let before = around(&store);
+        let text = refusal(&store, &destination);
+        assert!(text.contains(reason), "{name} {how}: {text}");
+        assert_same(&before, &around(&store), name);
+        clear(&path);
+        std::fs::write(path, bytes).unwrap();
+    }
+    assert!(refusal(&store, &destination).contains(ADMITTED));
+    sandbox.finish().unwrap();
+}
+
+/// A complete family set is enough, whatever the metadata: such a directory is made natively.
+#[test]
+fn only_a_complete_family_set_is_admitted_whatever_the_metadata() {
+    let (authority, mut sandbox) = closed_store("copy-families");
+    let store = authority.path().unwrap();
+    let destination = store.with_extension("copy");
+    let (incomplete, default_only) = (store.with_extension("a"), store.with_extension("b"));
+    for path in [&destination, &incomplete, &default_only] {
+        sandbox.record(path);
+    }
+    let families = rocksdb::DB::list_cf(&rocksdb::Options::default(), &store).unwrap();
+    let mut options = rocksdb::Options::default();
+    options.create_if_missing(true);
+    options.create_missing_column_families(true);
+    let names = || families.iter().map(String::as_str);
+    drop(rocksdb::DB::open_cf(&options, &incomplete, names()).unwrap());
+    drop(rocksdb::DB::open(&options, &default_only).unwrap());
+    drop(rocksdb::DB::open_cf(&options, &store, names().chain(["extra"])).unwrap());
+
+    assert!(refusal(&incomplete, &destination).contains(ADMITTED));
+    for source in [&default_only, &store] {
+        let before = around(source);
+        let text = refusal(source, &destination);
+        assert!(text.contains("not exactly the Grax set"), "{text}");
+        assert_same(&before, &around(source), "refused family set");
+    }
+    sandbox.finish().unwrap();
+}
+
+#[test]
+fn engine_file_names_are_matched_whole_with_numbers_of_one_to_twenty_digits() {
+    let (authority, mut sandbox) = closed_store("copy-grammar");
+    let store = authority.path().unwrap();
+    let destination = store.with_extension("copy");
+    sandbox.record(&destination);
+    let admitted = "000007.sst 9.ldb 000010.dbtmp 18446744073709551615.blob LOG.old \
+        LOG.old.1734000000000000 OPTIONS-000099.dbtmp COMPACTION_PROGRESS-5 \
+        COMPACTION_PROGRESS-5.dbtmp";
+    let refused = "18446744073709551616.sst 000000000000000000001.sst .sst MANIFEST- LOG.old. \
+        12a.sst 12.SST 12.sst.bak MANIFEST-1.dbtmp manifest-18446744073709551615 \u{661}.sst";
+    for (names, reason) in [(admitted, ADMITTED), (refused, "not an engine file")] {
+        for name in names.split_whitespace() {
+            let entry = store.join(name);
+            std::fs::File::create_new(&entry).unwrap();
+            let before = around(&store);
+            let text = refusal(&store, &destination);
+            if reason == ADMITTED {
+                assert!(text.contains(reason), "{name}: {text}");
+            } else {
+                assert_names(&text, &entry, reason);
+            }
+            assert_same(&before, &around(&store), name);
+            std::fs::remove_file(&entry).unwrap();
+        }
+    }
+    // Names that are not UTF-8 stay distinct in the message. A filesystem that refuses to create
+    // them with the illegal-byte-sequence error (APFS) skips this, before either row exists, and
+    // the formatter has its own library test. Any other creation error fails.
+    let mut texts = Vec::new();
+    for lead in [0xffu8, 0xfe] {
+        let entry = store.join(std::ffi::OsStr::from_bytes(&[lead, b'.', b's']));
+        match std::fs::File::create_new(&entry) {
+            Ok(_) => {}
+            Err(error)
+                if texts.is_empty()
+                    && error.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) =>
+            {
+                break
+            }
+            Err(error) => panic!("{}: {error}", entry.display()),
+        }
+        let before = around(&store);
+        let text = refusal(&store, &destination);
+        assert_names(&text, &entry, "not an engine file");
+        assert_same(&before, &around(&store), "non-UTF-8 name");
+        texts.push(text);
+        std::fs::remove_file(&entry).unwrap();
+    }
+    assert!(texts.is_empty() || (texts.len() == 2 && texts[0] != texts[1]));
+    sandbox.finish().unwrap();
+}
+
+#[test]
+fn a_destination_inside_the_source_is_refused_in_any_spelling() {
+    let (authority, mut sandbox) = closed_store("copy-descendant");
+    let store = authority.path().unwrap();
+    let inside = store.join("copy");
+    let before = around(&store);
+    // The same place reached by climbing out of the working directory and down again.
+    let up = std::env::current_dir().unwrap().components().count() - 1;
+    let relative: PathBuf = std::iter::repeat_n("..", up)
+        .collect::<PathBuf>()
+        .join(inside.strip_prefix("/").unwrap());
+    let refused = |destination: &Path| {
+        let text = refusal(&store, destination);
+        assert!(text.contains("inside the source"), "{text}");
+        assert!(!inside.exists());
+    };
+    for destination in [&inside, &relative] {
+        refused(destination);
+        assert_same(&before, &around(&store), "descendant destination");
+    }
+    // Held by a database in this process, the source is busy to a copy. The refusal still comes
+    // first, which shows the check precedes the path locks.
+    let held = Database::open(&store).unwrap();
+    for destination in [&inside, &relative] {
+        refused(destination);
+    }
+    drop(held);
     sandbox.finish().unwrap();
 }

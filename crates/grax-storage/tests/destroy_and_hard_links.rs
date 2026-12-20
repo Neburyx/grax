@@ -63,13 +63,25 @@ fn store_with_tables(path: &Path) -> Vec<String> {
     assert!(settled, "maintenance did not settle within three calls");
     drop(database);
     // A reopen purges the tables the maintenance left obsolete, so those that remain are live.
-    drop(Database::open(path).unwrap());
-    let tables: Vec<String> = names_in(path)
-        .into_iter()
-        .filter(|name| name.ends_with(".sst"))
-        .collect();
-    assert!(!tables.is_empty(), "the store has no table files");
-    tables
+    // Each cycle's first maintenance waits out whatever background work the open scheduled, and
+    // must find nothing to change; the store counts as settled once the table set also stays the
+    // same across two consecutive cycles (the strongest check the public maintenance outcome gives).
+    let mut previous: Option<Vec<String>> = None;
+    for _ in 0..5 {
+        let mut reopened = Database::open(path).unwrap();
+        let quiet = reopened.maintain().unwrap() == MaintenanceOutcome::AlreadyAtFixedPoint;
+        drop(reopened);
+        let tables: Vec<String> = names_in(path)
+            .into_iter()
+            .filter(|name| name.ends_with(".sst"))
+            .collect();
+        assert!(!tables.is_empty(), "the store has no table files");
+        if quiet && previous.as_ref() == Some(&tables) {
+            return tables;
+        }
+        previous = Some(tables);
+    }
+    panic!("the store's table files did not settle within five reopen cycles");
 }
 
 #[test]

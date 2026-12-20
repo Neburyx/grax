@@ -60,9 +60,35 @@ mod phase5_fixture_corpus {
             let Some(owned) = self.0.take() else {
                 return;
             };
-            let result = owned.close();
+            // A detached blocking read producer may still hold the database for a moment after the
+            // response has been consumed; retry the checked close while it reports busy.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let busy = |error: &grax_storage::StorageError| {
+                matches!(error, grax_storage::StorageError::DatabaseBusy { .. })
+            };
+            let mut result = match owned.close() {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    let retry = busy(error.source());
+                    Err((error.to_string(), retry.then(|| error.into_authority())))
+                }
+            };
+            while let Err((_, Some(authority))) = &result {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                result = match authority.checked_cleanup() {
+                    Ok(()) => Ok(()),
+                    Err(error) if busy(&error) => Err((error.to_string(), Some(authority.clone()))),
+                    Err(error) => Err((error.to_string(), None)),
+                };
+            }
+            let result = result.map_err(|(text, _)| text);
             if !std::thread::panicking() {
-                result.expect("close temporary fixture service");
+                result.expect(
+                    "close temporary fixture service (a busy database is retried for 10 s)",
+                );
             }
         }
     }

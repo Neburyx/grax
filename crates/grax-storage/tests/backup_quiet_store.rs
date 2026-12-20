@@ -93,10 +93,12 @@ fn an_existing_destination_is_refused_and_left_alone() {
     let database = quiet_source(&source);
     std::fs::create_dir(&taken).unwrap();
     std::fs::write(taken.join("keep"), b"kept").unwrap();
+    let baseline = backup_support::Baseline::capture(&database);
 
     let error = database.backup(&taken).unwrap_err();
 
     assert!(error.to_string().contains("already exists"), "{error}");
+    baseline.assert_untouched(&database, &work);
     assert_eq!(work.names(), ["source", "taken"]);
     assert_eq!(names(&taken), ["keep"]);
     assert_eq!(std::fs::read(taken.join("keep")).unwrap(), b"kept");

@@ -5,11 +5,61 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use grax_core::{PropKeyId, RelTypeId, Value};
+use std::os::unix::fs::MetadataExt;
+use std::time::{Duration, Instant};
+
+use grax_core::{CancellationToken, Deadline, PropKeyId, RelTypeId, Value};
 use grax_storage::tables::M_UUID;
-use grax_storage::Database;
-use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use grax_storage::{BackupProbe, Database, SnapshotRead, StorageError, TraversalScanProduct};
+use grax_testkit::{
+    RunningTemporaryProcess, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    TemporaryProcessWaitTimeoutError,
+};
+
+// The child-process helpers of the contention tests live in this crate's shared module so every
+// backup test binary offers the same entry points.
+#[path = "../contender/mod.rs"]
+pub mod contender;
+
+/// The entry point a contender child is started through.
+pub const CONTENDER: &str = "backup_support::contender_child_entrypoint";
+/// How long a child process or a wait for the lane may take before the test fails.
+pub const BOUND: Duration = Duration::from_secs(30);
+const ACQUIRED: i32 = 30;
+const REFUSED: i32 = 31;
+
+#[test]
+pub fn contender_child_entrypoint() {
+    contender::child_body();
+}
+
+/// A child process that takes the POSIX lock on an existing file (it never creates it) and exits
+/// at once with a code for the result, or, given a stop marker, keeps the lock until the marker
+/// appears. Does nothing in an ordinary run.
+#[test]
+pub fn locker_child_entrypoint() {
+    let Some(file) = std::env::var_os("GRAX_LOCKER_FILE") else {
+        return;
+    };
+    let lock = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+    let taken = rustix::fs::fcntl_lock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive);
+    let Some(stop) = std::env::var_os("GRAX_LOCKER_STOP") else {
+        // Only real contention is a refusal; any other error ends the child unclassified.
+        std::process::exit(match taken {
+            Ok(()) => ACQUIRED,
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::ACCESS) => REFUSED,
+            Err(error) => panic!("the lock failed: {error}"),
+        });
+    };
+    taken.unwrap();
+    std::fs::write(std::env::var_os("GRAX_LOCKER_READY").unwrap(), b"").unwrap();
+    let (stop, started) = (PathBuf::from(stop), Instant::now());
+    while !stop.exists() && started.elapsed() < BOUND {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// A directory that holds one test's stores and is removed with it.
 pub struct Workspace {
@@ -30,17 +80,244 @@ impl Workspace {
         self.root.join(name)
     }
 
+    /// The authority of the sandbox, which a child process is started under.
+    pub fn authority(&self) -> &TemporaryCleanupAuthority {
+        &self.authority
+    }
+
     /// The names directly under the sandbox, sorted.
     pub fn names(&self) -> Vec<String> {
         names(&self.root)
     }
 }
 
+fn spawn_locker(
+    authority: &TemporaryCleanupAuthority,
+    file: &Path,
+    hold: Option<(&Path, &Path)>,
+) -> RunningTemporaryProcess {
+    let exe = std::env::current_exe().unwrap();
+    RunningTemporaryProcess::spawn(authority, |_| {
+        let mut command = std::process::Command::new(exe);
+        command
+            .args([
+                "--exact",
+                "backup_support::locker_child_entrypoint",
+                "--nocapture",
+            ])
+            .env("GRAX_LOCKER_FILE", file)
+            .stdout(std::process::Stdio::null());
+        if let Some((ready, stop)) = hold {
+            command
+                .env("GRAX_LOCKER_READY", ready)
+                .env("GRAX_LOCKER_STOP", stop);
+        }
+        command.spawn()
+    })
+    .expect("spawn locker")
+}
+
+/// Whether a child process can take the lock on the existing file `file`.
+pub fn lockable(authority: &TemporaryCleanupAuthority, file: &Path) -> bool {
+    match spawn_locker(authority, file, None).wait_timeout(BOUND) {
+        Ok(ended) => match ended.status().code() {
+            Some(ACQUIRED) => true,
+            Some(REFUSED) => false,
+            other => panic!("the locker ended with {other:?}"),
+        },
+        Err(TemporaryProcessWaitTimeoutError::TimedOut(still)) => {
+            let _ = still.kill_and_wait();
+            panic!("the locker did not finish within {BOUND:?}");
+        }
+        Err(TemporaryProcessWaitTimeoutError::Wait(error)) => {
+            let _ = error.into_running().kill_and_wait();
+            panic!("waiting for the locker failed");
+        }
+    }
+}
+
+/// Starts a child that holds the lock on the existing file `file` until [`Holder::release`],
+/// with its markers in `markers`.
+pub fn hold_lock(authority: &TemporaryCleanupAuthority, markers: &Path, file: &Path) -> Holder {
+    std::fs::create_dir(markers).unwrap();
+    let (ready, stop) = (markers.join("ready"), markers.join("stop"));
+    let holder = Holder {
+        child: Some(spawn_locker(authority, file, Some((&ready, &stop)))),
+        stop,
+    };
+    let started = Instant::now();
+    while !ready.exists() {
+        assert!(started.elapsed() < BOUND, "the locker never took its lock");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    holder
+}
+
+impl Workspace {
+    /// The lane takes a writer within the bound, and the claim of a backup is free.
+    pub fn assert_lane_free(&self, database: &Database) {
+        assert_eq!(database.write_gate_waiters().foreground, 0);
+        drop(
+            database
+                .begin_write_controlled(&CancellationToken::new(), Some(Deadline::after(BOUND)))
+                .unwrap(),
+        );
+    }
+}
+
+/// A child process holding a lock; it is killed and reaped if the test ends first.
+pub struct Holder {
+    child: Option<RunningTemporaryProcess>,
+    stop: PathBuf,
+}
+
+impl Holder {
+    pub fn release(&mut self) {
+        std::fs::write(&self.stop, b"").unwrap();
+        let ended = self.child.take().unwrap().wait_timeout(BOUND);
+        assert!(ended.is_ok_and(|ended| ended.status().success()));
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            let _ = child.kill_and_wait();
+        }
+    }
+}
+
 impl Drop for Workspace {
     fn drop(&mut self) {
+        // Removed only once no child of this sandbox is unconfirmed: the authority refuses while
+        // a child's termination has not been observed.
+        if matches!(
+            self.authority.checked_cleanup(),
+            Err(StorageError::DatabaseBusy { .. })
+        ) {
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.root);
         let _ = self.authority.checked_cleanup();
     }
+}
+
+/// What a store reads before a route and must read after it: a snapshot, a half-consumed cursor
+/// on it, the rows and the count of open snapshots.
+pub struct Baseline {
+    snapshot: SnapshotRead,
+    cursor: Box<dyn Iterator<Item = Result<u64, StorageError>>>,
+    ids: Vec<u64>,
+    rows: OwnedRows,
+    reads: u64,
+}
+
+impl Baseline {
+    pub fn capture(database: &Database) -> Self {
+        let snapshot = database.snapshot_read().unwrap();
+        let ids: Vec<u64> = snapshot
+            .all_nodes_cursor(None)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut cursor: Box<dyn Iterator<Item = Result<u64, StorageError>>> =
+            Box::new(snapshot.all_nodes_cursor(None).unwrap());
+        assert_eq!(cursor.next().unwrap().unwrap(), ids[0]);
+        Self {
+            snapshot,
+            cursor,
+            ids,
+            rows: database.store_rows_for_test().unwrap(),
+            reads: database.open_read_txn_count(),
+        }
+    }
+
+    /// The common checks after any call that failed or was refused. The source holds the same
+    /// rows and read count, the snapshot and the cursor read what they read, the lane takes a
+    /// writer, a child process still finds the source held, and a backup to another path works.
+    pub fn assert_untouched(mut self, database: &Database, work: &Workspace) {
+        self.assert_same(database);
+        work.assert_lane_free(database);
+        let source = work.path("source");
+        let busy = contender::run_contender_at(work.authority(), CONTENDER, false, Some(&source));
+        assert_eq!(busy, contender::Outcome::Busy);
+        let reuse = work.path("claim-reuse");
+        database.backup(&reuse).unwrap();
+        grax_storage::destroy_database(&reuse).unwrap();
+    }
+
+    /// The part of the common checks that needs no other process: rows, read count, the
+    /// snapshot and the half-consumed cursor.
+    pub fn assert_same(&mut self, database: &Database) {
+        assert_eq!(database.open_read_txn_count(), self.reads);
+        assert_eq!(database.store_rows_for_test().unwrap(), self.rows);
+        let again: Vec<u64> = self
+            .snapshot
+            .all_nodes_cursor(None)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(again, self.ids);
+        let rest: Vec<u64> = self.cursor.by_ref().map(Result::unwrap).collect();
+        assert_eq!(rest, self.ids[1..]);
+    }
+}
+
+/// The listings of every cleanup a failed call ran, from the hook; a directory that cannot be
+/// listed fails the test. Composes with a hook already set.
+pub type Cleanups = Arc<Mutex<Vec<Vec<String>>>>;
+
+pub fn watch_cleanup(probe: &mut BackupProbe) -> Cleanups {
+    let seen = Cleanups::default();
+    let record = Arc::clone(&seen);
+    let mut inner = probe.before_cleanup.take();
+    probe.before_cleanup = Some(Box::new(move |path| {
+        record.lock().unwrap().push(names(path));
+        if let Some(hook) = inner.as_mut() {
+            hook(path);
+        }
+    }));
+    seen
+}
+
+/// Every directory a cleanup was about to remove held no `checkpoint*` entry.
+pub fn assert_flat(seen: &Cleanups, label: &str) {
+    for listing in seen.lock().unwrap().iter() {
+        assert!(
+            !listing.iter().any(|name| name.starts_with("checkpoint")),
+            "{label}: {listing:?}"
+        );
+    }
+}
+
+/// The absent `destination` takes `create` and then a backup, and is left absent again.
+pub fn assert_reusable(database: &Database, destination: &Path) {
+    assert!(!destination.exists(), "{destination:?}");
+    drop(Database::create(destination).unwrap());
+    grax_storage::destroy_database(destination).unwrap();
+    database.backup(destination).unwrap();
+    grax_storage::destroy_database(destination).unwrap();
+}
+
+/// A directory listing with the identity of every entry.
+pub type Inventory = Vec<(String, u64, u64, u64, u32)>;
+
+/// What `directory` holds as `(name, device, inode, size, mode)`, sorted: its identity, so a
+/// later listing equal to it proves nothing in the directory was touched.
+pub fn inventory(directory: &Path) -> Inventory {
+    names(directory)
+        .into_iter()
+        .map(|name| {
+            let status = std::fs::symlink_metadata(directory.join(&name)).unwrap();
+            (
+                name,
+                status.dev(),
+                status.ino(),
+                status.len(),
+                status.mode(),
+            )
+        })
+        .collect()
 }
 
 /// The names in `directory`, sorted.

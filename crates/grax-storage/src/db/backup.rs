@@ -87,6 +87,12 @@ impl Database {
     /// is deleted by hand only after confirming its attempt is abandoned; an unlocked or absent
     /// `LOCK` alone is not enough. A full device is `NoSpace` when the cleanup succeeded and an
     /// I/O error naming the residue when not.
+    ///
+    /// Nothing holds the engine's table-file deletions off during the call; the cost report says
+    /// what that does to its counts. On a platform without anchored directory operations the call
+    /// is refused before anything is created. The call acts on paths by name between its checks,
+    /// so a process of the same account that alters the staging directory, the destination or its
+    /// parent while it runs can defeat them; see `spec/durability.md`.
     pub fn backup_with(
         &self,
         destination: impl AsRef<Path>,

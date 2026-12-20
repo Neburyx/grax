@@ -45,14 +45,29 @@ pub enum BackupStep {
     Publish,
     /// The lane is released after the checkpoint. Observed only.
     LaneReleased,
+    /// The engine returned; the staging directory is validated just after and no lock is taken yet.
+    /// Observed only.
+    EngineDone,
     /// The child holds its lock and still holds `CURRENT`. Observed only.
     ChildLocked,
+    /// The checkpoint's entries are validated; `CURRENT` is about to be set aside. Observed only.
+    BeforeHide,
     /// `CURRENT` is set aside and nothing is named `CURRENT` yet. Observed only.
     AfterHide,
     /// The payload is in the staging directory and the child is gone. Observed only.
     MovedUp,
     /// The destination is renamed into place, before its parent is flushed. Observed only.
     AfterRename,
+    /// A failed attempt emptying its checkpoint under its lock has unlinked `CURRENT`. Observed
+    /// only.
+    CurrentUnlinked,
+}
+
+/// Tells the hook, if a test set one, that `step` was reached.
+fn tell(probe: &mut BackupProbe, step: BackupStep) {
+    if let Some(hook) = probe.at_step.as_mut() {
+        (hook.0)(step);
+    }
 }
 
 /// What a finished backup measured, besides the cut.
@@ -107,8 +122,20 @@ pub struct SpaceCheck {
     pub required: u64,
 }
 
+/// A closure a test sets to run with a path.
+#[cfg(any(test, feature = "fault-injection"))]
+pub type PathHook = Box<dyn FnMut(&std::path::Path) + Send>;
+
+/// A closure a test sets to run at each step of publishing a backup and of rolling it back; an
+/// error fails the step.
+#[cfg(any(test, feature = "fault-injection"))]
+pub type PublicationFault = Box<
+    dyn FnMut(crate::kv::lifecycle::PublicationStep, &std::path::Path) -> Result<(), StorageError>
+        + Send,
+>;
+
 /// What a test may set to steer a backup and read afterwards. The default changes nothing.
-#[derive(Debug, Default)]
+#[derive(Default)]
 #[cfg_attr(
     not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
     allow(dead_code, reason = "only the anchored backup reads or writes these")
@@ -123,8 +150,9 @@ pub struct BackupProbe {
     /// Whether the source and the destination's parent are one device.
     pub same_device: Option<bool>,
     /// The boundary at which the total time limit is treated as spent. A step that is only
-    /// observed (`LaneReleased`, `ChildLocked`, `AfterHide`, `MovedUp`, `AfterRename`) is never
-    /// a time check, so naming one here has no effect.
+    /// observed (`LaneReleased`, `EngineDone`, `ChildLocked`, `BeforeHide`, `AfterHide`,
+    /// `MovedUp`, `AfterRename`, `CurrentUnlinked`) is never a time check, so naming one here has
+    /// no effect.
     pub expire_at: Option<BackupStep>,
     /// Treat the limit as spent at every check after the destination is published.
     pub expire_after_publish: bool,
@@ -139,6 +167,43 @@ pub struct BackupProbe {
     /// Set once the time limit is treated as spent for good.
     #[doc(hidden)]
     pub expired: bool,
+    /// Fails the allocation of the staging directory: before it exists, or after it exists and
+    /// before it is pinned.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fail_at: Option<crate::kv::lifecycle::AttemptStep>,
+    /// Runs with the staging directory's path once it exists.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub after_attempt_created: Option<PathHook>,
+    /// Runs at each step of publication and of a rollback, including a cleanup's.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub at_publication: Option<PublicationFault>,
+    /// Runs with the staging directory's path before a failed attempt is removed.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub before_cleanup: Option<PathHook>,
+    /// Fails the emptying of the checkpoint directory once its `CURRENT` is unlinked.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fail_child_removal: bool,
+    /// Fails the flush of the staging directory.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fail_flush: bool,
+    /// Makes the engine call fail with this status text, classified as the engine adapter
+    /// classifies a checkpoint failure, without running.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub engine_error: Option<String>,
+    /// Fails the read of the engine's live table files while the checkpoint is inspected.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fail_properties: bool,
+}
+
+impl std::fmt::Debug for BackupProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupProbe")
+            .field("reached", &self.reached)
+            .field("engine_calls", &self.engine_calls)
+            .field("space_checks", &self.space_checks)
+            .field("expired", &self.expired)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The time bounds of one backup and the probe that watches them.
@@ -191,9 +256,7 @@ impl<'a> Bounds<'a> {
         allow(dead_code, reason = "only the anchored backup passes these points")
     )]
     pub(crate) fn observe(&mut self, step: BackupStep) {
-        if let Some(hook) = self.probe.at_step.as_mut() {
-            (hook.0)(step);
-        }
+        tell(self.probe, step);
     }
 
     /// Records `step`, and refuses to go on when the total limit is spent.
@@ -400,7 +463,7 @@ mod anchored {
         preflight(owner, source, &target, &mut *bounds.probe)?;
         bounds.reach(BackupStep::Preflighted)?;
         let mut guard = Some(guard);
-        let mut attempt = DatabaseCopyAttempt::create_store(target.lock_identity())?;
+        let mut attempt = create_attempt(&target, &mut *bounds.probe)?;
         let mut state = State {
             names: None,
             child: None,
@@ -421,7 +484,47 @@ mod anchored {
         );
         match run {
             Ok(()) => Ok(state.outcome),
-            Err((error, fate)) => Err(settle(&mut attempt, error, fate, state.child.take())),
+            Err((error, fate)) => Err(settle(
+                &mut attempt,
+                error,
+                fate,
+                state.child.take(),
+                &mut *bounds.probe,
+            )),
+        }
+    }
+
+    /// Makes the staging directory; a test may fail the allocation or the pin, or look at the
+    /// directory once it exists.
+    fn create_attempt(
+        target: &DatabaseTarget,
+        probe: &mut BackupProbe,
+    ) -> Result<DatabaseCopyAttempt, StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        {
+            use crate::kv::lifecycle::AttemptStep;
+            let injected =
+                |step: AttemptStep| StorageError::Io(format!("injected failure at {step:?}"));
+            if probe.fail_at == Some(AttemptStep::Allocate) {
+                return Err(injected(AttemptStep::Allocate));
+            }
+            let fail_at = probe.fail_at;
+            let attempt =
+                DatabaseCopyAttempt::create_store_with(target.lock_identity(), &mut |_| {
+                    match fail_at {
+                        Some(AttemptStep::Pin) => Err(injected(AttemptStep::Pin)),
+                        _ => Ok(()),
+                    }
+                })?;
+            if let Some(hook) = probe.after_attempt_created.as_mut() {
+                hook(attempt.staging_path());
+            }
+            Ok(attempt)
+        }
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        {
+            let _ = probe;
+            DatabaseCopyAttempt::create_store(target.lock_identity())
         }
     }
 
@@ -509,7 +612,17 @@ mod anchored {
         check(owned)?;
         bounds.judge(BackupStep::BeforeEngine).map_err(dispose)?;
         bounds.probe.engine_calls += 1;
-        let engine = owner.checkpoint(&owned.path.join(CHILD));
+        #[cfg(any(test, feature = "fault-injection"))]
+        let injected = bounds.probe.engine_error.take();
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        let injected: Option<String> = None;
+        let engine = match injected {
+            #[cfg(any(test, feature = "fault-injection"))]
+            Some(status) => Err(owner.checkpoint_status(&status)),
+            #[cfg(not(any(test, feature = "fault-injection")))]
+            Some(_) => unreachable!("no failure is injected outside tests"),
+            None => owner.checkpoint(&owned.path.join(CHILD)),
+        };
         // Looked at whatever the engine returned: a staging path renamed away must not be taken
         // for one that was removed.
         match (engine, check(owned)) {
@@ -522,12 +635,24 @@ mod anchored {
             (Err(error), Ok(())) => return Err(dispose(error)),
             (Ok(()), Ok(())) => {}
         }
+        // The hook may have changed the directory again, so it is validated once more.
+        bounds.observe(BackupStep::EngineDone);
+        check(owned)?;
         let child = state.child.insert(lock_child(owned).map_err(retain)?);
         child.verify(owned).map_err(retain)?;
         bounds.observe(BackupStep::ChildLocked);
         bounds.reach(BackupStep::EngineReturned).map_err(dispose)?;
         bounds.reach(BackupStep::Inspect).map_err(dispose)?;
-        inspect(owner, source, owned, child, &before, &mut state.outcome)?;
+        let fail_properties = faults(bounds.probe).properties;
+        inspect(
+            owner,
+            source,
+            owned,
+            child,
+            &before,
+            fail_properties,
+            &mut state.outcome,
+        )?;
         // The checkpoint is complete and held by this call, so writers may proceed.
         drop(lane.take());
         state.outcome.lane_held = state.lane_since.elapsed();
@@ -535,16 +660,22 @@ mod anchored {
         bounds.reach(BackupStep::MoveUp).map_err(dispose)?;
         move_up(owned, child, bounds)?;
         if let Some(child) = state.child.take() {
-            empty_and_remove_child(owned, child, false).map_err(retain)?;
+            empty_and_remove_child(owned, child, false, bounds.probe).map_err(retain)?;
         }
         bounds.observe(BackupStep::MovedUp);
         bounds.reach(BackupStep::Flush).map_err(dispose)?;
         attempt
-            .finish_payload_with(&mut |_| Ok(()))
+            .finish_payload_with(&mut |_| flush_fault(bounds.probe))
             .map_err(dispose)?;
         bounds.reach(BackupStep::Publish).map_err(dispose)?;
         attempt
-            .publish_with(target.path(), target.lock_identity(), &mut |step, _| {
+            .publish_with(target.path(), target.lock_identity(), &mut |step, path| {
+                #[cfg(any(test, feature = "fault-injection"))]
+                if let Some(hook) = bounds.probe.at_publication.as_mut() {
+                    hook(step, path)?;
+                }
+                #[cfg(not(any(test, feature = "fault-injection")))]
+                let _ = path;
                 if step == PublicationStep::ParentFlush {
                     bounds.observe(BackupStep::AfterRename);
                     if bounds.probe.expire_after_publish {
@@ -554,6 +685,35 @@ mod anchored {
                 Ok(())
             })
             .map_err(dispose)
+    }
+
+    /// The failures a test asked for, none outside tests.
+    #[derive(Clone, Copy, Default)]
+    struct Faults {
+        child_removal: bool,
+        flush: bool,
+        properties: bool,
+    }
+
+    fn faults(probe: &BackupProbe) -> Faults {
+        #[cfg(any(test, feature = "fault-injection"))]
+        return Faults {
+            child_removal: probe.fail_child_removal,
+            flush: probe.fail_flush,
+            properties: probe.fail_properties,
+        };
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        {
+            let _ = probe;
+            Faults::default()
+        }
+    }
+
+    fn flush_fault(probe: &BackupProbe) -> Result<(), StorageError> {
+        match faults(probe).flush {
+            true => Err(StorageError::Io("injected failure flushing".to_owned())),
+            false => Ok(()),
+        }
     }
 
     /// The names of the table files the engine holds live.
@@ -575,6 +735,7 @@ mod anchored {
         owned: &OwnedDirectoryTarget,
         child: &LockedChild,
         before: &HashSet<String>,
+        fail_properties: bool,
         outcome: &mut BackupOutcome,
     ) -> Result<(), Failure> {
         child.verify(owned).map_err(retain)?;
@@ -627,7 +788,13 @@ mod anchored {
             .ok_or_else(|| retain(StorageError::Io("the staging lock is not held".to_owned())))?;
         let lock = fstat(lock).map_err(copy_io_error).map_err(retain)?;
         size = add(&[size, u64::try_from(lock.st_size).unwrap_or(u64::MAX)]).map_err(dispose)?;
-        let after = owner.live_table_files().map_err(dispose)?;
+        let after = match fail_properties {
+            true => Err(StorageError::Io(
+                "injected failure reading tables".to_owned(),
+            )),
+            false => owner.live_table_files(),
+        }
+        .map_err(dispose)?;
         outcome.size_bytes = size;
         outcome.files_linked = linked;
         outcome.files_copied = copied + 1;
@@ -882,6 +1049,9 @@ mod anchored {
             return Err(refuse("CURRENT", "is missing"));
         }
         child.verify(owned).map_err(retain)?;
+        bounds.observe(BackupStep::BeforeHide);
+        // The hook may have changed the child or its lock, so it is established again.
+        child.verify(owned).map_err(retain)?;
         let from = &child.directory;
         move_entry(from, "CURRENT", from, HIDDEN).map_err(dispose)?;
         bounds.observe(BackupStep::AfterHide);
@@ -898,8 +1068,25 @@ mod anchored {
         owned: &OwnedDirectoryTarget,
         child: LockedChild,
         failure: bool,
+        probe: &mut BackupProbe,
     ) -> Result<(), StorageError> {
         child.verify(owned)?;
+        if failure {
+            for name in ["CURRENT", HIDDEN] {
+                match unlinkat(&child.directory, name, AtFlags::empty()) {
+                    Ok(()) | Err(Errno::NOENT) => {}
+                    Err(error) => return Err(copy_io_error(error)),
+                }
+            }
+            super::tell(probe, BackupStep::CurrentUnlinked);
+            // Nothing is removed on the strength of what held before the hook ran.
+            child.verify(owned)?;
+            if faults(probe).child_removal {
+                return Err(StorageError::Io(
+                    "injected failure emptying the checkpoint".to_owned(),
+                ));
+            }
+        }
         let LockedChild {
             directory,
             lock,
@@ -907,14 +1094,6 @@ mod anchored {
             ..
         } = child;
         let parent = &owned.pin.0;
-        if failure {
-            for name in ["CURRENT", HIDDEN] {
-                match unlinkat(&directory, name, AtFlags::empty()) {
-                    Ok(()) | Err(Errno::NOENT) => {}
-                    Err(error) => return Err(copy_io_error(error)),
-                }
-            }
-        }
         remove_open_directory_contents(
             &directory,
             &owned.path.join(CHILD),
@@ -938,6 +1117,7 @@ mod anchored {
         mut error: StorageError,
         mut fate: Fate,
         child: Option<LockedChild>,
+        probe: &mut BackupProbe,
     ) -> StorageError {
         let Ok((path, identity)) = attempt
             .directory_ownership()
@@ -949,7 +1129,7 @@ mod anchored {
         if let Some(child) = held {
             let removal = attempt
                 .directory_ownership()
-                .and_then(|owned| empty_and_remove_child(owned, child, true));
+                .and_then(|owned| empty_and_remove_child(owned, child, true, probe));
             if let Err(removal) = removal {
                 error = StorageError::Io(format!(
                     "{error}; removing the checkpoint failed: {removal}"
@@ -966,7 +1146,26 @@ mod anchored {
         match fate {
             Fate::Final => error,
             Fate::Dispose if children_gone() => {
-                copy_failure_with_cleanup(error, attempt, &mut |attempt| attempt.cleanup())
+                // The hook may put a checkpoint name back, so the names are looked at after it.
+                #[cfg(any(test, feature = "fault-injection"))]
+                if let Some(hook) = probe.before_cleanup.as_mut() {
+                    hook(attempt.staging_path());
+                    if !children_gone() {
+                        return retained_or_unknown(error, &path, identity);
+                    }
+                }
+                copy_failure_with_cleanup(error, attempt, &mut |attempt| {
+                    #[cfg(any(test, feature = "fault-injection"))]
+                    {
+                        let mut at = |step, path: &Path| match probe.at_publication.as_mut() {
+                            Some(hook) => hook(step, path),
+                            None => Ok(()),
+                        };
+                        attempt.cleanup_with(&mut at)
+                    }
+                    #[cfg(not(any(test, feature = "fault-injection")))]
+                    attempt.cleanup()
+                })
             }
             Fate::Dispose | Fate::Retain => retained_or_unknown(error, &path, identity),
         }

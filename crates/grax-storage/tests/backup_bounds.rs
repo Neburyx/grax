@@ -8,7 +8,10 @@ mod backup_support;
 
 use std::time::{Duration, Instant};
 
-use backup_support::{quiet_source, Workspace};
+use backup_support::{
+    assert_flat, assert_reusable, quiet_source, watch_cleanup, Baseline, Workspace, BOUND,
+};
+use grax_core::{CancellationToken, Deadline};
 use grax_storage::{BackupLimits, BackupProbe, BackupStep, Database, StorageError, WriteLimits};
 
 const STEPS: [BackupStep; 11] = [
@@ -32,17 +35,18 @@ fn limits(lane_wait: Duration, time_limit: Duration) -> BackupLimits {
     }
 }
 
-/// The source takes a commit and a backup, so neither the lane nor the claim is held.
-fn assert_free(database: &Database, work: &Workspace, retry: &str) {
-    assert_eq!(database.write_gate_waiters().foreground, 0);
-    database.create_node(vec![], Default::default()).unwrap();
-    database.backup(work.path(retry)).unwrap();
+/// The common checks after a refused call, and the original absent destination taking a
+/// create and a backup.
+fn assert_free(baseline: Baseline, database: &Database, work: &Workspace, destination: &str) {
+    baseline.assert_untouched(database, work);
+    assert_reusable(database, &work.path(destination));
 }
 
 #[test]
 fn a_second_backup_is_busy_while_the_first_waits_for_the_lane() {
     let work = Workspace::new("backup-claim");
     let database = quiet_source(&work.path("source"));
+    let baseline = Baseline::capture(&database);
     let held = database.begin_write().unwrap();
     std::thread::scope(|scope| {
         let first = scope.spawn(|| database.backup(work.path("first")));
@@ -57,13 +61,14 @@ fn a_second_backup_is_busy_while_the_first_waits_for_the_lane() {
         first.join().unwrap().unwrap();
     });
     assert_eq!(work.names(), ["first", "source"]);
-    assert_free(&database, &work, "third");
+    assert_free(baseline, &database, &work, "second");
 }
 
 #[test]
 fn a_lane_wait_that_runs_out_refuses_and_releases_everything() {
     let work = Workspace::new("backup-lane-wait");
     let database = quiet_source(&work.path("source"));
+    let baseline = Baseline::capture(&database);
     let held = database.begin_write().unwrap();
     let error = database
         .backup_with(
@@ -74,7 +79,41 @@ fn a_lane_wait_that_runs_out_refuses_and_releases_everything() {
     assert!(matches!(error, StorageError::DeadlineExceeded), "{error}");
     assert_eq!(work.names(), ["source"]);
     drop(held);
-    assert_free(&database, &work, "retry");
+    assert_free(baseline, &database, &work, "backup");
+}
+
+#[test]
+fn a_full_foreground_queue_refuses_with_busy_and_creates_nothing() {
+    let work = Workspace::new("backup-queue-full");
+    let source = work.path("source");
+    drop(quiet_source(&source));
+    let database = Database::open_with_limits(
+        &source,
+        WriteLimits {
+            max_write_waiters: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let baseline = Baseline::capture(&database);
+    let held = database.begin_write().unwrap();
+    std::thread::scope(|scope| {
+        let queued = scope.spawn(|| {
+            let cancel = CancellationToken::new();
+            drop(database.begin_write_controlled(&cancel, Some(Deadline::after(BOUND))))
+        });
+        let give_up = Instant::now() + BOUND;
+        while database.write_gate_waiters().foreground == 0 {
+            assert!(Instant::now() < give_up, "the writer never queued");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let error = database.backup(work.path("backup")).unwrap_err();
+        assert!(matches!(error, StorageError::Busy { .. }), "{error}");
+        assert_eq!(work.names(), ["source"]);
+        drop(held);
+        queued.join().unwrap();
+    });
+    assert_free(baseline, &database, &work, "backup");
 }
 
 #[test]
@@ -88,6 +127,7 @@ fn zero_and_oversized_limits_are_refused_before_anything_is_created() {
         (limits(Duration::MAX, minute), true),
         (limits(minute, Duration::MAX), true),
     ] {
+        let baseline = Baseline::capture(&database);
         let error = database
             .backup_with(work.path("backup"), given)
             .unwrap_err();
@@ -96,8 +136,8 @@ fn zero_and_oversized_limits_are_refused_before_anything_is_created() {
             true => assert!(matches!(error, StorageError::Io(_)), "{error}"),
         }
         assert_eq!(work.names(), ["source"]);
+        assert_free(baseline, &database, &work, "backup");
     }
-    assert_free(&database, &work, "retry");
 }
 
 #[test]
@@ -111,10 +151,12 @@ fn expiry_at_each_boundary_leaves_no_destination_and_no_staging() {
     assert_eq!(whole.reached, STEPS);
     assert_eq!(whole.engine_calls, 1);
     for (index, step) in STEPS.into_iter().enumerate() {
+        let baseline = Baseline::capture(&database);
         let mut probe = BackupProbe {
             expire_at: Some(step),
             ..Default::default()
         };
+        let cleanups = watch_cleanup(&mut probe);
         let error = database
             .backup_probed(work.path("backup"), BackupLimits::default(), &mut probe)
             .unwrap_err();
@@ -126,7 +168,11 @@ fn expiry_at_each_boundary_leaves_no_destination_and_no_staging() {
         let engine_reached = step as usize > BackupStep::BeforeEngine as usize;
         assert_eq!(probe.engine_calls, u64::from(engine_reached), "{step:?}");
         assert_eq!(work.names(), ["source", "whole"], "{step:?}");
-        database.create_node(vec![], Default::default()).unwrap();
+        assert_flat(&cleanups, &format!("{step:?}"));
+        // A cleanup ran at every step from the staging directory's creation on.
+        let staged = step as usize >= BackupStep::Allocated as usize;
+        assert_eq!(!cleanups.lock().unwrap().is_empty(), staged, "{step:?}");
+        assert_free(baseline, &database, &work, "backup");
     }
     database.backup(work.path("backup")).unwrap();
 }
@@ -135,6 +181,7 @@ fn expiry_at_each_boundary_leaves_no_destination_and_no_staging() {
 fn a_deadline_that_passes_after_publication_does_not_undo_it() {
     let work = Workspace::new("backup-after-publish");
     let database = quiet_source(&work.path("source"));
+    let baseline = Baseline::capture(&database);
     let mut probe = BackupProbe {
         expire_after_publish: true,
         ..Default::default()
@@ -151,6 +198,8 @@ fn a_deadline_that_passes_after_publication_does_not_undo_it() {
             .unwrap(),
         report.commit_seq
     );
+    assert_eq!(work.names(), ["backup", "source"]);
+    baseline.assert_untouched(&database, &work);
 }
 
 #[test]
@@ -161,14 +210,17 @@ fn a_backup_is_refused_at_the_read_cap_before_anything_is_created() {
     let database = Database::open_with_limits(
         &source,
         WriteLimits {
-            max_open_read_txns: 1,
+            max_open_read_txns: 2,
             ..Default::default()
         },
     )
     .unwrap();
-    let _held = database.snapshot_read().unwrap();
+    let baseline = Baseline::capture(&database);
+    let held = database.snapshot_read().unwrap();
     let error = database.backup(work.path("backup")).unwrap_err();
     assert!(matches!(error, StorageError::Busy { .. }), "{error}");
-    assert_eq!(database.open_read_txn_count(), 1);
+    assert_eq!(database.open_read_txn_count(), 2);
     assert_eq!(work.names(), ["source"]);
+    drop(held);
+    assert_free(baseline, &database, &work, "backup");
 }

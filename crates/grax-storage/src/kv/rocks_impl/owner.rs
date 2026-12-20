@@ -170,6 +170,15 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.checkpoint_to(destination)
     }
 
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn checkpoint_status(&self, status: &str) -> StorageError {
+        super::status::classify(
+            &rocksdb::ErrorKind::IOError,
+            status,
+            super::status::Site::Checkpoint,
+        )
+    }
+
     fn memtable_bytes(&self) -> Result<u64, StorageError> {
         self.memtable_bytes_total()
     }

@@ -88,6 +88,14 @@ pub(crate) trait DatabaseOwner: Sized {
         expect(dead_code, reason = "only the anchored backup calls it")
     )]
     fn checkpoint(&self, destination: &Path) -> Result<(), StorageError>;
+    /// What a checkpoint that failed with this engine status text becomes, classified as a real
+    /// failure is.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+        expect(dead_code, reason = "only the anchored backup calls it")
+    )]
+    fn checkpoint_status(&self, status: &str) -> StorageError;
     /// The memory the engine holds in unflushed tables, summed over every family: an estimate of
     /// what a checkpoint must write, not a bound on it.
     #[cfg_attr(

@@ -52,6 +52,16 @@ the live store (table-file bytes plus memtable bytes read from the engine), not 
 sequence. The `SnapshotDiagnostics` documentation says so, and a figure is comparable only with
 another figure of the same backend.
 
+A backend that supports online backup supplies the measurement its free-space check uses: the
+unflushed in-memory bytes summed over every column family or its equivalent, the `default` family
+included, a backend that cannot report it refusing the backup. It also supplies a checkpoint: a call that writes a complete,
+openable store of the live database into a directory that does not yet exist, and a list of the live
+table files with their levels. The checkpoint runs while the write lane is held, so it may not wait
+on a writer, and it cannot be interrupted. The backup operation, not the backend, owns the staging
+directory, the lock on the written store, the move to the destination and every removal. A backend
+that cannot hard-link, or that checkpoints by copying, still meets the contract; the cost report then
+counts every file as copied.
+
 ## What checks the table
 
 The table under "Obligation map" is parsed by two checks, so a row cannot drift from the code

@@ -8,7 +8,7 @@ The storage engine is RocksDB, behind a backend-neutral boundary, and a database
 commit returns only after it has been synced to disk ([`spec/durability.md`](spec/durability.md)).
 
 `main` is a pre-release line. Grax is not yet production-qualified. A closed database can be copied on Apple,
-Linux and Android platforms; there is no supported backup of a database.
+Linux and Android platforms, and an open one can be backed up (`Database::backup`); writers wait while the checkpoint is made and inspected, and resume before publication.
 
 ## Key properties
 
@@ -157,7 +157,7 @@ stages ([`xtask/src/main.rs`](xtask/src/main.rs)).
 
 ## Status and invariants
 
-- Pre-release and not yet production-qualified. A closed database can be copied on Apple, Linux and Android platforms ([`spec/durability.md`](spec/durability.md)); there is no supported backup of a database.
+- Pre-release and not yet production-qualified. A closed database can be copied, and an open one backed up by checkpoint, on Apple, Linux and Android platforms ([`spec/durability.md`](spec/durability.md)); writers wait while the checkpoint is made and inspected, and resume before publication.
 - Rust 1.100.1 (minimum supported 1.95); every crate library sets `#![forbid(unsafe_code)]`.
 - Normal (non-dev) dependencies between shipping crates flow one way only, enforced by `cargo xtask feature-policy`. Dev-dependencies, such as between `grax` and `grax-testkit`, are outside that rule.
 - Topology is dispatched by enum, not `dyn Trait`. There is no general join operator in v1.

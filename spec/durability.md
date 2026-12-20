@@ -234,13 +234,61 @@ implemented.
   - *Leftovers.* Delete a `.grax-copy-dir-*` or `.grax-destroy-*` directory beside the destination
     only after confirming that its attempt is abandoned. An unlocked or absent `LOCK` alone is not
     enough.
-- **Backup — not implemented.** There is **no supported backup of a database**. The planned offline
-  backup: after a successful drain, close/drop the inner store handle for the
-  **entire copy** into a **same-filesystem staging directory**, fsync files + directory, **atomically
-  rename**, fsync parent, then reopen (the path stays claimed throughout). The manifest records
-  **database UUID, `commit_seq`, Grax schema/codec version, engine version, size, checksum**; restore
-  verifies it before open. A momentary "no writer active" check is **insufficient** — hence offline.
-  (Online/hot backup + PITR remain deferred.)
+- **Backup — online, by checkpoint.** `Database::backup` writes a complete, independently
+  openable store into a new directory while the database stays open. It holds exactly the commits
+  up to the reported cut (`commit_seq`) and none after, keeps the database UUID, and carries a
+  report: the cut, schema, engine, size, and a cost (files linked and copied, whether a new
+  level-0 table appeared, elapsed time, and how long the write lane was held).
+  - *How.* Under the write lane the engine's checkpoint is made into a private staging directory
+    beside the destination, its files are moved up, and the directory is published by a no-replace
+    rename followed by a parent flush. Table files are hard-linked when the destination is on the
+    source's device; otherwise, or when the filesystem cannot link, every file is copied.
+  - *Writers wait.* The lane is held from the cut through the checkpoint and the check of what it
+    left, so writers wait for the whole of it, including a full copy. Readers, snapshots and
+    cursors are not disturbed. The engine's checkpoint call cannot be interrupted; the time limit
+    is checked between steps.
+  - *Bounds.* The wait for the lane is at most 30 s and the whole call at most 1 h by default
+    (`BackupLimits`). One backup of a database runs at a time; a second is refused as `Busy`. The
+    total limit is checked between steps, so the call can run past it: the engine's checkpoint
+    cannot be interrupted, and publication and cleanup, once begun, are completed or rolled back
+    and not abandoned. A limit that runs out after publication does not undo it.
+  - *Space.* Before anything is created the free space is compared with an estimate, plus a
+    margin of the larger of 1/32 of that estimate and 1 MiB, applied to each comparison
+    independently. On either device the estimate is the engine's memtable bytes summed over every
+    column family, plus the write-ahead-log, manifest, options and `CURRENT` files. When the source
+    and the destination's parent are on different devices, the source's physical size is added to
+    the destination's estimate only, and the source's device is compared on the base estimate. A
+    shortage found there is an `Io` error before anything is created. A native full device met
+    during the checkpoint is `NoSpace`; it identifies neither the failing device nor anything about
+    the source's health. The estimate is not a bound: a filesystem that cannot link copies every
+    file without that being seen beforehand, and the engine's full-device error is then the
+    backstop. A passing check says nothing about the health of the source.
+  - *Deletion.* Nothing stops the engine from deleting table files while the checkpoint runs; the
+    checkpoint's own links keep them alive. If background compaction removes the source's copy of
+    a linked file before the check, that file is counted as copied, so the link and copy counts can
+    differ from the state at the cut; their sum and the size stay exact.
+  - *Publication.* The lane is released before publication: the staging directory is moved up,
+    flushed and renamed to the destination after writers have resumed.
+  - *Failure.* A failure before publication leaves no destination, and an existing one is
+    untouched. The copy operation's rollback exceptions carry over: a destination created by
+    someone else is preserved, and when rolling back a published destination fails, the
+    destination, or the quarantine directory the error names, is retained, or the destination is
+    absent with its removal's durability unproven, as the copy contract specifies. The staging directory
+    is removed unless something the call did not establish as its own was found in it, or it could
+    not be removed; it is then kept and the error names it (`retained at <path>`) or says its
+    state is unknown. A kept directory may hold a store that opens. Delete a `.grax-copy-dir-*` or
+    `.grax-destroy-*` directory only after confirming its attempt is abandoned; an unlocked or
+    absent `LOCK` alone is not enough. A full device is `NoSpace` when cleanup succeeded.
+  - *Same-account exposure.* Directory operations act on paths by name between checks. A process
+    running as the same account that replaces or alters the staging directory, its checkpoint, the
+    destination's parent or the destination between a check and its use can defeat the checks;
+    the call narrows these windows and does not close them. Between the engine's checkpoint and
+    this call's lock on it, another process can open or lock that directory. A process killed
+    mid-call leaves its staging directory, with its lock released, for the same hand deletion; a
+    process killed after the rename but before the parent flush leaves the destination as a
+    complete store.
+  - *Platforms.* Backup is supported on Apple, Linux and Android platforms. Elsewhere the call is
+    refused before anything is created. PITR and power-loss claims are not made.
 - **Compaction** — RocksDB compacts in the background. Maintenance additionally flushes and compacts
   every column family; it needs exclusive ownership and no live read snapshot.
   - **History:** a measurement on redb, which RocksDB replaced, found the file at ~4× logical after

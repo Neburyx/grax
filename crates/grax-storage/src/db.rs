@@ -289,7 +289,8 @@ struct CommitEffectsAccum {
 /// reservations (write-staging buffers, detach-preflight staging, etc.).
 const DICT_CACHE_BUDGET_BYTES: usize = 1 << 20; // 1 MiB
 
-/// Two-knob memory configuration (ADR-070), set at open alongside [`WriteLimits`].
+/// Memory configuration (ADR-070), set at open alongside [`WriteLimits`]: the ceiling, the store
+/// budget and the share of that budget write buffers may use.
 ///
 /// `store_cache` is reserved against `total_ceiling` as a fixed line item, but the RocksDB adapter
 /// does not apply it yet: the engine runs with its default block cache and write buffers, which the
@@ -300,15 +301,44 @@ pub struct MemoryConfig {
     /// enforces it over the reservations it accounts for; the engine's own memory is not among them
     /// yet, so the resident-memory ceiling itself is not established.
     pub total_ceiling: usize,
-    /// The store's block-cache figure, a fixed line item in the budget (see the struct-level note
-    /// above: the engine does not receive it yet).
+    /// The combined store budget, a fixed line item in the ceiling: the block cache and the write
+    /// buffers share it (see the struct-level note above: the engine does not receive it yet).
     pub store_cache: usize,
+    /// The write-buffer limit as a percentage of `store_cache` (default 25, provisional): a soft
+    /// threshold on the memory write buffers may hold, not a separate allocation, since write
+    /// buffers are charged to the same budget as the cache. Valid from 1 to 99 inclusive; the
+    /// limit is rounded down and must be at least 4 MiB, and `store_cache` may not exceed an
+    /// eighth of `usize::MAX`. A configuration outside these bounds is refused before the
+    /// filesystem is touched. Like `store_cache`, the engine does not receive it yet.
+    pub write_buffer_percent: u8,
 }
+
+/// The write-buffer limit and the per-family buffer size derived from a [`MemoryConfig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WriteBufferSplit {
+    pub(crate) limit: usize,
+    pub(crate) family_buffer: usize,
+}
+
+/// The smallest write-buffer limit accepted: enough for every family's first buffer and room to
+/// flush. Provisional.
+const MIN_WRITE_BUFFER_LIMIT: usize = 4 << 20;
+/// A family's buffer is the limit divided by this, within the bounds below. Provisional.
+const FAMILY_BUFFER_DIVISOR: usize = 32;
+/// The engine's own lower bound for a family's buffer.
+const FAMILY_BUFFER_FLOOR: usize = 64 << 10;
+const FAMILY_BUFFER_CAP: usize = 64 << 20;
+/// The engine multiplies the limit by 7 and divides by 8, so the budget may not exceed an eighth
+/// of what a `usize` holds.
+const MAX_STORE_BUDGET: usize = usize::MAX / 8;
 
 impl MemoryConfig {
     /// Provisional defaults (P0B-tuned).
     pub const DEFAULT_TOTAL_CEILING: usize = 1 << 30; // 1 GiB
     pub const DEFAULT_STORE_CACHE: usize = 256 << 20; // 256 MiB
+    /// The default write-buffer limit: a quarter of the store budget, leaving the nominal remainder
+    /// (three quarters) to blocks. Provisional.
+    pub const DEFAULT_WRITE_BUFFER_PERCENT: u8 = 25;
 
     /// A caller-chosen ceiling with `store_cache` defaulted to a quarter of it — never auto-grabbing
     /// more than the caller's own chosen ceiling (ADR-070: "never auto-grab a fraction of host
@@ -318,7 +348,38 @@ impl MemoryConfig {
         MemoryConfig {
             total_ceiling,
             store_cache: total_ceiling / 4,
+            write_buffer_percent: Self::DEFAULT_WRITE_BUFFER_PERCENT,
         }
+    }
+
+    /// The write-buffer limit and per-family buffer size this configuration implies, or why it
+    /// has none. The percentage is applied to quotient and remainder separately, so it cannot
+    /// overflow, and rounds down.
+    pub(crate) fn write_buffer_split(&self) -> Result<WriteBufferSplit, String> {
+        let percent = usize::from(self.write_buffer_percent);
+        if !(1..=99).contains(&percent) {
+            return Err(format!(
+                "write_buffer_percent ({percent}) must be between 1 and 99"
+            ));
+        }
+        if self.store_cache > MAX_STORE_BUDGET {
+            return Err(format!(
+                "store_cache ({}) exceeds the largest budget the write-buffer limit can be derived from ({MAX_STORE_BUDGET})",
+                self.store_cache
+            ));
+        }
+        let limit = (self.store_cache / 100) * percent + (self.store_cache % 100) * percent / 100;
+        if limit < MIN_WRITE_BUFFER_LIMIT {
+            return Err(format!(
+                "write buffer limit ({limit}) = store_cache ({}) x write_buffer_percent ({percent}) / 100 is below the minimum ({MIN_WRITE_BUFFER_LIMIT})",
+                self.store_cache
+            ));
+        }
+        Ok(WriteBufferSplit {
+            limit,
+            family_buffer: (limit / FAMILY_BUFFER_DIVISOR)
+                .clamp(FAMILY_BUFFER_FLOOR, FAMILY_BUFFER_CAP),
+        })
     }
 
     /// Validate the budget against its fixed floors and the write lane (ADR-070: "reject before
@@ -348,7 +409,9 @@ impl MemoryConfig {
             ));
         };
         match floors.checked_add(lane) {
-            Some(total) if total <= self.total_ceiling => Ok(()),
+            Some(total) if total <= self.total_ceiling => {
+                self.write_buffer_split().map(drop).or_else(invalid)
+            }
             Some(total) => invalid(format!(
                 "store_cache ({}) + fixed floors ({}) + write lane ({}) = {} exceeds total_ceiling ({})",
                 self.store_cache, DICT_CACHE_BUDGET_BYTES, lane, total, self.total_ceiling
@@ -366,6 +429,7 @@ impl Default for MemoryConfig {
         MemoryConfig {
             total_ceiling: Self::DEFAULT_TOTAL_CEILING,
             store_cache: Self::DEFAULT_STORE_CACHE,
+            write_buffer_percent: Self::DEFAULT_WRITE_BUFFER_PERCENT,
         }
     }
 }
@@ -2006,7 +2070,7 @@ impl Database {
         &self.core.governor
     }
 
-    /// The fixed store block-cache reservation in bytes (ADR-070) — the actual `MemoryOwner::StoreCache`
+    /// The fixed store-budget reservation in bytes (ADR-070; the block cache and write buffers share it) — the actual `MemoryOwner::StoreCache`
     /// reservation held for the database lifetime, read straight off the live [`Reservation`], **not**
     /// a re-derived constant nor `governor().in_use()`. One of the two fixed memory floors the ADR-070
     /// concurrency-covering guard (Phase 5 Slice 09b) budgets against; kept DISTINCT from
@@ -6171,7 +6235,69 @@ mod phase5_tests {
         let derived = MemoryConfig::with_ceiling(MemoryConfig::DEFAULT_TOTAL_CEILING);
         assert_eq!(default.total_ceiling, derived.total_ceiling);
         assert_eq!(default.store_cache, derived.store_cache);
+        assert_eq!(default.write_buffer_percent, derived.write_buffer_percent);
+        assert_eq!(
+            default.write_buffer_percent,
+            MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT
+        );
         assert_eq!(default.store_cache, MemoryConfig::DEFAULT_STORE_CACHE);
+    }
+
+    #[test]
+    fn write_buffer_split_defaults() {
+        let split = MemoryConfig::default().write_buffer_split().unwrap();
+        assert_eq!(split.limit, 64 << 20);
+        assert_eq!(split.family_buffer, 2 << 20);
+    }
+
+    #[test]
+    fn write_buffer_split_rounds_down_without_overflow() {
+        let memory = |store_cache, write_buffer_percent| MemoryConfig {
+            total_ceiling: usize::MAX,
+            store_cache,
+            write_buffer_percent,
+        };
+        // Three bytes over 400 MiB at one percent is 4 MiB and a fraction: it rounds down.
+        assert_eq!(
+            memory((400 << 20) + 3, 1)
+                .write_buffer_split()
+                .unwrap()
+                .limit,
+            4 << 20
+        );
+        let largest = usize::MAX / 8;
+        let widened = (largest as u128 * 99 / 100) as usize;
+        assert_eq!(
+            memory(largest, 99).write_buffer_split().unwrap().limit,
+            widened
+        );
+        assert!(memory(largest + 1, 99).write_buffer_split().is_err());
+        // 20_000_007 x 33 / 100 = 6_600_002.31: the fraction is dropped.
+        assert_eq!(
+            memory(20_000_007, 33).write_buffer_split().unwrap().limit,
+            6_600_002
+        );
+        assert_eq!(
+            memory(400 << 20, 1).write_buffer_split().unwrap().limit,
+            4 << 20
+        );
+        assert!(memory((400 << 20) - 100, 1).write_buffer_split().is_err());
+    }
+
+    #[test]
+    fn the_family_buffer_is_a_thirty_second_of_the_limit_and_capped() {
+        let split = |store_cache| {
+            MemoryConfig {
+                total_ceiling: usize::MAX,
+                store_cache,
+                write_buffer_percent: 50,
+            }
+            .write_buffer_split()
+            .unwrap()
+        };
+        assert_eq!(split(16 << 20).family_buffer, (8 << 20) / 32);
+        // A limit of 4 GiB would give 128 MiB: capped at 64 MiB.
+        assert_eq!(split(8 << 30).family_buffer, 64 << 20);
     }
 
     #[test]
@@ -6182,6 +6308,7 @@ mod phase5_tests {
         let memory = MemoryConfig {
             total_ceiling: 1 << 20, // 1 MiB
             store_cache: 2 << 20,   // 2 MiB
+            write_buffer_percent: MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
         };
         // A deliberate, expected-to-fail construction: kept as a raw, unwrapped call (there is no
         // successful handle for `OwnedTemporaryDatabase` to manage), against a bare
@@ -6208,10 +6335,11 @@ mod phase5_tests {
             TemporaryDatabaseTarget::reserve("memcfg-valid").unwrap(),
         );
         let memory = MemoryConfig {
-            total_ceiling: 8 << 20, // 8 MiB - comfortably covers a 2 MiB store_cache + 1 MiB dict floor
-            store_cache: 2 << 20,
+            total_ceiling: 32 << 20, // 32 MiB - comfortably covers a 16 MiB store_cache + 1 MiB dict floor
+            store_cache: 16 << 20,
+            write_buffer_percent: MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
         };
-        // The 256 MiB default lane no longer fits an 8 MiB ceiling, so the lane is lowered to fit.
+        // The 256 MiB default lane no longer fits a 32 MiB ceiling, so the lane is lowered to fit.
         let limits = WriteLimits {
             max_write_bytes: 4 << 20,
             ..WriteLimits::default()

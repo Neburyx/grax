@@ -87,7 +87,8 @@ struct FacadeInner {
 pub struct DatabaseCapacity {
     /// The per-database engine-owned RSS ceiling — the [`MemoryGovernor`] cap.
     pub total_ceiling: usize,
-    /// The selected store's fixed user-space block-cache reservation (`MemoryOwner::StoreCache`).
+    /// The selected store's fixed budget reservation, shared by its block cache and write buffers
+    /// (`MemoryOwner::StoreCache`).
     pub store_cache: usize,
     /// The non-`store_cache` fixed floors (currently the dictionary read cache reservation).
     pub fixed_floors: usize,
@@ -3046,8 +3047,9 @@ mod tests {
             TemporaryDatabaseTarget::reserve("schema-resource-refusal").unwrap(),
         );
         let memory = grax_storage::MemoryConfig {
-            total_ceiling: 8 << 20,
-            store_cache: 2 << 20,
+            total_ceiling: 32 << 20,
+            store_cache: 16 << 20,
+            write_buffer_percent: grax_storage::MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
         };
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
             let storage = grax_storage::Database::create_with_config(
@@ -3356,8 +3358,9 @@ mod tests {
             TemporaryDatabaseTarget::reserve("indexes-resource-refusal").unwrap(),
         );
         let memory = grax_storage::MemoryConfig {
-            total_ceiling: 8 << 20,
-            store_cache: 2 << 20,
+            total_ceiling: 32 << 20,
+            store_cache: 16 << 20,
+            write_buffer_percent: grax_storage::MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
         };
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
             let storage = grax_storage::Database::create_with_config(
@@ -3850,8 +3853,9 @@ mod tests {
             TemporaryDatabaseTarget::reserve("index-job-resource-refusal").unwrap(),
         );
         let memory = grax_storage::MemoryConfig {
-            total_ceiling: 8 << 20,
-            store_cache: 2 << 20,
+            total_ceiling: 32 << 20,
+            store_cache: 16 << 20,
+            write_buffer_percent: grax_storage::MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
         };
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
             let storage = grax_storage::Database::create_with_config(

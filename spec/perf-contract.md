@@ -90,17 +90,22 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
   `LocalAdjCursor`; neither path materializes a neighbor buffer, so RYOW-in-a-write traversal gets
   the same streaming `O(depth)` bound as read-path queries.
 
-### 4a. Memory configuration — two knobs, conservative defaults (ADR-070)
+### 4a. Memory configuration — ceiling, store budget and write-buffer share (ADR-070)
 
-Two configurable numbers (`MemoryConfig`, set at open alongside `WriteLimits`), **not** one:
+Three configurable numbers (`MemoryConfig`, set at open alongside `WriteLimits`), **not** one:
 - **`total_ceiling`** — the per-`Database` memory budget above (this hard floor), enforced over the
   governor's reservations. The primary operator knob.
 - **`store_cache`** — the selected store's user-space block-cache size, a **fixed** line item in
   the budget. **Modest by design** (see the caveat below), provisional default 256 MiB; defaults to a
   fraction of `total_ceiling` if unset. Not yet applied to the engine (§4).
+- **`write_buffer_percent`** — the write-buffer limit as a percentage of `store_cache`, provisional
+  default 25, valid 1 to 99, rounded down. It is a soft threshold on the memory write buffers may
+  hold, not a separate allocation. The resulting limit must be at least 4 MiB (so the smallest
+  accepted `store_cache` at the default is 16 MiB), and `store_cache` may not exceed an eighth of the
+  largest `usize`. Also not yet applied to the engine.
 
 **Startup validation, reject before serving** (`MemoryConfigInvalid`): `store_cache + fixed_floors +
-write_lane ≤ total_ceiling`, where the **write lane** is `max_write_bytes` (a write transaction
+write_lane ≤ total_ceiling` and the `write_buffer_percent` bounds above, where the **write lane** is `max_write_bytes` (a write transaction
 reserves its logical byte charge from the same governor, §4), and the **concurrency-covering guard**
 `total_ceiling ≥ store_cache + fixed_floors + write_lane + max_read_concurrency × min_per_query_budget`.
 That concurrency guard — not the cache size — is the real scalability check (storage validates the

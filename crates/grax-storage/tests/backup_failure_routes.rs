@@ -456,6 +456,9 @@ fn a_fifo_as_the_checkpoint_lock_is_never_opened() {
     // The child holds its source open: another process is refused.
     let source = dir.join("source");
     let outcome = contender::run_contender_at(work.authority(), CONTENDER, false, Some(&source));
+    // The child is alive and the backup has returned: a leaked outer lock would still be held.
+    let staging = staging_in(&dir);
+    assert!(lockable(work.authority(), &staging.join("LOCK")));
     std::fs::write(markers.join("stop"), b"").unwrap();
     match child.wait_timeout(BOUND) {
         Ok(ended) => assert_eq!(ended.status().code(), Some(FIFO_KEPT)),
@@ -467,7 +470,6 @@ fn a_fifo_as_the_checkpoint_lock_is_never_opened() {
         }
     }
     assert_eq!(outcome, Outcome::Busy);
-    let staging = staging_in(&dir);
     assert_eq!(
         entries(&dir, ".grax-copy-dir-"),
         std::slice::from_ref(&staging)
@@ -475,8 +477,6 @@ fn a_fifo_as_the_checkpoint_lock_is_never_opened() {
     assert!(entries(&dir, ".grax-destroy-").is_empty());
     let lock = staging.join("checkpoint").join("LOCK");
     assert!(!std::fs::symlink_metadata(lock).unwrap().is_file());
-    // The child has exited, so its retained outer lock is free to take.
-    assert!(lockable(work.authority(), &staging.join("LOCK")));
 }
 
 #[test]
@@ -657,13 +657,16 @@ enum Where {
     Step(BackupStep),
     /// At the rename that would publish it.
     Rename,
+    /// At a step, with the time limit then spent.
+    Expiring(BackupStep),
 }
 
 /// Each place, the engine calls made by then, and whether the checkpoint child still exists.
-const PLACES: [(Where, u64, bool); 3] = [
+const PLACES: [(Where, u64, bool); 4] = [
     (Where::Step(BackupStep::BeforeEngine), 0, false),
     (Where::Step(BackupStep::EngineDone), 1, true),
     (Where::Rename, 1, false),
+    (Where::Expiring(BackupStep::Flush), 1, false),
 ];
 
 /// Moves the staging directory aside at `place`, and with `replace` makes a new directory in its
@@ -683,6 +686,10 @@ fn displaced(tag: &str, place: Where, replace: bool) -> Displaced {
     };
     let probe = match place {
         Where::Step(step) => at(step, &fixture.work.root, act),
+        Where::Expiring(step) => BackupProbe {
+            expire_at: Some(step),
+            ..at(step, &fixture.work.root, act)
+        },
         Where::Rename => {
             let root = fixture.work.root.clone();
             BackupProbe {
@@ -713,6 +720,11 @@ fn a_replaced_staging_directory_is_named_and_never_removed() {
         let (path, original) = failed.staging.clone().unwrap();
         assert!(
             failed.text().contains("staging directory replaced"),
+            "{place:?}: {}",
+            failed.text()
+        );
+        assert!(
+            failed.text().contains(&path.display().to_string()),
             "{place:?}: {}",
             failed.text()
         );

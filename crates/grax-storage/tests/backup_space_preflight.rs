@@ -9,8 +9,8 @@ mod backup_support;
 
 use backup_support::{log_and_manifest_bytes, margin, quiet_source, Workspace};
 use grax_storage::{
-    database_physical_bytes, destroy_database, BackupLimits, BackupProbe, BackupStep, Database,
-    StorageError,
+    database_physical_bytes, destroy_database, AttemptStep, BackupLimits, BackupProbe, BackupStep,
+    Database, StorageError,
 };
 
 const MEMTABLES: u64 = 4 << 20;
@@ -163,4 +163,22 @@ fn an_unusable_estimate_is_refused_and_a_real_probe_passes() {
         )
         .unwrap();
     assert_eq!(real.engine_calls, 1);
+}
+
+#[test]
+fn a_shortage_is_reported_before_the_staging_directory_is_asked_for() {
+    let fixture = fixture("preflight-before-allocation");
+    // Were the allocation attempted first, its injected failure would be the error returned.
+    let mut probe = BackupProbe {
+        destination_free_bytes: Some(0),
+        same_device: Some(true),
+        fail_at: Some(AttemptStep::Allocate),
+        ..Default::default()
+    };
+    let error = fixture.run(&mut probe).unwrap_err();
+    assert!(
+        matches!(&error, StorageError::Io(text) if text.contains("destination") && !text.contains("injected")),
+        "{error:?}"
+    );
+    assert_eq!(fixture.work.names(), ["source"]);
 }

@@ -668,9 +668,8 @@ mod anchored {
             .finish_payload_with(&mut |_| flush_fault(bounds.probe))
             .map_err(dispose)?;
         bounds.reach(BackupStep::Publish).map_err(dispose)?;
-        let mut renamed = false;
-        let published =
-            attempt.publish_with(target.path(), target.lock_identity(), &mut |step, path| {
+        attempt
+            .publish_with(target.path(), target.lock_identity(), &mut |step, path| {
                 #[cfg(any(test, feature = "fault-injection"))]
                 if let Some(hook) = bounds.probe.at_publication.as_mut() {
                     hook(step, path)?;
@@ -678,27 +677,14 @@ mod anchored {
                 #[cfg(not(any(test, feature = "fault-injection")))]
                 let _ = path;
                 if step == PublicationStep::ParentFlush {
-                    renamed = true;
                     bounds.observe(BackupStep::AfterRename);
                     if bounds.probe.expire_after_publish {
                         bounds.probe.expired = true;
                     }
                 }
                 Ok(())
-            });
-        // A failure before the rename may mean the staging directory was swapped or moved away,
-        // which cleanup would take for a removed one, so it is looked at before settling.
-        published.map_err(|error| match renamed {
-            true => dispose(error),
-            false => match attempt
-                .directory_ownership()
-                .map_err(retain)
-                .and_then(check)
-            {
-                Ok(()) => dispose(error),
-                Err((invalid, fate)) => (StorageError::Io(format!("{error}; {invalid}")), fate),
-            },
-        })
+            })
+            .map_err(dispose)
     }
 
     /// The failures a test asked for, none outside tests.
@@ -1144,6 +1130,18 @@ mod anchored {
         else {
             return error;
         };
+        // Whatever failed before publication, a staging directory that was swapped or moved away
+        // is not removed or taken for one already gone: it is reported as it is found. A
+        // published attempt has no staging registration and is rolled back instead.
+        if matches!(fate, Fate::Dispose) {
+            let staged = attempt
+                .directory_ownership()
+                .ok()
+                .filter(|owned| owned.registration.is_some());
+            if let Some(Err((invalid, _))) = staged.map(check) {
+                return StorageError::Io(format!("{error}; {invalid}"));
+            }
+        }
         let held = child.filter(|_| matches!(fate, Fate::Dispose));
         if let Some(child) = held {
             let removal = attempt

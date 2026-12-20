@@ -141,12 +141,10 @@ fn disk_headroom(store: &Path) -> MaintenanceFigure {
     free_bytes(&fs)
 }
 
-/// The blocks free to an unprivileged writer (not the blocks free to a privileged one, and not the
-/// file system's size), each as large as the fragment size the counts are in.
+/// The free bytes of the file system `fs` describes, as the figure.
 #[cfg(unix)]
 fn free_bytes(fs: &rustix::fs::StatVfs) -> MaintenanceFigure {
-    fs.f_bavail
-        .checked_mul(fs.f_frsize)
+    crate::kv::lifecycle::unprivileged_free_bytes(fs)
         .map(MeasurementAvailability::Available)
         .ok_or(StorageError::CounterOverflow("maintenance figure"))
 }

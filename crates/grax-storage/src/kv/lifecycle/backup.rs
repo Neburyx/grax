@@ -324,9 +324,9 @@ mod anchored {
     use crate::kv::lifecycle::{
         copy_failure_with_cleanup, copy_io_error, database_physical_bytes, directory_flags,
         ensure_lock_shape, path_traverses_symlink, remove_open_directory_contents,
-        retained_or_unknown, unverified, validate_locked_copy_target, validate_owned_directory,
-        widen_identity, DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget,
-        OwnedDirectoryTarget, PublicationStep, SelectedDatabaseLifecycle,
+        retained_or_unknown, unprivileged_free_bytes, unverified, validate_locked_copy_target,
+        validate_owned_directory, widen_identity, DatabaseCopyAttempt, DatabaseLifecycle,
+        DatabaseTarget, OwnedDirectoryTarget, PublicationStep, SelectedDatabaseLifecycle,
     };
     use crate::kv::owner::{DatabaseOwner, TableFile};
     use crate::{lock::PathLock, StorageError};
@@ -906,9 +906,7 @@ mod anchored {
     /// Free bytes an unprivileged writer has on the device holding `path`.
     fn bytes_available(path: &Path) -> Result<u64, StorageError> {
         let status = statvfs(path).map_err(copy_io_error)?;
-        status
-            .f_bavail
-            .checked_mul(status.f_frsize)
+        unprivileged_free_bytes(&status)
             .ok_or_else(|| StorageError::Io(format!("free space of {} overflowed", path.display())))
     }
 

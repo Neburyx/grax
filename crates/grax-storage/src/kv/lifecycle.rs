@@ -2140,6 +2140,14 @@ fn copy_failure_with_cleanup(
     }
 }
 
+/// The bytes free to an unprivileged writer on the file system `status` describes: the blocks
+/// free to it (not those free to a privileged one, and not the file system's size), each as large
+/// as the fragment size the counts are in. `None` when the product does not fit.
+#[cfg(unix)]
+pub(super) fn unprivileged_free_bytes(status: &rustix::fs::StatVfs) -> Option<u64> {
+    status.f_bavail.checked_mul(status.f_frsize)
+}
+
 pub(super) fn io_error(error: impl std::fmt::Display) -> StorageError {
     StorageError::Io(error.to_string())
 }

@@ -99,11 +99,14 @@ Two configurable numbers (`MemoryConfig`, set at open alongside `WriteLimits`), 
   the budget. **Modest by design** (see the caveat below), provisional default 256 MiB; defaults to a
   fraction of `total_ceiling` if unset. Not yet applied to the engine (§4).
 
-**Startup validation, reject before serving** (`MemoryConfigInvalid`): `store_cache + fixed_floors ≤
-total_ceiling`, and the **concurrency-covering guard** `total_ceiling ≥ store_cache + fixed_floors +
-max_read_concurrency × min_per_query_budget`. That concurrency guard — not the cache size — is the
-real scalability check (storage validates the cache-fits-ceiling part; the server's `ServerConfig` adds the
-`max_read_concurrency` part). **Never auto-grab a fraction of host RAM** as a default (good-citizen
+**Startup validation, reject before serving** (`MemoryConfigInvalid`): `store_cache + fixed_floors +
+write_lane ≤ total_ceiling`, where the **write lane** is `max_write_bytes` (a write transaction
+reserves its logical byte charge from the same governor, §4), and the **concurrency-covering guard**
+`total_ceiling ≥ store_cache + fixed_floors + write_lane + max_read_concurrency × min_per_query_budget`.
+That concurrency guard — not the cache size — is the real scalability check (storage validates the
+cache-and-lane-fit-ceiling part, with checked arithmetic; the server's `ServerConfig` adds the
+`max_read_concurrency` part). At the shipped defaults the storage sum is 513 MiB and the server sum 641
+MiB, both within the 1 GiB ceiling. **Never auto-grab a fraction of host RAM** as a default (good-citizen
 etiquette *and*, per the caveat, the performant choice); any future auto-sizing targets
 `total_ceiling`, not the store cache, and is opt-in/server-only.
 

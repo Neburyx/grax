@@ -313,19 +313,43 @@ impl MemoryConfig {
         }
     }
 
-    /// Validate the two-knob budget against its fixed floors (ADR-070: "reject before serving").
-    /// P5's `ServerConfig` layers the `max_read_concurrency`-covering guard on top of this.
-    fn validate(&self) -> Result<(), StorageError> {
-        let floors = self.store_cache.saturating_add(DICT_CACHE_BUDGET_BYTES);
+    /// Validate the budget against its fixed floors and the write lane (ADR-070: "reject before
+    /// serving"): `store_cache` + the dictionary floor + `limits.max_write_bytes` must not exceed
+    /// `total_ceiling`, because a write transaction may reserve up to its byte cap from the same
+    /// governor. Every addition is checked and no comparison saturates, so an unrepresentable sum
+    /// is reported as an overflow rather than as a value it cannot compute. The server layers the
+    /// `max_read_concurrency`-covering guard on top of this.
+    fn validate(&self, limits: &WriteLimits) -> Result<(), StorageError> {
+        let invalid = |reason: String| Err(StorageError::MemoryConfigInvalid { reason });
+        let Some(floors) = self.store_cache.checked_add(DICT_CACHE_BUDGET_BYTES) else {
+            return invalid(format!(
+                "store_cache ({}) + fixed floors ({}) overflows",
+                self.store_cache, DICT_CACHE_BUDGET_BYTES
+            ));
+        };
         if floors > self.total_ceiling {
-            return Err(StorageError::MemoryConfigInvalid {
-                reason: format!(
-                    "store_cache ({}) + fixed floors ({}) = {} exceeds total_ceiling ({})",
-                    self.store_cache, DICT_CACHE_BUDGET_BYTES, floors, self.total_ceiling
-                ),
-            });
+            return invalid(format!(
+                "store_cache ({}) + fixed floors ({}) = {} exceeds total_ceiling ({})",
+                self.store_cache, DICT_CACHE_BUDGET_BYTES, floors, self.total_ceiling
+            ));
         }
-        Ok(())
+        let Ok(lane) = usize::try_from(limits.max_write_bytes) else {
+            return invalid(format!(
+                "max_write_bytes ({}) is not representable as a memory size",
+                limits.max_write_bytes
+            ));
+        };
+        match floors.checked_add(lane) {
+            Some(total) if total <= self.total_ceiling => Ok(()),
+            Some(total) => invalid(format!(
+                "store_cache ({}) + fixed floors ({}) + write lane ({}) = {} exceeds total_ceiling ({})",
+                self.store_cache, DICT_CACHE_BUDGET_BYTES, lane, total, self.total_ceiling
+            )),
+            None => invalid(format!(
+                "store_cache ({}) + fixed floors ({}) + write lane ({}) overflows",
+                self.store_cache, DICT_CACHE_BUDGET_BYTES, lane
+            )),
+        }
     }
 }
 
@@ -552,7 +576,7 @@ impl Database {
         build_owner: impl FnOnce(&DatabaseTarget, usize) -> Result<SelectedDatabaseOwner, StorageError>,
         after_initialization: impl FnOnce(&SelectedDatabaseOwner) -> Result<(), StorageError>,
     ) -> Result<Self, StorageError> {
-        memory.validate()?;
+        memory.validate(&limits)?;
         let target = resolve_for_create(path)?;
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_create(admission.target())?;
@@ -842,7 +866,7 @@ impl Database {
         memory: MemoryConfig,
         effects_sink: Box<dyn EffectsSink>,
     ) -> Result<Self, StorageError> {
-        memory.validate()?;
+        memory.validate(&limits)?;
         let path = path.as_ref().to_path_buf();
         let target = SelectedDatabaseLifecycle::resolve_target(&path)?;
         let admission = DatabaseAdmission::acquire(target)?;
@@ -1598,6 +1622,16 @@ impl Database {
     /// [`Database::block_cache_bytes`]); reservation-backed, never a re-derived constant.
     pub fn fixed_floor_bytes(&self) -> usize {
         self.core.dict.budget_bytes()
+    }
+
+    /// The write lane in bytes: the configured `WriteLimits::max_write_bytes`, which a foreground
+    /// write transaction may reserve from the governor while it grows. Open validated that the
+    /// figure fits a memory size and, with the two fixed floors, within the total ceiling, so the
+    /// conversion cannot saturate for a database that opened; kept DISTINCT from
+    /// [`Database::block_cache_bytes`] and [`Database::fixed_floor_bytes`] (separate terms of the
+    /// startup budget).
+    pub fn write_lane_bytes(&self) -> usize {
+        usize::try_from(self.core.limits.max_write_bytes).unwrap_or(usize::MAX)
     }
 
     /// The configured bound on concurrently-open read snapshots (`WriteLimits::max_open_read_txns`),
@@ -5779,13 +5813,13 @@ mod phase5_tests {
             total_ceiling: 8 << 20, // 8 MiB - comfortably covers a 2 MiB store_cache + 1 MiB dict floor
             store_cache: 2 << 20,
         };
+        // The 256 MiB default lane no longer fits an 8 MiB ceiling, so the lane is lowered to fit.
+        let limits = WriteLimits {
+            max_write_bytes: 4 << 20,
+            ..WriteLimits::default()
+        };
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
-            Database::create_with_config(
-                path,
-                WriteLimits::default(),
-                memory,
-                Box::new(NoopEffectsSink),
-            )
+            Database::create_with_config(path, limits, memory, Box::new(NoopEffectsSink))
         })
         .unwrap();
         let db = owned.handle();
@@ -5806,6 +5840,7 @@ mod phase5_tests {
         let memory = MemoryConfig::with_ceiling(64 << 20); // 64 MiB ceiling -> 16 MiB store_cache
         let limits = WriteLimits {
             max_open_read_txns: 77, // non-default (default is 1024): proves the accessor reads config
+            max_write_bytes: 32 << 20, // non-default lane: the 256 MiB default does not fit 64 MiB
             ..WriteLimits::default()
         };
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
@@ -5833,6 +5868,11 @@ mod phase5_tests {
             db.max_open_read_txns(),
             77,
             "max_open_read_txns reads the configured cap, not the live count"
+        );
+        assert_eq!(
+            db.write_lane_bytes(),
+            32 << 20,
+            "the write lane is the configured byte cap, distinct from both fixed floors"
         );
         assert_eq!(
             db.governor().cap(),

@@ -289,7 +289,7 @@ compacted away — the registry reports its age).
 | Constant | Provisional default | Owner / notes |
 |----------|--------------------|---------------|
 | `max_write_mutations` | `1_000_000` | per explicit `WriteTxn`, cumulative |
-| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative |
+| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative; also the write lane, which counts against the memory ceiling at create and open |
 | `max_detach_relationships` | `100_000` | preflighted; `WriteTooLarge` above |
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |

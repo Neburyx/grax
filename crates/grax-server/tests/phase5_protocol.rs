@@ -5004,8 +5004,8 @@ mod phase5_protocol {
     /// test cannot pass merely because the fixture silently fell back to the default.
     #[test]
     fn custom_capacity_fixture_reports_the_requested_store_cache_and_ceiling() {
-        // 384 MiB: comfortably funds `ServerConfig::default()`'s own concurrency-covering inequality
-        // (`store_cache (96 MiB) + fixed_floors (1 MiB) + 8 * 16 MiB = 225 MiB <= 384 MiB`) while staying
+        // 384 MiB funds the default eight readers beside a 64 MiB write lane (`store_cache (96 MiB) +
+        // fixed_floors (1 MiB) + write lane (64 MiB) + 8 * 16 MiB = 289 MiB <= 384 MiB`) while staying
         // well under `MemoryConfig::DEFAULT_TOTAL_CEILING` (1 GiB) — structurally distinct from
         // `custom_capacity_fixture_smoke`'s own 256 MiB so the two exercises do not test the exact same
         // numbers twice.
@@ -5014,7 +5014,13 @@ mod phase5_protocol {
         assert!(memory.total_ceiling < default_memory.total_ceiling);
         assert!(memory.store_cache < default_memory.store_cache);
 
-        let fixture = Fixture::with_custom_capacity(grax_server::ServerConfig::default(), memory);
+        // The 256 MiB default lane no longer fits 384 MiB beside the cache and 8 readers, so the fixture
+        // takes a 64 MiB lane (96 + 1 + 64 + 8 * 16 = 289 MiB).
+        let fixture = Fixture::with_custom_capacity(
+            grax_server::ServerConfig::default(),
+            memory,
+            Fixture::lane_limits(64),
+        );
         let capacity = fixture.database().memory_capacity();
         assert_eq!(capacity.store_cache, memory.store_cache);
         assert_eq!(capacity.total_ceiling, memory.total_ceiling);
@@ -5039,8 +5045,8 @@ mod phase5_protocol {
     /// over the full returned fingerprint (`node_count`, `logical_bytes`, AND `structure_checksum`).
     #[test]
     fn larger_than_cache_dataset_exceeds_the_fixtures_configured_store_cache() {
-        // 200 MiB: comfortably funds `ServerConfig::default()`'s own concurrency-covering inequality
-        // (`store_cache (50 MiB) + fixed_floors (1 MiB) + 8 * 16 MiB = 179 MiB <= 200 MiB`) while staying
+        // 200 MiB funds four readers beside an 80 MiB write lane (`store_cache (50 MiB) + fixed_floors
+        // (1 MiB) + write lane (80 MiB) + 4 * 16 MiB = 195 MiB <= 200 MiB`) while staying
         // well under `MemoryConfig::DEFAULT_TOTAL_CEILING` (1 GiB) — structurally distinct from 21c-S29's
         // own 256/384 MiB and `larger_than_cache_dataset_smoke`'s own 8-node profile, so no two exercises
         // across this sub-slice ever share the exact same numbers.
@@ -5054,7 +5060,14 @@ mod phase5_protocol {
             seed: 0xC0FF_EE00_1234_5678,
         };
 
-        let fixture_a = Fixture::with_custom_capacity(grax_server::ServerConfig::default(), memory);
+        // Four readers (not the default eight) and an 80 MiB lane: 50 + 1 + 80 + 4 * 16 = 195 MiB funds
+        // the 200 MiB ceiling and the 62.5 MiB dataset fits the lane.
+        let config = grax_server::ServerConfig {
+            max_read_concurrency: 4,
+            ..grax_server::ServerConfig::default()
+        };
+        let fixture_a =
+            Fixture::with_custom_capacity(config.clone(), memory, Fixture::lane_limits(80));
         let capacity_a = fixture_a.database().memory_capacity();
         let fingerprint_a = build_larger_than_cache_dataset(fixture_a.database(), &profile);
         assert!(
@@ -5069,7 +5082,7 @@ mod phase5_protocol {
 
         // Reproducibility: a SECOND, INDEPENDENT fixture/database, the SAME profile, must produce an
         // IDENTICAL fingerprint.
-        let fixture_b = Fixture::with_custom_capacity(grax_server::ServerConfig::default(), memory);
+        let fixture_b = Fixture::with_custom_capacity(config, memory, Fixture::lane_limits(80));
         let fingerprint_b = build_larger_than_cache_dataset(fixture_b.database(), &profile);
         assert_eq!(fingerprint_a, fingerprint_b);
         fixture_b
@@ -5086,8 +5099,8 @@ mod phase5_protocol {
     /// reading.
     #[test]
     fn hf6_sweep_reaches_completed_with_a_matching_checksum_and_real_peak_memory() {
-        // 240 MiB: comfortably funds `ServerConfig::default()`'s own concurrency-covering inequality
-        // (`store_cache (60 MiB) + fixed_floors (1 MiB) + 8 * 16 MiB = 189 MiB <= 240 MiB`) while staying
+        // 240 MiB funds four readers beside a 96 MiB write lane (`store_cache (60 MiB) + fixed_floors
+        // (1 MiB) + write lane (96 MiB) + 4 * 16 MiB = 221 MiB <= 240 MiB`) while staying
         // well under `MemoryConfig::DEFAULT_TOTAL_CEILING` (1 GiB) — structurally distinct from every other
         // ceiling this sub-slice already uses (21c-S29's own 256/384 MiB, 21c-S30's own 200 MiB, this
         // story's own bench-root smoke exercise's 224 MiB), so no two exercises across this sub-slice ever
@@ -5101,7 +5114,13 @@ mod phase5_protocol {
             seed: 0xABCD_EF01_2345_6789,
         };
 
-        let fixture = Fixture::with_custom_capacity(grax_server::ServerConfig::default(), memory);
+        // Four readers and a 96 MiB lane: 60 + 1 + 96 + 4 * 16 = 221 MiB funds the 240 MiB ceiling and
+        // the 76.3 MiB dataset fits the lane.
+        let config = grax_server::ServerConfig {
+            max_read_concurrency: 4,
+            ..grax_server::ServerConfig::default()
+        };
+        let fixture = Fixture::with_custom_capacity(config, memory, Fixture::lane_limits(96));
         let dataset = build_larger_than_cache_dataset(fixture.database(), &profile);
         let configured_cache_bytes = fixture.database().memory_capacity().store_cache as u64;
         assert!(

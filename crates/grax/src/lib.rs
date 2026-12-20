@@ -220,7 +220,7 @@ pub enum Error {
     /// A [`grax_server`](https://docs.rs/grax-server) startup `ServerConfig` failed
     /// reject-before-serving validation against a [`DatabaseCapacity`] (Phase 5 Slice 09b): either
     /// `max_read_concurrency` exceeds the database's `max_open_read_txns`, or ADR-070's
-    /// concurrency-covering memory inequality (`total_ceiling >= store_cache + fixed_floors +
+    /// concurrency-covering memory inequality (`total_ceiling >= store_cache + fixed_floors + write_lane +
     /// max_read_concurrency * min_per_query_budget`) is unmet or overflows. The `&'static str` carries
     /// the fixed reason (config knobs are not secrets, so no value interpolation — ADR-038). Config
     /// validation lives in `grax::Error` rather than a separate `grax-server` taxonomy (Slice 09

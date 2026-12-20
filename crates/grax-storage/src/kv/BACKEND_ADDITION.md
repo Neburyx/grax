@@ -80,6 +80,13 @@ directory, the lock on the written store, the move to the destination and every 
 that cannot hard-link, or that checkpoints by copying, still meets the contract; the cost report then
 counts every file as copied.
 
+A backend supplies the three steps a close takes before its owner is destroyed: a sync of the
+write-ahead log (or its equivalent, so every acknowledged commit is durable), a bounded wait for
+its outstanding background work, and the free bytes of the disk holding the store. The wait takes a
+nonzero timeout and tells a wait that ran out of time from any other failure; it starts no flush of
+its own, and neither step cancels background work. The destruction of the owner is the close itself,
+so a backend's close is its drop.
+
 ## What checks the table
 
 The table under "Obligation map" is parsed by two checks, so a row cannot drift from the code

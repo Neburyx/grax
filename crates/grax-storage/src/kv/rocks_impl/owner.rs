@@ -19,11 +19,11 @@ use crate::{
         },
         owner::{
             BackendMeasurements, DatabaseOwner, MaintenanceFigures, RunEnd, RunStage, RunStop,
-            StoreOptions,
+            StoreOptions, WaitFailure,
         },
         traversal::SnapshotDiagnostics,
     },
-    maintenance::FilesChangedUnknown,
+    maintenance::{FilesChangedUnknown, MaintenanceFigure},
     tables, StorageError,
 };
 
@@ -226,6 +226,18 @@ impl DatabaseOwner for RocksDatabaseOwner {
 
     fn live_table_files(&self) -> Result<Vec<crate::kv::owner::TableFile>, StorageError> {
         self.live_tables()
+    }
+
+    fn sync_log(&self) -> Result<(), StorageError> {
+        self.native_sync_log()
+    }
+
+    fn wait_background(&self, timeout_micros: u64) -> Result<(), WaitFailure> {
+        self.native_wait_background(timeout_micros)
+    }
+
+    fn store_headroom(&self, store: &Path) -> MaintenanceFigure {
+        self.disk_headroom_figure(store)
     }
 }
 

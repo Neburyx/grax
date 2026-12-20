@@ -23,6 +23,8 @@ pub(super) enum Site<'a> {
     Measure,
     /// The engine's checkpoint of a live store.
     Checkpoint,
+    /// The sync of the write-ahead log that a close makes.
+    LogSync,
     /// The flush that starts a maintenance pass.
     Flush,
     /// The wait for a maintenance pass's compaction.
@@ -53,6 +55,7 @@ impl<'a> Site<'a> {
             Site::Read => "storage read failed",
             Site::Measure => "storage measurement failed",
             Site::Checkpoint => "storage checkpoint failed",
+            Site::LogSync => "storage log sync failed",
             Site::Flush => "storage flush failed",
             Site::Compact => "storage compaction failed",
             Site::OpenReplay(_) => "storage open failed",
@@ -87,6 +90,7 @@ impl<'a> Site<'a> {
             Site::Read => "engine-reported corruption at read",
             Site::Measure => "engine-reported corruption at measurement",
             Site::Checkpoint => "engine-reported corruption at checkpoint",
+            Site::LogSync => "engine-reported corruption at log sync",
             Site::Flush => "engine-reported corruption at flush",
             Site::Compact => "engine-reported corruption at compaction",
             Site::OpenReplay(_) => "engine-reported corruption at open",
@@ -109,6 +113,7 @@ impl<'a> Site<'a> {
             | Site::Read
             | Site::Measure
             | Site::Checkpoint
+            | Site::LogSync
             | Site::OpenReplay(_)
             | Site::Create(_)
             | Site::Destroy(_)
@@ -128,6 +133,7 @@ impl<'a> Site<'a> {
             | Site::Read
             | Site::Measure
             | Site::Checkpoint
+            | Site::LogSync
             | Site::Flush
             | Site::Compact
             | Site::ManifestListing { .. }
@@ -231,7 +237,7 @@ mod tests {
     const SITES: [Site; 2] = [Site::Commit, Site::InitCommit];
     const STORE: &str = "/db";
 
-    fn every_site() -> [Site<'static>; 14] {
+    fn every_site() -> [Site<'static>; 15] {
         [
             Site::Commit,
             Site::InitCommit,
@@ -239,6 +245,7 @@ mod tests {
             Site::Read,
             Site::Measure,
             Site::Checkpoint,
+            Site::LogSync,
             Site::Flush,
             Site::Compact,
             Site::OpenReplay(Path::new(STORE)),
@@ -387,6 +394,15 @@ mod tests {
     }
 
     #[test]
+    fn a_log_sync_failure_has_fixed_text_and_never_the_engines() {
+        let io = classify(&ErrorKind::IOError, SENTINEL, Site::LogSync);
+        assert!(matches!(&io, StorageError::Io(text) if text == "storage log sync failed"));
+        let corrupt = classify(&ErrorKind::Corruption, SENTINEL, Site::LogSync);
+        assert!(matches!(&corrupt, StorageError::Corrupt(text)
+            if text == "engine-reported corruption at log sync"));
+    }
+
+    #[test]
     fn no_space_is_matched_at_the_subcode_position() {
         for site in every_site() {
             for message in [
@@ -415,6 +431,7 @@ mod tests {
                     | Site::Read
                     | Site::Measure
                     | Site::Checkpoint
+                    | Site::LogSync
                     | Site::OpenReplay(_)
                     | Site::Create(_)
                     | Site::Destroy(_)
@@ -463,6 +480,7 @@ mod tests {
             Site::Write,
             Site::Read,
             Site::Measure,
+            Site::LogSync,
             Site::Flush,
             Site::Compact,
         ]

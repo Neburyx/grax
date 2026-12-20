@@ -120,7 +120,7 @@ impl RocksDatabaseOwner {
     }
 
     /// The disk headroom: the file system's, or the answer a test armed.
-    fn disk_headroom_figure(&self, store: &Path) -> MaintenanceFigure {
+    pub(super) fn disk_headroom_figure(&self, store: &Path) -> MaintenanceFigure {
         #[cfg(any(test, feature = "fault-injection"))]
         if let Some(answer) = self.faults.as_ref().and_then(FaultPlan::headroom_answer) {
             return answer.reading().map(|bytes| {

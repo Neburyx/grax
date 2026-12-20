@@ -191,6 +191,22 @@ pub(crate) trait DatabaseOwner: Sized {
         expect(dead_code, reason = "only the anchored backup calls it")
     )]
     fn live_table_files(&self) -> Result<Vec<TableFile>, StorageError>;
+    /// Syncs the write-ahead log to disk, so that every commit acknowledged so far is durable.
+    fn sync_log(&self) -> Result<(), StorageError>;
+    /// Waits for the engine's outstanding flush and compaction jobs for at most `timeout_micros`,
+    /// which is never zero. It starts no flush of its own.
+    fn wait_background(&self, timeout_micros: u64) -> Result<(), WaitFailure>;
+    /// The bytes free to an unprivileged writer on the file system holding `store`.
+    fn store_headroom(&self, store: &Path) -> MaintenanceFigure;
+}
+
+/// How a bounded wait for background work failed.
+#[derive(Debug)]
+pub(crate) enum WaitFailure {
+    /// The wait ran out of time.
+    TimedOut,
+    /// The engine reported another failure.
+    Other(StorageError),
 }
 
 /// One live table file of the engine.

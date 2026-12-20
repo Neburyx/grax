@@ -31,6 +31,7 @@ mod read;
 mod scratch;
 #[cfg(test)]
 mod seam_scans;
+mod shutdown;
 mod snapshot;
 mod status;
 mod traversal;

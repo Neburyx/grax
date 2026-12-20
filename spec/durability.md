@@ -112,10 +112,18 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   default, counted from the start of the call) has passed, which includes zero, and a limit too
   long to add to the clock, or above 2^62 microseconds (itself accepted), is an I/O error. That
   figure is the API's conservative safety ceiling, and acceptance below it also depends on the
-  clock's representable range. Closing
-  the last handle destroys it as dropping it does: the engine closes, then the path lock is
-  released. The report's elapsed time includes that destruction, which is not interrupted. A
-  failure carries the elapsed time and the limit. `Database::oldest_read_age` reports the age of
+  clock's representable range. When nothing holds the database the close goes on in steps that can
+  still refuse and return the handle usable: a sync of the write-ahead log, then a wait for the
+  engine's outstanding flush and compaction jobs that is given the time left of the limit (never
+  open-ended; a wait that runs out of time is a spent limit, any other failure is the step's error),
+  then a limit check and an informational reading of the disk's free bytes, whose failure or
+  absence is a field of the report and never refuses the close, then a last limit check. A close
+  starts no memtable flush: what is acknowledged is in the synced log, and a reopen replays it (a
+  flush already running can finish during the wait). Paused background work makes the wait fail,
+  which is an error at that step with the handle returned. A step that has begun is not interrupted, so a close can overrun its limit by
+  one step. The last step is the destruction of the handle: the engine closes, then the path lock is
+  released. The report's elapsed time includes that destruction, which is not interrupted, and
+  carries the limit and the disk reading. A failure carries the elapsed time and the limit. `Database::oldest_read_age` reports the age of
   the oldest retained read pin.
 - **Canonical-path / symlink** aliases are resolved so they cannot bypass the lock.
 - **Hard links are not refused:** a database is a directory, and nothing checks for hard links to the

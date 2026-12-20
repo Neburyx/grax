@@ -19,6 +19,9 @@ struct Sources {
     backup_report: String,
     backup_call: String,
     backup_store: String,
+    close_runner: String,
+    close_adapter: String,
+    close_forward: String,
 }
 
 impl Sources {
@@ -39,6 +42,9 @@ impl Sources {
             backup_report: include_str!("../../backup.rs").to_owned(),
             backup_call: include_str!("../../db/backup.rs").to_owned(),
             backup_store: include_str!("../lifecycle/backup.rs").to_owned(),
+            close_runner: include_str!("../../db/shutdown.rs").to_owned(),
+            close_adapter: include_str!("shutdown.rs").to_owned(),
+            close_forward: include_str!("owner.rs").to_owned(),
         }
     }
 }
@@ -473,11 +479,93 @@ fn check_backup_sources_name_no_engine_type_or_access(sources: &Sources) {
     }
 }
 
+#[test]
+fn close_sources_sync_and_wait_and_nothing_else() {
+    check_close_sources_sync_and_wait_and_nothing_else(&Sources::committed());
+}
+
+/// The close runner names no engine type, and neither close source reads the commit sequence,
+/// flushes a memtable, compacts, cancels background work or passes a zero (unbounded) timeout. The
+/// adapter syncs the log and waits for background work without a flush of its own.
+fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
+    let runner = production(&sources.close_runner);
+    let adapter = production(&sources.close_adapter);
+    assert_free_of(&runner, &ENGINE_TYPES, "db/shutdown.rs");
+    assert_free_of(&runner, &ENGINE_ACCESS, "db/shutdown.rs");
+    for (name, source) in [("db/shutdown.rs", &runner), ("shutdown.rs", &adapter)] {
+        assert_free_of(
+            source,
+            &[
+                "commit_seq",
+                "cancel_all_background_work",
+                "flush_cf",
+                "flush_opt",
+                "compact_range",
+                ".flush(",
+                "set_timeout(0",
+            ],
+            name,
+        );
+    }
+    let adapter = compact(&adapter);
+    assert_holds(
+        &adapter,
+        &[
+            "flush_wal(true)",
+            "set_flush(false)",
+            "set_timeout(timeout_micros)",
+        ],
+        "shutdown.rs",
+    );
+    // The effective wait: its options are exactly these and reach the engine as built, and the
+    // timeout is the one the runner derived from the time left and never zero.
+    let wait = body(
+        &production(&sources.close_adapter),
+        "fn native_wait_background(",
+    )
+    .map(compact)
+    .unwrap_or_default();
+    assert_eq!(
+        wait,
+        "{letmutoptions=WaitForCompactOptions::default();options.set_flush(false);options.set_abort_on_pause(true);options.set_timeout(timeout_micros);self.inner.wait_for_compact(&options).map_err(|error|wait_failure_of_kind(error.kind(),error.as_ref()))}",
+        "shutdown.rs: the wait is not configured as pinned"
+    );
+    let sync = body(&production(&sources.close_adapter), "fn native_sync_log(")
+        .map(compact)
+        .unwrap_or_default();
+    assert_eq!(
+        sync, "{self.inner.flush_wal(true).map_err(|error|engine_status(&error,Site::LogSync))}",
+        "shutdown.rs: the log sync is not pinned"
+    );
+    let forward = production(&sources.close_forward);
+    let forwarded = |header: &str| body(&forward, header).map(compact).unwrap_or_default();
+    assert_eq!(
+        forwarded("fn wait_background("),
+        "{self.native_wait_background(timeout_micros)}",
+        "owner.rs: the wait is not forwarded unchanged"
+    );
+    assert_eq!(
+        forwarded("fn sync_log("),
+        "{self.native_sync_log()}",
+        "owner.rs: the log sync is not forwarded unchanged"
+    );
+    let runner = compact(&runner);
+    let derived = runner.matches("wait_background(").count() == 1
+        && runner.contains("letremaining=deadline.saturating_duration_since(Instant::now());")
+        && runner.contains("letSome(wait)=native_wait_micros(remaining)else")
+        && runner.contains("self.core.owner.wait_background(wait)");
+    let name = "db/shutdown.rs";
+    assert!(
+        derived,
+        "{name}: the wait is not the time derived from the deadline"
+    );
+}
+
 /// Each scan, with one edit to a source it reads that it must reject.
 #[test]
 fn every_seam_scan_rejects_a_mutated_source() {
     type Case = (fn(&Sources), fn(&mut Sources), &'static str);
-    let cases: [Case; 14] = [
+    let cases: [Case; 19] = [
         (
             check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal,
             |s| s.batch_contract.push_str("\nfn f(_: rocksdb::Error) {}\n"),
@@ -575,6 +663,54 @@ struct RocksWriteSession;
             |s| s.backup_store.push_str("\nuse rocksdb::DB;\n"),
             "lifecycle/backup.rs: found `rocksdb::`",
         ),
+        (
+            check_close_sources_sync_and_wait_and_nothing_else,
+            |s| {
+                s.close_runner
+                    .push_str("\nfn f(db: &Db) { db.cancel_all_background_work(true); }\n")
+            },
+            "db/shutdown.rs: found `cancel_all_background_work`",
+        ),
+        (
+            check_close_sources_sync_and_wait_and_nothing_else,
+            |s| {
+                s.close_adapter = s
+                    .close_adapter
+                    .replacen("set_flush(false)", "set_flush(true)", 1)
+            },
+            "shutdown.rs: missing `set_flush(false)`",
+        ),
+        (
+            check_close_sources_sync_and_wait_and_nothing_else,
+            |s| {
+                s.close_adapter = s.close_adapter.replacen(
+                    "options.set_flush(false);",
+                    "options.set_flush(false);\n        options.set_flush(true);",
+                    1,
+                )
+            },
+            "shutdown.rs: the wait is not configured as pinned",
+        ),
+        (
+            check_close_sources_sync_and_wait_and_nothing_else,
+            |s| {
+                s.close_adapter = s.close_adapter.replacen(
+                    "options.set_abort_on_pause(true);",
+                    "options.set_abort_on_pause(true);\n        options = WaitForCompactOptions::default();",
+                    1,
+                )
+            },
+            "shutdown.rs: the wait is not configured as pinned",
+        ),
+        (
+            check_close_sources_sync_and_wait_and_nothing_else,
+            |s| {
+                s.close_runner =
+                    s.close_runner
+                        .replacen("wait_background(wait)", "wait_background(0)", 1)
+            },
+            "db/shutdown.rs: the wait is not the time derived from the deadline",
+        ),
     ];
     for (scan, mutate, expected) in cases {
         let mut sources = Sources::committed();
@@ -611,7 +747,8 @@ fn adapter_sources() -> Vec<(&'static str, String)> {
         "observe.rs",
         "status.rs",
         "checkpoint.rs",
-        "maintenance.rs"
+        "maintenance.rs",
+        "shutdown.rs"
     )
 }
 

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::Database;
+use crate::kv::owner::{DatabaseOwner, WaitFailure};
 use crate::shutdown::{
     Alive, CloseCause, CloseError, CloseLimits, CloseReport, CloseStep, NATIVE_WAIT_CEILING_MICROS,
 };
@@ -26,6 +27,14 @@ fn deadline(started: Instant, limit: Duration) -> Result<Instant, StorageError> 
         .ok_or_else(|| StorageError::Io("close limit not representable: past the clock".to_owned()))
 }
 
+/// The microseconds the engine may wait when `remaining` is left, or `None` when less than one is.
+/// Zero is never returned: the engine reads it as a wait without end. A value past the ceiling is
+/// held to it, though `remaining` never exceeds the validated limit.
+fn native_wait_micros(remaining: Duration) -> Option<u64> {
+    let micros = remaining.as_micros().min(NATIVE_WAIT_CEILING_MICROS);
+    u64::try_from(micros).ok().filter(|micros| *micros > 0)
+}
+
 impl Database {
     /// [`close_with`](Self::close_with) under the default [`CloseLimits`]: thirty seconds.
     pub fn close(self) -> Result<CloseReport, CloseError> {
@@ -41,11 +50,20 @@ impl Database {
     /// [`Alive`]. A refused close changes nothing, and neither does it release a share any holder
     /// keeps.
     ///
-    /// When nothing holds the database the handle is destroyed, which closes the engine and then
-    /// releases the path, as dropping the last handle always has. The report's `elapsed` includes
-    /// that destruction, which is not interrupted and not bounded by the limit. A limit that is
-    /// too long to add to the clock, or above the longest the engine's waits can take, is refused
-    /// as an I/O error.
+    /// When nothing holds the database the close goes on in steps, each of which can still refuse
+    /// and return the handle usable: the sync of the write-ahead log, then the wait for the
+    /// engine's outstanding flush and compaction jobs, which is given the time left of the limit.
+    /// A wait that runs out of time is a spent limit at that step, any other failure is the step's
+    /// error, which includes paused background work. No memtable flush is started: recovery replays
+    /// the log, though a flush already running can finish during the wait. Then the free bytes of
+    /// the disk are read, after a limit check of their own. The reading is informational: a
+    /// reading that fails or is unavailable is a field of the report and never refuses the close.
+    /// The limit is checked a last time. After that nothing can refuse: the handle is destroyed, which closes the engine and
+    /// then releases the path, as dropping the last handle always has. The report's `elapsed`
+    /// includes that destruction, which is not interrupted and not bounded by the limit. A step that
+    /// has begun is not interrupted either, so a close can overrun the limit by one step. A limit
+    /// that is too long to add to the clock, or above the longest the engine's waits can take, is
+    /// refused as an I/O error. A close reads no commit sequence.
     pub fn close_with(mut self, limits: CloseLimits) -> Result<CloseReport, CloseError> {
         let started = Instant::now();
         let limit = limits.time_limit;
@@ -78,15 +96,39 @@ impl Database {
             return Err(refuse(self, CloseCause::Refused(alive)));
         }
         if Instant::now() >= deadline {
-            return Err(refuse(
-                self,
-                CloseCause::LimitSpent(CloseStep::BeforeTeardown),
-            ));
+            return Err(refuse(self, CloseCause::LimitSpent(CloseStep::SyncLog)));
+        }
+        if let Err(error) = self.core.owner.sync_log() {
+            let step = CloseStep::SyncLog;
+            return Err(refuse(self, CloseCause::Storage { step, error }));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(wait) = native_wait_micros(remaining) else {
+            let spent = CloseCause::LimitSpent(CloseStep::WaitBackground);
+            return Err(refuse(self, spent));
+        };
+        if let Err(failure) = self.core.owner.wait_background(wait) {
+            let step = CloseStep::WaitBackground;
+            let cause = match failure {
+                WaitFailure::TimedOut => CloseCause::LimitSpent(step),
+                WaitFailure::Other(error) => CloseCause::Storage { step, error },
+            };
+            return Err(refuse(self, cause));
+        }
+        if Instant::now() >= deadline {
+            let spent = CloseCause::LimitSpent(CloseStep::DiskHeadroom);
+            return Err(refuse(self, spent));
+        }
+        let disk_headroom = self.core.owner.store_headroom(&self.core.path);
+        if Instant::now() >= deadline {
+            let spent = CloseCause::LimitSpent(CloseStep::BeforeTeardown);
+            return Err(refuse(self, spent));
         }
         drop(self);
         Ok(CloseReport {
             elapsed: started.elapsed(),
             limit,
+            disk_headroom,
         })
     }
 
@@ -144,5 +186,19 @@ mod tests {
             .unwrap()
             .as_micros();
         assert!(NATIVE_WAIT_CEILING_MICROS + clock < u128::try_from(i64::MAX).unwrap());
+    }
+
+    #[test]
+    fn a_wait_is_whole_microseconds_never_zero_and_never_past_the_ceiling() {
+        let ceiling = u64::try_from(NATIVE_WAIT_CEILING_MICROS).unwrap();
+        assert_eq!(native_wait_micros(Duration::ZERO), None);
+        assert_eq!(native_wait_micros(Duration::from_nanos(999)), None);
+        assert_eq!(native_wait_micros(Duration::from_micros(1)), Some(1));
+        assert_eq!(native_wait_micros(Duration::from_nanos(1_999)), Some(1));
+        assert_eq!(
+            native_wait_micros(Duration::from_micros(ceiling)),
+            Some(ceiling)
+        );
+        assert_eq!(native_wait_micros(Duration::MAX), Some(ceiling));
     }
 }

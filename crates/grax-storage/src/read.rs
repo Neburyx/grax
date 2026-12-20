@@ -581,7 +581,7 @@ pub(crate) fn index_definition(
                 return Ok(None);
             };
             let bytes: &[u8; 8] = bytes.try_into().map_err(|_| {
-                StorageError::Corrupt("index_by_definition value is not 8 bytes".to_owned())
+                StorageError::Codec("index_by_definition value is not 8 bytes".to_owned())
             })?;
             let (index_id, generation) = tables::split_gen(bytes);
             Ok(Some((IndexId(index_id), Generation(generation))))

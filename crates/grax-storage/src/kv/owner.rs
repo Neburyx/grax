@@ -100,6 +100,26 @@ pub(crate) enum RunEnd {
     Stopped(RunStop),
 }
 
+/// What an owner is given to create or open a store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StoreOptions {
+    /// The block-cache figure of the memory budget. The RocksDB adapter accepts it and does not
+    /// apply it.
+    pub(crate) cache_size: usize,
+    /// The log size that makes the engine start flushing ([`crate::RecoveryConfig`]).
+    pub(crate) wal_flush_trigger_bytes: u64,
+}
+
+/// A cache size alone, with the default log trigger.
+impl From<usize> for StoreOptions {
+    fn from(cache_size: usize) -> Self {
+        StoreOptions {
+            cache_size,
+            wal_flush_trigger_bytes: crate::RecoveryConfig::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+        }
+    }
+}
+
 /// The selected database owner's create/open/acquisition surface (Phase R Slice 5 sub-slice 5f
 /// Stories 6a-6b). `create_with_fault_plan_for_test`'s own neutral `FaultPlan` parameter is a
 /// per-backend inherent method of the owner, not a trait method, since the wider fault-injection
@@ -108,8 +128,14 @@ pub(crate) enum RunEnd {
 /// (`SelectedSnapshot<()>`/`SelectedWriteSession<'_>`), matching every other contract in this file's
 /// convention of never naming a raw engine symbol directly in a trait signature.
 pub(crate) trait DatabaseOwner: Sized {
-    fn create(target: &DatabaseTarget, cache_size: usize) -> Result<Self, StorageError>;
-    fn open(target: &DatabaseTarget, cache_size: usize) -> Result<Self, StorageError>;
+    fn create(
+        target: &DatabaseTarget,
+        options: impl Into<StoreOptions>,
+    ) -> Result<Self, StorageError>;
+    fn open(
+        target: &DatabaseTarget,
+        options: impl Into<StoreOptions>,
+    ) -> Result<Self, StorageError>;
     fn begin_read(&self) -> Result<SelectedSnapshot<()>, StorageError>;
     fn begin_write(&self) -> Result<SelectedWriteSession<'_>, StorageError>;
     /// Runs maintenance, checking `limit` before each step and before each further pass: a run

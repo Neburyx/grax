@@ -136,7 +136,9 @@ fn a_step_that_fails_after_earlier_steps_did_work_still_leaves_the_store_whole()
     use MaintenanceStep::{Compaction, Flush};
     // Only the meta and node families hold data. The third step of its kind is the one for the
     // third family (which holds none), so the steps before it, for meta and nodes, ran: both have a
-    // table file and the failing step added none. A flush at skip 24 is the first flush of the
+    // table file and the failing step added none. A compaction step's preliminary flush is atomic
+    // across the families holding rows, so with only these two holding data the written set is the
+    // same whichever of the two steps wrote it. A flush at skip 24 is the first flush of the
     // second pass. The store starts with no table file.
     for (step, skip, operation) in [
         (Compaction, 2, "compaction"),
@@ -190,6 +192,7 @@ fn an_armed_skip_spans_a_completed_run_and_fires_at_the_expected_step_of_the_nex
         Completed(MaintenanceOutcome::AlreadyAtFixedPoint)
     );
     let (nodes, edges) = (files_of(db, "nodes"), files_of(db, "edges"));
+    let retrievals = plan.maintenance_status_retrievals();
     // New rows in the node and edge families: the nodes' flush is the failing one, so the edges'
     // (the next flush) must not have run.
     let node = || {
@@ -203,11 +206,16 @@ fn an_armed_skip_spans_a_completed_run_and_fires_at_the_expected_step_of_the_nex
     let error = storage_error(db.maintain_with(zero()));
 
     assert!(matches!(error, StorageError::BackgroundFailure("flush")));
-    // The nodes' flush (the second of the run) failed after running, so it wrote its file: a
-    // failure one step early would have left none. The edges' flush never ran: a failure one step
-    // late would have written one.
+    // The failing flush is the nodes' (the second step of kind flush in the run), which follows
+    // exactly one compaction step, the meta family's. Each compaction step retrieves its status
+    // once, so one retrieval places the failure there: a failure one step early would add none and
+    // one a step late would add two.
+    assert_eq!(plan.maintenance_status_retrievals(), retrievals + 1);
+    // The meta compaction's preliminary flush is atomic across the families holding rows, so it
+    // wrote the nodes' and the edges' files before the failing flush began; the files do not
+    // show which step ran.
     assert_eq!(files_of(db, "nodes"), nodes + 1);
-    assert_eq!(files_of(db, "edges"), edges);
+    assert_eq!(files_of(db, "edges"), edges + 1);
     db.maintain_with(zero()).unwrap();
     store.owned.close().unwrap();
 }

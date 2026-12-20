@@ -37,6 +37,16 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
 - **Crash model precision** — the process-abort and `SIGKILL` tests exercise **process crashes**
   only. They are not a crash qualification, and **power-loss / device** durability is not verified: it
   rests on the engine's synced write-ahead log and on the operating system and device below it.
+- **Atomic flush and the log flush trigger.** Every create and open turns atomic flush on. The
+  flushes the engine starts itself (a full write buffer, the log trigger) and the preliminary
+  flush of a whole-range compaction then cover the families holding unflushed rows together; a flush
+  requested for one family names only that family, so a maintenance flush step writes that family's
+  table file, while a maintenance compaction step can also write the files of other dirty families.
+  Every create and open also sets the engine's total log size trigger, 512 MiB by default and set
+  through `RecoveryConfig` (accepted range 1 MiB to 1 TiB; zero is refused). It is a soft trigger:
+  past it the engine flushes the families holding the oldest log and, under atomic flush, the other
+  eligible dirty families with them, so old log files can be retired. It does not bound the replay at open, and one commit can
+  exceed it. It is an open option and is not stored in the database.
 - **Recovery of the write-ahead log is strict.** Every open that can replay the log requests the
   engine's absolute-consistency recovery mode. A clean close does not flush when the log is enabled,
   so acknowledged commits may require log replay after a clean close. A truncated or malformed log
@@ -215,7 +225,9 @@ deadline starts: `waited` ends when the run begins, `duration` when the figures 
 lane is handed back. A run can be given a run limit (`MaintenanceLimits::run_limit`, counted from
 the end of admission, none by default). The limit is checked before the first step, before every
 later step and so before every further pass, never inside a step: a step that has begun finishes, so
-a run can overrun by one family's flush or one family's compaction and its wait, and the table-file
+a run can overrun by one family's flush or one family's compaction and its wait (a compaction
+step first flushes atomically across every family holding unflushed rows, so it can write table
+files for families whose own steps come later), and the table-file
 comparison and the figures after a stop are not bounded by it (the report says `BeforeEachStep`). A
 run that stops reports `Stopped` with the pass (numbered from 1; a stop between passes names the
 next pass, with the first family and `Flush`), the family and the kind of step it did not start, and

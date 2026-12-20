@@ -38,6 +38,8 @@ use super::{
     status::{classify, Site},
     RocksDatabaseOwner,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::owner::StoreOptions;
 
 #[cfg(any(test, feature = "fault-injection"))]
 impl RocksDatabaseOwner {
@@ -45,15 +47,16 @@ impl RocksDatabaseOwner {
     /// first one the plan sees. The cache size is accepted and not applied.
     pub(crate) fn create_with_fault_plan_for_test(
         target: &DatabaseTarget,
-        _cache_size: usize,
+        options: impl Into<StoreOptions>,
         plan: FaultPlan,
     ) -> Result<Self, StorageError> {
+        let wal_flush_trigger_bytes = options.into().wal_flush_trigger_bytes;
         let step = |step: CreateStep| perform_create_step(&plan, step);
         step(CreateStep::BeforeReservation)?;
         let native = create_reserved_around(
             target.path(),
             || step(CreateStep::AfterReservation),
-            create_native,
+            |path| create_native(path, wal_flush_trigger_bytes),
             || step(CreateStep::AfterEngineCreate),
         )?;
         let mut owner = Self::from_native(native);

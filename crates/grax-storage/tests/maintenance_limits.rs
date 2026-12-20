@@ -79,8 +79,9 @@ fn a_limit_that_runs_out_after_a_step_stops_before_the_next_step() {
     use MaintenanceStep as Step;
     // The third flush is the edge family's; the third compaction's next step is the label
     // family's flush. Only the node and meta families hold data, so files changed before either.
-    // The files are listed before and after, independently of the report: the families that gained
-    // a table file are the ones whose steps ran.
+    // The files are listed before and after, independently of the report. A compaction step's
+    // preliminary flush is atomic across the families holding rows, so which step wrote a file is
+    // not shown by the file; with only meta and nodes holding data the written set is the same.
     for (step, skip, expected, written) in [
         (
             Step::Flush,
@@ -202,7 +203,10 @@ fn a_compaction_whose_limit_runs_out_after_its_check_still_retrieves_its_status(
 
     let report = db.maintain_with(generous()).unwrap();
 
-    assert_eq!(families(db), ["meta"]);
+    // The meta compaction's preliminary flush is atomic across the families holding rows, so it
+    // also wrote the nodes' file. That says nothing about the nodes' flush step: its not having
+    // started is shown by the stop position below.
+    assert_eq!(families(db), ["meta", "nodes"]);
     assert_eq!(db.maintenance_figure_reads_for_test(), figure_reads + 1);
 
     // The limit ran out between the compaction's check and its status. The step finished and

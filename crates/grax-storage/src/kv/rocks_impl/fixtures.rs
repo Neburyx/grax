@@ -27,7 +27,10 @@ use crate::{
 };
 
 use super::{
-    definitions::{column_family_descriptors, column_family_name, recovery_options, NativeDb},
+    definitions::{
+        column_family_descriptors, column_family_name, recovery_options, NativeDb,
+        DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+    },
     lifecycle::RocksDatabaseLifecycle,
     scratch::{fabricate_store, ScratchDir},
     RocksDatabaseOwner, RocksInitializationSession,
@@ -260,8 +263,12 @@ pub(super) fn owner_without(dir: &ScratchDir, family: CfId) -> RocksDatabaseOwne
         .into_iter()
         .filter(|descriptor| descriptor.name() != name)
         .collect();
-    let inner =
-        NativeDb::open_cf_descriptors(&recovery_options(), dir.store(), descriptors).unwrap();
+    let inner = NativeDb::open_cf_descriptors(
+        &recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES),
+        dir.store(),
+        descriptors,
+    )
+    .unwrap();
     RocksDatabaseOwner::from_native(inner)
 }
 

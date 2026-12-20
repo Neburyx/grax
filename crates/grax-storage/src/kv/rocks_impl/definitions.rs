@@ -95,19 +95,35 @@ pub(super) fn listed_families(path: &Path) -> Result<Vec<String>, rocksdb::Error
     NativeDb::list_cf(&Options::default(), path)
 }
 
+/// The trigger the seams and test fixtures open a store with.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 =
+    crate::RecoveryConfig::DEFAULT_WAL_FLUSH_TRIGGER_BYTES;
+
 /// The options every open that replays the write-ahead log starts from. A clean close does not
 /// flush when the log is enabled, so acknowledged commits may require log replay after a clean
 /// close; under strict consistency a truncated or malformed log record the engine detects fails the open
 /// instead of being skipped, so replay never continues past a damaged record.
-pub(super) fn recovery_options() -> Options {
+///
+/// Atomic flush makes the flushes the engine starts itself, and the preliminary flush of a manual
+/// whole-range compaction, cover the families holding unflushed rows together. A flush requested
+/// for one family names that family. The log trigger is soft: past it the engine flushes the
+/// families holding the oldest log and, under atomic flush, the other eligible dirty families with
+/// them, so old log files can be retired. It does not bound replay.
+pub(super) fn recovery_options(wal_flush_trigger_bytes: u64) -> Options {
     let mut options = Options::default();
     options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);
+    options.set_atomic_flush(true);
+    options.set_max_total_wal_size(wal_flush_trigger_bytes);
     options
 }
 
 /// Creating open for a path that must not hold a store: the engine itself refuses an existing one.
-pub(super) fn create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
-    let mut options = recovery_options();
+pub(super) fn create_native(
+    path: &Path,
+    wal_flush_trigger_bytes: u64,
+) -> Result<NativeDb, rocksdb::Error> {
+    let mut options = recovery_options(wal_flush_trigger_bytes);
     options.create_if_missing(true);
     options.create_missing_column_families(true);
     options.set_error_if_exists(true);
@@ -123,8 +139,11 @@ pub(super) fn create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
 /// The native create acts on the path by name. Like [`open_native`] and the lifecycle's destroy,
 /// this assumes the path keeps naming the same directory for the duration of the call; a process
 /// that can swap the path in that window already controls its parent.
-pub(super) fn create_reserved(path: &Path) -> Result<NativeDb, StorageError> {
-    create_reserved_with(path, create_native)
+pub(super) fn create_reserved(
+    path: &Path,
+    wal_flush_trigger_bytes: u64,
+) -> Result<NativeDb, StorageError> {
+    create_reserved_with(path, |path| create_native(path, wal_flush_trigger_bytes))
 }
 
 fn create_reserved_with(
@@ -203,14 +222,17 @@ fn directory_identity(path: &Path) -> Option<(u64, u64)> {
 /// before the native open. The remaining window between that check and the binding's own directory
 /// creation is not closed: the path must keep naming the same directory for the duration of the
 /// open, the same stable-path precondition as create and destroy.
-pub(super) fn open_native(path: &Path) -> Result<NativeDb, StorageError> {
+pub(super) fn open_native(
+    path: &Path,
+    wal_flush_trigger_bytes: u64,
+) -> Result<NativeDb, StorageError> {
     if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(StorageError::Io(format!(
             "database directory does not exist: {}",
             path.display()
         )));
     }
-    let mut options = recovery_options();
+    let mut options = recovery_options(wal_flush_trigger_bytes);
     options.create_if_missing(false);
     options.create_missing_column_families(false);
     NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
@@ -232,7 +254,7 @@ pub(super) fn destroy_native(path: &Path) -> Result<(), rocksdb::Error> {
 /// Creating open that also accepts an existing store. Fabricates stores in tests.
 #[cfg(test)]
 pub(super) fn open_or_create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
-    let mut options = recovery_options();
+    let mut options = recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES);
     options.create_if_missing(true);
     options.create_missing_column_families(true);
     NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
@@ -549,7 +571,7 @@ mod tests {
     #[test]
     fn create_reserved_builds_a_complete_store_at_a_missing_leaf() {
         let dir = ScratchDir::new();
-        drop(create_reserved(&dir.store()).unwrap());
+        drop(create_reserved(&dir.store(), DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap());
         assert_eq!(
             listed(&dir.store()).into_iter().collect::<BTreeSet<_>>(),
             expected_with_default()
@@ -562,7 +584,9 @@ mod tests {
         std::fs::create_dir(dir.store()).unwrap();
         let before = tree_contents(dir.root());
 
-        let error = create_reserved(&dir.store()).err().unwrap();
+        let error = create_reserved(&dir.store(), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
+            .err()
+            .unwrap();
         assert_target_exists(
             &error,
             EngineIdentity::RocksDb,
@@ -588,7 +612,9 @@ mod tests {
             (&foreign, DatabaseTargetKind::Directory),
             (&file, DatabaseTargetKind::File),
         ] {
-            let error = create_reserved(path).err().unwrap();
+            let error = create_reserved(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
+                .err()
+                .unwrap();
             assert_target_exists(
                 &error,
                 EngineIdentity::RocksDb,
@@ -606,14 +632,15 @@ mod tests {
         std::fs::write(&blocker, b"a file, not a directory").unwrap();
 
         let store = dir.root().join("empty-reservation");
-        let failing = |_: &Path| create_native(&blocker.join("child"));
+        let failing =
+            |_: &Path| create_native(&blocker.join("child"), DEFAULT_WAL_FLUSH_TRIGGER_BYTES);
         assert!(create_reserved_with(&store, failing).is_err());
         assert!(!store.exists());
 
         let kept = dir.root().join("reservation-with-a-file");
         let failing = |path: &Path| {
             std::fs::write(path.join("foreign"), b"foreign bytes").unwrap();
-            create_native(&blocker.join("child"))
+            create_native(&blocker.join("child"), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
         };
         assert!(create_reserved_with(&kept, failing).is_err());
         assert_eq!(
@@ -636,7 +663,7 @@ mod tests {
         let replace_then_fail = |path: &Path| {
             std::fs::rename(path, &moved).unwrap();
             std::fs::create_dir(path).unwrap();
-            create_native(&blocker.join("child"))
+            create_native(&blocker.join("child"), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
         };
         assert!(create_reserved_with(&store, replace_then_fail).is_err());
         assert!(store.is_dir(), "the replacement was removed");
@@ -649,7 +676,7 @@ mod tests {
         let link_then_fail = |path: &Path| {
             std::fs::remove_dir(path).unwrap();
             std::os::unix::fs::symlink(&target, path).unwrap();
-            create_native(&blocker.join("child"))
+            create_native(&blocker.join("child"), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
         };
         assert!(create_reserved_with(&linked, link_then_fail).is_err());
         assert!(std::fs::symlink_metadata(&linked).unwrap().is_symlink());
@@ -660,14 +687,18 @@ mod tests {
     fn a_failed_create_in_a_missing_parent_creates_no_directory() {
         let dir = ScratchDir::new();
         let store = dir.root().join("missing-parent").join("store");
-        assert!(create_reserved(&store).is_err());
+        assert!(create_reserved(&store, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).is_err());
         assert!(!dir.root().join("missing-parent").exists());
     }
 
     #[test]
     fn strict_open_of_a_directory_that_is_gone_creates_nothing() {
         let dir = ScratchDir::new();
-        let text = text_of(open_native(&dir.store()).err().unwrap());
+        let text = text_of(
+            open_native(&dir.store(), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
+                .err()
+                .unwrap(),
+        );
         assert!(
             text.starts_with("database directory does not exist: "),
             "{text}"
@@ -676,7 +707,7 @@ mod tests {
 
         let file = dir.root().join("file");
         std::fs::write(&file, b"not a directory").unwrap();
-        assert!(open_native(&file).is_err());
+        assert!(open_native(&file, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"not a directory");
     }
 }

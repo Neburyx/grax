@@ -25,7 +25,7 @@ pub use backup::{BackupCost, BackupLimits, BackupReport};
 pub use catalog::{DictCache, DictKind, RefCatalog, StoreCatalog};
 pub use db::{
     Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,
-    SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
+    RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
 #[cfg(any(test, feature = "fault-injection"))]
@@ -185,6 +185,8 @@ pub enum StorageError {
     /// reservation, so a refused start creates no worker and no reservation.
     #[error("an index scheduler is already running for this database backend")]
     SchedulerAlreadyRunning,
+    /// A memory budget or a store option (the WAL flush trigger) that is refused before anything is
+    /// created or opened.
     #[error("invalid memory config: {reason}")]
     MemoryConfigInvalid { reason: String },
     #[error("write too large: {reason}")]

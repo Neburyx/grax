@@ -925,7 +925,7 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     // for tests, outside every commit boundary. Its body stays fully scanned; only its single
     // `txn.commit()` is permitted, and the helper must hold exactly that one, so every other commit
     // on any receiver, path, closure or alias is a finding.
-    let planting_helper = body(text("mod.rs"), "fn plant_malformed_node_key_for_test(")
+    let planting_helper = body(text("mod.rs"), "fn plant_row_for_test(")
         .map(compact)
         .unwrap_or_default();
     check! { findings, direct_commit(&planting_helper, "txn"),
@@ -961,13 +961,13 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         && packed_body("mod.rs", "fn native_txn(") == "{letmutwrite_options=WriteOptions::default();write_options.set_sync(true);self.inner.transaction_opt(&write_options,&OptimisticTransactionOptions::default())}",
     "native_txn is not the one constructor, synced, passing its write options to the engine" }
     check! { findings,
-    count("set_wal_recovery_mode(") == 1
-        && packed_body("definitions.rs", "fn recovery_options(") == "{letmutoptions=Options::default();options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options}",
-    "recovery_options is not exactly the strict recovery mode returned" }
+    count("set_wal_recovery_mode(") == 1 && count("set_atomic_flush(") == 1 && count("set_max_total_wal_size(") == 1
+        && packed_body("definitions.rs", "fn recovery_options(") == "{letmutoptions=Options::default();options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options.set_atomic_flush(true);options.set_max_total_wal_size(wal_flush_trigger_bytes);options}",
+    "recovery_options is not exactly the strict recovery mode, atomic flush and the given log trigger returned" }
     for opener in ["fn create_native(", "fn open_native("] {
         let opened = packed_body("definitions.rs", opener);
         check! { findings,
-        opened.contains("letmutoptions=recovery_options();") && opened.matches("options=").count() == 1
+        opened.contains("letmutoptions=recovery_options(wal_flush_trigger_bytes);") && opened.matches("options=").count() == 1
             && opened.contains("open_cf_descriptors(&options,") && !opened.contains("Options::default"),
         "`{opener}` does not open with recovery_options unchanged" }
     }
@@ -1036,7 +1036,7 @@ fn commit_path_guard_rejects_each_mutation() {
         ("mod.rs", "self.inner\n            .transaction_opt(&write_options,", "NativeDb::transaction_opt(&self.inner, &write_options,", "native `transaction_opt`"),
         ("definitions.rs", "DBRecoveryMode::AbsoluteConsistency", "DBRecoveryMode::PointInTime", "strict recovery mode"),
         ("definitions.rs", "    options\n}", "    options.set_manual_wal_flush(true);\n    options\n}", "set_manual_wal_flush"),
-        ("definitions.rs", "let mut options = recovery_options();\n    options.create_if_missing(false);", "let mut options = Options::default();\n    options.create_if_missing(false);", "fn open_native("),
+        ("definitions.rs", "let mut options = recovery_options(wal_flush_trigger_bytes);\n    options.create_if_missing(false);", "let mut options = Options::default();\n    options.create_if_missing(false);", "fn open_native("),
         ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors())\n        .map_err", "open_cf_descriptors(&Options::default(), path, column_family_descriptors())\n        .map_err", "fn open_native("),
         ("write.rs", ".delete_cf(&handle", ".delete_range_cf(&handle", "delete_range"),
         ("maintenance.rs", "self.inner\n            .property_int_value_cf(&handle, engine.as_c_str())", "self.inner\n            .delete_cf(&handle, engine.as_c_str())", "maintenance.rs: native `delete_cf`"),
@@ -1052,6 +1052,8 @@ fn commit_path_guard_rejects_each_mutation() {
         ("definitions.rs", "set_error_if_exists(true);\n    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())", "set_error_if_exists(true);\n    NativeDb::open(&options, path)", "native `open`"),
         ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors())\n        .map_err", "open_default(path)\n        .map_err", "native `open_default`"),
         ("definitions.rs", "    options\n}", "    return Options::default();\n}", "recovery_options is not exactly"),
+        ("definitions.rs", "options.set_atomic_flush(true);", "", "recovery_options is not exactly"),
+        ("definitions.rs", "options.set_max_total_wal_size(wal_flush_trigger_bytes);", "options.set_max_total_wal_size(0);", "recovery_options is not exactly"),
         ("mod.rs", "set_sync(true);", "set_sync(true);\n        write_options = WriteOptions::new();", "synced"),
         ("definitions.rs", "options.set_error_if_exists(true);", "options.set_error_if_exists(true);\n    options = Options::default();", "fn create_native("),
         ("write.rs", "current\n            .checked_add(1)", "current\n            .checked_sub(1)", "checked_add(1)"),
@@ -1088,8 +1090,8 @@ fn commit_path_guard_rejects_each_mutation() {
         ),
         (
             "mod.rs",
-            "txn.put_cf(&handle, [0xff_u8; 9]",
-            "owner.inner.put_cf(&handle, [0xff_u8; 9]",
+            "txn.put_cf(&handle, key, value)",
+            "owner.inner.put_cf(&handle, key, value)",
             "mod.rs: native `put_cf` outside the allowed forms",
         ),
         (

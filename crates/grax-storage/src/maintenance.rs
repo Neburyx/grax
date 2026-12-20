@@ -19,7 +19,9 @@ pub struct MaintenanceLimits {
     /// How long the run itself may take, counted from the moment admission completed (so not
     /// from the call). `None` is no limit. The limit is checked before the run's first step and
     /// before every later one: a step that has begun is never stopped, so a run can overrun by one
-    /// whole step, one family's flush or one family's compaction and its wait. After a stop the
+    /// whole step, one family's flush or one family's compaction and its wait. A compaction step first
+    /// flushes, atomically across every family holding unflushed rows, so it can write table files
+    /// for families whose own steps come later. After a stop the
     /// run still compares the table files and, in a report, reads its figures; that cost is not
     /// bounded by the limit. A limit too large to add to the clock is no limit.
     pub run_limit: Option<Duration>,

@@ -24,6 +24,10 @@ begin by calling the neutral shape rejection (`reject_foreign_shape`) with its o
 target that looks like another engine's database is refused with the typed diagnostic before the
 backend's own checks or its native open run.
 
+Create and open receive the store options (`StoreOptions`): the cache size and the log flush trigger
+in bytes. An engine with a write-ahead log that has a flush trigger applies it at every create and
+open; one without ignores it.
+
 A lifecycle's `validate_create` must refuse every existing target through `refuse_existing_target`,
 with its own `ENGINE`, so create never replaces, truncates or adopts one: a target shaped like another
 engine's database is refused with the typed migration diagnostic, and any other existing target with

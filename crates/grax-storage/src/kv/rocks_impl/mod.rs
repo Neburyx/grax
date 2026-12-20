@@ -80,7 +80,8 @@ pub(crate) struct RocksDatabaseOwner {
 /// reject malformed keys. The store must not be open elsewhere.
 #[cfg(test)]
 pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)]) {
-    let native = definitions::open_native(store).unwrap();
+    let native =
+        definitions::open_native(store, definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
     for (family, key, value) in rows {
         fixtures::raw_put(&native, *family, key, value);
     }
@@ -91,10 +92,41 @@ pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)
 /// and fails width decoding. A missing store is refused, never created.
 #[cfg(any(test, feature = "fault-injection"))]
 pub(crate) fn plant_malformed_node_key_for_test(store: &Path) -> Result<(), StorageError> {
-    let owner = RocksDatabaseOwner::from_native(definitions::open_native(store)?);
-    let handle = owner.family_handle(CfId::Nodes)?;
+    plant_row_for_test(store, CfId::Nodes, [0xff_u8; 9], [0xab_u8; 8])
+}
+
+/// Writes a three-byte value under the key of `(label, prop)` in the `IndexByDefinition` family of
+/// an existing, closed store. A valid value is eight bytes, so the next lookup of that definition
+/// fails to decode. A missing store is refused, never created.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(crate) fn plant_malformed_index_definition_for_test(
+    store: &Path,
+    label: u32,
+    prop: u32,
+) -> Result<(), StorageError> {
+    plant_row_for_test(
+        store,
+        CfId::IndexByDefinition,
+        crate::tables::k_index_def(label, prop),
+        [0xab_u8; 3],
+    )
+}
+
+/// The one commit the planting seams make: one row into `family` of a closed store.
+#[cfg(any(test, feature = "fault-injection"))]
+fn plant_row_for_test(
+    store: &Path,
+    family: CfId,
+    key: impl AsRef<[u8]>,
+    value: impl AsRef<[u8]>,
+) -> Result<(), StorageError> {
+    let owner = RocksDatabaseOwner::from_native(definitions::open_native(
+        store,
+        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+    )?);
+    let handle = owner.family_handle(family)?;
     let txn = owner.native_txn();
-    txn.put_cf(&handle, [0xff_u8; 9], [0xab_u8; 8])
+    txn.put_cf(&handle, key, value)
         .map_err(|error| StorageError::Io(error.to_string()))?;
     txn.commit()
         .map_err(|error| StorageError::Io(error.to_string()))
@@ -104,7 +136,8 @@ pub(crate) fn plant_malformed_node_key_for_test(store: &Path) -> Result<(), Stor
 /// later read of a damaged block is a real engine failure. The store must not be open elsewhere.
 #[cfg(test)]
 pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
-    let native = definitions::open_native(store).unwrap();
+    let native =
+        definitions::open_native(store, definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
     let handle = native.cf_handle(column_family_name(CfId::Nodes)).unwrap();
     native.flush_cf(&handle).unwrap();
     let files: Vec<_> = native
@@ -280,7 +313,7 @@ mod tests {
 
     use super::definitions::{
         create_native, default_family_is_empty, first_missing_family, listed_families,
-        open_or_create_native,
+        open_or_create_native, DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
     };
     use super::fixtures::{assert_layout_rejection, expect_err, owner_without, raw_rows, resolve};
     use super::scratch::{fabricate_store, tree_contents, ScratchDir};
@@ -544,7 +577,9 @@ mod tests {
     fn create_never_opens_a_store_that_appears_after_the_check() {
         let dir = ScratchDir::new();
         drop(open_or_create_native(&dir.store()).unwrap());
-        let error = create_native(&dir.store()).err().unwrap();
+        let error = create_native(&dir.store(), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         assert_eq!(sorted_listing(&dir.store()).len(), 25);
         assert!(RocksDatabaseOwner::open(&resolve(&dir.store()), 0).is_ok());

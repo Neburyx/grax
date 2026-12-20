@@ -24,7 +24,7 @@ use crate::kv::lifecycle::{
 };
 use crate::kv::owner::{
     DatabaseOwner, InitializationSession, SelectedDatabaseOwner, SelectedInitializationSession,
-    SelectedSnapshot,
+    SelectedSnapshot, StoreOptions,
 };
 use crate::kv::point::{PointRead, ValueGuard};
 use crate::kv::traversal::{
@@ -368,6 +368,62 @@ impl Default for MemoryConfig {
     }
 }
 
+fn store_options(memory: &MemoryConfig, recovery: &RecoveryConfig) -> StoreOptions {
+    StoreOptions {
+        cache_size: memory.store_cache,
+        wal_flush_trigger_bytes: recovery.wal_flush_trigger_bytes,
+    }
+}
+
+/// How the engine's write-ahead log is bounded, applied at every open and create of the store.
+///
+/// `wal_flush_trigger_bytes` is a soft trigger: once the logs of all families together pass it, the
+/// engine flushes the families that still hold the oldest log, and with them the other eligible
+/// dirty families, so old log files can be retired. It
+/// is not a cap on replay at open, and a single commit can exceed it. It is not tied to
+/// [`WriteLimits::max_write_bytes`] and the memory governor does not account for it. It is an open
+/// option and is not persisted: each open applies the value it is given. A value of zero is
+/// refused because the engine reads it as "derive the limit from the write-buffer settings", not as
+/// "no trigger".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryConfig {
+    /// The total log size that makes the engine start flushing, in bytes.
+    pub wal_flush_trigger_bytes: u64,
+}
+
+impl RecoveryConfig {
+    /// Provisional default, 512 MiB.
+    pub const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 = 512 << 20;
+    /// The smallest accepted trigger, 1 MiB.
+    pub const MIN_WAL_FLUSH_TRIGGER_BYTES: u64 = 1 << 20;
+    /// The largest accepted trigger, 1 TiB.
+    pub const MAX_WAL_FLUSH_TRIGGER_BYTES: u64 = 1 << 40;
+
+    /// Refuses a trigger outside the accepted range, before anything is created or opened.
+    fn validate(&self) -> Result<(), StorageError> {
+        let bytes = self.wal_flush_trigger_bytes;
+        if (Self::MIN_WAL_FLUSH_TRIGGER_BYTES..=Self::MAX_WAL_FLUSH_TRIGGER_BYTES).contains(&bytes)
+        {
+            return Ok(());
+        }
+        Err(StorageError::MemoryConfigInvalid {
+            reason: format!(
+                "wal_flush_trigger_bytes ({bytes}) is outside {}..={}",
+                Self::MIN_WAL_FLUSH_TRIGGER_BYTES,
+                Self::MAX_WAL_FLUSH_TRIGGER_BYTES
+            ),
+        })
+    }
+}
+
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        RecoveryConfig {
+            wal_flush_trigger_bytes: Self::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+        }
+    }
+}
+
 /// Every durable row of the index-definition and index-job families, as returned by
 /// [`Database::index_ddl_rows_for_test`]. Plain bytes and integers: the key and value encodings are
 /// the stored ones, with no engine type involved.
@@ -556,18 +612,39 @@ impl Database {
     }
 
     /// Create with explicit bounded-write caps, an explicit [`MemoryConfig`] (ADR-070), **and** a
-    /// post-commit effects consumer. The most general constructor; rejects an invalid
+    /// post-commit effects consumer. Uses the default [`RecoveryConfig`]; rejects an invalid
     /// `MemoryConfig` with [`StorageError::MemoryConfigInvalid`] before touching the filesystem.
+    /// [`Database::create_with_recovery_config`] is the most general constructor.
     pub fn create_with_config(
         path: impl AsRef<Path>,
         limits: WriteLimits,
         memory: MemoryConfig,
         effects_sink: Box<dyn EffectsSink>,
     ) -> Result<Self, StorageError> {
+        Self::create_with_recovery_config(
+            path,
+            limits,
+            memory,
+            RecoveryConfig::default(),
+            effects_sink,
+        )
+    }
+
+    /// [`Database::create_with_config`] with an explicit [`RecoveryConfig`], validated with the
+    /// memory budget before the filesystem is touched
+    /// ([`StorageError::MemoryConfigInvalid`]).
+    pub fn create_with_recovery_config(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        recovery: RecoveryConfig,
+        effects_sink: Box<dyn EffectsSink>,
+    ) -> Result<Self, StorageError> {
         Self::create_admitted(
             path.as_ref(),
             limits,
             memory,
+            recovery,
             effects_sink,
             SelectedDatabaseOwner::create,
             |_| Ok(()),
@@ -580,15 +657,20 @@ impl Database {
         path: &Path,
         limits: WriteLimits,
         memory: MemoryConfig,
+        recovery: RecoveryConfig,
         effects_sink: Box<dyn EffectsSink>,
-        build_owner: impl FnOnce(&DatabaseTarget, usize) -> Result<SelectedDatabaseOwner, StorageError>,
+        build_owner: impl FnOnce(
+            &DatabaseTarget,
+            StoreOptions,
+        ) -> Result<SelectedDatabaseOwner, StorageError>,
         after_initialization: impl FnOnce(&SelectedDatabaseOwner) -> Result<(), StorageError>,
     ) -> Result<Self, StorageError> {
         memory.validate(&limits)?;
+        recovery.validate()?;
         let target = resolve_for_create(path)?;
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_create(admission.target())?;
-        let owner = build_owner(admission.target(), memory.store_cache)?;
+        let owner = build_owner(admission.target(), store_options(&memory, &recovery))?;
         let uuid = DatabaseId(random_u128()?);
         initialize_fresh_database(&owner, uuid)?;
         after_initialization(&owner)?;
@@ -629,9 +711,10 @@ impl Database {
             path.as_ref(),
             WriteLimits::default(),
             MemoryConfig::default(),
+            RecoveryConfig::default(),
             effects_sink,
-            |target, cache| {
-                SelectedDatabaseOwner::create_with_fault_plan_for_test(target, cache, plan)
+            |target, options| {
+                SelectedDatabaseOwner::create_with_fault_plan_for_test(target, options, plan)
             },
             |owner| owner.create_step_for_test(CreateStep::AfterInitCommit),
         )
@@ -645,6 +728,20 @@ impl Database {
     #[doc(hidden)]
     pub fn plant_malformed_node_key_for_test(path: impl AsRef<Path>) -> Result<(), StorageError> {
         crate::kv::plant_malformed_node_key_for_test(path.as_ref())
+    }
+
+    /// **Test seam**: plant a three-byte value (a valid one is eight) as the index definition of
+    /// `(label, prop)` in the existing, closed store at `path`, so a later lookup of that definition
+    /// meets a typed decode failure. It never creates a store. Gated like
+    /// [`Database::plant_malformed_node_key_for_test`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn plant_malformed_index_definition_for_test(
+        path: impl AsRef<Path>,
+        label: LabelId,
+        prop: PropKeyId,
+    ) -> Result<(), StorageError> {
+        crate::kv::plant_malformed_index_definition_for_test(path.as_ref(), label.get(), prop.get())
     }
 
     /// **Test seam** (crash & disk-full gates): assert the base-storage cross-table invariants that
@@ -900,20 +997,42 @@ impl Database {
     }
 
     /// Open with explicit bounded-write caps, an explicit [`MemoryConfig`] (ADR-070), **and** a
-    /// post-commit effects consumer. The most general constructor; rejects an invalid
+    /// post-commit effects consumer. Uses the default [`RecoveryConfig`]; rejects an invalid
     /// `MemoryConfig` with [`StorageError::MemoryConfigInvalid`] before touching the filesystem.
+    /// [`Database::open_with_recovery_config`] is the most general constructor.
     pub fn open_with_config(
         path: impl AsRef<Path>,
         limits: WriteLimits,
         memory: MemoryConfig,
         effects_sink: Box<dyn EffectsSink>,
     ) -> Result<Self, StorageError> {
+        Self::open_with_recovery_config(
+            path,
+            limits,
+            memory,
+            RecoveryConfig::default(),
+            effects_sink,
+        )
+    }
+
+    /// [`Database::open_with_config`] with an explicit [`RecoveryConfig`], validated with the
+    /// memory budget before the filesystem is touched
+    /// ([`StorageError::MemoryConfigInvalid`]). The value applies to this open only.
+    pub fn open_with_recovery_config(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        recovery: RecoveryConfig,
+        effects_sink: Box<dyn EffectsSink>,
+    ) -> Result<Self, StorageError> {
         memory.validate(&limits)?;
+        recovery.validate()?;
         let path = path.as_ref().to_path_buf();
         let target = SelectedDatabaseLifecycle::resolve_target(&path)?;
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_open(admission.target())?;
-        let owner = SelectedDatabaseOwner::open(admission.target(), memory.store_cache)?;
+        let owner =
+            SelectedDatabaseOwner::open(admission.target(), store_options(&memory, &recovery))?;
         let target_kind = admission.target().kind();
         let uuid = {
             let snapshot = owner.begin_read()?;
@@ -4112,7 +4231,7 @@ fn batch_lookup_index_definition(
             let bytes: [u8; 8] = guard
                 .as_bytes()
                 .try_into()
-                .map_err(|_| StorageError::Corrupt("index definition value not 8 bytes".into()))?;
+                .map_err(|_| StorageError::Codec("index definition value not 8 bytes".into()))?;
             Ok::<_, StorageError>(split_gen(&bytes))
         })
         .transpose()?;

@@ -43,6 +43,14 @@ impl Database {
     /// [`MaintenanceLimits`], and returns only how the run ended; it reads none of the figures a
     /// [`MaintenanceReport`] carries. Refusals are [`StorageError::Busy`] with the same text as
     /// [`MaintenanceError`] gives.
+    ///
+    /// [`MaintenanceOutcome::AlreadyAtFixedPoint`] says that the run's first pass found the table
+    /// files as it left them. A run whose first pass changed them reports `WorkPerformed`, even if
+    /// a later pass of the same run found nothing more to do. It is not a proof that nothing was
+    /// left to compact. Reading a measurement, reading the commit sequence or opening and dropping
+    /// a read can each leave one more round of work, so after a run that did work, expect at most
+    /// one more that does, and `AlreadyAtFixedPoint` within three runs of the first; with nothing
+    /// in between it then holds on every run.
     pub fn maintain(&self) -> Result<MaintenanceOutcome, StorageError> {
         Ok(
             self.maintain_admitted(MaintenanceLimits::default(), |owner, _| {

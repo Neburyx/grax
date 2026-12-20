@@ -42,7 +42,11 @@ maintenance checks after each family; a flush error is returned directly. The en
 or abort a manual compaction without recording any error, and the binding does not expose a
 compaction call's status. `AlreadyAtFixedPoint` therefore means only that a flush and a manual
 compaction pass of every family completed with no recorded background error and no change in the
-live table-file list; it is not a proof that nothing was left to compact.
+live table-file list; it is not a proof that nothing was left to compact. `AlreadyAtFixedPoint` is reported only when the run's first pass found no change; a run whose
+first pass changed the list reports `WorkPerformed` even if a later pass found nothing more. A
+measurement read, a
+commit-sequence read or a snapshot opened and dropped can each leave one more round of work, so a
+backend must settle within three runs of the first that did work and then stay settled.
 
 A maintenance pass is, for each of the store's families in turn, one flush step and one
 compaction step. The compaction step is the whole-range compaction together with the retrieval of

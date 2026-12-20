@@ -114,9 +114,14 @@ pub(crate) trait DatabaseOwner: Sized {
     fn begin_write(&self) -> Result<SelectedWriteSession<'_>, StorageError>;
     /// Runs maintenance, checking `limit` before each step and before each further pass: a run
     /// whose limit has run out stops there, reports where, and never claims a fixed point.
-    /// Without a limit the run ends as a whole or fails.
+    /// Without a limit the run ends as a whole or fails. A completed run reports
+    /// `AlreadyAtFixedPoint` on the terms of [`DatabaseOwner::maintain`]; a stopped run never does.
     fn maintain_until(&self, limit: Option<Instant>) -> Result<RunEnd, StorageError>;
-    /// Runs maintenance with no limit and returns how it ended.
+    /// Runs maintenance with no limit and returns how it ended. `AlreadyAtFixedPoint` means the run's
+    /// first pass left the table files as it found them; a run whose first pass changed them
+    /// reports `WorkPerformed` even if a later pass found nothing more (at most eight passes). It
+    /// is weaker than a proof that nothing was left to do, and a read of a measurement or of the commit sequence,
+    /// or a snapshot opened and dropped, can leave one more round of work for the next run.
     fn maintain(&self) -> Result<MaintenanceOutcome, StorageError> {
         match self.maintain_until(None)? {
             RunEnd::Completed(outcome) => Ok(outcome),

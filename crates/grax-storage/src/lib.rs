@@ -46,7 +46,7 @@ pub use kv::lifecycle::{
 };
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
-pub use kv::lifecycle::{BackupProbe, BackupStep, SpaceCheck};
+pub use kv::lifecycle::{BackupProbe, BackupStep, SpaceCheck, StepHook};
 pub use lock::PathLock;
 pub use prop_index::{
     CatalogRow, Generation, IndexDefinitionRow, IndexId, IndexJobId, IndexJobProjection,

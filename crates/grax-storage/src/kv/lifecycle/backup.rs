@@ -41,6 +41,37 @@ pub enum BackupStep {
     Flush,
     /// The staging directory is about to be renamed to the destination.
     Publish,
+    /// The lane is released after the checkpoint. Observed only.
+    LaneReleased,
+    /// The child holds its lock and still holds `CURRENT`. Observed only.
+    ChildLocked,
+    /// `CURRENT` is set aside and nothing is named `CURRENT` yet. Observed only.
+    AfterHide,
+    /// The payload is in the staging directory and the child is gone. Observed only.
+    MovedUp,
+    /// The destination is renamed into place, before its parent is flushed. Observed only.
+    AfterRename,
+}
+
+/// A closure a test sets to run at each boundary and observed point of a backup, in the backup's
+/// own thread. A boundary that is only observed is neither recorded nor a time check, so it
+/// cannot be the `expire_at` step.
+pub struct StepHook(Box<dyn FnMut(BackupStep) + Send>);
+
+impl StepHook {
+    #[cfg_attr(
+        not(any(test, feature = "fault-injection")),
+        allow(dead_code, reason = "only tests set a hook")
+    )]
+    pub fn new(hook: impl FnMut(BackupStep) + Send + 'static) -> Self {
+        Self(Box::new(hook))
+    }
+}
+
+impl std::fmt::Debug for StepHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepHook")
+    }
 }
 
 /// One free-space comparison the preflight made.
@@ -78,7 +109,9 @@ pub struct BackupProbe {
     pub memtable_bytes: Option<Option<u64>>,
     /// Whether the source and the destination's parent are one device.
     pub same_device: Option<bool>,
-    /// The boundary at which the total time limit is treated as spent.
+    /// The boundary at which the total time limit is treated as spent. A step that is only
+    /// observed (`LaneReleased`, `ChildLocked`, `AfterHide`, `MovedUp`, `AfterRename`) is never
+    /// a time check, so naming one here has no effect.
     pub expire_at: Option<BackupStep>,
     /// Treat the limit as spent at every check after the destination is published.
     pub expire_after_publish: bool,
@@ -88,6 +121,8 @@ pub struct BackupProbe {
     pub engine_calls: u64,
     /// Every free-space comparison made, all of them recorded before the first refusal.
     pub space_checks: Vec<SpaceCheck>,
+    /// Run at every boundary and observed point.
+    pub at_step: Option<StepHook>,
     /// Set once the time limit is treated as spent for good.
     #[doc(hidden)]
     pub expired: bool,
@@ -137,9 +172,32 @@ impl<'a> Bounds<'a> {
         self.lane
     }
 
+    /// Tells the test hook, if any, that `step` was passed.
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+        allow(dead_code, reason = "only the anchored backup passes these points")
+    )]
+    pub(crate) fn observe(&mut self, step: BackupStep) {
+        if let Some(hook) = self.probe.at_step.as_mut() {
+            (hook.0)(step);
+        }
+    }
+
     /// Records `step`, and refuses to go on when the total limit is spent.
     pub(crate) fn reach(&mut self, step: BackupStep) -> Result<(), StorageError> {
+        self.enter(step);
+        self.judge(step)
+    }
+
+    /// Records `step` and tells the hook, without judging the limit, for a caller that must look
+    /// at something the hook may have changed before it is judged.
+    pub(crate) fn enter(&mut self, step: BackupStep) {
         self.probe.reached.push(step);
+        self.observe(step);
+    }
+
+    /// Refuses when the total limit is spent or `step` is the one a test made expire.
+    pub(crate) fn judge(&self, step: BackupStep) -> Result<(), StorageError> {
         if self.probe.expire_at == Some(step) || self.probe.expired || Instant::now() >= self.total
         {
             Err(StorageError::DeadlineExceeded)
@@ -410,8 +468,11 @@ mod anchored {
             }
         }
         allocated.map_err(dispose)?;
+        // The hook may have changed the staging directory, so ownership is validated after it
+        // and the limit is judged last, immediately before the engine call.
+        bounds.enter(BackupStep::BeforeEngine);
         check(owned)?;
-        bounds.reach(BackupStep::BeforeEngine).map_err(dispose)?;
+        bounds.judge(BackupStep::BeforeEngine).map_err(dispose)?;
         bounds.probe.engine_calls += 1;
         let engine = owner.checkpoint(&owned.path.join(CHILD));
         // Looked at whatever the engine returned: a staging path renamed away must not be taken
@@ -428,14 +489,17 @@ mod anchored {
         }
         let child = state.child.insert(lock_child(owned).map_err(retain)?);
         child.verify(owned).map_err(retain)?;
+        bounds.observe(BackupStep::ChildLocked);
         bounds.reach(BackupStep::EngineReturned).map_err(dispose)?;
         // The checkpoint is complete and held by this call, so writers may proceed.
         drop(lane.take());
+        bounds.observe(BackupStep::LaneReleased);
         bounds.reach(BackupStep::MoveUp).map_err(dispose)?;
-        move_up(owned, child)?;
+        move_up(owned, child, bounds)?;
         if let Some(child) = state.child.take() {
             empty_and_remove_child(owned, child, false).map_err(retain)?;
         }
+        bounds.observe(BackupStep::MovedUp);
         bounds.reach(BackupStep::Flush).map_err(dispose)?;
         attempt
             .finish_payload_with(&mut |_| Ok(()))
@@ -443,8 +507,11 @@ mod anchored {
         bounds.reach(BackupStep::Publish).map_err(dispose)?;
         attempt
             .publish_with(target.path(), target.lock_identity(), &mut |step, _| {
-                if step == PublicationStep::ParentFlush && bounds.probe.expire_after_publish {
-                    bounds.probe.expired = true;
+                if step == PublicationStep::ParentFlush {
+                    bounds.observe(BackupStep::AfterRename);
+                    if bounds.probe.expire_after_publish {
+                        bounds.probe.expired = true;
+                    }
                 }
                 Ok(())
             })
@@ -641,7 +708,11 @@ mod anchored {
     /// A failure of ownership (the lock is missing or is not the held one, the child or its lock
     /// was replaced) keeps the staging directory; a refused entry, or a failed move, under the
     /// verified lock is disposed of, which verifies ownership again first.
-    fn move_up(owned: &OwnedDirectoryTarget, child: &LockedChild) -> Result<(), Failure> {
+    fn move_up(
+        owned: &OwnedDirectoryTarget,
+        child: &LockedChild,
+        bounds: &mut Bounds<'_>,
+    ) -> Result<(), Failure> {
         let refuse = |name: &str, reason: &str| {
             dispose(StorageError::Io(format!(
                 "checkpoint entry {name:?} {reason}"
@@ -694,6 +765,7 @@ mod anchored {
         child.verify(owned).map_err(retain)?;
         let from = &child.directory;
         move_entry(from, "CURRENT", from, HIDDEN).map_err(dispose)?;
+        bounds.observe(BackupStep::AfterHide);
         for name in payload.iter().filter(|name| *name != "CURRENT") {
             move_entry(from, name, &owned.pin.0, name).map_err(dispose)?;
         }

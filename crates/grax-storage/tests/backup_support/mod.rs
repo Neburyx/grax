@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use grax_core::{PropKeyId, RelTypeId, Value};
+use grax_storage::tables::M_UUID;
 use grax_storage::Database;
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -101,6 +102,8 @@ fn await_quiet(store: &Path) {
 }
 
 /// The rows of a store by family, as the store reports them.
+/// The rows of a store, owned.
+pub type OwnedRows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
 pub type Rows = [(&'static str, Vec<(Vec<u8>, Vec<u8>)>)];
 
 /// The value of one `meta` row.
@@ -132,4 +135,39 @@ pub fn log_and_manifest_bytes(store: &Path) -> u64 {
 /// What a backup must find free beyond an estimate of `estimate` bytes.
 pub fn margin(estimate: u64) -> u64 {
     (estimate / 32).max(1 << 20)
+}
+
+/// One transaction of `rows` new nodes whose property text starts with `tag`; the commit's
+/// sequence number.
+pub fn commit_batch(database: &Database, tag: &str, rows: usize) -> u64 {
+    let write = database.begin_write().unwrap();
+    for row in 0..rows {
+        let text = Value::Str(format!("{tag}-{row}"));
+        write
+            .create_node(vec![], BTreeMap::from([(PropKeyId(1), text)]))
+            .unwrap();
+    }
+    write.commit().unwrap()
+}
+
+/// The rows a store holds without the row that names the store itself, so two stores built by
+/// the same commits compare equal.
+pub fn rows_without_identity(database: &Database) -> OwnedRows {
+    let mut rows = database.store_rows_for_test().unwrap();
+    for (name, family) in &mut rows {
+        if *name == "meta" {
+            family.retain(|(key, _)| key.as_slice() != M_UUID.as_bytes());
+        }
+    }
+    rows
+}
+
+/// The oracle: a new quiet store at `path` given the same `commits` (a tag and a row count
+/// each), and the rows it holds.
+pub fn replay_rows(path: &Path, commits: &[(&str, usize)]) -> OwnedRows {
+    let oracle = quiet_source(path);
+    for (tag, rows) in commits {
+        commit_batch(&oracle, tag, *rows);
+    }
+    rows_without_identity(&oracle)
 }

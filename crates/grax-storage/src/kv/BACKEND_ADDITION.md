@@ -225,6 +225,7 @@ either form replaces the earlier.
 | `maintenance_pause` | `arm_maintenance_pause` | (none) | `MaintenancePause::release` (also on drop), `MaintenancePause::wait_until_paused` |
 | `figure_answers` | `arm_figure_answer`, `arm_headroom_answer` | (none) | (none) |
 | `run_expiry` | `arm_run_expiry_after_admission` | (none) | `maintenance_status_retrievals` (compaction steps that reached their status) |
+| `table_listing_failure` | `arm_table_listing_failure` | (none) | (none) |
 | `maintenance_step_failure` | `arm_maintenance_step_failure` | (none) | `Database::live_table_files_for_test` (the file listing a test compares) and `Database::settle_background_work_for_test` (waits for outstanding flush and compaction jobs on a quiet fixture) |
 
 The decorator is gated by `grax-storage`'s own non-default `fault-injection` Cargo feature. Every

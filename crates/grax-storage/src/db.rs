@@ -16,9 +16,11 @@ use crate::kv::identity::{
     refuse_unresolved_target, CompatibilityMismatch, DetectedIdentity, IntendedIdentity,
     LayoutFinding, RecordedEngine,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::lifecycle::MaintenanceOutcome;
 use crate::kv::lifecycle::{
     database_physical_bytes, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
-    MaintenanceOutcome, MeasurementAvailability, SelectedDatabaseLifecycle,
+    MeasurementAvailability, SelectedDatabaseLifecycle,
 };
 use crate::kv::owner::{
     DatabaseOwner, InitializationSession, SelectedDatabaseOwner, SelectedInitializationSession,
@@ -33,6 +35,7 @@ use crate::kv::write::{SelectedWriteSession, WriteSession};
 mod maintenance;
 
 use crate::lock::{DatabaseAdmission, PathLock};
+#[cfg(any(test, feature = "fault-injection"))]
 use crate::maintenance::MaintenanceLimits;
 use crate::order_key;
 use crate::prop_index::{
@@ -752,6 +755,7 @@ impl Database {
     /// **Test seam** (space gate): reclaim dead space so the on-disk files reflect live data
     /// (space amplification is measured **after compaction**, perf-contract §2). Runs `compact` to a
     /// fixed point (the selected backend may need several passes).
+    #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn compact_for_test(&mut self) -> Result<bool, StorageError> {
         Ok(matches!(
@@ -760,6 +764,7 @@ impl Database {
         ))
     }
 
+    #[cfg(any(test, feature = "fault-injection"))]
     fn run_exclusive_maintenance_operation<T>(
         &mut self,
         operation: impl FnOnce(&SelectedDatabaseOwner) -> Result<T, StorageError>,

@@ -42,7 +42,8 @@ impl Database {
     /// Flushes and compacts every family on the live database, with the default
     /// [`MaintenanceLimits`], and returns only how the run ended; it reads none of the figures a
     /// [`MaintenanceReport`] carries. Refusals are [`StorageError::Busy`] with the same text as
-    /// [`MaintenanceError`] gives.
+    /// [`MaintenanceError`] gives; a governor that cannot take the waiter charge refuses with its
+    /// typed resource error instead, as `maintain_with` does.
     ///
     /// [`MaintenanceOutcome::AlreadyAtFixedPoint`] says that the run's first pass found the table
     /// files as it left them. A run whose first pass changed them reports `WorkPerformed`, even if
@@ -64,12 +65,16 @@ impl Database {
     /// Handles and clones may exist. The call claims the maintenance slot, then waits for the
     /// write lane, behind any queued writer, until `limits.drain_timeout` after the call began
     /// (a zero timeout takes the lane only if it is free at once). Reads stay admitted during
-    /// that wait. Once the lane is held, new reads are refused until the call returns, and the
+    /// that wait. Once the lane is held, new reads are refused until the run is over, and the
     /// call waits, against the same deadline and not a fresh one, for the reads already open to
     /// end; a zero timeout refuses an open read at once. A read that ends after the deadline does
-    /// not count as drained, even if it ended before the lane was held. Read admission is restored
-    /// before the lane is released, on every route out, including a panic. A refusal names the ages
-    /// it saw. A bound too large to represent as a deadline means neither wait has a limit.
+    /// not count as drained, even if it ended before the lane was held. On every route out,
+    /// including a panic, reads are admitted again first, then the lane is released, and the
+    /// maintenance claim ends last: a reader or writer woken by the release finds no refusal, and
+    /// a second run cannot claim before the lane is free. A refusal by the bounds above is
+    /// [`MaintenanceError::Busy`] and names the ages it saw; a governor that cannot take the waiter
+    /// charge is refused with its typed resource error instead. A bound too large to represent as a
+    /// deadline means neither wait has a limit.
     ///
     /// A run that ends returns a [`MaintenanceReport`]. Its figures are read before the lane is
     /// handed back, and both of its times are counted from the instant the call began, which is also

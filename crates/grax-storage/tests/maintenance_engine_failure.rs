@@ -143,9 +143,26 @@ fn a_compaction_the_engine_cannot_complete_is_typed_and_leaves_the_store_whole()
     );
     let mut blockers = plant_blockers(&store.path);
     let figure_reads = db.maintenance_figure_reads_for_test();
+    // Nothing is pending to flush and no compaction before the failing one can write a file, so
+    // the same call must leave the same table files. An earlier family's compaction may move a
+    // file to a deeper level without rewriting it, so the levels are not compared; the failing
+    // family's own files, with their levels and keys, must be exactly as they were. The error
+    // carries no family, so this proves the targeted overlapping node family's files are
+    // unchanged, not that the engine named it.
+    let files = names(db);
+    let nodes_files = |db: &grax_storage::Database| {
+        db.live_table_files_for_test()
+            .unwrap()
+            .into_iter()
+            .filter(|file| file.family == "nodes")
+            .collect::<Vec<_>>()
+    };
+    let nodes_before = nodes_files(db);
 
     let error = storage_error(db.maintain_with(zero()));
 
+    assert_eq!(names(db), files);
+    assert_eq!(nodes_files(db), nodes_before);
     assert_eq!(db.maintenance_figure_reads_for_test(), figure_reads);
     assert!(
         matches!(&error, StorageError::BackgroundFailure("compaction")),
@@ -196,7 +213,7 @@ fn a_failed_checked_removal_keeps_the_remaining_directories_recorded_for_the_dro
     );
     let mut guard = plant_blockers(&store.path);
     // A file inside the fifth directory makes its removal fail.
-    let stuck = guard.paths()[4].clone();
+    let stuck = guard.paths().get(4).cloned().unwrap();
     std::fs::write(stuck.join("held"), b"x").unwrap();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guard.remove()));
@@ -206,7 +223,7 @@ fn a_failed_checked_removal_keeps_the_remaining_directories_recorded_for_the_dro
     let (on_disk, recorded, last) = (
         planted(&store.path),
         guard.paths().len(),
-        guard.paths()[4].clone(),
+        guard.paths().get(4).cloned(),
     );
     std::fs::remove_file(stuck.join("held")).unwrap();
     assert!(result.is_err());
@@ -214,7 +231,7 @@ fn a_failed_checked_removal_keeps_the_remaining_directories_recorded_for_the_dro
     // are still on disk and still recorded.
     assert_eq!(on_disk, 5);
     assert_eq!(recorded, 5);
-    assert_eq!(last, stuck);
+    assert_eq!(last, Some(stuck));
     drop(guard);
     assert_eq!(planted(&store.path), 0);
     store.owned.close().unwrap();

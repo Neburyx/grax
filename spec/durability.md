@@ -189,30 +189,50 @@ the `WriteGate`, quiesce the scheduler/effect consumer, and **drain the transact
 `maintenance_drain_timeout`**. On timeout, reverse the steps (incl. the gate-held cache reset),
 restore admission, and return **`Busy { reason, oldest_snapshot_age?, current_write_age? }`** — never
 hang, never forcibly invalidate a retained Rust handle. This protocol is the design; it is only partly
-implemented. **Manual compaction implements this much today.** It claims the single maintenance
-slot, waits in the gate's FIFO for the write lane until a bound counted from its entry (default
-30 s; a zero bound takes only a free lane with nobody queued), then refuses new reads with `Busy`,
+implemented. **Manual compaction implements this much today.** `Database::maintain_with` claims the single
+maintenance slot, waits in the gate's FIFO for the write lane until a bound counted from its entry
+(default 30 s; a zero bound takes only a free lane with nobody queued), then refuses new reads,
 waits against the same deadline, never a fresh one, for the reads already open to end, and runs
 while the lane is held. Reads stay admitted during the lane wait, and one admitted then is drained
-like any other. It is refused `Busy`, naming the ages it saw, when another run holds the slot, the
-lane is not acquired within the bound, the queue is full, or a read is still open when the bound
-ends (a zero bound refuses an open read at once; a read that ended only after the bound counts as
-still open, and the refusal then names no read age). Read admission is restored before the lane is
-released. Writers that arrive meanwhile queue in the same FIFO with their own deadlines
-(`DeadlineExceeded` or `Cancelled` when controlled; uncontrolled writers wait; a full `Foreground`
-queue is still `Busy`, and a run that would queue behind a full queue is refused rather than
-waiting). A run that ends returns a report: how it ended, how long it waited before it began and its
-whole duration, an estimate of the bytes a compaction could still reclaim (the table-file bytes of
-every family summed, minus the engine's estimate of live data summed the same way, clamped at zero
-once at the end), the engine's estimate of bytes awaiting compaction (the run does not wait for
-them) and the bytes free to an unprivileged writer on the store's file system. Both times are
-counted from the instant the call began, which is also where the deadline starts: `waited` ends
-when the run begins, `duration` when the figures are read, before the lane is handed back. A run
-can be given a run limit (`MaintenanceLimits::run_limit`, counted from the end of admission, none by default). The limit is checked before the first step, before every later step and so before every further pass, never inside a step: a step that has begun finishes, so a run can overrun by one family's flush or one family's compaction and its wait, and the table-file comparison and the figures after a stop are not bounded by it (the report says `BeforeEachStep`). A run that stops reports `Stopped` with the pass (numbered from 1; a stop between passes names the next pass, with the first family and `Flush`), the family and the kind of step it did not start, and whether the table files changed since it began (`FilesChangedUnknown` when the engine's file list could not be read after the stop, in which case the stop is still reported; the comparison and the figures after a stop run to the end, so `duration` can pass the limit by more than one step); it never claims a fixed point, and a flush or compaction that fails still returns its error and no report. The fixed point is a statement about the table-file list: a run reports `AlreadyAtFixedPoint` when its first pass, over every family, left that list as it found it; a run whose first pass changed the list reports `WorkPerformed` even if a later pass of the same run found nothing more (at most eight passes); it is not a proof that nothing was left to compact. Reading a measurement, reading the commit sequence, or opening and dropping a read can each leave one more round of work, so after a run that did work at most one further run does, a fixed point is reported within three runs of the first, and then on every run until the store changes. A figure the engine or platform has
-no value for is `Unavailable` as a whole; one whose reading failed is an error inside the report,
-which still carries the rest. A failed flush or compaction returns an error and no report. Each
-figure is read before the lane is handed back. `maintain` returns the outcome alone. Scheduler pause, cache builds
-and reset and effect-consumer quiescence remain the design.
+like any other. It is refused with `MaintenanceError::Busy` (`StorageError::Busy` through
+`maintain`), naming the ages it saw, when another run holds the slot, the lane is not acquired
+within the bound, the queue is full, or a read is still open when the bound ends (a zero bound
+refuses an open read at once; a read that ended only after the bound counts as still open, and the
+refusal then names no read age). A run is refused with a typed resource error instead, not `Busy`,
+when the governor cannot take the waiter charge that a `Foreground` waiter carries. On every route
+out, including a panic, reads are admitted again first, then the lane is released, and the
+maintenance claim ends last, so a writer woken by the release never meets a lingering read refusal
+and a second run cannot claim before the lane is free. Writers that arrive meanwhile queue in the
+same FIFO with their own deadlines (`DeadlineExceeded` or `Cancelled` when controlled; uncontrolled
+writers wait; a full `Foreground` queue is still `Busy`, and a run that would queue behind a full
+queue is refused rather than waiting). A run that ends returns a report: how it ended, how long it
+waited before it began and its whole duration, an estimate of the bytes a compaction could still
+reclaim (the table-file bytes of every family summed, minus the engine's estimate of live data
+summed the same way, clamped at zero once at the end), the engine's estimate of bytes awaiting
+compaction (the run does not wait for them) and the bytes free to an unprivileged writer on the
+store's file system. Both times are counted from the instant the call began, which is also where the
+deadline starts: `waited` ends when the run begins, `duration` when the figures are read, before the
+lane is handed back. A run can be given a run limit (`MaintenanceLimits::run_limit`, counted from
+the end of admission, none by default). The limit is checked before the first step, before every
+later step and so before every further pass, never inside a step: a step that has begun finishes, so
+a run can overrun by one family's flush or one family's compaction and its wait, and the table-file
+comparison and the figures after a stop are not bounded by it (the report says `BeforeEachStep`). A
+run that stops reports `Stopped` with the pass (numbered from 1; a stop between passes names the
+next pass, with the first family and `Flush`), the family and the kind of step it did not start, and
+whether the table files changed since it began (`FilesChangedUnknown` when the engine's file list
+could not be read, either before the run's first step or after the stop, in which case the stop is still reported; the comparison and the
+figures after a stop run to the end, so `duration` can pass the limit by more than one step); it
+never claims a fixed point. The fixed point is a statement about the table-file list: a run reports
+`AlreadyAtFixedPoint` when its first pass, over every family, left that list as it found it; a run
+whose first pass changed the list reports `WorkPerformed` even if a later pass of the same run found
+nothing more (at most eight passes); it is not a proof that nothing was left to compact. Reading a
+measurement, reading the commit sequence, or opening and dropping a read can each leave one more
+round of work, so after a run that did work at most one further run does, a fixed point is reported
+within three runs of the first, and then on every run until the store changes. A figure the engine
+or platform has no value for is `Unavailable` as a whole; one whose reading failed is an error
+inside the report, which still carries the rest. A failed flush or compaction returns an error and
+no report. Each figure is read before the lane is handed back. `maintain` returns the outcome alone.
+Scheduler pause, cache builds and reset and effect-consumer quiescence remain the design.
 
 - **Copy — supported for a closed database.** `copy_database` takes the source's engine lock for the
   whole call (another process holding it is `DatabaseBusy`), copies only the engine's own files into a

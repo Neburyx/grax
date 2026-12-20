@@ -77,16 +77,15 @@ pub struct StoppedAt {
     pub stage: MaintenanceStage,
 }
 
-/// The table files could not be listed after a stop, so whether the run changed them is not known.
+/// A table-file listing the comparison needs failed, either the one taken before the run's first
+/// step or the one taken after the stop, so whether the run changed the files is not known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilesChangedUnknown;
 
-/// Where a run can be stopped before it finishes.
+/// Where a run can be stopped before it finishes. A run is only ever stopped between steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CancellationBoundary {
-    /// Nowhere: once the run has begun it is not stopped part-way; it ends as a whole or fails.
-    WholeRun,
     /// Before the run's first step and before every later one, never inside a step.
     BeforeEachStep,
 }

@@ -70,7 +70,10 @@ pub(crate) enum GateError {
 }
 
 /// Which admission class a writer belongs to. Foreground writers are bounded by `max_write_waiters`;
-/// maintenance uses the single reserved slot (bypasses that cap, never FIFO order).
+/// maintenance uses the single reserved slot (bypasses that cap, never FIFO order). The reserved
+/// slot is for internal maintenance transactions (index build and drop segments); a manual
+/// maintenance run (`Database::maintain` and `maintain_with`) takes the lane as `Foreground`, so it
+/// queues behind writers and counts against the waiter cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriterClass {
     Foreground,

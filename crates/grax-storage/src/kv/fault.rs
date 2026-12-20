@@ -4,14 +4,14 @@
 //! after the initialization commit is durable), at its commit boundary, and at four points of a
 //! maintenance run (once its write lane is held, once reads are closed, inside the run, and just
 //! after its write lane is released), where a maintenance report reads its figures, and at the result of each flush and compaction step.
-//! Inactive by default. Twelve capabilities exist: a one-shot failure or process abort at a step of
+//! Inactive by default. Thirteen capabilities exist: a one-shot failure or process abort at a step of
 //! the create (an abort publishes a marker file beside the target first, and is for a child process
 //! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
 //! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both
 //! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot
 //! durability-stage panic, a one-shot hold of a maintenance run at one of four points, and persistent answers for the
-//! figures of a maintenance report (a value, no value, or a failed reading), and a one-shot failure of the Nth maintenance step of a kind, and a one-shot run out of a run's limit right after the Nth step of a kind passed its check. Each capability landed alongside its own first real caller -- no unused
+//! figures of a maintenance report (a value, no value, or a failed reading), and a one-shot failure of the Nth maintenance step of a kind, and a one-shot run out of a run's limit right after the Nth step of a kind passed its check, and a one-shot failure of the Nth listing of the live table files. Each capability landed alongside its own first real caller -- no unused
 //! capability was ever added ahead of its consumer.
 
 use std::sync::Arc;
@@ -207,6 +207,7 @@ struct FaultState {
     headroom_answer: Mutex<Option<FigureAnswer>>,
     step_failure: Mutex<Option<StepFailure>>,
     run_expiry: Mutex<Option<(MaintenanceStep, u64)>>,
+    table_listing_failure: Mutex<Option<u64>>,
     status_retrievals: std::sync::atomic::AtomicU64,
 }
 
@@ -604,6 +605,27 @@ impl FaultPlan {
         let mut armed = self.state.run_expiry.lock().unwrap();
         match armed.as_mut().filter(|(armed_step, _)| *armed_step == step) {
             Some((_, skip)) if *skip > 0 => {
+                *skip -= 1;
+                false
+            }
+            Some(_) => armed.take().is_some(),
+            None => false,
+        }
+    }
+
+    /// Arm one failure of the listing of the store's live table files: the `skip + 1`th listing a
+    /// maintenance run makes, counted from now across every run sharing this plan, fails with an
+    /// I/O error. One-shot; a later call replaces one not yet fired.
+    pub fn arm_table_listing_failure(&self, skip: u64) {
+        *self.state.table_listing_failure.lock().unwrap() = Some(skip);
+    }
+
+    /// Consumed by the selected implementation once per listing: counts it against the armed
+    /// failure and returns whether this listing fails. `pub(crate)`.
+    pub(crate) fn take_table_listing_failure(&self) -> bool {
+        let mut armed = self.state.table_listing_failure.lock().unwrap();
+        match armed.as_mut() {
+            Some(skip) if *skip > 0 => {
                 *skip -= 1;
                 false
             }

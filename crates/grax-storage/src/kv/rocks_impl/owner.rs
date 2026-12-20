@@ -130,12 +130,21 @@ impl DatabaseOwner for RocksDatabaseOwner {
         }
         #[cfg(any(test, feature = "fault-injection"))]
         self.pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::InRun);
-        let baseline = self.table_files()?;
         let mut control = RunControl::new(limit);
+        // A run whose limit has already run out stops before its first step even when the files
+        // cannot be listed: the stop is kept, and whether the files changed is then unknown. A run
+        // with time left that cannot list them fails, before any step.
+        let baseline = match self.table_files() {
+            Ok(files) => Some(files),
+            Err(_) if control.is_expired() => None,
+            Err(error) => return Err(error),
+        };
         let outcome = maintain_to_fixed_point(|| self.maintenance_pass(&mut control))?;
         Ok(match control.stop.take() {
             None => RunEnd::Completed(outcome),
-            Some(stop) => RunEnd::Stopped(stopped_at(stop, &baseline, self.table_files())),
+            Some(stop) => {
+                RunEnd::Stopped(stopped_at(stop, baseline.as_deref(), self.table_files()))
+            }
         })
     }
 
@@ -236,9 +245,14 @@ impl RunControl {
         self.limit = Some(Instant::now());
     }
 
+    /// Whether the limit has run out.
+    fn is_expired(&self) -> bool {
+        self.limit.is_some_and(|limit| Instant::now() >= limit)
+    }
+
     /// Whether the step may start. A step that may not is recorded as where the run stopped.
     fn admit(&mut self, family: CfId, stage: RunStage) -> bool {
-        let expired = self.limit.is_some_and(|limit| Instant::now() >= limit);
+        let expired = self.is_expired();
         if expired {
             self.stop = Some((self.pass, family, stage));
         }
@@ -260,20 +274,22 @@ fn start_pass<T>(
     inventory().map(Some)
 }
 
-/// The stop, with whether the table files changed since the run began. When the files cannot be
-/// listed the stop is kept and the change is reported as unknown.
+/// The stop, with whether the table files changed since the run began. When the files could not be
+/// listed at the start or cannot be listed now, the stop is kept and the change is reported as
+/// unknown.
 fn stopped_at(
     (pass, family, stage): Stop,
-    baseline: &[(String, String, i32)],
+    baseline: Option<&[(String, String, i32)]>,
     now: Result<Vec<(String, String, i32)>, StorageError>,
 ) -> RunStop {
     RunStop {
         pass,
         family,
         stage,
-        files_changed: now
-            .map(|files| files != baseline)
-            .map_err(|_| FilesChangedUnknown),
+        files_changed: match (baseline, now) {
+            (Some(baseline), Ok(files)) => Ok(files != baseline),
+            _ => Err(FilesChangedUnknown),
+        },
     }
 }
 
@@ -345,6 +361,16 @@ impl RocksDatabaseOwner {
 
     /// Every live table file as (family, file name, level), sorted.
     fn table_files(&self) -> Result<Vec<(String, String, i32)>, StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if self
+            .faults
+            .as_ref()
+            .is_some_and(|plan| plan.take_table_listing_failure())
+        {
+            return Err(StorageError::Io(
+                "injected table-file listing failure".to_owned(),
+            ));
+        }
         let mut files: Vec<_> = self
             .inner
             .live_files()
@@ -646,13 +672,15 @@ mod tests {
     fn a_stop_keeps_its_place_when_the_table_files_cannot_be_listed() {
         let stop = (2, CfId::Nodes, RunStage::Compaction);
         let file = |name: &str| ("nodes".to_owned(), name.to_owned(), 0);
-        let listed = stopped_at(stop, &[file("a")], Ok(vec![file("a")]));
+        let listed = stopped_at(stop, Some(&[file("a")]), Ok(vec![file("a")]));
         assert_eq!(listed.files_changed, Ok(false));
-        let changed = stopped_at(stop, &[file("a")], Ok(vec![file("b")]));
+        let changed = stopped_at(stop, Some(&[file("a")]), Ok(vec![file("b")]));
         assert_eq!(changed.files_changed, Ok(true));
+        let unlisted_at_start = stopped_at(stop, None, Ok(vec![file("a")]));
+        assert_eq!(unlisted_at_start.files_changed, Err(FilesChangedUnknown));
         let unknown = stopped_at(
             stop,
-            &[file("a")],
+            Some(&[file("a")]),
             Err(StorageError::Io("listing".to_owned())),
         );
         assert_eq!(

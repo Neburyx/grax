@@ -1169,6 +1169,12 @@ impl Database {
     /// requested is removed promptly instead of blocking behind a foreground writer; `None` is the
     /// uncontrolled Phase 3 path. An already-acquired permit is unaffected either way — the bounded
     /// segment runs to its definitive commit/rollback.
+    ///
+    /// Maintenance writes are exempt from pending-batch charging: they make progress with no free
+    /// memory when the lane admits them immediately. Admission and the waiter-charge refusal are
+    /// unchanged, so a maintenance writer that must queue can still be refused. The exemption is not
+    /// a small fixed bound: an index segment is bounded by the scheduler batch size, and reclaim and
+    /// pruning scale with the stored count of eligible generations or terminal job rows.
     fn begin_maintenance_write_maybe_controlled(
         &self,
         cancel: Option<&CancellationToken>,

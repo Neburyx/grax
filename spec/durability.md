@@ -156,7 +156,7 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   before the write lane is handed to the next writer, so a queued writer never observes a previous
   transaction's reservation. A growth the governor refuses poisons the transaction exactly like a
   crossed cap (rollback-only, typed resource error, counters unchanged); the caps are checked
-  first, so `WriteTooLarge` wins over a governor refusal. A refusal of this pending charge leaves
+  first, so at the pending-charge boundary `WriteTooLarge` wins over a governor refusal (reservations taken earlier, such as an accumulator's or a detach's staging, can refuse before a cap is reached). A refusal of this pending charge leaves
   reads on the transaction available, as a crossed cap does. That guarantee is limited to the
   pending charge: reads during an active bulk `ingest` remain refused, and a counter-related
   poison (a failed counter flush, or a refused counter reservation, even when the flush succeeds)

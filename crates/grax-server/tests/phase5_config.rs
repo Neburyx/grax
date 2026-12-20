@@ -248,7 +248,7 @@ mod phase5_config {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // BINDING #1 — reject the checked_mul overflow AND both checked_add overflow sites
+    // BINDING #1 — reject the checked_mul overflow AND all three checked_add overflow sites
     // ---------------------------------------------------------------------------------------------
 
     #[test]

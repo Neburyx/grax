@@ -58,7 +58,8 @@ use crate::querylog_capture::{
 };
 use crate::read_executor::phase5_tests::{
     fifo_admission_reserves_memory_in_order, memory_refusal_rolls_back_with_worker_available,
-    permit_cap_never_exceeded, queued_read_opens_no_snapshot,
+    permit_cap_never_exceeded, queued_read_opens_no_snapshot, quiesced_scheduler_config,
+    wait_for_scheduler_idle,
 };
 use crate::read_executor::{AdminFault, CapLatch, ServerReadError, TestHook};
 use crate::service::{ExecutionControl, QueryMode, ServerAdminError};
@@ -1569,10 +1570,9 @@ fn writer_uses_dedicated_thread_under_runtime_starvation() {
             CancellationToken::new(),
             None,
         ));
-        assert!(
-            poll_once(&mut fut).is_pending(),
-            "the write is enqueued and awaiting its terminal"
-        );
+        // Under load the dedicated writer thread can finish before the first poll returns, so the
+        // first poll may already be ready; either way the commit must come from that thread.
+        let first = poll_once(&mut fut);
 
         // The dedicated writer thread commits it despite the occupied blocking pool. A blocking watchdog
         // recv (no tokio timer needed) converts a starvation regression into a clean failure.
@@ -1581,7 +1581,12 @@ fn writer_uses_dedicated_thread_under_runtime_starvation() {
             .expect("the write completes on the dedicated thread despite blocking-pool starvation");
 
         // Its terminal is now ready.
-        match poll_once(&mut fut) {
+        let terminal = if first.is_ready() {
+            first
+        } else {
+            poll_once(&mut fut)
+        };
+        match terminal {
             Poll::Ready(Ok(StatementOutcome::Write { .. })) => {}
             other => panic!("expected a committed write, got {other:?}"),
         }
@@ -3065,6 +3070,18 @@ fn seed_people(db: &Database, n: u64) {
     w.commit().expect("commit seed");
 }
 
+/// A fresh temporary database whose index scheduler is quiesced and already parked after its first
+/// tick, so no background snapshot can move an open-read-transaction count that a test compares with
+/// an earlier baseline.
+fn quiesced_db(path: &TemporaryPath) -> TemporaryDatabase<Database> {
+    let db = TemporaryDatabase::create(path, |path| {
+        Database::create_with_scheduler_config(path, quiesced_scheduler_config())
+    })
+    .expect("create db");
+    wait_for_scheduler_idle(&db);
+    db
+}
+
 /// A gRPC `RunRequest` for `statement`/`mode` with no parameters.
 fn grpc_run(statement: &str, mode: proto::ExecutionMode) -> GrpcRequest<proto::RunRequest> {
     GrpcRequest::new(proto::RunRequest {
@@ -3122,7 +3139,7 @@ async fn grpc_client_drop_cancels_read_and_reclaims() {
     const N: u64 = 3073;
     let path = tmp_path("grpc-client-drop");
     let _g = TempPath(path.clone());
-    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let db = quiesced_db(&path);
     seed_people(&db, N);
     let config = ServerConfig {
         max_read_concurrency: 1,
@@ -3209,7 +3226,7 @@ async fn grpc_slow_consumer_applies_bounded_backpressure() {
     const SLOW: Duration = Duration::from_millis(50);
     let path = tmp_path("grpc-slow-consumer");
     let _g = TempPath(path.clone());
-    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let db = quiesced_db(&path);
     seed_people(&db, N);
     let config = ServerConfig {
         max_read_concurrency: 1,
@@ -3322,7 +3339,7 @@ async fn grpc_midstream_terminal_error_is_not_clean_eof() {
 async fn grpc_deadline_before_read_columns_reclaims_admission() {
     let path = tmp_path("grpc-deadline-precolumns");
     let _g = TempPath(path.clone());
-    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let db = quiesced_db(&path);
     seed_people(&db, 3);
 
     // Hold the producer BEFORE it publishes columns, so the first-event wait trips the deadline.
@@ -3736,7 +3753,7 @@ async fn grpc_response_batch_reservation_lifetime() {
     const SLOW: Duration = Duration::from_millis(250);
     let path = tmp_path("grpc-reservation-lifetime");
     let _g = TempPath(path.clone());
-    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let db = quiesced_db(&path);
     seed_people(&db, N);
     let config = ServerConfig {
         max_read_concurrency: 1,
@@ -4219,7 +4236,7 @@ async fn grpc_response_caps_enforced_on_header_schema_health() {
 async fn grpc_deadline_while_queued_for_permit_reclaims_admission() {
     let path = tmp_path("grpc-deadline-queued");
     let _g = TempPath(path.clone());
-    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let db = quiesced_db(&path);
     seed_people(&db, 3);
 
     // Hold read A before columns (holding the ONLY execution permit + its snapshot).
@@ -4325,7 +4342,7 @@ async fn grpc_deadline_while_queued_for_permit_reclaims_admission() {
 async fn grpc_read_deadline_fires_on_mid_stream_stall() {
     let path = tmp_path("grpc-midstream-deadline");
     let _g = TempPath(path.clone());
-    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let db = quiesced_db(&path);
     seed_people(&db, 3);
 
     // Hold the producer AFTER it publishes columns (in-drive), so the handle returns but the stream
@@ -4931,7 +4948,9 @@ async fn grpc_schema_deadline_race() {
 async fn grpc_run_zero_requested_deadline_reclaims_nothing_and_emits_no_header() {
     let path = tmp_path("grpc-run-already-expired");
     let _g = TempPath(path.clone());
-    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    // A quiesced scheduler, parked after its first tick, so no background snapshot can move the
+    // open-read-transaction count between the baseline and the final comparison.
+    let db = quiesced_db(&path);
     seed_people(&db, 3);
     let svc = ExecutionService::start(db.clone(), ServerConfig::default()).expect("start service");
     let baseline_snap = db.storage().open_read_txn_count();
@@ -4968,7 +4987,7 @@ async fn grpc_run_zero_requested_deadline_reclaims_nothing_and_emits_no_header()
 async fn grpc_schema_already_expired_deadline_starts_no_task() {
     let path = tmp_path("grpc-schema-already-expired");
     let _g = TempPath(path.clone());
-    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let db = quiesced_db(&path);
     seed_people(&db, 1);
     let svc = ExecutionService::start(db.clone(), ServerConfig::default()).expect("start service");
     let baseline_snap = db.storage().open_read_txn_count();
@@ -6743,7 +6762,7 @@ async fn run_lifecycle_active_read_case(path: TemporaryPath) {
     use crate::lifecycle::{Lifecycle, ShutdownStep, ShutdownStepOutcome, TestEvent};
 
     let _guard = TempPath(path.clone());
-    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let db = quiesced_db(&path);
     // Seed nodes so the traverse engine processes multiple rows and checks the cancel token.
     {
         let w = db.storage().begin_write().expect("seed write");
@@ -6864,7 +6883,7 @@ async fn run_lifecycle_full_channel_case(path: TemporaryPath) {
     use crate::lifecycle::{Lifecycle, ShutdownStep, ShutdownStepOutcome, TestEvent};
 
     let _guard = TempPath(path.clone());
-    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let db = quiesced_db(&path);
     {
         let w = db.storage().begin_write().expect("seed write");
         let label = w.intern_label("L1FullChan").expect("intern");

@@ -20,7 +20,7 @@ mod scheduler;
 mod stats;
 pub mod tables;
 
-pub use backup::{BackupLimits, BackupReport};
+pub use backup::{BackupCost, BackupLimits, BackupReport};
 pub use catalog::{DictCache, DictKind, RefCatalog, StoreCatalog};
 pub use db::{
     Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,

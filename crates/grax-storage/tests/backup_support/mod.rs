@@ -71,7 +71,7 @@ pub fn quiet_source(path: &Path) -> Database {
 /// Waits until the files of the store, which the engine's background work still appends to after
 /// a compaction, have kept one total size for a third of a second, so sizes read from the
 /// directory stay put.
-fn await_quiet(store: &Path) {
+pub fn await_quiet(store: &Path) {
     // A file that compaction removes between the listing and the read counts as nothing.
     let total = || -> u64 {
         names(store)
@@ -170,4 +170,60 @@ pub fn replay_rows(path: &Path, commits: &[(&str, usize)]) -> OwnedRows {
         commit_batch(&oracle, tag, *rows);
     }
     rows_without_identity(&oracle)
+}
+
+/// The table files in `store`, by name.
+pub fn table_files(store: &Path) -> std::collections::BTreeSet<String> {
+    names(store)
+        .into_iter()
+        .filter(|name| name.ends_with(".sst"))
+        .collect()
+}
+
+/// The device and inode of `path`, without following a link.
+pub fn identity(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let status = std::fs::symlink_metadata(path).unwrap();
+    (status.dev(), status.ino())
+}
+
+/// What `directory` holds, from `stat` alone: how many regular files, their total size and how
+/// many of them are linked (more than one link, or the same file under the same name in `other`).
+pub fn walk(directory: &Path, other: &Path, skip_lock: bool) -> (u64, u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let (mut files, mut bytes, mut linked) = (0, 0, 0);
+    for name in names(directory) {
+        if skip_lock && name == "LOCK" {
+            continue;
+        }
+        let path = directory.join(&name);
+        let status = std::fs::symlink_metadata(&path).unwrap();
+        assert!(status.is_file(), "{name} is not a regular file");
+        files += 1;
+        bytes += status.len();
+        let same = std::fs::symlink_metadata(other.join(&name))
+            .is_ok_and(|twin| (twin.dev(), twin.ino()) == (status.dev(), status.ino()));
+        linked += u64::from(status.nlink() > 1 || same);
+    }
+    (files, bytes, linked)
+}
+
+/// Reads the commit once, which the engine answers with background work on the tables, then
+/// waits until the set of table files has not changed for half a second, so a set taken after
+/// it is the set the engine holds when the next call begins.
+pub fn settle_tables(database: &Database, store: &Path) {
+    database.commit_seq().unwrap();
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (mut last, mut since) = (table_files(store), std::time::Instant::now());
+    while since.elapsed() < std::time::Duration::from_millis(500) {
+        assert!(
+            std::time::Instant::now() < give_up,
+            "the table files never settled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let now = table_files(store);
+        if now != last {
+            (last, since) = (now, std::time::Instant::now());
+        }
+    }
 }

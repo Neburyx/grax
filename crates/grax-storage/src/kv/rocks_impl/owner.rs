@@ -173,6 +173,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
     fn memtable_bytes(&self) -> Result<u64, StorageError> {
         self.memtable_bytes_total()
     }
+
+    fn live_table_files(&self) -> Result<Vec<crate::kv::owner::TableFile>, StorageError> {
+        self.live_tables()
+    }
 }
 
 /// The one error a layout finding becomes: a migration-required rejection of a RocksDB store that

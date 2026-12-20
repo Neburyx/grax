@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use super::Database;
-use crate::backup::{BackupLimits, BackupReport};
+use crate::backup::{BackupCost, BackupLimits, BackupReport};
 use crate::gate::WriterClass;
 use crate::kv::lifecycle::{
     backup_store, backup_supported, BackupProbe, BackupStep, Bounds, DatabaseLifecycle,
@@ -72,7 +72,9 @@ impl Database {
     /// cannot hard-link makes the engine copy every file even on one device, and that is not
     /// seen beforehand; the engine's own full-device error is then the backstop.
     ///
-    /// This entry point is incomplete: it reports no cost.
+    /// The report carries the size of the backup and a cost: how many of its files were
+    /// linked and how many written, whether a new level-0 table appeared in the source during
+    /// the checkpoint, and how long the call and its hold of the write lane took.
     ///
     /// A destination that exists, or is created independently while the call runs, is preserved
     /// and the call fails. A failure the call handles before publication otherwise leaves no
@@ -117,10 +119,11 @@ impl Database {
                 "safe anchored directory copy is unavailable on this platform".to_owned(),
             ));
         }
-        let mut bounds = Bounds::new(Instant::now(), limits.lane_wait, limits.time_limit, probe)?;
+        let started = Instant::now();
+        let mut bounds = Bounds::new(started, limits.lane_wait, limits.time_limit, probe)?;
         bounds.reach(BackupStep::Entry)?;
         let _claim = BackupClaim::acquire(&self.core.backup_claim)?;
-        let commit_seq = backup_store(
+        let outcome = backup_store(
             &self.core.owner,
             &self.core.path,
             destination,
@@ -136,9 +139,17 @@ impl Database {
         )?;
         Ok(BackupReport {
             database_id: self.core.uuid,
-            commit_seq,
+            commit_seq: outcome.commit_seq,
             schema: SCHEMA_VERSION,
             engine: SelectedDatabaseLifecycle::ENGINE,
+            size_bytes: outcome.size_bytes,
+            cost: BackupCost {
+                files_linked: outcome.files_linked,
+                files_copied: outcome.files_copied,
+                new_level0_file_observed: outcome.new_level0_file_observed,
+                elapsed: started.elapsed(),
+                lane_held: outcome.lane_held,
+            },
         })
     }
 }

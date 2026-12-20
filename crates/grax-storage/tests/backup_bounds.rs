@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use backup_support::{quiet_source, Workspace};
 use grax_storage::{BackupLimits, BackupProbe, BackupStep, Database, StorageError, WriteLimits};
 
-const STEPS: [BackupStep; 10] = [
+const STEPS: [BackupStep; 11] = [
     BackupStep::Entry,
     BackupStep::Admitted,
     BackupStep::LaneHeld,
@@ -19,6 +19,7 @@ const STEPS: [BackupStep; 10] = [
     BackupStep::Allocated,
     BackupStep::BeforeEngine,
     BackupStep::EngineReturned,
+    BackupStep::Inspect,
     BackupStep::MoveUp,
     BackupStep::Flush,
     BackupStep::Publish,

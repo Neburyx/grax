@@ -95,6 +95,22 @@ pub(crate) trait DatabaseOwner: Sized {
         expect(dead_code, reason = "only the anchored backup calls it")
     )]
     fn memtable_bytes(&self) -> Result<u64, StorageError>;
+    /// The table files the engine holds live, with the level of each.
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+        expect(dead_code, reason = "only the anchored backup calls it")
+    )]
+    fn live_table_files(&self) -> Result<Vec<TableFile>, StorageError>;
+}
+
+/// One live table file of the engine.
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+    allow(dead_code, reason = "only the anchored backup reads it")
+)]
+pub(crate) struct TableFile {
+    pub(crate) name: String,
+    pub(crate) level: i32,
 }
 
 pub(crate) type SelectedDatabaseOwner = super::rocks_impl::RocksDatabaseOwner;

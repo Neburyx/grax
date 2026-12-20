@@ -6,7 +6,7 @@ use rocksdb::{checkpoint::Checkpoint, properties::CUR_SIZE_ALL_MEM_TABLES};
 
 use super::status::{engine_status, Site};
 use super::{definitions::family_names, RocksDatabaseOwner};
-use crate::StorageError;
+use crate::{kv::owner::TableFile, StorageError};
 
 impl RocksDatabaseOwner {
     /// Takes a checkpoint of the live store into `destination`, which must not exist. The
@@ -45,5 +45,20 @@ impl RocksDatabaseOwner {
                 .ok_or_else(|| StorageError::Io("memtable size total overflowed".to_owned()))?;
         }
         Ok(total)
+    }
+
+    /// The live table files, as the engine lists them.
+    pub(super) fn live_tables(&self) -> Result<Vec<TableFile>, StorageError> {
+        let files = self
+            .inner
+            .live_files()
+            .map_err(|error| engine_status(&error, Site::Measure))?;
+        Ok(files
+            .into_iter()
+            .map(|file| TableFile {
+                name: file.name,
+                level: file.level,
+            })
+            .collect())
     }
 }

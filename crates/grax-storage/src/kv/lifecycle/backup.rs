@@ -35,6 +35,8 @@ pub enum BackupStep {
     BeforeEngine,
     /// The checkpoint is made and its directory locked.
     EngineReturned,
+    /// The checkpoint is about to be inspected, under the lane.
+    Inspect,
     /// The payload is about to move into the staging directory.
     MoveUp,
     /// The staging directory is about to be flushed.
@@ -51,6 +53,17 @@ pub enum BackupStep {
     MovedUp,
     /// The destination is renamed into place, before its parent is flushed. Observed only.
     AfterRename,
+}
+
+/// What a finished backup measured, besides the cut.
+#[derive(Debug, Default)]
+pub(crate) struct BackupOutcome {
+    pub(crate) commit_seq: u64,
+    pub(crate) size_bytes: u64,
+    pub(crate) files_linked: u64,
+    pub(crate) files_copied: u64,
+    pub(crate) new_level0_file_observed: bool,
+    pub(crate) lane_held: Duration,
 }
 
 /// A closure a test sets to run at each boundary and observed point of a backup, in the backup's
@@ -224,7 +237,7 @@ pub(crate) fn backup_store<O, L>(
     _bounds: &mut Bounds<'_>,
     _lane: impl FnOnce(Instant) -> Result<L, StorageError>,
     _cut: impl FnOnce() -> Result<u64, StorageError>,
-) -> Result<u64, crate::StorageError> {
+) -> Result<BackupOutcome, crate::StorageError> {
     Err(crate::StorageError::Io(
         "safe anchored directory copy is unavailable on this platform".to_owned(),
     ))
@@ -232,6 +245,7 @@ pub(crate) fn backup_store<O, L>(
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 mod anchored {
+    use std::collections::{HashMap, HashSet};
     use std::fs::File;
     use std::os::fd::{AsFd, OwnedFd};
     use std::path::Path;
@@ -243,7 +257,7 @@ mod anchored {
     };
     use rustix::io::Errno;
 
-    use super::{BackupProbe, BackupStep, Bounds, SpaceCheck};
+    use super::{BackupOutcome, BackupProbe, BackupStep, Bounds, SpaceCheck};
     use crate::kv::lifecycle::{
         copy_failure_with_cleanup, copy_io_error, database_physical_bytes, directory_flags,
         ensure_lock_shape, path_traverses_symlink, remove_open_directory_contents,
@@ -343,10 +357,11 @@ mod anchored {
         }
     }
 
-    #[derive(Default)]
     struct State {
         names: Option<ChildNames>,
         child: Option<LockedChild>,
+        outcome: BackupOutcome,
+        lane_since: Instant,
     }
 
     fn identity_of(status: &Stat) -> (u64, u64) {
@@ -367,7 +382,7 @@ mod anchored {
     /// takes the write lane by the deadline it is given; the guard it returns is released once
     /// the child is locked and the checkpoint is no longer being read. `cut` reads the commit
     /// the backup will hold, under the lane. Nothing is created before the free-space check
-    /// passes. Returns the cut.
+    /// passes. Returns the cut and what was measured.
     pub(crate) fn backup_store<O: DatabaseOwner, L>(
         owner: &O,
         source: &Path,
@@ -375,19 +390,37 @@ mod anchored {
         bounds: &mut Bounds<'_>,
         lane: impl FnOnce(Instant) -> Result<L, StorageError>,
         cut: impl FnOnce() -> Result<u64, StorageError>,
-    ) -> Result<u64, StorageError> {
+    ) -> Result<BackupOutcome, StorageError> {
         let (_destination_claim, target) = admit(source, destination)?;
         bounds.reach(BackupStep::Admitted)?;
         let guard = lane(bounds.lane_deadline())?;
+        let lane_since = Instant::now();
         bounds.reach(BackupStep::LaneHeld)?;
         let cut = cut()?;
         preflight(owner, source, &target, &mut *bounds.probe)?;
         bounds.reach(BackupStep::Preflighted)?;
         let mut guard = Some(guard);
         let mut attempt = DatabaseCopyAttempt::create_store(target.lock_identity())?;
-        let mut state = State::default();
-        match run(owner, &mut attempt, &target, bounds, &mut guard, &mut state) {
-            Ok(()) => Ok(cut),
+        let mut state = State {
+            names: None,
+            child: None,
+            outcome: BackupOutcome {
+                commit_seq: cut,
+                ..Default::default()
+            },
+            lane_since,
+        };
+        let run = run(
+            owner,
+            source,
+            &mut attempt,
+            &target,
+            bounds,
+            &mut guard,
+            &mut state,
+        );
+        match run {
+            Ok(()) => Ok(state.outcome),
             Err((error, fate)) => Err(settle(&mut attempt, error, fate, state.child.take())),
         }
     }
@@ -439,6 +472,7 @@ mod anchored {
 
     fn run<O: DatabaseOwner, L>(
         owner: &O,
+        source: &Path,
         attempt: &mut DatabaseCopyAttempt,
         target: &DatabaseTarget,
         bounds: &mut Bounds<'_>,
@@ -470,6 +504,7 @@ mod anchored {
         allocated.map_err(dispose)?;
         // The hook may have changed the staging directory, so ownership is validated after it
         // and the limit is judged last, immediately before the engine call.
+        let before = table_names(owner).map_err(dispose)?;
         bounds.enter(BackupStep::BeforeEngine);
         check(owned)?;
         bounds.judge(BackupStep::BeforeEngine).map_err(dispose)?;
@@ -491,8 +526,11 @@ mod anchored {
         child.verify(owned).map_err(retain)?;
         bounds.observe(BackupStep::ChildLocked);
         bounds.reach(BackupStep::EngineReturned).map_err(dispose)?;
+        bounds.reach(BackupStep::Inspect).map_err(dispose)?;
+        inspect(owner, source, owned, child, &before, &mut state.outcome)?;
         // The checkpoint is complete and held by this call, so writers may proceed.
         drop(lane.take());
+        state.outcome.lane_held = state.lane_since.elapsed();
         bounds.observe(BackupStep::LaneReleased);
         bounds.reach(BackupStep::MoveUp).map_err(dispose)?;
         move_up(owned, child, bounds)?;
@@ -516,6 +554,87 @@ mod anchored {
                 Ok(())
             })
             .map_err(dispose)
+    }
+
+    /// The names of the table files the engine holds live.
+    fn table_names<O: DatabaseOwner>(owner: &O) -> Result<HashSet<String>, StorageError> {
+        Ok(owner
+            .live_table_files()?
+            .into_iter()
+            .map(|file| file.name)
+            .collect())
+    }
+
+    /// Counts and sizes the checkpoint's files under the lane, by status only. A
+    /// file is linked when it has another link or the source, listed again after the engine
+    /// returned, holds the same device and inode under the same name; the staging directory's own lock is counted once,
+    /// as copied, and the child's lock not at all.
+    fn inspect<O: DatabaseOwner>(
+        owner: &O,
+        source: &Path,
+        owned: &OwnedDirectoryTarget,
+        child: &LockedChild,
+        before: &HashSet<String>,
+        outcome: &mut BackupOutcome,
+    ) -> Result<(), Failure> {
+        child.verify(owned).map_err(retain)?;
+        let directory = open(source, directory_flags(), Mode::empty())
+            .map_err(copy_io_error)
+            .map_err(dispose)?;
+        let mut listed = HashMap::new();
+        for entry in Dir::read_from(&directory)
+            .map_err(copy_io_error)
+            .map_err(dispose)?
+        {
+            let entry = entry.map_err(copy_io_error).map_err(dispose)?;
+            // A file the source removed since it was listed has no counterpart to match.
+            match statat(&directory, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(status) => {
+                    listed.insert(entry.file_name().to_bytes().to_vec(), identity_of(&status));
+                }
+                Err(Errno::NOENT) => {}
+                Err(error) => return Err(dispose(copy_io_error(error))),
+            }
+        }
+        let (mut size, mut linked, mut copied) = (0u64, 0u64, 0u64);
+        // What the call cannot establish about the child it holds keeps the staging directory.
+        for entry in Dir::read_from(&child.directory)
+            .map_err(copy_io_error)
+            .map_err(retain)?
+        {
+            let entry = entry.map_err(copy_io_error).map_err(retain)?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b".." | b"LOCK") {
+                continue;
+            }
+            let status = statat(&child.directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(copy_io_error)
+                .map_err(retain)?;
+            if !FileType::from_raw_mode(status.st_mode).is_file() {
+                continue;
+            }
+            size =
+                add(&[size, u64::try_from(status.st_size).unwrap_or(u64::MAX)]).map_err(dispose)?;
+            if status.st_nlink > 1 || listed.get(name.to_bytes()) == Some(&identity_of(&status)) {
+                linked += 1;
+            } else {
+                copied += 1;
+            }
+        }
+        let lock = owned
+            .lock
+            .as_ref()
+            .ok_or_else(|| retain(StorageError::Io("the staging lock is not held".to_owned())))?;
+        let lock = fstat(lock).map_err(copy_io_error).map_err(retain)?;
+        size = add(&[size, u64::try_from(lock.st_size).unwrap_or(u64::MAX)]).map_err(dispose)?;
+        let after = owner.live_table_files().map_err(dispose)?;
+        outcome.size_bytes = size;
+        outcome.files_linked = linked;
+        outcome.files_copied = copied + 1;
+        outcome.new_level0_file_observed = after
+            .iter()
+            .any(|file| file.level == 0 && !before.contains(&file.name));
+        Ok(())
     }
 
     /// The least a backup must find free, as an estimate: the engine's memtables, which the

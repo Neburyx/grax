@@ -18,10 +18,8 @@ use grax_testkit::{
     TemporaryProcessWaitTimeoutError,
 };
 
-// The child-process helpers of the contention tests live in this crate's shared module so every
-// backup test binary offers the same entry points.
-#[path = "../contender/mod.rs"]
-pub mod contender;
+// The binary declares the contender helpers (`mod contender;`), as the copy tests do.
+use crate::contender;
 
 /// The entry point a contender child is started through.
 pub const CONTENDER: &str = "backup_support::contender_child_entrypoint";

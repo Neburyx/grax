@@ -6,6 +6,11 @@
 
 mod backup_support;
 mod commit_matrix;
+#[expect(
+    dead_code,
+    reason = "the backup tests use only part of the contender helpers"
+)]
+mod contender;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

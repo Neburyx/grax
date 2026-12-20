@@ -6,6 +6,11 @@
 #![forbid(unsafe_code)]
 
 mod backup_support;
+#[expect(
+    dead_code,
+    reason = "the backup tests use only part of the contender helpers"
+)]
+mod contender;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -14,11 +19,11 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use backup_support::contender::Outcome;
 use backup_support::{
-    assert_flat, assert_reusable, contender, hold_lock, identity, inventory, lockable, names,
-    quiet_source, watch_cleanup, Baseline, Inventory, Workspace, BOUND, CONTENDER,
+    assert_flat, assert_reusable, hold_lock, identity, inventory, lockable, names, quiet_source,
+    watch_cleanup, Baseline, Inventory, Workspace, BOUND, CONTENDER,
 };
+use contender::Outcome;
 use grax_core::{CancellationToken, Deadline};
 use grax_storage::{
     destroy_database, AttemptStep, BackupLimits, BackupProbe, BackupStep, Database,

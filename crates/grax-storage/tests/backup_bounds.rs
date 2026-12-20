@@ -5,6 +5,11 @@
 #![forbid(unsafe_code)]
 
 mod backup_support;
+#[expect(
+    dead_code,
+    reason = "the backup tests use only part of the contender helpers"
+)]
+mod contender;
 
 use std::time::{Duration, Instant};
 

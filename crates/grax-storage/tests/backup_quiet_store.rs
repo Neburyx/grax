@@ -5,6 +5,11 @@
 #![forbid(unsafe_code)]
 
 mod backup_support;
+#[expect(
+    dead_code,
+    reason = "the backup tests use only part of the contender helpers"
+)]
+mod contender;
 
 use backup_support::{meta, names, quiet_source, Workspace};
 use grax_storage::tables::{M_COMMIT_SEQ, M_STORAGE_ENGINE, SCHEMA_VERSION};

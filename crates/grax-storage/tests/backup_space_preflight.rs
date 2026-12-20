@@ -6,6 +6,11 @@
 #![forbid(unsafe_code)]
 
 mod backup_support;
+#[expect(
+    dead_code,
+    reason = "the backup tests use only part of the contender helpers"
+)]
+mod contender;
 
 use backup_support::{log_and_manifest_bytes, margin, quiet_source, Workspace};
 use grax_storage::{

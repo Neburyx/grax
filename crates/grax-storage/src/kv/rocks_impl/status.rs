@@ -21,6 +21,8 @@ pub(super) enum Site<'a> {
     Read,
     /// A property or file-list query used for measurements and the maintenance comparison.
     Measure,
+    /// The engine's checkpoint of a live store.
+    Checkpoint,
     /// The flush that starts a maintenance pass.
     Flush,
     /// The wait for a maintenance pass's compaction.
@@ -50,6 +52,7 @@ impl<'a> Site<'a> {
             Site::Write => "storage write failed",
             Site::Read => "storage read failed",
             Site::Measure => "storage measurement failed",
+            Site::Checkpoint => "storage checkpoint failed",
             Site::Flush => "storage flush failed",
             Site::Compact => "storage compaction failed",
             Site::OpenReplay(_) => "storage open failed",
@@ -83,6 +86,7 @@ impl<'a> Site<'a> {
             Site::Write => "engine-reported corruption at write",
             Site::Read => "engine-reported corruption at read",
             Site::Measure => "engine-reported corruption at measurement",
+            Site::Checkpoint => "engine-reported corruption at checkpoint",
             Site::Flush => "engine-reported corruption at flush",
             Site::Compact => "engine-reported corruption at compaction",
             Site::OpenReplay(_) => "engine-reported corruption at open",
@@ -104,6 +108,7 @@ impl<'a> Site<'a> {
             | Site::Write
             | Site::Read
             | Site::Measure
+            | Site::Checkpoint
             | Site::OpenReplay(_)
             | Site::Create(_)
             | Site::Destroy(_)
@@ -122,6 +127,7 @@ impl<'a> Site<'a> {
             | Site::Write
             | Site::Read
             | Site::Measure
+            | Site::Checkpoint
             | Site::Flush
             | Site::Compact
             | Site::ManifestListing { .. }
@@ -225,13 +231,14 @@ mod tests {
     const SITES: [Site; 2] = [Site::Commit, Site::InitCommit];
     const STORE: &str = "/db";
 
-    fn every_site() -> [Site<'static>; 13] {
+    fn every_site() -> [Site<'static>; 14] {
         [
             Site::Commit,
             Site::InitCommit,
             Site::Write,
             Site::Read,
             Site::Measure,
+            Site::Checkpoint,
             Site::Flush,
             Site::Compact,
             Site::OpenReplay(Path::new(STORE)),
@@ -407,6 +414,7 @@ mod tests {
                     | Site::Write
                     | Site::Read
                     | Site::Measure
+                    | Site::Checkpoint
                     | Site::OpenReplay(_)
                     | Site::Create(_)
                     | Site::Destroy(_)

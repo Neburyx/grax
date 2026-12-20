@@ -165,6 +165,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
             store_file_count: MeasurementAvailability::Available(files),
         })
     }
+
+    fn checkpoint(&self, destination: &Path) -> Result<(), StorageError> {
+        self.checkpoint_to(destination)
+    }
 }
 
 /// The one error a layout finding becomes: a migration-required rejection of a RocksDB store that

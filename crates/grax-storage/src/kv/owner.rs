@@ -82,6 +82,12 @@ pub(crate) trait DatabaseOwner: Sized {
         snapshot: &impl SnapshotDiagnostics,
         canonical_store: &Path,
     ) -> Result<BackendMeasurements, StorageError>;
+    /// Writes a checkpoint of the live store into `destination`, which must not exist.
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+        expect(dead_code, reason = "only the anchored backup calls it")
+    )]
+    fn checkpoint(&self, destination: &Path) -> Result<(), StorageError>;
 }
 
 pub(crate) type SelectedDatabaseOwner = super::rocks_impl::RocksDatabaseOwner;

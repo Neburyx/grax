@@ -4,6 +4,9 @@ use super::identity::EngineIdentity;
 use crate::{lock::PathLock, StorageError};
 use std::path::{Path, PathBuf};
 
+mod backup;
+pub(crate) use backup::backup_store;
+
 /// Storage-neutral backing kind for an existing database target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DatabaseTargetKind {
@@ -327,6 +330,13 @@ pub(crate) trait DatabaseLifecycle {
     ) -> Result<(), StorageError>;
     fn destroy(target: &DatabaseTarget) -> Result<(), StorageError>;
     fn physical_bytes(target: &DatabaseTarget) -> Result<u64, StorageError>;
+    /// Whether the engine's checkpoint may hold a file of this whole name. The store's own lock
+    /// file is never one.
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+        expect(dead_code, reason = "only the anchored backup asks")
+    )]
+    fn checkpoint_name_allowed(name: &str) -> bool;
 }
 
 pub(crate) type SelectedDatabaseLifecycle = super::rocks_impl::RocksDatabaseLifecycle;

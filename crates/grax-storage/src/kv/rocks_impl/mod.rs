@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod auto_traits;
 mod batch;
+mod checkpoint;
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 mod copy_files;
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]

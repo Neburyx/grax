@@ -113,6 +113,18 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
         }
     }
 
+    fn checkpoint_name_allowed(name: &str) -> bool {
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        {
+            super::copy_inventory::owned_name(name)
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        {
+            let _ = name;
+            false
+        }
+    }
+
     fn destroy(target: &DatabaseTarget) -> Result<(), StorageError> {
         if path_traverses_symlink(target.path())? {
             return Err(StorageError::Io(format!(

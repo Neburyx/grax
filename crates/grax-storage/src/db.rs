@@ -53,6 +53,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+mod backup;
+
 type PropMap = BTreeMap<grax_core::PropKeyId, Value>;
 
 /// Per-component **logical** byte breakdown of the B+E storage schema (space-gate seam). "Logical" =

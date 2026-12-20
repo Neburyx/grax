@@ -5,6 +5,7 @@
 //! Coordinator land in P1; the `OrderKey` codec ([`order_key`]) lands in P3 (fixed in P1, ADR-023).
 #![forbid(unsafe_code)]
 
+mod backup;
 mod catalog;
 mod db;
 mod gate;
@@ -19,6 +20,7 @@ mod scheduler;
 mod stats;
 pub mod tables;
 
+pub use backup::BackupReport;
 pub use catalog::{DictCache, DictKind, RefCatalog, StoreCatalog};
 pub use db::{
     Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,

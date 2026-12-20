@@ -508,6 +508,36 @@ impl SegmentGate {
     }
 }
 
+/// The reservations a database holds for its whole life, taken from the governor before the store
+/// is created or opened, so the engine never allocates ahead of the budget that covers it (reserve
+/// before grow). Dropping them releases the bytes. A constructor takes them after admission and
+/// before the native owner, so a failure drops them before the path lock is released.
+struct FixedReservations {
+    governor: MemoryGovernor,
+    cache: Reservation,
+    dict: DictCache,
+}
+
+/// A memory configuration with the governor its reservations are taken from.
+struct Budget {
+    memory: MemoryConfig,
+    governor: MemoryGovernor,
+}
+
+impl FixedReservations {
+    fn take(governor: MemoryGovernor, memory: &MemoryConfig) -> Result<Self, StorageError> {
+        let cache = governor
+            .try_reserve(MemoryOwner::StoreCache, memory.store_cache)
+            .map_err(io)?;
+        let dict = DictCache::new(&governor, DICT_CACHE_BUDGET_BYTES)?;
+        Ok(FixedReservations {
+            governor,
+            cache,
+            dict,
+        })
+    }
+}
+
 /// The shared, reference-counted database core. Owns the selected backend, the persisted lineage
 /// UUID, the canonical path lock, the memory governor + its fixed store-cache reservation, the
 /// dictionary cache, the write gate, the bounded-write limits, the effects sink, and the transaction
@@ -645,7 +675,10 @@ impl Database {
         Self::create_admitted(
             path.as_ref(),
             limits,
-            memory,
+            Budget {
+                governor: MemoryGovernor::new(memory.total_ceiling),
+                memory,
+            },
             recovery,
             effects_sink,
             SelectedDatabaseOwner::create,
@@ -658,7 +691,7 @@ impl Database {
     fn create_admitted(
         path: &Path,
         limits: WriteLimits,
-        memory: MemoryConfig,
+        budget: Budget,
         recovery: RecoveryConfig,
         effects_sink: Box<dyn EffectsSink>,
         build_owner: impl FnOnce(
@@ -667,11 +700,13 @@ impl Database {
         ) -> Result<SelectedDatabaseOwner, StorageError>,
         after_initialization: impl FnOnce(&SelectedDatabaseOwner) -> Result<(), StorageError>,
     ) -> Result<Self, StorageError> {
+        let Budget { memory, governor } = budget;
         memory.validate(&limits)?;
         recovery.validate()?;
         let target = resolve_for_create(path)?;
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_create(admission.target())?;
+        let reservations = FixedReservations::take(governor, &memory)?;
         let owner = build_owner(admission.target(), store_options(&memory, &recovery))?;
         let uuid = DatabaseId(random_u128()?);
         initialize_fresh_database(&owner, uuid)?;
@@ -679,7 +714,15 @@ impl Database {
         let path = admission.target().lock_identity().to_path_buf();
         let path_lock = admission.into_path_lock();
 
-        Self::assemble(owner, uuid, path, limits, memory, effects_sink, path_lock)
+        Ok(Self::assemble(
+            owner,
+            uuid,
+            path,
+            limits,
+            reservations,
+            effects_sink,
+            path_lock,
+        ))
     }
 
     /// **Test/fault-injection seam**: create a fresh database whose commits, and the steps of the
@@ -712,7 +755,10 @@ impl Database {
         Self::create_admitted(
             path.as_ref(),
             WriteLimits::default(),
-            MemoryConfig::default(),
+            Budget {
+                governor: MemoryGovernor::new(MemoryConfig::default().total_ceiling),
+                memory: MemoryConfig::default(),
+            },
             RecoveryConfig::default(),
             effects_sink,
             |target, options| {
@@ -720,6 +766,78 @@ impl Database {
             },
             |owner| owner.create_step_for_test(CreateStep::AfterInitCommit),
         )
+    }
+
+    /// **Test seam**: [`Database::create_with_fault_plan_for_test`] on a governor the caller
+    /// supplies (its ceiling is the default ceiling), so a test keeps a clone and can read what a
+    /// failed create left reserved. Gated like the other seams.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn create_with_fault_plan_and_governor_for_test(
+        path: impl AsRef<Path>,
+        plan: FaultPlan,
+        governor: MemoryGovernor,
+    ) -> Result<Self, StorageError> {
+        Self::create_admitted(
+            path.as_ref(),
+            WriteLimits::default(),
+            Budget {
+                governor,
+                memory: MemoryConfig::default(),
+            },
+            RecoveryConfig::default(),
+            Box::new(NoopEffectsSink),
+            |target, options| {
+                SelectedDatabaseOwner::create_with_fault_plan_for_test(target, options, plan)
+            },
+            |owner| owner.create_step_for_test(CreateStep::AfterInitCommit),
+        )
+    }
+
+    /// **Test seam**: [`Database::create_with_config`] on a governor the caller supplies, so a test
+    /// keeps a clone and reads what the database and any failure of the create leave reserved.
+    /// Gated like the other seams.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn create_with_governor_for_test(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        governor: MemoryGovernor,
+    ) -> Result<Self, StorageError> {
+        Self::create_admitted(
+            path.as_ref(),
+            limits,
+            Budget { memory, governor },
+            RecoveryConfig::default(),
+            Box::new(NoopEffectsSink),
+            SelectedDatabaseOwner::create,
+            |_| Ok(()),
+        )
+    }
+
+    /// **Test seam**: [`Database::open_reported_with_config`] on a governor the caller supplies,
+    /// so a test keeps a clone and sees how far a failed open got. Gated like the other seams.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn open_with_governor_for_test(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        governor: MemoryGovernor,
+    ) -> Result<Self, OpenReportError> {
+        let mut seen = OpenObservation::new();
+        let budget = RecoveryBudget::default();
+        Self::open_inner(
+            path.as_ref(),
+            limits,
+            memory,
+            RecoveryConfig::default(),
+            Box::new(NoopEffectsSink),
+            Some(&mut seen),
+            governor,
+        )
+        .map_err(|error| OpenReportError::new(error, &seen, budget))
     }
 
     /// **Test seam**: plant one malformed row in the node table of the existing, closed store at
@@ -1039,7 +1157,16 @@ impl Database {
         recovery: RecoveryConfig,
         effects_sink: Box<dyn EffectsSink>,
     ) -> Result<Self, StorageError> {
-        Self::open_inner(path.as_ref(), limits, memory, recovery, effects_sink, None)
+        let governor = MemoryGovernor::new(memory.total_ceiling);
+        Self::open_inner(
+            path.as_ref(),
+            limits,
+            memory,
+            recovery,
+            effects_sink,
+            None,
+            governor,
+        )
     }
 
     /// [`Database::open_reported_with_config`] with every setting at its default and the given
@@ -1072,6 +1199,7 @@ impl Database {
         budget: RecoveryBudget,
     ) -> Result<(Self, OpenReport), OpenReportError> {
         let mut seen = OpenObservation::new();
+        let governor = MemoryGovernor::new(memory.total_ceiling);
         let opened = Self::open_inner(
             path.as_ref(),
             limits,
@@ -1079,6 +1207,7 @@ impl Database {
             recovery,
             effects_sink,
             Some(&mut seen),
+            governor,
         );
         match opened {
             Ok(db) => {
@@ -1097,6 +1226,7 @@ impl Database {
         recovery: RecoveryConfig,
         effects_sink: Box<dyn EffectsSink>,
         observe: Option<&mut OpenObservation>,
+        governor: MemoryGovernor,
     ) -> Result<Self, StorageError> {
         memory.validate(&limits)?;
         recovery.validate()?;
@@ -1104,6 +1234,7 @@ impl Database {
         let target = SelectedDatabaseLifecycle::resolve_target(&path)?;
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_open(admission.target())?;
+        let reservations = FixedReservations::take(governor, &memory)?;
         let owner = SelectedDatabaseOwner::open_observed(
             admission.target(),
             store_options(&memory, &recovery),
@@ -1124,7 +1255,15 @@ impl Database {
         };
         let path = admission.target().lock_identity().to_path_buf();
         let path_lock = admission.into_path_lock();
-        Self::assemble(owner, uuid, path, limits, memory, effects_sink, path_lock)
+        Ok(Self::assemble(
+            owner,
+            uuid,
+            path,
+            limits,
+            reservations,
+            effects_sink,
+            path_lock,
+        ))
     }
 
     fn assemble(
@@ -1132,16 +1271,16 @@ impl Database {
         uuid: DatabaseId,
         path: PathBuf,
         limits: WriteLimits,
-        memory: MemoryConfig,
+        reservations: FixedReservations,
         effects_sink: Box<dyn EffectsSink>,
         path_lock: PathLock,
-    ) -> Result<Self, StorageError> {
-        let governor = MemoryGovernor::new(memory.total_ceiling);
-        let cache_reservation = governor
-            .try_reserve(MemoryOwner::StoreCache, memory.store_cache)
-            .map_err(io)?;
-        let dict = DictCache::new(&governor, DICT_CACHE_BUDGET_BYTES)?;
-        Ok(Database {
+    ) -> Self {
+        let FixedReservations {
+            governor,
+            cache: cache_reservation,
+            dict,
+        } = reservations;
+        Database {
             core: Arc::new(DatabaseInner {
                 owner,
                 uuid,
@@ -1161,7 +1300,7 @@ impl Database {
                 #[cfg(test)]
                 fail_store_begin_write: AtomicBool::new(false),
             }),
-        })
+        }
     }
 
     /// Arm the test-only in-segment barrier: the next index-job segment blocks until released.

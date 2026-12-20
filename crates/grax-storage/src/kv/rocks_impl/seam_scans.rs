@@ -583,7 +583,9 @@ fn check_an_ordinary_open_observes_nothing(sources: &Sources) {
     let packed = compact(&production(ordinary));
     let name = "db.rs";
     assert!(
-        packed.contains("Self::open_inner(path.as_ref(),limits,memory,recovery,effects_sink,None)"),
+        packed.contains(
+            "Self::open_inner(path.as_ref(),limits,memory,recovery,effects_sink,None,governor,)"
+        ),
         "{name}: the ordinary open is given an observation"
     );
     let shared = region(&sources.database, "fn open_inner(", "fn assemble(");
@@ -708,8 +710,8 @@ struct RocksWriteSession;
             check_an_ordinary_open_observes_nothing,
             |s| {
                 s.database = s.database.replacen(
-                    "effects_sink, None)",
-                    "effects_sink, Some(&mut OpenObservation::new()))",
+                    "recovery,\n            effects_sink,\n            None,",
+                    "recovery,\n            effects_sink,\n            Some(&mut OpenObservation::new()),",
                     1,
                 )
             },

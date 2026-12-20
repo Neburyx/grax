@@ -74,8 +74,10 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
 
   Recovery after a damaged log is covered separately: a log truncated or byte-flipped so that
   recovery is required is refused on open, repeatedly, and the same store opens once the log is
-  restored. That is the demonstrated case in which replay is required; the other reopen checks hold
-  whether or not replay was needed.
+  restored. Replay of unflushed committed data is also shown by two fixtures: a process aborted after
+  its commits returned, and a store closed explicitly (a close flushes no memtable), each reopening
+  with every family's rows intact and the log bytes in front of the open reported. The other reopen
+  checks hold whether or not replay was needed.
 
   **Not shown:** power loss, an operating-system crash, a partially synced log, or a crash at an
   arbitrary point in time (the kills are at fixed, deterministic points). The behaviour when the
@@ -150,13 +152,13 @@ loss or a crash at an arbitrary point.
 | Operation | Needs | Bounded by | Reports |
 |---|---|---|---|
 | `create` | a path that does not exist | none | typed refusals; a failure after the engine exists can leave a directory (see above) |
-| `open` | a complete store, held by no one else | none; replay cannot be stopped | `DatabaseBusy`, `MigrationRequired`, `Corrupt` for a strict-log failure |
+| `open` | a complete store, held by no one else | none; replay cannot be stopped | `DatabaseBusy`, `MigrationRequired`, `Corrupt` for a strict-log failure, a configuration-validation failure |
 | `open_reported` | as `open` | a stated budget, reported and never enforced | the native open attempt's time and the log bytes before it, each against the budget; the disk headroom after it; how far a failed open got |
-| `close` | the last handle, no write transaction, no scheduler | `CloseLimits` (refusing, checked before each step, the wait for background work included) | a refusal that names what holds the database; the elapsed time with the destruction in it, and the disk headroom |
-| `copy`, `destroy` | a closed store | none | typed refusals |
-| `measure` | a closed store, or an open one | the walk limits (256 levels, 1,000,000 entries) | typed refusals |
-| `backup` | an open store | `BackupLimits` and a space check | `BackupReport` |
-| `maintain` | an open store, no reads | `MaintenanceLimits` | `MaintenanceReport` |
+| `close` | the last handle, no write transaction, no scheduler | `CloseLimits` (refusing, checked before each step, the wait for background work included) | a refusal that names what holds the database, a spent limit (at or before a named step) or a step's storage failure, each returning the handle; a panic inside the engine steps destroys the handle instead. On success, the elapsed time with the destruction in it, and the disk headroom |
+| `copy`, `destroy` | a closed store | none | `copy`: typed refusals; after a failed cleanup or rollback, a retained staging or `.grax-destroy-<id>` directory that the error names. `destroy`: typed refusals; a file the engine does not own stays, with the directory, and the error says so |
+| `measure` | a closed store, or an open one | the filesystem walks only: 256 levels, 1,000,000 entries. `Database::lifecycle_measurements` also reads the logical space with unbounded traversals | typed refusals |
+| `backup` | an open store, no other backup of it running, a free read slot | `BackupLimits` and a space check; `Busy` otherwise | `BackupReport`; a failed cleanup can keep the staging directory, named in the error |
+| `maintain`, `maintain_with` | an open store; reads stay admitted while the call waits for the write lane, then existing reads are drained against the same deadline and new reads are refused until the run ends | `MaintenanceLimits` (the defaults for `maintain`, caller-supplied for `maintain_with`), checked between steps, at most eight passes; the observations after a stop are unbounded | `maintain` returns `MaintenanceOutcome` (`WorkPerformed` or `AlreadyAtFixedPoint`) or a `StorageError`; `maintain_with` returns a `MaintenanceReport` (a stopped run names its pass, family and stage), or `MaintenanceError::Busy` or `Storage` |
 
 A close that goes ahead syncs the log, waits for background work to finish, and destroys the handle. It starts no memtable flush (a flush already running may finish during the wait), so the first
 open after it may replay the log. `open_reported` shows that: its `log_bytes_before_open` is the

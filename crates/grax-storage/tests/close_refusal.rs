@@ -193,6 +193,13 @@ fn a_refused_close_changes_no_governor_figure() {
     );
 
     let error = refused(db.close());
+    match error.cause() {
+        CloseCause::Refused(alive) => {
+            assert!(alive.open_reads > 0, "the read pins are named");
+            assert!(!alive.scheduler_registered && !alive.writer_active);
+        }
+        other => panic!("expected a refusal by the read pins: {other:?}"),
+    }
     assert_eq!(vector(&governor), before);
     let db = error.into_database();
 
@@ -210,7 +217,14 @@ fn a_refused_then_retried_close_leaves_the_governor_at_zero() {
     assert!(governor.in_use_by(MemoryOwner::JobStaging) > 0);
     let before = vector(&governor);
 
-    let db = refused(db.close()).into_database();
+    let error = refused(db.close());
+    match error.cause() {
+        CloseCause::Refused(alive) => {
+            assert!(alive.scheduler_registered, "the scheduler is named");
+        }
+        other => panic!("expected a refusal by the scheduler: {other:?}"),
+    }
+    let db = error.into_database();
     assert_eq!(vector(&governor), before);
     scheduler.close();
     db.close().unwrap();

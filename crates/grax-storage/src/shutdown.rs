@@ -94,7 +94,8 @@ pub struct Alive {
 pub enum CloseCause {
     /// Something still holds the database; see [`Alive`].
     Refused(Alive),
-    /// The time limit had passed before the named step.
+    /// The time limit was spent at or before the named step: it had passed when the step was
+    /// reached, or, for the background wait, it ran out during the wait.
     LimitSpent(CloseStep),
     /// The step failed or its limit was not usable.
     Storage {
@@ -192,7 +193,7 @@ impl fmt::Display for CloseError {
             }
             CloseCause::LimitSpent(step) => write!(
                 f,
-                "close not done: the {:?} limit passed before {step:?}",
+                "close not done: the {:?} limit was spent at or before {step:?}",
                 self.limit
             ),
             CloseCause::Storage { step, error } => {

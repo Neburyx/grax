@@ -432,7 +432,8 @@ mod tests {
         let db = graxbench::open_db(
             path.to_str().unwrap(),
             Budget {
-                ceiling_mib: 128,
+                // open_db uses the 256 MiB default lane: 256 + 32 + 1 needs more than 128 MiB.
+                ceiling_mib: 384,
                 cache_mib: 32,
             },
         );

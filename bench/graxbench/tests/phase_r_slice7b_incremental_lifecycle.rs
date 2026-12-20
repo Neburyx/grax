@@ -14,7 +14,7 @@ fn temporary_authority(tag: &str) -> TemporaryCleanupAuthority {
     TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap())
 }
 
-#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn reset_closed_database_replaces_stale_lineage_and_content() {
     let base_authority = temporary_authority("grax-r7b-benchmark-base");
@@ -119,7 +119,7 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
             "--db",
             source.to_str().unwrap(),
             "--ceiling-mib",
-            "128",
+            "384",
             "--cache-mib",
             "32",
         ])
@@ -229,18 +229,14 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
     source_authority.checked_cleanup().unwrap();
 }
 
-#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn db_space_copy_command_preserves_lineage_and_content() {
     let source_authority = temporary_authority("grax-r7b-db-space-copy-source");
     let source = source_authority.path().unwrap();
     let destination_authority = temporary_authority("grax-r7b-db-space-copy-destination");
     let destination = destination_authority.path().unwrap();
-    let SeededSource {
-        lineage,
-        node,
-        edge,
-    } = seed_db_space_source(&source_authority);
+    let (lineage, node, edge) = seed_db_space_source(&source_authority);
 
     let copied = Command::new(env!("CARGO_BIN_EXE_db-space"))
         .args([
@@ -275,14 +271,8 @@ fn db_space_copy_command_preserves_lineage_and_content() {
     source_authority.checked_cleanup().unwrap();
 }
 
-struct SeededSource {
-    lineage: DatabaseId,
-    node: NodeId,
-    edge: EdgeId,
-}
-
 /// Create a closed database of two nodes and one edge at the authority's path.
-fn seed_db_space_source(authority: &TemporaryCleanupAuthority) -> SeededSource {
+fn seed_db_space_source(authority: &TemporaryCleanupAuthority) -> (DatabaseId, NodeId, EdgeId) {
     let database =
         OwnedTemporaryDatabase::create(authority, |path| Database::create(path)).unwrap();
     let node = database
@@ -305,11 +295,7 @@ fn seed_db_space_source(authority: &TemporaryCleanupAuthority) -> SeededSource {
             BTreeMap::from([(PropKeyId(2), Value::Int(7))]),
         )
         .unwrap();
-    SeededSource {
-        lineage: database.handle().database_id(),
-        node,
-        edge,
-    }
+    (database.handle().database_id(), node, edge)
 }
 
 /// Maintain the closed database at `path` until there is nothing left to do.

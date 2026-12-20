@@ -150,6 +150,28 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   mutation caps; an unbounded single-statement bulk update (`MATCH (n) SET …` over a whole large
   graph) exceeds those bounds, so callers use batches (e.g. `SKIP`/`LIMIT` windows). This is a
   documented v1 user-facing limit.
+- **Governed memory for the pending write.** A foreground `WriteTxn` reserves its logical byte
+  charge on the per-`Database` governor (the write-overlay class) as the charge grows, and releases
+  the reservation when the transaction ends (commit, rollback, drop, failure, panic or unwind),
+  before the write lane is handed to the next writer, so a queued writer never observes a previous
+  transaction's reservation. A growth the governor refuses poisons the transaction exactly like a
+  crossed cap (rollback-only, typed resource error, counters unchanged); the caps are checked
+  first, so at the pending-charge boundary `WriteTooLarge` wins over a governor refusal (reservations taken earlier, such as an accumulator's or a detach's staging, can refuse before a cap is reached). A refusal of this pending charge leaves
+  reads on the transaction available, as a crossed cap does. That guarantee is limited to the
+  pending charge: reads during an active bulk `ingest` remain refused, and a counter-related
+  poison (a failed counter flush, or a refused counter reservation, even when the flush succeeds)
+  keeps blocking reads and keeps its own error. Inside a bulk `ingest` a failing counter flush
+  also replaces the pending-charge error. A refused write changes no committed row or counter:
+  the poisoned transaction's reservation is released when it ends, and a later write that is
+  funded and admitted can commit normally (a governor that is still full continues to refuse it).
+  Maintenance transactions (index backfill and cleanup segments, failed-generation reclaim and
+  job-history pruning) are not charged for a pending batch. They make progress with no free
+  memory when the write lane admits them immediately; a maintenance writer that must queue
+  reserves its waiter charge, as before, and can still be refused. The exemption is not a small
+  fixed bound on the memory those writes use: an index segment is bounded by the scheduler batch
+  size, reclaim's pending changes scale with the number of eligible failed generations (each
+  retired generation performs several writes), and pruning's scale with the number of terminal
+  job rows above the history cap.
 - **Maintenance jobs** (index build/drop) have a **separate bounded-batch contract** (ADR-060), one
   bounded transaction per `WriteGate` acquisition.
 
@@ -192,9 +214,51 @@ which still carries the rest. A failed flush or compaction returns an error and 
 figure is read before the lane is handed back. `maintain` returns the outcome alone. Scheduler pause, cache builds
 and reset and effect-consumer quiescence remain the design.
 
-- **Backup and copy — not implemented.** There is **no supported way to copy or back up a database**:
-  the copy operation refuses a directory database, and copying the files by hand is not supported.
-  The planned offline backup: after a successful drain, close/drop the inner store handle for the
+- **Copy — supported for a closed database.** `copy_database` takes the source's engine lock for the
+  whole call (another process holding it is `DatabaseBusy`), copies only the engine's own files into a
+  private staging directory beside the destination, flushes each file and the directory, publishes by
+  a no-replace rename and flushes the parent. The copy of a complete Grax store opens with the source's
+  identity; a copy shares no file with its source. Copying files by hand is not supported.
+  - *What is copied.* A directory that holds a complete set of column families is copied as it is,
+    and Grax does not check its initialization metadata: a complete Grax store copies, opens and
+    reports the same identity, while a directory left by an interrupted create copies as one and
+    need not open. A source or destination in use, a symlinked spelling, a destination inside the source, an
+    entry the engine does not own, or a platform that cannot anchor the copy (only Apple, Linux and
+    Android can) is refused before anything is created.
+  - *The lock guarantee.* It holds for a `LOCK` that is a single-link, empty, regular file, found by
+    name without following links; anything else is refused as not a closed store. After the lock is
+    taken, before publication and after the final flush, the call checks that the source path still
+    names the directory it pinned and that the name `LOCK` still reaches the locked file as its only
+    link. A replacement it detects keeps the copy from completing, but a process that opens a
+    replacement lock file may be admitted before the check detects it. All of this assumes that the
+    source and destination parents name the same directories for the whole call. Accepted
+    residue: two stores in one process whose lock files reach one inode by symlink or hard link
+    (including a nonempty file serving as the lock inode); bind-mount and other aliases that give one
+    directory two paths; engine behaviour that sets no emptiness requirement on a lock inode;
+    non-Grax code in the process that opens and closes lock inodes; an external `ln` to the source
+    `LOCK` during the copy; and another process's failed open, which can rotate `LOG`, so a changed
+    `LOG` is not evidence of a copy fault.
+  - *Hard links.* Source files other than `LOCK` that are hard-linked elsewhere are copied by content
+    and do not stop the copy.
+    The copy shares nothing with them, but another clone that still writes a shared file is not
+    detected.
+  - *Failure.* A failure before publication removes only the attempt's own staging directory. After
+    publication the destination is rolled back and ends absent and durable; absent with durability
+    unproven (the parent flush failed); partly removed, with the rest left in a `.grax-destroy-<id>`
+    directory and never put back; retained as the filled attempt directory, whose contents and
+    durability are not asserted (the rollback rename failed); or in a state the error calls unknown.
+    A cleanup failure is reported with the failure that caused it and names what is kept (`retained
+    at`). A destination another actor created independently is not removed: an object found not to be
+    the attempt's directory before it is moved aside stays in place and the error says it was
+    replaced; one found after it was moved aside is put back by a no-replace rename, and when that
+    fails it stays at the `.grax-destroy-<id>` location the error names. When the content is removed
+    but its `.grax-destroy-<id>` directory cannot be, that directory remains, empty. A full device is
+    `NoSpace` when cleanup succeeded and an I/O error naming both failures when it did not.
+  - *Leftovers.* Delete a `.grax-copy-dir-*` or `.grax-destroy-*` directory beside the destination
+    only after confirming that its attempt is abandoned. An unlocked or absent `LOCK` alone is not
+    enough.
+- **Backup — not implemented.** There is **no supported backup of a database**. The planned offline
+  backup: after a successful drain, close/drop the inner store handle for the
   **entire copy** into a **same-filesystem staging directory**, fsync files + directory, **atomically
   rename**, fsync parent, then reopen (the path stays claimed throughout). The manifest records
   **database UUID, `commit_seq`, Grax schema/codec version, engine version, size, checksum**; restore
@@ -259,7 +323,7 @@ compacted away — the registry reports its age).
 | Constant | Provisional default | Owner / notes |
 |----------|--------------------|---------------|
 | `max_write_mutations` | `1_000_000` | per explicit `WriteTxn`, cumulative |
-| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative |
+| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative; also the write lane, which counts against the memory ceiling at create and open |
 | `max_detach_relationships` | `100_000` | preflighted; `WriteTooLarge` above |
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |

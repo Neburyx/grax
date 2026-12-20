@@ -22,17 +22,35 @@ mod phase5_config {
     /// here so BINDING #2 can prove the read-cap check runs before the memory calc.
     const READ_CAP_REASON: &str = "max_read_concurrency exceeds the database's max_open_read_txns";
 
-    /// Build a synthetic capacity snapshot.
+    /// Build a synthetic capacity snapshot with no write lane.
     fn cap(
         total_ceiling: usize,
         store_cache: usize,
         fixed_floors: usize,
         max_open_read_txns: u64,
     ) -> DatabaseCapacity {
+        cap_with_lane(
+            total_ceiling,
+            store_cache,
+            fixed_floors,
+            0,
+            max_open_read_txns,
+        )
+    }
+
+    /// Build a synthetic capacity snapshot with a write lane.
+    fn cap_with_lane(
+        total_ceiling: usize,
+        store_cache: usize,
+        fixed_floors: usize,
+        write_lane: usize,
+        max_open_read_txns: u64,
+    ) -> DatabaseCapacity {
         DatabaseCapacity {
             total_ceiling,
             store_cache,
             fixed_floors,
+            write_lane,
             max_open_read_txns,
         }
     }
@@ -187,8 +205,50 @@ mod phase5_config {
         assert!(cfg.validate(&c).is_ok());
     }
 
+    #[test]
+    fn write_lane_term_alone_makes_a_config_unfunded() {
+        // 8 x 16 MiB readers: 256 + 1 + 128 = 385 MiB passes without a lane, but a 700 MiB lane
+        // makes 1085 MiB > 1024 MiB. The lane is the only term that changed.
+        let cfg = ServerConfig {
+            max_read_concurrency: 8,
+            min_per_query_budget: 16 * MIB,
+            ..ServerConfig::default()
+        };
+        assert!(cfg.validate(&cap(1024 * MIB, 256 * MIB, MIB, 128)).is_ok());
+        match cfg.validate(&cap_with_lane(1024 * MIB, 256 * MIB, MIB, 700 * MIB, 128)) {
+            Err(Error::InvalidServerConfig(msg)) => assert!(msg.contains("write_lane"), "{msg}"),
+            other => panic!("expected the unfunded InvalidServerConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn write_lane_term_equality_passes_and_one_byte_over_fails() {
+        // 100 + 10 + 60 (lane) + 3 * 10 = 200 == 200 passes; one more lane byte fails.
+        let cfg = ServerConfig {
+            max_read_concurrency: 3,
+            min_per_query_budget: 10,
+            ..ServerConfig::default()
+        };
+        assert!(cfg.validate(&cap_with_lane(200, 100, 10, 60, 8)).is_ok());
+        assert_invalid_config(cfg.validate(&cap_with_lane(200, 100, 10, 61, 8)));
+    }
+
+    #[test]
+    fn write_lane_addition_overflow_is_rejected() {
+        // store_cache + fixed_floors = 10 succeeds, then + write_lane (usize::MAX) overflows.
+        let cfg = ServerConfig {
+            max_read_concurrency: 1,
+            min_per_query_budget: 0,
+            ..ServerConfig::default()
+        };
+        match cfg.validate(&cap_with_lane(usize::MAX, 5, 5, usize::MAX, 1000)) {
+            Err(Error::InvalidServerConfig(msg)) => assert_eq!(msg, "memory floor sum overflow"),
+            other => panic!("expected the floor-sum overflow InvalidServerConfig, got {other:?}"),
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
-    // BINDING #1 — reject the checked_mul overflow AND both checked_add overflow sites
+    // BINDING #1 — reject the checked_mul overflow AND all three checked_add overflow sites
     // ---------------------------------------------------------------------------------------------
 
     #[test]

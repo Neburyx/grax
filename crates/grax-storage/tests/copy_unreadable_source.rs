@@ -1,5 +1,5 @@
 //! `copy_database` from a source file that cannot be read.
-#![cfg(unix)]
+#![cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 
 use grax_storage::{copy_database, destroy_database, Database, StorageError};
 use std::os::unix::fs::PermissionsExt;
@@ -18,7 +18,6 @@ fn unique_dir(tag: &str) -> PathBuf {
     dir
 }
 
-#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
 #[test]
 fn copy_of_unreadable_source_fails_and_leaves_nothing_in_destination_dir() {
     let source_dir = unique_dir("src");
@@ -31,7 +30,7 @@ fn copy_of_unreadable_source_fails_and_leaves_nothing_in_destination_dir() {
     // Fails closed rather than skipping: a process that ignores file modes (root) cannot run this test.
     let enforced = std::fs::File::open(&source).is_err();
     if !enforced {
-        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
         destroy_database(&source).unwrap();
         std::fs::remove_dir_all(&source_dir).unwrap();
         std::fs::remove_dir_all(&dest_dir).unwrap();
@@ -40,7 +39,7 @@ fn copy_of_unreadable_source_fails_and_leaves_nothing_in_destination_dir() {
 
     let result = copy_database(&source, &destination);
 
-    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         matches!(result, Err(StorageError::Io(_))),
         "expected an I/O error, got {result:?}"

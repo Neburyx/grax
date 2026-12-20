@@ -908,8 +908,9 @@ Person\tnm004\tProfession\tactress\tHAS_PROFESSION
                 paths[4].as_str(),
                 "--batch",
                 "2",
+                // 384 MiB: the 256 MiB write lane, the 32 MiB cache and the 1 MiB floor need 289.
                 "--ceiling-mib",
-                "128",
+                "384",
                 "--cache-mib",
                 "32",
             ];
@@ -929,7 +930,7 @@ Person\tnm004\tProfession\tactress\tHAS_PROFESSION
 
     fn budget() -> Budget {
         Budget {
-            ceiling_mib: 128,
+            ceiling_mib: 384,
             cache_mib: 32,
         }
     }

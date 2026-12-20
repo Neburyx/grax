@@ -7,7 +7,8 @@ use std::path::Path;
 use crate::kv::identity::{refuse_existing_target, reject_foreign_shape, EngineIdentity};
 use crate::kv::lifecycle::{
     measure_target_physical_bytes, path_traverses_symlink, resolve_portable_target,
-    DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
+    ClosedSourceGuard, DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
+    PayloadStep,
 };
 use crate::StorageError;
 
@@ -49,21 +50,67 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
         kind == DatabaseTargetKind::Directory
     }
 
-    fn validate_copy_source(source: &DatabaseTarget) -> Result<(), StorageError> {
-        Err(copy_unsupported(source.path()))
+    fn admit_closed_source(source: &DatabaseTarget) -> Result<ClosedSourceGuard, StorageError> {
+        match source {
+            DatabaseTarget::ExistingDirectory { .. } => ClosedSourceGuard::acquire(source, "LOCK"),
+            _ => Err(StorageError::Io(format!(
+                "copy source is not a directory database: {}",
+                source.path().display()
+            ))),
+        }
+    }
+
+    fn validate_copy_source(
+        source: &DatabaseTarget,
+        guard: &ClosedSourceGuard,
+    ) -> Result<(), StorageError> {
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        {
+            let path = source.path();
+            super::copy_inventory::require_owned_files(path, guard)?;
+            let site = Site::ManifestListing {
+                shape_recognised: true,
+                path,
+            };
+            let listed = listed_families(path).map_err(|error| engine_status(&error, site))?;
+            if !is_complete_family_set(&listed) {
+                return Err(StorageError::Io(format!(
+                    "copy source column families are not exactly the Grax set: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        {
+            let _ = guard;
+            Err(copy_unsupported(source.path()))
+        }
     }
 
     fn create_copy_attempt(
         destination: &DatabaseTarget,
     ) -> Result<DatabaseCopyAttempt, StorageError> {
-        Err(copy_unsupported(destination.path()))
+        DatabaseCopyAttempt::create_store(destination.lock_identity())
     }
 
     fn copy_closed(
         source: &DatabaseTarget,
-        _attempt: &mut DatabaseCopyAttempt,
+        guard: &ClosedSourceGuard,
+        attempt: &mut DatabaseCopyAttempt,
+        before_entry: &mut dyn FnMut(&Path) -> Result<(), StorageError>,
+        step: &mut dyn FnMut(PayloadStep, &Path) -> std::io::Result<()>,
     ) -> Result<(), StorageError> {
-        Err(copy_unsupported(source.path()))
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        {
+            let staging = attempt.staging_directory()?;
+            super::copy_files::copy_owned_files(source.path(), guard, staging, before_entry, step)
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        {
+            let _ = (guard, attempt, before_entry, step);
+            Err(copy_unsupported(source.path()))
+        }
     }
 
     fn destroy(target: &DatabaseTarget) -> Result<(), StorageError> {
@@ -88,8 +135,9 @@ impl DatabaseLifecycle for RocksDatabaseLifecycle {
     }
 }
 
-/// The shared directory-copy attempt cannot be built from outside the lifecycle module, so a
-/// directory database is not copied yet. Refusing creates no destination.
+/// A directory database is copied only where the copy can be anchored. Refusing creates no
+/// destination.
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 fn copy_unsupported(path: &Path) -> StorageError {
     StorageError::Io(format!(
         "copying a directory database is not supported: {}",
@@ -469,18 +517,32 @@ mod tests {
     }
 
     #[test]
-    fn copy_is_refused_and_creates_nothing() {
+    fn the_adapter_copies_a_closed_store_and_a_consumed_attempt_has_nowhere_to_copy() {
         let dir = ScratchDir::new();
         drop(open_or_create_native(&dir.store()).unwrap());
         let destination = dir.root().join("copy");
         let before = tree_contents(dir.root());
 
-        let source = resolve(&dir.store());
-        assert!(RocksDatabaseLifecycle::validate_copy_source(&source).is_err());
-        let target = resolve(&destination);
-        assert!(RocksDatabaseLifecycle::create_copy_attempt(&target).is_err());
-        let mut attempt = DatabaseCopyAttempt::Directory { ownership: None };
-        assert!(RocksDatabaseLifecycle::copy_closed(&source, &mut attempt).is_err());
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        {
+            let source = resolve(&dir.store());
+            let guard = ClosedSourceGuard::acquire(&source, "LOCK").unwrap();
+            RocksDatabaseLifecycle::validate_copy_source(&source, &guard).unwrap();
+            let copy = |attempt: &mut DatabaseCopyAttempt| {
+                RocksDatabaseLifecycle::copy_closed(
+                    &source,
+                    &guard,
+                    attempt,
+                    &mut |_| Ok(()),
+                    &mut |_, _| Ok(()),
+                )
+            };
+            assert!(copy(&mut DatabaseCopyAttempt::Directory { ownership: None }).is_err());
+            let target = resolve(&destination);
+            let mut attempt = RocksDatabaseLifecycle::create_copy_attempt(&target).unwrap();
+            copy(&mut attempt).unwrap();
+            attempt.cleanup().unwrap();
+        }
 
         assert!(!destination.exists());
         assert_eq!(tree_contents(dir.root()), before);

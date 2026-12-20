@@ -70,13 +70,13 @@ const REASON_BATCH_CAPACITY_TOO_LARGE: &str =
 const REASON_READ_CAP: &str = "max_read_concurrency exceeds the database's max_open_read_txns";
 /// The reason when `max_read_concurrency * min_per_query_budget` overflows `usize` (checked_mul).
 const REASON_BUDGET_OVERFLOW: &str = "read-concurrency budget overflow";
-/// The reason when summing the memory floors (`store_cache + fixed_floors + concurrency`) overflows
-/// `usize` (either checked_add site).
+/// The reason when summing the memory terms (`store_cache + fixed_floors + write_lane +
+/// concurrency`) overflows `usize` (any checked_add site).
 const REASON_FLOOR_OVERFLOW: &str = "memory floor sum overflow";
 /// The reason when the (non-overflowing) required floor exceeds `total_ceiling` — ADR-070's
 /// concurrency-covering inequality is unfunded.
 const REASON_UNFUNDED: &str =
-    "unfunded read concurrency: total_ceiling < store_cache + fixed_floors \
+    "unfunded read concurrency: total_ceiling < store_cache + fixed_floors + write_lane \
                                + max_read_concurrency * min_per_query_budget";
 const REASON_ZERO_DEFAULT_QUERY_DEADLINE: &str = "default_query_deadline must be greater than zero";
 const REASON_ZERO_MAX_QUERY_DEADLINE: &str = "max_query_deadline must be greater than zero";
@@ -206,7 +206,7 @@ impl ServerConfig {
     ///    most that many concurrent read snapshots may be open). Run before the memory check so a
     ///    read-cap breach is reported as such even when the memory arithmetic would also fail/overflow.
     /// 3. **concurrency-covering memory inequality** (ADR-070) — `total_ceiling >= store_cache +
-    ///    fixed_floors + max_read_concurrency * min_per_query_budget`, fully overflow-checked
+    ///    fixed_floors + write_lane + max_read_concurrency * min_per_query_budget`, fully overflow-checked
     ///    (`checked_mul` for the concurrency term; `checked_add` for each floor sum). Equality passes
     ///    (an exactly-funded config is valid).
     ///
@@ -283,6 +283,7 @@ impl ServerConfig {
         let required = cap
             .store_cache
             .checked_add(cap.fixed_floors)
+            .and_then(|x| x.checked_add(cap.write_lane))
             .and_then(|x| x.checked_add(concurrency))
             .ok_or(grax::Error::InvalidServerConfig(REASON_FLOOR_OVERFLOW))?;
         if required > cap.total_ceiling {

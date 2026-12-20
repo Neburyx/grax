@@ -13,7 +13,9 @@ document makes no claim that doing so would be simple.
 `DatabaseLifecycle` includes the selected physical-byte observation. Its implementation must accept
 both neutral file and directory targets even when the selected backend's create/open admission is
 narrower; target measurement is a lifecycle capability, not permission to open that target kind as
-a database. Copying a directory database is refused with a typed error and creates nothing.
+a database. Copying a directory database is the lifecycle's too: the adapter names the engine's lock file and
+its file grammar and copies the files, and the neutral code owns the staging directory, its
+publication and the rollback.
 
 `DatabaseLifecycle` also names the engine it implements (`ENGINE`). Create writes that name into the
 database's metadata and an open rejects a schema or engine mismatch and reports both. It is a

@@ -241,6 +241,39 @@ mod phase5_service_claim {
         // The two floors fit under the ceiling (ADR-070's already-validated half).
         assert!(cap.store_cache + cap.fixed_floors <= cap.total_ceiling);
         assert_eq!(cap.max_open_read_txns, db.max_open_read_txns());
+        // The default lane is the default `max_write_bytes`, a distinct term from both floors.
+        assert_eq!(
+            cap.write_lane as u64,
+            WriteLimits::default().max_write_bytes
+        );
+        assert!(cap.store_cache + cap.fixed_floors + cap.write_lane <= cap.total_ceiling);
+
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn memory_capacity_reports_a_non_default_write_lane() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("mem-capacity-lane").unwrap(),
+        );
+        let limits = WriteLimits {
+            max_write_bytes: 12 << 20,
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .unwrap();
+        let cap = owned.handle().memory_capacity();
+        assert_eq!(
+            cap.write_lane,
+            12 << 20,
+            "the lane reads the configured byte cap"
+        );
+        assert_ne!(
+            cap.write_lane as u64,
+            WriteLimits::default().max_write_bytes
+        );
 
         owned.close().unwrap();
     }

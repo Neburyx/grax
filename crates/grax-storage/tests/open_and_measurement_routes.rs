@@ -3,6 +3,7 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 
+mod contender;
 mod holder;
 mod tree_snapshot;
 
@@ -12,12 +13,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use contender::{run_open_contender, Outcome};
 use grax_core::{PropMap, Value};
 use grax_storage::{
     database_physical_bytes, destroy_database, CompatibilityMismatch, Database,
     MeasurementAvailability, StorageError,
 };
-use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use holder::Holder;
 use tree_snapshot::{
     assert_same, await_quiet, observe, snapshot, Entry, Observation, Sandbox, Snapshot,
@@ -27,12 +29,20 @@ const ENTRY: &str = "open_holder_child_entrypoint";
 const READY: Duration = Duration::from_secs(10);
 const RELEASE: Duration = Duration::from_secs(15);
 
+const CONTENDER_ENTRY: &str = "open_contender_child_entrypoint";
+
 type Rows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
 
 /// The child entry point for the holder started by the refused-open test.
 #[test]
 fn open_holder_child_entrypoint() {
     holder::child_body();
+}
+
+/// The child entry point for the contender started by the snapshot test.
+#[test]
+fn open_contender_child_entrypoint() {
+    contender::child_body();
 }
 
 /// A cleanup authority and its guard; the guard exists before anything is created under it.
@@ -552,4 +562,33 @@ fn a_same_process_contender_is_refused_before_the_engine_is_touched_and_the_incu
     destroy_database(&store).unwrap();
     assert_absent(&store);
     sandbox.finish().unwrap();
+}
+
+#[test]
+fn a_snapshot_of_a_live_store_keeps_its_engine_lock() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("snapshot-lock").unwrap());
+    let store = authority.path().unwrap();
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+
+    // The snapshot reads every regular file of the open store; the empty `LOCK` must be among them
+    // and must not be opened.
+    let tree = snapshot(&store);
+    let lock = tree
+        .get(Path::new("LOCK"))
+        .expect("the snapshot lists LOCK");
+    assert_eq!((lock.kind.as_str(), lock.length), ("file", 0));
+    assert_eq!(lock.bytes.as_deref(), Some(&[][..]));
+    assert_eq!(
+        run_open_contender(&authority, CONTENDER_ENTRY),
+        Outcome::Busy,
+        "the snapshot released the store's lock"
+    );
+
+    drop(owned);
+    assert_eq!(
+        run_open_contender(&authority, CONTENDER_ENTRY),
+        Outcome::Opened
+    );
+    authority.checked_cleanup().unwrap();
 }

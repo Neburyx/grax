@@ -18,6 +18,7 @@ mod read;
 mod record;
 mod registry;
 mod scheduler;
+mod shutdown;
 mod stats;
 pub mod tables;
 
@@ -68,6 +69,7 @@ pub use read::{LocalRead, SnapshotRead};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
 pub use scheduler::{IndexScheduler, SchedulerConfig, SchedulerJoinError, SchedulerState};
+pub use shutdown::{Alive, CloseCause, CloseError, CloseLimits, CloseReport, CloseStep};
 pub use stats::StoreGraphStats;
 
 use crate::kv::{

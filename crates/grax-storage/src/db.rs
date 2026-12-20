@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
+mod shutdown;
 
 type PropMap = BTreeMap<grax_core::PropKeyId, Value>;
 

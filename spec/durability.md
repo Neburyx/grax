@@ -100,6 +100,23 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
 - Both are **held for the database's whole lifetime**, exclusive maintenance included, which runs on
   the open store (§6). A crash releases the engine's lock via OS handle semantics (**no stale PID
   files**).
+- **Explicit close.** `Database::close` consumes the last handle and releases the path for another
+  open in this process. It is refused, returning the handle usable and changing nothing, while a
+  clone, a snapshot or an unfinished cursor (a read pin retained by a lease or an unfinished
+  cursor), an index scheduler or a registered write transaction (a leaked one stays registered)
+  holds the database; nothing waits for a holder. The refusal names what it saw. `shared_core` is
+  authoritative for exclusivity only: the registry and the scheduler are checked independently and
+  each refuses on its own (a leaked write transaction refuses with `shared_core` false), and the
+  other figures are observations that can disagree when holders come and go.
+  A close is also refused when its time limit (`CloseLimits::time_limit`, thirty seconds by
+  default, counted from the start of the call) has passed, which includes zero, and a limit too
+  long to add to the clock, or above 2^62 microseconds (itself accepted), is an I/O error. That
+  figure is the API's conservative safety ceiling, and acceptance below it also depends on the
+  clock's representable range. Closing
+  the last handle destroys it as dropping it does: the engine closes, then the path lock is
+  released. The report's elapsed time includes that destruction, which is not interrupted. A
+  failure carries the elapsed time and the limit. `Database::oldest_read_age` reports the age of
+  the oldest retained read pin.
 - **Canonical-path / symlink** aliases are resolved so they cannot bypass the lock.
 - **Hard links are not refused:** a database is a directory, and nothing checks for hard links to the
   files inside it. Size figures count a shared file in each directory that holds it.
@@ -412,6 +429,7 @@ compacted away — the registry reports its age).
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |
 | `max_write_batch_size` | `32` | server plain-write coalescing; `1` disables (ADR-087) |
 | `maintenance_drain_timeout` | `30s` | **Partly available**: `MaintenanceLimits::drain_timeout` bounds the wait for the write lane and then the wait for open reads to end, one deadline counted from entry (see §6); zero waits for neither, and a bound too large to represent is unlimited. `Busy` on timeout |
+| `close_time_limit` | `30s` | `CloseLimits::time_limit`: refuses a close whose limit has passed; checked before the close's steps, never inside one (see §4) |
 | `max_index_key_bytes` | `2_048` | encoded `OrderKey`; oversize ⇒ unencodable. A fixed constant today, not configurable |
 | `max_result_nesting_depth` | `64` | `ResultCell` recursion; `ResourceLimit` above. A fixed constant today, not configurable |
 | `max_log_event_bytes` | `16_384` (16 KiB) | logging record ceiling (ADR-054) |

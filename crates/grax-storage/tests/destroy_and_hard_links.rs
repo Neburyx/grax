@@ -68,7 +68,7 @@ fn store_with_tables(path: &Path) -> Vec<String> {
     // same across two consecutive cycles (the strongest check the public maintenance outcome gives).
     let mut previous: Option<Vec<String>> = None;
     for _ in 0..5 {
-        let mut reopened = Database::open(path).unwrap();
+        let reopened = Database::open(path).unwrap();
         let quiet = reopened.maintain().unwrap() == MaintenanceOutcome::AlreadyAtFixedPoint;
         drop(reopened);
         let tables: Vec<String> = names_in(path)

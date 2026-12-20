@@ -5,7 +5,10 @@ use crate::{lock::PathLock, StorageError};
 use std::path::{Path, PathBuf};
 
 mod backup;
-pub(crate) use backup::backup_store;
+#[cfg(any(test, feature = "fault-injection"))]
+pub use backup::SpaceCheck;
+pub(crate) use backup::{backup_store, backup_supported, Bounds};
+pub use backup::{BackupProbe, BackupStep};
 
 /// Storage-neutral backing kind for an existing database target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

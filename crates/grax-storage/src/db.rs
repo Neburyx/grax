@@ -48,9 +48,7 @@ use grax_core::{
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
@@ -494,6 +492,8 @@ struct DatabaseInner {
     /// In-segment barrier for deterministic cross-crate tests (always present; `_for_test` naming
     /// signals test-only use). Unused in production paths.
     seg_gate: SegmentGate,
+    /// Set while a backup of this database runs, so a second one is refused.
+    backup_claim: AtomicBool,
     /// Test-only fault hook (Slice 03): when set, the next `begin_write_with_permit` fails at the
     /// store `begin_write` step *after* the write permit is already acquired, to prove that failure
     /// releases the permit and all accounting. Absent from production/dependency builds.
@@ -922,6 +922,7 @@ impl Database {
                 scheduler_hook: Mutex::new(None),
                 post_commit_wakes: AtomicU64::new(0),
                 seg_gate: SegmentGate::new(),
+                backup_claim: AtomicBool::new(false),
                 #[cfg(test)]
                 fail_store_begin_write: AtomicBool::new(false),
             }),

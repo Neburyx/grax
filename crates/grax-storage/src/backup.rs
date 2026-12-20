@@ -1,5 +1,7 @@
 //! The record of one online backup.
 
+use std::time::Duration;
+
 use grax_core::DatabaseId;
 
 use crate::EngineIdentity;
@@ -19,4 +21,26 @@ pub struct BackupReport {
     pub schema: u32,
     /// The storage engine that wrote the store.
     pub engine: EngineIdentity,
+}
+
+/// How long a backup may wait and run.
+///
+/// Both bounds are measured from the start of the call. A bound that has already passed refuses
+/// the call even when the write lane is free, so a zero `lane_wait` always refuses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BackupLimits {
+    /// How long the call may wait for the write lane.
+    pub lane_wait: Duration,
+    /// How long the whole call may take. It is checked between the steps of the call; the
+    /// engine's checkpoint, once started, is not interrupted.
+    pub time_limit: Duration,
+}
+
+impl Default for BackupLimits {
+    fn default() -> Self {
+        Self {
+            lane_wait: Duration::from_secs(30),
+            time_limit: Duration::from_secs(3600),
+        }
+    }
 }

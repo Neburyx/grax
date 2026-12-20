@@ -88,6 +88,13 @@ pub(crate) trait DatabaseOwner: Sized {
         expect(dead_code, reason = "only the anchored backup calls it")
     )]
     fn checkpoint(&self, destination: &Path) -> Result<(), StorageError>;
+    /// The memory the engine holds in unflushed tables, summed over every family: an estimate of
+    /// what a checkpoint must write, not a bound on it.
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+        expect(dead_code, reason = "only the anchored backup calls it")
+    )]
+    fn memtable_bytes(&self) -> Result<u64, StorageError>;
 }
 
 pub(crate) type SelectedDatabaseOwner = super::rocks_impl::RocksDatabaseOwner;

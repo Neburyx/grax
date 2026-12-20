@@ -169,6 +169,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
     fn checkpoint(&self, destination: &Path) -> Result<(), StorageError> {
         self.checkpoint_to(destination)
     }
+
+    fn memtable_bytes(&self) -> Result<u64, StorageError> {
+        self.memtable_bytes_total()
+    }
 }
 
 /// The one error a layout finding becomes: a migration-required rejection of a RocksDB store that

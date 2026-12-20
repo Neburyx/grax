@@ -20,7 +20,7 @@ mod scheduler;
 mod stats;
 pub mod tables;
 
-pub use backup::BackupReport;
+pub use backup::{BackupLimits, BackupReport};
 pub use catalog::{DictCache, DictKind, RefCatalog, StoreCatalog};
 pub use db::{
     Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,
@@ -44,6 +44,9 @@ pub use kv::lifecycle::{
 pub use kv::lifecycle::{
     copy_database_probed, AttemptStep, CopyProbe, PayloadStep, PublicationStep,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use kv::lifecycle::{BackupProbe, BackupStep, SpaceCheck};
 pub use lock::PathLock;
 pub use prop_index::{
     CatalogRow, Generation, IndexDefinitionRow, IndexId, IndexJobId, IndexJobProjection,

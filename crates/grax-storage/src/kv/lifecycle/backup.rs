@@ -6,15 +6,166 @@
 //! established that way, or any mismatch of identity, keeps the staging directory and removes
 //! nothing from it. Only a staging directory with no child of the checkpoint is removed.
 
+use std::time::{Duration, Instant};
+
+use crate::StorageError;
+
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 pub(crate) use anchored::backup_store;
+
+/// A place in a backup where the total time limit is checked and a test may force it to run out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+    allow(dead_code, reason = "only the anchored backup reaches most of these")
+)]
+pub enum BackupStep {
+    /// The call has begun.
+    Entry,
+    /// The destination is admitted; the write lane is next.
+    Admitted,
+    /// The lane is held; the cut and the free-space check are next.
+    LaneHeld,
+    /// The free-space check passed; the staging directory is next.
+    Preflighted,
+    /// The staging directory exists; the child names are claimed next, and an expiry here is acted
+    /// on only once they are.
+    Allocated,
+    /// Immediately before the engine's checkpoint.
+    BeforeEngine,
+    /// The checkpoint is made and its directory locked.
+    EngineReturned,
+    /// The payload is about to move into the staging directory.
+    MoveUp,
+    /// The staging directory is about to be flushed.
+    Flush,
+    /// The staging directory is about to be renamed to the destination.
+    Publish,
+}
+
+/// One free-space comparison the preflight made.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(any(test, feature = "fault-injection")),
+    allow(
+        dead_code,
+        reason = "the fields are read only by the tests that watch the preflight"
+    )
+)]
+pub struct SpaceCheck {
+    /// The device checked: `"destination"` or `"source"`.
+    pub device: &'static str,
+    /// The free bytes it was given.
+    pub free: u64,
+    /// The estimate of what the backup writes there.
+    pub estimate: u64,
+    /// The estimate and its margin: the least the device must have free.
+    pub required: u64,
+}
+
+/// What a test may set to steer a backup and read afterwards. The default changes nothing.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+    allow(dead_code, reason = "only the anchored backup reads or writes these")
+)]
+pub struct BackupProbe {
+    /// Free bytes to report for the destination's device instead of the system's figure.
+    pub destination_free_bytes: Option<u64>,
+    /// Free bytes to report for the source's device.
+    pub source_free_bytes: Option<u64>,
+    /// The engine's memtable size: `Some(None)` is a size the engine did not report.
+    pub memtable_bytes: Option<Option<u64>>,
+    /// Whether the source and the destination's parent are one device.
+    pub same_device: Option<bool>,
+    /// The boundary at which the total time limit is treated as spent.
+    pub expire_at: Option<BackupStep>,
+    /// Treat the limit as spent at every check after the destination is published.
+    pub expire_after_publish: bool,
+    /// Every boundary reached, in order, the one that expired included.
+    pub reached: Vec<BackupStep>,
+    /// How many times the engine's checkpoint was called.
+    pub engine_calls: u64,
+    /// Every free-space comparison made, all of them recorded before the first refusal.
+    pub space_checks: Vec<SpaceCheck>,
+    /// Set once the time limit is treated as spent for good.
+    #[doc(hidden)]
+    pub expired: bool,
+}
+
+/// The time bounds of one backup and the probe that watches them.
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+    allow(
+        dead_code,
+        reason = "only the anchored backup reads the lane bound and the probe"
+    )
+)]
+pub(crate) struct Bounds<'a> {
+    total: Instant,
+    lane: Instant,
+    probe: &'a mut BackupProbe,
+}
+
+impl<'a> Bounds<'a> {
+    /// Both bounds run from `entry`; the lane's never passes the total. A limit that cannot be
+    /// added to the clock is an I/O error.
+    pub(crate) fn new(
+        entry: Instant,
+        lane_wait: Duration,
+        time_limit: Duration,
+        probe: &'a mut BackupProbe,
+    ) -> Result<Self, StorageError> {
+        let at = |limit: Duration| {
+            entry
+                .checked_add(limit)
+                .ok_or_else(|| StorageError::Io(format!("backup limit {limit:?} is out of range")))
+        };
+        let total = at(time_limit)?;
+        Ok(Self {
+            total,
+            lane: at(lane_wait)?.min(total),
+            probe,
+        })
+    }
+
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
+        allow(dead_code, reason = "only the anchored backup waits for the lane")
+    )]
+    pub(crate) fn lane_deadline(&self) -> Instant {
+        self.lane
+    }
+
+    /// Records `step`, and refuses to go on when the total limit is spent.
+    pub(crate) fn reach(&mut self, step: BackupStep) -> Result<(), StorageError> {
+        self.probe.reached.push(step);
+        if self.probe.expire_at == Some(step) || self.probe.expired || Instant::now() >= self.total
+        {
+            Err(StorageError::DeadlineExceeded)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Whether this platform can anchor a backup; asked before anything else is looked at.
+pub(crate) const fn backup_supported() -> bool {
+    cfg!(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android"
+    ))
+}
 
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 pub(crate) fn backup_store<O, L>(
     _owner: &O,
     _source: &std::path::Path,
     _destination: &std::path::Path,
-    _lane: impl FnOnce() -> Result<(L, u64), crate::StorageError>,
+    _bounds: &mut Bounds<'_>,
+    _lane: impl FnOnce(Instant) -> Result<L, StorageError>,
+    _cut: impl FnOnce() -> Result<u64, StorageError>,
 ) -> Result<u64, crate::StorageError> {
     Err(crate::StorageError::Io(
         "safe anchored directory copy is unavailable on this platform".to_owned(),
@@ -26,18 +177,21 @@ mod anchored {
     use std::fs::File;
     use std::os::fd::{AsFd, OwnedFd};
     use std::path::Path;
+    use std::time::Instant;
 
     use rustix::fs::{
-        fcntl_lock, fstat, openat, renameat_with, statat, unlinkat, AtFlags, Dir, FileType,
-        FlockOperation, Mode, OFlags, RenameFlags, Stat,
+        fcntl_lock, fstat, open, openat, renameat_with, stat, statat, statvfs, unlinkat, AtFlags,
+        Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat,
     };
     use rustix::io::Errno;
 
+    use super::{BackupProbe, BackupStep, Bounds, SpaceCheck};
     use crate::kv::lifecycle::{
-        copy_failure_with_cleanup, copy_io_error, directory_flags, ensure_lock_shape,
-        path_traverses_symlink, remove_open_directory_contents, retained_or_unknown, unverified,
-        validate_locked_copy_target, validate_owned_directory, widen_identity, DatabaseCopyAttempt,
-        DatabaseLifecycle, DatabaseTarget, OwnedDirectoryTarget, SelectedDatabaseLifecycle,
+        copy_failure_with_cleanup, copy_io_error, database_physical_bytes, directory_flags,
+        ensure_lock_shape, path_traverses_symlink, remove_open_directory_contents,
+        retained_or_unknown, unverified, validate_locked_copy_target, validate_owned_directory,
+        widen_identity, DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget,
+        OwnedDirectoryTarget, PublicationStep, SelectedDatabaseLifecycle,
     };
     use crate::kv::owner::DatabaseOwner;
     use crate::{lock::PathLock, StorageError};
@@ -152,20 +306,29 @@ mod anchored {
     }
 
     /// Backs up a live store, whose engine `owner` holds `source`, into `destination`. `lane`
-    /// takes the write lane and the cut under it; the guard it returns is released once the child
-    /// is locked and the checkpoint is no longer being read. Returns the cut.
+    /// takes the write lane by the deadline it is given; the guard it returns is released once
+    /// the child is locked and the checkpoint is no longer being read. `cut` reads the commit
+    /// the backup will hold, under the lane. Nothing is created before the free-space check
+    /// passes. Returns the cut.
     pub(crate) fn backup_store<O: DatabaseOwner, L>(
         owner: &O,
         source: &Path,
         destination: &Path,
-        lane: impl FnOnce() -> Result<(L, u64), StorageError>,
+        bounds: &mut Bounds<'_>,
+        lane: impl FnOnce(Instant) -> Result<L, StorageError>,
+        cut: impl FnOnce() -> Result<u64, StorageError>,
     ) -> Result<u64, StorageError> {
         let (_destination_claim, target) = admit(source, destination)?;
-        let (guard, cut) = lane()?;
+        bounds.reach(BackupStep::Admitted)?;
+        let guard = lane(bounds.lane_deadline())?;
+        bounds.reach(BackupStep::LaneHeld)?;
+        let cut = cut()?;
+        preflight(owner, source, &target, &mut *bounds.probe)?;
+        bounds.reach(BackupStep::Preflighted)?;
         let mut guard = Some(guard);
         let mut attempt = DatabaseCopyAttempt::create_store(target.lock_identity())?;
         let mut state = State::default();
-        match run(owner, &mut attempt, &target, &mut guard, &mut state) {
+        match run(owner, &mut attempt, &target, bounds, &mut guard, &mut state) {
             Ok(()) => Ok(cut),
             Err((error, fate)) => Err(settle(&mut attempt, error, fate, state.child.take())),
         }
@@ -220,10 +383,14 @@ mod anchored {
         owner: &O,
         attempt: &mut DatabaseCopyAttempt,
         target: &DatabaseTarget,
+        bounds: &mut Bounds<'_>,
         lane: &mut Option<L>,
         state: &mut State,
     ) -> Result<(), Failure> {
         let owned = attempt.directory_ownership().map_err(retain)?;
+        // Looked at at once, but acted on only after the names are claimed and verified absent,
+        // which cleanup needs to be safe.
+        let allocated = bounds.reach(BackupStep::Allocated);
         for name in [CHILD, CHILD_TEMPORARY] {
             if !absent(owned, name).map_err(retain)? {
                 return Err(retain(StorageError::Io(format!(
@@ -242,7 +409,10 @@ mod anchored {
                 ))));
             }
         }
+        allocated.map_err(dispose)?;
         check(owned)?;
+        bounds.reach(BackupStep::BeforeEngine).map_err(dispose)?;
+        bounds.probe.engine_calls += 1;
         let engine = owner.checkpoint(&owned.path.join(CHILD));
         // Looked at whatever the engine returned: a staging path renamed away must not be taken
         // for one that was removed.
@@ -258,18 +428,163 @@ mod anchored {
         }
         let child = state.child.insert(lock_child(owned).map_err(retain)?);
         child.verify(owned).map_err(retain)?;
+        bounds.reach(BackupStep::EngineReturned).map_err(dispose)?;
         // The checkpoint is complete and held by this call, so writers may proceed.
         drop(lane.take());
+        bounds.reach(BackupStep::MoveUp).map_err(dispose)?;
         move_up(owned, child)?;
         if let Some(child) = state.child.take() {
             empty_and_remove_child(owned, child, false).map_err(retain)?;
         }
+        bounds.reach(BackupStep::Flush).map_err(dispose)?;
         attempt
             .finish_payload_with(&mut |_| Ok(()))
             .map_err(dispose)?;
+        bounds.reach(BackupStep::Publish).map_err(dispose)?;
         attempt
-            .publish_with(target.path(), target.lock_identity(), &mut |_, _| Ok(()))
+            .publish_with(target.path(), target.lock_identity(), &mut |step, _| {
+                if step == PublicationStep::ParentFlush && bounds.probe.expire_after_publish {
+                    bounds.probe.expired = true;
+                }
+                Ok(())
+            })
             .map_err(dispose)
+    }
+
+    /// The least a backup must find free, as an estimate: the engine's memtables, which the
+    /// checkpoint flushes into new table files, the write-ahead log and the manifest and options
+    /// files. When the store and its destination are on different devices the engine copies
+    /// every file, so the destination needs the whole store as well, and the source's device
+    /// still needs the flush. Nothing is created and no file is opened.
+    fn preflight<O: DatabaseOwner>(
+        owner: &O,
+        source: &Path,
+        target: &DatabaseTarget,
+        probe: &mut BackupProbe,
+    ) -> Result<(), StorageError> {
+        let parent = target.lock_identity().parent().ok_or_else(|| {
+            StorageError::Io("backup destination has no parent directory".to_owned())
+        })?;
+        let memtables = match probe.memtable_bytes {
+            Some(overridden) => overridden,
+            None => Some(owner.memtable_bytes()?),
+        }
+        .ok_or_else(|| StorageError::Io("the engine reported no memtable size".to_owned()))?;
+        let (wal, files) = inventory(source)?;
+        let incoming = add(&[memtables, wal, files])?;
+        let same = match probe.same_device {
+            Some(same) => same,
+            None => {
+                stat(source).map_err(copy_io_error)?.st_dev
+                    == stat(parent).map_err(copy_io_error)?.st_dev
+            }
+        };
+        let free = |overridden: Option<u64>, path: &Path| match overridden {
+            Some(bytes) => Ok(bytes),
+            None => bytes_available(path),
+        };
+        let mut checks = vec![];
+        if same {
+            checks.push((
+                "destination",
+                free(probe.destination_free_bytes, parent)?,
+                incoming,
+            ));
+        } else {
+            let copied = add(&[database_physical_bytes(source)?, incoming])?;
+            checks.push((
+                "destination",
+                free(probe.destination_free_bytes, parent)?,
+                copied,
+            ));
+            checks.push(("source", free(probe.source_free_bytes, source)?, incoming));
+        }
+        require(probe, &checks)
+    }
+
+    /// The bytes of the write-ahead-log files and of the manifest, options and `CURRENT` files in
+    /// `source`, by status without following links.
+    fn inventory(source: &Path) -> Result<(u64, u64), StorageError> {
+        let directory = open(source, directory_flags(), Mode::empty()).map_err(copy_io_error)?;
+        let (mut wal, mut files) = (0, 0);
+        for entry in Dir::read_from(&directory).map_err(copy_io_error)? {
+            let entry = entry.map_err(copy_io_error)?;
+            let name = entry.file_name();
+            let Some(is_wal) = classify(name.to_bytes()) else {
+                continue;
+            };
+            let status =
+                statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(copy_io_error)?;
+            if !FileType::from_raw_mode(status.st_mode).is_file() {
+                continue;
+            }
+            let size = u64::try_from(status.st_size)
+                .map_err(|_| StorageError::Io(format!("{name:?} has a negative size")))?;
+            if is_wal {
+                wal = add(&[wal, size])?;
+            } else {
+                files = add(&[files, size])?;
+            }
+        }
+        Ok((wal, files))
+    }
+
+    /// `Some(true)` for a write-ahead log, `Some(false)` for a manifest, options or `CURRENT`
+    /// file, and `None` for any other name, judged on the raw bytes so a name that is not UTF-8
+    /// is still counted.
+    pub(super) fn classify(name: &[u8]) -> Option<bool> {
+        if name.ends_with(b".log") {
+            Some(true)
+        } else if name == b"CURRENT"
+            || name.starts_with(b"MANIFEST-")
+            || name.starts_with(b"OPTIONS-")
+        {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Free bytes an unprivileged writer has on the device holding `path`.
+    fn bytes_available(path: &Path) -> Result<u64, StorageError> {
+        let status = statvfs(path).map_err(copy_io_error)?;
+        status
+            .f_bavail
+            .checked_mul(status.f_frsize)
+            .ok_or_else(|| StorageError::Io(format!("free space of {} overflowed", path.display())))
+    }
+
+    fn add(parts: &[u64]) -> Result<u64, StorageError> {
+        parts
+            .iter()
+            .try_fold(0u64, |sum, part| sum.checked_add(*part))
+            .ok_or_else(|| StorageError::Io(format!("backup size estimate overflowed: {parts:?}")))
+    }
+
+    /// Refuses when the free bytes of a device, as `(device, free, estimate)`, fall short of the
+    /// estimate and its margin: a thirty-second of the estimate, and at least a mebibyte. Every
+    /// check is evaluated and recorded before the first shortage is returned.
+    fn require(
+        probe: &mut BackupProbe,
+        checks: &[(&'static str, u64, u64)],
+    ) -> Result<(), StorageError> {
+        let mut refusal = None;
+        for &(device, free, estimate) in checks {
+            let required = add(&[estimate, (estimate / 32).max(1 << 20)])?;
+            probe.space_checks.push(SpaceCheck {
+                device,
+                free,
+                estimate,
+                required,
+            });
+            if free < required && refusal.is_none() {
+                refusal = Some(StorageError::Io(format!(
+                    "not enough free space for a backup on the {device} device: {free} bytes \
+                     free, {required} needed ({estimate} estimated, plus a margin)"
+                )));
+            }
+        }
+        refusal.map_or(Ok(()), Err)
     }
 
     /// Opens the checkpoint directory and creates, locks and verifies a `LOCK` in it. The create
@@ -464,5 +779,26 @@ mod anchored {
             }
             Fate::Dispose | Fate::Retain => retained_or_unknown(error, &path, identity),
         }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+))]
+mod classify_tests {
+    use super::anchored::classify;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    #[test]
+    fn names_are_judged_on_their_raw_bytes() {
+        let odd = OsStr::from_bytes(b"\xff\xfe.log");
+        assert_eq!(classify(odd.as_bytes()), Some(true));
+        assert_eq!(classify(b"000012.log"), Some(true));
+        assert_eq!(classify(b"MANIFEST-000005"), Some(false));
+        assert_eq!(classify(b"OPTIONS-\xff"), Some(false));
+        assert_eq!(classify(b"CURRENT"), Some(false));
+        assert_eq!(classify(b"CURRENT.pending"), None);
+        assert_eq!(classify(b"000012.sst"), None);
     }
 }

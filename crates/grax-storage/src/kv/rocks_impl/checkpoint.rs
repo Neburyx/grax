@@ -2,10 +2,10 @@
 
 use std::path::Path;
 
-use rocksdb::checkpoint::Checkpoint;
+use rocksdb::{checkpoint::Checkpoint, properties::CUR_SIZE_ALL_MEM_TABLES};
 
 use super::status::{engine_status, Site};
-use super::RocksDatabaseOwner;
+use super::{definitions::family_names, RocksDatabaseOwner};
 use crate::StorageError;
 
 impl RocksDatabaseOwner {
@@ -21,5 +21,29 @@ impl RocksDatabaseOwner {
         checkpoint
             .create_checkpoint(destination)
             .map_err(|error| engine_status(&error, Site::Checkpoint))
+    }
+
+    /// The sum of the engine's current memtable sizes over every column family, `default` included.
+    pub(super) fn memtable_bytes_total(&self) -> Result<u64, StorageError> {
+        let mut total = 0u64;
+        for name in family_names() {
+            let handle = self
+                .inner
+                .cf_handle(name)
+                .ok_or_else(|| StorageError::Io(format!("column family {name} is not open")))?;
+            let size = self
+                .inner
+                .property_int_value_cf(&handle, CUR_SIZE_ALL_MEM_TABLES.as_c_str())
+                .map_err(|error| engine_status(&error, Site::Measure))?
+                .ok_or_else(|| {
+                    StorageError::Io(format!(
+                        "the engine reported no memtable size for column family {name}"
+                    ))
+                })?;
+            total = total
+                .checked_add(size)
+                .ok_or_else(|| StorageError::Io("memtable size total overflowed".to_owned()))?;
+        }
+        Ok(total)
     }
 }

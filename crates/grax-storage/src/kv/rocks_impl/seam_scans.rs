@@ -13,6 +13,9 @@ struct Sources {
     read: String,
     adapter_batch: String,
     adapter_write: String,
+    backup_report: String,
+    backup_call: String,
+    backup_store: String,
 }
 
 impl Sources {
@@ -27,6 +30,9 @@ impl Sources {
             read: include_str!("../../read.rs").to_owned(),
             adapter_batch: include_str!("batch.rs").to_owned(),
             adapter_write: include_str!("write.rs").to_owned(),
+            backup_report: include_str!("../../backup.rs").to_owned(),
+            backup_call: include_str!("../../db/backup.rs").to_owned(),
+            backup_store: include_str!("../lifecycle/backup.rs").to_owned(),
         }
     }
 }
@@ -431,11 +437,27 @@ fn check_focused_node_consumer_contains_no_column_family_or_slice_mechanics(sour
     assert_free_of(consumer, &["tables::", "DBPinnableSlice"], "read_node");
 }
 
+#[test]
+fn backup_sources_name_no_engine_type_or_access() {
+    check_backup_sources_name_no_engine_type_or_access(&Sources::committed());
+}
+
+fn check_backup_sources_name_no_engine_type_or_access(sources: &Sources) {
+    for (name, source) in [
+        ("backup.rs", &sources.backup_report),
+        ("db/backup.rs", &sources.backup_call),
+        ("lifecycle/backup.rs", &sources.backup_store),
+    ] {
+        assert_free_of(source, &ENGINE_TYPES, name);
+        assert_free_of(source, &ENGINE_ACCESS, name);
+    }
+}
+
 /// Each scan, with one edit to a source it reads that it must reject.
 #[test]
 fn every_seam_scan_rejects_a_mutated_source() {
     type Case = (fn(&Sources), fn(&mut Sources), &'static str);
-    let cases: [Case; 8] = [
+    let cases: [Case; 9] = [
         (
             check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal,
             |s| s.batch_contract.push_str("\nfn f(_: rocksdb::Error) {}\n"),
@@ -493,6 +515,11 @@ fn every_seam_scan_rejects_a_mutated_source() {
                 )
             },
             "read_node: found `get_pinned`",
+        ),
+        (
+            check_backup_sources_name_no_engine_type_or_access,
+            |s| s.backup_store.push_str("\nuse rocksdb::DB;\n"),
+            "lifecycle/backup.rs: found `rocksdb::`",
         ),
     ];
     for (scan, mutate, expected) in cases {

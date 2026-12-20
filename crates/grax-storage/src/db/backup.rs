@@ -1,15 +1,47 @@
 //! Online backup of a live [`Database`].
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use super::Database;
-use crate::backup::BackupReport;
+use crate::backup::{BackupLimits, BackupReport};
 use crate::gate::WriterClass;
-use crate::kv::lifecycle::{backup_store, DatabaseLifecycle, SelectedDatabaseLifecycle};
+use crate::kv::lifecycle::{
+    backup_store, backup_supported, BackupProbe, BackupStep, Bounds, DatabaseLifecycle,
+    SelectedDatabaseLifecycle,
+};
 use crate::tables::SCHEMA_VERSION;
 use crate::StorageError;
+use grax_core::Deadline;
+
+/// This database's one backup in progress, released on every way out of the call.
+struct BackupClaim<'a>(&'a AtomicBool);
+
+impl<'a> BackupClaim<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Result<Self, StorageError> {
+        match flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(Self(flag)),
+            Err(_) => Err(StorageError::Busy {
+                reason: "a backup of this database is already running".to_owned(),
+            }),
+        }
+    }
+}
+
+impl Drop for BackupClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 impl Database {
+    /// [`backup_with`](Self::backup_with) under the default [`BackupLimits`]: a wait of thirty
+    /// seconds for the write lane and a total of one hour.
+    pub fn backup(&self, destination: impl AsRef<Path>) -> Result<BackupReport, StorageError> {
+        self.backup_with(destination, BackupLimits::default())
+    }
+
     /// Writes a backup of this database into `destination`, a path that does not exist and whose
     /// parent does. The backup is a complete store: it opens as this database's lineage, holds
     /// exactly the commits up to the reported cut and none after, and can itself be copied with
@@ -27,34 +59,80 @@ impl Database {
     /// whole copy. The cut is read through a counted snapshot, so the call is refused with `Busy`,
     /// before anything is created, when `max_open_read_txns` snapshots are already open.
     ///
-    /// This entry point is incomplete. It has no limits: it waits for the lane without bound, a
-    /// second backup queues for the lane behind the first as a foreground writer, and is refused
-    /// with `Busy` only when the lane's existing bound on queued foreground writers is full, it
-    /// checks no free space before it starts, and it reports no cost.
+    /// Only one backup of a database runs at a time: a second is refused with `Busy`. The call
+    /// waits for the write lane as a foreground writer, for at most `limits.lane_wait`, and the
+    /// lane's own bound on queued writers still applies. `limits.time_limit` is checked between
+    /// the steps of the call; once spent, the call stops at the next step with
+    /// [`StorageError::DeadlineExceeded`] and cleans up. A bound that has already passed refuses
+    /// the call even when the lane is free. A limit too large to add to the clock is an I/O error.
+    ///
+    /// Before anything is created the call compares the free space of the destination's device
+    /// (and of the source's, when the two differ) with an estimate of what the checkpoint
+    /// writes, and refuses when it falls short. The estimate is not a bound: a filesystem that
+    /// cannot hard-link makes the engine copy every file even on one device, and that is not
+    /// seen beforehand; the engine's own full-device error is then the backstop.
+    ///
+    /// This entry point is incomplete: it reports no cost.
     ///
     /// A destination that exists, or is created independently while the call runs, is preserved
     /// and the call fails. A failure the call handles before publication otherwise leaves no
     /// destination, apart from the exceptions the copy operation documents for a failed
-    /// rollback. It removes the staging directory the
-    /// call made beside it, unless the checkpoint left an entry the call did not establish as its
-    /// own, or the directory could not be removed; then it is kept, and the error names it as
-    /// `retained at <path>` when it still is the attempt's, and says the state of the path is
-    /// unknown when that cannot be told. A kept directory may hold an openable store. A
-    /// `.grax-copy-dir-*` or `.grax-destroy-*` directory is deleted by hand only after confirming
-    /// its attempt is abandoned; an unlocked or absent `LOCK` alone is not enough. A full device
-    /// is `NoSpace` when the cleanup succeeded and an I/O error naming the residue when not.
-    pub fn backup(&self, destination: impl AsRef<Path>) -> Result<BackupReport, StorageError> {
+    /// rollback. It removes the staging directory the call made beside it, unless the checkpoint
+    /// left an entry the call did not establish as its own, or the directory could not be
+    /// removed; then it is kept, and the error names it as `retained at <path>` when it still is
+    /// the attempt's, and says the state of the path is unknown when that cannot be told. A kept
+    /// directory may hold an openable store. A `.grax-copy-dir-*` or `.grax-destroy-*` directory
+    /// is deleted by hand only after confirming its attempt is abandoned; an unlocked or absent
+    /// `LOCK` alone is not enough. A full device is `NoSpace` when the cleanup succeeded and an
+    /// I/O error naming the residue when not.
+    pub fn backup_with(
+        &self,
+        destination: impl AsRef<Path>,
+        limits: BackupLimits,
+    ) -> Result<BackupReport, StorageError> {
+        self.backup_watched(destination.as_ref(), limits, &mut BackupProbe::default())
+    }
+
+    /// [`backup_with`](Self::backup_with) with a probe that steers the free-space and time
+    /// checks and records what the call reached. **Test seam.**
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn backup_probed(
+        &self,
+        destination: impl AsRef<Path>,
+        limits: BackupLimits,
+        probe: &mut BackupProbe,
+    ) -> Result<BackupReport, StorageError> {
+        self.backup_watched(destination.as_ref(), limits, probe)
+    }
+
+    fn backup_watched(
+        &self,
+        destination: &Path,
+        limits: BackupLimits,
+        probe: &mut BackupProbe,
+    ) -> Result<BackupReport, StorageError> {
+        if !backup_supported() {
+            return Err(StorageError::Io(
+                "safe anchored directory copy is unavailable on this platform".to_owned(),
+            ));
+        }
+        let mut bounds = Bounds::new(Instant::now(), limits.lane_wait, limits.time_limit, probe)?;
+        bounds.reach(BackupStep::Entry)?;
+        let _claim = BackupClaim::acquire(&self.core.backup_claim)?;
         let commit_seq = backup_store(
             &self.core.owner,
             &self.core.path,
-            destination.as_ref(),
-            || {
-                let lane = self
-                    .core
-                    .gate
-                    .acquire(WriterClass::Foreground, None, None)?;
-                Ok((lane, self.commit_seq()?))
+            destination,
+            &mut bounds,
+            |by| {
+                Ok(self.core.gate.acquire(
+                    WriterClass::Foreground,
+                    None,
+                    Some(Deadline::at_instant(by)),
+                )?)
             },
+            || self.commit_seq(),
         )?;
         Ok(BackupReport {
             database_id: self.core.uuid,

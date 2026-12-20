@@ -192,27 +192,41 @@ fn layout_rejection(finding: LayoutFinding) -> StorageError {
 }
 
 impl RocksDatabaseOwner {
-    /// One flush and one full-range compaction of every family. Whether the pass changed anything
-    /// is read from the engine's table-file list before and after, never assumed.
-    ///
-    /// The binding's compaction call returns nothing, so a compaction that fails is seen only
-    /// through the engine's background error, which the wait after each family reports. A failed
-    /// pass is therefore an error even when it left the table-file list unchanged. A compaction
-    /// the engine declines or aborts without recording an error is not seen at all.
+    /// One flush step and one compaction step of every family, in the order of the families.
+    /// Whether the pass changed anything is read from the engine's table-file list before and
+    /// after, never assumed. A step that fails ends the pass with its error.
     fn maintenance_pass(&self) -> Result<bool, StorageError> {
         let before = self.table_files()?;
         for family in CfId::ALL {
-            let handle = bound_family(&self.inner, family)?;
-            self.inner
-                .flush_cf(&handle)
-                .map_err(|error| engine_status(&error, Site::Flush))?;
-            self.inner
-                .compact_range_cf(&handle, None::<&[u8]>, None::<&[u8]>);
-            self.inner
-                .wait_for_compact(&WaitForCompactOptions::default())
-                .map_err(|error| engine_status(&error, Site::Compact))?;
+            self.flush_step(family)?;
+            self.compaction_step(family)?;
         }
         Ok(before != self.table_files()?)
+    }
+
+    /// The flush step: writes one family's pending data to a table file. A failure is classified
+    /// as a flush failure.
+    fn flush_step(&self, family: CfId) -> Result<(), StorageError> {
+        let handle = bound_family(&self.inner, family)?;
+        self.inner
+            .flush_cf(&handle)
+            .map_err(|error| engine_status(&error, Site::Flush))
+    }
+
+    /// The compaction step: compacts one family's whole range and waits for the compaction.
+    ///
+    /// The binding's compaction call returns nothing, so a compaction that fails is seen only
+    /// through the engine's background error, which the wait reports; the call and the wait are
+    /// one step for that reason. A failed step is an error even when it left the table-file list
+    /// unchanged. A compaction the engine declines or aborts without recording an error is not
+    /// seen at all.
+    fn compaction_step(&self, family: CfId) -> Result<(), StorageError> {
+        let handle = bound_family(&self.inner, family)?;
+        self.inner
+            .compact_range_cf(&handle, None::<&[u8]>, None::<&[u8]>);
+        self.inner
+            .wait_for_compact(&WaitForCompactOptions::default())
+            .map_err(|error| engine_status(&error, Site::Compact))
     }
 
     /// Every live table file as (family, file name, level), sorted.
@@ -354,6 +368,71 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(owner.table_files().unwrap(), files_before);
+    }
+
+    #[test]
+    fn maintain_returns_the_error_of_a_flush_that_fails() {
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        write_all_samples(&owner);
+        let rows_before = all_rows(&owner);
+        let files_before = owner.table_files().unwrap();
+        assert!(files_before.is_empty());
+        block_the_next_table_files(&dir.store());
+
+        let error = expect_err(owner.maintain());
+        assert!(
+            matches!(&error, StorageError::BackgroundFailure("flush")),
+            "{error:?}"
+        );
+        assert_eq!(error.code(), grax_core::ErrorCode::IoError);
+        assert!(
+            !error.to_string().contains("sst") && !format!("{error:?}").contains("sst"),
+            "{error:?}"
+        );
+        assert_eq!(owner.table_files().unwrap(), files_before);
+        assert_eq!(all_rows(&owner), rows_before);
+    }
+
+    type Files = Vec<(String, String, i32)>;
+
+    /// The table files of `family` and of every other family, each sorted.
+    fn split_by_family(owner: &RocksDatabaseOwner, family: CfId) -> (Files, Files) {
+        owner
+            .table_files()
+            .unwrap()
+            .into_iter()
+            .partition(|(name, ..)| name == column_family_name(family))
+    }
+
+    #[test]
+    fn the_flush_step_writes_one_table_file_for_its_family_only() {
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        write_all_samples(&owner);
+        assert!(owner.table_files().unwrap().is_empty());
+
+        owner.flush_step(CfId::Nodes).unwrap();
+        let (nodes, others) = split_by_family(&owner, CfId::Nodes);
+        assert_eq!(nodes.len(), 1);
+        assert!(others.is_empty());
+    }
+
+    #[test]
+    fn the_compaction_step_rewrites_its_family_only() {
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        two_overlapping_table_files(&owner);
+        let (nodes_before, others_before) = split_by_family(&owner, CfId::Nodes);
+        assert_eq!(nodes_before.len(), 2);
+        let rows_before = all_rows(&owner);
+
+        owner.compaction_step(CfId::Nodes).unwrap();
+        let (nodes_after, others_after) = split_by_family(&owner, CfId::Nodes);
+        assert!(!nodes_after.is_empty());
+        assert_ne!(nodes_after, nodes_before);
+        assert_eq!(others_after, others_before);
+        assert_eq!(all_rows(&owner), rows_before);
     }
 
     #[test]

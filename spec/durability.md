@@ -204,6 +204,13 @@ and reset and effect-consumer quiescence remain the design.
   every column family on a live database (clones allowed); a read still open when its bound ends
   refuses it (`Busy`, `ReadsOpen`), and so does one that ended only after the bound, which leaves
   the refusal with no read age.
+  - **Steps:** a pass is, for each family in order, one flush step and then one compaction step. The
+    compaction step is the whole-range compaction together with the wait that reports it, because the
+    engine's compaction call returns no status and a failure shows only at the wait. A step that fails
+    ends the pass with its error. At either step a corruption status becomes `Corrupt`, an I/O status
+    with the no-space text becomes `NoSpace` and any other I/O status becomes
+    `BackgroundFailure("flush")` or `BackgroundFailure("compaction")` by step; every other status
+    (`Busy`, `TryAgain`, `Incomplete` and the rest) is a generic I/O error.
   - **History:** a measurement on redb, which RocksDB replaced, found the file at ~4× logical after
     in-place compaction, against ~1.06× layout framing. It does not describe the current engine, whose
     on-disk footprint is still to be measured.

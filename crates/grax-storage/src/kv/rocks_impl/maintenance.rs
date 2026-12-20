@@ -6,6 +6,9 @@ use rocksdb::properties::{
     PropName, ESTIMATE_LIVE_DATA_SIZE, ESTIMATE_PENDING_COMPACTION_BYTES, TOTAL_SST_FILES_SIZE,
 };
 
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::fault::{FaultPlan, FigureProperty};
+
 use super::{
     bound_family,
     status::{engine_status, Site},
@@ -17,13 +20,47 @@ use crate::{
     StorageError,
 };
 
+/// The engine properties a report sums over every family.
+#[derive(Clone, Copy, PartialEq)]
+enum Summed {
+    TableFiles,
+    LiveData,
+    PendingCompaction,
+}
+
+impl Summed {
+    fn engine(self) -> &'static PropName {
+        match self {
+            Self::TableFiles => TOTAL_SST_FILES_SIZE,
+            Self::LiveData => ESTIMATE_LIVE_DATA_SIZE,
+            Self::PendingCompaction => ESTIMATE_PENDING_COMPACTION_BYTES,
+        }
+    }
+}
+
+/// The name an armed answer is filed under for the engine property a reading is about, taken from
+/// that property itself, so a reading and its answer can never name different properties.
+#[cfg(any(test, feature = "fault-injection"))]
+fn armed_property(engine: &PropName) -> FigureProperty {
+    let engine = engine.as_c_str();
+    if engine == TOTAL_SST_FILES_SIZE.as_c_str() {
+        FigureProperty::TableFiles
+    } else if engine == ESTIMATE_LIVE_DATA_SIZE.as_c_str() {
+        FigureProperty::LiveData
+    } else if engine == ESTIMATE_PENDING_COMPACTION_BYTES.as_c_str() {
+        FigureProperty::PendingCompaction
+    } else {
+        panic!("a figure is summed over a property that has no armed name")
+    }
+}
+
 impl RocksDatabaseOwner {
     /// Every figure, each read on its own. The reclaimable estimate is the table-file bytes minus
     /// the estimate of live data, clamped at zero.
     pub(super) fn collect_maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
         let reclaimable_estimate = match (
-            self.sum_over_families(TOTAL_SST_FILES_SIZE),
-            self.sum_over_families(ESTIMATE_LIVE_DATA_SIZE),
+            self.sum_over_families(Summed::TableFiles),
+            self.sum_over_families(Summed::LiveData),
         ) {
             (
                 Ok(MeasurementAvailability::Available(files)),
@@ -36,8 +73,8 @@ impl RocksDatabaseOwner {
         };
         let figures = MaintenanceFigures {
             reclaimable_estimate,
-            pending_compaction: self.sum_over_families(ESTIMATE_PENDING_COMPACTION_BYTES),
-            disk_headroom: disk_headroom(store),
+            pending_compaction: self.sum_over_families(Summed::PendingCompaction),
+            disk_headroom: self.disk_headroom_figure(store),
         };
         // Counted only once all three figures are read, so a test that sees the count knows the
         // collection is over.
@@ -49,14 +86,10 @@ impl RocksDatabaseOwner {
 
     /// One engine property summed over every family. A family the engine gives no value for makes
     /// the whole figure unavailable.
-    fn sum_over_families(&self, property: &PropName) -> MaintenanceFigure {
+    fn sum_over_families(&self, property: Summed) -> MaintenanceFigure {
         let mut sum = 0u64;
         for family in CfId::ALL {
-            let handle = bound_family(&self.inner, family)?;
-            let value = self
-                .inner
-                .property_int_value_cf(&handle, property.as_c_str())
-                .map_err(|error| engine_status(&error, Site::Measure))?;
+            let value = self.family_reading(property.engine(), family)?;
             let Some(value) = value else {
                 return Ok(MeasurementAvailability::Unavailable);
             };
@@ -65,6 +98,39 @@ impl RocksDatabaseOwner {
                 .ok_or(StorageError::CounterOverflow("maintenance figure"))?;
         }
         Ok(MeasurementAvailability::Available(sum))
+    }
+
+    /// One family's reading of the engine property `engine`: the answer a test armed for that
+    /// property and family, or the engine's. Both the answer and the native reading are chosen by
+    /// the same two arguments.
+    fn family_reading(&self, engine: &PropName, family: CfId) -> Result<Option<u64>, StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(answer) = self.faults.as_ref().and_then(|plan| {
+            let index = CfId::ALL
+                .iter()
+                .position(|candidate| *candidate == family)?;
+            plan.figure_answer(armed_property(engine), index)
+        }) {
+            return answer.reading();
+        }
+        let handle = bound_family(&self.inner, family)?;
+        self.inner
+            .property_int_value_cf(&handle, engine.as_c_str())
+            .map_err(|error| engine_status(&error, Site::Measure))
+    }
+
+    /// The disk headroom: the file system's, or the answer a test armed.
+    fn disk_headroom_figure(&self, store: &Path) -> MaintenanceFigure {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(answer) = self.faults.as_ref().and_then(FaultPlan::headroom_answer) {
+            return answer.reading().map(|bytes| {
+                bytes.map_or(
+                    MeasurementAvailability::Unavailable,
+                    MeasurementAvailability::Available,
+                )
+            });
+        }
+        disk_headroom(store)
     }
 }
 
@@ -95,6 +161,74 @@ mod tests {
     use rustix::fs::{StatVfs, StatVfsMountFlags};
 
     use super::*;
+    use crate::kv::fault::FigureAnswer;
+    use crate::kv::rocks_impl::{
+        fixtures::{fresh_owner, write_all_samples},
+        scratch::ScratchDir,
+    };
+
+    /// The engine's own reading, taken without the report's code.
+    fn native(owner: &RocksDatabaseOwner, engine: &PropName, family: CfId) -> u64 {
+        let handle = bound_family(&owner.inner, family).unwrap();
+        owner
+            .inner
+            .property_int_value_cf(&handle, engine.as_c_str())
+            .unwrap()
+            .unwrap()
+    }
+
+    fn summed(owner: &RocksDatabaseOwner, property: Summed) -> u64 {
+        match owner.sum_over_families(property) {
+            Ok(MeasurementAvailability::Available(sum)) => sum,
+            other => panic!("expected an available sum, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn one_armed_family_replaces_its_own_native_reading_only() {
+        let dir = ScratchDir::new();
+        let mut owner = fresh_owner(&dir);
+        write_all_samples(&owner);
+        for family in CfId::ALL {
+            let handle = bound_family(&owner.inner, family).unwrap();
+            owner.inner.flush_cf(&handle).unwrap();
+        }
+        let properties = [
+            (
+                Summed::TableFiles,
+                FigureProperty::TableFiles,
+                TOTAL_SST_FILES_SIZE,
+            ),
+            (
+                Summed::PendingCompaction,
+                FigureProperty::PendingCompaction,
+                ESTIMATE_PENDING_COMPACTION_BYTES,
+            ),
+        ];
+        for (property, armed, engine) in properties {
+            let natives: Vec<u64> = CfId::ALL
+                .into_iter()
+                .map(|family| native(&owner, engine, family))
+                .collect();
+            let total: u64 = natives.iter().sum();
+            owner.faults = Some(FaultPlan::new());
+            assert_eq!(summed(&owner, property), total);
+            if property == Summed::TableFiles {
+                // Families differ, so replacing the wrong one changes the sum.
+                assert!(natives.iter().any(|bytes| *bytes != natives[0]) && total > 0);
+            }
+            for (index, family_native) in natives.iter().enumerate() {
+                let plan = FaultPlan::new();
+                plan.arm_figure_answer(armed, index, FigureAnswer::Bytes(1_000_000_007));
+                owner.faults = Some(plan);
+                assert_eq!(
+                    summed(&owner, property),
+                    total - family_native + 1_000_000_007,
+                    "family {index}"
+                );
+            }
+        }
+    }
 
     /// Every count distinct, so a figure built from the wrong ones cannot match.
     fn reading(bavail: u64, frsize: u64) -> StatVfs {

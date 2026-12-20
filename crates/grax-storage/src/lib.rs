@@ -31,7 +31,7 @@ pub use gate::{WriteGateTurns, WriteGateWaiters};
 pub use kv::fault::{CreateStep, FaultPlan, FaultStatusKind};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
-pub use kv::fault::{MaintenancePause, MaintenancePoint};
+pub use kv::fault::{FigureAnswer, FigureProperty, MaintenancePause, MaintenancePoint};
 pub use kv::identity::{
     CompatibilityMismatch, DetectedIdentity, EngineIdentity, IntendedIdentity, LayoutFinding,
     RecordedEngine,

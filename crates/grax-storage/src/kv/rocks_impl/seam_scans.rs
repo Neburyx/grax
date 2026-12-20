@@ -1009,7 +1009,7 @@ fn commit_path_guard_rejects_each_mutation() {
         ("definitions.rs", "let mut options = recovery_options();\n    options.create_if_missing(false);", "let mut options = Options::default();\n    options.create_if_missing(false);", "fn open_native("),
         ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors())\n        .map_err", "open_cf_descriptors(&Options::default(), path, column_family_descriptors())\n        .map_err", "fn open_native("),
         ("write.rs", ".delete_cf(&handle", ".delete_range_cf(&handle", "delete_range"),
-        ("maintenance.rs", ".property_int_value_cf(&handle, property.as_c_str())", ".delete_cf(&handle, property.as_c_str())", "maintenance.rs: native `delete_cf`"),
+        ("maintenance.rs", "self.inner\n            .property_int_value_cf(&handle, engine.as_c_str())", "self.inner\n            .delete_cf(&handle, engine.as_c_str())", "maintenance.rs: native `delete_cf`"),
         ("write.rs", ".delete_cf(&handle", ".merge_cf(&handle", "merge"),
         ("write.rs", "self.txn\n            .put_cf(&handle, key.as_bytes()", "self.owner.put_cf(&handle, key.as_bytes()", "native `put_cf`"),
         ("write.rs", "self.txn\n            .put_cf(&handle, key.as_bytes()", "self.owner.inner.put_cf_opt(&handle, key.as_bytes()", "put_cf_opt"),

@@ -3,14 +3,15 @@
 //! (before the leaf is reserved, after it is reserved, after the engine has created the store, and
 //! after the initialization commit is durable), at its commit boundary, and at four points of a
 //! maintenance run (once its write lane is held, once reads are closed, inside the run, and just
-//! after its write lane is released).
-//! Inactive by default. Nine capabilities exist: a one-shot failure or process abort at a step of
+//! after its write lane is released), and where a maintenance report reads its figures.
+//! Inactive by default. Ten capabilities exist: a one-shot failure or process abort at a step of
 //! the create (an abort publishes a marker file beside the target first, and is for a child process
 //! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
 //! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both
 //! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot
-//! durability-stage panic, and a one-shot hold of a maintenance run at one of four points. Each capability landed alongside its own first real caller -- no unused
+//! durability-stage panic, a one-shot hold of a maintenance run at one of four points, and persistent answers for the
+//! figures of a maintenance report (a value, no value, or a failed reading). Each capability landed alongside its own first real caller -- no unused
 //! capability was ever added ahead of its consumer.
 
 use std::sync::Arc;
@@ -63,6 +64,42 @@ impl MaintenancePoint {
             Self::AfterLaneRelease => 1,
             Self::LaneHeld => 2,
             Self::ReadsClosed => 3,
+        }
+    }
+}
+
+/// A byte total of a maintenance report that is the sum, over every family, of one reading of the
+/// engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FigureProperty {
+    /// The bytes of the table files.
+    TableFiles,
+    /// The engine's estimate of live data.
+    LiveData,
+    /// The engine's estimate of bytes awaiting compaction.
+    PendingCompaction,
+}
+
+/// What an armed reading answers instead of the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FigureAnswer {
+    /// This many bytes.
+    Bytes(u64),
+    /// The engine has no value.
+    Missing,
+    /// The reading fails.
+    Failed,
+}
+
+impl FigureAnswer {
+    /// The reading the answer stands for: a value, no value, or the error.
+    pub(crate) fn reading(self) -> Result<Option<u64>, crate::StorageError> {
+        match self {
+            Self::Bytes(bytes) => Ok(Some(bytes)),
+            Self::Missing => Ok(None),
+            Self::Failed => Err(crate::StorageError::Io(
+                "injected figure reading failure (neutral fault plan)".to_owned(),
+            )),
         }
     }
 }
@@ -146,6 +183,8 @@ struct FaultState {
     durability_stage_panic_payload: Mutex<Option<String>>,
     durability_stage_panic_armed: std::sync::atomic::AtomicBool,
     maintenance_pauses: Mutex<[Option<Arc<Rendezvous>>; 4]>,
+    figure_answers: Mutex<std::collections::HashMap<(FigureProperty, usize), FigureAnswer>>,
+    headroom_answer: Mutex<Option<FigureAnswer>>,
 }
 
 #[derive(Debug, Default)]
@@ -459,6 +498,43 @@ impl FaultPlan {
         let rendezvous = Arc::new(Rendezvous::default());
         self.state.maintenance_pauses.lock().unwrap()[point.slot()] = Some(rendezvous.clone());
         MaintenancePause { rendezvous }
+    }
+
+    /// Arm a persistent answer for one family's reading of `property`, in place of the engine's.
+    /// `family` counts from zero in the order of the store's families. Every maintenance run on
+    /// any database sharing this plan reads the answer until a later call replaces it. A reading
+    /// with no answer is the engine's.
+    pub fn arm_figure_answer(&self, property: FigureProperty, family: usize, answer: FigureAnswer) {
+        self.state
+            .figure_answers
+            .lock()
+            .unwrap()
+            .insert((property, family), answer);
+    }
+
+    /// Arm a persistent answer for the disk headroom of a maintenance report, in place of the
+    /// file system's. A later call replaces it.
+    pub fn arm_headroom_answer(&self, answer: FigureAnswer) {
+        *self.state.headroom_answer.lock().unwrap() = Some(answer);
+    }
+
+    /// The armed answer for one family's reading of `property`, if any. `pub(crate)`.
+    pub(crate) fn figure_answer(
+        &self,
+        property: FigureProperty,
+        family: usize,
+    ) -> Option<FigureAnswer> {
+        self.state
+            .figure_answers
+            .lock()
+            .unwrap()
+            .get(&(property, family))
+            .copied()
+    }
+
+    /// The armed answer for the disk headroom, if any. `pub(crate)`.
+    pub(crate) fn headroom_answer(&self) -> Option<FigureAnswer> {
+        *self.state.headroom_answer.lock().unwrap()
     }
 
     /// Consumed by the selected implementation where a run reaches `point`: takes the armed hold,

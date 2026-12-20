@@ -36,6 +36,20 @@ fn native_wait_micros(remaining: Duration) -> Option<u64> {
 }
 
 impl Database {
+    /// Whether the limit is still open before `step`. A refusal names the step. A test can spend
+    /// the limit at a step, whatever the clock says.
+    fn within_limit(&self, deadline: Instant, step: CloseStep) -> Result<(), CloseCause> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        let spent = self.core.owner.take_close_expiry(step) || Instant::now() >= deadline;
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        let spent = Instant::now() >= deadline;
+        if spent {
+            Err(CloseCause::LimitSpent(step))
+        } else {
+            Ok(())
+        }
+    }
+
     /// [`close_with`](Self::close_with) under the default [`CloseLimits`]: thirty seconds.
     pub fn close(self) -> Result<CloseReport, CloseError> {
         self.close_with(CloseLimits::default())
@@ -83,9 +97,13 @@ impl Database {
                 return Err(refuse(self, cause));
             }
         };
-        if Instant::now() >= deadline {
-            return Err(refuse(self, CloseCause::LimitSpent(CloseStep::Entry)));
-        }
+        // The limit is checked before each step through this one helper, which hands the handle on
+        // or back.
+        let open = |database: Database, step| match database.within_limit(deadline, step) {
+            Ok(()) => Ok(database),
+            Err(cause) => Err(refuse(database, cause)),
+        };
+        self = open(self, CloseStep::Entry)?;
         let exclusive = Arc::get_mut(&mut self.core).is_some();
         let alive = self.alive(!exclusive);
         if alive.shared_core
@@ -95,13 +113,12 @@ impl Database {
         {
             return Err(refuse(self, CloseCause::Refused(alive)));
         }
-        if Instant::now() >= deadline {
-            return Err(refuse(self, CloseCause::LimitSpent(CloseStep::SyncLog)));
-        }
+        self = open(self, CloseStep::SyncLog)?;
         if let Err(error) = self.core.owner.sync_log() {
             let step = CloseStep::SyncLog;
             return Err(refuse(self, CloseCause::Storage { step, error }));
         }
+        self = open(self, CloseStep::WaitBackground)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Some(wait) = native_wait_micros(remaining) else {
             let spent = CloseCause::LimitSpent(CloseStep::WaitBackground);
@@ -115,15 +132,9 @@ impl Database {
             };
             return Err(refuse(self, cause));
         }
-        if Instant::now() >= deadline {
-            let spent = CloseCause::LimitSpent(CloseStep::DiskHeadroom);
-            return Err(refuse(self, spent));
-        }
+        self = open(self, CloseStep::DiskHeadroom)?;
         let disk_headroom = self.core.owner.store_headroom(&self.core.path);
-        if Instant::now() >= deadline {
-            let spent = CloseCause::LimitSpent(CloseStep::BeforeTeardown);
-            return Err(refuse(self, spent));
-        }
+        self = open(self, CloseStep::BeforeTeardown)?;
         drop(self);
         Ok(CloseReport {
             elapsed: started.elapsed(),

@@ -23,8 +23,8 @@ use crate::kv::lifecycle::{
     MeasurementAvailability, SelectedDatabaseLifecycle,
 };
 use crate::kv::owner::{
-    DatabaseOwner, InitializationSession, SelectedDatabaseOwner, SelectedInitializationSession,
-    SelectedSnapshot, StoreOptions,
+    DatabaseOwner, InitializationSession, OpenObservation, SelectedDatabaseOwner,
+    SelectedInitializationSession, SelectedSnapshot, StoreOptions,
 };
 use crate::kv::point::{PointRead, ValueGuard};
 use crate::kv::traversal::{
@@ -37,6 +37,7 @@ mod maintenance;
 use crate::lock::{DatabaseAdmission, PathLock};
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::maintenance::MaintenanceLimits;
+use crate::open_report::{OpenReport, OpenReportError, RecoveryBudget};
 use crate::order_key;
 use crate::prop_index::{
     CatalogRow, Generation, IndexId, IndexJobId, IndexRegistration, IndexState, JobKind, JobRecord,
@@ -745,6 +746,18 @@ impl Database {
         crate::kv::plant_malformed_index_definition_for_test(path.as_ref(), label.get(), prop.get())
     }
 
+    /// **Test seam**: plant a three-byte value (a valid one is eight) as the stored schema version
+    /// of the existing, closed store at `path`, so a later open recovers the store and then fails
+    /// to read it. It never creates a store. Gated like
+    /// [`Database::plant_malformed_node_key_for_test`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn plant_malformed_schema_version_for_test(
+        path: impl AsRef<Path>,
+    ) -> Result<(), StorageError> {
+        crate::kv::plant_malformed_schema_version_for_test(path.as_ref())
+    }
+
     /// **Test seam** (crash & disk-full gates): assert the base-storage cross-table invariants that
     /// a torn/partial write or a drifted counter would violate. All hold by construction because
     /// the Mutation Coordinator writes every table in **one** durable commit (ADR-036), so this must
@@ -1026,14 +1039,76 @@ impl Database {
         recovery: RecoveryConfig,
         effects_sink: Box<dyn EffectsSink>,
     ) -> Result<Self, StorageError> {
+        Self::open_inner(path.as_ref(), limits, memory, recovery, effects_sink, None)
+    }
+
+    /// [`Database::open_reported_with_config`] with every setting at its default and the given
+    /// budget.
+    pub fn open_reported(
+        path: impl AsRef<Path>,
+        budget: RecoveryBudget,
+    ) -> Result<(Self, OpenReport), OpenReportError> {
+        Self::open_reported_with_config(
+            path,
+            WriteLimits::default(),
+            MemoryConfig::default(),
+            RecoveryConfig::default(),
+            Box::new(NoopEffectsSink),
+            budget,
+        )
+    }
+
+    /// Opens as [`Database::open_with_recovery_config`] does, and reports what the open saw: the
+    /// time of the native open attempt (replay included) and the bytes of log in front of it, each
+    /// against `budget`, and the disk headroom after it. The budget is reported and never
+    /// enforced. Only this form walks the log files and reads the clock; an ordinary open does
+    /// neither. A failed open returns the error an ordinary open would have, with how far it got.
+    pub fn open_reported_with_config(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        recovery: RecoveryConfig,
+        effects_sink: Box<dyn EffectsSink>,
+        budget: RecoveryBudget,
+    ) -> Result<(Self, OpenReport), OpenReportError> {
+        let mut seen = OpenObservation::new();
+        let opened = Self::open_inner(
+            path.as_ref(),
+            limits,
+            memory,
+            recovery,
+            effects_sink,
+            Some(&mut seen),
+        );
+        match opened {
+            Ok(db) => {
+                let headroom = db.core.owner.store_headroom(&db.core.path);
+                Ok((db, OpenReport::new(&seen, headroom, budget)))
+            }
+            Err(error) => Err(OpenReportError::new(error, &seen, budget)),
+        }
+    }
+
+    /// The one open both forms share. `observe` is `None` for an ordinary open.
+    fn open_inner(
+        path: &Path,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        recovery: RecoveryConfig,
+        effects_sink: Box<dyn EffectsSink>,
+        observe: Option<&mut OpenObservation>,
+    ) -> Result<Self, StorageError> {
         memory.validate(&limits)?;
         recovery.validate()?;
-        let path = path.as_ref().to_path_buf();
+        let path = path.to_path_buf();
         let target = SelectedDatabaseLifecycle::resolve_target(&path)?;
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_open(admission.target())?;
-        let owner =
-            SelectedDatabaseOwner::open(admission.target(), store_options(&memory, &recovery))?;
+        let owner = SelectedDatabaseOwner::open_observed(
+            admission.target(),
+            store_options(&memory, &recovery),
+            observe,
+        )?;
         let target_kind = admission.target().kind();
         let uuid = {
             let snapshot = owner.begin_read()?;

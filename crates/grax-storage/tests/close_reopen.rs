@@ -6,38 +6,16 @@
 mod close_support;
 mod commit_matrix;
 
-use close_support::{fresh, refused, vector, OWNERS};
-use commit_matrix::process::BOUND;
+use close_support::{close_with_within_bound, close_within_bound, fresh, refused, vector, OWNERS};
 use commit_matrix::sets::{apply, SETS};
 use grax_core::{MemoryOwner, PropMap};
 use grax_storage::{
-    CloseCause, CloseError, CloseLimits, CloseReport, Database, FaultPlan, FigureAnswer,
-    MeasurementAvailability, StorageError, WriteTxn,
+    CloseCause, CloseLimits, Database, FaultPlan, FigureAnswer, MeasurementAvailability,
+    StorageError, WriteTxn,
 };
 use grax_testkit::TemporaryDatabaseTarget;
 use std::collections::BTreeSet;
-use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
-
-/// Closes `db` under `limits` on its own thread and fails the test if the close has not returned
-/// within the bound. The worker is joined once it has answered, so nothing it holds outlives the
-/// call.
-fn close_with_within_bound(db: Database, limits: CloseLimits) -> Result<CloseReport, CloseError> {
-    let (sender, receiver) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        let _ = sender.send(db.close_with(limits));
-    });
-    let result = receiver
-        .recv_timeout(BOUND)
-        .expect("the close returned within the bound");
-    worker.join().expect("the close thread ended cleanly");
-    result
-}
-
-fn close_within_bound(db: Database) -> Result<CloseReport, CloseError> {
-    close_with_within_bound(db, CloseLimits::default())
-}
 
 #[test]
 fn a_closed_store_reopens_with_the_same_rows_identity_and_sequence() {

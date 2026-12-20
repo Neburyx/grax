@@ -142,6 +142,30 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   holder ends or the permission is fixed, and nothing is deleted by hand on that evidence. A crash leaves no
   process-held state: the engine's lock goes with the process.
 
+### Lifecycle summary
+
+Each lifecycle operation, what it needs, and what it reports. Nothing here is a claim about power
+loss or a crash at an arbitrary point.
+
+| Operation | Needs | Bounded by | Reports |
+|---|---|---|---|
+| `create` | a path that does not exist | none | typed refusals; a failure after the engine exists can leave a directory (see above) |
+| `open` | a complete store, held by no one else | none; replay cannot be stopped | `DatabaseBusy`, `MigrationRequired`, `Corrupt` for a strict-log failure |
+| `open_reported` | as `open` | a stated budget, reported and never enforced | the native open attempt's time and the log bytes before it, each against the budget; the disk headroom after it; how far a failed open got |
+| `close` | the last handle, no write transaction, no scheduler | `CloseLimits` (refusing, checked before each step, the wait for background work included) | a refusal that names what holds the database; the elapsed time with the destruction in it, and the disk headroom |
+| `copy`, `destroy` | a closed store | none | typed refusals |
+| `measure` | a closed store, or an open one | the walk limits (256 levels, 1,000,000 entries) | typed refusals |
+| `backup` | an open store | `BackupLimits` and a space check | `BackupReport` |
+| `maintain` | an open store, no reads | `MaintenanceLimits` | `MaintenanceReport` |
+
+A close that goes ahead syncs the log, waits for background work to finish, and destroys the handle. It starts no memtable flush (a flush already running may finish during the wait), so the first
+open after it may replay the log. `open_reported` shows that: its `log_bytes_before_open` is the
+log in front of the native open, and its `elapsed` is the time of the native open attempt alone, its directory recheck and option construction included. Both are
+observations and the budget is a comparison: `log_bytes_before_open` is a proxy for what replay may
+have to read and not a measure of it, replay's own volume is not reported by the engine, and an open
+that is over budget has still succeeded. A disk-headroom reading is informational for maintenance, close and
+reported open and refuses nothing; only backup's space preflight enforces.
+
 ## 5. Transaction admission & bounded writes
 
 ### Open-snapshot admission
@@ -438,6 +462,8 @@ compacted away — the registry reports its age).
 | `max_write_batch_size` | `32` | server plain-write coalescing; `1` disables (ADR-087) |
 | `maintenance_drain_timeout` | `30s` | **Partly available**: `MaintenanceLimits::drain_timeout` bounds the wait for the write lane and then the wait for open reads to end, one deadline counted from entry (see §6); zero waits for neither, and a bound too large to represent is unlimited. `Busy` on timeout |
 | `close_time_limit` | `30s` | `CloseLimits::time_limit`: refuses a close whose limit has passed; checked before the close's steps, never inside one (see §4) |
+| `reopen_budget_elapsed` | `60s` | `RecoveryBudget::max_elapsed`: reported against the native open time, never enforced (see §4) |
+| `reopen_budget_log_bytes` | `536_870_912` (512 MiB) | `RecoveryBudget::max_log_bytes`: reported against the log bytes before the open, never enforced; the default is the log flush trigger |
 | `max_index_key_bytes` | `2_048` | encoded `OrderKey`; oversize ⇒ unencodable. A fixed constant today, not configurable |
 | `max_result_nesting_depth` | `64` | `ResultCell` recursion; `ResourceLimit` above. A fixed constant today, not configurable |
 | `max_log_event_bytes` | `16_384` (16 KiB) | logging record ceiling (ADR-054) |

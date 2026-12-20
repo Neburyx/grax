@@ -18,8 +18,8 @@ use crate::{
             DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind, MeasurementAvailability,
         },
         owner::{
-            BackendMeasurements, DatabaseOwner, MaintenanceFigures, RunEnd, RunStage, RunStop,
-            StoreOptions, WaitFailure,
+            BackendMeasurements, DatabaseOwner, MaintenanceFigures, OpenObservation, RunEnd,
+            RunStage, RunStop, StoreOptions, WaitFailure,
         },
         traversal::SnapshotDiagnostics,
     },
@@ -80,30 +80,15 @@ impl DatabaseOwner for RocksDatabaseOwner {
     /// naming the same directory for the duration of the call: a directory removed inside that
     /// last window can be recreated empty by the binding, and the open then fails on its empty
     /// family list.
-    fn open(
+    ///
+    /// With an observation, the log files are measured just before the native open attempt and
+    /// that attempt alone is timed.
+    fn open_observed(
         target: &DatabaseTarget,
         options: impl Into<StoreOptions>,
+        observe: Option<&mut OpenObservation>,
     ) -> Result<Self, StorageError> {
-        RocksDatabaseLifecycle::validate_open(target)?;
-        let path = target.path();
-        let listed = match listed_families(path) {
-            Ok(listed) => listed,
-            Err(error) => {
-                // A directory this build recognises as a store and a directory it does not claim
-                // are told apart only by the wording of the refusal.
-                let site = Site::ManifestListing {
-                    shape_recognised: shaped_engine(target) == Some(RocksDatabaseLifecycle::ENGINE),
-                    path,
-                };
-                return Err(engine_status(&error, site));
-            }
-        };
-        family_inventory(&listed).map_err(layout_rejection)?;
-        let inner = open_native(path, options.into().wal_flush_trigger_bytes)?;
-        let empty = default_family_is_empty(&inner)
-            .map_err(|error| engine_status(&error, Site::ReservedFamilies))?;
-        default_family_finding(empty).map_err(layout_rejection)?;
-        Ok(Self::from_native(inner))
+        Self::open_with_walk(target, options, observe, measure_target_wal_bytes)
     }
 
     fn begin_read(&self) -> Result<RocksSnapshot<()>, StorageError> {
@@ -229,11 +214,20 @@ impl DatabaseOwner for RocksDatabaseOwner {
     }
 
     fn sync_log(&self) -> Result<(), StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.close_sync_hook()?;
         self.native_sync_log()
     }
 
     fn wait_background(&self, timeout_micros: u64) -> Result<(), WaitFailure> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.close_wait_hook()?;
         self.native_wait_background(timeout_micros)
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn take_close_expiry(&self, step: crate::shutdown::CloseStep) -> bool {
+        self.close_limit_spent(step)
     }
 
     fn store_headroom(&self, store: &Path) -> MaintenanceFigure {
@@ -423,6 +417,51 @@ impl RocksDatabaseOwner {
     }
 }
 
+impl RocksDatabaseOwner {
+    /// [`DatabaseOwner::open_observed`] with the walk of the log files given, so a test can make
+    /// it fail.
+    fn open_with_walk(
+        target: &DatabaseTarget,
+        options: impl Into<StoreOptions>,
+        mut observe: Option<&mut OpenObservation>,
+        walk: impl FnOnce(&DatabaseTarget) -> Result<u64, StorageError>,
+    ) -> Result<Self, StorageError> {
+        RocksDatabaseLifecycle::validate_open(target)?;
+        let path = target.path();
+        let listed = match listed_families(path) {
+            Ok(listed) => listed,
+            Err(error) => {
+                // A directory this build recognises as a store and a directory it does not claim
+                // are told apart only by the wording of the refusal.
+                let site = Site::ManifestListing {
+                    shape_recognised: shaped_engine(target) == Some(RocksDatabaseLifecycle::ENGINE),
+                    path,
+                };
+                return Err(engine_status(&error, site));
+            }
+        };
+        family_inventory(&listed).map_err(layout_rejection)?;
+        let wal_flush_trigger_bytes = options.into().wal_flush_trigger_bytes;
+        if let Some(seen) = observe.as_deref_mut() {
+            seen.log_bytes = walk(target).map_or(
+                MeasurementAvailability::Unavailable,
+                MeasurementAvailability::Available,
+            );
+        }
+        let began = observe.is_some().then(Instant::now);
+        let native = open_native(path, wal_flush_trigger_bytes);
+        if let (Some(seen), Some(began)) = (observe, began) {
+            seen.native_open = Some(began.elapsed());
+            seen.engine_opened = native.is_ok();
+        }
+        let inner = native?;
+        let empty = default_family_is_empty(&inner)
+            .map_err(|error| engine_status(&error, Site::ReservedFamilies))?;
+        default_family_finding(empty).map_err(layout_rejection)?;
+        Ok(Self::from_native(inner))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -464,6 +503,37 @@ mod tests {
         fn family_stored_bytes(&self, _family: CfId) -> Result<u64, StorageError> {
             (self.0)()
         }
+    }
+
+    #[test]
+    fn a_failed_walk_is_unavailable_and_changes_neither_a_good_open_nor_a_bad_one() {
+        let failing = |_: &DatabaseTarget| Err(StorageError::Io("walk".to_owned()));
+        let (good, bad) = (ScratchDir::new(), ScratchDir::new());
+        drop(fresh_owner(&good));
+        drop(fresh_owner(&bad));
+        let mut seen = OpenObservation::new();
+        let target = super::super::fixtures::resolve(&good.store());
+        RocksDatabaseOwner::open_with_walk(&target, 0, Some(&mut seen), failing).unwrap();
+        assert_eq!(seen.log_bytes, MeasurementAvailability::Unavailable);
+        assert!(seen.native_open.is_some() && seen.engine_opened);
+
+        // A log that ends inside its last commit: the open's own error is the one returned.
+        let log = std::fs::read_dir(bad.store())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|e| e == "log"))
+            .expect("a log file");
+        let length = std::fs::metadata(&log).unwrap().len();
+        let file = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+        file.set_len(length - 1).unwrap();
+        let mut seen = OpenObservation::new();
+        let target = super::super::fixtures::resolve(&bad.store());
+        let error = RocksDatabaseOwner::open_with_walk(&target, 0, Some(&mut seen), failing)
+            .err()
+            .unwrap();
+        assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
+        assert_eq!(seen.log_bytes, MeasurementAvailability::Unavailable);
+        assert!(seen.native_open.is_some() && !seen.engine_opened);
     }
 
     fn all_rows(owner: &RocksDatabaseOwner) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {

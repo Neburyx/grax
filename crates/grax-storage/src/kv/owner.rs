@@ -10,7 +10,7 @@
 //! `R`; open-time family validation supplies `()`.
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::codec::LogicalValue;
 use super::family::CfId;
@@ -132,9 +132,19 @@ pub(crate) trait DatabaseOwner: Sized {
         target: &DatabaseTarget,
         options: impl Into<StoreOptions>,
     ) -> Result<Self, StorageError>;
+    #[cfg(any(test, feature = "fault-injection"))]
     fn open(
         target: &DatabaseTarget,
         options: impl Into<StoreOptions>,
+    ) -> Result<Self, StorageError> {
+        Self::open_observed(target, options, None)
+    }
+    /// [`DatabaseOwner::open`], recording into `observe` what a reopen report states. With `None`
+    /// nothing is observed: no walk of the log files and no clock.
+    fn open_observed(
+        target: &DatabaseTarget,
+        options: impl Into<StoreOptions>,
+        observe: Option<&mut OpenObservation>,
     ) -> Result<Self, StorageError>;
     fn begin_read(&self) -> Result<SelectedSnapshot<()>, StorageError>;
     fn begin_write(&self) -> Result<SelectedWriteSession<'_>, StorageError>;
@@ -198,6 +208,9 @@ pub(crate) trait DatabaseOwner: Sized {
     fn wait_background(&self, timeout_micros: u64) -> Result<(), WaitFailure>;
     /// The bytes free to an unprivileged writer on the file system holding `store`.
     fn store_headroom(&self, store: &Path) -> MaintenanceFigure;
+    /// Whether a test spent a close's time limit at its check before `step`.
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn take_close_expiry(&self, step: crate::shutdown::CloseStep) -> bool;
 }
 
 /// How a bounded wait for background work failed.
@@ -207,6 +220,28 @@ pub(crate) enum WaitFailure {
     TimedOut,
     /// The engine reported another failure.
     Other(StorageError),
+}
+
+/// What an observed open saw of itself.
+#[derive(Debug)]
+pub(crate) struct OpenObservation {
+    /// The bytes of the write-ahead-log files, read before the native open.
+    pub(crate) log_bytes: MeasurementAvailability<u64>,
+    /// How long the native open attempt took, replay included: `Some` once it was made, whether it
+    /// succeeded or not, and never covering the checks before it or after it.
+    pub(crate) native_open: Option<Duration>,
+    /// Whether the native open succeeded, so a later failure is one that follows recovery.
+    pub(crate) engine_opened: bool,
+}
+
+impl OpenObservation {
+    pub(crate) fn new() -> Self {
+        OpenObservation {
+            log_bytes: MeasurementAvailability::Unavailable,
+            native_open: None,
+            engine_opened: false,
+        }
+    }
 }
 
 /// One live table file of the engine.

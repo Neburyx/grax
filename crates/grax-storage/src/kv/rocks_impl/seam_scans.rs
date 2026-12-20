@@ -537,22 +537,28 @@ fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
         sync, "{self.inner.flush_wal(true).map_err(|error|engine_status(&error,Site::LogSync))}",
         "shutdown.rs: the log sync is not pinned"
     );
+    // The forwarders add nothing but the fault hook, which is test-only code.
     let forward = production(&sources.close_forward);
-    let forwarded = |header: &str| body(&forward, header).map(compact).unwrap_or_default();
+    let forwarded = |header: &str, hook: &str| {
+        body(&forward, header)
+            .map(compact)
+            .unwrap_or_default()
+            .replace("#[cfg(any(test,feature=))]", "")
+            .replace(hook, "")
+    };
     assert_eq!(
-        forwarded("fn wait_background("),
+        forwarded("fn wait_background(", "self.close_wait_hook()?;"),
         "{self.native_wait_background(timeout_micros)}",
         "owner.rs: the wait is not forwarded unchanged"
     );
     assert_eq!(
-        forwarded("fn sync_log("),
+        forwarded("fn sync_log(", "self.close_sync_hook()?;"),
         "{self.native_sync_log()}",
         "owner.rs: the log sync is not forwarded unchanged"
     );
     let runner = compact(&runner);
     let derived = runner.matches("wait_background(").count() == 1
-        && runner.contains("letremaining=deadline.saturating_duration_since(Instant::now());")
-        && runner.contains("letSome(wait)=native_wait_micros(remaining)else")
+        && runner.contains("letremaining=deadline.saturating_duration_since(Instant::now());letSome(wait)=native_wait_micros(remaining)else")
         && runner.contains("self.core.owner.wait_background(wait)");
     let name = "db/shutdown.rs";
     assert!(
@@ -561,11 +567,46 @@ fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
     );
 }
 
+#[test]
+fn an_ordinary_open_observes_nothing() {
+    check_an_ordinary_open_observes_nothing(&Sources::committed());
+}
+
+/// The ordinary open hands the shared open no observation, and the owner measures and times only
+/// when it is given one.
+fn check_an_ordinary_open_observes_nothing(sources: &Sources) {
+    let ordinary = region(
+        &sources.database,
+        "pub fn open_with_recovery_config(",
+        "pub fn open_reported(",
+    );
+    let packed = compact(&production(ordinary));
+    let name = "db.rs";
+    assert!(
+        packed.contains("Self::open_inner(path.as_ref(),limits,memory,recovery,effects_sink,None)"),
+        "{name}: the ordinary open is given an observation"
+    );
+    let shared = region(&sources.database, "fn open_inner(", "fn assemble(");
+    let forwarded = compact(&production(shared)).contains(
+        "SelectedDatabaseOwner::open_observed(admission.target(),store_options(&memory,&recovery),observe,)",
+    );
+    assert!(forwarded, "{name}: the shared open drops the observation");
+    let owner = compact(&production(&sources.close_forward));
+    let conditional = owner
+        .contains("ifletSome(seen)=observe.as_deref_mut(){seen.log_bytes=walk(target)")
+        && owner.contains("letbegan=observe.is_some().then(Instant::now);");
+    let owner_name = "owner.rs";
+    assert!(
+        conditional,
+        "{owner_name}: the walk or the clock is not conditional"
+    );
+}
+
 /// Each scan, with one edit to a source it reads that it must reject.
 #[test]
 fn every_seam_scan_rejects_a_mutated_source() {
     type Case = (fn(&Sources), fn(&mut Sources), &'static str);
-    let cases: [Case; 19] = [
+    let cases: [Case; 22] = [
         (
             check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal,
             |s| s.batch_contract.push_str("\nfn f(_: rocksdb::Error) {}\n"),
@@ -662,6 +703,39 @@ struct RocksWriteSession;
             check_backup_sources_name_no_engine_type_or_access,
             |s| s.backup_store.push_str("\nuse rocksdb::DB;\n"),
             "lifecycle/backup.rs: found `rocksdb::`",
+        ),
+        (
+            check_an_ordinary_open_observes_nothing,
+            |s| {
+                s.database = s.database.replacen(
+                    "effects_sink, None)",
+                    "effects_sink, Some(&mut OpenObservation::new()))",
+                    1,
+                )
+            },
+            "db.rs: the ordinary open is given an observation",
+        ),
+        (
+            check_an_ordinary_open_observes_nothing,
+            |s| {
+                s.database = s.database.replacen(
+                    "            observe,\n        )?;",
+                    "            None,\n        )?;",
+                    1,
+                )
+            },
+            "db.rs: the shared open drops the observation",
+        ),
+        (
+            check_an_ordinary_open_observes_nothing,
+            |s| {
+                s.close_forward = s.close_forward.replacen(
+                    "observe.is_some().then(Instant::now)",
+                    "Some(Instant::now())",
+                    1,
+                )
+            },
+            "owner.rs: the walk or the clock is not conditional",
         ),
         (
             check_close_sources_sync_and_wait_and_nothing_else,

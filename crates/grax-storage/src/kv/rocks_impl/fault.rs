@@ -19,12 +19,13 @@ use rocksdb::ErrorKind;
 use crate::{
     kv::{
         fault::{
-            CommitFailure, CreateAction, CreateStep, FaultPlan, FaultStatusKind, MaintenancePoint,
-            MaintenanceStep,
+            CloseFaultPoint, CommitFailure, CreateAction, CreateStep, FaultPlan, FaultStatusKind,
+            MaintenancePoint, MaintenanceStep,
         },
         lifecycle::DatabaseTarget,
-        owner::RunStage,
+        owner::{RunStage, WaitFailure},
     },
+    shutdown::CloseStep,
     StorageError,
 };
 
@@ -35,6 +36,7 @@ use super::owner::RunControl;
 #[cfg(any(test, feature = "fault-injection"))]
 use super::{
     definitions::NativeTxn,
+    shutdown::wait_failure_of_kind,
     status::{classify, Site},
     RocksDatabaseOwner,
 };
@@ -163,6 +165,7 @@ fn engine_kind(kind: FaultStatusKind) -> ErrorKind {
         FaultStatusKind::Busy => ErrorKind::Busy,
         FaultStatusKind::TryAgain => ErrorKind::TryAgain,
         FaultStatusKind::Incomplete => ErrorKind::Incomplete,
+        FaultStatusKind::TimedOut => ErrorKind::TimedOut,
     }
 }
 
@@ -196,5 +199,52 @@ impl RocksDatabaseOwner {
         plan.check_commit_panic();
         plan.check_panic_at_durability_stage();
         Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl RocksDatabaseOwner {
+    /// Runs the plan's armed faults at the head of a close's log sync: a panic, or a failure the
+    /// sync would classify as it classifies a real one.
+    pub(super) fn close_sync_hook(&self) -> Result<(), StorageError> {
+        let Some(plan) = &self.faults else {
+            return Ok(());
+        };
+        if plan.take_close_panic(CloseFaultPoint::SyncLog) {
+            panic!("injected panic before the close's log sync");
+        }
+        if plan.take_close_sync_failure() {
+            return Err(classify(
+                &ErrorKind::IOError,
+                "injected log sync failure",
+                Site::LogSync,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs the plan's armed faults at the head of a close's wait: a panic, or a status that goes
+    /// through the one mapping a real wait failure goes through.
+    pub(super) fn close_wait_hook(&self) -> Result<(), WaitFailure> {
+        let Some(plan) = &self.faults else {
+            return Ok(());
+        };
+        if plan.take_close_panic(CloseFaultPoint::WaitBackground) {
+            panic!("injected panic before the close's wait");
+        }
+        match plan.take_close_wait_status() {
+            Some(kind) => Err(wait_failure_of_kind(
+                engine_kind(kind),
+                "injected wait status",
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the plan spends a close's limit at its check before `step`.
+    pub(super) fn close_limit_spent(&self, step: CloseStep) -> bool {
+        self.faults
+            .as_ref()
+            .is_some_and(|plan| plan.take_close_expiry(step))
     }
 }

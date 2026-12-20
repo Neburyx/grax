@@ -113,6 +113,19 @@ pub(crate) fn plant_malformed_index_definition_for_test(
     )
 }
 
+/// Writes a three-byte value (a valid one is eight) as the stored schema version of an existing,
+/// closed store, so the next open recovers and then fails to read it. A missing store is refused,
+/// never created.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(crate) fn plant_malformed_schema_version_for_test(store: &Path) -> Result<(), StorageError> {
+    plant_row_for_test(
+        store,
+        CfId::Meta,
+        crate::tables::M_SCHEMA_VERSION.as_bytes(),
+        [0xab_u8; 3],
+    )
+}
+
 /// The one commit the planting seams make: one row into `family` of a closed store.
 #[cfg(any(test, feature = "fault-injection"))]
 fn plant_row_for_test(

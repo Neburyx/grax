@@ -12,6 +12,7 @@ mod gate;
 mod kv;
 mod lock;
 mod maintenance;
+mod open_report;
 pub mod order_key;
 pub mod prop_index;
 mod read;
@@ -31,7 +32,7 @@ pub use db::{
 pub use gate::{WriteGateTurns, WriteGateWaiters};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
-pub use kv::fault::{CreateStep, FaultPlan, FaultStatusKind};
+pub use kv::fault::{CloseFaultPoint, CreateStep, FaultPlan, FaultStatusKind};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::fault::{
@@ -61,6 +62,7 @@ pub use maintenance::{
     MaintenanceError, MaintenanceFigure, MaintenanceLimits, MaintenanceReport, MaintenanceStage,
     Observed, StoppedAt,
 };
+pub use open_report::{BudgetCheck, OpenPhase, OpenReport, OpenReportError, RecoveryBudget};
 pub use prop_index::{
     CatalogRow, Generation, IndexDefinitionRow, IndexId, IndexJobId, IndexJobProjection,
     IndexRegistration, IndexState, JobKind, JobRecord, JobStatus,

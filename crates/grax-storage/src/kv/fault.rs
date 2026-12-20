@@ -31,6 +31,16 @@ pub enum FaultStatusKind {
     Busy,
     TryAgain,
     Incomplete,
+    /// A wait that ran out of time.
+    TimedOut,
+}
+
+/// Where a close can be made to panic: just before its log sync, or just before its wait for
+/// background work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseFaultPoint {
+    SyncLog,
+    WaitBackground,
 }
 
 /// A point inside the create of a store where a plan can inject a failure or end the process, in
@@ -208,7 +218,17 @@ struct FaultState {
     step_failure: Mutex<Option<StepFailure>>,
     run_expiry: Mutex<Option<(MaintenanceStep, u64)>>,
     table_listing_failure: Mutex<Option<u64>>,
+    close_faults: Mutex<CloseFaults>,
     status_retrievals: std::sync::atomic::AtomicU64,
+}
+
+/// What is armed for the next close; each fault is one-shot.
+#[derive(Debug, Default)]
+struct CloseFaults {
+    sync_failure: bool,
+    wait_status: Option<FaultStatusKind>,
+    expiry: Option<crate::shutdown::CloseStep>,
+    panic_at: Option<CloseFaultPoint>,
 }
 
 /// The armed failure of one maintenance step: how many steps of its kind are still to pass first.
@@ -632,6 +652,50 @@ impl FaultPlan {
             Some(_) => armed.take().is_some(),
             None => false,
         }
+    }
+
+    /// Arm one failure of the log sync of the next close. One-shot.
+    pub fn arm_close_sync_failure(&self) {
+        self.state.close_faults.lock().unwrap().sync_failure = true;
+    }
+
+    /// Arm the wait for background work of the next close to end with an engine-shaped status of
+    /// `kind`, which the backend maps as it maps a real one. One-shot; a later call replaces it.
+    pub fn arm_close_wait_status(&self, kind: FaultStatusKind) {
+        self.state.close_faults.lock().unwrap().wait_status = Some(kind);
+    }
+
+    /// Arm the time limit of the next close to be spent at its check before `step`, whatever the
+    /// clock says. One-shot; a check for another step leaves it armed.
+    pub fn arm_close_expiry_before(&self, step: crate::shutdown::CloseStep) {
+        self.state.close_faults.lock().unwrap().expiry = Some(step);
+    }
+
+    /// Arm the next close to panic at `point`. One-shot.
+    pub fn arm_close_panic(&self, point: CloseFaultPoint) {
+        self.state.close_faults.lock().unwrap().panic_at = Some(point);
+    }
+
+    /// Consumed by the close's log sync: whether it fails now. `pub(crate)`.
+    pub(crate) fn take_close_sync_failure(&self) -> bool {
+        std::mem::take(&mut self.state.close_faults.lock().unwrap().sync_failure)
+    }
+
+    /// Consumed by the close's wait: the armed status, once. `pub(crate)`.
+    pub(crate) fn take_close_wait_status(&self) -> Option<FaultStatusKind> {
+        self.state.close_faults.lock().unwrap().wait_status.take()
+    }
+
+    /// Consumed by each limit check of a close: whether the limit is spent at `step`. `pub(crate)`.
+    pub(crate) fn take_close_expiry(&self, step: crate::shutdown::CloseStep) -> bool {
+        let mut faults = self.state.close_faults.lock().unwrap();
+        faults.expiry.take_if(|armed| *armed == step).is_some()
+    }
+
+    /// Consumed at each point a close can panic: whether it panics now. `pub(crate)`.
+    pub(crate) fn take_close_panic(&self, point: CloseFaultPoint) -> bool {
+        let mut faults = self.state.close_faults.lock().unwrap();
+        faults.panic_at.take_if(|armed| *armed == point).is_some()
     }
 
     /// How many times a compaction step has asked, after retrieving its engine status, whether a

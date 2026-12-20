@@ -85,7 +85,9 @@ write-ahead log (or its equivalent, so every acknowledged commit is durable), a 
 its outstanding background work, and the free bytes of the disk holding the store. The wait takes a
 nonzero timeout and tells a wait that ran out of time from any other failure; it starts no flush of
 its own, and neither step cancels background work. The destruction of the owner is the close itself,
-so a backend's close is its drop.
+so a backend's close is its drop. A backend's open can also be observed: given an observation it
+measures the log files just before its own open and times that open attempt alone (its directory recheck and option construction included), and given none it does
+neither.
 
 ## What checks the table
 

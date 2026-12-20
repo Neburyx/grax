@@ -190,6 +190,12 @@ owner's maintenance (the lane held, new reads refused) and just after the lane i
 the maintenance claim ends. Each arm is consumed by one run, and its controller releases it when
 dropped.
 
+A maintenance step failure is consulted once per step, after the step has run, at the engine result
+of the flush and at the status retrieval of the compaction (the wait that follows the compaction
+call). The armed status replaces that result and is classified at the step's own site as a real
+status of that kind would be. Its count is of steps of the armed kind, across the passes of a run
+and across runs, and it fires once.
+
 The figures of a maintenance report are consulted per family: an armed answer replaces the engine's
 reading of one of the three summed properties at one family (a value, no value, or a failed
 reading), and a separate answer replaces the disk headroom. Answers persist until replaced; a
@@ -209,6 +215,7 @@ either form replaces the earlier.
 | `durability_stage_panic` | `arm_panic_at_durability_stage` | `configure_panic_at_durability_stage` | (none) |
 | `maintenance_pause` | `arm_maintenance_pause` | (none) | `MaintenancePause::release` (also on drop), `MaintenancePause::wait_until_paused` |
 | `figure_answers` | `arm_figure_answer`, `arm_headroom_answer` | (none) | (none) |
+| `maintenance_step_failure` | `arm_maintenance_step_failure` | (none) | `Database::live_table_files_for_test` (the file listing a test compares) and `Database::settle_background_work_for_test` (waits for outstanding flush and compaction jobs on a quiet fixture) |
 
 The decorator is gated by `grax-storage`'s own non-default `fault-injection` Cargo feature. Every
 edge that requests it is a reviewed dev-only edge: `grax-storage`'s own `[dev-dependencies]`

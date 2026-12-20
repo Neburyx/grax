@@ -11,7 +11,7 @@ use crate::kv::batch::{MutationBatch, SelectedMutationBatch};
 use crate::kv::codec::{Codec, CodecError, DecodedValue, LogicalValue};
 use crate::kv::family::CfId;
 #[cfg(any(test, feature = "fault-injection"))]
-use crate::kv::fault::{CreateStep, FaultPlan};
+use crate::kv::fault::{CreateStep, FaultPlan, LiveTableFile};
 use crate::kv::identity::{
     refuse_unresolved_target, CompatibilityMismatch, DetectedIdentity, IntendedIdentity,
     LayoutFinding, RecordedEngine,
@@ -664,6 +664,24 @@ impl Database {
         drop(owner);
         drop(admission);
         rows
+    }
+
+    /// **Test seam** (maintenance failure proofs): every live table file of the store with its
+    /// family, name, level and the smallest and largest key the engine records for it, sorted by
+    /// family and name. Reads the engine's file list only; no row is read.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn live_table_files_for_test(&self) -> Result<Vec<LiveTableFile>, StorageError> {
+        self.core.owner.live_table_files_for_test()
+    }
+
+    /// **Test seam** (maintenance failure proofs): waits for the engine's outstanding flush and
+    /// compaction jobs on a quiet fixture, so a table-file change it makes on its own cannot land
+    /// during a proof. Bounded; a bound that runs out panics.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn settle_background_work_for_test(&self) -> Result<(), StorageError> {
+        self.core.owner.settle_background_work_for_test()
     }
 
     /// **Test seam** (live-read refusal proofs): how many writes this database has refused because a

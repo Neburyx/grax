@@ -210,7 +210,9 @@ and reset and effect-consumer quiescence remain the design.
     ends the pass with its error. At either step a corruption status becomes `Corrupt`, an I/O status
     with the no-space text becomes `NoSpace` and any other I/O status becomes
     `BackgroundFailure("flush")` or `BackgroundFailure("compaction")` by step; every other status
-    (`Busy`, `TryAgain`, `Incomplete` and the rest) is a generic I/O error.
+    (`Busy`, `TryAgain`, `Incomplete` and the rest) is a generic I/O error. A failed step, injected or
+    real, leaves the store consistent and reopenable, releases the lane and the maintenance claim, and
+    returns no report.
   - **History:** a measurement on redb, which RocksDB replaced, found the file at ~4× logical after
     in-place compaction, against ~1.06× layout framing. It does not describe the current engine, whose
     on-disk footprint is still to be measured.

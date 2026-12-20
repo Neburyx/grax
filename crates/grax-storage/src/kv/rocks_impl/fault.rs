@@ -8,7 +8,8 @@
 //! a panic unwinds through Grax's own frames only. A failure after the engine applied a commit, or a partial sync,
 //! is not modeled. A maintenance run parks at an armed hold once its lane is held, once reads are
 //! closed, inside its run and just after its write lane is released, and the figures of its report
-//! answer from armed values where a test set them. Every item is test or fault-injection surface.
+//! answer from armed values where a test set them, and the result of a flush or compaction step is
+//! replaced by an armed failure. Every item is test or fault-injection surface.
 
 #[cfg(any(test, feature = "fault-injection"))]
 use rocksdb::ErrorKind;
@@ -18,6 +19,7 @@ use crate::{
     kv::{
         fault::{
             CommitFailure, CreateAction, CreateStep, FaultPlan, FaultStatusKind, MaintenancePoint,
+            MaintenanceStep,
         },
         lifecycle::DatabaseTarget,
     },
@@ -59,6 +61,24 @@ impl RocksDatabaseOwner {
     pub(crate) fn pause_maintenance_for_test(&self, point: MaintenancePoint) {
         if let Some(plan) = &self.faults {
             plan.pause_maintenance_at(point);
+        }
+    }
+
+    /// What a step's engine result becomes: the result itself, or the failure the plan armed for
+    /// this step, classified at the step's own site as a real status of that kind would be.
+    pub(super) fn step_result(
+        &self,
+        step: MaintenanceStep,
+        site: Site,
+        result: Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        match self
+            .faults
+            .as_ref()
+            .and_then(|plan| plan.take_step_failure(step))
+        {
+            Some((kind, message)) => Err(classify(&engine_kind(kind), &message, site)),
+            None => result,
         }
     }
 

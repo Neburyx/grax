@@ -1,13 +1,17 @@
 //! Test-only observation of a whole store: every row of every family, as bytes.
 
-use rocksdb::{IteratorMode, ReadOptions};
+use rocksdb::{IteratorMode, ReadOptions, WaitForCompactOptions};
 
 use super::{
     definitions::column_family_name,
     status::{engine_status, Site},
     RocksDatabaseOwner,
 };
-use crate::{db::StoreRows, kv::family::CfId, StorageError};
+use crate::{
+    db::StoreRows,
+    kv::{family::CfId, fault::LiveTableFile},
+    StorageError,
+};
 
 impl RocksDatabaseOwner {
     /// Writes refused so far because a cursor or read was live on the session that made them.
@@ -19,6 +23,45 @@ impl RocksDatabaseOwner {
     /// Sets of maintenance figures read so far.
     pub(crate) fn figure_reads_for_test(&self) -> u64 {
         self.figure_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Every live table file with the key range the engine records for it, sorted by family, then
+    /// name.
+    pub(crate) fn live_table_files_for_test(&self) -> Result<Vec<LiveTableFile>, StorageError> {
+        let mut files: Vec<_> = self
+            .inner
+            .live_files()
+            .map_err(|error| engine_status(&error, Site::Measure))?
+            .into_iter()
+            .map(|file| LiveTableFile {
+                family: file.column_family_name,
+                name: file.name,
+                level: file.level,
+                start_key: file.start_key,
+                end_key: file.end_key,
+            })
+            .collect();
+        files.sort_by(|a, b| (&a.family, &a.name).cmp(&(&b.family, &b.name)));
+        Ok(files)
+    }
+
+    /// Waits for the engine's outstanding flush and compaction jobs on a quiet fixture: a
+    /// compaction it started on its own after a flush has finished, or failed, before this
+    /// returns. The wait is bounded (60 s) and gives up if the engine pauses background work; a
+    /// bound that runs out panics, since a fixture that never settles proves nothing. It starts no
+    /// flush of its own.
+    pub(crate) fn settle_background_work_for_test(&self) -> Result<(), StorageError> {
+        let mut options = WaitForCompactOptions::default();
+        options.set_flush(false);
+        options.set_abort_on_pause(true);
+        options.set_timeout(60_000_000);
+        self.inner.wait_for_compact(&options).map_err(|error| {
+            assert!(
+                error.kind() != rocksdb::ErrorKind::TimedOut,
+                "the engine's background work did not settle within 60 seconds: {error}"
+            );
+            engine_status(&error, Site::Measure)
+        })
     }
 
     /// Every row of the 24 families, read at one snapshot, in `CfId::ALL` order. The `default`

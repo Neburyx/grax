@@ -3,15 +3,15 @@
 //! (before the leaf is reserved, after it is reserved, after the engine has created the store, and
 //! after the initialization commit is durable), at its commit boundary, and at four points of a
 //! maintenance run (once its write lane is held, once reads are closed, inside the run, and just
-//! after its write lane is released), and where a maintenance report reads its figures.
-//! Inactive by default. Ten capabilities exist: a one-shot failure or process abort at a step of
+//! after its write lane is released), where a maintenance report reads its figures, and at the result of each flush and compaction step.
+//! Inactive by default. Eleven capabilities exist: a one-shot failure or process abort at a step of
 //! the create (an abort publishes a marker file beside the target first, and is for a child process
 //! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
 //! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both
 //! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot
 //! durability-stage panic, a one-shot hold of a maintenance run at one of four points, and persistent answers for the
-//! figures of a maintenance report (a value, no value, or a failed reading). Each capability landed alongside its own first real caller -- no unused
+//! figures of a maintenance report (a value, no value, or a failed reading), and a one-shot failure of the Nth maintenance step of a kind. Each capability landed alongside its own first real caller -- no unused
 //! capability was ever added ahead of its consumer.
 
 use std::sync::Arc;
@@ -66,6 +66,26 @@ impl MaintenancePoint {
             Self::ReadsClosed => 3,
         }
     }
+}
+
+/// The two kinds of step a maintenance pass is made of, for each family in turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceStep {
+    /// Writing one family's pending data to a table file.
+    Flush,
+    /// Compacting one family's whole range and retrieving the status of the compaction.
+    Compaction,
+}
+
+/// One live table file of a store: the family it belongs to, its name, its level and the smallest
+/// and largest key it holds (`None` where the engine reports none). Test surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTableFile {
+    pub family: String,
+    pub name: String,
+    pub level: i32,
+    pub start_key: Option<Vec<u8>>,
+    pub end_key: Option<Vec<u8>>,
 }
 
 /// A byte total of a maintenance report that is the sum, over every family, of one reading of the
@@ -185,6 +205,16 @@ struct FaultState {
     maintenance_pauses: Mutex<[Option<Arc<Rendezvous>>; 4]>,
     figure_answers: Mutex<std::collections::HashMap<(FigureProperty, usize), FigureAnswer>>,
     headroom_answer: Mutex<Option<FigureAnswer>>,
+    step_failure: Mutex<Option<StepFailure>>,
+}
+
+/// The armed failure of one maintenance step: how many steps of its kind are still to pass first.
+#[derive(Debug)]
+struct StepFailure {
+    step: MaintenanceStep,
+    skip: u64,
+    kind: FaultStatusKind,
+    message: String,
 }
 
 #[derive(Debug, Default)]
@@ -535,6 +565,42 @@ impl FaultPlan {
     /// The armed answer for the disk headroom, if any. `pub(crate)`.
     pub(crate) fn headroom_answer(&self) -> Option<FigureAnswer> {
         *self.state.headroom_answer.lock().unwrap()
+    }
+
+    /// Arm one failure of a maintenance step: the engine's result for the `skip + 1`th step of
+    /// kind `step`, counted from now across every run on any database sharing this plan, is
+    /// replaced by a status of `kind` with `message`, which the backend classifies as it would a
+    /// real one. The step itself still runs first. One-shot: it is consumed when it fires, and a
+    /// later call replaces one not yet fired.
+    pub fn arm_maintenance_step_failure(
+        &self,
+        step: MaintenanceStep,
+        skip: u64,
+        kind: FaultStatusKind,
+        message: &str,
+    ) {
+        *self.state.step_failure.lock().unwrap() = Some(StepFailure {
+            step,
+            skip,
+            kind,
+            message: message.to_owned(),
+        });
+    }
+
+    /// Consumed by the selected implementation once per step it has run: counts the step against
+    /// the armed failure and returns the injected status when this is the step that fails.
+    /// `pub(crate)`.
+    pub(crate) fn take_step_failure(
+        &self,
+        step: MaintenanceStep,
+    ) -> Option<(FaultStatusKind, String)> {
+        let mut armed = self.state.step_failure.lock().unwrap();
+        let failure = armed.as_mut().filter(|failure| failure.step == step)?;
+        if failure.skip > 0 {
+            failure.skip -= 1;
+            return None;
+        }
+        armed.take().map(|failure| (failure.kind, failure.message))
     }
 
     /// Consumed by the selected implementation where a run reaches `point`: takes the armed hold,

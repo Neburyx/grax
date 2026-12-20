@@ -22,6 +22,9 @@ use crate::{
     tables, StorageError,
 };
 
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::fault::MaintenanceStep;
+
 use super::{
     bound_family,
     definitions::{
@@ -208,9 +211,13 @@ impl RocksDatabaseOwner {
     /// as a flush failure.
     fn flush_step(&self, family: CfId) -> Result<(), StorageError> {
         let handle = bound_family(&self.inner, family)?;
-        self.inner
+        let result = self
+            .inner
             .flush_cf(&handle)
-            .map_err(|error| engine_status(&error, Site::Flush))
+            .map_err(|error| engine_status(&error, Site::Flush));
+        #[cfg(any(test, feature = "fault-injection"))]
+        let result = self.step_result(MaintenanceStep::Flush, Site::Flush, result);
+        result
     }
 
     /// The compaction step: compacts one family's whole range and waits for the compaction.
@@ -224,9 +231,13 @@ impl RocksDatabaseOwner {
         let handle = bound_family(&self.inner, family)?;
         self.inner
             .compact_range_cf(&handle, None::<&[u8]>, None::<&[u8]>);
-        self.inner
+        let result = self
+            .inner
             .wait_for_compact(&WaitForCompactOptions::default())
-            .map_err(|error| engine_status(&error, Site::Compact))
+            .map_err(|error| engine_status(&error, Site::Compact));
+        #[cfg(any(test, feature = "fault-injection"))]
+        let result = self.step_result(MaintenanceStep::Compaction, Site::Compact, result);
+        result
     }
 
     /// Every live table file as (family, file name, level), sorted.

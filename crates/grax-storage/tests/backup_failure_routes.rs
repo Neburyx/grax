@@ -153,6 +153,14 @@ impl Fixture {
             entries(&self.work.root, ".grax-destroy-").len(),
             expect.destroy
         );
+        // Whatever staging is kept, a process can take its outer lock: it was released on return.
+        for kept in entries(&self.work.root, ".grax-copy-dir-") {
+            let lock = kept.join("LOCK");
+            assert!(
+                !lock.exists() || lockable(self.work.authority(), &lock),
+                "{lock:?}"
+            );
+        }
         if !expect.leave {
             assert_reusable(&self.database, destination);
         }
@@ -407,7 +415,13 @@ fn fifo_child_entrypoint() {
     while !markers.join("stop").exists() && started.elapsed() < BOUND {
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::process::exit(if kept { FIFO_KEPT } else { FIFO_WRONG });
+    // Only a release by the parent is a success; a wait that ran out is not.
+    let released = markers.join("stop").exists();
+    std::process::exit(if kept && released {
+        FIFO_KEPT
+    } else {
+        FIFO_WRONG
+    });
 }
 
 /// Kills and reaps a child that did not do what the test needs, then fails the test.
@@ -461,6 +475,8 @@ fn a_fifo_as_the_checkpoint_lock_is_never_opened() {
     assert!(entries(&dir, ".grax-destroy-").is_empty());
     let lock = staging.join("checkpoint").join("LOCK");
     assert!(!std::fs::symlink_metadata(lock).unwrap().is_file());
+    // The child has exited, so its retained outer lock is free to take.
+    assert!(lockable(work.authority(), &staging.join("LOCK")));
 }
 
 #[test]
@@ -635,21 +651,51 @@ fn tree(directory: &Path) -> Tree {
     )
 }
 
-/// Moves the staging directory aside at `step`, and with `replace` makes a new directory in its
+/// Where a test displaces the staging directory.
+#[derive(Clone, Copy, Debug)]
+enum Where {
+    Step(BackupStep),
+    /// At the rename that would publish it.
+    Rename,
+}
+
+/// Each place, the engine calls made by then, and whether the checkpoint child still exists.
+const PLACES: [(Where, u64, bool); 3] = [
+    (Where::Step(BackupStep::BeforeEngine), 0, false),
+    (Where::Step(BackupStep::EngineDone), 1, true),
+    (Where::Rename, 1, false),
+];
+
+/// Moves the staging directory aside at `place`, and with `replace` makes a new directory in its
 /// place. The replacement's identity and the moved directory's whole tree are recorded.
-fn displaced(tag: &str, step: BackupStep, replace: bool) -> Displaced {
+fn displaced(tag: &str, place: Where, replace: bool) -> Displaced {
     let fixture = fixture(tag);
     let made = slot::<(u64, u64)>();
     let moved = slot::<Tree>();
     let (record, listed) = (Arc::clone(&made), Arc::clone(&moved));
-    let probe = at(step, &fixture.work.root, move |staging| {
+    let act = move |staging: &Path| {
         *listed.lock().unwrap() = Some(tree(staging));
         std::fs::rename(staging, aside(staging)).unwrap();
         if replace {
             std::fs::create_dir(staging).unwrap();
             *record.lock().unwrap() = Some(identity(staging));
         }
-    });
+    };
+    let probe = match place {
+        Where::Step(step) => at(step, &fixture.work.root, act),
+        Where::Rename => {
+            let root = fixture.work.root.clone();
+            BackupProbe {
+                at_publication: Some(Box::new(move |step, _| {
+                    if step == PublicationStep::Rename {
+                        act(&staging_in(&root));
+                    }
+                    Ok(())
+                })),
+                ..Default::default()
+            }
+        }
+    };
     let failed = fixture.fails(probe, left(1 + usize::from(replace), 0));
     let replacement = made.lock().unwrap().take();
     let before = moved.lock().unwrap().take().unwrap();
@@ -662,12 +708,12 @@ fn aside(staging: &Path) -> PathBuf {
 
 #[test]
 fn a_replaced_staging_directory_is_named_and_never_removed() {
-    for (step, engine) in [(BackupStep::BeforeEngine, 0), (BackupStep::EngineDone, 1)] {
-        let (_work, failed, replacement, before) = displaced("routes-replaced", step, true);
+    for (place, engine, has_child) in PLACES {
+        let (_work, failed, replacement, before) = displaced("routes-replaced", place, true);
         let (path, original) = failed.staging.clone().unwrap();
         assert!(
-            failed.text().contains("replaced"),
-            "{step:?}: {}",
+            failed.text().contains("staging directory replaced"),
+            "{place:?}: {}",
             failed.text()
         );
         assert_eq!(failed.probe.engine_calls, engine);
@@ -675,7 +721,7 @@ fn a_replaced_staging_directory_is_named_and_never_removed() {
         assert_eq!(identity(&aside(&path)), original);
         // Every entry of the moved directory, its checkpoint payload included, is as it was.
         assert_eq!(tree(&aside(&path)), before);
-        assert_eq!(before.1.is_some(), engine == 1);
+        assert_eq!(before.1.is_some(), has_child);
         assert_eq!(Some(identity(&path)), replacement);
         assert_ne!(identity(&path), original);
         assert!(names(&path).is_empty());
@@ -684,12 +730,13 @@ fn a_replaced_staging_directory_is_named_and_never_removed() {
 
 #[test]
 fn a_vanished_staging_directory_is_unknown_and_nothing_is_removed() {
-    for (step, engine) in [(BackupStep::BeforeEngine, 0), (BackupStep::EngineDone, 1)] {
-        let (_work, failed, _, before) = displaced("routes-vanished", step, false);
+    for (place, engine, has_child) in PLACES {
+        let (_work, failed, _, before) = displaced("routes-vanished", place, false);
         let (path, original) = failed.staging.clone().unwrap();
+        let unknown = format!("state of {} unknown", path.display());
         assert!(
-            failed.text().contains("unknown"),
-            "{step:?}: {}",
+            failed.text().contains(&unknown),
+            "{place:?}: {}",
             failed.text()
         );
         assert_eq!(failed.probe.engine_calls, engine);
@@ -697,7 +744,7 @@ fn a_vanished_staging_directory_is_unknown_and_nothing_is_removed() {
         assert_eq!(identity(&aside(&path)), original);
         // Every entry of the moved directory, its checkpoint payload included, is as it was.
         assert_eq!(tree(&aside(&path)), before);
-        assert_eq!(before.1.is_some(), engine == 1);
+        assert_eq!(before.1.is_some(), has_child);
     }
 }
 

@@ -9,7 +9,8 @@ mod backup_support;
 
 use backup_support::{log_and_manifest_bytes, margin, quiet_source, Workspace};
 use grax_storage::{
-    database_physical_bytes, destroy_database, BackupLimits, BackupProbe, Database, StorageError,
+    database_physical_bytes, destroy_database, BackupLimits, BackupProbe, BackupStep, Database,
+    StorageError,
 };
 
 const MEMTABLES: u64 = 4 << 20;
@@ -97,6 +98,9 @@ impl Fixture {
                     "{error:?}"
                 );
                 assert_eq!(probe.engine_calls, 0);
+                // Refused before the staging directory was ever asked for.
+                assert!(!probe.reached.contains(&BackupStep::Allocated));
+                assert_eq!(probe.reached.last(), Some(&BackupStep::LaneHeld));
             } else {
                 assert!(result.is_ok(), "{result:?}");
                 assert_eq!(probe.engine_calls, 1);

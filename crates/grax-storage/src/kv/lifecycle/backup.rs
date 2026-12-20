@@ -328,7 +328,7 @@ mod anchored {
         widen_identity, DatabaseCopyAttempt, DatabaseLifecycle, DatabaseTarget,
         OwnedDirectoryTarget, PublicationStep, SelectedDatabaseLifecycle,
     };
-    use crate::kv::owner::DatabaseOwner;
+    use crate::kv::owner::{DatabaseOwner, TableFile};
     use crate::{lock::PathLock, StorageError};
 
     /// The directory the engine makes, and the name it stages it under.
@@ -668,8 +668,9 @@ mod anchored {
             .finish_payload_with(&mut |_| flush_fault(bounds.probe))
             .map_err(dispose)?;
         bounds.reach(BackupStep::Publish).map_err(dispose)?;
-        attempt
-            .publish_with(target.path(), target.lock_identity(), &mut |step, path| {
+        let mut renamed = false;
+        let published =
+            attempt.publish_with(target.path(), target.lock_identity(), &mut |step, path| {
                 #[cfg(any(test, feature = "fault-injection"))]
                 if let Some(hook) = bounds.probe.at_publication.as_mut() {
                     hook(step, path)?;
@@ -677,14 +678,27 @@ mod anchored {
                 #[cfg(not(any(test, feature = "fault-injection")))]
                 let _ = path;
                 if step == PublicationStep::ParentFlush {
+                    renamed = true;
                     bounds.observe(BackupStep::AfterRename);
                     if bounds.probe.expire_after_publish {
                         bounds.probe.expired = true;
                     }
                 }
                 Ok(())
-            })
-            .map_err(dispose)
+            });
+        // A failure before the rename may mean the staging directory was swapped or moved away,
+        // which cleanup would take for a removed one, so it is looked at before settling.
+        published.map_err(|error| match renamed {
+            true => dispose(error),
+            false => match attempt
+                .directory_ownership()
+                .map_err(retain)
+                .and_then(check)
+            {
+                Ok(()) => dispose(error),
+                Err((invalid, fate)) => (StorageError::Io(format!("{error}; {invalid}")), fate),
+            },
+        })
     }
 
     /// The failures a test asked for, none outside tests.
@@ -798,10 +812,15 @@ mod anchored {
         outcome.size_bytes = size;
         outcome.files_linked = linked;
         outcome.files_copied = copied + 1;
-        outcome.new_level0_file_observed = after
-            .iter()
-            .any(|file| file.level == 0 && !before.contains(&file.name));
+        outcome.new_level0_file_observed = new_level0(before, &after);
         Ok(())
+    }
+
+    /// Whether the engine holds a level-0 table that was not there before.
+    pub(super) fn new_level0(before: &HashSet<String>, after: &[TableFile]) -> bool {
+        after
+            .iter()
+            .any(|file| file.level == 0 && !before.contains(&file.name))
     }
 
     /// The least a backup must find free, as an estimate: the engine's memtables, which the
@@ -1177,8 +1196,28 @@ mod anchored {
     any(target_vendor = "apple", target_os = "linux", target_os = "android")
 ))]
 mod classify_tests {
-    use super::anchored::classify;
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    use super::anchored::{classify, new_level0};
+    use crate::kv::owner::TableFile;
+    use std::{collections::HashSet, ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    #[test]
+    fn only_a_new_table_at_level_zero_counts() {
+        let table = |name: &str, level| TableFile {
+            name: name.to_owned(),
+            level,
+        };
+        let before = HashSet::from(["1.sst".to_owned()]);
+        assert!(new_level0(&before, &[table("1.sst", 0), table("2.sst", 0)]));
+        assert!(!new_level0(
+            &before,
+            &[table("1.sst", 0), table("2.sst", 1)]
+        ));
+        assert!(!new_level0(
+            &before,
+            &[table("1.sst", 0), table("3.sst", 6)]
+        ));
+        assert!(!new_level0(&before, &[table("1.sst", 0)]));
+    }
 
     #[test]
     fn names_are_judged_on_their_raw_bytes() {

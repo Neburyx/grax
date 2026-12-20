@@ -240,8 +240,8 @@ implemented.
   report: the cut, schema, engine, size, and a cost (files linked and copied, whether a new
   level-0 table appeared, elapsed time, and how long the write lane was held).
   - *How.* Under the write lane the engine's checkpoint is made into a private staging directory
-    beside the destination, its files are moved up, and the directory is published by a no-replace
-    rename followed by a parent flush. Table files are hard-linked when the destination is on the
+    beside the destination. After the lane is released its files are moved up, and the directory
+    is published by a no-replace rename followed by a parent flush. Table files are hard-linked when the destination is on the
     source's device; otherwise, or when the filesystem cannot link, every file is copied.
   - *Writers wait.* The lane is held from the cut through the checkpoint and the check of what it
     left, so writers wait for the whole of it, including a full copy. Readers, snapshots and
@@ -263,10 +263,11 @@ implemented.
     the source's health. The estimate is not a bound: a filesystem that cannot link copies every
     file without that being seen beforehand, and the engine's full-device error is then the
     backstop. A passing check says nothing about the health of the source.
-  - *Deletion.* Nothing stops the engine from deleting table files while the checkpoint runs; the
-    checkpoint's own links keep them alive. If background compaction removes the source's copy of
-    a linked file before the check, that file is counted as copied, so the link and copy counts can
-    differ from the state at the cut; their sum and the size stay exact.
+  - *Deletion.* The engine's own checkpoint keeps table files from being deleted while it
+    collects and transfers them. Grax adds no protection of its own through the check of what the
+    checkpoint left, so background compaction can remove the source's copy of a linked file before
+    that check; the file is then counted as copied, and the link and copy counts can differ from
+    the state at the cut. Their sum and the size stay exact.
   - *Publication.* The lane is released before publication: the staging directory is moved up,
     flushed and renamed to the destination after writers have resumed.
   - *Failure.* A failure before publication leaves no destination, and an existing one is
@@ -283,10 +284,12 @@ implemented.
     running as the same account that replaces or alters the staging directory, its checkpoint, the
     destination's parent or the destination between a check and its use can defeat the checks;
     the call narrows these windows and does not close them. Between the engine's checkpoint and
-    this call's lock on it, another process can open or lock that directory. A process killed
-    mid-call leaves its staging directory, with its lock released, for the same hand deletion; a
-    process killed after the rename but before the parent flush leaves the destination as a
-    complete store.
+    this call's lock on it, another process can open or lock that directory. Observed for a
+    process killed at one of four points after the staging directory exists: with the checkpoint
+    locked and still holding `CURRENT`, after `CURRENT` is set aside, once the payload is moved
+    up, and after the rename but before the parent flush. The first three leave staging with its
+    lock released, for the same hand deletion; the last leaves the destination as a complete
+    store. Nothing is claimed for a kill at any other point.
   - *Platforms.* Backup is supported on Apple, Linux and Android platforms. Elsewhere the call is
     refused before anything is created. PITR and power-loss claims are not made.
 - **Compaction** — RocksDB compacts in the background. Maintenance additionally flushes and compacts

@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use std::time::Instant;
+
 use rocksdb::{properties::ESTIMATE_LIVE_DATA_SIZE, WaitForCompactOptions};
 
 use crate::{
@@ -13,12 +15,14 @@ use crate::{
         },
         lifecycle::{
             maintain_to_fixed_point, measure_target_wal_bytes, resolve_portable_target,
-            DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind, MaintenanceOutcome,
-            MeasurementAvailability,
+            DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind, MeasurementAvailability,
         },
-        owner::{BackendMeasurements, DatabaseOwner, MaintenanceFigures},
+        owner::{
+            BackendMeasurements, DatabaseOwner, MaintenanceFigures, RunEnd, RunStage, RunStop,
+        },
         traversal::SnapshotDiagnostics,
     },
+    maintenance::FilesChangedUnknown,
     tables, StorageError,
 };
 
@@ -105,14 +109,20 @@ impl DatabaseOwner for RocksDatabaseOwner {
 
     /// Flushes and compacts every family until a pass leaves the table-file layout as it found
     /// it, in at most eight passes. A flush error, and a compaction failure the engine records as
-    /// a background error, are returned. Refused while a snapshot lease is alive.
+    /// a background error, are returned, and win over a stop. Refused while a snapshot lease is
+    /// alive, before the limit is looked at.
+    ///
+    /// The limit is checked before each step, the first one included, and so before each pass
+    /// after the first. A run that stops reports the pass, the family and the kind of step it did
+    /// not start, and whether the table files changed since it began; the step that was running is
+    /// finished first.
     ///
     /// `AlreadyAtFixedPoint` here means that a flush and a manual compaction pass of every family
     /// completed with no recorded background error and no change in the live table-file list. It
     /// is weaker than a proof that nothing was left to compact: the engine can decline or abort a
     /// manual compaction without recording an error, and the pinned binding does not expose the
     /// status of a compaction call.
-    fn maintain(&self) -> Result<MaintenanceOutcome, StorageError> {
+    fn maintain_until(&self, limit: Option<Instant>) -> Result<RunEnd, StorageError> {
         if self.leases.live() > 0 {
             return Err(StorageError::Busy {
                 reason: "maintenance requires that no snapshot lease is alive".to_owned(),
@@ -120,7 +130,13 @@ impl DatabaseOwner for RocksDatabaseOwner {
         }
         #[cfg(any(test, feature = "fault-injection"))]
         self.pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::InRun);
-        maintain_to_fixed_point(|| self.maintenance_pass())
+        let baseline = self.table_files()?;
+        let mut control = RunControl::new(limit);
+        let outcome = maintain_to_fixed_point(|| self.maintenance_pass(&mut control))?;
+        Ok(match control.stop.take() {
+            None => RunEnd::Completed(outcome),
+            Some(stop) => RunEnd::Stopped(stopped_at(stop, &baseline, self.table_files())),
+        })
     }
 
     fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
@@ -194,17 +210,104 @@ fn layout_rejection(finding: LayoutFinding) -> StorageError {
     })
 }
 
+/// A step a run did not start: the pass, the family and the kind of step.
+type Stop = (u32, CfId, RunStage);
+
+/// What a run carries from one pass to the next: its limit, the pass it is in, and where it
+/// stopped.
+pub(super) struct RunControl {
+    limit: Option<Instant>,
+    pass: u32,
+    stop: Option<Stop>,
+}
+
+impl RunControl {
+    fn new(limit: Option<Instant>) -> Self {
+        Self {
+            limit,
+            pass: 0,
+            stop: None,
+        }
+    }
+
+    /// Makes the limit run out now.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) fn run_out(&mut self) {
+        self.limit = Some(Instant::now());
+    }
+
+    /// Whether the step may start. A step that may not is recorded as where the run stopped.
+    fn admit(&mut self, family: CfId, stage: RunStage) -> bool {
+        let expired = self.limit.is_some_and(|limit| Instant::now() >= limit);
+        if expired {
+            self.stop = Some((self.pass, family, stage));
+        }
+        !expired
+    }
+}
+
+/// Begins a pass: numbers it and checks the limit for the pass's first step before the table files
+/// are listed, so a run whose limit has run out stops even when the listing would fail. Returns
+/// the listing, or `None` when the run stopped.
+fn start_pass<T>(
+    control: &mut RunControl,
+    inventory: impl FnOnce() -> Result<T, StorageError>,
+) -> Result<Option<T>, StorageError> {
+    control.pass += 1;
+    if !control.admit(CfId::ALL[0], RunStage::Flush) {
+        return Ok(None);
+    }
+    inventory().map(Some)
+}
+
+/// The stop, with whether the table files changed since the run began. When the files cannot be
+/// listed the stop is kept and the change is reported as unknown.
+fn stopped_at(
+    (pass, family, stage): Stop,
+    baseline: &[(String, String, i32)],
+    now: Result<Vec<(String, String, i32)>, StorageError>,
+) -> RunStop {
+    RunStop {
+        pass,
+        family,
+        stage,
+        files_changed: now
+            .map(|files| files != baseline)
+            .map_err(|_| FilesChangedUnknown),
+    }
+}
+
 impl RocksDatabaseOwner {
-    /// One flush step and one compaction step of every family, in the order of the families.
-    /// Whether the pass changed anything is read from the engine's table-file list before and
-    /// after, never assumed. A step that fails ends the pass with its error.
-    fn maintenance_pass(&self) -> Result<bool, StorageError> {
-        let before = self.table_files()?;
+    /// One flush step and one compaction step of every family, in the order of the families, each
+    /// started only if the run's limit allows it. A pass that stops returns `false`. Whether the
+    /// pass changed anything is read from the engine's table-file list before and after, never
+    /// assumed. A step that fails ends the pass with its error.
+    fn maintenance_pass(&self, control: &mut RunControl) -> Result<bool, StorageError> {
+        let Some(before) = start_pass(control, || self.table_files())? else {
+            return Ok(false);
+        };
         for family in CfId::ALL {
+            if !self.admit_step(control, family, RunStage::Flush) {
+                return Ok(false);
+            }
             self.flush_step(family)?;
+            if !self.admit_step(control, family, RunStage::Compaction) {
+                return Ok(false);
+            }
             self.compaction_step(family)?;
         }
         Ok(before != self.table_files()?)
+    }
+
+    /// Checks the limit before a step. A test can arm the run to run out right after a step of a
+    /// kind has passed this check, so the step runs and the next check stops.
+    fn admit_step(&self, control: &mut RunControl, family: CfId, stage: RunStage) -> bool {
+        let admitted = control.admit(family, stage);
+        #[cfg(any(test, feature = "fault-injection"))]
+        if admitted {
+            self.expire_after_admission(control, stage);
+        }
+        admitted
     }
 
     /// The flush step: writes one family's pending data to a table file. A failure is classified
@@ -465,6 +568,107 @@ mod tests {
         assert!(matches!(owner.maintain(), Err(StorageError::Busy { .. })));
         drop(snapshot);
         assert!(owner.maintain().is_ok());
+    }
+
+    #[test]
+    fn the_lease_refusal_comes_before_the_limit_is_looked_at() {
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        let snapshot = owner.begin_read().unwrap();
+        // The public path refuses earlier, so only the owner shows that a live lease beats a limit
+        // that has already run out.
+        let outcome = owner.maintain_until(Some(Instant::now()));
+        assert!(
+            matches!(outcome, Err(StorageError::Busy { .. })),
+            "{outcome:?}"
+        );
+        drop(snapshot);
+        assert!(matches!(
+            owner.maintain_until(Some(Instant::now())).unwrap(),
+            RunEnd::Stopped(_)
+        ));
+    }
+
+    /// Runs `passes` stub passes through the same loop and control the owner uses; `run_out_in`
+    /// is the pass whose last step runs the limit out.
+    fn stub_run(passes_that_change: u32, run_out_in: u32) -> (MaintenanceOutcome, Option<Stop>) {
+        let mut control =
+            RunControl::new(Some(Instant::now() + std::time::Duration::from_secs(3600)));
+        let outcome = maintain_to_fixed_point(|| {
+            control.pass += 1;
+            for family in CfId::ALL {
+                for stage in [RunStage::Flush, RunStage::Compaction] {
+                    if !control.admit(family, stage) {
+                        return Ok(false);
+                    }
+                }
+            }
+            if control.pass == run_out_in {
+                control.limit = Some(Instant::now());
+            }
+            Ok(control.pass <= passes_that_change)
+        })
+        .unwrap();
+        (outcome, control.stop)
+    }
+
+    #[test]
+    fn a_limit_that_runs_out_in_a_pass_stops_the_next_pass_at_its_first_step() {
+        let (outcome, stop) = stub_run(5, 3);
+        assert_eq!(outcome, MaintenanceOutcome::WorkPerformed);
+        assert_eq!(stop, Some((4, CfId::Meta, RunStage::Flush)));
+        // A pass that found nothing ends the run before another check, so the limit running out
+        // during it stops nothing.
+        let (outcome, stop) = stub_run(2, 3);
+        assert_eq!((outcome, stop), (MaintenanceOutcome::WorkPerformed, None));
+        // All eight passes may run; a limit that runs out in the eighth stops nothing either.
+        let (outcome, stop) = stub_run(8, 8);
+        assert_eq!((outcome, stop), (MaintenanceOutcome::WorkPerformed, None));
+    }
+
+    #[test]
+    fn a_pass_checks_the_limit_before_it_lists_the_table_files() {
+        let failing =
+            || -> Result<(), StorageError> { Err(StorageError::Io("listing".to_owned())) };
+        let mut out = RunControl::new(Some(Instant::now()));
+        assert!(matches!(start_pass(&mut out, failing), Ok(None)));
+        assert_eq!(out.stop, Some((1, CfId::Meta, RunStage::Flush)));
+        // With time left the listing is made, and its failure is the run's.
+        let mut left = RunControl::new(Some(Instant::now() + std::time::Duration::from_secs(3600)));
+        assert!(matches!(
+            start_pass(&mut left, failing),
+            Err(StorageError::Io(_))
+        ));
+        assert_eq!(left.stop, None);
+    }
+
+    #[test]
+    fn a_stop_keeps_its_place_when_the_table_files_cannot_be_listed() {
+        let stop = (2, CfId::Nodes, RunStage::Compaction);
+        let file = |name: &str| ("nodes".to_owned(), name.to_owned(), 0);
+        let listed = stopped_at(stop, &[file("a")], Ok(vec![file("a")]));
+        assert_eq!(listed.files_changed, Ok(false));
+        let changed = stopped_at(stop, &[file("a")], Ok(vec![file("b")]));
+        assert_eq!(changed.files_changed, Ok(true));
+        let unknown = stopped_at(
+            stop,
+            &[file("a")],
+            Err(StorageError::Io("listing".to_owned())),
+        );
+        assert_eq!(
+            (
+                unknown.pass,
+                unknown.family,
+                unknown.stage,
+                unknown.files_changed
+            ),
+            (
+                2,
+                CfId::Nodes,
+                RunStage::Compaction,
+                Err(FilesChangedUnknown)
+            )
+        );
     }
 
     #[test]

@@ -48,6 +48,9 @@ A maintenance pass is, for each of the store's families in turn, one flush step 
 compaction step. The compaction step is the whole-range compaction together with the retrieval of
 its status: the engine's compaction call returns none, so a compaction that fails is seen only at
 the wait that follows, and the two are one unit. A step that fails ends the pass with its error.
+A run limit is checked before each step and never inside one, so the status of a compaction that
+has begun is always retrieved before the run can stop; a step that fails wins over a stop. A run
+that stops reports the pass (numbered from 1), the family and the kind of step it did not start.
 
 A directory-backed backend's create, open and destroy act on the target path by name. They assume the
 path keeps naming the same directory for the duration of the call; the checks made just before the
@@ -217,6 +220,7 @@ either form replaces the earlier.
 | `durability_stage_panic` | `arm_panic_at_durability_stage` | `configure_panic_at_durability_stage` | (none) |
 | `maintenance_pause` | `arm_maintenance_pause` | (none) | `MaintenancePause::release` (also on drop), `MaintenancePause::wait_until_paused` |
 | `figure_answers` | `arm_figure_answer`, `arm_headroom_answer` | (none) | (none) |
+| `run_expiry` | `arm_run_expiry_after_admission` | (none) | `maintenance_status_retrievals` (compaction steps that reached their status) |
 | `maintenance_step_failure` | `arm_maintenance_step_failure` | (none) | `Database::live_table_files_for_test` (the file listing a test compares) and `Database::settle_background_work_for_test` (waits for outstanding flush and compaction jobs on a quiet fixture) |
 
 The decorator is gated by `grax-storage`'s own non-default `fault-injection` Cargo feature. Every

@@ -47,6 +47,7 @@ fn arm_baseline(plan: &FaultPlan) {
 fn report(db: &Database) -> MaintenanceReport {
     let zero = MaintenanceLimits {
         drain_timeout: Duration::ZERO,
+        ..MaintenanceLimits::default()
     };
     let report = db.maintain_with(zero).unwrap();
     assert!(matches!(report.end, MaintenanceEnd::Completed(_)));

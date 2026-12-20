@@ -8,11 +8,11 @@ use crate::{
     gate::{GateError, LaneSeen, WritePermit, WriterClass},
     kv::{
         lifecycle::MaintenanceOutcome,
-        owner::{DatabaseOwner, SelectedDatabaseOwner},
+        owner::{DatabaseOwner, RunEnd, RunStage, SelectedDatabaseOwner},
     },
     maintenance::{
         CancellationBoundary, MaintenanceBusy, MaintenanceCause, MaintenanceEnd, MaintenanceError,
-        MaintenanceLimits, MaintenanceReport, Observed,
+        MaintenanceLimits, MaintenanceReport, MaintenanceStage, Observed, StoppedAt,
     },
     registry::{Drain, MaintenanceHold},
     Database, StorageError,
@@ -72,17 +72,23 @@ impl Database {
         limits: MaintenanceLimits,
     ) -> Result<MaintenanceReport, MaintenanceError> {
         self.maintain_admitted(limits, |owner, entered| {
-            let waited = entered.elapsed();
-            let outcome = DatabaseOwner::maintain(owner)?;
+            // One instant ends admission: the wait is counted up to it and the run limit from it. A
+            // limit too large to add to the clock is no limit.
+            let admitted_at = Instant::now();
+            let waited = admitted_at.duration_since(entered);
+            let limit = limits
+                .run_limit
+                .and_then(|run_limit| admitted_at.checked_add(run_limit));
+            let end = owner.maintain_until(limit)?.into();
             let figures = owner.maintenance_figures(&self.core.path);
             Ok(MaintenanceReport {
-                end: MaintenanceEnd::Completed(outcome),
+                end,
                 waited,
                 duration: entered.elapsed(),
                 reclaimable_estimate: figures.reclaimable_estimate,
                 pending_compaction: figures.pending_compaction,
                 disk_headroom: figures.disk_headroom,
-                cancellation: CancellationBoundary::WholeRun,
+                cancellation: CancellationBoundary::BeforeEachStep,
             })
         })
     }
@@ -157,6 +163,25 @@ impl Database {
             ));
         }
         operation(&self.core.owner, started).map_err(MaintenanceError::Storage)
+    }
+}
+
+impl From<RunEnd> for MaintenanceEnd {
+    fn from(end: RunEnd) -> Self {
+        match end {
+            RunEnd::Completed(outcome) => Self::Completed(outcome),
+            RunEnd::Stopped(stop) => Self::Stopped {
+                at: StoppedAt {
+                    pass: stop.pass,
+                    family: stop.family.descriptor().name,
+                    stage: match stop.stage {
+                        RunStage::Flush => MaintenanceStage::Flush,
+                        RunStage::Compaction => MaintenanceStage::Compaction,
+                    },
+                },
+                files_changed: stop.files_changed,
+            },
+        }
     }
 }
 

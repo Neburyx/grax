@@ -28,6 +28,7 @@ fn create(tag: &str) -> (OwnedTemporaryDatabase<Database>, FaultPlan) {
 fn zero() -> MaintenanceLimits {
     MaintenanceLimits {
         drain_timeout: Duration::ZERO,
+        ..MaintenanceLimits::default()
     }
 }
 
@@ -123,6 +124,7 @@ fn a_reader_and_a_writer_admitted_during_the_lane_wait_leave_a_typed_refusal() {
         scope.spawn(move || {
             let _ = outcome.send(db.maintain_with(MaintenanceLimits {
                 drain_timeout: Duration::from_secs(2),
+                ..MaintenanceLimits::default()
             }));
         });
         wait_until("the run never queued", || {

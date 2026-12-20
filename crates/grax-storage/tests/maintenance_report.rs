@@ -36,6 +36,7 @@ fn create(tag: &str) -> (OwnedTemporaryDatabase<Database>, FaultPlan, PathBuf) {
 fn within(bound: Duration) -> MaintenanceLimits {
     MaintenanceLimits {
         drain_timeout: bound,
+        ..MaintenanceLimits::default()
     }
 }
 
@@ -84,7 +85,7 @@ fn a_run_reports_how_it_ended_and_every_figure() {
         first.end,
         MaintenanceEnd::Completed(MaintenanceOutcome::WorkPerformed)
     );
-    assert_eq!(first.cancellation, CancellationBoundary::WholeRun);
+    assert_eq!(first.cancellation, CancellationBoundary::BeforeEachStep);
     let _ = available(&first.reclaimable_estimate);
     let _ = available(&first.pending_compaction);
     assert_free_bytes(&first.disk_headroom, &store);

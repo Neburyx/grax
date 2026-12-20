@@ -21,6 +21,7 @@ fn create(tag: &str, limits: WriteLimits) -> OwnedTemporaryDatabase<Database> {
 fn within(bound: Duration) -> MaintenanceLimits {
     MaintenanceLimits {
         drain_timeout: bound,
+        ..MaintenanceLimits::default()
     }
 }
 

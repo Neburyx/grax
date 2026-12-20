@@ -51,8 +51,9 @@ pub use kv::lifecycle::{
 };
 pub use lock::PathLock;
 pub use maintenance::{
-    CancellationBoundary, MaintenanceBusy, MaintenanceCause, MaintenanceEnd, MaintenanceError,
-    MaintenanceFigure, MaintenanceLimits, MaintenanceReport, Observed,
+    CancellationBoundary, FilesChangedUnknown, MaintenanceBusy, MaintenanceCause, MaintenanceEnd,
+    MaintenanceError, MaintenanceFigure, MaintenanceLimits, MaintenanceReport, MaintenanceStage,
+    Observed, StoppedAt,
 };
 pub use prop_index::{
     CatalogRow, Generation, IndexDefinitionRow, IndexId, IndexJobId, IndexJobProjection,

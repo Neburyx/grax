@@ -4,14 +4,14 @@
 //! after the initialization commit is durable), at its commit boundary, and at four points of a
 //! maintenance run (once its write lane is held, once reads are closed, inside the run, and just
 //! after its write lane is released), where a maintenance report reads its figures, and at the result of each flush and compaction step.
-//! Inactive by default. Eleven capabilities exist: a one-shot failure or process abort at a step of
+//! Inactive by default. Twelve capabilities exist: a one-shot failure or process abort at a step of
 //! the create (an abort publishes a marker file beside the target first, and is for a child process
 //! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
 //! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both
 //! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot
 //! durability-stage panic, a one-shot hold of a maintenance run at one of four points, and persistent answers for the
-//! figures of a maintenance report (a value, no value, or a failed reading), and a one-shot failure of the Nth maintenance step of a kind. Each capability landed alongside its own first real caller -- no unused
+//! figures of a maintenance report (a value, no value, or a failed reading), and a one-shot failure of the Nth maintenance step of a kind, and a one-shot run out of a run's limit right after the Nth step of a kind passed its check. Each capability landed alongside its own first real caller -- no unused
 //! capability was ever added ahead of its consumer.
 
 use std::sync::Arc;
@@ -206,6 +206,8 @@ struct FaultState {
     figure_answers: Mutex<std::collections::HashMap<(FigureProperty, usize), FigureAnswer>>,
     headroom_answer: Mutex<Option<FigureAnswer>>,
     step_failure: Mutex<Option<StepFailure>>,
+    run_expiry: Mutex<Option<(MaintenanceStep, u64)>>,
+    status_retrievals: std::sync::atomic::AtomicU64,
 }
 
 /// The armed failure of one maintenance step: how many steps of its kind are still to pass first.
@@ -587,6 +589,37 @@ impl FaultPlan {
         });
     }
 
+    /// Arm the run limit to run out right after the `skip + 1`th step of kind `step`, counted from
+    /// now across every run sharing this plan, has passed its limit check: that step still runs,
+    /// the next check stops the run. No clock is involved. One-shot; a later call replaces one not
+    /// yet fired.
+    pub fn arm_run_expiry_after_admission(&self, step: MaintenanceStep, skip: u64) {
+        *self.state.run_expiry.lock().unwrap() = Some((step, skip));
+    }
+
+    /// Consumed by the selected implementation once per step that passed its limit check: counts
+    /// the step against the armed expiry and returns whether the run's limit runs out now.
+    /// `pub(crate)`.
+    pub(crate) fn take_run_expiry(&self, step: MaintenanceStep) -> bool {
+        let mut armed = self.state.run_expiry.lock().unwrap();
+        match armed.as_mut().filter(|(armed_step, _)| *armed_step == step) {
+            Some((_, skip)) if *skip > 0 => {
+                *skip -= 1;
+                false
+            }
+            Some(_) => armed.take().is_some(),
+            None => false,
+        }
+    }
+
+    /// How many times a compaction step has asked, after retrieving its engine status, whether a
+    /// failure is armed for it: the number of compaction steps that got as far as the status.
+    pub fn maintenance_status_retrievals(&self) -> u64 {
+        self.state
+            .status_retrievals
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Consumed by the selected implementation once per step it has run: counts the step against
     /// the armed failure and returns the injected status when this is the step that fails.
     /// `pub(crate)`.
@@ -594,6 +627,11 @@ impl FaultPlan {
         &self,
         step: MaintenanceStep,
     ) -> Option<(FaultStatusKind, String)> {
+        if step == MaintenanceStep::Compaction {
+            self.state
+                .status_retrievals
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let mut armed = self.state.step_failure.lock().unwrap();
         let failure = armed.as_mut().filter(|failure| failure.step == step)?;
         if failure.skip > 0 {

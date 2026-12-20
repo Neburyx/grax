@@ -31,6 +31,7 @@ fn create_held(tag: &str) -> (OwnedTemporaryDatabase<Database>, FaultPlan) {
 fn within(bound: Duration) -> MaintenanceLimits {
     MaintenanceLimits {
         drain_timeout: bound,
+        ..MaintenanceLimits::default()
     }
 }
 

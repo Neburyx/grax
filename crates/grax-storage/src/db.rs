@@ -6710,6 +6710,7 @@ mod phase5_tests {
                 assert_eq!(database.open_read_txn_count(), 1);
                 let no_wait = MaintenanceLimits {
                     drain_timeout: std::time::Duration::ZERO,
+                    ..MaintenanceLimits::default()
                 };
                 assert!(matches!(
                     database.maintain_with(no_wait),
@@ -6804,6 +6805,7 @@ mod phase5_tests {
             handle
                 .maintain_with(MaintenanceLimits {
                     drain_timeout: std::time::Duration::ZERO,
+                    ..MaintenanceLimits::default()
                 })
                 .unwrap();
 

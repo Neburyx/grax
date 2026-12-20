@@ -9,7 +9,8 @@
 //! is not modeled. A maintenance run parks at an armed hold once its lane is held, once reads are
 //! closed, inside its run and just after its write lane is released, and the figures of its report
 //! answer from armed values where a test set them, and the result of a flush or compaction step is
-//! replaced by an armed failure. Every item is test or fault-injection surface.
+//! replaced by an armed failure, and a run's limit can be armed to run out right after a step
+//! passed its check. Every item is test or fault-injection surface.
 
 #[cfg(any(test, feature = "fault-injection"))]
 use rocksdb::ErrorKind;
@@ -22,12 +23,15 @@ use crate::{
             MaintenanceStep,
         },
         lifecycle::DatabaseTarget,
+        owner::RunStage,
     },
     StorageError,
 };
 
 #[cfg(any(test, feature = "fault-injection"))]
 use super::definitions::{create_native, create_reserved_around};
+#[cfg(any(test, feature = "fault-injection"))]
+use super::owner::RunControl;
 #[cfg(any(test, feature = "fault-injection"))]
 use super::{
     definitions::NativeTxn,
@@ -61,6 +65,21 @@ impl RocksDatabaseOwner {
     pub(crate) fn pause_maintenance_for_test(&self, point: MaintenancePoint) {
         if let Some(plan) = &self.faults {
             plan.pause_maintenance_at(point);
+        }
+    }
+
+    /// Runs the limit out right after a step of this kind passed its check, if the plan armed it.
+    pub(super) fn expire_after_admission(&self, control: &mut RunControl, stage: RunStage) {
+        let step = match stage {
+            RunStage::Flush => MaintenanceStep::Flush,
+            RunStage::Compaction => MaintenanceStep::Compaction,
+        };
+        if self
+            .faults
+            .as_ref()
+            .is_some_and(|plan| plan.take_run_expiry(step))
+        {
+            control.run_out();
         }
     }
 

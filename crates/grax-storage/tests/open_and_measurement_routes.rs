@@ -442,6 +442,7 @@ fn a_failed_measurement_releases_its_snapshot_and_the_store_stays_usable() {
     assert_eq!(database.open_read_txn_count(), prior + 1);
     let no_wait = grax_storage::MaintenanceLimits {
         drain_timeout: Duration::ZERO,
+        ..grax_storage::MaintenanceLimits::default()
     };
     assert!(matches!(
         database.maintain_with(no_wait),

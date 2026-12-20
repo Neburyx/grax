@@ -26,6 +26,15 @@ const BLOCKED: u64 = 64;
 pub fn zero() -> MaintenanceLimits {
     MaintenanceLimits {
         drain_timeout: Duration::ZERO,
+        ..MaintenanceLimits::default()
+    }
+}
+
+/// No waiting for admission, and the run limited to `limit`.
+pub fn limited(limit: Duration) -> MaintenanceLimits {
+    MaintenanceLimits {
+        run_limit: Some(limit),
+        ..zero()
     }
 }
 

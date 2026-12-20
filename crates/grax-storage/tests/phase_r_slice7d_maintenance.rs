@@ -144,6 +144,7 @@ fn repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measure
 fn refused_after_100ms(db: &Database) -> String {
     let limits = MaintenanceLimits {
         drain_timeout: Duration::from_millis(100),
+        ..MaintenanceLimits::default()
     };
     match db.maintain_with(limits).map_err(StorageError::from) {
         Err(StorageError::Busy { reason }) => reason,

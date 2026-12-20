@@ -3747,7 +3747,7 @@ pub(crate) mod phase5_tests {
     /// `open_read_txn_count()` assertion window under ordinary libtest parallelism. Callers must still
     /// use [`wait_for_scheduler_idle`] to cover the FIRST tick, which runs asynchronously immediately
     /// on thread start regardless of `poll_interval` (review round 1 finding).
-    fn quiesced_scheduler_config() -> SchedulerConfig {
+    pub(crate) fn quiesced_scheduler_config() -> SchedulerConfig {
         SchedulerConfig {
             poll_interval: Duration::from_secs(3600),
             ..SchedulerConfig::default()
@@ -3761,7 +3761,7 @@ pub(crate) mod phase5_tests {
     /// first tick's transient read snapshot. `scheduler_idle_waits() >= 1` is recorded only after a
     /// tick finds nothing due and parks (`run_loop`'s `idle_waits.fetch_add` precedes `wake.wait`), so
     /// this deterministically proves the first tick's snapshot has already closed.
-    fn wait_for_scheduler_idle(db: &Database) {
+    pub(crate) fn wait_for_scheduler_idle(db: &Database) {
         assert!(
             wait_until(|| db.scheduler_idle_waits() >= 1),
             "the background scheduler must complete its first idle tick and park before the test \
@@ -7484,8 +7484,14 @@ pub(crate) mod phase5_tests {
             ..grax::WriteLimits::default()
         };
         let db = TemporaryDatabase::create("query-err-admit", |path| {
-            Database::create_with_limits(path, limits)
+            let storage = grax_storage::Database::create_with_limits(path, limits)?;
+            Database::from_storage_with_scheduler_config_for_test(
+                storage,
+                quiesced_scheduler_config(),
+            )
         });
+        // The single read slot must not be taken by the scheduler's first tick.
+        wait_for_scheduler_idle(&db);
         seed(&db);
         let gov = db.governor().clone();
         let q_base = gov.in_use_by(MemoryOwner::Query);

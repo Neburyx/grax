@@ -18,6 +18,7 @@ mod fault;
 mod fixtures;
 mod lease;
 mod lifecycle;
+mod maintenance;
 #[cfg(any(test, feature = "fault-injection"))]
 mod observe;
 #[cfg(test)]
@@ -68,6 +69,9 @@ pub(crate) struct RocksDatabaseOwner {
     /// Writes refused because a cursor or read was live on the session, over every session.
     #[cfg(any(test, feature = "fault-injection"))]
     refused_writes: Arc<std::sync::atomic::AtomicU64>,
+    /// Sets of maintenance figures read so far.
+    #[cfg(any(test, feature = "fault-injection"))]
+    figure_reads: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "fault-injection"))]
     faults: Option<crate::kv::fault::FaultPlan>,
 }
@@ -148,6 +152,8 @@ impl RocksDatabaseOwner {
             leases: Arc::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             refused_writes: Arc::default(),
+            #[cfg(any(test, feature = "fault-injection"))]
+            figure_reads: std::sync::atomic::AtomicU64::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             faults: None,
         }

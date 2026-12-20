@@ -1,0 +1,211 @@
+//! Manual maintenance on a live database: admission, then the engine's flush and compaction.
+
+use std::time::{Duration, Instant};
+
+use grax_core::Deadline;
+
+use crate::{
+    gate::{GateError, LaneSeen, WritePermit, WriterClass},
+    kv::{
+        lifecycle::MaintenanceOutcome,
+        owner::{DatabaseOwner, RunEnd, RunStage, SelectedDatabaseOwner},
+    },
+    maintenance::{
+        CancellationBoundary, MaintenanceBusy, MaintenanceCause, MaintenanceEnd, MaintenanceError,
+        MaintenanceLimits, MaintenanceReport, MaintenanceStage, Observed, StoppedAt,
+    },
+    registry::{Drain, MaintenanceHold},
+    Database, StorageError,
+};
+
+/// What an admitted run holds. On every route out, reads are admitted again first, then the lane
+/// is released, and the claim ends last: a writer woken by the release never meets a lingering
+/// refusal, and a second run cannot claim while this one still holds the lane.
+struct Admitted<'a> {
+    permit: Option<WritePermit>,
+    hold: MaintenanceHold<'a>,
+    #[cfg(any(test, feature = "fault-injection"))]
+    owner: &'a SelectedDatabaseOwner,
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        self.hold.reopen_reads();
+        drop(self.permit.take());
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.owner
+            .pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::AfterLaneRelease);
+    }
+}
+
+impl Database {
+    /// Flushes and compacts every family on the live database, with the default
+    /// [`MaintenanceLimits`], and returns only how the run ended; it reads none of the figures a
+    /// [`MaintenanceReport`] carries. Refusals are [`StorageError::Busy`] with the same text as
+    /// [`MaintenanceError`] gives; a governor that cannot take the waiter charge refuses with its
+    /// typed resource error instead, as `maintain_with` does.
+    ///
+    /// [`MaintenanceOutcome::AlreadyAtFixedPoint`] says that the run's first pass found the table
+    /// files as it left them. A run whose first pass changed them reports `WorkPerformed`, even if
+    /// a later pass of the same run found nothing more to do. It is not a proof that nothing was
+    /// left to compact. Reading a measurement, reading the commit sequence or opening and dropping
+    /// a read can each leave one more round of work, so after a run that did work, expect at most
+    /// one more that does, and `AlreadyAtFixedPoint` within three runs of the first; with nothing
+    /// in between it then holds on every run.
+    pub fn maintain(&self) -> Result<MaintenanceOutcome, StorageError> {
+        Ok(
+            self.maintain_admitted(MaintenanceLimits::default(), |owner, _| {
+                DatabaseOwner::maintain(owner)
+            })?,
+        )
+    }
+
+    /// Flushes and compacts every family on the live database.
+    ///
+    /// Handles and clones may exist. The call claims the maintenance slot, then waits for the
+    /// write lane, behind any queued writer, until `limits.drain_timeout` after the call began
+    /// (a zero timeout takes the lane only if it is free at once). Reads stay admitted during
+    /// that wait. Once the lane is held, new reads are refused until the run is over, and the
+    /// call waits, against the same deadline and not a fresh one, for the reads already open to
+    /// end; a zero timeout refuses an open read at once. A read that ends after the deadline does
+    /// not count as drained, even if it ended before the lane was held. On every route out,
+    /// including a panic, reads are admitted again first, then the lane is released, and the
+    /// maintenance claim ends last: a reader or writer woken by the release finds no refusal, and
+    /// a second run cannot claim before the lane is free. A refusal by the bounds above is
+    /// [`MaintenanceError::Busy`] and names the ages it saw; a governor that cannot take the waiter
+    /// charge is refused with its typed resource error instead. A bound too large to represent as a
+    /// deadline means neither wait has a limit.
+    ///
+    /// A run that ends returns a [`MaintenanceReport`]. Its figures are read before the lane is
+    /// handed back, and both of its times are counted from the instant the call began, which is also
+    /// the start of the deadline. A figure that cannot be read is an error in the report, not in
+    /// the call. A flush or compaction that fails is an error and no report.
+    pub fn maintain_with(
+        &self,
+        limits: MaintenanceLimits,
+    ) -> Result<MaintenanceReport, MaintenanceError> {
+        self.maintain_admitted(limits, |owner, entered| {
+            // One instant ends admission: the wait is counted up to it and the run limit from it. A
+            // limit too large to add to the clock is no limit.
+            let admitted_at = Instant::now();
+            let waited = admitted_at.duration_since(entered);
+            let limit = limits
+                .run_limit
+                .and_then(|run_limit| admitted_at.checked_add(run_limit));
+            let end = owner.maintain_until(limit)?.into();
+            let figures = owner.maintenance_figures(&self.core.path);
+            Ok(MaintenanceReport {
+                end,
+                waited,
+                duration: entered.elapsed(),
+                reclaimable_estimate: figures.reclaimable_estimate,
+                pending_compaction: figures.pending_compaction,
+                disk_headroom: figures.disk_headroom,
+                cancellation: CancellationBoundary::BeforeEachStep,
+            })
+        })
+    }
+
+    pub(super) fn maintain_admitted<T>(
+        &self,
+        limits: MaintenanceLimits,
+        operation: impl FnOnce(&SelectedDatabaseOwner, Instant) -> Result<T, StorageError>,
+    ) -> Result<T, MaintenanceError> {
+        let started = Instant::now();
+        let hold = self.core.txn_registry.begin_maintenance().map_err(|seen| {
+            refused(
+                MaintenanceCause::AlreadyRunning,
+                Observed::NotExamined,
+                seen.oldest_read_age,
+            )
+        })?;
+        let deadline = started.checked_add(limits.drain_timeout);
+        let mut lane = LaneSeen::default();
+        let acquired = if limits.drain_timeout.is_zero() {
+            self.core
+                .gate
+                .try_acquire(WriterClass::Foreground, &mut lane)
+        } else {
+            self.core.gate.acquire_observed(
+                WriterClass::Foreground,
+                None,
+                deadline.map(Deadline::at_instant),
+                &mut lane,
+            )
+        };
+        let permit = acquired.map_err(|error| {
+            let cause = match error {
+                GateError::DeadlineExceeded => MaintenanceCause::WriterOutlivedBound,
+                GateError::Busy { .. } => MaintenanceCause::WriteQueueFull,
+                other => return MaintenanceError::Storage(other.into()),
+            };
+            let reads = self.core.txn_registry.view().oldest_read_age;
+            refused(cause, Observed::from(lane.holder_age), reads)
+        })?;
+        let admitted = Admitted {
+            permit: Some(permit),
+            hold,
+            #[cfg(any(test, feature = "fault-injection"))]
+            owner: &self.core.owner,
+        };
+        #[cfg(any(test, feature = "fault-injection"))]
+        admitted
+            .owner
+            .pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::LaneHeld);
+        let seen = admitted.hold.close_reads();
+        #[cfg(any(test, feature = "fault-injection"))]
+        admitted
+            .owner
+            .pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::ReadsClosed);
+        // A zero bound is decided by the reads the close counted. Any other bound is decided by the
+        // registry against the deadline, even when no read is open now: the last one may have
+        // ended after the deadline.
+        let expired = if limits.drain_timeout.is_zero() {
+            (seen.open_reads > 0).then_some(seen.oldest_read_age)
+        } else {
+            match admitted.hold.wait_reads_drained(deadline) {
+                Drain::Drained => None,
+                Drain::Expired { oldest_read_age } => Some(oldest_read_age),
+            }
+        };
+        if let Some(oldest_read_age) = expired {
+            return Err(refused(
+                MaintenanceCause::ReadsOpen,
+                Observed::Absent,
+                oldest_read_age,
+            ));
+        }
+        operation(&self.core.owner, started).map_err(MaintenanceError::Storage)
+    }
+}
+
+impl From<RunEnd> for MaintenanceEnd {
+    fn from(end: RunEnd) -> Self {
+        match end {
+            RunEnd::Completed(outcome) => Self::Completed(outcome),
+            RunEnd::Stopped(stop) => Self::Stopped {
+                at: StoppedAt {
+                    pass: stop.pass,
+                    family: stop.family.descriptor().name,
+                    stage: match stop.stage {
+                        RunStage::Flush => MaintenanceStage::Flush,
+                        RunStage::Compaction => MaintenanceStage::Compaction,
+                    },
+                },
+                files_changed: stop.files_changed,
+            },
+        }
+    }
+}
+
+fn refused(
+    cause: MaintenanceCause,
+    writer_age: Observed,
+    oldest_read_age: Option<Duration>,
+) -> MaintenanceError {
+    MaintenanceError::Busy(MaintenanceBusy {
+        cause,
+        writer_age,
+        oldest_read_age: Observed::from(oldest_read_age),
+    })
+}

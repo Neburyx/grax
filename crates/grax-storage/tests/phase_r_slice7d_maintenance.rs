@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use grax_core::{LabelId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{
     order_key, tables, Database, IndexReadProduct, IndexScheduler, IndexState,
-    LifecycleMeasurements, MaintenanceOutcome, MeasurementAvailability, SegmentOutcome,
-    StorageError, TraversalScanProduct,
+    LifecycleMeasurements, MaintenanceError, MaintenanceLimits, MaintenanceOutcome,
+    MaintenanceReport, MeasurementAvailability, SchedulerConfig, SegmentOutcome, StorageError,
+    TraversalScanProduct,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -31,10 +33,14 @@ fn maintenance_outcome_and_compatibility_signature_are_exact() {
     assert!(!exhaust(MaintenanceOutcome::AlreadyAtFixedPoint));
 
     let compact: fn(&mut Database) -> Result<bool, StorageError> = Database::compact_for_test;
-    let maintain: fn(&mut Database) -> Result<MaintenanceOutcome, StorageError> =
-        Database::maintain;
+    let maintain: fn(&Database) -> Result<MaintenanceOutcome, StorageError> = Database::maintain;
+    let maintain_with: fn(
+        &Database,
+        MaintenanceLimits,
+    ) -> Result<MaintenanceReport, MaintenanceError> = Database::maintain_with;
     let _ = compact;
     let _ = maintain;
+    let _ = maintain_with;
 }
 
 /// The figures of a database that maintenance has not touched: live data and file count are zero,
@@ -130,6 +136,74 @@ fn repeated_semantic_maintenance_reaches_fixed_point_without_fabricating_measure
         Some(Value::Int(73))
     ));
     assert_index_entry(db, label, prop, &value, first);
+
+    owned.close().unwrap();
+}
+
+/// The refusal of a run that gives open reads 100 ms to end.
+fn refused_after_100ms(db: &Database) -> String {
+    let limits = MaintenanceLimits {
+        drain_timeout: Duration::from_millis(100),
+        ..MaintenanceLimits::default()
+    };
+    match db.maintain_with(limits).map_err(StorageError::from) {
+        Err(StorageError::Busy { reason }) => reason,
+        other => panic!("expected a Busy refusal, got {other:?}"),
+    }
+}
+
+fn age_after(reason: &str, label: &str) -> String {
+    let tail = reason
+        .split(label)
+        .nth(1)
+        .expect("the reason names the age");
+    tail.split([',', ')']).next().unwrap().to_owned()
+}
+
+#[test]
+fn maintenance_runs_on_a_shared_handle_and_refuses_what_it_cannot_drain() {
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("shared-maintain").unwrap(),
+    );
+    let mut owned =
+        OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle_mut();
+    let node = db.create_node(Vec::new(), PropMap::new()).unwrap();
+
+    db.clone().maintain().unwrap();
+
+    let parked = SchedulerConfig {
+        poll_interval: Duration::from_secs(3600),
+        ..SchedulerConfig::default()
+    };
+    let scheduler = IndexScheduler::spawn_with_config(Arc::new(db.clone()), parked).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scheduler.idle_waits() == 0 {
+        assert!(Instant::now() < deadline, "the scheduler never parked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(db.open_read_txn_count(), 0);
+    db.maintain().unwrap();
+    scheduler.close();
+
+    let snapshot = db.snapshot_read().unwrap();
+    let reason = refused_after_100ms(db);
+    assert!(reason.contains("reads are open"));
+    assert!(age_after(&reason, "oldest read age: ").ends_with('s'));
+    drop(snapshot);
+    db.maintain().unwrap();
+
+    let snapshot = db.snapshot_read().unwrap();
+    let mut cursor = snapshot.all_nodes_cursor(None).unwrap();
+    assert_eq!(cursor.next().unwrap().unwrap(), node.get());
+    drop(snapshot);
+    let reason = refused_after_100ms(db);
+    assert!(reason.contains("reads are open"));
+    assert!(age_after(&reason, "oldest read age: ").ends_with('s'));
+    drop(cursor);
+    db.maintain().unwrap();
+
+    assert!(db.snapshot_read().is_ok());
 
     owned.close().unwrap();
 }

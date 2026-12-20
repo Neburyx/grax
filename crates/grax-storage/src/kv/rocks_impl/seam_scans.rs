@@ -9,6 +9,9 @@ struct Sources {
     traversal_contract: String,
     write_contract: String,
     database: String,
+    database_maintenance: String,
+    maintenance_vocabulary: String,
+    fault_vocabulary: String,
     library: String,
     read: String,
     adapter_batch: String,
@@ -26,6 +29,9 @@ impl Sources {
             traversal_contract: include_str!("../traversal.rs").to_owned(),
             write_contract: include_str!("../write.rs").to_owned(),
             database: include_str!("../../db.rs").to_owned(),
+            database_maintenance: include_str!("../../db/maintenance.rs").to_owned(),
+            maintenance_vocabulary: include_str!("../../maintenance.rs").to_owned(),
+            fault_vocabulary: include_str!("../fault.rs").to_owned(),
             library: include_str!("../../lib.rs").to_owned(),
             read: include_str!("../../read.rs").to_owned(),
             adapter_batch: include_str!("batch.rs").to_owned(),
@@ -284,17 +290,31 @@ fn check_selected_write_session_owns_no_neutral_rocksdb_vocabulary(sources: &Sou
     );
     assert_free_of(database, &["rocksdb::"], "db.rs");
     // A doc comment there points at the adapter's fault module, so these are judged on code only.
-    assert_free_of(
-        &code(database),
-        &[
-            "rocks_impl",
-            "RocksWriteSession",
-            "RocksDatabaseOwner",
-            "NativeDb",
-            "NativeTxn",
-        ],
-        "db.rs",
-    );
+    for (part, what) in [
+        (database, "db.rs"),
+        (sources.database_maintenance.as_str(), "db/maintenance.rs"),
+        (sources.maintenance_vocabulary.as_str(), "maintenance.rs"),
+        (sources.fault_vocabulary.as_str(), "kv/fault.rs"),
+    ] {
+        assert_free_of(
+            &code(part),
+            &[
+                "rocks_impl",
+                "RocksWriteSession",
+                "RocksDatabaseOwner",
+                "NativeDb",
+                "NativeTxn",
+            ],
+            what,
+        );
+    }
+    for (part, what) in [
+        (&sources.database_maintenance, "db/maintenance.rs"),
+        (&sources.maintenance_vocabulary, "maintenance.rs"),
+        (&sources.fault_vocabulary, "kv/fault.rs"),
+    ] {
+        assert_free_of(part, &["rocksdb::"], what);
+    }
 }
 
 #[test]
@@ -457,7 +477,7 @@ fn check_backup_sources_name_no_engine_type_or_access(sources: &Sources) {
 #[test]
 fn every_seam_scan_rejects_a_mutated_source() {
     type Case = (fn(&Sources), fn(&mut Sources), &'static str);
-    let cases: [Case; 9] = [
+    let cases: [Case; 14] = [
         (
             check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal,
             |s| s.batch_contract.push_str("\nfn f(_: rocksdb::Error) {}\n"),
@@ -476,6 +496,40 @@ fn every_seam_scan_rejects_a_mutated_source() {
             check_selected_write_session_owns_no_neutral_rocksdb_vocabulary,
             |s| s.database.push_str("\nuse crate::kv::rocks_impl;\n"),
             "db.rs: found `rocks_impl`",
+        ),
+        (
+            check_selected_write_session_owns_no_neutral_rocksdb_vocabulary,
+            |s| {
+                s.database_maintenance.push_str(
+                    "
+struct RocksWriteSession;
+",
+                )
+            },
+            "db/maintenance.rs: found `RocksWriteSession`",
+        ),
+        (
+            check_selected_write_session_owns_no_neutral_rocksdb_vocabulary,
+            |s| s.maintenance_vocabulary.push_str("\nuse rocksdb::DB;\n"),
+            "maintenance.rs: found `rocksdb::`",
+        ),
+        (
+            check_selected_write_session_owns_no_neutral_rocksdb_vocabulary,
+            |s| {
+                s.maintenance_vocabulary
+                    .push_str("\nstruct RocksWriteSession;\n")
+            },
+            "maintenance.rs: found `RocksWriteSession`",
+        ),
+        (
+            check_selected_write_session_owns_no_neutral_rocksdb_vocabulary,
+            |s| s.fault_vocabulary.push_str("\nuse rocksdb::DB;\n"),
+            "kv/fault.rs: found `rocksdb::`",
+        ),
+        (
+            check_selected_write_session_owns_no_neutral_rocksdb_vocabulary,
+            |s| s.fault_vocabulary.push_str("\nstruct NativeTxn;\n"),
+            "kv/fault.rs: found `NativeTxn`",
         ),
         (
             check_owner_contracts_are_backend_neutral_and_use_only_selected_aliases,
@@ -556,7 +610,8 @@ fn adapter_sources() -> Vec<(&'static str, String)> {
         "fault.rs",
         "observe.rs",
         "status.rs",
-        "checkpoint.rs"
+        "checkpoint.rs",
+        "maintenance.rs"
     )
 }
 
@@ -984,6 +1039,7 @@ fn commit_path_guard_rejects_each_mutation() {
         ("definitions.rs", "let mut options = recovery_options();\n    options.create_if_missing(false);", "let mut options = Options::default();\n    options.create_if_missing(false);", "fn open_native("),
         ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors())\n        .map_err", "open_cf_descriptors(&Options::default(), path, column_family_descriptors())\n        .map_err", "fn open_native("),
         ("write.rs", ".delete_cf(&handle", ".delete_range_cf(&handle", "delete_range"),
+        ("maintenance.rs", "self.inner\n            .property_int_value_cf(&handle, engine.as_c_str())", "self.inner\n            .delete_cf(&handle, engine.as_c_str())", "maintenance.rs: native `delete_cf`"),
         ("write.rs", ".delete_cf(&handle", ".merge_cf(&handle", "merge"),
         ("write.rs", "self.txn\n            .put_cf(&handle, key.as_bytes()", "self.owner.put_cf(&handle, key.as_bytes()", "native `put_cf`"),
         ("write.rs", "self.txn\n            .put_cf(&handle, key.as_bytes()", "self.owner.inner.put_cf_opt(&handle, key.as_bytes()", "put_cf_opt"),

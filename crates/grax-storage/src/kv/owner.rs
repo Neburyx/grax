@@ -10,13 +10,17 @@
 //! `R`; open-time family validation supplies `()`.
 
 use std::path::Path;
+use std::time::Instant;
 
 use super::codec::LogicalValue;
 use super::family::CfId;
 use super::lifecycle::{DatabaseTarget, MaintenanceOutcome, MeasurementAvailability};
 use super::traversal::SnapshotDiagnostics;
 use super::write::SelectedWriteSession;
-use crate::StorageError;
+use crate::{
+    maintenance::{FilesChangedUnknown, MaintenanceFigure},
+    StorageError,
+};
 
 pub(crate) type SelectedSnapshot<R> = super::rocks_impl::RocksSnapshot<R>;
 
@@ -64,6 +68,38 @@ pub(crate) struct BackendMeasurements {
     pub(crate) store_file_count: MeasurementAvailability<u64>,
 }
 
+/// The figures a maintenance run reports, each read independently: one that cannot be read is an
+/// error here and does not stop the others.
+pub(crate) struct MaintenanceFigures {
+    pub(crate) reclaimable_estimate: MaintenanceFigure,
+    pub(crate) pending_compaction: MaintenanceFigure,
+    pub(crate) disk_headroom: MaintenanceFigure,
+}
+
+/// The kind of step a run did not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunStage {
+    Flush,
+    Compaction,
+}
+
+/// Where a run stopped: the pass (numbered from 1) in which the failed check happened, the family
+/// and the kind of step not started, and whether the table files changed since the run began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunStop {
+    pub(crate) pass: u32,
+    pub(crate) family: CfId,
+    pub(crate) stage: RunStage,
+    pub(crate) files_changed: Result<bool, FilesChangedUnknown>,
+}
+
+/// How a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunEnd {
+    Completed(MaintenanceOutcome),
+    Stopped(RunStop),
+}
+
 /// The selected database owner's create/open/acquisition surface (Phase R Slice 5 sub-slice 5f
 /// Stories 6a-6b). `create_with_fault_plan_for_test`'s own neutral `FaultPlan` parameter is a
 /// per-backend inherent method of the owner, not a trait method, since the wider fault-injection
@@ -76,7 +112,27 @@ pub(crate) trait DatabaseOwner: Sized {
     fn open(target: &DatabaseTarget, cache_size: usize) -> Result<Self, StorageError>;
     fn begin_read(&self) -> Result<SelectedSnapshot<()>, StorageError>;
     fn begin_write(&self) -> Result<SelectedWriteSession<'_>, StorageError>;
-    fn maintain(&mut self) -> Result<MaintenanceOutcome, StorageError>;
+    /// Runs maintenance, checking `limit` before each step and before each further pass: a run
+    /// whose limit has run out stops there, reports where, and never claims a fixed point.
+    /// Without a limit the run ends as a whole or fails. A completed run reports
+    /// `AlreadyAtFixedPoint` on the terms of [`DatabaseOwner::maintain`]; a stopped run never does.
+    fn maintain_until(&self, limit: Option<Instant>) -> Result<RunEnd, StorageError>;
+    /// Runs maintenance with no limit and returns how it ended. `AlreadyAtFixedPoint` means the run's
+    /// first pass left the table files as it found them; a run whose first pass changed them
+    /// reports `WorkPerformed` even if a later pass found nothing more (at most eight passes). It
+    /// is weaker than a proof that nothing was left to do, and a read of a measurement or of the commit sequence,
+    /// or a snapshot opened and dropped, can leave one more round of work for the next run.
+    fn maintain(&self) -> Result<MaintenanceOutcome, StorageError> {
+        match self.maintain_until(None)? {
+            RunEnd::Completed(outcome) => Ok(outcome),
+            RunEnd::Stopped(_) => Err(StorageError::Io(
+                "a maintenance run with no limit stopped".to_owned(),
+            )),
+        }
+    }
+    /// The figures of a maintenance report, read after a run while the lane is still held. A
+    /// figure the backend has no value for is `Unavailable` as a whole, never a partial sum.
+    fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures;
     fn backend_measurements(
         &self,
         snapshot: &impl SnapshotDiagnostics,

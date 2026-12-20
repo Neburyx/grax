@@ -1,4 +1,4 @@
-//! The RocksDB fault decorator: an armed [`FaultPlan`] is consulted at two kinds of place. A create
+//! The RocksDB fault decorator: an armed [`FaultPlan`] is consulted at three kinds of place. A create
 //! step either fails the create there or, armed as an abort, publishes a marker beside the target
 //! and ends the process. Before the leaf is reserved nothing exists to clean up. After it is
 //! reserved the failure takes the ordinary cleanup of the reservation. After the engine has created
@@ -6,7 +6,11 @@
 //! unfinished store in the first case, a complete one in the second. At the commit boundary, after
 //! every write of the commit is pending and before the engine commit, a refusal applies nothing and
 //! a panic unwinds through Grax's own frames only. A failure after the engine applied a commit, or a partial sync,
-//! is not modeled. Every item is test or fault-injection surface.
+//! is not modeled. A maintenance run parks at an armed hold once its lane is held, once reads are
+//! closed, inside its run and just after its write lane is released, and the figures of its report
+//! answer from armed values where a test set them, and the result of a flush or compaction step is
+//! replaced by an armed failure, and a run's limit can be armed to run out right after a step
+//! passed its check. Every item is test or fault-injection surface.
 
 #[cfg(any(test, feature = "fault-injection"))]
 use rocksdb::ErrorKind;
@@ -14,14 +18,20 @@ use rocksdb::ErrorKind;
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::{
     kv::{
-        fault::{CommitFailure, CreateAction, CreateStep, FaultPlan, FaultStatusKind},
+        fault::{
+            CommitFailure, CreateAction, CreateStep, FaultPlan, FaultStatusKind, MaintenancePoint,
+            MaintenanceStep,
+        },
         lifecycle::DatabaseTarget,
+        owner::RunStage,
     },
     StorageError,
 };
 
 #[cfg(any(test, feature = "fault-injection"))]
 use super::definitions::{create_native, create_reserved_around};
+#[cfg(any(test, feature = "fault-injection"))]
+use super::owner::RunControl;
 #[cfg(any(test, feature = "fault-injection"))]
 use super::{
     definitions::NativeTxn,
@@ -49,6 +59,46 @@ impl RocksDatabaseOwner {
         let mut owner = Self::from_native(native);
         owner.faults = Some(plan);
         Ok(owner)
+    }
+
+    /// Parks the calling maintenance run if its plan armed a hold at `point`.
+    pub(crate) fn pause_maintenance_for_test(&self, point: MaintenancePoint) {
+        if let Some(plan) = &self.faults {
+            plan.pause_maintenance_at(point);
+        }
+    }
+
+    /// Runs the limit out right after a step of this kind passed its check, if the plan armed it.
+    pub(super) fn expire_after_admission(&self, control: &mut RunControl, stage: RunStage) {
+        let step = match stage {
+            RunStage::Flush => MaintenanceStep::Flush,
+            RunStage::Compaction => MaintenanceStep::Compaction,
+        };
+        if self
+            .faults
+            .as_ref()
+            .is_some_and(|plan| plan.take_run_expiry(step))
+        {
+            control.run_out();
+        }
+    }
+
+    /// What a step's engine result becomes: the result itself, or the failure the plan armed for
+    /// this step, classified at the step's own site as a real status of that kind would be.
+    pub(super) fn step_result(
+        &self,
+        step: MaintenanceStep,
+        site: Site,
+        result: Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        match self
+            .faults
+            .as_ref()
+            .and_then(|plan| plan.take_step_failure(step))
+        {
+            Some((kind, message)) => Err(classify(&engine_kind(kind), &message, site)),
+            None => result,
+        }
     }
 
     /// Runs what the owner's own plan armed for a create step that comes after the owner is built.

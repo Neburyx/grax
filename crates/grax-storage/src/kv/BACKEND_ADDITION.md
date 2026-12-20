@@ -30,7 +30,9 @@ engine's database is refused with the typed migration diagnostic, and any other 
 the typed existing-target refusal. The call comes before the native create.
 
 `DatabaseOwner` includes backend measurements taken through the caller's already-admitted neutral
-`SnapshotDiagnostics` capability, and bounded semantic maintenance. Its implementation must report
+`SnapshotDiagnostics` capability, bounded semantic maintenance, and the figures of a maintenance
+report (reclaimable bytes, bytes awaiting compaction, free disk bytes), each read independently,
+unavailable as a whole when the engine has no value for any part, and never opening a read. Its implementation must report
 only facts the selected engine actually exposes, distinguish unsupported metrics from available
 zeroes, propagate attempted measurement failures, and never open a second transaction for them.
 Maintenance must distinguish work from an already-reached fixed point and must propagate an error
@@ -40,7 +42,19 @@ maintenance checks after each family; a flush error is returned directly. The en
 or abort a manual compaction without recording any error, and the binding does not expose a
 compaction call's status. `AlreadyAtFixedPoint` therefore means only that a flush and a manual
 compaction pass of every family completed with no recorded background error and no change in the
-live table-file list; it is not a proof that nothing was left to compact.
+live table-file list; it is not a proof that nothing was left to compact. `AlreadyAtFixedPoint` is reported only when the run's first pass found no change; a run whose
+first pass changed the list reports `WorkPerformed` even if a later pass found nothing more. A
+measurement read, a
+commit-sequence read or a snapshot opened and dropped can each leave one more round of work, so a
+backend must settle within three runs of the first that did work and then stay settled.
+
+A maintenance pass is, for each of the store's families in turn, one flush step and one
+compaction step. The compaction step is the whole-range compaction together with the retrieval of
+its status: the engine's compaction call returns none, so a compaction that fails is seen only at
+the wait that follows, and the two are one unit. A step that fails ends the pass with its error.
+A run limit is checked before each step and never inside one, so the status of a compaction that
+has begun is always retrieved before the run can stop; a step that fails wins over a stop. A run
+that stops reports the pass (numbered from 1), the family and the kind of step it did not start.
 
 A directory-backed backend's create, open and destroy act on the target path by name. They assume the
 path keeps naming the same directory for the duration of the call; the checks made just before the
@@ -189,6 +203,23 @@ the commit's writes are pending and before the engine commit. The no-space budge
 write batch, and the durability-stage panic fires before the engine commit. It cannot model a failure
 after the engine applied a commit, or a partial sync.
 
+The maintenance hold is consulted at four points of a run, not at a commit: once the lane is held
+and before reads are closed, once reads are closed and before the open reads are judged, inside the
+owner's maintenance (the lane held, new reads refused) and just after the lane is released, before
+the maintenance claim ends. Each arm is consumed by one run, and its controller releases it when
+dropped.
+
+A maintenance step failure is consulted once per step, after the step has run, at the engine result
+of the flush and at the status retrieval of the compaction (the wait that follows the compaction
+call). The armed status replaces that result and is classified at the step's own site as a real
+status of that kind would be. Its count is of steps of the armed kind, across the passes of a run
+and across runs, and it fires once.
+
+The figures of a maintenance report are consulted per family: an armed answer replaces the engine's
+reading of one of the three summed properties at one family (a value, no value, or a failed
+reading), and a separate answer replaces the disk headroom. Answers persist until replaced; a
+reading with none is the engine's.
+
 The one-shot commit failure holds one slot with two forms: a payload returned verbatim, or a neutral status
 kind with a message that the backend classifies as it would a real status at its commit. A later arm of
 either form replaces the earlier.
@@ -201,6 +232,11 @@ either form replaces the earlier.
 | `blocked_commit` | `arm_blocked_commit` | (none) | `release_blocked_commit`, `blocked_commit_arrivals`, `wait_until_blocked_commit_arrived` |
 | `commit_panic` | `arm_commit_panic` | `configure_panic_on_commit_for_named_thread` | (none) |
 | `durability_stage_panic` | `arm_panic_at_durability_stage` | `configure_panic_at_durability_stage` | (none) |
+| `maintenance_pause` | `arm_maintenance_pause` | (none) | `MaintenancePause::release` (also on drop), `MaintenancePause::wait_until_paused` |
+| `figure_answers` | `arm_figure_answer`, `arm_headroom_answer` | (none) | (none) |
+| `run_expiry` | `arm_run_expiry_after_admission` | (none) | `maintenance_status_retrievals` (compaction steps that reached their status) |
+| `table_listing_failure` | `arm_table_listing_failure` | (none) | (none) |
+| `maintenance_step_failure` | `arm_maintenance_step_failure` | (none) | `Database::live_table_files_for_test` (the file listing a test compares) and `Database::settle_background_work_for_test` (waits for outstanding flush and compaction jobs on a quiet fixture) |
 
 The decorator is gated by `grax-storage`'s own non-default `fault-injection` Cargo feature. Every
 edge that requests it is a reviewed dev-only edge: `grax-storage`'s own `[dev-dependencies]`

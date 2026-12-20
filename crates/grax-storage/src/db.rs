@@ -11,14 +11,16 @@ use crate::kv::batch::{MutationBatch, SelectedMutationBatch};
 use crate::kv::codec::{Codec, CodecError, DecodedValue, LogicalValue};
 use crate::kv::family::CfId;
 #[cfg(any(test, feature = "fault-injection"))]
-use crate::kv::fault::{CreateStep, FaultPlan};
+use crate::kv::fault::{CreateStep, FaultPlan, LiveTableFile};
 use crate::kv::identity::{
     refuse_unresolved_target, CompatibilityMismatch, DetectedIdentity, IntendedIdentity,
     LayoutFinding, RecordedEngine,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::lifecycle::MaintenanceOutcome;
 use crate::kv::lifecycle::{
     database_physical_bytes, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
-    MaintenanceOutcome, MeasurementAvailability, SelectedDatabaseLifecycle,
+    MeasurementAvailability, SelectedDatabaseLifecycle,
 };
 use crate::kv::owner::{
     DatabaseOwner, InitializationSession, SelectedDatabaseOwner, SelectedInitializationSession,
@@ -30,7 +32,11 @@ use crate::kv::traversal::{
     TraversalBound, TraversalBounds, TraversalEntry,
 };
 use crate::kv::write::{SelectedWriteSession, WriteSession};
+mod maintenance;
+
 use crate::lock::{DatabaseAdmission, PathLock};
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::maintenance::MaintenanceLimits;
 use crate::order_key;
 use crate::prop_index::{
     CatalogRow, Generation, IndexId, IndexJobId, IndexRegistration, IndexState, JobKind, JobRecord,
@@ -593,8 +599,9 @@ impl Database {
     }
 
     /// **Test/fault-injection seam**: create a fresh database whose commits, and the steps of the
-    /// create itself, can be armed to fail (or, in a child process, to end the process) via a
-    /// backend-neutral [`FaultPlan`], with no caller-supplied backend type.
+    /// create itself, can be armed to fail (or, in a child process, to end the process), and whose
+    /// maintenance runs can be held at four points, via a backend-neutral [`FaultPlan`], with no
+    /// caller-supplied backend type.
     /// Otherwise identical to [`Database::create`] (default limits/memory/`NoopEffectsSink`).
     /// Portable: the selected owner's fault-plan constructor hands the plan to that backend's
     /// decorator (`kv::rocks_impl::fault`). Gated by the non-default
@@ -656,7 +663,22 @@ impl Database {
     #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn store_rows_for_test(&self) -> Result<StoreRows, StorageError> {
-        self.core.owner.store_rows_for_test()
+        self.with_read_slot(|| self.core.owner.store_rows_for_test())
+    }
+
+    /// Holds a registry read slot for exactly `read`, so a bypassing read is counted and refused.
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn with_read_slot<T>(
+        &self,
+        read: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let reg_id = self.core.txn_registry.reserve_read()?;
+        let _slot = ReadSlotGuard {
+            registry: &self.core.txn_registry,
+            reg_id,
+            committed: false,
+        };
+        read()
     }
 
     /// **Test seam** (schema-rejection proofs): every row of every family of a closed store, read
@@ -676,6 +698,24 @@ impl Database {
         drop(owner);
         drop(admission);
         rows
+    }
+
+    /// **Test seam** (maintenance failure proofs): every live table file of the store with its
+    /// family, name, level and the smallest and largest key the engine records for it, sorted by
+    /// family and name. Reads the engine's file list only; no row is read.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn live_table_files_for_test(&self) -> Result<Vec<LiveTableFile>, StorageError> {
+        self.core.owner.live_table_files_for_test()
+    }
+
+    /// **Test seam** (maintenance failure proofs): waits for the engine's outstanding flush and
+    /// compaction jobs on a quiet fixture, so a table-file change it makes on its own cannot land
+    /// during a proof. Bounded; a bound that runs out panics.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn settle_background_work_for_test(&self) -> Result<(), StorageError> {
+        self.core.owner.settle_background_work_for_test()
     }
 
     /// **Test seam** (live-read refusal proofs): how many writes this database has refused because a
@@ -717,28 +757,28 @@ impl Database {
     /// **Test seam** (space gate): reclaim dead space so the on-disk files reflect live data
     /// (space amplification is measured **after compaction**, perf-contract §2). Runs `compact` to a
     /// fixed point (the selected backend may need several passes).
+    #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn compact_for_test(&mut self) -> Result<bool, StorageError> {
         Ok(matches!(
-            self.maintain()?,
+            self.run_exclusive_maintenance_operation(DatabaseOwner::maintain)?,
             MaintenanceOutcome::WorkPerformed
         ))
     }
 
-    /// Run bounded physical maintenance on the live selected database owner.
-    pub fn maintain(&mut self) -> Result<MaintenanceOutcome, StorageError> {
-        self.run_exclusive_maintenance_operation(DatabaseOwner::maintain)
-    }
-
+    #[cfg(any(test, feature = "fault-injection"))]
     fn run_exclusive_maintenance_operation<T>(
         &mut self,
-        operation: impl FnOnce(&mut SelectedDatabaseOwner) -> Result<T, StorageError>,
+        operation: impl FnOnce(&SelectedDatabaseOwner) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let core = Arc::get_mut(&mut self.core).ok_or_else(|| StorageError::Busy {
-            reason: "compact_for_test requires exclusive ownership (no live clones or snapshots)"
-                .to_string(),
-        })?;
-        operation(&mut core.owner)
+        if Arc::get_mut(&mut self.core).is_none() {
+            return Err(StorageError::Busy {
+                reason:
+                    "compact_for_test requires exclusive ownership (no live clones or snapshots)"
+                        .to_string(),
+            });
+        }
+        Ok(self.maintain_admitted(MaintenanceLimits::default(), |owner, _| operation(owner))?)
     }
 
     #[cfg(test)]
@@ -1104,6 +1144,21 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn iterators_opened_for_test(&self) -> u64 {
         self.core.owner.iterators_opened_for_test()
+    }
+
+    /// How many times a maintenance run has gone to sleep waiting for open reads to end; read
+    /// under the registry lock, so a nonzero value means the waiter has released it by sleeping.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn read_drain_waits_for_test(&self) -> u64 {
+        self.core.txn_registry.drain_waits()
+    }
+
+    /// How many times a run has read the figures of a maintenance report.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn maintenance_figure_reads_for_test(&self) -> u64 {
+        self.core.owner.figure_reads_for_test()
     }
 
     /// Number of currently-open registered read handles (introspection/tests).
@@ -6651,6 +6706,43 @@ mod phase5_tests {
     }
 
     #[test]
+    fn the_test_row_read_takes_a_read_slot_and_obeys_read_admission() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("test-rows-read-slot").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let database = owned.handle();
+        database
+            .with_read_slot(|| {
+                assert_eq!(database.open_read_txn_count(), 1);
+                let no_wait = MaintenanceLimits {
+                    drain_timeout: std::time::Duration::ZERO,
+                    ..MaintenanceLimits::default()
+                };
+                assert!(matches!(
+                    database.maintain_with(no_wait),
+                    Err(crate::maintenance::MaintenanceError::Busy(busy))
+                        if busy.cause == crate::maintenance::MaintenanceCause::ReadsOpen
+                ));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(database.open_read_txn_count(), 0);
+        assert!(database.store_rows_for_test().is_ok());
+        assert_eq!(database.open_read_txn_count(), 0);
+        let hold = database.core.txn_registry.begin_maintenance().unwrap();
+        hold.close_reads();
+        assert!(matches!(
+            database.store_rows_for_test(),
+            Err(StorageError::Busy { reason }) if reason.contains("new reads are refused")
+        ));
+        drop(hold);
+        assert!(database.store_rows_for_test().is_ok());
+        owned.close().unwrap();
+    }
+
+    #[test]
     fn maintenance_terminals_keep_canonical_path_lock_and_live_owner() {
         for terminal in [
             MaintenanceTerminalForTest::Success,
@@ -6667,6 +6759,7 @@ mod phase5_tests {
             let database_id = owned.handle().database_id();
             let commit_seq = owned.handle().commit_seq().unwrap();
             let canonical = std::fs::canonicalize(&path).unwrap();
+            let waiters = owned.handle().write_gate_waiters();
 
             let previous_hook = if matches!(terminal, MaintenanceTerminalForTest::Panic) {
                 let hook = std::panic::take_hook();
@@ -6709,6 +6802,20 @@ mod phase5_tests {
             assert_eq!(owned.handle().database_id(), database_id);
             assert_eq!(owned.handle().commit_seq().unwrap(), commit_seq);
             assert_database_busy_at(Database::open(&path), &canonical);
+            let handle = owned.handle();
+            let within = Some(Deadline::after(std::time::Duration::from_secs(2)));
+            handle
+                .begin_write_controlled(&CancellationToken::new(), within)
+                .unwrap()
+                .rollback();
+            drop(handle.snapshot_read().unwrap());
+            assert_eq!(handle.write_gate_waiters(), waiters);
+            handle
+                .maintain_with(MaintenanceLimits {
+                    drain_timeout: std::time::Duration::ZERO,
+                    ..MaintenanceLimits::default()
+                })
+                .unwrap();
 
             drop(owned);
             let reopened_owned =

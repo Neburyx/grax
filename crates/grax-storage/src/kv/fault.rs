@@ -1,18 +1,22 @@
 //! Backend-neutral fault-injection vocabulary. A `FaultPlan` is a live, `Clone`-able handle: a test
 //! arms it after construction, and the selected implementation consumes it at its own create steps
 //! (before the leaf is reserved, after it is reserved, after the engine has created the store, and
-//! after the initialization commit is durable) and at its commit boundary.
-//! Inactive by default. Eight capabilities exist: a one-shot failure or process abort at a step of
+//! after the initialization commit is durable), at its commit boundary, and at four points of a
+//! maintenance run (once its write lane is held, once reads are closed, inside the run, and just
+//! after its write lane is released), where a maintenance report reads its figures, and at the result of each flush and compaction step.
+//! Inactive by default. Thirteen capabilities exist: a one-shot failure or process abort at a step of
 //! the create (an abort publishes a marker file beside the target first, and is for a child process
 //! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
 //! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both
 //! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot
-//! durability-stage panic. Each capability landed alongside its own first real caller -- no unused
+//! durability-stage panic, a one-shot hold of a maintenance run at one of four points, and persistent answers for the
+//! figures of a maintenance report (a value, no value, or a failed reading), and a one-shot failure of the Nth maintenance step of a kind, and a one-shot run out of a run's limit right after the Nth step of a kind passed its check, and a one-shot failure of the Nth listing of the live table files. Each capability landed alongside its own first real caller -- no unused
 //! capability was ever added ahead of its consumer.
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// The default injected error text when no caller-supplied payload is given.
 const DEFAULT_COMMIT_FAILURE_PAYLOAD: &str =
@@ -39,6 +43,125 @@ pub enum CreateStep {
     AfterReservation,
     AfterEngineCreate,
     AfterInitCommit,
+}
+
+/// Where a maintenance run can be held for a test, in the order a run reaches them: with the lane
+/// just won and reads still admitted, with reads just closed and the open reads counted but not yet
+/// judged, inside the run with the lane held and new reads refused, or just after the lane is
+/// released, before the maintenance claim ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenancePoint {
+    LaneHeld,
+    ReadsClosed,
+    InRun,
+    AfterLaneRelease,
+}
+
+impl MaintenancePoint {
+    fn slot(self) -> usize {
+        match self {
+            Self::InRun => 0,
+            Self::AfterLaneRelease => 1,
+            Self::LaneHeld => 2,
+            Self::ReadsClosed => 3,
+        }
+    }
+}
+
+/// The two kinds of step a maintenance pass is made of, for each family in turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceStep {
+    /// Writing one family's pending data to a table file.
+    Flush,
+    /// Compacting one family's whole range and retrieving the status of the compaction.
+    Compaction,
+}
+
+/// One live table file of a store: the family it belongs to, its name, its level and the smallest
+/// and largest key it holds (`None` where the engine reports none). Test surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTableFile {
+    pub family: String,
+    pub name: String,
+    pub level: i32,
+    pub start_key: Option<Vec<u8>>,
+    pub end_key: Option<Vec<u8>>,
+}
+
+/// A byte total of a maintenance report that is the sum, over every family, of one reading of the
+/// engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FigureProperty {
+    /// The bytes of the table files.
+    TableFiles,
+    /// The engine's estimate of live data.
+    LiveData,
+    /// The engine's estimate of bytes awaiting compaction.
+    PendingCompaction,
+}
+
+/// What an armed reading answers instead of the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FigureAnswer {
+    /// This many bytes.
+    Bytes(u64),
+    /// The engine has no value.
+    Missing,
+    /// The reading fails.
+    Failed,
+}
+
+impl FigureAnswer {
+    /// The reading the answer stands for: a value, no value, or the error.
+    pub(crate) fn reading(self) -> Result<Option<u64>, crate::StorageError> {
+        match self {
+            Self::Bytes(bytes) => Ok(Some(bytes)),
+            Self::Missing => Ok(None),
+            Self::Failed => Err(crate::StorageError::Io(
+                "injected figure reading failure (neutral fault plan)".to_owned(),
+            )),
+        }
+    }
+}
+
+/// One arm of a hold: the run that consumes it parks here until it is released.
+#[derive(Debug, Default)]
+struct Rendezvous {
+    // (arrived, released)
+    state: Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+/// The controller of one armed hold. Dropping it releases the hold, so a test that fails before
+/// its explicit release never leaves a run parked.
+#[derive(Debug)]
+pub struct MaintenancePause {
+    rendezvous: Arc<Rendezvous>,
+}
+
+impl MaintenancePause {
+    /// Waits up to `within` for the run that consumed this arm to park; `false` if none did.
+    pub fn wait_until_paused(&self, within: Duration) -> bool {
+        let state = self.rendezvous.state.lock().unwrap();
+        let (state, _) = self
+            .rendezvous
+            .changed
+            .wait_timeout_while(state, within, |state| !state.0)
+            .unwrap();
+        state.0
+    }
+
+    /// Lets the run parked on this arm go on; a run that reaches it later passes at once.
+    pub fn release(&self) {
+        self.rendezvous.state.lock().unwrap().1 = true;
+        self.rendezvous.changed.notify_all();
+    }
+}
+
+impl Drop for MaintenancePause {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// What an armed create step does when the create reaches it.
@@ -79,6 +202,22 @@ struct FaultState {
     commit_panic_fired: std::sync::atomic::AtomicBool,
     durability_stage_panic_payload: Mutex<Option<String>>,
     durability_stage_panic_armed: std::sync::atomic::AtomicBool,
+    maintenance_pauses: Mutex<[Option<Arc<Rendezvous>>; 4]>,
+    figure_answers: Mutex<std::collections::HashMap<(FigureProperty, usize), FigureAnswer>>,
+    headroom_answer: Mutex<Option<FigureAnswer>>,
+    step_failure: Mutex<Option<StepFailure>>,
+    run_expiry: Mutex<Option<(MaintenanceStep, u64)>>,
+    table_listing_failure: Mutex<Option<u64>>,
+    status_retrievals: std::sync::atomic::AtomicU64,
+}
+
+/// The armed failure of one maintenance step: how many steps of its kind are still to pass first.
+#[derive(Debug)]
+struct StepFailure {
+    step: MaintenanceStep,
+    skip: u64,
+    kind: FaultStatusKind,
+    message: String,
 }
 
 #[derive(Debug, Default)]
@@ -382,5 +521,164 @@ impl FaultPlan {
         let payload = payload.clone();
         drop(guard);
         panic!("{payload}");
+    }
+
+    /// Arm a hold at `point`: exactly one future maintenance run to reach it, on any database
+    /// sharing this plan, parks there until the returned controller releases it (or is dropped).
+    /// The consult takes the arm, so a second run passes while the first is parked, and arming
+    /// again never recaptures a run already released.
+    pub fn arm_maintenance_pause(&self, point: MaintenancePoint) -> MaintenancePause {
+        let rendezvous = Arc::new(Rendezvous::default());
+        self.state.maintenance_pauses.lock().unwrap()[point.slot()] = Some(rendezvous.clone());
+        MaintenancePause { rendezvous }
+    }
+
+    /// Arm a persistent answer for one family's reading of `property`, in place of the engine's.
+    /// `family` counts from zero in the order of the store's families. Every maintenance run on
+    /// any database sharing this plan reads the answer until a later call replaces it. A reading
+    /// with no answer is the engine's.
+    pub fn arm_figure_answer(&self, property: FigureProperty, family: usize, answer: FigureAnswer) {
+        self.state
+            .figure_answers
+            .lock()
+            .unwrap()
+            .insert((property, family), answer);
+    }
+
+    /// Arm a persistent answer for the disk headroom of a maintenance report, in place of the
+    /// file system's. A later call replaces it.
+    pub fn arm_headroom_answer(&self, answer: FigureAnswer) {
+        *self.state.headroom_answer.lock().unwrap() = Some(answer);
+    }
+
+    /// The armed answer for one family's reading of `property`, if any. `pub(crate)`.
+    pub(crate) fn figure_answer(
+        &self,
+        property: FigureProperty,
+        family: usize,
+    ) -> Option<FigureAnswer> {
+        self.state
+            .figure_answers
+            .lock()
+            .unwrap()
+            .get(&(property, family))
+            .copied()
+    }
+
+    /// The armed answer for the disk headroom, if any. `pub(crate)`.
+    pub(crate) fn headroom_answer(&self) -> Option<FigureAnswer> {
+        *self.state.headroom_answer.lock().unwrap()
+    }
+
+    /// Arm one failure of a maintenance step: the engine's result for the `skip + 1`th step of
+    /// kind `step`, counted from now across every run on any database sharing this plan, is
+    /// replaced by a status of `kind` with `message`, which the backend classifies as it would a
+    /// real one. The step itself still runs first. One-shot: it is consumed when it fires, and a
+    /// later call replaces one not yet fired.
+    pub fn arm_maintenance_step_failure(
+        &self,
+        step: MaintenanceStep,
+        skip: u64,
+        kind: FaultStatusKind,
+        message: &str,
+    ) {
+        *self.state.step_failure.lock().unwrap() = Some(StepFailure {
+            step,
+            skip,
+            kind,
+            message: message.to_owned(),
+        });
+    }
+
+    /// Arm the run limit to run out right after the `skip + 1`th step of kind `step`, counted from
+    /// now across every run sharing this plan, has passed its limit check: that step still runs,
+    /// the next check stops the run. No clock is involved. One-shot; a later call replaces one not
+    /// yet fired.
+    pub fn arm_run_expiry_after_admission(&self, step: MaintenanceStep, skip: u64) {
+        *self.state.run_expiry.lock().unwrap() = Some((step, skip));
+    }
+
+    /// Consumed by the selected implementation once per step that passed its limit check: counts
+    /// the step against the armed expiry and returns whether the run's limit runs out now.
+    /// `pub(crate)`.
+    pub(crate) fn take_run_expiry(&self, step: MaintenanceStep) -> bool {
+        let mut armed = self.state.run_expiry.lock().unwrap();
+        match armed.as_mut().filter(|(armed_step, _)| *armed_step == step) {
+            Some((_, skip)) if *skip > 0 => {
+                *skip -= 1;
+                false
+            }
+            Some(_) => armed.take().is_some(),
+            None => false,
+        }
+    }
+
+    /// Arm one failure of the listing of the store's live table files: the `skip + 1`th listing a
+    /// maintenance run makes, counted from now across every run sharing this plan, fails with an
+    /// I/O error. One-shot; a later call replaces one not yet fired.
+    pub fn arm_table_listing_failure(&self, skip: u64) {
+        *self.state.table_listing_failure.lock().unwrap() = Some(skip);
+    }
+
+    /// Consumed by the selected implementation once per listing: counts it against the armed
+    /// failure and returns whether this listing fails. `pub(crate)`.
+    pub(crate) fn take_table_listing_failure(&self) -> bool {
+        let mut armed = self.state.table_listing_failure.lock().unwrap();
+        match armed.as_mut() {
+            Some(skip) if *skip > 0 => {
+                *skip -= 1;
+                false
+            }
+            Some(_) => armed.take().is_some(),
+            None => false,
+        }
+    }
+
+    /// How many times a compaction step has asked, after retrieving its engine status, whether a
+    /// failure is armed for it: the number of compaction steps that got as far as the status.
+    pub fn maintenance_status_retrievals(&self) -> u64 {
+        self.state
+            .status_retrievals
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Consumed by the selected implementation once per step it has run: counts the step against
+    /// the armed failure and returns the injected status when this is the step that fails.
+    /// `pub(crate)`.
+    pub(crate) fn take_step_failure(
+        &self,
+        step: MaintenanceStep,
+    ) -> Option<(FaultStatusKind, String)> {
+        if step == MaintenanceStep::Compaction {
+            self.state
+                .status_retrievals
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut armed = self.state.step_failure.lock().unwrap();
+        let failure = armed.as_mut().filter(|failure| failure.step == step)?;
+        if failure.skip > 0 {
+            failure.skip -= 1;
+            return None;
+        }
+        armed.take().map(|failure| (failure.kind, failure.message))
+    }
+
+    /// Consumed by the selected implementation where a run reaches `point`: takes the armed hold,
+    /// if any, records the arrival and parks the caller until it is released. `pub(crate)` --
+    /// never called from outside `grax-storage`.
+    pub(crate) fn pause_maintenance_at(&self, point: MaintenancePoint) {
+        let armed = self.state.maintenance_pauses.lock().unwrap()[point.slot()].take();
+        let Some(rendezvous) = armed else {
+            return;
+        };
+        let mut state = rendezvous.state.lock().unwrap();
+        if state.1 {
+            return;
+        }
+        state.0 = true;
+        rendezvous.changed.notify_all();
+        while !state.1 {
+            state = rendezvous.changed.wait(state).unwrap();
+        }
     }
 }

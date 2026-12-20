@@ -189,7 +189,50 @@ the `WriteGate`, quiesce the scheduler/effect consumer, and **drain the transact
 `maintenance_drain_timeout`**. On timeout, reverse the steps (incl. the gate-held cache reset),
 restore admission, and return **`Busy { reason, oldest_snapshot_age?, current_write_age? }`** — never
 hang, never forcibly invalidate a retained Rust handle. This protocol is the design; it is only partly
-implemented.
+implemented. **Manual compaction implements this much today.** `Database::maintain_with` claims the single
+maintenance slot, waits in the gate's FIFO for the write lane until a bound counted from its entry
+(default 30 s; a zero bound takes only a free lane with nobody queued), then refuses new reads,
+waits against the same deadline, never a fresh one, for the reads already open to end, and runs
+while the lane is held. Reads stay admitted during the lane wait, and one admitted then is drained
+like any other. It is refused with `MaintenanceError::Busy` (`StorageError::Busy` through
+`maintain`), naming the ages it saw, when another run holds the slot, the lane is not acquired
+within the bound, the queue is full, or a read is still open when the bound ends (a zero bound
+refuses an open read at once; a read that ended only after the bound counts as still open, and the
+refusal then names no read age). A run is refused with a typed resource error instead, not `Busy`,
+when the governor cannot take the waiter charge that a `Foreground` waiter carries. On every route
+out, including a panic, reads are admitted again first, then the lane is released, and the
+maintenance claim ends last, so a writer woken by the release never meets a lingering read refusal
+and a second run cannot claim before the lane is free. Writers that arrive meanwhile queue in the
+same FIFO with their own deadlines (`DeadlineExceeded` or `Cancelled` when controlled; uncontrolled
+writers wait; a full `Foreground` queue is still `Busy`, and a run that would queue behind a full
+queue is refused rather than waiting). A run that ends returns a report: how it ended, how long it
+waited before it began and its whole duration, an estimate of the bytes a compaction could still
+reclaim (the table-file bytes of every family summed, minus the engine's estimate of live data
+summed the same way, clamped at zero once at the end), the engine's estimate of bytes awaiting
+compaction (the run does not wait for them) and the bytes free to an unprivileged writer on the
+store's file system. Both times are counted from the instant the call began, which is also where the
+deadline starts: `waited` ends when the run begins, `duration` when the figures are read, before the
+lane is handed back. A run can be given a run limit (`MaintenanceLimits::run_limit`, counted from
+the end of admission, none by default). The limit is checked before the first step, before every
+later step and so before every further pass, never inside a step: a step that has begun finishes, so
+a run can overrun by one family's flush or one family's compaction and its wait, and the table-file
+comparison and the figures after a stop are not bounded by it (the report says `BeforeEachStep`). A
+run that stops reports `Stopped` with the pass (numbered from 1; a stop between passes names the
+next pass, with the first family and `Flush`), the family and the kind of step it did not start, and
+whether the table files changed since it began (`FilesChangedUnknown` when the engine's file list
+could not be read, either before the run's first step or after the stop, in which case the stop is still reported; the comparison and the
+figures after a stop run to the end, so `duration` can pass the limit by more than one step); it
+never claims a fixed point. The fixed point is a statement about the table-file list: a run reports
+`AlreadyAtFixedPoint` when its first pass, over every family, left that list as it found it; a run
+whose first pass changed the list reports `WorkPerformed` even if a later pass of the same run found
+nothing more (at most eight passes); it is not a proof that nothing was left to compact. Reading a
+measurement, reading the commit sequence, or opening and dropping a read can each leave one more
+round of work, so after a run that did work at most one further run does, a fixed point is reported
+within three runs of the first, and then on every run until the store changes. A figure the engine
+or platform has no value for is `Unavailable` as a whole; one whose reading failed is an error
+inside the report, which still carries the rest. A failed flush or compaction returns an error and
+no report. Each figure is read before the lane is handed back. `maintain` returns the outcome alone.
+Scheduler pause, cache builds and reset and effect-consumer quiescence remain the design.
 
 - **Copy — supported for a closed database.** `copy_database` takes the source's engine lock for the
   whole call (another process holding it is `DatabaseBusy`), copies only the engine's own files into a
@@ -293,7 +336,18 @@ implemented.
   - *Platforms.* Backup is supported on Apple, Linux and Android platforms. Elsewhere the call is
     refused before anything is created. PITR and power-loss claims are not made.
 - **Compaction** — RocksDB compacts in the background. Maintenance additionally flushes and compacts
-  every column family; it needs exclusive ownership and no live read snapshot.
+  every column family on a live database (clones allowed); a read still open when its bound ends
+  refuses it (`Busy`, `ReadsOpen`), and so does one that ended only after the bound, which leaves
+  the refusal with no read age.
+  - **Steps:** a pass is, for each family in order, one flush step and then one compaction step. The
+    compaction step is the whole-range compaction together with the wait that reports it, because the
+    engine's compaction call returns no status and a failure shows only at the wait. A step that fails
+    ends the pass with its error. At either step a corruption status becomes `Corrupt`, an I/O status
+    with the no-space text becomes `NoSpace` and any other I/O status becomes
+    `BackgroundFailure("flush")` or `BackgroundFailure("compaction")` by step; every other status
+    (`Busy`, `TryAgain`, `Incomplete` and the rest) is a generic I/O error. A failed step, injected or
+    real, leaves the store consistent and reopenable, releases the lane and the maintenance claim, and
+    returns no report.
   - **History:** a measurement on redb, which RocksDB replaced, found the file at ~4× logical after
     in-place compaction, against ~1.06× layout framing. It does not describe the current engine, whose
     on-disk footprint is still to be measured.
@@ -345,7 +399,7 @@ compacted away — the registry reports its age).
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |
 | `max_write_batch_size` | `32` | server plain-write coalescing; `1` disables (ADR-087) |
-| `maintenance_drain_timeout` | `30s` | **Planned; not available today** (no such setting exists; see §6). `Busy` on timeout |
+| `maintenance_drain_timeout` | `30s` | **Partly available**: `MaintenanceLimits::drain_timeout` bounds the wait for the write lane and then the wait for open reads to end, one deadline counted from entry (see §6); zero waits for neither, and a bound too large to represent is unlimited. `Busy` on timeout |
 | `max_index_key_bytes` | `2_048` | encoded `OrderKey`; oversize ⇒ unencodable. A fixed constant today, not configurable |
 | `max_result_nesting_depth` | `64` | `ResultCell` recursion; `ResourceLimit` above. A fixed constant today, not configurable |
 | `max_log_event_bytes` | `16_384` (16 KiB) | logging record ceiling (ADR-054) |

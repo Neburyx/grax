@@ -37,7 +37,7 @@ fn a_store_copies_whole_at_every_stage_of_its_life() {
     let mut id = None;
     for stage in ["created and written", "reopened", "maintained"] {
         {
-            let mut database = match id {
+            let database = match id {
                 None => Database::create(&source).unwrap(),
                 Some(_) => Database::open(&source).unwrap(),
             };

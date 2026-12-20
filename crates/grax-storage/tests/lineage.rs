@@ -5,8 +5,12 @@
 //! order distinctly). Plus the version-mismatch recovery path (`MigrationRequired`).
 #![cfg(unix)]
 
-use grax_core::{PropKeyId, RelTypeId, ResultCell, Value};
-use grax_storage::{copy_database, Database, LayoutFinding, StorageError};
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+use grax_core::{PropKeyId, Value};
+use grax_core::{RelTypeId, ResultCell};
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+use grax_storage::copy_database;
+use grax_storage::{Database, LayoutFinding, StorageError};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -38,7 +42,7 @@ fn open_preserves_uuid_verbatim() {
     reopened.close().unwrap();
 }
 
-#[ignore = "copying a directory database is not implemented on this engine, and this test copies one"]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn byte_copy_preserves_lineage_and_entities_compare_equal() {
     let orig_authority =

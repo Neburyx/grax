@@ -67,8 +67,8 @@ An entity is **never** equal to a scalar/list/map (different category ⇒ `false
 
 The UUID is **lineage**, not physical instance/opening. A copy of a database would preserve its
 UUID, so two copies would share one lineage and corresponding entity ids compare **equal**; a persisted
-UUID deliberately cannot distinguish two *diverged* copies of one original. (Copying a database is
-refused today, and no copy or backup is supported.) Entities from **distinct**
+UUID deliberately cannot distinguish two *diverged* copies of one original. (Copying a closed
+database is supported and keeps the UUID; no backup is.) Entities from **distinct**
 lineages (distinct UUIDs) are never equal under predicate/grouping identity, even if their numeric
 ids coincide (e.g. after a wipe/reinit) — but they remain deterministically **ordered** (§3), UUID
 leading.

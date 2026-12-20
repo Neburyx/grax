@@ -150,6 +150,28 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   mutation caps; an unbounded single-statement bulk update (`MATCH (n) SET …` over a whole large
   graph) exceeds those bounds, so callers use batches (e.g. `SKIP`/`LIMIT` windows). This is a
   documented v1 user-facing limit.
+- **Governed memory for the pending write.** A foreground `WriteTxn` reserves its logical byte
+  charge on the per-`Database` governor (the write-overlay class) as the charge grows, and releases
+  the reservation when the transaction ends (commit, rollback, drop, failure, panic or unwind),
+  before the write lane is handed to the next writer, so a queued writer never observes a previous
+  transaction's reservation. A growth the governor refuses poisons the transaction exactly like a
+  crossed cap (rollback-only, typed resource error, counters unchanged); the caps are checked
+  first, so at the pending-charge boundary `WriteTooLarge` wins over a governor refusal (reservations taken earlier, such as an accumulator's or a detach's staging, can refuse before a cap is reached). A refusal of this pending charge leaves
+  reads on the transaction available, as a crossed cap does. That guarantee is limited to the
+  pending charge: reads during an active bulk `ingest` remain refused, and a counter-related
+  poison (a failed counter flush, or a refused counter reservation, even when the flush succeeds)
+  keeps blocking reads and keeps its own error. Inside a bulk `ingest` a failing counter flush
+  also replaces the pending-charge error. A refused write changes no committed row or counter:
+  the poisoned transaction's reservation is released when it ends, and a later write that is
+  funded and admitted can commit normally (a governor that is still full continues to refuse it).
+  Maintenance transactions (index backfill and cleanup segments, failed-generation reclaim and
+  job-history pruning) are not charged for a pending batch. They make progress with no free
+  memory when the write lane admits them immediately; a maintenance writer that must queue
+  reserves its waiter charge, as before, and can still be refused. The exemption is not a small
+  fixed bound on the memory those writes use: an index segment is bounded by the scheduler batch
+  size, reclaim's pending changes scale with the number of eligible failed generations (each
+  retired generation performs several writes), and pruning's scale with the number of terminal
+  job rows above the history cap.
 - **Maintenance jobs** (index build/drop) have a **separate bounded-batch contract** (ADR-060), one
   bounded transaction per `WriteGate` acquisition.
 
@@ -267,7 +289,7 @@ compacted away — the registry reports its age).
 | Constant | Provisional default | Owner / notes |
 |----------|--------------------|---------------|
 | `max_write_mutations` | `1_000_000` | per explicit `WriteTxn`, cumulative |
-| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative |
+| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative; also the write lane, which counts against the memory ceiling at create and open |
 | `max_detach_relationships` | `100_000` | preflighted; `WriteTooLarge` above |
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |

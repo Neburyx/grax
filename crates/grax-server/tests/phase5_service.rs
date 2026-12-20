@@ -12,7 +12,7 @@ mod phase5_service {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use grax::{CoreError, Database, Error, ErrorCode, MemoryOwner};
+    use grax::{CoreError, Database, Error, ErrorCode, MemoryOwner, WriteLimits};
     use grax_server::{ExecutionService, ServerConfig, ServiceState};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
@@ -316,6 +316,57 @@ mod phase5_service {
         );
 
         drop(svc);
+    }
+
+    #[test]
+    fn unfunded_by_the_write_lane_only_is_rejected_and_the_claim_released() {
+        // A 700 MiB write lane on the default 1 GiB ceiling: 256 + 1 + 700 = 957 MiB is funded by the
+        // database itself. Eight 16 MiB readers satisfy the old inequality (385 MiB) and fail the new one
+        // (1085 MiB), so the lane is the only term that rejects the start.
+        let cleanup = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("service-write-lane").unwrap(),
+        );
+        let limits = WriteLimits {
+            max_write_bytes: 700 << 20,
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&cleanup, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .expect("create db with a large write lane");
+        let db = owned.handle().clone();
+        let capacity = db.memory_capacity();
+        assert_eq!(capacity.write_lane, 700 << 20);
+        let readers = ServerConfig {
+            max_read_concurrency: 8,
+            ..ServerConfig::default()
+        };
+        let without_lane = capacity.store_cache
+            + capacity.fixed_floors
+            + readers.max_read_concurrency * readers.min_per_query_budget;
+        assert!(
+            without_lane <= capacity.total_ceiling,
+            "the old inequality (no write lane) passes"
+        );
+
+        let err = ExecutionService::start(db.clone(), readers)
+            .err()
+            .expect("a start unfunded only by the write lane is rejected");
+        assert!(matches!(err, Error::InvalidServerConfig(_)), "{err:?}");
+        assert_eq!(err.code(), ErrorCode::InvalidConfiguration);
+        assert_eq!(db.service_claim_grants(), 1);
+        assert!(!db.is_serving(), "the rejected start released the claim");
+
+        // Two readers fit beside the lane (989 MiB), so the same database then serves.
+        let fits = ServerConfig {
+            max_read_concurrency: 2,
+            ..ServerConfig::default()
+        };
+        let svc = ExecutionService::start(db.clone(), fits).expect("a funded start succeeds");
+        assert_eq!(db.service_claim_grants(), 2);
+        drop(svc);
+        drop(db);
+        owned.close().unwrap();
     }
 
     // -------------------------------------------------------------------------------------------------

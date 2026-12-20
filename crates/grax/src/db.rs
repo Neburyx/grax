@@ -77,12 +77,12 @@ struct FacadeInner {
 
 /// A snapshot of a [`Database`]'s fixed memory capacity (ADR-070), consumed by the `grax-server`
 /// startup validator (Phase 5 Slice 09b) to check ADR-070's concurrency-covering inequality (that
-/// `total_ceiling` covers `store_cache` + `fixed_floors` + `max_read_concurrency` *
+/// `total_ceiling` covers `store_cache` + `fixed_floors` + `write_lane` + `max_read_concurrency` *
 /// `min_per_query_budget`). Each field reads its authoritative source directly (never a re-derived
 /// constant): `total_ceiling` is the [`MemoryGovernor`] cap, `store_cache` and `fixed_floors` are the
-/// actual live fixed reservations, and `max_open_read_txns` is the configured `WriteLimits` bound.
-/// `store_cache` and `fixed_floors` are **distinct** ADR-070 terms and must not be summed into a
-/// single floor.
+/// actual live fixed reservations, `write_lane` is the configured `WriteLimits::max_write_bytes`
+/// and `max_open_read_txns` is the configured `WriteLimits` bound. `store_cache` and `fixed_floors`
+/// are **distinct** ADR-070 terms and must not be summed into a single floor.
 #[derive(Clone, Copy, Debug)]
 pub struct DatabaseCapacity {
     /// The per-database engine-owned RSS ceiling — the [`MemoryGovernor`] cap.
@@ -91,6 +91,9 @@ pub struct DatabaseCapacity {
     pub store_cache: usize,
     /// The non-`store_cache` fixed floors (currently the dictionary read cache reservation).
     pub fixed_floors: usize,
+    /// The write lane: `WriteLimits::max_write_bytes`, the bytes a foreground write transaction may
+    /// reserve from the governor while it grows.
+    pub write_lane: usize,
     /// The configured bound on concurrently-open read snapshots (`WriteLimits::max_open_read_txns`).
     pub max_open_read_txns: u64,
 }
@@ -335,14 +338,15 @@ impl Database {
     /// A snapshot of this database's fixed memory capacity (ADR-070), for the `grax-server` startup
     /// validator (Phase 5 Slice 09b). Each field reads its authoritative source directly:
     /// `total_ceiling` is the governor ceiling, `store_cache`/`fixed_floors` are the actual live fixed
-    /// reservations, and `max_open_read_txns` is the configured `WriteLimits` bound. `store_cache` and
-    /// `fixed_floors` are kept DISTINCT (never summed), since ADR-070's concurrency-covering
+    /// reservations, `write_lane` is the configured `max_write_bytes`, and `max_open_read_txns` is the
+    /// configured `WriteLimits` bound. `store_cache` and `fixed_floors` are kept DISTINCT (never summed), since ADR-070's concurrency-covering
     /// inequality treats them as separate terms.
     pub fn memory_capacity(&self) -> DatabaseCapacity {
         DatabaseCapacity {
             total_ceiling: self.governor().cap(),
             store_cache: self.inner.storage.block_cache_bytes(),
             fixed_floors: self.inner.storage.fixed_floor_bytes(),
+            write_lane: self.inner.storage.write_lane_bytes(),
             max_open_read_txns: self.inner.storage.max_open_read_txns(),
         }
     }
@@ -3017,6 +3021,15 @@ mod tests {
         fn consume(&self, _effects: grax_storage::CommitEffects) {}
     }
 
+    /// Write limits whose lane (4 MiB) fits the tests' 8 MiB ceiling beside their 2 MiB store cache and
+    /// the 1 MiB dictionary floor; the 256 MiB default lane would be refused at create.
+    fn small_lane_limits() -> WriteLimits {
+        WriteLimits {
+            max_write_bytes: 4 << 20,
+            ..WriteLimits::default()
+        }
+    }
+
     /// AC5: a governor refusal partway through `schema()` must release every byte already charged
     /// by the calls that succeeded *before* the failing one -- a genuine partial-charge unwind, not
     /// merely a call that fails before charging anything. Seeds one label ("X") and one relationship
@@ -3039,7 +3052,7 @@ mod tests {
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
             let storage = grax_storage::Database::create_with_config(
                 path,
-                WriteLimits::default(),
+                small_lane_limits(),
                 memory,
                 Box::new(DiscardEffects),
             )?;
@@ -3349,7 +3362,7 @@ mod tests {
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
             let storage = grax_storage::Database::create_with_config(
                 path,
-                WriteLimits::default(),
+                small_lane_limits(),
                 memory,
                 Box::new(DiscardEffects),
             )?;
@@ -3843,7 +3856,7 @@ mod tests {
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
             let storage = grax_storage::Database::create_with_config(
                 path,
-                WriteLimits::default(),
+                small_lane_limits(),
                 memory,
                 Box::new(DiscardEffects),
             )?;

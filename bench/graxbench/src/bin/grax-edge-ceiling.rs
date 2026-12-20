@@ -183,6 +183,10 @@ impl<H> OwnedWorkTarget<H> {
     }
 }
 
+/// The write lane the executable runs with. With the default 11264 MiB ceiling and 4096 MiB cache
+/// it leaves 11264 - 4096 - 1 - 6144 = 1023 MiB of the ceiling unreserved.
+const EXECUTABLE_WRITE_MIB: u64 = 6144;
+
 fn main() {
     let mut nodes = 10_000_000u64;
     let mut node_batch = 100_000u64;
@@ -223,8 +227,15 @@ fn main() {
             continue;
         }
         eprintln!("=== arm {} ===", arm.name);
-        let (edge_secs, node_secs) =
-            run_edge_phase(&parent, &budget, &spec, node_batch, edge_batch, arm);
+        let (edge_secs, node_secs) = run_edge_phase(
+            &parent,
+            &budget,
+            &spec,
+            node_batch,
+            edge_batch,
+            EXECUTABLE_WRITE_MIB,
+            arm,
+        );
         let rate = nodes as f64 / edge_secs;
         eprintln!(
             "{}: {:.1}s edges, {:.0} edges/s (OUT {}, IN {})",
@@ -291,13 +302,14 @@ fn run_edge_phase(
     spec: &Spec,
     node_batch: u64,
     edge_batch: u64,
+    write_mib: u64,
     arm: &Arm,
 ) -> (f64, f64) {
     let owned = OwnedWorkTarget::create(parent, arm.name, |path| {
         create_db(
             &path.to_string_lossy(),
             *budget,
-            load_limits(64_000_000, 8192),
+            load_limits(64_000_000, write_mib),
         )
     });
     let db = owned.handle();
@@ -360,6 +372,8 @@ mod tests {
     use super::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
+    /// The smoke test's write lane: 64 + 1 + 64 = 129 MiB fits the 512 MiB test ceiling.
+    const TEST_WRITE_MIB: u64 = 64;
     const TEST_BUDGET: Budget = Budget {
         ceiling_mib: 512,
         cache_mib: 64,
@@ -456,7 +470,8 @@ mod tests {
         let spec = Spec::new(64, 1);
         let parent = Parent::new("arms");
         for arm in ARMS {
-            let (edge_secs, node_secs) = run_edge_phase(&parent.0, &TEST_BUDGET, &spec, 16, 8, arm);
+            let (edge_secs, node_secs) =
+                run_edge_phase(&parent.0, &TEST_BUDGET, &spec, 16, 8, TEST_WRITE_MIB, arm);
             assert!(edge_secs > 0.0 && node_secs > 0.0, "{}", arm.name);
             assert!(
                 parent.inventory().is_empty(),

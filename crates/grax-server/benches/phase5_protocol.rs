@@ -1135,8 +1135,8 @@ fn hf5_engine_memory_ceiling(c: &mut Criterion) {
 }
 
 /// A caller-chosen ceiling for [`custom_capacity_fixture_smoke`]'s own demonstration `MemoryConfig`
-/// (21c-S29). 256 MiB comfortably funds `ServerConfig::default()`'s own concurrency-covering inequality
-/// (`store_cache (64 MiB) + fixed_floors (1 MiB) + 8 * 16 MiB = 193 MiB <= 256 MiB`,
+/// 256 MiB funds the default eight readers beside a 32 MiB write lane
+/// (`store_cache (64 MiB) + fixed_floors (1 MiB) + write lane (32 MiB) + 8 * 16 MiB = 225 MiB <= 256 MiB`,
 /// `crates/grax-server/src/config.rs`'s `ServerConfig::validate`) while staying well under
 /// `MemoryConfig::DEFAULT_TOTAL_CEILING` (1 GiB) — structurally distinct from the ceiling
 /// `tests/phase5_protocol.rs`'s own connected test uses, so the two do not accidentally exercise the
@@ -1158,7 +1158,12 @@ const CUSTOM_CAPACITY_SMOKE_TOTAL_CEILING: usize = 256 << 20;
 /// exercise makes no HF-6 correctness/liveness claim itself.
 fn custom_capacity_fixture_smoke(c: &mut Criterion) {
     let memory = grax_storage::MemoryConfig::with_ceiling(CUSTOM_CAPACITY_SMOKE_TOTAL_CEILING);
-    let fixture = Fixture::with_custom_capacity(grax_server::ServerConfig::default(), memory);
+    // A 32 MiB lane: 64 + 1 + 32 + 8 * 16 = 225 MiB funds the 256 MiB ceiling.
+    let fixture = Fixture::with_custom_capacity(
+        grax_server::ServerConfig::default(),
+        memory,
+        Fixture::lane_limits(32),
+    );
 
     let capacity = fixture.database().memory_capacity();
     assert_eq!(capacity.store_cache, memory.store_cache);
@@ -1211,9 +1216,9 @@ fn larger_than_cache_dataset_smoke(c: &mut Criterion) {
         .expect("the fixture's baseline is restored and its resources release cleanly");
 }
 
-/// A caller-chosen ceiling for the HF-6 witness's own fixture (21c-S31). 224 MiB comfortably funds
-/// `ServerConfig::default()`'s own concurrency-covering inequality (`store_cache (56 MiB) + fixed_floors
-/// (1 MiB) + 8 * 16 MiB = 185 MiB <= 224 MiB`, `crates/grax-server/src/config.rs`'s
+/// A caller-chosen ceiling for the HF-6 witness's own fixture. 224 MiB funds four
+/// readers beside an 80 MiB write lane (`store_cache (56 MiB) + fixed_floors
+/// (1 MiB) + write lane (80 MiB) + 4 * 16 MiB = 201 MiB <= 224 MiB`, `crates/grax-server/src/config.rs`'s
 /// `ServerConfig::validate`) — structurally distinct from every other ceiling this sub-slice already
 /// uses (21c-S29's own 256/384 MiB, 21c-S30's own 200 MiB), so no two exercises across this sub-slice
 /// ever share the exact same numbers.
@@ -1257,7 +1262,13 @@ fn hf6_larger_than_cache(c: &mut Criterion) {
     let provenance = harness::provenance::resolve_current(run_artifact);
 
     let memory = grax_storage::MemoryConfig::with_ceiling(HF6_TOTAL_CEILING);
-    let fixture = Fixture::with_custom_capacity(grax_server::ServerConfig::default(), memory);
+    // Four readers and an 80 MiB lane: 56 + 1 + 80 + 4 * 16 = 201 MiB funds the 224 MiB ceiling and
+    // the 66.8 MiB dataset fits the lane.
+    let config = grax_server::ServerConfig {
+        max_read_concurrency: 4,
+        ..grax_server::ServerConfig::default()
+    };
+    let fixture = Fixture::with_custom_capacity(config, memory, Fixture::lane_limits(80));
     let profile = hf6_dataset_profile();
     let dataset = build_larger_than_cache_dataset(fixture.database(), &profile);
     assert!(
@@ -1290,7 +1301,7 @@ fn hf6_larger_than_cache(c: &mut Criterion) {
         cache_state: "larger-than-cache".to_owned(),
         // Genuinely accurate: this witness builds no property index at all.
         indexes: vec!["none".to_owned()],
-        service_config_fingerprint: grax_server::ServerConfig::default().fingerprint(),
+        service_config_fingerprint: fixture.service().config_fingerprint(),
         runtime_flavor: format!("{:?}", fixture.runtime().handle().runtime_flavor()),
         // The whole dataset is read in one sweep — one "batch" of node_count reads.
         batch_size: profile.node_count as usize,

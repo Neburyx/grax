@@ -246,13 +246,23 @@ impl Fixture {
         }
     }
 
+    /// Default write limits with the write lane (`max_write_bytes`) set to `mib` MiB. A custom
+    /// capacity fixture must fund its store cache, the dictionary floor, this lane and its readers
+    /// within its small total ceiling, so each caller names the lane it needs.
+    pub(crate) fn lane_limits(mib: u64) -> grax_storage::WriteLimits {
+        grax_storage::WriteLimits {
+            max_write_bytes: mib << 20,
+            ..grax_storage::WriteLimits::default()
+        }
+    }
+
     /// Creates a fresh temporary database over a CALLER-SUPPLIED [`grax_storage::MemoryConfig`]
     /// (21c-S29), instead of the storage layer's own default — lets a later story (21c-S31's HF-6
     /// larger-than-cache witness) configure a SMALLER-than-default per-database governor ceiling and
     /// store cache, so a bounded, deterministic dataset (21c-S30) can be made genuinely larger than the
     /// cache without needing an enormous, slow-to-build dataset. Builds the underlying
     /// `grax_storage::Database` directly via `grax_storage::Database::create_with_config` (already
-    /// `pub`) with `grax_storage::WriteLimits::default()` and a bench-local no-op `EffectsSink`
+    /// `pub`) with the caller's `grax_storage::WriteLimits` and a bench-local no-op `EffectsSink`
     /// ([`BenchNoopEffectsSink`] — `grax_storage::db::NoopEffectsSink` itself is not re-exported from
     /// `grax-storage`'s `lib.rs`), then wraps it into the full `grax::Database` facade via the
     /// `Database::from_storage_with_scheduler_config_for_test` test seam — the additive,
@@ -267,6 +277,7 @@ impl Fixture {
     pub(crate) fn with_custom_capacity(
         config: ServerConfig,
         memory: grax_storage::MemoryConfig,
+        limits: grax_storage::WriteLimits,
     ) -> Fixture {
         // See the `TMPDIR`/`tmpfs` note on `with_config_and_scheduler` above (ADR-077) — same trap.
         // Installed FIRST — before `Database::create_with_config` is even attempted — so a panic
@@ -281,7 +292,7 @@ impl Fixture {
         let db = OwnedTemporaryDatabase::create(&cleanup_authority, |path| {
             let storage = grax_storage::Database::create_with_config(
                 path,
-                grax_storage::WriteLimits::default(),
+                limits,
                 memory,
                 Box::new(BenchNoopEffectsSink),
             )?;

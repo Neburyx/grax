@@ -119,7 +119,7 @@ fn db_space_lifecycle_commands_and_legacy_measurement_work_end_to_end() {
             "--db",
             source.to_str().unwrap(),
             "--ceiling-mib",
-            "128",
+            "384",
             "--cache-mib",
             "32",
         ])

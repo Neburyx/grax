@@ -109,6 +109,14 @@ Three configurable numbers (`MemoryConfig`, set at open alongside `WriteLimits`)
   configured budget is a typed failure), the three memtable sizes and the table-reader memory, each
   summed over the families. Block-only cache usage, compaction memory and iterator memory are not
   exposed by the engine's safe binding and are reported as such, never estimated.
+  **No native-overhead floor is established.** The observation also carries a recorded measurement
+  (`MemoryAccounting::native_overhead`): resident memory of a measuring process beyond its baseline
+  and beyond the cache's usage, from one measurement of six runs on one macOS arm64 machine (not
+  Linux; taken 2026-12-21 UTC and provisional), about 96 to 98 MiB at a 16 MiB store budget and 385 to 394 MiB at 256 MiB when no write
+  transaction was open (up to 427 MiB over all samples with a cache reading). These are observed upper readings that mix
+  the engine's allocations, memory the allocator kept after freeing it and memory the process held to
+  stage writes; they are not a bound, not a reservation and not a live reading, and no configuration
+  is accepted or refused on them.
 
 **Startup validation, reject before serving** (`MemoryConfigInvalid`): `store_cache + fixed_floors +
 write_lane ≤ total_ceiling` and the `write_buffer_percent` bounds above, where the **write lane** is `max_write_bytes` (a write transaction

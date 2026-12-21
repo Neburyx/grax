@@ -2130,12 +2130,15 @@ impl Database {
     }
 
     /// The first memory-accounting observation: the governor's ceiling and use beside
-    /// [`Database::engine_memory`]. Rows are read one after another, not at one instant.
+    /// [`Database::engine_memory`], and the recorded native-overhead readings (a recorded
+    /// measurement, not a sample of this database; no floor is established and nothing is reserved
+    /// or validated against it). Rows are read one after another, not at one instant.
     pub fn memory_accounting(&self) -> Result<crate::MemoryAccounting, StorageError> {
         Ok(crate::MemoryAccounting {
             governor_ceiling: self.core.governor.cap(),
             governor_in_use: self.core.governor.in_use(),
             engine: self.core.owner.engine_memory()?,
+            native_overhead: crate::NativeOverheadEvidence::recorded(),
         })
     }
 

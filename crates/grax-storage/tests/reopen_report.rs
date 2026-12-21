@@ -11,9 +11,10 @@ use commit_matrix::process::{
     BASELINE, BOUND,
 };
 use commit_matrix::sets::{apply, SETS};
+use grax_core::{MemoryGovernor, MemoryOwner};
 use grax_storage::{
-    BudgetCheck, Database, MeasurementAvailability, OpenPhase, OpenReport, RecoveryBudget,
-    StorageError,
+    BudgetCheck, Database, MeasurementAvailability, MemoryConfig, OpenPhase, OpenReport,
+    RecoveryBudget, StorageError, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::path::{Path, PathBuf};
@@ -209,6 +210,29 @@ fn a_failed_open_says_how_far_it_got() {
         .unwrap()
         .set_len(length - 1)
         .unwrap();
+    // The engine's own open refusing the log is a different failure route from one after the
+    // engine opened: both fixed reservations were taken before it and must be released.
+    let held = MemoryGovernor::new(MemoryConfig::default().total_ceiling);
+    let refused = Database::open_with_governor_for_test(
+        &path,
+        WriteLimits::default(),
+        MemoryConfig::default(),
+        held.clone(),
+    )
+    .err()
+    .expect("the open succeeded");
+    assert_eq!(refused.phase, OpenPhase::EngineOpen, "{refused}");
+    assert!(
+        matches!(refused.error, StorageError::Corrupt(_)),
+        "{refused}"
+    );
+    assert_eq!(
+        held.in_use(),
+        0,
+        "reservations after the engine refused the log"
+    );
+    assert_eq!(held.in_use_by(MemoryOwner::StoreCache), 0);
+    assert_eq!(held.in_use_by(MemoryOwner::Dictionaries), 0);
     let error = Database::open_reported(&path, budget).err().unwrap();
     assert!(matches!(error.error, StorageError::Corrupt(_)), "{error}");
     assert_eq!(error.phase, OpenPhase::EngineOpen);

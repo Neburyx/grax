@@ -64,7 +64,8 @@ pub use maintenance::{
     Observed, StoppedAt,
 };
 pub use memory_accounting::{
-    Availability, EngineMemory, Figure, MemoryAccounting, SharedCacheFigures, WriteBufferFigures,
+    Availability, EngineMemory, Figure, MemoryAccounting, NativeOverheadCondition,
+    NativeOverheadEvidence, NativeOverheadFigure, SharedCacheFigures, WriteBufferFigures,
 };
 pub use open_report::{BudgetCheck, OpenPhase, OpenReport, OpenReportError, RecoveryBudget};
 pub use prop_index::{

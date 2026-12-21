@@ -251,7 +251,7 @@ pub(crate) fn classify(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::PressureThresholds;
 
     #[test]
@@ -309,18 +309,18 @@ mod tests {
     };
 
     /// Distinct per kind, so a wrongly selected threshold changes the outcome.
-    const T: PressureThresholds = PressureThresholds {
+    pub(crate) const T: PressureThresholds = PressureThresholds {
         governed_percent: 80,
         write_buffer_percent_of_limit: 60,
         cache_percent_of_capacity: 40,
         pinned_percent_of_capacity: 20,
     };
-    const CEILING: usize = 1000;
-    const LIMIT: usize = 500;
-    const CAPACITY: usize = 2000;
+    pub(crate) const CEILING: usize = 1000;
+    pub(crate) const LIMIT: usize = 500;
+    pub(crate) const CAPACITY: usize = 2000;
 
     /// Nothing in use; each test sets the one field it is about.
-    fn quiet() -> MemoryAccounting {
+    pub(crate) fn quiet() -> MemoryAccounting {
         MemoryAccounting {
             governor_ceiling: CEILING,
             governor_in_use: 0,

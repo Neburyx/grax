@@ -29,8 +29,9 @@ pub mod tables;
 pub use backup::{BackupCost, BackupLimits, BackupReport};
 pub use catalog::{DictCache, DictKind, RefCatalog, StoreCatalog};
 pub use conformance::{
-    resident_size, ConformanceSample, EngineAbsence, EngineObservation, GovernorFigures,
-    LifecycleOperation, ResidentSize,
+    assess, resident_size, AssessOptions, ConformanceReport, ConformanceSample, EngineAbsence,
+    EngineObservation, Finding, FindingKind, GovernorFigures, LifecycleOperation, Mismatch,
+    ResidentSize, Row, RowOutcome, RowResult, SampleClasses, Verdict,
 };
 pub use db::{
     Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,

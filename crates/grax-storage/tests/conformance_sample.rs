@@ -5,9 +5,9 @@
 
 use grax_core::MemoryOwner;
 use grax_storage::{
-    resident_size, Availability, CommitEffects, ConformanceSample, Database, EffectsSink,
-    EngineAbsence, EngineObservation, MemoryConfig, PressureState, PressureThresholds,
-    StorageError, WriteLimits,
+    assess, resident_size, AssessOptions, Availability, CommitEffects, ConformanceSample, Database,
+    EffectsSink, EngineAbsence, EngineObservation, MemoryConfig, PressureState, PressureThresholds,
+    StorageError, Verdict, WriteLimits,
 };
 use grax_testkit::TemporaryDatabaseTarget;
 
@@ -143,4 +143,28 @@ fn the_resident_source_matches_the_platform() {
         }
         other => panic!("unexpected on this platform: {other:?}"),
     }
+}
+
+fn options(baseline: u64, require_resident: bool) -> AssessOptions {
+    AssessOptions {
+        baseline_resident: resident(baseline),
+        require_resident,
+    }
+}
+
+#[test]
+fn a_real_samples_assess_to_conforms_and_to_drift_above_the_ceiling() {
+    let mut target = TemporaryDatabaseTarget::reserve("conformance-assess").unwrap();
+    let db = create(target.path(), PressureThresholds::default());
+    let small = db.conformance_sample("small", resident(10 * MIB as u64));
+    let report = assess(&options(5 * MIB as u64, true), &[small]);
+    assert_eq!(report.verdict, Verdict::Conforms, "{report:?}");
+
+    // The ceiling is 64 MiB: a reading above it is reported, with nothing else wrong.
+    let large = db.conformance_sample("large", resident(100 * MIB as u64));
+    let report = assess(&options(5 * MIB as u64, true), &[large]);
+    assert_eq!(report.verdict, Verdict::Drift, "{report:?}");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    drop(db);
+    target.cleanup().unwrap();
 }

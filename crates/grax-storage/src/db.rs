@@ -64,7 +64,9 @@ mod segment_budget;
 mod segment_key_tests;
 mod shutdown;
 
-use segment_budget::{check_write_caps, SegmentBudget};
+use segment_budget::{
+    check_write_caps, SegmentBudget, CREATE_SEGMENT_FIXED_MUTATIONS, DROP_SEGMENT_FIXED_MUTATIONS,
+};
 
 type PropMap = BTreeMap<grax_core::PropKeyId, Value>;
 
@@ -678,6 +680,10 @@ struct DatabaseInner {
     seg_gate: SegmentGate,
     /// Set while a backup of this database runs, so a second one is refused.
     backup_claim: AtomicBool,
+    /// Test-only: the accounted mutations and bytes of every maintenance segment that committed, in
+    /// commit order. Only a committed segment appends.
+    #[cfg(any(test, feature = "fault-injection"))]
+    segment_log: Mutex<SegmentLog>,
     /// Test-only fault hook (Slice 03): when set, the next `begin_write_with_permit` fails at the
     /// store `begin_write` step *after* the write permit is already acquired, to prove that failure
     /// releases the permit and all accounting. Absent from production/dependency builds.
@@ -699,6 +705,27 @@ impl DatabaseInner {
             if let Some(shared) = weak.upgrade() {
                 shared.notify_post_commit_wake(wake_id);
             }
+        }
+    }
+}
+
+/// Test-only capture of committed segment accounting: off until armed, bounded by the armed
+/// capacity, and remembering an overflow rather than dropping records unnoticed.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Default)]
+struct SegmentLog {
+    capacity: Option<usize>,
+    entries: Vec<(u64, u64)>,
+    overflowed: bool,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl SegmentLog {
+    fn record(&mut self, totals: (u64, u64)) {
+        match self.capacity {
+            Some(capacity) if self.entries.len() < capacity => self.entries.push(totals),
+            Some(_) => self.overflowed = true,
+            None => {}
         }
     }
 }
@@ -1453,6 +1480,8 @@ impl Database {
                 post_commit_wakes: AtomicU64::new(0),
                 seg_gate: SegmentGate::new(),
                 backup_claim: AtomicBool::new(false),
+                #[cfg(any(test, feature = "fault-injection"))]
+                segment_log: Mutex::new(SegmentLog::default()),
                 #[cfg(test)]
                 fail_store_begin_write: AtomicBool::new(false),
             }),
@@ -1981,7 +2010,7 @@ impl Database {
         job_id: IndexJobId,
         batch_size: u64,
     ) -> Result<SegmentOutcome, StorageError> {
-        self.run_index_job_segment_inner(job_id, batch_size, None)
+        self.run_index_job_segment_inner(job_id, batch_size, None, false)
     }
 
     /// [`Database::run_index_job_segment`] whose maintenance-slot **wait** is cancellable (Slice 03):
@@ -1994,7 +2023,7 @@ impl Database {
         batch_size: u64,
         cancel: &CancellationToken,
     ) -> Result<SegmentOutcome, StorageError> {
-        self.run_index_job_segment_inner(job_id, batch_size, Some(cancel))
+        self.run_index_job_segment_inner(job_id, batch_size, Some(cancel), true)
     }
 
     fn run_index_job_segment_inner(
@@ -2002,6 +2031,7 @@ impl Database {
         job_id: IndexJobId,
         batch_size: u64,
         cancel: Option<&CancellationToken>,
+        sized: bool,
     ) -> Result<SegmentOutcome, StorageError> {
         if batch_size == 0 {
             return Err(StorageError::InvalidArgument {
@@ -2013,15 +2043,49 @@ impl Database {
         // that already holds the maintenance write permit — until the test releases it (Slice 02
         // review). No-op (single lock check) in the common unarmed case.
         self.core.seg_gate.wait_if_armed();
-        let mut budget = SegmentBudget::new(w.limits);
+        let mut budget = if sized {
+            SegmentBudget::sized(w.limits)
+        } else {
+            SegmentBudget::new(w.limits)
+        };
         let outcome =
             run_index_job_segment_txn(w.session(), job_id.get(), batch_size, &mut budget)?;
         if outcome == SegmentOutcome::NoOp {
             w.rollback();
         } else {
-            w.commit()?;
+            // Recorded before the writer permit is released, so the log keeps commit order.
+            w.commit_then(|| {
+                #[cfg(any(test, feature = "fault-injection"))]
+                self.core
+                    .segment_log
+                    .lock()
+                    .unwrap()
+                    .record(budget.totals());
+            })?;
         }
         Ok(outcome)
+    }
+
+    /// Starts recording the accounted `(mutations, bytes)` of each committed maintenance segment,
+    /// keeping at most `capacity` of them, and discards anything recorded before.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn arm_segment_log_for_test(&self, capacity: usize) {
+        *self.core.segment_log.lock().unwrap() = SegmentLog {
+            capacity: Some(capacity),
+            ..SegmentLog::default()
+        };
+    }
+
+    /// Every segment committed since the last call, oldest first; `None` if the log was never
+    /// armed or lost a record to its capacity.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn take_segment_log_for_test(&self) -> Option<Vec<(u64, u64)>> {
+        let mut log = self.core.segment_log.lock().unwrap();
+        let overflowed = std::mem::take(&mut log.overflowed);
+        let entries = std::mem::take(&mut log.entries);
+        (log.capacity.is_some() && !overflowed).then_some(entries)
     }
 
     /// Every `IndexJobId` currently driving a `Building` or `Dropping` generation, read from a
@@ -4391,6 +4455,13 @@ impl<'db> WriteTxn<'db> {
         self.commit_inner(|| Ok(()))
     }
 
+    /// [`WriteTxn::commit`], then `after`, run while this transaction still holds its write permit.
+    fn commit_then(mut self, after: impl FnOnce()) -> Result<u64, StorageError> {
+        let seq = self.commit_inner(|| Ok(()))?;
+        after();
+        Ok(seq)
+    }
+
     /// Abort the transaction (no changes persist).
     pub fn rollback(mut self) {
         if let Some(session) = self.session.take() {
@@ -5960,7 +6031,8 @@ fn run_create_segment(
     let generation = job.generation.get();
 
     let start = row.watermark.map_or(0, |wm| wm.saturating_add(1));
-    let (nodes, more) = scan_label_from_neutral(tables, job.label.get(), start, batch_size)?;
+    let entries = budget.plan(batch_size, CREATE_SEGMENT_FIXED_MUTATIONS);
+    let (nodes, more) = scan_label_from_neutral(tables, job.label.get(), start, entries)?;
 
     let mut watermark = row.watermark;
     for node in nodes {
@@ -6077,7 +6149,8 @@ fn run_drop_segment(
     let index_id = job.index_id.get();
     let generation = job.generation.get();
 
-    let (keys, more) = scan_generation_prefix_neutral(tables, index_id, generation, batch_size)?;
+    let entries = budget.plan(batch_size, DROP_SEGMENT_FIXED_MUTATIONS);
+    let (keys, more) = scan_generation_prefix_neutral(tables, index_id, generation, entries)?;
     let mut removed = row.watermark.unwrap_or(0);
     for key in &keys {
         let (order_key_bytes, node) = checked_prop_index_parts(key)?;

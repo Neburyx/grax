@@ -26,6 +26,15 @@ pub(super) fn check_write_caps(
     }
 }
 
+/// The most mutations one property-index entry costs: the entry itself plus the entry-count and
+/// distinct-count statistics, the latter only when its value is new (or becomes empty).
+pub(super) const PROP_INDEX_ENTRY_MAX_MUTATIONS: u64 = 3;
+/// The mutations a backfill segment writes besides its entries: the catalog and job rows.
+pub(super) const CREATE_SEGMENT_FIXED_MUTATIONS: u64 = 2;
+/// The most a cleanup segment writes besides its entries: on the last segment the catalog removal,
+/// the two statistic removals and the job row.
+pub(super) const DROP_SEGMENT_FIXED_MUTATIONS: u64 = 4;
+
 /// Running total of one segment's logical writes. A segment has no governed pending-batch
 /// reservation, so the caps are its only bound; a refusal leaves the caller to drop the
 /// uncommitted transaction.
@@ -33,6 +42,9 @@ pub(super) struct SegmentBudget {
     limits: WriteLimits,
     mutations: u64,
     bytes: u64,
+    /// Whether the segment shrinks itself to provably fit the caps (scheduler runs) rather than
+    /// running the requested size and refusing on a crossing (explicit sizes).
+    fit: bool,
 }
 
 impl SegmentBudget {
@@ -41,7 +53,34 @@ impl SegmentBudget {
             limits,
             mutations: 0,
             bytes: 0,
+            fit: false,
         }
+    }
+
+    pub(super) fn sized(limits: WriteLimits) -> Self {
+        Self {
+            fit: true,
+            ..Self::new(limits)
+        }
+    }
+
+    /// The entry count for a segment asked to cover `requested` entries, given the `fixed`
+    /// mutations it writes besides them. Sized to the worst case, so a segment that stays inside it
+    /// cannot cross the mutation cap; it may be smaller than the exact optimum, never larger. At
+    /// least one entry is always allowed, charged exactly: it is refused only if its true cost does
+    /// not fit.
+    pub(super) fn plan(&self, requested: u64, fixed: u64) -> u64 {
+        if !self.fit {
+            return requested;
+        }
+        let fitting =
+            self.limits.max_write_mutations.saturating_sub(fixed) / PROP_INDEX_ENTRY_MAX_MUTATIONS;
+        requested.min(fitting.max(1))
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) fn totals(&self) -> (u64, u64) {
+        (self.mutations, self.bytes)
     }
 
     pub(super) fn charge(&mut self, cost: WriteCost) -> Result<(), StorageError> {

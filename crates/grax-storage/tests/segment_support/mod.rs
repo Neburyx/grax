@@ -1,0 +1,185 @@
+//! Fixtures shared by the segment sizing tests: a store seeded under default limits and reopened
+//! under the limits being tested, and a scheduler driven to a stop.
+
+use grax_core::{LabelId, PropKeyId, Value};
+use grax_storage::{
+    Database, Generation, IndexId, IndexJobId, IndexReadProduct, IndexScheduler, JobStatus,
+    SchedulerConfig, SegmentOutcome, WriteLimits,
+};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub type Rows = [(Vec<u8>, Vec<u8>)];
+pub type StoreRows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
+
+pub const LABEL: LabelId = LabelId(1);
+pub const PROP: PropKeyId = PropKeyId(1);
+pub const DEFAULT_BYTES: u64 = 268_435_456;
+/// The rows two stores that did the same work must agree on.
+pub const WORK_FAMILIES: [&str; 6] = [
+    "prop_index",
+    "index_catalog",
+    "index_jobs",
+    "stat_index_entry_count",
+    "stat_index_distinct_count",
+    "nodes",
+];
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Backfill,
+    Cleanup,
+}
+
+pub struct Fixture {
+    pub owned: OwnedTemporaryDatabase<Arc<Database>>,
+    pub job: IndexJobId,
+    pub index: IndexId,
+    pub generation: Generation,
+}
+
+impl Fixture {
+    pub fn db(&self) -> &Arc<Database> {
+        self.owned.handle()
+    }
+
+    pub fn rows(&self) -> StoreRows {
+        self.db().store_rows_for_test().unwrap()
+    }
+
+    pub fn status(&self) -> Option<JobStatus> {
+        self.db()
+            .snapshot_read()
+            .unwrap()
+            .index_job(self.job.get())
+            .unwrap()
+            .map(|job| job.status)
+    }
+}
+
+pub fn family<'a>(rows: &'a StoreRows, name: &str) -> &'a Rows {
+    &rows
+        .iter()
+        .find(|(family, _)| *family == name)
+        .unwrap_or_else(|| panic!("no family {name}"))
+        .1
+}
+
+pub fn limits(mutations: u64, bytes: u64) -> WriteLimits {
+    WriteLimits {
+        max_write_mutations: mutations,
+        max_write_bytes: bytes,
+        ..WriteLimits::default()
+    }
+}
+
+pub fn ints(n: i64) -> Vec<Option<Value>> {
+    (0..n).map(|i| Some(Value::Int(i))).collect()
+}
+
+/// Seeds under default limits (a node per value; `None` is a node without the property), then
+/// reopens under `limits`. A cleanup fixture has a finished backfill and a pending drop; a backfill
+/// fixture has a pending build.
+pub fn fixture(tag: &str, limits: WriteLimits, values: Vec<Option<Value>>, kind: Kind) -> Fixture {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    let mut ids = None;
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        let db = Database::create(path)?;
+        for value in values {
+            let mut props = BTreeMap::new();
+            props.extend(value.map(|value| (PROP, value)));
+            db.create_node(vec![LABEL], props)?;
+        }
+        let mut job = db.create_index(LABEL, PROP)?;
+        let (index, generation) = db
+            .snapshot_read()?
+            .index_definition(LABEL.get(), PROP.get())?
+            .unwrap();
+        if let Kind::Cleanup = kind {
+            finish(&db, job);
+            job = db.drop_index(LABEL, PROP)?;
+        }
+        ids = Some((job, index, generation));
+        drop(db);
+        Database::open_with_limits(path, limits).map(|db| {
+            db.arm_segment_log_for_test(4096);
+            Arc::new(db)
+        })
+    })
+    .unwrap();
+    let (job, index, generation) = ids.unwrap();
+    Fixture {
+        owned,
+        job,
+        index,
+        generation,
+    }
+}
+
+pub fn finish(db: &Database, job: IndexJobId) {
+    while db.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
+}
+
+pub fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+fn config(batch_size: u64) -> SchedulerConfig {
+    SchedulerConfig {
+        batch_size,
+        poll_interval: Duration::from_millis(10),
+        base_backoff: Duration::from_millis(2),
+        max_backoff: Duration::from_millis(10),
+    }
+}
+
+/// Runs a scheduler of `batch_size` until `done`, stops it, and returns the committed segments'
+/// accounting, oldest first.
+pub fn run_scheduler(
+    fx: &Fixture,
+    batch_size: u64,
+    done: impl Fn(&IndexScheduler) -> bool,
+) -> Vec<(u64, u64)> {
+    fx.db().take_segment_log_for_test().unwrap();
+    let scheduler = IndexScheduler::spawn_with_config(fx.db().clone(), config(batch_size)).unwrap();
+    assert!(
+        wait_until(|| done(&scheduler)),
+        "the scheduler did not settle"
+    );
+    scheduler.begin_shutdown();
+    scheduler.join().unwrap();
+    fx.db().take_segment_log_for_test().unwrap()
+}
+
+/// Runs a scheduler until the job reaches a terminal status.
+pub fn run_to_end(fx: &Fixture, batch_size: u64) -> Vec<(u64, u64)> {
+    run_scheduler(fx, batch_size, |_| {
+        fx.status().is_some_and(|s| s.is_terminal())
+    })
+}
+
+/// Runs a scheduler until one of its ticks has failed.
+pub fn run_until_refused(fx: &Fixture, batch_size: u64) -> Vec<(u64, u64)> {
+    run_scheduler(fx, batch_size, |s| s.consecutive_failures() > 0)
+}
+
+/// Asserts `fx` holds the same work as `reference` in every `WORK_FAMILIES` row.
+pub fn assert_same_work(fx: &Fixture, reference: &StoreRows, what: &str) {
+    let rows = fx.rows();
+    for name in WORK_FAMILIES {
+        assert_eq!(
+            family(&rows, name),
+            family(reference, name),
+            "{what}: {name}"
+        );
+    }
+}

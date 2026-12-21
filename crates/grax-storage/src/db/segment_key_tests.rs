@@ -387,3 +387,29 @@ fn the_probe_records_the_cursors_live_at_a_write() {
     assert_eq!(*probe.live_at_mutation.borrow(), vec![1, 0]);
     assert_eq!((probe.opened.get(), probe.live.get()), (1, 0));
 }
+
+#[test]
+fn entry_costs_stay_inside_the_constants_segment_sizing_relies_on() {
+    use super::segment_budget::PROP_INDEX_ENTRY_MAX_MUTATIONS;
+
+    let f = dropping("entry-costs", &[]);
+    let w = f
+        .owned
+        .handle()
+        .begin_maintenance_write_maybe_controlled(None)
+        .unwrap();
+    let mut tables = w.session().mutation_batch().unwrap();
+    let enc = order_key::encode(&Value::Int(1)).unwrap();
+    let key = (8 + enc.len() + 8) as u64;
+    let cost = |c: WriteCost| (c.mutations, c.bytes);
+
+    let first = batch_apply_prop_index_insert(&mut tables, 900, 1, &enc, 1).unwrap();
+    let repeat = batch_apply_prop_index_insert(&mut tables, 900, 1, &enc, 2).unwrap();
+    assert_eq!(cost(first), (PROP_INDEX_ENTRY_MAX_MUTATIONS, key + 16));
+    assert_eq!(cost(repeat), (2, key + 8));
+
+    let gone = batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, 2).unwrap();
+    let last = batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, 1).unwrap();
+    assert_eq!(cost(gone), (2, key + 8));
+    assert_eq!(cost(last), (PROP_INDEX_ENTRY_MAX_MUTATIONS, key + 16));
+}

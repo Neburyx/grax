@@ -9,14 +9,15 @@
 #![allow(dead_code)]
 
 use crate::commit_matrix::process::Published;
+pub mod evidence;
 use grax_core::{CancellationToken, Deadline, MemoryGovernor, MemoryOwner, PropKeyId, Value};
 use grax_storage::{
     assess, resident_size, AssessOptions, Availability, BackupLimits, BackupProbe, BackupStep,
     CloseCause, CommitEffects, ConformanceReport, ConformanceSample, Database, EffectsSink,
     EngineAbsence, EngineObservation, FaultPlan, FindingKind, LifecycleOperation, MaintenanceEnd,
     MaintenanceLimits, MaintenanceOutcome, MaintenancePoint, MemoryConfig, PressureKind,
-    ResidentSize, Row, RowOutcome, StepHook, StorageError, TraversalScanProduct, Verdict,
-    WriteLimits,
+    PressureState, ResidentSize, Row, RowOutcome, StepHook, StorageError, TraversalScanProduct,
+    Verdict, WriteLimits,
 };
 use grax_testkit::{RunningTemporaryProcess, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::collections::BTreeMap;
@@ -51,6 +52,22 @@ pub struct Config {
     /// The budget a store is reopened under for the changed-budget leg: ceiling, store cache and
     /// write bound.
     pub changed: (usize, usize, u64),
+    /// Where the resident reading comes from.
+    pub resident_source: ResidentSource,
+    /// A resident reading fixed before any store is opened, used as every baseline when set.
+    pub baseline: Option<u64>,
+    /// Whether the governed signal is asserted absent (true at the gate configuration; at the
+    /// evidence configurations a signalled pressure is a finding).
+    pub quiet_governed: bool,
+}
+
+/// Where the resident size is read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentSource {
+    /// The library's source, or the injected figure where the platform has none.
+    Injected,
+    /// The library's source, or `ps` where the platform has none.
+    Ps,
 }
 
 impl Config {
@@ -64,6 +81,9 @@ impl Config {
             sample_every: Duration::from_millis(25),
             injected_resident: (48 * MIB) as u64,
             changed: (128 * MIB, 32 * MIB, (8 * MIB) as u64),
+            resident_source: ResidentSource::Injected,
+            baseline: None,
+            quiet_governed: true,
         }
     }
 
@@ -114,12 +134,15 @@ impl Config {
         self.store_cache / 4
     }
 
-    /// The process's own resident size: read on Linux, the injected figure elsewhere. A failed
-    /// Linux read is returned as it is.
+    /// The process's own resident size: read on Linux, elsewhere the injected figure or `ps`. A
+    /// failed read is returned as it is.
     pub fn resident(&self) -> ResidentSize {
-        match resident_size() {
-            Ok(Availability::NotExposed(_)) => Ok(Availability::Available(self.injected_resident)),
-            other => other,
+        match (resident_size(), self.resident_source) {
+            (Ok(Availability::NotExposed(_)), ResidentSource::Injected) => {
+                Ok(Availability::Available(self.injected_resident))
+            }
+            (Ok(Availability::NotExposed(_)), ResidentSource::Ps) => evidence::ps_resident(),
+            (other, _) => other,
         }
     }
 }
@@ -139,14 +162,17 @@ impl Recorder {
         Recorder {
             config,
             samples: Arc::default(),
-            baseline: Arc::new(config.resident()),
+            baseline: Arc::new(match config.baseline {
+                Some(bytes) => Ok(Availability::Available(bytes)),
+                None => config.resident(),
+            }),
             failed: Arc::default(),
         }
     }
 
     pub fn sample(&self, db: &Database, label: &str) {
         let sample = db.conformance_sample(label, self.config.resident());
-        self.samples.lock().unwrap().push(sample);
+        self.push(sample);
     }
 
     /// Takes a sample and says whether the engine part is a live accounting. A failed one is
@@ -157,7 +183,7 @@ impl Recorder {
         if !live {
             self.failed.lock().unwrap().push(label.to_owned());
         }
-        self.samples.lock().unwrap().push(sample);
+        self.push(sample);
         live
     }
 
@@ -167,7 +193,28 @@ impl Recorder {
     }
 
     pub fn record(&self, sample: ConformanceSample) {
-        self.samples.lock().unwrap().push(sample);
+        self.push(sample);
+    }
+
+    fn push(&self, sample: ConformanceSample) {
+        // Numbered and printed under the lock that orders the assessed series.
+        let mut samples = self.samples.lock().unwrap();
+        evidence::raw_sample(samples.len(), &sample);
+        samples.push(sample);
+    }
+
+    /// How many live samples were in the pressure state, and how many carried each signal.
+    pub fn pressure_outcomes(&self) -> (usize, BTreeMap<String, usize>) {
+        let (mut pressured, mut signals) = (0, BTreeMap::new());
+        for sample in self.samples.lock().unwrap().iter() {
+            if let EngineObservation::Live { pressure, .. } = sample.engine() {
+                pressured += usize::from(pressure.state == PressureState::Pressure);
+                for signal in &pressure.signals {
+                    *signals.entry(format!("{:?}", signal.kind)).or_default() += 1;
+                }
+            }
+        }
+        (pressured, signals)
     }
 
     /// Assesses everything recorded; a resident reading is required.
@@ -202,7 +249,7 @@ impl Recorder {
 /// A thread that samples a database at a fixed cadence until it is finished.
 pub struct Sampler {
     stop: Arc<AtomicBool>,
-    handle: std::thread::JoinHandle<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Sampler {
@@ -222,13 +269,31 @@ impl Sampler {
             }
         });
         started.recv().expect("the sampler's first sample");
-        Sampler { stop, handle }
+        Sampler {
+            stop,
+            handle: Some(handle),
+        }
     }
 
-    /// Stops and joins the thread, which drops its database handle.
-    pub fn finish(self) {
+    /// Stops and joins the thread, which drops its database handle; a panic in the thread is
+    /// propagated.
+    pub fn finish(mut self) {
         self.stop.store(true, Ordering::Release);
-        self.handle.join().expect("the sampler thread");
+        self.handle
+            .take()
+            .unwrap()
+            .join()
+            .expect("the sampler thread");
+    }
+}
+
+/// Also stops and joins on unwind, so no handle outlives a failed workload.
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -693,6 +758,7 @@ fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
 fn finish(name: &str, recorder: &Recorder) -> ConformanceReport {
     // Assessed and printed first, so a failed required sample is reported as what it is.
     let report = recorder.report();
+    evidence::capture(name, recorder, &report);
     assert_conforms(name, &report);
     assert_sampler_ran(&report);
     assert!(
@@ -700,11 +766,13 @@ fn finish(name: &str, recorder: &Recorder) -> ConformanceReport {
         "{name}: required samples failed: {:?}",
         recorder.failed()
     );
-    assert_eq!(
-        recorder.raised(PressureKind::GovernedUsage),
-        0,
-        "{name}: the governed signal is not expected at this configuration"
-    );
+    if recorder.config.quiet_governed {
+        assert_eq!(
+            recorder.raised(PressureKind::GovernedUsage),
+            0,
+            "{name}: the governed signal is not expected at this configuration"
+        );
+    }
     print_memory_figures(&report);
     report
 }
@@ -906,7 +974,7 @@ struct Window {
 struct Lifecycle {
     window: Arc<Mutex<Window>>,
     stop: Arc<AtomicBool>,
-    handle: std::thread::JoinHandle<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Lifecycle {
@@ -948,7 +1016,7 @@ impl Lifecycle {
         Lifecycle {
             window,
             stop,
-            handle,
+            handle: Some(handle),
         }
     }
 
@@ -990,9 +1058,23 @@ impl Lifecycle {
         });
     }
 
-    fn finish(self) {
+    fn finish(mut self) {
         self.stop.store(true, Ordering::Release);
-        self.handle.join().expect("the lifecycle sampler");
+        self.handle
+            .take()
+            .unwrap()
+            .join()
+            .expect("the lifecycle sampler");
+    }
+}
+
+/// Also stops and joins on unwind.
+impl Drop for Lifecycle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 

@@ -105,6 +105,10 @@ Three configurable numbers (`MemoryConfig`, set at open alongside `WriteLimits`)
   largest `usize`. Applied to the engine as the write-buffer manager's limit. The manager does not
   stall writers, and memtables the engine keeps for conflict checking stay charged, so write-buffer
   use can exceed the limit; `Database::engine_memory` reports the excess as `overshoot`.
+  The same observation reports the cache capacity each family sees (a family that differs from the
+  configured budget is a typed failure), the three memtable sizes and the table-reader memory, each
+  summed over the families. Block-only cache usage, compaction memory and iterator memory are not
+  exposed by the engine's safe binding and are reported as such, never estimated.
 
 **Startup validation, reject before serving** (`MemoryConfigInvalid`): `store_cache + fixed_floors +
 write_lane ≤ total_ceiling` and the `write_buffer_percent` bounds above, where the **write lane** is `max_write_bytes` (a write transaction

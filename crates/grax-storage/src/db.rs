@@ -2107,9 +2107,26 @@ impl Database {
     }
 
     /// What the engine reports about its own memory: the shared block cache and the write-buffer
-    /// manager. The two overlap, since the manager's reservations are charged to the cache.
+    /// manager (which overlap, since the manager's reservations are charged to the cache), the cache
+    /// capacity each family sees, the three memtable sizes and the table-reader memory. Each figure
+    /// that can fail does so on its own, and what the engine does not expose is reported as such.
     pub fn engine_memory(&self) -> Result<crate::EngineMemory, StorageError> {
         self.core.owner.engine_memory()
+    }
+
+    /// **Test seam** (memory-budget proofs): [`Database::engine_memory`] with one engine reading
+    /// replaced: the property `property` of the family `family` answers `answer`.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn engine_memory_overriding_for_test(
+        &self,
+        family: &str,
+        property: &str,
+        answer: Result<u64, String>,
+    ) -> Result<crate::EngineMemory, StorageError> {
+        self.core
+            .owner
+            .engine_memory_overriding_for_test(family, property, answer)
     }
 
     /// The first memory-accounting observation: the governor's ceiling and use beside

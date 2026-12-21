@@ -14,6 +14,7 @@ mod definitions;
 #[cfg(test)]
 mod discarded_writes;
 mod fault;
+mod figures;
 #[cfg(test)]
 mod fixtures;
 mod lease;

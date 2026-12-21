@@ -820,6 +820,7 @@ fn adapter_sources() -> Vec<(&'static str, String)> {
         "copy_inventory.rs",
         "copy_files.rs",
         "fault.rs",
+        "figures.rs",
         "observe.rs",
         "status.rs",
         "checkpoint.rs",
@@ -1193,6 +1194,69 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         && packed_body("definitions.rs", "fn new(").contains("options.write_buffer_limit,")
         && packed_body("definitions.rs", "fn new(").contains("family_buffer:options.family_buffer,store_budget:options.cache_size,"),
     "the cache and manager are not sized from the options the owner was given" }
+    for (file, header, needle) in [
+        (
+            "figures.rs",
+            "fn engine_memory_from(",
+            "memtable_active:sum_figure(source,CUR_SIZE_ACTIVE_MEM_TABLE)",
+        ),
+        (
+            "figures.rs",
+            "fn engine_memory_from(",
+            "memtable_unflushed:sum_figure(source,CUR_SIZE_ALL_MEM_TABLES)",
+        ),
+        (
+            "figures.rs",
+            "fn engine_memory_from(",
+            "memtable_retained:sum_figure(source,SIZE_ALL_MEM_TABLES)",
+        ),
+        (
+            "figures.rs",
+            "fn engine_memory_from(",
+            "table_readers:sum_figure(source,ESTIMATE_TABLE_READERS_MEM)",
+        ),
+        (
+            "figures.rs",
+            "fn cache_capacity(",
+            "capacity_figure(source,self.resources.store_budget)",
+        ),
+        (
+            "figures.rs",
+            "fn capacity_figure(",
+            "forfamilyinfamily_names(){",
+        ),
+        (
+            "figures.rs",
+            "fn capacity_figure(",
+            "source(family,BLOCK_CACHE_CAPACITY)",
+        ),
+        ("figures.rs", "fn capacity_figure(", "!=Some(configured)"),
+        (
+            "figures.rs",
+            "fn sum_figure(",
+            "family_names().try_fold(0u64,",
+        ),
+        ("figures.rs", "fn sum_figure(", "total.checked_add(value)"),
+        (
+            "figures.rs",
+            "fn engine_property(",
+            "self.inner.cf_handle(family)",
+        ),
+        (
+            "figures.rs",
+            "fn engine_property(",
+            "property_int_value_cf(&handle,property.as_c_str())",
+        ),
+        (
+            "owner.rs",
+            "fn engine_memory(",
+            "self.engine_memory_from(&|family,property|self.engine_property(family,property))",
+        ),
+    ] {
+        check! { findings,
+        packed_body(file, header).contains(needle),
+        "an engine figure is not read from its named property through the engine, or the capacity is not compared with the configured budget: `{header}` lacks `{needle}`" }
+    }
     check! { findings,
     packed_body("fault.rs", "fn create_with_fault_plan_for_test(").contains("StoreResources::new(&options)")
         && packed_body("fault.rs", "fn create_with_fault_plan_for_test(").contains("create_native(path,wal_flush_trigger_bytes,&resources)")
@@ -1311,6 +1375,13 @@ fn commit_path_guard_rejects_each_mutation() {
         ("definitions.rs", "set_error_if_exists(true);\n    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))", "set_error_if_exists(true);\n    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(&default_resources()))", "other resources than the ones it was given"),
         ("definitions.rs", "create_native(path, wal_flush_trigger_bytes, resources)\n    })", "create_native(path, wal_flush_trigger_bytes, &default_resources())\n    })", "does not hand its resources"),
         ("fault.rs", "create_native(path, wal_flush_trigger_bytes, &resources)", "create_native(path, wal_flush_trigger_bytes, &definitions::default_resources())", "fault-injected create does not build"),
+        ("figures.rs", "memtable_unflushed: sum_figure(source, CUR_SIZE_ALL_MEM_TABLES)", "memtable_unflushed: sum_figure(source, CUR_SIZE_ACTIVE_MEM_TABLE)", "not read from its named property"),
+        ("figures.rs", ".inner\n            .cf_handle(family)", ".inner\n            .cf_handle(\"default\")", "not read from its named property"),
+        ("figures.rs", "total.checked_add(value)", "Some(total.wrapping_add(value))", "not read from its named property"),
+        ("figures.rs", "for family in family_names() {\n        let reported", "for family in family_names().take(1) {\n        let reported", "not read from its named property"),
+        ("figures.rs", "!= Some(configured)", "!= None", "not read from its named property"),
+        ("owner.rs", "self.engine_memory_from(&|family, property| self.engine_property(family, property))", "self.engine_memory_from(&|_, _| Ok(Some(0)))", "not read from its named property"),
+        ("definitions.rs", "NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(&default_resources()))\n        .map_err", "other resources than the ones it was given"),
         ("definitions.rs", "Cache::new_lru_cache(options.cache_size)", "Cache::new_lru_cache(1 << 20)", "not sized from the options"),
         ("definitions.rs", "ColumnFamilyDescriptor::new(name, resources.family_options())", "ColumnFamilyDescriptor::new(name, Options::default())", "an opener does not build"),
         ("owner.rs", "create_reserved(path, options.wal_flush_trigger_bytes, &resources)", "create_reserved(path, options.wal_flush_trigger_bytes, &definitions::default_resources())", "an opener does not build"),

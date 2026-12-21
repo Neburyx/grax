@@ -143,22 +143,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
     }
 
     fn engine_memory(&self) -> Result<crate::EngineMemory, StorageError> {
-        let resources = &self.resources;
-        let limit = resources.write_buffers.get_buffer_size();
-        let usage = resources.write_buffers.get_usage();
-        Ok(crate::EngineMemory {
-            shared_cache: crate::SharedCacheFigures {
-                configured_capacity: resources.store_budget,
-                usage: resources.cache.get_usage(),
-                pinned_usage: resources.cache.get_pinned_usage(),
-            },
-            write_buffers: crate::WriteBufferFigures {
-                configured_limit: limit,
-                usage,
-                overshoot: usage.saturating_sub(limit),
-                configured_family_buffer: resources.family_buffer,
-            },
-        })
+        self.engine_memory_from(&|family, property| self.engine_property(family, property))
     }
 
     fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures {

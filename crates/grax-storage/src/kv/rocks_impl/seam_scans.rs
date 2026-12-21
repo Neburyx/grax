@@ -590,7 +590,7 @@ fn check_an_ordinary_open_observes_nothing(sources: &Sources) {
     );
     let shared = region(&sources.database, "fn open_inner(", "fn assemble(");
     let forwarded = compact(&production(shared)).contains(
-        "SelectedDatabaseOwner::open_observed(admission.target(),store_options(&memory,&recovery),observe,)",
+        "SelectedDatabaseOwner::open_observed(admission.target(),store_options(&memory,&recovery)?,observe,)",
     );
     assert!(forwarded, "{name}: the shared open drops the observation");
     let owner = compact(&production(&sources.close_forward));
@@ -1175,15 +1175,52 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     "native_txn is not the one constructor, synced, passing its write options to the engine" }
     check! { findings,
     count("set_wal_recovery_mode(") == 1 && count("set_atomic_flush(") == 1 && count("set_max_total_wal_size(") == 1
-        && packed_body("definitions.rs", "fn recovery_options(") == "{letmutoptions=Options::default();options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options.set_atomic_flush(true);options.set_max_total_wal_size(wal_flush_trigger_bytes);options}",
+        && packed_body("definitions.rs", "fn recovery_options(") == "{letmutoptions=Options::default();options.set_write_buffer_manager(&resources.write_buffers);record_statistics(&mutoptions,resources);options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options.set_atomic_flush(true);options.set_max_total_wal_size(wal_flush_trigger_bytes);options}",
     "recovery_options is not exactly the strict recovery mode, atomic flush and the given log trigger returned" }
     for opener in ["fn create_native(", "fn open_native("] {
         let opened = packed_body("definitions.rs", opener);
         check! { findings,
-        opened.contains("letmutoptions=recovery_options(wal_flush_trigger_bytes);") && opened.matches("options=").count() == 1
+        opened.contains("letmutoptions=recovery_options(wal_flush_trigger_bytes,resources);") && opened.matches("options=").count() == 1
             && opened.contains("open_cf_descriptors(&options,") && !opened.contains("Options::default"),
         "`{opener}` does not open with recovery_options unchanged" }
     }
+    check! { findings,
+    count("Cache::new_lru_cache(") == 1 && count("new_write_buffer_manager_with_cache(") == 1
+        && count("new_write_buffer_manager(") == 0 && count("set_write_buffer_manager(") == 1 && count("set_block_cache(") == 1,
+    "the store's cache and write-buffer manager are not built once and shared" }
+    check! { findings,
+    packed_body("definitions.rs", "fn new(").contains("letcache=Cache::new_lru_cache(options.cache_size);")
+        && packed_body("definitions.rs", "fn new(").contains("options.write_buffer_limit,")
+        && packed_body("definitions.rs", "fn new(").contains("family_buffer:options.family_buffer,store_budget:options.cache_size,"),
+    "the cache and manager are not sized from the options the owner was given" }
+    check! { findings,
+    packed_body("fault.rs", "fn create_with_fault_plan_for_test(").contains("StoreResources::new(&options)")
+        && packed_body("fault.rs", "fn create_with_fault_plan_for_test(").contains("create_native(path,wal_flush_trigger_bytes,&resources)")
+        && packed_body("fault.rs", "fn create_with_fault_plan_for_test(").contains("Self::from_native(native,resources)"),
+    "the fault-injected create does not build the resources once, create with them and keep them" }
+    for opener in ["fn create_native(", "fn open_native("] {
+        check! { findings,
+        packed_body("definitions.rs", opener).contains("open_cf_descriptors(&options,path,column_family_descriptors(resources))"),
+        "`{opener}` builds its families from other resources than the ones it was given" }
+    }
+    check! { findings,
+    packed_body("definitions.rs", "fn create_reserved(").contains("create_native(path,wal_flush_trigger_bytes,resources)"),
+    "`fn create_reserved(` does not hand its resources to the native create" }
+    check! { findings,
+    packed_body("definitions.rs", "fn column_family_descriptors(").contains("ColumnFamilyDescriptor::new(name,resources.family_options())")
+        && packed_body("owner.rs", "fn create(").contains("StoreResources::new(&options)")
+        && packed_body("owner.rs", "fn create(").contains("create_reserved(path,options.wal_flush_trigger_bytes,&resources)")
+        && packed_body("owner.rs", "fn create(").contains("Self::from_native(inner,resources)")
+        && packed_body("owner.rs", "fn open_with_walk(").contains("StoreResources::new(&options)")
+        && packed_body("owner.rs", "fn open_with_walk(").contains("open_native(path,options.wal_flush_trigger_bytes,&resources)")
+        && packed_body("owner.rs", "fn open_with_walk(").contains("Self::from_native(inner,resources)"),
+    "an opener does not build the resources once, open with them and keep them" }
+    check! { findings,
+    packed_body("definitions.rs", "fn new(").contains("new_write_buffer_manager_with_cache(options.write_buffer_limit,false,cache.clone(),)"),
+    "the write-buffer manager is not built without stalling, charged to the shared cache" }
+    check! { findings,
+    packed_body("definitions.rs", "fn family_options(") == "{letmuttable=BlockBasedOptions::default();table.set_block_cache(&self.cache);table.set_cache_index_and_filter_blocks(true);table.set_cache_index_and_filter_blocks_with_high_priority(true);table.set_pin_l0_filter_and_index_blocks_in_cache(true);letmutoptions=Options::default();options.set_block_based_table_factory(&table);options.set_write_buffer_size(self.family_buffer);options.set_max_write_buffer_number(2);options.set_max_write_buffer_size_to_maintain(i64::try_from(self.family_buffer).unwrap_or(i64::MAX),);options}",
+    "a family's options are not the shared cache, pinned level-0 blocks and the sized, explicitly retained write buffers" }
     let write = text("write.rs");
     let session = write
         .find("impl WriteSession for RocksWriteSession")
@@ -1249,8 +1286,8 @@ fn commit_path_guard_rejects_each_mutation() {
         ("mod.rs", "self.inner\n            .transaction_opt(&write_options,", "NativeDb::transaction_opt(&self.inner, &write_options,", "native `transaction_opt`"),
         ("definitions.rs", "DBRecoveryMode::AbsoluteConsistency", "DBRecoveryMode::PointInTime", "strict recovery mode"),
         ("definitions.rs", "    options\n}", "    options.set_manual_wal_flush(true);\n    options\n}", "set_manual_wal_flush"),
-        ("definitions.rs", "let mut options = recovery_options(wal_flush_trigger_bytes);\n    options.create_if_missing(false);", "let mut options = Options::default();\n    options.create_if_missing(false);", "fn open_native("),
-        ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors())\n        .map_err", "open_cf_descriptors(&Options::default(), path, column_family_descriptors())\n        .map_err", "fn open_native("),
+        ("definitions.rs", "let mut options = recovery_options(wal_flush_trigger_bytes, resources);\n    options.create_if_missing(false);", "let mut options = Options::default();\n    options.create_if_missing(false);", "fn open_native("),
+        ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "open_cf_descriptors(&Options::default(), path, column_family_descriptors(resources))\n        .map_err", "fn open_native("),
         ("write.rs", ".delete_cf(&handle", ".delete_range_cf(&handle", "delete_range"),
         ("maintenance.rs", "self.inner\n            .property_int_value_cf(&handle, engine.as_c_str())", "self.inner\n            .delete_cf(&handle, engine.as_c_str())", "maintenance.rs: native `delete_cf`"),
         ("write.rs", ".delete_cf(&handle", ".merge_cf(&handle", "merge"),
@@ -1262,10 +1299,22 @@ fn commit_path_guard_rejects_each_mutation() {
         ("write.rs", "self.txn\n            .delete_cf(&handle, key.as_bytes())", "NativeDb::put(&self.owner.inner, key)", "native `put`"),
         ("write.rs", "self.txn\n            .delete_cf(&handle, key.as_bytes())", "self.owner.inner.put_cf::<_, _>(&handle, key)", "native `put_cf`"),
         ("write.rs", "self.txn\n            .delete_cf(&handle, key.as_bytes())", "Transaction::put_cf(&self.txn, &handle, key)", "native `put_cf`"),
-        ("definitions.rs", "set_error_if_exists(true);\n    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())", "set_error_if_exists(true);\n    NativeDb::open(&options, path)", "native `open`"),
-        ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors())\n        .map_err", "open_default(path)\n        .map_err", "native `open_default`"),
+        ("definitions.rs", "set_error_if_exists(true);\n    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))", "set_error_if_exists(true);\n    NativeDb::open(&options, path)", "native `open`"),
+        ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "open_default(path)\n        .map_err", "native `open_default`"),
         ("definitions.rs", "    options\n}", "    return Options::default();\n}", "recovery_options is not exactly"),
         ("definitions.rs", "options.set_atomic_flush(true);", "", "recovery_options is not exactly"),
+        ("definitions.rs", "table.set_pin_l0_filter_and_index_blocks_in_cache(true);", "", "a family's options are not"),
+        ("definitions.rs", "options.set_max_write_buffer_number(2);", "options.set_max_write_buffer_number(8);", "a family's options are not"),
+        ("definitions.rs", "table.set_block_cache(&self.cache);", "", "not built once and shared"),
+        ("definitions.rs", "options.set_write_buffer_manager(&resources.write_buffers);", "", "recovery_options is not exactly"),
+        ("definitions.rs", "options.write_buffer_limit,\n            false,", "options.write_buffer_limit,\n            true,", "without stalling"),
+        ("definitions.rs", "set_error_if_exists(true);\n    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))", "set_error_if_exists(true);\n    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(&default_resources()))", "other resources than the ones it was given"),
+        ("definitions.rs", "create_native(path, wal_flush_trigger_bytes, resources)\n    })", "create_native(path, wal_flush_trigger_bytes, &default_resources())\n    })", "does not hand its resources"),
+        ("fault.rs", "create_native(path, wal_flush_trigger_bytes, &resources)", "create_native(path, wal_flush_trigger_bytes, &definitions::default_resources())", "fault-injected create does not build"),
+        ("definitions.rs", "Cache::new_lru_cache(options.cache_size)", "Cache::new_lru_cache(1 << 20)", "not sized from the options"),
+        ("definitions.rs", "ColumnFamilyDescriptor::new(name, resources.family_options())", "ColumnFamilyDescriptor::new(name, Options::default())", "an opener does not build"),
+        ("owner.rs", "create_reserved(path, options.wal_flush_trigger_bytes, &resources)", "create_reserved(path, options.wal_flush_trigger_bytes, &definitions::default_resources())", "an opener does not build"),
+        ("owner.rs", "Ok(Self::from_native(inner, resources))\n    }\n}\n\n#[cfg(test)]", "Ok(Self::from_native(inner, definitions::default_resources()))\n    }\n}\n\n#[cfg(test)]", "an opener does not build"),
         ("definitions.rs", "options.set_max_total_wal_size(wal_flush_trigger_bytes);", "options.set_max_total_wal_size(0);", "recovery_options is not exactly"),
         ("mod.rs", "set_sync(true);", "set_sync(true);\n        write_options = WriteOptions::new();", "synced"),
         ("definitions.rs", "options.set_error_if_exists(true);", "options.set_error_if_exists(true);\n    options = Options::default();", "fn create_native("),

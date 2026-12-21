@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rocksdb::{ColumnFamilyDescriptor, Options};
+use rocksdb::ColumnFamilyDescriptor;
 
 use super::definitions::{
-    family_names, recovery_options, NativeDb, DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+    default_resources, family_names, recovery_options, NativeDb, DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -67,14 +67,15 @@ pub(super) fn tree_contents(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 
 /// Create a store at `path` holding the expected families minus `skip` plus `extra`, then close it.
 pub(super) fn fabricate_store(path: &Path, skip: Option<&str>, extra: Option<&str>) {
-    let mut options = recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES);
+    let resources = default_resources();
+    let mut options = recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &resources);
     options.create_if_missing(true);
     options.create_missing_column_families(true);
     let descriptors: Vec<_> = family_names()
         .filter(|name| Some(*name) != skip)
         .map(str::to_owned)
         .chain(extra.map(str::to_owned))
-        .map(|name| ColumnFamilyDescriptor::new(name, Options::default()))
+        .map(|name| ColumnFamilyDescriptor::new(name, resources.family_options()))
         .collect();
     drop(NativeDb::open_cf_descriptors(&options, path, descriptors).unwrap());
 }

@@ -34,7 +34,7 @@ use super::{
     bound_family,
     definitions::{
         create_reserved, default_family_finding, default_family_is_empty, family_inventory,
-        listed_families, open_native,
+        listed_families, open_native, StoreResources,
     },
     status::{engine_status, Site},
     RocksDatabaseLifecycle, RocksDatabaseOwner, RocksSnapshot, RocksWriteSession,
@@ -58,8 +58,8 @@ const STORED_BYTES_FAMILIES: [CfId; 11] = [
 
 impl DatabaseOwner for RocksDatabaseOwner {
     /// Creates a store at a target that does not exist. The engine also refuses an existing store.
-    /// The cache size is accepted and not applied. The path must keep naming the same directory
-    /// for the duration of the call: the leaf is reserved atomically, but the native create and the
+    /// The options size the engine's shared cache and write-buffer manager. The path must keep
+    /// naming the same directory for the duration of the call: the leaf is reserved atomically, but the native create and the
     /// cleanup of a failed one act on the path by name.
     fn create(
         target: &DatabaseTarget,
@@ -67,8 +67,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
     ) -> Result<Self, StorageError> {
         RocksDatabaseLifecycle::validate_create(target)?;
         let path = target.path();
-        let inner = create_reserved(path, options.into().wal_flush_trigger_bytes)?;
-        Ok(Self::from_native(inner))
+        let options = options.into();
+        let resources = StoreResources::new(&options);
+        let inner = create_reserved(path, options.wal_flush_trigger_bytes, &resources)?;
+        Ok(Self::from_native(inner, resources))
     }
 
     /// Opens an existing complete store and nothing else: it does not create a store or a column
@@ -137,6 +139,25 @@ impl DatabaseOwner for RocksDatabaseOwner {
             Some(stop) => {
                 RunEnd::Stopped(stopped_at(stop, baseline.as_deref(), self.table_files()))
             }
+        })
+    }
+
+    fn engine_memory(&self) -> Result<crate::EngineMemory, StorageError> {
+        let resources = &self.resources;
+        let limit = resources.write_buffers.get_buffer_size();
+        let usage = resources.write_buffers.get_usage();
+        Ok(crate::EngineMemory {
+            shared_cache: crate::SharedCacheFigures {
+                configured_capacity: resources.store_budget,
+                usage: resources.cache.get_usage(),
+                pinned_usage: resources.cache.get_pinned_usage(),
+            },
+            write_buffers: crate::WriteBufferFigures {
+                configured_limit: limit,
+                usage,
+                overshoot: usage.saturating_sub(limit),
+                configured_family_buffer: resources.family_buffer,
+            },
         })
     }
 
@@ -441,7 +462,8 @@ impl RocksDatabaseOwner {
             }
         };
         family_inventory(&listed).map_err(layout_rejection)?;
-        let wal_flush_trigger_bytes = options.into().wal_flush_trigger_bytes;
+        let options = options.into();
+        let resources = StoreResources::new(&options);
         if let Some(seen) = observe.as_deref_mut() {
             seen.log_bytes = walk(target).map_or(
                 MeasurementAvailability::Unavailable,
@@ -449,7 +471,7 @@ impl RocksDatabaseOwner {
             );
         }
         let began = observe.is_some().then(Instant::now);
-        let native = open_native(path, wal_flush_trigger_bytes);
+        let native = open_native(path, options.wal_flush_trigger_bytes, &resources);
         if let (Some(seen), Some(began)) = (observe, began) {
             seen.native_open = Some(began.elapsed());
             seen.engine_opened = native.is_ok();
@@ -458,7 +480,7 @@ impl RocksDatabaseOwner {
         let empty = default_family_is_empty(&inner)
             .map_err(|error| engine_status(&error, Site::ReservedFamilies))?;
         default_family_finding(empty).map_err(layout_rejection)?;
-        Ok(Self::from_native(inner))
+        Ok(Self::from_native(inner, resources))
     }
 }
 
@@ -485,8 +507,8 @@ mod tests {
 
     use super::super::{
         definitions::{
-            column_family_name, family_names, is_complete_family_set, listed_families, open_native,
-            DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+            column_family_name, default_resources, family_names, is_complete_family_set,
+            listed_families, open_native, DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
         },
         fixtures::{
             assert_layout_rejection, expect_err, fresh_owner, raw_default_put, raw_default_rows,
@@ -923,7 +945,8 @@ mod tests {
         assert_eq!(listed, expected);
         assert!(is_complete_family_set(&listed));
 
-        let native = open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+        let native =
+            open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
         let meta = raw_rows(&native, CfId::Meta);
         assert_eq!(meta.len(), 14);
         assert!(meta.contains(&(
@@ -1102,7 +1125,8 @@ mod tests {
         listed_after.sort();
         assert_eq!(listed_after, listed_before);
 
-        let native = open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+        let native =
+            open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
         assert!(raw_rows(&native, CfId::Meta).is_empty());
     }
 
@@ -1119,7 +1143,8 @@ mod tests {
     fn rocks_fingerprint(path: &std::path::Path) -> RocksFingerprint {
         let mut families = listed_families(path).unwrap();
         families.sort();
-        let native = open_native(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+        let native =
+            open_native(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
         let rows = CfId::ALL
             .into_iter()
             .map(|family| raw_rows(&native, family))
@@ -1150,7 +1175,8 @@ mod tests {
             let id = created.database_id();
             drop(created);
 
-            let native = open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+            let native =
+                open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
             match stored {
                 Some(value) => raw_put(
                     &native,
@@ -1191,7 +1217,8 @@ mod tests {
                 }
             });
 
-            let native = open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+            let native =
+                open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
             raw_put(
                 &native,
                 CfId::Meta,
@@ -1268,7 +1295,8 @@ mod tests {
         let id = created.database_id();
         drop(created);
 
-        let native = open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+        let native =
+            open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
         raw_default_put(&native, b"reserved-key", b"reserved-value");
         drop(native);
         let before = rocks_fingerprint(&path);
@@ -1283,7 +1311,8 @@ mod tests {
             assert_layout_rejection(error, LayoutFinding::ReservedNotEmpty { family: "default" });
         });
 
-        let native = open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+        let native =
+            open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
         native.delete(b"reserved-key").unwrap();
         drop(native);
         assert_reopens_with_id(&path, id);
@@ -1364,7 +1393,8 @@ mod tests {
         let dir = ScratchDir::new();
         let path = dir.store();
         fabricate_store(&path, None, None);
-        let native = open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+        let native =
+            open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
         raw_default_put(&native, b"reserved-key", b"reserved-value");
         drop(native);
         assert_rejected_open_is_inert(&path, rocks_fingerprint, |error| {
@@ -1390,13 +1420,15 @@ mod tests {
         let listed = listed_families(&path).unwrap();
         assert_eq!(listed.len(), 25);
         assert!(is_complete_family_set(&listed));
-        let native = open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+        let native =
+            open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
         assert!(raw_default_rows(&native).is_empty());
     }
 
     /// Writes one `meta` row of the closed store at `path`, or removes it.
     fn set_meta(path: &std::path::Path, key: &str, value: Option<&[u8]>) {
-        let native = open_native(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+        let native =
+            open_native(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
         match value {
             Some(value) => raw_put(&native, CfId::Meta, key.as_bytes(), value),
             None => raw_delete(&native, CfId::Meta, key.as_bytes()),
@@ -1458,7 +1490,12 @@ mod tests {
     fn a_fresh_store_holds_exactly_the_fourteen_metadata_keys() {
         let dir = ScratchDir::new();
         drop(Database::create(dir.store()).unwrap());
-        let native = open_native(&dir.store(), DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+        let native = open_native(
+            &dir.store(),
+            DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+            &default_resources(),
+        )
+        .unwrap();
         let meta: std::collections::BTreeMap<String, Vec<u8>> = raw_rows(&native, CfId::Meta)
             .into_iter()
             .map(|(key, value)| (String::from_utf8(key).unwrap(), value))
@@ -1740,7 +1777,8 @@ mod tests {
             "index_by_definition"
         );
         assert_eq!(column_family_name(CfId::IndexJobs), "index_jobs");
-        let stored = open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+        let stored =
+            open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
         assert_eq!(definitions, raw_rows(&stored, CfId::IndexByDefinition));
         assert_eq!(jobs, raw_rows(&stored, CfId::IndexJobs));
     }

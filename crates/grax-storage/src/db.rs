@@ -292,9 +292,10 @@ const DICT_CACHE_BUDGET_BYTES: usize = 1 << 20; // 1 MiB
 /// Memory configuration (ADR-070), set at open alongside [`WriteLimits`]: the ceiling, the store
 /// budget and the share of that budget write buffers may use.
 ///
-/// `store_cache` is reserved against `total_ceiling` as a fixed line item, but the RocksDB adapter
-/// does not apply it yet: the engine runs with its default block cache and write buffers, which the
-/// governor does not account for. Until then `store_cache` changes the budget and not the engine.
+/// `store_cache` is reserved against `total_ceiling` as a fixed line item and applied to the engine
+/// at create and open as the capacity of one shared block cache, with the write-buffer share charged
+/// to it. The governor does not yet account for the engine's own figures
+/// ([`Database::engine_memory`] reports them), and the write-buffer manager does not stall writers.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryConfig {
     /// The per-`Database` memory budget (HF-5) — the primary knob. The [`grax_core::MemoryGovernor`]
@@ -302,14 +303,15 @@ pub struct MemoryConfig {
     /// yet, so the resident-memory ceiling itself is not established.
     pub total_ceiling: usize,
     /// The combined store budget, a fixed line item in the ceiling: the block cache and the write
-    /// buffers share it (see the struct-level note above: the engine does not receive it yet).
+    /// buffers share it (see the struct-level note above).
     pub store_cache: usize,
     /// The write-buffer limit as a percentage of `store_cache` (default 25, provisional): a soft
     /// threshold on the memory write buffers may hold, not a separate allocation, since write
     /// buffers are charged to the same budget as the cache. Valid from 1 to 99 inclusive; the
     /// limit is rounded down and must be at least 4 MiB, and `store_cache` may not exceed an
     /// eighth of `usize::MAX`. A configuration outside these bounds is refused before the
-    /// filesystem is touched. Like `store_cache`, the engine does not receive it yet.
+    /// filesystem is touched. It is applied to the engine as the write-buffer manager's limit, which does
+    /// not stall writers.
     pub write_buffer_percent: u8,
 }
 
@@ -434,11 +436,12 @@ impl Default for MemoryConfig {
     }
 }
 
-fn store_options(memory: &MemoryConfig, recovery: &RecoveryConfig) -> StoreOptions {
-    StoreOptions {
-        cache_size: memory.store_cache,
-        wal_flush_trigger_bytes: recovery.wal_flush_trigger_bytes,
-    }
+fn store_options(
+    memory: &MemoryConfig,
+    recovery: &RecoveryConfig,
+) -> Result<StoreOptions, StorageError> {
+    StoreOptions::from_memory(memory, recovery.wal_flush_trigger_bytes)
+        .map_err(|reason| StorageError::MemoryConfigInvalid { reason })
 }
 
 /// How the engine's write-ahead log is bounded, applied at every open and create of the store.
@@ -771,7 +774,7 @@ impl Database {
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_create(admission.target())?;
         let reservations = FixedReservations::take(governor, &memory)?;
-        let owner = build_owner(admission.target(), store_options(&memory, &recovery))?;
+        let owner = build_owner(admission.target(), store_options(&memory, &recovery)?)?;
         let uuid = DatabaseId(random_u128()?);
         initialize_fresh_database(&owner, uuid)?;
         after_initialization(&owner)?;
@@ -876,6 +879,31 @@ impl Database {
             RecoveryConfig::default(),
             Box::new(NoopEffectsSink),
             SelectedDatabaseOwner::create,
+            |_| Ok(()),
+        )
+    }
+
+    /// **Test seam** (memory-budget proofs): [`Database::create_with_config`] with the engine
+    /// recording statistics, so [`Database::manager_flush_requests_for_test`] has a count to read.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn create_recording_statistics_for_test(
+        path: impl AsRef<Path>,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        effects_sink: Box<dyn EffectsSink>,
+    ) -> Result<Self, StorageError> {
+        let governor = MemoryGovernor::new(memory.total_ceiling);
+        Self::create_admitted(
+            path.as_ref(),
+            limits,
+            Budget { memory, governor },
+            RecoveryConfig::default(),
+            effects_sink,
+            |target, mut options| {
+                options.record_statistics = true;
+                SelectedDatabaseOwner::create(target, options)
+            },
             |_| Ok(()),
         )
     }
@@ -1017,6 +1045,14 @@ impl Database {
     #[doc(hidden)]
     pub fn refused_writes_for_test(&self) -> u64 {
         self.core.owner.refused_writes_for_test()
+    }
+
+    /// **Test seam** (memory-budget proofs): how many flushes the engine's write-buffer manager has
+    /// asked for since the store opened.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn manager_flush_requests_for_test(&self) -> u64 {
+        self.core.owner.manager_flush_requests_for_test()
     }
 
     /// **Test seam** (index DDL cardinality proofs): every durable row of the `index_by_definition`
@@ -1301,7 +1337,7 @@ impl Database {
         let reservations = FixedReservations::take(governor, &memory)?;
         let owner = SelectedDatabaseOwner::open_observed(
             admission.target(),
-            store_options(&memory, &recovery),
+            store_options(&memory, &recovery)?,
             observe,
         )?;
         let target_kind = admission.target().kind();
@@ -2068,6 +2104,22 @@ impl Database {
     /// budget here.
     pub fn governor(&self) -> &MemoryGovernor {
         &self.core.governor
+    }
+
+    /// What the engine reports about its own memory: the shared block cache and the write-buffer
+    /// manager. The two overlap, since the manager's reservations are charged to the cache.
+    pub fn engine_memory(&self) -> Result<crate::EngineMemory, StorageError> {
+        self.core.owner.engine_memory()
+    }
+
+    /// The first memory-accounting observation: the governor's ceiling and use beside
+    /// [`Database::engine_memory`]. Rows are read one after another, not at one instant.
+    pub fn memory_accounting(&self) -> Result<crate::MemoryAccounting, StorageError> {
+        Ok(crate::MemoryAccounting {
+            governor_ceiling: self.core.governor.cap(),
+            governor_in_use: self.core.governor.in_use(),
+            engine: self.core.owner.engine_memory()?,
+        })
     }
 
     /// The fixed store-budget reservation in bytes (ADR-070; the block cache and write buffers share it) — the actual `MemoryOwner::StoreCache`

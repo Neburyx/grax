@@ -103,20 +103,56 @@ pub(crate) enum RunEnd {
 /// What an owner is given to create or open a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StoreOptions {
-    /// The block-cache figure of the memory budget. The RocksDB adapter accepts it and does not
-    /// apply it.
+    /// The combined store budget: the capacity of the one shared block cache.
     pub(crate) cache_size: usize,
+    /// The write-buffer manager's limit, a share of `cache_size`.
+    pub(crate) write_buffer_limit: usize,
+    /// The size of one family's write buffer.
+    pub(crate) family_buffer: usize,
     /// The log size that makes the engine start flushing ([`crate::RecoveryConfig`]).
     pub(crate) wal_flush_trigger_bytes: u64,
+    /// Whether the engine records statistics for this open. Only a test build can ask for it.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) record_statistics: bool,
 }
 
-/// A cache size alone, with the default log trigger.
+impl StoreOptions {
+    /// The options for a validated memory configuration.
+    pub(crate) fn from_memory(
+        memory: &crate::MemoryConfig,
+        wal_flush_trigger_bytes: u64,
+    ) -> Result<Self, String> {
+        let split = memory.write_buffer_split()?;
+        Ok(StoreOptions {
+            cache_size: memory.store_cache,
+            write_buffer_limit: split.limit,
+            family_buffer: split.family_buffer,
+            wal_flush_trigger_bytes,
+            #[cfg(any(test, feature = "fault-injection"))]
+            record_statistics: false,
+        })
+    }
+}
+
+/// A store budget alone, with the default split and log trigger, for fixtures that open a raw
+/// owner. A figure below 16 MiB, the smallest budget whose default split is permitted, stands for
+/// the default budget.
+#[cfg(any(test, feature = "fault-injection"))]
 impl From<usize> for StoreOptions {
     fn from(cache_size: usize) -> Self {
-        StoreOptions {
-            cache_size,
-            wal_flush_trigger_bytes: crate::RecoveryConfig::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
-        }
+        let memory = crate::MemoryConfig {
+            store_cache: if cache_size < (16 << 20) {
+                crate::MemoryConfig::DEFAULT_STORE_CACHE
+            } else {
+                cache_size
+            },
+            ..crate::MemoryConfig::default()
+        };
+        Self::from_memory(
+            &memory,
+            crate::RecoveryConfig::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+        )
+        .expect("a budget at the smallest permitted size splits")
     }
 }
 
@@ -208,6 +244,9 @@ pub(crate) trait DatabaseOwner: Sized {
     fn wait_background(&self, timeout_micros: u64) -> Result<(), WaitFailure>;
     /// The bytes free to an unprivileged writer on the file system holding `store`.
     fn store_headroom(&self, store: &Path) -> MaintenanceFigure;
+    /// The engine's own memory figures: the shared cache and the write-buffer manager, read from
+    /// the handles the store was opened with.
+    fn engine_memory(&self) -> Result<crate::EngineMemory, StorageError>;
     /// Whether a test spent a close's time limit at its check before `step`.
     #[cfg(any(test, feature = "fault-injection"))]
     fn take_close_expiry(&self, step: crate::shutdown::CloseStep) -> bool;

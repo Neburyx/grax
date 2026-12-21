@@ -12,6 +12,7 @@ mod gate;
 mod kv;
 mod lock;
 mod maintenance;
+mod memory_accounting;
 mod open_report;
 pub mod order_key;
 pub mod prop_index;
@@ -61,6 +62,9 @@ pub use maintenance::{
     CancellationBoundary, FilesChangedUnknown, MaintenanceBusy, MaintenanceCause, MaintenanceEnd,
     MaintenanceError, MaintenanceFigure, MaintenanceLimits, MaintenanceReport, MaintenanceStage,
     Observed, StoppedAt,
+};
+pub use memory_accounting::{
+    EngineMemory, MemoryAccounting, SharedCacheFigures, WriteBufferFigures,
 };
 pub use open_report::{BudgetCheck, OpenPhase, OpenReport, OpenReportError, RecoveryBudget};
 pub use prop_index::{
@@ -1453,8 +1457,8 @@ fn snapshot_out_raw(
 /// finishes (exhaustion or first error) or the cursor drops, so a finished snapshot wrapper that is
 /// still alive holds no charge. A transaction-local cursor wrapper holds it until the wrapper
 /// drops, even after its traversal is exhausted. A property-index cursor adds the bytes of the
-/// endpoints it copies and owns (see [`charge_for`]). Native block-cache pages are not part of it: the
-/// selected backend ignores the fixed cache reservation, so those pages are accounted nowhere here.
+/// endpoints it copies and owns (see [`charge_for`]). Native block-cache pages are not part of it:
+/// they are charged to the engine's shared cache, which the fixed store reservation covers.
 const NEIGHBOR_CURSOR_BYTES: usize = 4096;
 
 /// The payload length of one endpoint: only `Included` and `Excluded` bounds are copied.

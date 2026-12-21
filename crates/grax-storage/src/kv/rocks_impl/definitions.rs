@@ -5,11 +5,12 @@
 use std::path::Path;
 
 use rocksdb::{
-    ColumnFamilyDescriptor, DBRecoveryMode, InfoLogger, LogLevel, MultiThreaded,
-    OptimisticTransactionDB, Options, Transaction, DEFAULT_COLUMN_FAMILY_NAME,
+    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBRecoveryMode, InfoLogger, LogLevel,
+    MultiThreaded, OptimisticTransactionDB, Options, Transaction, WriteBufferManager,
+    DEFAULT_COLUMN_FAMILY_NAME,
 };
 
-use crate::kv::{family::CfId, identity::LayoutFinding};
+use crate::kv::{family::CfId, identity::LayoutFinding, owner::StoreOptions};
 use crate::StorageError;
 
 use super::{
@@ -29,10 +30,77 @@ pub(super) fn family_names() -> impl Iterator<Item = &'static str> {
     std::iter::once(DEFAULT_COLUMN_FAMILY_NAME).chain(CfId::ALL.map(column_family_name))
 }
 
+/// The native memory objects one store is built on: one block cache of the combined store budget,
+/// and one write-buffer manager whose reservations are charged to that cache. Every family's
+/// options carry the cache; the database options carry the manager. The handles are cloned into
+/// the engine and kept here as well, so the engine's own figures can be read from them.
+#[derive(Clone)]
+pub(super) struct StoreResources {
+    pub(super) cache: Cache,
+    pub(super) write_buffers: WriteBufferManager,
+    /// The configured size of one family's write buffer.
+    pub(super) family_buffer: usize,
+    /// The configured store budget, the cache capacity every family must report.
+    pub(super) store_budget: usize,
+    /// The options whose statistics the engine records into, kept so a test can read the manager's
+    /// flush-request count. Only a test build records statistics.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) statistics: std::sync::Arc<std::sync::OnceLock<Options>>,
+    /// Whether this open records statistics: off unless a test asks for it.
+    #[cfg(any(test, feature = "fault-injection"))]
+    record_statistics: bool,
+}
+
+impl StoreResources {
+    pub(super) fn new(options: &StoreOptions) -> Self {
+        let cache = Cache::new_lru_cache(options.cache_size);
+        // The manager does not stall writers. A write that is stalled waits for memory that only
+        // a later write can release: the flushed memtable the transaction database keeps for
+        // conflict checking stays charged to the manager, so one large commit could leave it over
+        // its limit with no write able to run. Past its limit the manager asks for flushes, and
+        // its reservations are charged to the shared cache.
+        let write_buffers = WriteBufferManager::new_write_buffer_manager_with_cache(
+            options.write_buffer_limit,
+            false,
+            cache.clone(),
+        );
+        Self {
+            cache,
+            write_buffers,
+            family_buffer: options.family_buffer,
+            store_budget: options.cache_size,
+            #[cfg(any(test, feature = "fault-injection"))]
+            statistics: std::sync::Arc::default(),
+            #[cfg(any(test, feature = "fault-injection"))]
+            record_statistics: options.record_statistics,
+        }
+    }
+
+    /// The options of one family: the shared cache, index and filter blocks held in it at high
+    /// priority, level-0 index and filter blocks pinned, and a write buffer of the configured size.
+    pub(super) fn family_options(&self) -> Options {
+        let mut table = BlockBasedOptions::default();
+        table.set_block_cache(&self.cache);
+        table.set_cache_index_and_filter_blocks(true);
+        table.set_cache_index_and_filter_blocks_with_high_priority(true);
+        table.set_pin_l0_filter_and_index_blocks_in_cache(true);
+        let mut options = Options::default();
+        options.set_block_based_table_factory(&table);
+        options.set_write_buffer_size(self.family_buffer);
+        options.set_max_write_buffer_number(2);
+        // Explicit and positive: the transaction database otherwise retains
+        // `max_write_buffer_number` buffers of history.
+        options.set_max_write_buffer_size_to_maintain(
+            i64::try_from(self.family_buffer).unwrap_or(i64::MAX),
+        );
+        options
+    }
+}
+
 /// The engine requires `default` to be opened on every open; Grax never writes it.
-pub(super) fn column_family_descriptors() -> Vec<ColumnFamilyDescriptor> {
+pub(super) fn column_family_descriptors(resources: &StoreResources) -> Vec<ColumnFamilyDescriptor> {
     family_names()
-        .map(|name| ColumnFamilyDescriptor::new(name, Options::default()))
+        .map(|name| ColumnFamilyDescriptor::new(name, resources.family_options()))
         .collect()
 }
 
@@ -95,6 +163,14 @@ pub(super) fn listed_families(path: &Path) -> Result<Vec<String>, rocksdb::Error
     NativeDb::list_cf(&Options::default(), path)
 }
 
+/// The resources the seams and test fixtures open a store with: the default budget and split.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn default_resources() -> StoreResources {
+    StoreResources::new(&StoreOptions::from(
+        crate::MemoryConfig::DEFAULT_STORE_CACHE,
+    ))
+}
+
 /// The trigger the seams and test fixtures open a store with.
 #[cfg(any(test, feature = "fault-injection"))]
 pub(super) const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 =
@@ -110,24 +186,42 @@ pub(super) const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 =
 /// for one family names that family. The log trigger is soft: past it the engine flushes the
 /// families holding the oldest log and, under atomic flush, the other eligible dirty families with
 /// them, so old log files can be retired. It does not bound replay.
-pub(super) fn recovery_options(wal_flush_trigger_bytes: u64) -> Options {
+pub(super) fn recovery_options(
+    wal_flush_trigger_bytes: u64,
+    resources: &StoreResources,
+) -> Options {
     let mut options = Options::default();
+    options.set_write_buffer_manager(&resources.write_buffers);
+    record_statistics(&mut options, resources);
     options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);
     options.set_atomic_flush(true);
     options.set_max_total_wal_size(wal_flush_trigger_bytes);
     options
 }
 
+/// A test build that asks for it records the engine's statistics and keeps the options that own them.
+#[cfg(any(test, feature = "fault-injection"))]
+fn record_statistics(options: &mut Options, resources: &StoreResources) {
+    if resources.record_statistics {
+        options.enable_statistics();
+        let _ = resources.statistics.set(options.clone());
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+fn record_statistics(_options: &mut Options, _resources: &StoreResources) {}
+
 /// Creating open for a path that must not hold a store: the engine itself refuses an existing one.
 pub(super) fn create_native(
     path: &Path,
     wal_flush_trigger_bytes: u64,
+    resources: &StoreResources,
 ) -> Result<NativeDb, rocksdb::Error> {
-    let mut options = recovery_options(wal_flush_trigger_bytes);
+    let mut options = recovery_options(wal_flush_trigger_bytes, resources);
     options.create_if_missing(true);
     options.create_missing_column_families(true);
     options.set_error_if_exists(true);
-    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
+    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))
 }
 
 /// Creates a store at a leaf that did not exist: the leaf directory is reserved first with a
@@ -142,8 +236,11 @@ pub(super) fn create_native(
 pub(super) fn create_reserved(
     path: &Path,
     wal_flush_trigger_bytes: u64,
+    resources: &StoreResources,
 ) -> Result<NativeDb, StorageError> {
-    create_reserved_with(path, |path| create_native(path, wal_flush_trigger_bytes))
+    create_reserved_with(path, |path| {
+        create_native(path, wal_flush_trigger_bytes, resources)
+    })
 }
 
 fn create_reserved_with(
@@ -225,6 +322,7 @@ fn directory_identity(path: &Path) -> Option<(u64, u64)> {
 pub(super) fn open_native(
     path: &Path,
     wal_flush_trigger_bytes: u64,
+    resources: &StoreResources,
 ) -> Result<NativeDb, StorageError> {
     if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(StorageError::Io(format!(
@@ -232,10 +330,10 @@ pub(super) fn open_native(
             path.display()
         )));
     }
-    let mut options = recovery_options(wal_flush_trigger_bytes);
+    let mut options = recovery_options(wal_flush_trigger_bytes, resources);
     options.create_if_missing(false);
     options.create_missing_column_families(false);
-    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
+    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))
         .map_err(|error| engine_status(&error, Site::OpenReplay(path)))
 }
 
@@ -254,10 +352,11 @@ pub(super) fn destroy_native(path: &Path) -> Result<(), rocksdb::Error> {
 /// Creating open that also accepts an existing store. Fabricates stores in tests.
 #[cfg(test)]
 pub(super) fn open_or_create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
-    let mut options = recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES);
+    let resources = default_resources();
+    let mut options = recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &resources);
     options.create_if_missing(true);
     options.create_missing_column_families(true);
-    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors())
+    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(&resources))
 }
 
 /// Whether the `default` family holds no row.
@@ -339,7 +438,7 @@ mod tests {
 
     #[test]
     fn descriptor_list_is_default_plus_the_24_families() {
-        let descriptors = column_family_descriptors();
+        let descriptors = column_family_descriptors(&default_resources());
         let names: Vec<&str> = descriptors
             .iter()
             .map(ColumnFamilyDescriptor::name)
@@ -571,7 +670,14 @@ mod tests {
     #[test]
     fn create_reserved_builds_a_complete_store_at_a_missing_leaf() {
         let dir = ScratchDir::new();
-        drop(create_reserved(&dir.store(), DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap());
+        drop(
+            create_reserved(
+                &dir.store(),
+                DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+                &default_resources(),
+            )
+            .unwrap(),
+        );
         assert_eq!(
             listed(&dir.store()).into_iter().collect::<BTreeSet<_>>(),
             expected_with_default()
@@ -584,9 +690,13 @@ mod tests {
         std::fs::create_dir(dir.store()).unwrap();
         let before = tree_contents(dir.root());
 
-        let error = create_reserved(&dir.store(), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
-            .err()
-            .unwrap();
+        let error = create_reserved(
+            &dir.store(),
+            DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+            &default_resources(),
+        )
+        .err()
+        .unwrap();
         assert_target_exists(
             &error,
             EngineIdentity::RocksDb,
@@ -612,9 +722,10 @@ mod tests {
             (&foreign, DatabaseTargetKind::Directory),
             (&file, DatabaseTargetKind::File),
         ] {
-            let error = create_reserved(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
-                .err()
-                .unwrap();
+            let error =
+                create_reserved(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources())
+                    .err()
+                    .unwrap();
             assert_target_exists(
                 &error,
                 EngineIdentity::RocksDb,
@@ -632,15 +743,24 @@ mod tests {
         std::fs::write(&blocker, b"a file, not a directory").unwrap();
 
         let store = dir.root().join("empty-reservation");
-        let failing =
-            |_: &Path| create_native(&blocker.join("child"), DEFAULT_WAL_FLUSH_TRIGGER_BYTES);
+        let failing = |_: &Path| {
+            create_native(
+                &blocker.join("child"),
+                DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+                &default_resources(),
+            )
+        };
         assert!(create_reserved_with(&store, failing).is_err());
         assert!(!store.exists());
 
         let kept = dir.root().join("reservation-with-a-file");
         let failing = |path: &Path| {
             std::fs::write(path.join("foreign"), b"foreign bytes").unwrap();
-            create_native(&blocker.join("child"), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
+            create_native(
+                &blocker.join("child"),
+                DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+                &default_resources(),
+            )
         };
         assert!(create_reserved_with(&kept, failing).is_err());
         assert_eq!(
@@ -663,7 +783,11 @@ mod tests {
         let replace_then_fail = |path: &Path| {
             std::fs::rename(path, &moved).unwrap();
             std::fs::create_dir(path).unwrap();
-            create_native(&blocker.join("child"), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
+            create_native(
+                &blocker.join("child"),
+                DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+                &default_resources(),
+            )
         };
         assert!(create_reserved_with(&store, replace_then_fail).is_err());
         assert!(store.is_dir(), "the replacement was removed");
@@ -676,7 +800,11 @@ mod tests {
         let link_then_fail = |path: &Path| {
             std::fs::remove_dir(path).unwrap();
             std::os::unix::fs::symlink(&target, path).unwrap();
-            create_native(&blocker.join("child"), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
+            create_native(
+                &blocker.join("child"),
+                DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+                &default_resources(),
+            )
         };
         assert!(create_reserved_with(&linked, link_then_fail).is_err());
         assert!(std::fs::symlink_metadata(&linked).unwrap().is_symlink());
@@ -687,7 +815,12 @@ mod tests {
     fn a_failed_create_in_a_missing_parent_creates_no_directory() {
         let dir = ScratchDir::new();
         let store = dir.root().join("missing-parent").join("store");
-        assert!(create_reserved(&store, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).is_err());
+        assert!(create_reserved(
+            &store,
+            DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+            &default_resources()
+        )
+        .is_err());
         assert!(!dir.root().join("missing-parent").exists());
     }
 
@@ -695,9 +828,13 @@ mod tests {
     fn strict_open_of_a_directory_that_is_gone_creates_nothing() {
         let dir = ScratchDir::new();
         let text = text_of(
-            open_native(&dir.store(), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
-                .err()
-                .unwrap(),
+            open_native(
+                &dir.store(),
+                DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+                &default_resources(),
+            )
+            .err()
+            .unwrap(),
         );
         assert!(
             text.starts_with("database directory does not exist: "),
@@ -707,7 +844,7 @@ mod tests {
 
         let file = dir.root().join("file");
         std::fs::write(&file, b"not a directory").unwrap();
-        assert!(open_native(&file, DEFAULT_WAL_FLUSH_TRIGGER_BYTES).is_err());
+        assert!(open_native(&file, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"not a directory");
     }
 }

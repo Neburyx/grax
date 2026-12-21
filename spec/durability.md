@@ -16,9 +16,12 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   **directory**. Grax serves many snapshot readers and a single writer on top of it.
 - The engine's on-disk format **upgrade policy** is a **distinct contract** from Grax's own
   schema/codec migration (§6).
-- **Memory:** the configured store cache size is reserved in the memory governor but is **not yet
-  applied** to the engine, which runs with its default block cache and write buffers. The governor does
-  not account for those, so the memory ceiling in `perf-contract.md` is not established.
+- **Memory:** the configured store budget is reserved in the memory governor and applied to the
+  engine at create and open: one shared block cache of that size, and one write-buffer manager whose
+  limit is the configured share of it, charged to the same cache. The manager does not stall
+  writers; flushed memtables kept for conflict checking stay charged, so write-buffer use can exceed
+  its limit, and `Database::engine_memory` reports that overshoot. The governor does not yet account
+  for the engine's own figures, so the memory ceiling in `perf-contract.md` is not established.
 - **Larger-than-RAM:** data is on disk; performance depends on the hot set, which is to be measured,
   never assumed.
 

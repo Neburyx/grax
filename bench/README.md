@@ -27,8 +27,9 @@ every engine/transport combination answers the same questions about the same nod
 **Equal outer resource envelope.** Neo4j runs in a container with `--memory=12g`, no additional swap,
 and `--cpus=16` (8 GiB page cache + 3 GiB heap). Every Grax binary, including the HTTP server, runs
 under a `systemd-run` scope with the same 12 GiB/no-swap/16-CPU envelope (an 11 GiB reservation budget and
-a 4 GiB store cache setting by default; the RocksDB adapter does not apply that setting, and its own
-block cache and write buffers are outside the budget). A verifier inspects the live scope before starting
+a 4 GiB store cache setting by default; the RocksDB adapter applies that setting as the capacity of its
+shared block cache, with a write-buffer threshold of a quarter of it (1 GiB), but the governor does not
+yet account for them). A verifier inspects the live scope before starting
 the payload and can record the bounded applied facts for evidence. Without this scope, Grax's own caches
 and the engine's could use the host's remaining page cache while Neo4j stayed capped. Each engine is measured with the other
 stopped.

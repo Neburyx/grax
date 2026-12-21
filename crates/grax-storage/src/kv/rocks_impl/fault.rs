@@ -30,7 +30,7 @@ use crate::{
 };
 
 #[cfg(any(test, feature = "fault-injection"))]
-use super::definitions::{create_native, create_reserved_around};
+use super::definitions::{create_native, create_reserved_around, StoreResources};
 #[cfg(any(test, feature = "fault-injection"))]
 use super::owner::RunControl;
 #[cfg(any(test, feature = "fault-injection"))]
@@ -46,22 +46,24 @@ use crate::kv::owner::StoreOptions;
 #[cfg(any(test, feature = "fault-injection"))]
 impl RocksDatabaseOwner {
     /// Creates a store as `create` does and hands it `plan`, so the initialization commit is the
-    /// first one the plan sees. The cache size is accepted and not applied.
+    /// first one the plan sees. The options size the engine's cache and write buffers.
     pub(crate) fn create_with_fault_plan_for_test(
         target: &DatabaseTarget,
         options: impl Into<StoreOptions>,
         plan: FaultPlan,
     ) -> Result<Self, StorageError> {
-        let wal_flush_trigger_bytes = options.into().wal_flush_trigger_bytes;
+        let options = options.into();
+        let resources = StoreResources::new(&options);
+        let wal_flush_trigger_bytes = options.wal_flush_trigger_bytes;
         let step = |step: CreateStep| perform_create_step(&plan, step);
         step(CreateStep::BeforeReservation)?;
         let native = create_reserved_around(
             target.path(),
             || step(CreateStep::AfterReservation),
-            |path| create_native(path, wal_flush_trigger_bytes),
+            |path| create_native(path, wal_flush_trigger_bytes, &resources),
             || step(CreateStep::AfterEngineCreate),
         )?;
-        let mut owner = Self::from_native(native);
+        let mut owner = Self::from_native(native, resources);
         owner.faults = Some(plan);
         Ok(owner)
     }

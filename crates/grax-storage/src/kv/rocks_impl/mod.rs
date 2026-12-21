@@ -66,6 +66,8 @@ pub(crate) use write::RocksWriteSession;
 pub(crate) struct RocksDatabaseOwner {
     /// Shared so that a snapshot lease and its cursors keep the engine open after the owner is gone.
     inner: Arc<NativeDb>,
+    /// The cache and write-buffer manager the engine was opened with.
+    resources: definitions::StoreResources,
     leases: Arc<LeaseRegistry>,
     /// Writes refused because a cursor or read was live on the session, over every session.
     #[cfg(any(test, feature = "fault-injection"))]
@@ -81,8 +83,12 @@ pub(crate) struct RocksDatabaseOwner {
 /// reject malformed keys. The store must not be open elsewhere.
 #[cfg(test)]
 pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)]) {
-    let native =
-        definitions::open_native(store, definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+    let native = definitions::open_native(
+        store,
+        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+        &definitions::default_resources(),
+    )
+    .unwrap();
     for (family, key, value) in rows {
         fixtures::raw_put(&native, *family, key, value);
     }
@@ -134,10 +140,15 @@ fn plant_row_for_test(
     key: impl AsRef<[u8]>,
     value: impl AsRef<[u8]>,
 ) -> Result<(), StorageError> {
-    let owner = RocksDatabaseOwner::from_native(definitions::open_native(
-        store,
-        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
-    )?);
+    let resources = definitions::default_resources();
+    let owner = RocksDatabaseOwner::from_native(
+        definitions::open_native(
+            store,
+            definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+            &resources,
+        )?,
+        resources,
+    );
     let handle = owner.family_handle(family)?;
     let txn = owner.native_txn();
     txn.put_cf(&handle, key, value)
@@ -150,8 +161,12 @@ fn plant_row_for_test(
 /// later read of a damaged block is a real engine failure. The store must not be open elsewhere.
 #[cfg(test)]
 pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
-    let native =
-        definitions::open_native(store, definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES).unwrap();
+    let native = definitions::open_native(
+        store,
+        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+        &definitions::default_resources(),
+    )
+    .unwrap();
     let handle = native.cf_handle(column_family_name(CfId::Nodes)).unwrap();
     native.flush_cf(&handle).unwrap();
     let files: Vec<_> = native
@@ -193,9 +208,10 @@ impl RocksDatabaseOwner {
 }
 
 impl RocksDatabaseOwner {
-    fn from_native(inner: NativeDb) -> Self {
+    fn from_native(inner: NativeDb, resources: definitions::StoreResources) -> Self {
         Self {
             inner: Arc::new(inner),
+            resources,
             leases: Arc::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             refused_writes: Arc::default(),
@@ -326,8 +342,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::definitions::{
-        create_native, default_family_is_empty, first_missing_family, listed_families,
-        open_or_create_native, DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+        create_native, default_family_is_empty, default_resources, first_missing_family,
+        listed_families, open_or_create_native, DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
     };
     use super::fixtures::{assert_layout_rejection, expect_err, owner_without, raw_rows, resolve};
     use super::scratch::{fabricate_store, tree_contents, ScratchDir};
@@ -591,9 +607,13 @@ mod tests {
     fn create_never_opens_a_store_that_appears_after_the_check() {
         let dir = ScratchDir::new();
         drop(open_or_create_native(&dir.store()).unwrap());
-        let error = create_native(&dir.store(), DEFAULT_WAL_FLUSH_TRIGGER_BYTES)
-            .err()
-            .unwrap();
+        let error = create_native(
+            &dir.store(),
+            DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+            &default_resources(),
+        )
+        .err()
+        .unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         assert_eq!(sorted_listing(&dir.store()).len(), 25);
         assert!(RocksDatabaseOwner::open(&resolve(&dir.store()), 0).is_ok());

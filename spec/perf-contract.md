@@ -57,7 +57,7 @@ built on top.
 
 The **sum** of engine-owned memory must stay under a **stated per-`Database` ceiling**. The governor
 enforces this over the reservations it accounts for (the items below); the engine's own block cache and
-write buffers are not among them yet, so the resident-memory ceiling is **not established** (§4a):
+write buffers are sized from the store budget but not among them yet, so the resident-memory ceiling is **not established** (§4a):
 
 ```
 store cache (fixed)  +  read-executor query reservations  +  output channels
@@ -80,8 +80,8 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
   the ceiling; queued/server `RowBatch` memory remains **engine-owned and charged until
   serialization/drop**. Because the engine owns its block cache, Grax **reserves the configured store
   cache maximum** rather than pretending it can evict individual pages. The engine adapter accepts
-  that size but **does not yet apply it**, and the engine's default block cache and write buffers are
-  not accounted by the governor, so HF-5 is **not established**.
+  that size and applies it to the engine's block cache and write-buffer manager, but the engine's
+  figures are not yet accounted by the governor, so HF-5 is **not established**.
 - **Variable-length traversal is `O(depth)` on both storage backings.**
   `VarLengthExpand`'s resumable DFS holds one neighbor cursor per current-path node, so its resident
   state scales with **path depth, not the enumerated-path count** (DFS, never a BFS frontier). On the
@@ -97,12 +97,14 @@ Three configurable numbers (`MemoryConfig`, set at open alongside `WriteLimits`)
   governor's reservations. The primary operator knob.
 - **`store_cache`** — the selected store's user-space block-cache size, a **fixed** line item in
   the budget. **Modest by design** (see the caveat below), provisional default 256 MiB; defaults to a
-  fraction of `total_ceiling` if unset. Not yet applied to the engine (§4).
+  fraction of `total_ceiling` if unset. Applied to the engine as the capacity of one shared block cache.
 - **`write_buffer_percent`** — the write-buffer limit as a percentage of `store_cache`, provisional
   default 25, valid 1 to 99, rounded down. It is a soft threshold on the memory write buffers may
   hold, not a separate allocation. The resulting limit must be at least 4 MiB (so the smallest
   accepted `store_cache` at the default is 16 MiB), and `store_cache` may not exceed an eighth of the
-  largest `usize`. Also not yet applied to the engine.
+  largest `usize`. Applied to the engine as the write-buffer manager's limit. The manager does not
+  stall writers, and memtables the engine keeps for conflict checking stay charged, so write-buffer
+  use can exceed the limit; `Database::engine_memory` reports the excess as `overshoot`.
 
 **Startup validation, reject before serving** (`MemoryConfigInvalid`): `store_cache + fixed_floors +
 write_lane ≤ total_ceiling` and the `write_buffer_percent` bounds above, where the **write lane** is `max_write_bytes` (a write transaction
@@ -119,8 +121,8 @@ etiquette *and*, per the caveat, the performant choice); any future auto-sizing 
 > (ADR-070).** The engine runs with **buffered file I/O** (its default: no direct I/O), so the **OS
 > page cache holds the file pages regardless** and a store cache would be a *second* cache on top →
 > **double-caching**. Therefore (a) the budget bounds the governor's reservations, not the
-> (uncontrollable, reclaimable) OS page cache, and, until the adapter applies `store_cache`, not the
-> engine's own block cache and write buffers either; and (b) a large `store_cache` would **starve** the
+> (uncontrollable, reclaimable) OS page cache, and not yet the engine's own block cache and write
+> buffers, which the adapter now sizes from `store_cache` but the governor does not yet account for; and (b) a large `store_cache` would **starve** the
 > OS cache of RAM and double-store pages — counterproductive at scale. The performant + scalable
 > posture is a **modest store cache + leave the bulk of RAM to the OS page cache**; the real levers
 > are physical-RAM provisioning (→ OS-cache hit rate), the concurrency budget, and the topology

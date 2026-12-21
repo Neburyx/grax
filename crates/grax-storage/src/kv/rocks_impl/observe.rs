@@ -20,6 +20,16 @@ impl RocksDatabaseOwner {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Flushes the write-buffer manager has asked for since the store opened. Zero when the
+    /// statistics are not recording.
+    pub(crate) fn manager_flush_requests_for_test(&self) -> u64 {
+        self.resources.statistics.get().map_or(0, |options| {
+            options.get_ticker_count(
+                rocksdb::statistics::Ticker::AtomicFlushRequestReasonWriteBufferManager,
+            )
+        })
+    }
+
     /// Sets of maintenance figures read so far.
     pub(crate) fn figure_reads_for_test(&self) -> u64 {
         self.figure_reads.load(std::sync::atomic::Ordering::Relaxed)

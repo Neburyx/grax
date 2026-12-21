@@ -70,7 +70,9 @@ pub use memory_accounting::{
     NativeOverheadEvidence, NativeOverheadFigure, SharedCacheFigures, WriteBufferFigures,
 };
 pub use open_report::{BudgetCheck, OpenPhase, OpenReport, OpenReportError, RecoveryBudget};
-pub use pressure::PressureThresholds;
+pub use pressure::{
+    MemoryPressure, PressureKind, PressureSignal, PressureState, PressureThresholds, Unverified,
+};
 pub use prop_index::{
     CatalogRow, Generation, IndexDefinitionRow, IndexId, IndexJobId, IndexJobProjection,
     IndexRegistration, IndexState, JobKind, JobRecord, JobStatus,

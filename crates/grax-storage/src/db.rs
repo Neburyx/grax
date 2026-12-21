@@ -2185,6 +2185,33 @@ impl Database {
         ))
     }
 
+    /// Classifies [`Database::memory_accounting`] against this database's pressure thresholds.
+    /// Stateless: every call recomputes, so the state clears as soon as the accounted state no
+    /// longer raises a signal. A figure that could not be read is listed in `unverified`, never
+    /// counted as clear. See [`crate::MemoryPressure`] for what the result does not show.
+    pub fn memory_pressure(&self) -> Result<crate::MemoryPressure, StorageError> {
+        Ok(crate::pressure::classify(
+            &self.core.thresholds,
+            &self.memory_accounting()?,
+        ))
+    }
+
+    /// [`Database::memory_pressure`] with one engine property's answer replaced, as
+    /// [`Database::memory_accounting_overriding_for_test`] does.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn memory_pressure_overriding_for_test(
+        &self,
+        family: &str,
+        property: &str,
+        answer: Result<u64, String>,
+    ) -> Result<crate::MemoryPressure, StorageError> {
+        Ok(crate::pressure::classify(
+            &self.core.thresholds,
+            &self.memory_accounting_overriding_for_test(family, property, answer)?,
+        ))
+    }
+
     fn accounting_from(&self, engine: crate::EngineMemory) -> crate::MemoryAccounting {
         let classes =
             crate::memory_accounting::build_classes(&crate::memory_accounting::ClassInputs {

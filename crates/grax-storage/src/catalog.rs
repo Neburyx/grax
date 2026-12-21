@@ -18,6 +18,18 @@
 //!   affected forward+reverse entry, and rolls its reserved budget back, leaving the cache safely
 //!   *behind* durable state; every lookup then recovers a poisoned shard and falls back to the
 //!   durable tables.
+//!
+//! **What the cache means for snapshots.** The cache is a best-effort fast path for mappings that
+//! were durably committed. It can be ahead of a snapshot opened earlier, and it can lack a name
+//! that was committed (a publication skipped under budget pressure), so it guarantees neither a
+//! complete latest state nor snapshot consistency. A [`StoreCatalog`] held across a later commit
+//! therefore answers a lookup from the cache when the cache has the name and from its own snapshot
+//! otherwise: neither that snapshot's state nor one latest state. That is acceptable for a write
+//! view and never a snapshot-faithful source. A caller that needs one coherent state reads through
+//! [`RefCatalog`] over a held read product, which never consults the cache. "Durably committed"
+//! holds for every pair the shared cache returns and for a snapshot-backed owning catalog; a
+//! transaction-local [`StoreCatalog`] can also return its own uncommitted interning through the
+//! durable fallback, and applies the ingest policy before any cache hit.
 
 use crate::{Catalog, LocalRead, QueryReadProduct, SnapshotRead, StorageError};
 use grax_core::resource::{MemoryGovernor, MemoryOwner, Reservation};
@@ -223,6 +235,11 @@ impl DictCache {
 /// A [`Catalog`] implementation reading through an explicit snapshot or local product with the
 /// shared [`DictCache`] as a fast path (ADR-041): a cache hit avoids the durable table read; a miss
 /// falls back to the durable dictionary tables, so the cache can never become authoritative.
+///
+/// The cache is a best-effort fast path for durably committed mappings, so a catalog held across a
+/// later commit can resolve a name committed after its snapshot opened, or miss one the cache
+/// skipped: acceptable for the write view, never a snapshot-faithful source. Use [`RefCatalog`] over
+/// a held product when one coherent state matters.
 pub struct StoreCatalog<'a, 't> {
     cache: &'a DictCache,
     source: CatalogSource<'t>,
@@ -337,7 +354,8 @@ impl Catalog for StoreCatalog<'_, '_> {
 /// snapshot a mapping interned *after* that snapshot opened — silently breaking snapshot isolation.
 /// Reading the selected view's durable dictionary tables directly is the only lookup that stays
 /// snapshot-faithful for both products; the durable read itself is shared with [`StoreCatalog`] via
-/// [`QueryReadProduct`], so only the cache policy differs.
+/// [`QueryReadProduct`], so only the cache policy differs. See [`StoreCatalog`] for the cache's
+/// meaning for snapshots.
 pub struct RefCatalog<'a, R: QueryReadProduct> {
     view: &'a R,
 }

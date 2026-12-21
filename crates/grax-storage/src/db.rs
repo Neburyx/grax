@@ -1597,6 +1597,12 @@ impl Database {
 
     /// A [`Catalog`](crate::Catalog) reading through a fresh snapshot, with the shared dictionary
     /// cache as a fast path (ADR-041).
+    ///
+    /// Not a snapshot-faithful source: the cache can hold names committed after this catalog's
+    /// snapshot opened, so a catalog held across a commit may resolve them, and it may miss a name
+    /// whose publication was skipped. For
+    /// one coherent state, hold [`Database::snapshot_read`] and read through
+    /// [`RefCatalog`](crate::RefCatalog). The catalog keeps its snapshot's read slot until dropped.
     pub fn catalog(&self) -> Result<StoreCatalog<'_, 'static>, StorageError> {
         Ok(StoreCatalog::from_snapshot(
             &self.core.dict,
@@ -3844,6 +3850,11 @@ impl<'db> WriteTxn<'db> {
     /// A [`Catalog`](crate::Catalog) reading through this write transaction's own-view (so a
     /// same-txn lookup observes an interning done earlier in this txn), with the shared
     /// dictionary cache as a fast path.
+    ///
+    /// This is the write view: the cache is acceptable for it, but it is not a snapshot-faithful
+    /// source, and a lookup may return this transaction's own uncommitted interning. A caller that
+    /// needs one coherent state reads through [`RefCatalog`](crate::RefCatalog) over
+    /// [`WriteTxn::local_read`] or a held read product.
     pub fn catalog(&self) -> StoreCatalog<'db, '_> {
         StoreCatalog::from_local(self.dict, self.local_read())
     }

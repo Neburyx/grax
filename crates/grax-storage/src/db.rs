@@ -2212,6 +2212,43 @@ impl Database {
         ))
     }
 
+    /// One observation of this database for a conformance check: a single [`Database::memory_accounting`], the
+    /// pressure classified from that same accounting and this database's thresholds, and the
+    /// governor figures from that accounting. A failed accounting is kept as a failed observation,
+    /// with the governor read directly, and never counts as within bounds. `resident` is the
+    /// caller's reading, normally [`crate::resident_size`]: a byte count for the measuring process's
+    /// own PID, whose origin the library cannot verify when the caller supplies it. It never
+    /// affects the classification.
+    pub fn conformance_sample(
+        &self,
+        label: impl Into<String>,
+        resident: crate::ResidentSize,
+    ) -> crate::ConformanceSample {
+        let thresholds = self.core.thresholds;
+        match self.memory_accounting() {
+            Ok(accounting) => {
+                let pressure = crate::pressure::classify(&thresholds, &accounting);
+                crate::ConformanceSample::live(
+                    label.into(),
+                    accounting,
+                    pressure,
+                    thresholds,
+                    resident,
+                )
+            }
+            Err(error) => crate::ConformanceSample::failed(
+                label.into(),
+                error,
+                crate::GovernorFigures {
+                    ceiling: self.core.governor.cap(),
+                    in_use: self.core.governor.in_use(),
+                },
+                thresholds,
+                resident,
+            ),
+        }
+    }
+
     fn accounting_from(&self, engine: crate::EngineMemory) -> crate::MemoryAccounting {
         let classes =
             crate::memory_accounting::build_classes(&crate::memory_accounting::ClassInputs {

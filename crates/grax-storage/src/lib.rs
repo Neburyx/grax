@@ -7,6 +7,7 @@
 
 mod backup;
 mod catalog;
+mod conformance;
 mod db;
 mod gate;
 mod kv;
@@ -27,6 +28,10 @@ pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
 pub use catalog::{DictCache, DictKind, RefCatalog, StoreCatalog};
+pub use conformance::{
+    resident_size, ConformanceSample, EngineAbsence, EngineObservation, GovernorFigures,
+    LifecycleOperation, ResidentSize,
+};
 pub use db::{
     Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,
     RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,

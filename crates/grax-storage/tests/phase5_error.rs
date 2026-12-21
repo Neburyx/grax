@@ -225,6 +225,10 @@ mod phase5_error {
                 ErrorCode::WriteTooLarge,
             ),
             (
+                StorageError::InvalidArgument { reason: "size" },
+                ErrorCode::InvalidArgument,
+            ),
+            (
                 StorageError::IndexEncodingError {
                     label: LabelId(9),
                     prop: PropKeyId(11),

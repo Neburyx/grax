@@ -59,7 +59,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
+mod segment_budget;
 mod shutdown;
+
+use segment_budget::{check_write_caps, SegmentBudget};
 
 type PropMap = BTreeMap<grax_core::PropKeyId, Value>;
 
@@ -1967,7 +1970,10 @@ impl Database {
     /// [`SegmentOutcome::NoOp`] rather than resurrected state. This is the segment primitive a
     /// scheduler (a later slice) drives repeatedly; it has no retry/backoff/queueing of its own —
     /// one call is exactly one `WriteGate` turn and one commit (or, for a `NoOp`, no commit at all).
-    /// Errors [`StorageError::IndexJobNotFound`] if `job_id` names no durable `index_jobs` row.
+    /// Errors [`StorageError::IndexJobNotFound`] if `job_id` names no durable `index_jobs` row,
+    /// [`StorageError::InvalidArgument`] for a zero `batch_size`, and [`StorageError::WriteTooLarge`]
+    /// if the segment's writes (terminal bookkeeping included) would cross the database's write
+    /// limits; none of these commits anything.
     pub fn run_index_job_segment(
         &self,
         job_id: IndexJobId,
@@ -1995,12 +2001,19 @@ impl Database {
         batch_size: u64,
         cancel: Option<&CancellationToken>,
     ) -> Result<SegmentOutcome, StorageError> {
+        if batch_size == 0 {
+            return Err(StorageError::InvalidArgument {
+                reason: "a segment must cover at least one entry",
+            });
+        }
         let w = self.begin_maintenance_write_maybe_controlled(cancel)?;
         // Test-only: if the in-segment barrier is armed, block here — inside a real in-flight segment
         // that already holds the maintenance write permit — until the test releases it (Slice 02
         // review). No-op (single lock check) in the common unarmed case.
         self.core.seg_gate.wait_if_armed();
-        let outcome = run_index_job_segment_txn(w.session(), job_id.get(), batch_size)?;
+        let mut budget = SegmentBudget::new(w.limits);
+        let outcome =
+            run_index_job_segment_txn(w.session(), job_id.get(), batch_size, &mut budget)?;
         if outcome == SegmentOutcome::NoOp {
             w.rollback();
         } else {
@@ -3628,30 +3641,13 @@ impl<'db> WriteTxn<'db> {
     /// resource error, counters unchanged. The caps are checked first, so `WriteTooLarge` always
     /// wins over a governor refusal.
     fn charge(&self, cost: WriteCost) -> Result<(), StorageError> {
-        let totals = self
-            .mutation_count
-            .get()
-            .checked_add(cost.mutations)
-            .zip(self.byte_count.get().checked_add(cost.bytes));
-        let (new_mutations, new_bytes) = match totals {
-            Some((m, b))
-                if m <= self.limits.max_write_mutations && b <= self.limits.max_write_bytes =>
-            {
-                (m, b)
-            }
-            Some((m, b)) => {
-                let reason = format!(
-                    "cumulative write exceeds cap: mutations {m}/{} bytes {b}/{}",
-                    self.limits.max_write_mutations, self.limits.max_write_bytes
-                );
-                return Err(self.poison_write_too_large(reason));
-            }
-            None => {
-                return Err(self.poison_write_too_large(
-                    "cumulative write overflows the write counters".to_string(),
-                ));
-            }
-        };
+        let (new_mutations, new_bytes) = check_write_caps(
+            &self.limits,
+            self.mutation_count.get(),
+            self.byte_count.get(),
+            cost,
+        )
+        .map_err(|reason| self.poison_write_too_large(reason))?;
         if let Err(limit) = self.grow_pending(cost.bytes) {
             *self.poisoned.borrow_mut() = Some(PoisonReason::WriteMemoryRefused(limit.clone()));
             return Err(StorageError::Resource(limit));
@@ -4962,11 +4958,14 @@ fn batch_remove_index_catalog(
     tables: &mut impl MutationBatch,
     index_id: u32,
     generation: u32,
-) -> Result<(), StorageError> {
+) -> Result<WriteCost, StorageError> {
     tables.blind_delete(
         CfId::IndexCatalog,
         LogicalValue::Bytes(&k_gen(index_id, generation)),
-    )
+    )?;
+    let mut cost = WriteCost::default();
+    cost.add(1, 8);
+    Ok(cost)
 }
 
 /// `MutationBatch`-backed sibling of the raw `remove_index_stats` (Phase R Slice 5 sub-slice 5d
@@ -4976,10 +4975,13 @@ fn batch_remove_index_stats(
     tables: &mut impl MutationBatch,
     index_id: u32,
     generation: u32,
-) -> Result<(), StorageError> {
+) -> Result<WriteCost, StorageError> {
     let key = k_gen(index_id, generation);
     tables.blind_delete(CfId::StatIndexEntryCount, LogicalValue::Bytes(&key))?;
-    tables.blind_delete(CfId::StatIndexDistinctCount, LogicalValue::Bytes(&key))
+    tables.blind_delete(CfId::StatIndexDistinctCount, LogicalValue::Bytes(&key))?;
+    let mut cost = WriteCost::default();
+    cost.add(2, 16);
+    Ok(cost)
 }
 
 /// Neutral property-index maintenance for one `(label, prop, node)` cell across an old and/or new
@@ -5830,6 +5832,7 @@ fn run_index_job_segment_txn(
     session: &SelectedWriteSession<'_>,
     job_id: u32,
     batch_size: u64,
+    budget: &mut SegmentBudget,
 ) -> Result<SegmentOutcome, StorageError> {
     let view = IndexJobRead::new(session.local_read());
     let Some(job) = view.index_job(job_id)? else {
@@ -5846,7 +5849,7 @@ fn run_index_job_segment_txn(
             // `index_catalog` read has already completed and released its handle -- see this
             // function's own doc comment.
             let mut tables = session.mutation_batch()?;
-            run_create_segment(&mut tables, &row, job_id, &job, batch_size)
+            run_create_segment(&mut tables, &row, job_id, &job, batch_size, budget)
         }
         JobKind::Drop => {
             let Some(row) = drop_segment_active_row(&view, job_id, &job)? else {
@@ -5856,7 +5859,7 @@ fn run_index_job_segment_txn(
             // after `drop_segment_active_row`'s own `index_catalog` read has already completed and
             // released its handle.
             let mut tables = session.mutation_batch()?;
-            run_drop_segment(&mut tables, &row, job_id, &job, batch_size)
+            run_drop_segment(&mut tables, &row, job_id, &job, batch_size, budget)
         }
     }
 }
@@ -5947,6 +5950,7 @@ fn run_create_segment(
     job_id: u32,
     job: &JobRecord,
     batch_size: u64,
+    budget: &mut SegmentBudget,
 ) -> Result<SegmentOutcome, StorageError> {
     let index_id = job.index_id.get();
     let generation = job.generation.get();
@@ -5964,11 +5968,13 @@ fn run_create_segment(
         };
         match order_key::encode(value) {
             Ok(enc) => {
-                batch_apply_prop_index_insert(tables, index_id, generation, &enc, node)?;
+                budget.charge(batch_apply_prop_index_insert(
+                    tables, index_id, generation, &enc, node,
+                )?)?;
             }
             Err(e) => {
                 let error = Some(format!("node {node}: {e}"));
-                batch_apply_set_index_catalog(
+                budget.charge(batch_apply_set_index_catalog(
                     tables,
                     index_id,
                     generation,
@@ -5978,19 +5984,19 @@ fn run_create_segment(
                         watermark,
                         job_id: row.job_id,
                     },
-                )?;
+                )?)?;
                 let mut job = job.clone();
                 job.status = JobStatus::Failed;
                 job.error = error;
                 job.progress = watermark;
-                batch_apply_set_index_job(tables, job_id, &job)?;
+                budget.charge(batch_apply_set_index_job(tables, job_id, &job)?)?;
                 return Ok(SegmentOutcome::Completed);
             }
         }
     }
 
     if more {
-        batch_apply_set_index_catalog(
+        budget.charge(batch_apply_set_index_catalog(
             tables,
             index_id,
             generation,
@@ -6000,13 +6006,13 @@ fn run_create_segment(
                 watermark,
                 job_id: row.job_id,
             },
-        )?;
+        )?)?;
         let mut job = job.clone();
         job.progress = watermark;
-        batch_apply_set_index_job(tables, job_id, &job)?;
+        budget.charge(batch_apply_set_index_job(tables, job_id, &job)?)?;
         Ok(SegmentOutcome::Progressed)
     } else {
-        batch_apply_set_index_catalog(
+        budget.charge(batch_apply_set_index_catalog(
             tables,
             index_id,
             generation,
@@ -6016,11 +6022,11 @@ fn run_create_segment(
                 watermark,
                 job_id: row.job_id,
             },
-        )?;
+        )?)?;
         let mut job = job.clone();
         job.status = JobStatus::Online;
         job.progress = watermark;
-        batch_apply_set_index_job(tables, job_id, &job)?;
+        budget.charge(batch_apply_set_index_job(tables, job_id, &job)?)?;
         Ok(SegmentOutcome::Completed)
     }
 }
@@ -6048,6 +6054,7 @@ fn run_drop_segment(
     job_id: u32,
     job: &JobRecord,
     batch_size: u64,
+    budget: &mut SegmentBudget,
 ) -> Result<SegmentOutcome, StorageError> {
     let index_id = job.index_id.get();
     let generation = job.generation.get();
@@ -6057,12 +6064,18 @@ fn run_drop_segment(
     for key in &keys {
         let node = split_prop_index_node(key);
         let order_key_bytes = &key[8..key.len() - 8];
-        batch_apply_prop_index_remove(tables, index_id, generation, order_key_bytes, node)?;
+        budget.charge(batch_apply_prop_index_remove(
+            tables,
+            index_id,
+            generation,
+            order_key_bytes,
+            node,
+        )?)?;
         removed += 1;
     }
 
     if more {
-        batch_apply_set_index_catalog(
+        budget.charge(batch_apply_set_index_catalog(
             tables,
             index_id,
             generation,
@@ -6072,18 +6085,18 @@ fn run_drop_segment(
                 watermark: Some(removed),
                 job_id: row.job_id,
             },
-        )?;
+        )?)?;
         let mut job = job.clone();
         job.progress = Some(removed);
-        batch_apply_set_index_job(tables, job_id, &job)?;
+        budget.charge(batch_apply_set_index_job(tables, job_id, &job)?)?;
         Ok(SegmentOutcome::Progressed)
     } else {
-        batch_remove_index_catalog(tables, index_id, generation)?;
-        batch_remove_index_stats(tables, index_id, generation)?;
+        budget.charge(batch_remove_index_catalog(tables, index_id, generation)?)?;
+        budget.charge(batch_remove_index_stats(tables, index_id, generation)?)?;
         let mut job = job.clone();
         job.status = JobStatus::Removed;
         job.progress = Some(removed);
-        batch_apply_set_index_job(tables, job_id, &job)?;
+        budget.charge(batch_apply_set_index_job(tables, job_id, &job)?)?;
         Ok(SegmentOutcome::Completed)
     }
 }

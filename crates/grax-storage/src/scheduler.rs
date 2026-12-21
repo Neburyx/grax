@@ -30,7 +30,8 @@ use std::time::Duration;
 /// setting; tests use smaller values to keep runtimes short without changing behavior.
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
-    /// Nodes/entries per bounded segment (passed straight through to `run_index_job_segment`).
+    /// Nodes/entries per bounded segment (passed straight through to `run_index_job_segment`); at
+    /// least 1, or spawning is refused.
     pub batch_size: u64,
     /// How long an idle tick (nothing due) waits before re-scanning, absent an earlier wake.
     pub poll_interval: Duration,
@@ -274,6 +275,11 @@ impl IndexScheduler {
         config: SchedulerConfig,
         inject_spawn_failure: bool,
     ) -> Result<Self, StorageError> {
+        if config.batch_size == 0 {
+            return Err(StorageError::InvalidArgument {
+                reason: "the scheduler segment size must be at least one entry",
+            });
+        }
         let shared = Arc::new(SchedulerShared::new());
 
         // Step 1: claim the singleton BEFORE reserving or spawning (race-free at the storage seam).

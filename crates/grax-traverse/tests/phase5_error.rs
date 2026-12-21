@@ -45,6 +45,7 @@ fn storage_variant(e: &StorageError) -> &'static str {
         StorageError::SchedulerAlreadyRunning => "SchedulerAlreadyRunning",
         StorageError::MemoryConfigInvalid { .. } => "MemoryConfigInvalid",
         StorageError::WriteTooLarge { .. } => "WriteTooLarge",
+        StorageError::InvalidArgument { .. } => "InvalidArgument",
         StorageError::IndexEncodingError { .. } => "IndexEncodingError",
         StorageError::IndexAlreadyExists { .. } => "IndexAlreadyExists",
         StorageError::IndexNotFound { .. } => "IndexNotFound",
@@ -84,6 +85,7 @@ fn every_storage_error() -> Vec<StorageError> {
         StorageError::WriteTooLarge {
             reason: WTL_SECRET.to_owned(),
         },
+        StorageError::InvalidArgument { reason: "size" },
         StorageError::IndexEncodingError {
             label: IAE_LABEL,
             prop: IAE_PROP,
@@ -470,7 +472,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
     let names: BTreeSet<_> = all.iter().map(storage_variant).collect();
     assert_eq!(
         names.len(),
-        28,
+        29,
         "every StorageError variant is constructed once"
     );
 
@@ -490,7 +492,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
         }
         wrapped += 1;
     }
-    assert_eq!(wrapped, 27);
+    assert_eq!(wrapped, 28);
 }
 
 #[test]

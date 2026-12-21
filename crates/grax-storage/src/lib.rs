@@ -117,7 +117,7 @@ use grax_core::{
 ///
 /// | Class | Variants |
 /// |---|---|
-/// | request-scoped | `Io`, `Codec`, `UnsupportedFile`, `MigrationRequired`, `TargetExists`, `MissingEndpoint`, `MissingNode`, `MissingEdge`, `NodeHasEdges`, `CounterOverflow`, `DatabaseBusy`, `Busy`, `BulkIngestActive`, `Cancelled`, `DeadlineExceeded`, `SchedulerAlreadyRunning`, `MemoryConfigInvalid`, `WriteTooLarge`, `IndexEncodingError`, `IndexAlreadyExists`, `IndexNotFound`, `IndexJobNotFound`, `Resource` |
+/// | request-scoped | `Io`, `Codec`, `UnsupportedFile`, `MigrationRequired`, `TargetExists`, `MissingEndpoint`, `MissingNode`, `MissingEdge`, `NodeHasEdges`, `CounterOverflow`, `DatabaseBusy`, `Busy`, `BulkIngestActive`, `Cancelled`, `DeadlineExceeded`, `SchedulerAlreadyRunning`, `MemoryConfigInvalid`, `WriteTooLarge`, `InvalidArgument`, `IndexEncodingError`, `IndexAlreadyExists`, `IndexNotFound`, `IndexJobNotFound`, `Resource` |
 /// | store-degraded | `NoSpace`, `BackgroundFailure`, `WriteStopped`, `CommitSequenceExhausted` |
 /// | store-unusable | `Corrupt` |
 ///
@@ -211,6 +211,10 @@ pub enum StorageError {
     MemoryConfigInvalid { reason: String },
     #[error("write too large: {reason}")]
     WriteTooLarge { reason: String },
+    /// A request argument that can never be valid, whatever the store holds (for example a zero
+    /// segment size). Refused before anything is read or written.
+    #[error("invalid argument: {reason}")]
+    InvalidArgument { reason: &'static str },
     /// An `Online` generation must remain exact (ADR-030): a `SET`/create that would make
     /// `(label, prop)`'s indexed value unencodable fails the **entire** user transaction (the
     /// `WriteTxn` is poisoned, mirroring [`StorageError::WriteTooLarge`]) rather than silently
@@ -334,6 +338,7 @@ impl StorageError {
             StorageError::SchedulerAlreadyRunning => grax_core::ErrorCode::SchedulerAlreadyRunning,
             StorageError::MemoryConfigInvalid { .. } => grax_core::ErrorCode::InvalidConfiguration,
             StorageError::WriteTooLarge { .. } => grax_core::ErrorCode::WriteTooLarge,
+            StorageError::InvalidArgument { .. } => grax_core::ErrorCode::InvalidArgument,
             StorageError::IndexEncodingError { .. } => grax_core::ErrorCode::IndexEncodingError,
             StorageError::IndexAlreadyExists { .. } => grax_core::ErrorCode::IndexAlreadyExists,
             StorageError::IndexNotFound { .. } => grax_core::ErrorCode::IndexNotFound,

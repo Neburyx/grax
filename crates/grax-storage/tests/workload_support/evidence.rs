@@ -4,8 +4,8 @@
 
 use super::{row_figures, Config, Recorder, ResidentSource, LIFECYCLE_LIMIT, MIB};
 use grax_storage::{
-    Availability, ConformanceReport, ConformanceSample, EngineObservation, PressureState,
-    ResidentSize, Row, RowOutcome, StorageError, Verdict,
+    Availability, ConformanceReport, ConformanceSample, EngineObservation, MemoryConfig,
+    PressureState, ResidentSize, Row, RowOutcome, StorageError, Verdict, WriteLimits,
 };
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -56,16 +56,26 @@ pub fn evidence_config(which: Which) -> Config {
     config
 }
 
+/// The write-buffer limit a `MemoryConfig` implies: the percentage applied to quotient and
+/// remainder of the store budget separately, rounded down (the library's own rule).
+fn write_buffer_limit(memory: &MemoryConfig) -> usize {
+    let percent = usize::from(memory.write_buffer_percent);
+    (memory.store_cache / 100) * percent + (memory.store_cache % 100) * percent / 100
+}
+
+/// The effective configuration with every field: the memory configuration (thresholds included)
+/// and the write limits, for the first open and for the changed-budget reopen leg.
 pub fn describe_config(c: &Config) -> String {
+    let leg = |memory: MemoryConfig, limits: WriteLimits| {
+        format!(
+            "{memory:?} (derived write buffer limit {}) {limits:?}",
+            write_buffer_limit(&memory)
+        )
+    };
     format!(
-        "total_ceiling {} store_cache {} write_buffer_percent 25 max_write_bytes {}; reopen leg: \
-         total_ceiling {} store_cache {} max_write_bytes {}; sampler cadence {} ms",
-        c.total_ceiling,
-        c.store_cache,
-        c.max_write_bytes,
-        c.changed.0,
-        c.changed.1,
-        c.changed.2,
+        "{}; reopen leg: {}; sampler cadence {} ms",
+        leg(c.memory(), c.limits()),
+        leg(c.changed_memory(), c.changed_limits()),
         c.sample_every.as_millis()
     )
 }
@@ -134,7 +144,10 @@ fn reaped(child: &mut std::process::Child, until: Instant) -> Option<std::proces
 /// a helper thread, and a program still running at the bound is killed. If its end cannot be
 /// confirmed shortly after, the read fails and says so; nothing waits without a limit.
 pub fn run_within(program: &str, args: &[&str]) -> Result<String, String> {
-    if let Some(stuck) = stuck() {
+    // Held from the check through the command's end and the publication of a stuck state, so
+    // no command starts after another recorded an unconfirmed end.
+    let mut stuck_state = STUCK.lock().unwrap();
+    if let Some(stuck) = &*stuck_state {
         return Err(format!("{program} not started: {stuck}"));
     }
     let mut child = std::process::Command::new(program)
@@ -160,7 +173,7 @@ pub fn run_within(program: &str, args: &[&str]) -> Result<String, String> {
                 Some(_) => Err(format!("{program} did not finish in time")),
                 None => {
                     let message = format!("{program} did not finish and was not confirmed ended");
-                    STUCK.lock().unwrap().get_or_insert(message.clone());
+                    stuck_state.get_or_insert(message.clone());
                     Err(message)
                 }
             }
@@ -263,12 +276,14 @@ pub fn raw_line(workload: &str, index: usize, sample: &ConformanceSample) -> Str
             pressure: p,
         } => {
             detail += &format!(
-                " state={:?} signals={:?} unverified={:?} thresholds={:?} engine_figures={:?}",
+                " state={:?} signals={:?} unverified={:?} thresholds={:?} engine_figures={:?} classes={:?} native_overhead={:?}",
                 p.state,
                 p.signals,
                 p.unverified,
                 sample.thresholds(),
-                a.engine
+                a.engine,
+                a.classes,
+                a.native_overhead
             );
             let (w, c) = (&a.engine.write_buffers, &a.engine.shared_cache);
             format!(

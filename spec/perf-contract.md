@@ -161,8 +161,8 @@ etiquette *and*, per the caveat, the performant choice); any future auto-sizing 
 
 Both are caller-driven **observations**; nothing acts on them. They separate two kinds of bound. The
 governor's ceiling is **enforced**: it refuses elastic reservations that would pass it, so governed use above the
-ceiling is a defect. The engine's bounds (the write-buffer limit, the cache capacity, the pinned share)
-and the resident-memory ceiling are **soft**: they are measured, and an excess is reported as drift.
+ceiling is a defect. The engine's bounds (the write-buffer limit and the cache capacity; pinned bytes are
+compared with the full cache capacity) and the resident-memory ceiling are **soft**: they are measured, and an excess is reported as drift.
 
 - **`Database::memory_pressure`** classifies one observation as `Normal` or `Pressure`, with the signals
   raised. There are four, each a percentage threshold of a bound: governed use against the governor's
@@ -171,7 +171,8 @@ and the resident-memory ceiling are **soft**: they are measured, and an excess i
   usage against the capacity (each raised only **strictly above** its threshold; equality is no signal).
   The classification is stateless and clears as soon as no signal is raised. The thresholds are given at
   create or open, and their defaults are provisional: not derived from a measurement, with no claim that
-  they suit any deployment. Resident size never enters it. A figure that **failed** to read is listed as
+  they suit any deployment. The pinned percentage (default 50) controls only the pinned **signal**; the
+  conformance comparison of pinned bytes is against the full cache capacity. Resident size never enters it. A figure that **failed** to read is listed as
   unverified and never counted clear; a figure the engine does not expose is an expected gap, neither a
   failure nor listed; and an error from the accounting read itself is returned by the call.
 - **The conformance check** (`ConformanceSample`, `assess`) takes samples when the caller takes them:

@@ -753,11 +753,21 @@ fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
     }
 }
 
+type PressureOutcomes = (usize, BTreeMap<String, usize>);
+
+/// Each finished workload's pressure outcomes by name, kept whether or not the probe retains
+/// samples, for the union check.
+static PRESSURE: Mutex<BTreeMap<String, PressureOutcomes>> = Mutex::new(BTreeMap::new());
+
 /// The checks every workload ends with: no governed signal at this configuration, the series
 /// assessed, conformance asserted, and a sample from the sampler thread in it.
 fn finish(name: &str, recorder: &Recorder) -> ConformanceReport {
     // Assessed and printed first, so a failed required sample is reported as what it is.
     let report = recorder.report();
+    PRESSURE
+        .lock()
+        .unwrap()
+        .insert(name.to_owned(), recorder.pressure_outcomes());
     evidence::capture(name, recorder, &report);
     assert_conforms(name, &report);
     assert_sampler_ran(&report);
@@ -1141,7 +1151,7 @@ pub fn workload_close_reopen(config: &Config, base: &Path) -> ConformanceReport 
 }
 
 /// Every workload's report, with its name: none has a `Defect` or an `Incomplete`, and every
-/// drift row is listed.
+/// drift row and the pressure outcomes are listed.
 pub fn union_check(reports: &[(&str, &ConformanceReport)]) {
     for (name, report) in reports {
         let mut drift: BTreeMap<String, usize> = BTreeMap::new();
@@ -1150,8 +1160,14 @@ pub fn union_check(reports: &[(&str, &ConformanceReport)]) {
                 *drift.entry(format!("{:?}", row.row)).or_default() += 1;
             }
         }
+        let (pressured, signals) = PRESSURE
+            .lock()
+            .unwrap()
+            .get(*name)
+            .cloned()
+            .unwrap_or_else(|| panic!("union: {name}: no pressure outcomes were recorded"));
         println!(
-            "union: {name}: {:?}, drift rows by figure {drift:?}",
+            "union: {name}: {:?}, drift rows by figure {drift:?}; {pressured} samples in the pressure state, signals {signals:?}",
             report.verdict
         );
         assert!(

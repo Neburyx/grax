@@ -191,6 +191,21 @@ mod tests {
         assert_eq!((def.total_ceiling, def.store_cache), (1 << 30, 256 << 20));
         assert_eq!(def.changed, (512 << 20, 128 << 20, 64 << 20));
         assert!(!min.quiet_governed && def.sample_every.as_millis() == 100);
+        let text = describe_config(&min);
+        for needed in [
+            "total_ceiling: 67108864",
+            "write_buffer_percent: 25",
+            "governed_percent: 80",
+            "pinned_percent_of_capacity: 50",
+            "derived write buffer limit 4194304",
+            "max_write_bytes: 8388608",
+            "max_write_mutations",
+            "max_index_job_history",
+            "reopen leg: MemoryConfig { total_ceiling: 134217728",
+            "derived write buffer limit 8388608",
+        ] {
+            assert!(text.contains(needed), "{needed}: {text}");
+        }
         assert_eq!(parse_ps_rss(" 2048\n"), Ok(2048 * 1024));
         assert!(parse_ps_rss("RSS").is_err());
         let clean = "# branch.oid 0123456789abcdef\n# branch.head main\n";
@@ -301,7 +316,7 @@ mod tests {
             "aarch64",
             "macos",
             "grax revision: unavailable",
-            "configuration default: total_ceiling 1073741824",
+            "configuration default: MemoryConfig { total_ceiling: 1073741824",
             workload_support::LIFECYCLE_LIMIT,
             "resident source ps; baseline Ok(Available(1))",
             "max resident: 7",

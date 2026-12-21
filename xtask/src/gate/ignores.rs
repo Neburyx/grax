@@ -33,7 +33,7 @@ pub fn expected_ignored(leg: RuntimeLeg) -> Vec<&'static str> {
 
 fn run_by_hand(leg: RuntimeLeg) -> &'static [&'static str] {
     match leg {
-        RuntimeLeg::Workspace => &[CHECKED_CORPUS_WRITER],
+        RuntimeLeg::Workspace => &[CHECKED_CORPUS_WRITER, EVIDENCE_PROBE],
         RuntimeLeg::Bench => &[BENCH_NEO4J_DIFFERENTIAL],
         RuntimeLeg::Query | RuntimeLeg::ControlTest => &[],
     }
@@ -41,6 +41,9 @@ fn run_by_hand(leg: RuntimeLeg) -> &'static [&'static str] {
 
 /// The checked-corpus writer: run by hand to regenerate the committed fixtures.
 const CHECKED_CORPUS_WRITER: &str = "grax-wire::fixture_corpus regenerate_checked_corpus";
+
+/// The memory evidence probe: run by hand, with its opt-in variables, on a supervised host.
+const EVIDENCE_PROBE: &str = "grax-storage::workload_evidence evidence_probe";
 
 /// The differential against a live Neo4j server, which the bench leg does not have.
 pub const BENCH_NEO4J_DIFFERENTIAL: &str =
@@ -294,12 +297,15 @@ mod tests {
     fn the_expected_sets_are_the_recorded_ones() {
         assert_eq!(
             run_by_hand(RuntimeLeg::Workspace),
-            ["grax-wire::fixture_corpus regenerate_checked_corpus"]
+            [
+                "grax-wire::fixture_corpus regenerate_checked_corpus",
+                EVIDENCE_PROBE
+            ]
         );
         assert_eq!(run_by_hand(RuntimeLeg::Bench), [BENCH_NEO4J_DIFFERENTIAL]);
         assert!(run_by_hand(RuntimeLeg::Query).is_empty());
         assert!(run_by_hand(RuntimeLeg::ControlTest).is_empty());
-        // Together the legs hold the two run by hand and every entry of the two named lists, each
+        // Together the legs hold the three run by hand and every entry of the two named lists, each
         // in one leg and once.
         let mut all = Vec::new();
         for leg in RuntimeLeg::ALL {
@@ -309,7 +315,7 @@ mod tests {
         }
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(unique.len(), all.len());
-        assert_eq!(all.len(), 2 + COPY_CONTRACT.len() + OPEN_DIFFERENCES.len());
+        assert_eq!(all.len(), 3 + COPY_CONTRACT.len() + OPEN_DIFFERENCES.len());
         assert!(expected_ignored(RuntimeLeg::ControlTest).is_empty());
     }
 
@@ -410,7 +416,11 @@ mod tests {
         let mut recorded = listed(&COPY_CONTRACT, "copy contract");
         recorded.extend(listed(&OPEN_DIFFERENCES, "open difference"));
         recorded.extend(listed(
-            &[CHECKED_CORPUS_WRITER, BENCH_NEO4J_DIFFERENTIAL],
+            &[
+                CHECKED_CORPUS_WRITER,
+                EVIDENCE_PROBE,
+                BENCH_NEO4J_DIFFERENTIAL,
+            ],
             "run by hand",
         ));
         marked.sort();

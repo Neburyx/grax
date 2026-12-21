@@ -92,7 +92,8 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
 
 ### 4a. Memory configuration — ceiling, store budget and write-buffer share (ADR-070)
 
-Three configurable numbers (`MemoryConfig`, set at open alongside `WriteLimits`), **not** one:
+Three budget parameters (`MemoryConfig`, set at open alongside `WriteLimits`), **not** one. `MemoryConfig` also carries
+the four pressure thresholds (§4b: percentages of 1 to 100, validated at open, with provisional defaults):
 - **`total_ceiling`** — the per-`Database` memory budget above (this hard floor), enforced over the
   governor's reservations. The primary operator knob.
 - **`store_cache`** — the selected store's user-space block-cache size, a **fixed** line item in
@@ -155,6 +156,57 @@ etiquette *and*, per the caveat, the performant choice); any future auto-sizing 
 > cache. Raise `store_cache` only if profiling shows a store-cache miss
 > (not an OS-cache miss) is the bottleneck. The setting sizes the engine's block cache and write buffers and the governor's reservation together.
 > (redb history: cache size was an RSS knob, not a latency knob, when the file fit OS RAM.)
+
+### 4b. What the pressure classification and the conformance check show
+
+Both are caller-driven **observations**; nothing acts on them. They separate two kinds of bound. The
+governor's ceiling is **enforced**: it refuses elastic reservations that would pass it, so governed use above the
+ceiling is a defect. The engine's bounds (the write-buffer limit, the cache capacity, the pinned share)
+and the resident-memory ceiling are **soft**: they are measured, and an excess is reported as drift.
+
+- **`Database::memory_pressure`** classifies one observation as `Normal` or `Pressure`, with the signals
+  raised. There are four, each a percentage threshold of a bound: governed use against the governor's
+  ceiling (raised on **reaching** the threshold, because the governor never lets use pass its ceiling),
+  and write-buffer usage against its limit, shared-cache usage against its capacity and pinned cache
+  usage against the capacity (each raised only **strictly above** its threshold; equality is no signal).
+  The classification is stateless and clears as soon as no signal is raised. The thresholds are given at
+  create or open, and their defaults are provisional: not derived from a measurement, with no claim that
+  they suit any deployment. Resident size never enters it. A figure that **failed** to read is listed as
+  unverified and never counted clear; a figure the engine does not expose is an expected gap, neither a
+  failure nor listed; and an error from the accounting read itself is returned by the call.
+- **The conformance check** (`ConformanceSample`, `assess`) takes samples when the caller takes them:
+  **no thread, timer or watchdog runs in the background**. It compares a series with the bounds and
+  reports a verdict, always with every row and finding listed:
+  - `Defect`: governed use over the ceiling; a signal the accounting calls for that the carried
+    classification lacks; a carried classification that differs from the recomputed one.
+  - `Incomplete`: something required could not be read or applied: a figure of a live sample that failed
+    to read, an engine read that failed, a required resident reading or baseline missing, no live
+    sample, or an empty series.
+  - `Drift`: an excess over a soft bound (the write-buffer limit can be exceeded and is, as memtables
+    kept for conflict checking stay charged; resident size and its growth are compared with the ceiling
+    in the same way). It is reported, and is not a defect.
+  - `Conforms`: none of the above.
+  The highest applies (`Defect`, then `Incomplete`, then `Drift`, then `Conforms`). A verdict covers
+  the listed samples only, says nothing about what happened between them, and each sample reads its
+  figures one after another, so it is **not an atomic snapshot**.
+- **Resident size** is the measuring process's own and covers everything in it. The library reads it
+  only on Linux (`/proc/self/status`); elsewhere a caller may supply a reading, which the library cannot
+  verify. Native allocations beyond what the engine exposes are not accounted and no floor for them is
+  derived; compaction and iterator memory are not exposed.
+- **Close and reopen** are sampled by a 1 ms sampler between marks set just before and cleared just
+  after each call, not at the call's own boundaries, so a sample may fall just outside the call, and a
+  window that passes between two samples fails its witness. During those windows the sampler holds only
+  a governor handle and the resident reader, so engine figures are not read; the claim there is limited
+  to the governor and resident figures.
+- **What the tests cover.** Five workloads run at a **minimum budget only** (a 64 MiB ceiling, a
+  16 MiB store cache giving a 4 MiB write-buffer limit, an 8 MiB write bound): writes up to the bound,
+  readers holding cursors beside writes, maintenance with a contending writer, a backup with writes
+  offered, and a close and reopen with a reopen at a changed budget. The sampler runs every 25 ms plus a
+  sample after each step. Off Linux the resident reading is a fixed injected figure, so those runs do
+  not measure resident memory. A run at the default budget with real resident readings has not been
+  made; a probe for it exists and has not been run. No timing is recorded.
+- **The server does not consume this state.** There is no endpoint, wire field, metric or readiness
+  policy for it; that is later work.
 
 ## 5. Workloads (goals measured per workload)
 

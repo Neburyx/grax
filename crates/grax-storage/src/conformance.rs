@@ -504,7 +504,8 @@ fn reading<T: Copy>(
     }
 }
 
-/// Assesses a series of samples. Pure: it reads nothing.
+/// Assesses a series of samples. Pure: it reads nothing. The verdict covers the listed samples
+/// and the rows they allow, nothing between them and nothing about any other configuration.
 pub fn assess(options: &AssessOptions, samples: &[ConformanceSample]) -> ConformanceReport {
     let mut rows = Vec::new();
     let mut findings = Vec::new();

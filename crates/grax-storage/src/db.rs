@@ -2134,12 +2134,43 @@ impl Database {
     /// measurement, not a sample of this database; no floor is established and nothing is reserved
     /// or validated against it). Rows are read one after another, not at one instant.
     pub fn memory_accounting(&self) -> Result<crate::MemoryAccounting, StorageError> {
-        Ok(crate::MemoryAccounting {
+        Ok(self.accounting_from(self.core.owner.engine_memory()?))
+    }
+
+    /// [`Database::memory_accounting`] with one engine property's answer replaced, assembled by the
+    /// same path: the property `property` of the family `family` answers `answer`.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn memory_accounting_overriding_for_test(
+        &self,
+        family: &str,
+        property: &str,
+        answer: Result<u64, String>,
+    ) -> Result<crate::MemoryAccounting, StorageError> {
+        Ok(self.accounting_from(
+            self.core
+                .owner
+                .engine_memory_overriding_for_test(family, property, answer)?,
+        ))
+    }
+
+    fn accounting_from(&self, engine: crate::EngineMemory) -> crate::MemoryAccounting {
+        let classes =
+            crate::memory_accounting::build_classes(&crate::memory_accounting::ClassInputs {
+                engine: &engine,
+                write_lane_bytes: self.write_lane_bytes(),
+                foreground_in_use: self.core.governor.in_use_by(MemoryOwner::WriteOverlay),
+                max_open_read_txns: self.max_open_read_txns(),
+                open_reads: self.open_read_txn_count(),
+                query_in_use: self.core.governor.in_use_by(MemoryOwner::Query),
+            });
+        crate::MemoryAccounting {
             governor_ceiling: self.core.governor.cap(),
             governor_in_use: self.core.governor.in_use(),
-            engine: self.core.owner.engine_memory()?,
+            engine,
             native_overhead: crate::NativeOverheadEvidence::recorded(),
-        })
+            classes,
+        }
     }
 
     /// The fixed store-budget reservation in bytes (ADR-070; the block cache and write buffers share it) — the actual `MemoryOwner::StoreCache`

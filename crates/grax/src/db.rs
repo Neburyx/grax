@@ -85,17 +85,21 @@ struct FacadeInner {
 /// are **distinct** ADR-070 terms and must not be summed into a single floor.
 #[derive(Clone, Copy, Debug)]
 pub struct DatabaseCapacity {
-    /// The per-database engine-owned RSS ceiling — the [`MemoryGovernor`] cap.
+    /// The per-database ceiling on what the [`MemoryGovernor`] will reserve: the governor's cap. It
+    /// bounds reservations, not resident memory; native-engine memory beyond the cache is reported
+    /// by the memory observation, not reserved or limited here.
     pub total_ceiling: usize,
     /// The selected store's fixed budget reservation, shared by its block cache and write buffers
     /// (`MemoryOwner::StoreCache`).
     pub store_cache: usize,
-    /// The non-`store_cache` fixed floors (currently the dictionary read cache reservation).
+    /// The non-`store_cache` fixed floors: the dictionary read cache reservation only. No
+    /// reservation is held for native overhead.
     pub fixed_floors: usize,
     /// The write lane: `WriteLimits::max_write_bytes`, the bytes a foreground write transaction may
     /// reserve from the governor while it grows.
     pub write_lane: usize,
-    /// The configured bound on concurrently-open read snapshots (`WriteLimits::max_open_read_txns`).
+    /// The configured limit on the number of concurrently-open read snapshots
+    /// (`WriteLimits::max_open_read_txns`): a count, which implies no limit on their bytes.
     pub max_open_read_txns: u64,
 }
 

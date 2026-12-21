@@ -185,6 +185,272 @@ impl NativeOverheadEvidence {
     }
 }
 
+/// Which kind of memory a class is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemoryCategory {
+    /// Memory Grax charges to its governor or that the engine charges to its shared cache.
+    Charged,
+    /// Memory held by pins or by reads in flight, which cannot be given back on demand.
+    Pinned,
+    /// Memory the engine and process use beyond what is charged. Reported only: nothing is
+    /// reserved or validated for it.
+    NativeOverhead,
+}
+
+/// What a class is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemoryClassName {
+    SharedCache,
+    WriteBuffers,
+    ForegroundWriteBatches,
+    PinnedCachePressure,
+    GovernedReadReservations,
+    CompactionWork,
+    NativeOverhead,
+}
+
+/// What kind of limit a bound is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BoundKind {
+    /// A capacity the engine is configured with. It is not a hard ceiling: the engine may hold
+    /// more, and how much and for how long is not bounded here.
+    Capacity,
+    /// A threshold the engine acts on but does not enforce as a ceiling.
+    SoftThreshold,
+    /// A configured limit Grax enforces.
+    ConfiguredLimit,
+    /// A configured limit on a count, which implies no limit on bytes.
+    CountLimit,
+    /// A capacity the engine does not enforce for this class.
+    SoftCapacity,
+    /// No bound exists, for the reason given.
+    None(&'static str),
+}
+
+/// The unit of a bound's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BoundUnit {
+    Bytes,
+    Count,
+}
+
+/// A class's bound: its kind, and its value in `unit` when it has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClassBound {
+    pub kind: BoundKind,
+    pub value: Option<u64>,
+    pub unit: BoundUnit,
+}
+
+/// A class's use, and whether it could be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClassUse {
+    /// The figure, read.
+    Available(u64),
+    /// A figure that covers only part of the class, with what is missing.
+    Partial(u64, &'static str),
+    /// The engine, or its safe binding, gives no such figure; never an estimate.
+    NotExposed(&'static str),
+    /// Reading the figure failed; the other classes are unaffected. The error's classification and
+    /// its detail are both kept.
+    Failed {
+        code: grax_core::ErrorCode,
+        detail: String,
+    },
+}
+
+impl ClassUse {
+    fn from_figure(figure: &Figure<u64>, partial: Option<&'static str>) -> Self {
+        match (figure, partial) {
+            (Ok(Availability::Available(value)), Some(reason)) => ClassUse::Partial(*value, reason),
+            (Ok(Availability::Available(value)), None) => ClassUse::Available(*value),
+            (Ok(Availability::NotExposed(reason)), _) => ClassUse::NotExposed(reason),
+            (Err(error), _) => ClassUse::Failed {
+                code: error.code(),
+                detail: error.to_string(),
+            },
+        }
+    }
+}
+
+/// A figure read beside a class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClassContext {
+    pub label: &'static str,
+    pub unit: BoundUnit,
+    pub value: ClassUse,
+}
+
+/// One class of memory with its category, bound, use and availability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemoryClass {
+    pub name: MemoryClassName,
+    pub category: MemoryCategory,
+    pub bound: ClassBound,
+    pub used: ClassUse,
+    /// Figures read beside this class.
+    pub context: Vec<ClassContext>,
+    /// What overlaps with other classes, and what is missing.
+    pub note: &'static str,
+}
+
+/// What the class rows are built from: measured figures only.
+pub(crate) struct ClassInputs<'a> {
+    pub engine: &'a EngineMemory,
+    pub write_lane_bytes: usize,
+    pub foreground_in_use: usize,
+    pub max_open_read_txns: u64,
+    pub open_reads: u64,
+    pub query_in_use: usize,
+}
+
+fn bytes_bound(kind: BoundKind, value: usize) -> ClassBound {
+    ClassBound {
+        kind,
+        value: Some(value as u64),
+        unit: BoundUnit::Bytes,
+    }
+}
+
+fn no_bound(reason: &'static str) -> ClassBound {
+    ClassBound {
+        kind: BoundKind::None(reason),
+        value: None,
+        unit: BoundUnit::Bytes,
+    }
+}
+
+fn context(label: &'static str, unit: BoundUnit, value: ClassUse) -> ClassContext {
+    ClassContext { label, unit, value }
+}
+
+/// The seven classes. A figure that failed to read fails only the rows that use it.
+pub(crate) fn build_classes(input: &ClassInputs<'_>) -> Vec<MemoryClass> {
+    let engine = input.engine;
+    let bytes = BoundUnit::Bytes;
+    vec![
+        MemoryClass {
+            name: MemoryClassName::SharedCache,
+            category: MemoryCategory::Charged,
+            bound: bytes_bound(BoundKind::Capacity, engine.shared_cache.configured_capacity),
+            used: ClassUse::Available(engine.shared_cache.usage as u64),
+            context: Vec::new(),
+            note: "blocks and the write-buffer manager's charges; overlaps the write-buffer and \
+                   pinned rows",
+        },
+        MemoryClass {
+            name: MemoryClassName::WriteBuffers,
+            category: MemoryCategory::Charged,
+            bound: bytes_bound(
+                BoundKind::SoftThreshold,
+                engine.write_buffers.configured_limit,
+            ),
+            used: ClassUse::Available(engine.write_buffers.usage as u64),
+            context: vec![
+                context(
+                    "overshoot",
+                    bytes,
+                    ClassUse::Available(engine.write_buffers.overshoot as u64),
+                ),
+                context(
+                    "active memtables",
+                    bytes,
+                    ClassUse::from_figure(&engine.memtable_active, None),
+                ),
+                context(
+                    "active and unflushed memtables",
+                    bytes,
+                    ClassUse::from_figure(&engine.memtable_unflushed, None),
+                ),
+                context(
+                    "memtables including flushed ones kept for conflict checking",
+                    bytes,
+                    ClassUse::from_figure(&engine.memtable_retained, None),
+                ),
+            ],
+            note: "the limit is a threshold, not a ceiling: memtables kept for conflict checking \
+                   stay charged, and the overshoot is what was observed, not a bound",
+        },
+        MemoryClass {
+            name: MemoryClassName::ForegroundWriteBatches,
+            category: MemoryCategory::Charged,
+            bound: bytes_bound(BoundKind::ConfiguredLimit, input.write_lane_bytes),
+            used: ClassUse::Available(input.foreground_in_use as u64),
+            context: Vec::new(),
+            note: "the governor's write-overlay charge for foreground write transactions; \
+                   maintenance writes are exempt",
+        },
+        MemoryClass {
+            name: MemoryClassName::PinnedCachePressure,
+            category: MemoryCategory::Pinned,
+            bound: bytes_bound(
+                BoundKind::SoftCapacity,
+                engine.shared_cache.configured_capacity,
+            ),
+            used: ClassUse::Partial(
+                engine.shared_cache.pinned_usage as u64,
+                "block-only and read-only pinned bytes are not exposed",
+            ),
+            context: Vec::new(),
+            note:
+                "pinned entries include the level-0 index and filter blocks and the write-buffer \
+                   manager's charges, so this overlaps the shared-cache row",
+        },
+        MemoryClass {
+            name: MemoryClassName::GovernedReadReservations,
+            category: MemoryCategory::Pinned,
+            bound: ClassBound {
+                kind: BoundKind::CountLimit,
+                value: Some(input.max_open_read_txns),
+                unit: BoundUnit::Count,
+            },
+            used: ClassUse::NotExposed(
+                "cursor charges share the query owner and are not attributable",
+            ),
+            context: vec![
+                context(
+                    "query bytes in use",
+                    bytes,
+                    ClassUse::Available(input.query_in_use as u64),
+                ),
+                context(
+                    "open read transactions",
+                    BoundUnit::Count,
+                    ClassUse::Available(input.open_reads),
+                ),
+            ],
+            note: "a limit on the number of reads implies no limit on their bytes",
+        },
+        MemoryClass {
+            name: MemoryClassName::CompactionWork,
+            category: MemoryCategory::NativeOverhead,
+            bound: no_bound("no native-overhead allowance exists"),
+            used: ClassUse::from_figure(&engine.compaction_memory, None),
+            context: Vec::new(),
+            note: "reported only; nothing is reserved for it",
+        },
+        MemoryClass {
+            name: MemoryClassName::NativeOverhead,
+            category: MemoryCategory::NativeOverhead,
+            bound: no_bound("no native-overhead floor is established"),
+            used: ClassUse::from_figure(
+                &engine.table_readers,
+                Some("table-reader bytes only; the recorded readings are in `native_overhead`"),
+            ),
+            context: Vec::new(),
+            note: "reported only; nothing is reserved or validated against it",
+        },
+    ]
+}
+
 /// The first memory-accounting observation of a database: the governor's ceiling and use, and the
 /// engine's own figures. The engine's rows overlap one another and are not part of the governor's
 /// use, so no total is given.
@@ -199,11 +465,202 @@ pub struct MemoryAccounting {
     /// The recorded native-overhead readings. A recorded measurement, not a sample of this
     /// database: nothing is reserved or validated against it.
     pub native_overhead: NativeOverheadEvidence,
+    /// The seven classes of memory, each with its category, bound, use and availability. They are
+    /// read one after another from the same observation and overlap as each row's note says, so
+    /// they are not added together.
+    pub classes: Vec<MemoryClass>,
 }
 
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+
+    fn engine() -> EngineMemory {
+        EngineMemory {
+            shared_cache: SharedCacheFigures {
+                configured_capacity: 64 * MIB,
+                usage: 10 * MIB,
+                pinned_usage: 2 * MIB,
+            },
+            write_buffers: WriteBufferFigures {
+                configured_limit: 16 * MIB,
+                usage: 21 * MIB,
+                overshoot: 5 * MIB,
+                configured_family_buffer: MIB / 2,
+            },
+            cache_capacity: Ok(Availability::Available(64 * MIB)),
+            memtable_active: Ok(Availability::Available(1000)),
+            memtable_unflushed: Ok(Availability::Available(2000)),
+            memtable_retained: Ok(Availability::Available(3000)),
+            table_readers: Ok(Availability::Available(4000)),
+            block_only_usage: Ok(Availability::NotExposed("gap")),
+            compaction_memory: Ok(Availability::NotExposed("compaction gap")),
+            iterator_memory: Ok(Availability::NotExposed("iterator gap")),
+        }
+    }
+
+    fn classes_of(engine: &EngineMemory) -> Vec<MemoryClass> {
+        build_classes(&ClassInputs {
+            engine,
+            write_lane_bytes: 8 * MIB,
+            foreground_in_use: 123,
+            max_open_read_txns: 1024,
+            open_reads: 2,
+            query_in_use: 456,
+        })
+    }
+
+    fn class(classes: &[MemoryClass], name: MemoryClassName) -> &MemoryClass {
+        classes.iter().find(|c| c.name == name).unwrap()
+    }
+
+    #[test]
+    fn there_are_seven_classes_in_three_categories() {
+        use MemoryCategory::*;
+        use MemoryClassName::*;
+        let engine = engine();
+        let classes = classes_of(&engine);
+        let got: Vec<_> = classes.iter().map(|c| (c.name, c.category)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (SharedCache, Charged),
+                (WriteBuffers, Charged),
+                (ForegroundWriteBatches, Charged),
+                (PinnedCachePressure, Pinned),
+                (GovernedReadReservations, Pinned),
+                (CompactionWork, MemoryCategory::NativeOverhead),
+                (
+                    MemoryClassName::NativeOverhead,
+                    MemoryCategory::NativeOverhead
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn bounds_and_uses_are_the_named_figures() {
+        use MemoryClassName::*;
+        let engine = engine();
+        let classes = classes_of(&engine);
+        let cache = class(&classes, SharedCache);
+        assert_eq!(cache.bound.value, Some(64 * MIB as u64));
+        assert_eq!(cache.bound.kind, BoundKind::Capacity);
+        assert_eq!(cache.used, ClassUse::Available(10 * MIB as u64));
+        let buffers = class(&classes, WriteBuffers);
+        assert_eq!(buffers.bound.kind, BoundKind::SoftThreshold);
+        assert_eq!(buffers.bound.value, Some(16 * MIB as u64));
+        assert_eq!(buffers.used, ClassUse::Available(21 * MIB as u64));
+        let context: Vec<_> = buffers
+            .context
+            .iter()
+            .map(|c| (c.label, c.unit, c.value.clone()))
+            .collect();
+        assert_eq!(
+            context,
+            vec![
+                (
+                    "overshoot",
+                    BoundUnit::Bytes,
+                    ClassUse::Available(5 * MIB as u64)
+                ),
+                (
+                    "active memtables",
+                    BoundUnit::Bytes,
+                    ClassUse::Available(1000)
+                ),
+                (
+                    "active and unflushed memtables",
+                    BoundUnit::Bytes,
+                    ClassUse::Available(2000)
+                ),
+                (
+                    "memtables including flushed ones kept for conflict checking",
+                    BoundUnit::Bytes,
+                    ClassUse::Available(3000)
+                ),
+            ]
+        );
+        let batches = class(&classes, ForegroundWriteBatches);
+        assert_eq!(batches.bound.value, Some(8 * MIB as u64));
+        assert_eq!(batches.used, ClassUse::Available(123));
+        let pinned = class(&classes, PinnedCachePressure);
+        assert_eq!(pinned.bound.kind, BoundKind::SoftCapacity);
+        assert!(matches!(pinned.used, ClassUse::Partial(v, _) if v == 2 * MIB as u64));
+    }
+
+    #[test]
+    fn reads_are_a_count_limit_with_no_byte_figure_and_gaps_stay_gaps() {
+        use MemoryClassName::*;
+        let engine = engine();
+        let classes = classes_of(&engine);
+        let reads = class(&classes, GovernedReadReservations);
+        assert_eq!(reads.bound.kind, BoundKind::CountLimit);
+        assert_eq!(reads.bound.unit, BoundUnit::Count);
+        assert_eq!(reads.bound.value, Some(1024));
+        assert!(matches!(reads.used, ClassUse::NotExposed(_)));
+        let context: Vec<_> = reads
+            .context
+            .iter()
+            .map(|c| (c.label, c.value.clone()))
+            .collect();
+        assert_eq!(
+            context,
+            vec![
+                ("query bytes in use", ClassUse::Available(456)),
+                ("open read transactions", ClassUse::Available(2)),
+            ]
+        );
+        let compaction = class(&classes, CompactionWork);
+        assert!(matches!(compaction.bound.kind, BoundKind::None(_)));
+        assert_eq!(compaction.bound.value, None);
+        assert_eq!(compaction.used, ClassUse::NotExposed("compaction gap"));
+        let native = class(&classes, MemoryClassName::NativeOverhead);
+        assert!(matches!(native.bound.kind, BoundKind::None(_)));
+        assert!(matches!(native.used, ClassUse::Partial(4000, _)));
+    }
+
+    #[test]
+    fn a_failed_figure_fails_only_the_rows_that_use_it() {
+        use MemoryClassName::*;
+        let mut engine = engine();
+        engine.table_readers = Err(StorageError::Corrupt("table readers".to_owned()));
+        engine.memtable_active = Err(StorageError::Corrupt("active".to_owned()));
+        let classes = classes_of(&engine);
+        assert_eq!(
+            class(&classes, MemoryClassName::NativeOverhead).used,
+            ClassUse::Failed {
+                code: grax_core::ErrorCode::Corruption,
+                detail: "corrupt record for table readers".to_owned(),
+            }
+        );
+        let buffers = class(&classes, WriteBuffers);
+        assert_eq!(buffers.used, ClassUse::Available(21 * MIB as u64));
+        let active = buffers
+            .context
+            .iter()
+            .find(|c| c.label == "active memtables")
+            .unwrap();
+        assert_eq!(
+            active.value,
+            ClassUse::Failed {
+                code: grax_core::ErrorCode::Corruption,
+                detail: "corrupt record for active".to_owned(),
+            }
+        );
+        assert_eq!(
+            buffers
+                .context
+                .iter()
+                .filter(|c| matches!(c.value, ClassUse::Available(_)))
+                .count(),
+            3
+        );
+        assert_eq!(
+            class(&classes, SharedCache).used,
+            ClassUse::Available(10 * MIB as u64)
+        );
+    }
 
     #[test]
     fn the_record_establishes_no_floor_and_says_what_it_is() {

@@ -64,7 +64,8 @@ pub use maintenance::{
     Observed, StoppedAt,
 };
 pub use memory_accounting::{
-    Availability, EngineMemory, Figure, MemoryAccounting, NativeOverheadCondition,
+    Availability, BoundKind, BoundUnit, ClassBound, ClassContext, ClassUse, EngineMemory, Figure,
+    MemoryAccounting, MemoryCategory, MemoryClass, MemoryClassName, NativeOverheadCondition,
     NativeOverheadEvidence, NativeOverheadFigure, SharedCacheFigures, WriteBufferFigures,
 };
 pub use open_report::{BudgetCheck, OpenPhase, OpenReport, OpenReportError, RecoveryBudget};

@@ -118,6 +118,20 @@ Three configurable numbers (`MemoryConfig`, set at open alongside `WriteLimits`)
   stage writes; they are not a bound, not a reservation and not a live reading, and no configuration
   is accepted or refused on them.
 
+  **The observation's classes** (`MemoryAccounting::classes`) are seven rows, each with a category,
+  a bound, a use and its availability, read one after another and not added together because some
+  overlap. *Charged*: the shared cache (capacity), the write buffers (a soft threshold, so memtables
+  kept for conflict checking can sit above it; the overshoot is observed, not a bound), and
+  foreground write batches (the write lane, the governor's write-overlay charge; maintenance writes
+  are exempt). *Pinned*: pinned cache pressure (a soft capacity, overlapping the shared-cache row;
+  block-only and read-only pinned bytes are not exposed, so it is partial) and governed read
+  reservations (a limit on the number of open reads, which implies no limit on bytes; the bytes
+  share the query owner and are not attributable per read, so the row is a stated gap with the query
+  bytes and the live read count beside it). *Native overhead*, reported only: compaction work (no
+  figure is exposed and no allowance exists) and the table-reader bytes (partial: the live table-reader bytes
+  only; the recorded readings above are a separate evidence record, not the remainder of this row). A figure the engine does not expose is a stated gap, never an
+  estimate.
+
 **Startup validation, reject before serving** (`MemoryConfigInvalid`): `store_cache + fixed_floors +
 write_lane ≤ total_ceiling` and the `write_buffer_percent` bounds above, where the **write lane** is `max_write_bytes` (a write transaction
 reserves its logical byte charge from the same governor, §4), and the **concurrency-covering guard**
@@ -134,12 +148,12 @@ etiquette *and*, per the caveat, the performant choice); any future auto-sizing 
 > page cache holds the file pages regardless** and a store cache would be a *second* cache on top →
 > **double-caching**. Therefore (a) the budget bounds the governor's reservations, not the
 > (uncontrollable, reclaimable) OS page cache, and not yet the engine's own block cache and write
-> buffers, which the adapter now sizes from `store_cache` but the governor does not yet account for; and (b) a large `store_cache` would **starve** the
+> buffers, which the adapter sizes from `store_cache` (the governor reserves the budget; the engine's actual usage is reported by the memory observation, not reserved separately); and (b) a large `store_cache` would **starve** the
 > OS cache of RAM and double-store pages — counterproductive at scale. The performant + scalable
 > posture is a **modest store cache + leave the bulk of RAM to the OS page cache**; the real levers
 > are physical-RAM provisioning (→ OS-cache hit rate), the concurrency budget, and the topology
-> cache. Once the adapter applies `store_cache`, raise it only if profiling shows a store-cache miss
-> (not an OS-cache miss) is the bottleneck. Today the setting changes the budget and not the engine.
+> cache. Raise `store_cache` only if profiling shows a store-cache miss
+> (not an OS-cache miss) is the bottleneck. The setting sizes the engine's block cache and write buffers and the governor's reservation together.
 > (redb history: cache size was an RSS knob, not a latency knob, when the file fit OS RAM.)
 
 ## 5. Workloads (goals measured per workload)

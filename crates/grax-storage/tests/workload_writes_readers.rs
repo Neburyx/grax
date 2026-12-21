@@ -12,11 +12,7 @@
 mod commit_matrix;
 mod workload_support;
 
-use grax_storage::PressureKind;
-use workload_support::{
-    assert_conforms, assert_overshoot_recorded, assert_sampler_ran, print_memory_figures,
-    run_bounded_child, run_readers, run_writes, Config, Recorder, Sampler, DONE,
-};
+use workload_support::{run_bounded_child, workload_readers, workload_writes, Config, DONE};
 
 /// Runs in the child of each scenario.
 #[test]
@@ -26,32 +22,11 @@ fn workload_child_entrypoint() {
     };
     let path = std::path::PathBuf::from(std::env::var("GRAX_CRASH_DB").expect("GRAX_CRASH_DB"));
     let config = Config::gate();
-    let recorder = Recorder::new(config);
-    let db = config.create(&path);
-    let sampler = Sampler::spawn(&db, &recorder, config.sample_every);
     match scenario.as_str() {
-        "writes" => {
-            run_writes(&config, &db, &recorder);
-        }
-        "readers" => {
-            run_readers(&config, &db, &recorder);
-        }
+        "writes" => workload_writes(&config, &path),
+        "readers" => workload_readers(&config, &path),
         _ => return,
-    }
-    sampler.finish();
-    recorder.sample(&db, "end");
-    assert_eq!(
-        recorder.raised(PressureKind::GovernedUsage),
-        0,
-        "the governed signal is not expected at this configuration"
-    );
-    let report = recorder.report();
-    assert_conforms(&scenario, &report);
-    assert_sampler_ran(&report);
-    if scenario == "writes" {
-        assert_overshoot_recorded(&report);
-    }
-    print_memory_figures(&report);
+    };
     std::process::exit(DONE);
 }
 

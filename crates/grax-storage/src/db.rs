@@ -882,6 +882,31 @@ impl Database {
         )
     }
 
+    /// **Test seam**: [`Database::create_with_fault_plan_for_test`] under the write limits and
+    /// memory configuration the caller supplies, with a governor of that configuration's ceiling,
+    /// so a maintenance hold can run at a chosen budget. Gated like the other seams.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn create_with_fault_plan_and_config_for_test(
+        path: impl AsRef<Path>,
+        plan: FaultPlan,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+    ) -> Result<Self, StorageError> {
+        let governor = MemoryGovernor::new(memory.total_ceiling);
+        Self::create_admitted(
+            path.as_ref(),
+            limits,
+            Budget { governor, memory },
+            RecoveryConfig::default(),
+            Box::new(NoopEffectsSink),
+            |target, options| {
+                SelectedDatabaseOwner::create_with_fault_plan_for_test(target, options, plan)
+            },
+            |owner| owner.create_step_for_test(CreateStep::AfterInitCommit),
+        )
+    }
+
     /// **Test seam**: [`Database::create_with_config`] on a governor the caller supplies, so a test
     /// keeps a clone and reads what the database and any failure of the create leave reserved.
     /// Gated like the other seams.

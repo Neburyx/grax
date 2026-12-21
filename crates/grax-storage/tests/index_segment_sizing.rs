@@ -70,11 +70,12 @@ fn backfill_many_times_one_transaction_reaches_online_inside_the_limit() {
 
 #[test]
 fn the_derived_size_is_the_largest_that_provably_fits() {
-    // A last cleanup segment writes four fixed rows and a backfill segment two; every entry may
-    // cost three mutations. One mutation below the exact fit of n entries gives n - 1.
+    // A segment that goes on writes two fixed rows (cleanup finishing needs four, but only when it
+    // takes every remaining entry); every entry may cost three mutations. One mutation below the exact
+    // fit of n entries gives n - 1.
     for (kind, cap, first) in [
-        (Kind::Cleanup, 40, 3 * 12 + 2),
-        (Kind::Cleanup, 39, 3 * 11 + 2),
+        (Kind::Cleanup, 38, 3 * 12 + 2),
+        (Kind::Cleanup, 37, 3 * 11 + 2),
         (Kind::Backfill, 38, 3 * 12 + 2),
         (Kind::Backfill, 37, 3 * 11 + 2),
     ] {
@@ -121,30 +122,18 @@ fn the_size_assumes_every_value_is_new_so_repeated_values_stay_inside_the_limit(
 }
 
 #[test]
-fn a_limit_that_fits_one_entry_runs_single_entry_segments_charged_exactly_then_refuses_the_last() {
+fn a_limit_that_fits_one_entry_cleans_up_with_the_closing_writes_in_their_own_commit() {
     // Below seven mutations no entry count is provable, so one entry runs and is charged at its
-    // exact cost: two entries and two rows fit; the last needs the four closing writes and does not.
+    // exact cost: three entries with two rows each, then the four closing writes alone.
     let values = ints(3);
-    let fx = fixture(
-        "sz-one",
-        limits(6, DEFAULT_BYTES),
-        values.clone(),
-        Kind::Cleanup,
-    );
-    let before = fx.rows();
-    let log = run_until_refused(&fx, 512);
-    assert_eq!(log.iter().map(|s| s.0).collect::<Vec<_>>(), [5, 5]);
-
-    let twin = fixture("sz-one-ref", WriteLimits::default(), values, Kind::Cleanup);
-    for _ in 0..2 {
-        assert_eq!(
-            twin.db().run_index_job_segment(twin.job, 1).unwrap(),
-            SegmentOutcome::Progressed
-        );
-    }
-    assert_same_work(&fx, &twin.rows(), "after two single-entry segments");
-    assert_ne!(fx.rows(), before);
-    assert_eq!(fx.status(), Some(JobStatus::Dropping));
+    let expected = reference("sz-one-ref", Kind::Cleanup, &values);
+    let fx = fixture("sz-one", limits(6, DEFAULT_BYTES), values, Kind::Cleanup);
+    let commits = fx.db().commit_seq().unwrap();
+    let log = run_to_end(&fx, 512);
+    assert_eq!(log.iter().map(|s| s.0).collect::<Vec<_>>(), [5, 5, 5, 4]);
+    assert_eq!(fx.db().commit_seq().unwrap() - commits, 4);
+    assert_eq!(fx.status(), Some(JobStatus::Removed));
+    assert_same_work(&fx, &expected, "single-entry segments");
     drop(fx.db().begin_write().unwrap());
 }
 

@@ -103,13 +103,23 @@ fn one_entry_segments(kind: Kind, tag: &str, terminal: JobStatus) {
     assert_same_work(&fx, &expected, tag);
 
     // One byte below it, the segment whose exact cost is `exact` is refused and nothing of it
-    // persists: the store holds exactly the segments committed before it.
+    // persists (for cleanup the closing writes split off, below).
     let below = fixture(
         &format!("{tag}-below"),
         limits(DEFAULT_MUTATIONS, exact - 1),
         values.clone(),
         kind,
     );
+    if let Kind::Cleanup = kind {
+        // The last entry's removal and the closing writes no longer fit together, so the entry is
+        // removed with progress and the closing writes are a commit of their own.
+        let log = run_to_end(&below, 512);
+        assert_eq!(log.len(), 7, "{:?}", bytes(&log));
+        assert!(bytes(&log).iter().all(|&b| b < exact), "{:?}", bytes(&log));
+        assert_eq!(below.status(), Some(JobStatus::Removed));
+        assert_same_work(&below, &expected, "cleanup finished in a commit of its own");
+        return;
+    }
     let log = run_until_refused(&below, 512);
     assert!(
         log.len() < 6 && bytes(&log).iter().all(|&b| b < exact),

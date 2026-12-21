@@ -66,7 +66,7 @@ mod shutdown;
 
 use segment_budget::{
     check_write_caps, SegmentBudget, CREATE_SEGMENT_FIXED_MUTATIONS, DROP_SEGMENT_FIXED_MUTATIONS,
-    PROP_INDEX_ENTRY_FIXED_BYTES,
+    PROP_INDEX_ENTRY_FIXED_BYTES, PROP_INDEX_ENTRY_MAX_MUTATIONS, PROP_INDEX_ENTRY_MIN_FIXED_BYTES,
 };
 
 type PropMap = BTreeMap<grax_core::PropKeyId, Value>;
@@ -2065,6 +2065,24 @@ impl Database {
             })?;
         }
         Ok(outcome)
+    }
+
+    /// The most node ids a backfill segment on this thread has held at once since the last call.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn take_staged_nodes_peak_for_test() -> usize {
+        STAGED_NODES_PEAK.with(|peak| peak.replace(0))
+    }
+
+    /// One segment exactly as the scheduler runs it, for tests that step a job one commit at a time.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn run_sized_index_job_segment_for_test(
+        &self,
+        job_id: IndexJobId,
+        batch_size: u64,
+    ) -> Result<SegmentOutcome, StorageError> {
+        self.run_index_job_segment_controlled(job_id, batch_size, &CancellationToken::new())
     }
 
     /// Starts recording the accounted `(mutations, bytes)` of each committed maintenance segment,
@@ -5866,7 +5884,8 @@ fn scan_generation_prefix_neutral(
         }
         // Before the limit branch, so the lookahead key that only decides `more` is checked too.
         checked_prop_index_parts(key)?;
-        let cost = key.len() as u64 + PROP_INDEX_ENTRY_FIXED_BYTES;
+        // The least a removal can cost; the caller prices the keys exactly and cuts back.
+        let cost = key.len() as u64 + PROP_INDEX_ENTRY_MIN_FIXED_BYTES;
         // The first key is always taken, so a segment always makes progress and is charged exactly.
         let fits = out.is_empty() || spent.saturating_add(cost) <= byte_room;
         if (out.len() as u64) < limit && fits {
@@ -6039,16 +6058,69 @@ fn run_create_segment(
 
     let start = row.watermark.map_or(0, |wm| wm.saturating_add(1));
     let (entries, byte_room) = budget.plan(batch_size, create_segment_reserve(row, job)?);
-    let (nodes, mut more) = scan_label_from_neutral(tables, job.label.get(), start, entries)?;
+    let (mut nodes, mut more) = scan_label_from_neutral(tables, job.label.get(), start, entries)?;
 
     let mut watermark = row.watermark;
     let mut spent = 0u64;
     let mut inserted = false;
-    let count = nodes.len();
-    for (position, node) in nodes.into_iter().enumerate() {
+    let mut position = 0;
+    let mut scanned = nodes.len() as u64;
+    #[cfg(any(test, feature = "fault-injection"))]
+    note_staged_nodes(nodes.len());
+    loop {
+        if position == nodes.len() {
+            // The derived list is used up. When no progress commit fits there, look further, up to
+            // the requested size, for a node whose ending does (a failure). Each used-up chunk is
+            // released before the next is collected, so no more than the derived size is held.
+            let Some(at) = watermark.filter(|_| more && scanned < batch_size) else {
+                break;
+            };
+            if budget.finalization_fits(create_rows_cost(row, job, at, None)?) {
+                break;
+            }
+            drop(std::mem::take(&mut nodes));
+            let (next, further) = scan_label_from_neutral(
+                tables,
+                job.label.get(),
+                at.saturating_add(1),
+                (batch_size - scanned).min(entries),
+            )?;
+            more = further;
+            if next.is_empty() {
+                break;
+            }
+            scanned += next.len() as u64;
+            #[cfg(any(test, feature = "fault-injection"))]
+            note_staged_nodes(nodes.len() + next.len());
+            nodes = next;
+            position = 0;
+        }
+        let node = nodes[position];
+        position += 1;
         let rec = read_node_rec_neutral(tables, NodeId(node))?
             .ok_or(StorageError::MissingNode(NodeId(node)))?;
+        // A node is passed only if the progress rows at it still fit, else the segment ends at the
+        // last node it could afford. The first node is charged exactly, not pre-judged.
+        let advanced = watermark != row.watermark;
+        // Stopping here commits the progress so far. When even that does not fit, the segment goes
+        // on, charged exactly: a failure replaces a long job error with a short message, so a
+        // failing node further on may still fit.
+        let stop_fits = |budget: &SegmentBudget, at: Option<u64>| -> Result<bool, StorageError> {
+            Ok(match at {
+                Some(at) if advanced => {
+                    budget.finalization_fits(create_rows_cost(row, job, at, None)?)
+                }
+                _ => false,
+            })
+        };
         let Some(value) = rec.props.get(&job.prop) else {
+            if advanced
+                && !budget.finalization_fits(create_rows_cost(row, job, node, None)?)
+                && stop_fits(budget, watermark)?
+            {
+                more = true;
+                break;
+            }
             watermark = Some(node);
             continue;
         };
@@ -6059,7 +6131,19 @@ fn run_create_segment(
                 // The first entry is always taken, so a segment always makes progress and is
                 // charged exactly. A later one that would not fit waits for the next segment, with
                 // the watermark left at the last node handled.
-                if inserted && spent.saturating_add(cost) > byte_room {
+                if inserted
+                    && spent.saturating_add(cost) > byte_room
+                    && stop_fits(budget, watermark)?
+                {
+                    more = true;
+                    break;
+                }
+                let mut with_entry = create_rows_cost(row, job, node, None)?;
+                with_entry.add(PROP_INDEX_ENTRY_MAX_MUTATIONS, cost);
+                if advanced
+                    && !budget.finalization_fits(with_entry)
+                    && stop_fits(budget, watermark)?
+                {
                     more = true;
                     break;
                 }
@@ -6071,14 +6155,29 @@ fn run_create_segment(
                 )?)?;
                 // An entry taken past the room ends its segment, so a later node (a failure's
                 // rows, or a wider watermark across skipped nodes) is charged on its own.
-                if spent > byte_room {
-                    more = more || position + 1 < count;
+                if spent > byte_room
+                    && (!more && position == nodes.len()
+                        || budget.finalization_fits(create_rows_cost(row, job, node, None)?))
+                {
+                    more = more || position < nodes.len();
                     break;
                 }
             }
             Err(e) => {
-                watermark = Some(node);
                 let error = Some(format!("node {node}: {e}"));
+                if advanced
+                    && !budget.finalization_fits(create_rows_cost(
+                        row,
+                        job,
+                        node,
+                        error.as_deref(),
+                    )?)
+                    && stop_fits(budget, watermark)?
+                {
+                    more = true;
+                    break;
+                }
+                watermark = Some(node);
                 budget.charge(batch_apply_set_index_catalog(
                     tables,
                     index_id,
@@ -6136,6 +6235,16 @@ fn run_create_segment(
     }
 }
 
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static STAGED_NODES_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn note_staged_nodes(len: usize) {
+    STAGED_NODES_PEAK.with(|peak| peak.set(peak.get().max(len)));
+}
+
 /// Splits a scanned `prop_index` key into its order-key bytes and node, refusing a key too short
 /// to hold the generation prefix, an order key and a node. Corrupt, not a codec error: this guards
 /// a maintenance path that must not continue past an entry this code could not have written.
@@ -6185,9 +6294,14 @@ fn create_segment_reserve(row: &CatalogRow, job: &JobRecord) -> Result<WriteCost
     Ok(reserve)
 }
 
-/// The worst-case cost of the fixed rows a cleanup segment writes besides its entries: the
-/// progress rows, or on the last segment the catalog and statistic removals and the job row.
-fn drop_segment_reserve(row: &CatalogRow, job: &JobRecord) -> Result<WriteCost, StorageError> {
+/// The fixed rows a cleanup segment writes besides its entries, for each way it can end: recording
+/// progress (widest values) or finishing (narrowest, since it is checked exactly before it is
+/// chosen). They differ: the progress rows keep the catalog row, with the error a failed generation
+/// retained, while the closing writes remove it.
+fn drop_segment_routes(
+    row: &CatalogRow,
+    job: &JobRecord,
+) -> Result<(WriteCost, WriteCost), StorageError> {
     let catalog = CatalogRow {
         state: IndexState::Dropping,
         error: row.error.clone(),
@@ -6196,18 +6310,123 @@ fn drop_segment_reserve(row: &CatalogRow, job: &JobRecord) -> Result<WriteCost, 
     };
     let mut progress = job.clone();
     progress.progress = Some(u64::MAX);
-    let mut removed = progress.clone();
-    removed.status = JobStatus::Removed;
     let job_rows =
         |job: &JobRecord| -> Result<u64, StorageError> { Ok(4 + encode(job)?.len() as u64) };
-    let progress_bytes = 8 + encode(&catalog)?.len() as u64 + job_rows(&progress)?;
-    let removed_bytes = 8 + 16 + job_rows(&removed)?;
-    let mut reserve = WriteCost::default();
-    reserve.add(
+    let mut recording = WriteCost::default();
+    recording.add(2, 8 + encode(&catalog)?.len() as u64 + job_rows(&progress)?);
+    Ok((recording, drop_terminal_cost(job, 0)?))
+}
+
+/// Prices removing each prefix of `keys` (in key order, the first `limit`), one pass, and hands
+/// `visit` the length, the cost, and the cost with what closes the last value: a removal writes the
+/// entry and entry-count update, and a value's last entry also the distinct-count update, so equal
+/// values share one (priced as the end of its value when the next key is unseen). `visit` returns
+/// `false` to stop. Returns the closed cost of the last prefix visited.
+fn for_each_prefix_cost(
+    keys: &[Vec<u8>],
+    limit: usize,
+    mut visit: impl FnMut(usize, WriteCost, WriteCost) -> bool,
+) -> Result<WriteCost, StorageError> {
+    let mut running = WriteCost::default();
+    let mut closed = running;
+    let mut previous: Option<&[u8]> = None;
+    for n in 1..=limit {
+        let key = &keys[n - 1];
+        let (order_key_bytes, _) = checked_prop_index_parts(key)?;
+        if previous.is_some_and(|prior| prior != order_key_bytes) {
+            running.add(1, 8);
+        }
+        running.add(2, key.len() as u64 + 8);
+        previous = Some(order_key_bytes);
+        closed = running;
+        let ends = match keys.get(n) {
+            Some(next) => checked_prop_index_parts(next)?.0 != order_key_bytes,
+            None => true,
+        };
+        if ends {
+            closed.add(1, 8);
+        }
+        if !visit(n, running, closed) {
+            break;
+        }
+    }
+    Ok(closed)
+}
+
+/// How many of `keys` (at most `batch_size`) a cleanup segment removes when it then records
+/// progress: the longest prefix whose exact cost, with what closes its last value and the
+/// `recording` rows, fits the caps. The first key is always kept and charged exactly. The pass
+/// ends as soon as the entries alone no longer fit.
+fn affordable_prefix(
+    keys: &[Vec<u8>],
+    batch_size: u64,
+    recording: WriteCost,
+    budget: &SegmentBudget,
+) -> Result<usize, StorageError> {
+    let mut keep = 1;
+    for_each_prefix_cost(
+        keys,
+        keys.len().min(batch_size.max(1) as usize),
+        |n, mut running, mut closed| {
+            running.merge(recording);
+            closed.merge(recording);
+            if n > 1 && !budget.finalization_fits(running) {
+                return false;
+            }
+            if n == 1 || budget.finalization_fits(closed) {
+                keep = n;
+            }
+            true
+        },
+    )?;
+    Ok(keep)
+}
+
+/// The exact cost of finishing a cleanup whose job records `removed` entries: the catalog removal,
+/// the two statistic removals and the job row.
+fn drop_terminal_cost(job: &JobRecord, removed: u64) -> Result<WriteCost, StorageError> {
+    let mut finished = job.clone();
+    finished.status = JobStatus::Removed;
+    finished.progress = Some(removed);
+    let mut cost = WriteCost::default();
+    cost.add(
         DROP_SEGMENT_FIXED_MUTATIONS,
-        progress_bytes.max(removed_bytes),
+        8 + 16 + 4 + encode(&finished)?.len() as u64,
     );
-    Ok(reserve)
+    Ok(cost)
+}
+
+/// The exact cost of the catalog and job rows a backfill segment ends with at `node`: progress
+/// when `failure` is `None`, otherwise the failure with that message.
+fn create_rows_cost(
+    row: &CatalogRow,
+    job: &JobRecord,
+    node: u64,
+    failure: Option<&str>,
+) -> Result<WriteCost, StorageError> {
+    let error = failure.map(str::to_owned);
+    let catalog = CatalogRow {
+        state: if failure.is_some() {
+            IndexState::Failed
+        } else {
+            IndexState::Building
+        },
+        error: error.clone(),
+        watermark: Some(node),
+        job_id: row.job_id,
+    };
+    let mut job = job.clone();
+    job.progress = Some(node);
+    if failure.is_some() {
+        job.status = JobStatus::Failed;
+        job.error = error;
+    }
+    let mut cost = WriteCost::default();
+    cost.add(
+        2,
+        8 + encode(&catalog)?.len() as u64 + 4 + encode(&job)?.len() as u64,
+    );
+    Ok(cost)
 }
 
 /// One cleanup segment: deletes up to `batch_size` more physical `prop_index` entries under this
@@ -6242,9 +6461,28 @@ fn run_drop_segment(
     let index_id = job.index_id.get();
     let generation = job.generation.get();
 
-    let (entries, byte_room) = budget.plan(batch_size, drop_segment_reserve(row, job)?);
-    let (keys, more) =
-        scan_generation_prefix_neutral(tables, index_id, generation, entries, byte_room)?;
+    // The scan looks as far as the least a removal can cost allows; the keys are then priced
+    // exactly and cut back to what fits. Every remaining key goes in one segment with the closing
+    // writes when that fits, otherwise as many as fit beside the progress rows.
+    let (recording, finishing) = drop_segment_routes(row, job)?;
+    let mut least = recording;
+    least.bytes = least.bytes.min(finishing.bytes);
+    let (scan_entries, scan_room) = budget.plan_for(batch_size, least, 2);
+    let (mut keys, mut more) =
+        scan_generation_prefix_neutral(tables, index_id, generation, scan_entries, scan_room)?;
+    let base = row.watermark.unwrap_or(0);
+    let all_then_finish = !more && !keys.is_empty() && {
+        let mut whole = for_each_prefix_cost(&keys, keys.len(), |_, _, _| true)?;
+        whole.merge(drop_terminal_cost(job, base + keys.len() as u64)?);
+        budget.finalization_fits(whole)
+    };
+    if !all_then_finish {
+        let keep = affordable_prefix(&keys, batch_size, recording, budget)?;
+        if keep < keys.len() {
+            keys.truncate(keep);
+            more = true;
+        }
+    }
     let mut removed = row.watermark.unwrap_or(0);
     for key in &keys {
         let (order_key_bytes, node) = checked_prop_index_parts(key)?;
@@ -6258,7 +6496,11 @@ fn run_drop_segment(
         removed += 1;
     }
 
-    if more {
+    // Finalizing after entries that were just removed may not fit although the entries and a
+    // progress write do. The job then records the removals as progress and stays resumable, and the
+    // next call, finding nothing left, finalizes on the terminal writes alone.
+    let terminal = drop_terminal_cost(job, removed)?;
+    if more || !(keys.is_empty() || budget.finalization_fits(terminal)) {
         budget.charge(batch_apply_set_index_catalog(
             tables,
             index_id,

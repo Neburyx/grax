@@ -31,6 +31,8 @@ pub(super) fn check_write_caps(
 pub(super) const PROP_INDEX_ENTRY_MAX_MUTATIONS: u64 = 3;
 /// Bytes one property-index entry costs beyond its key: the two 8-byte statistic updates.
 pub(super) const PROP_INDEX_ENTRY_FIXED_BYTES: u64 = 16;
+/// The least a property-index removal costs beyond its key: the entry-count update.
+pub(super) const PROP_INDEX_ENTRY_MIN_FIXED_BYTES: u64 = 8;
 /// The mutations a backfill segment writes besides its entries: the catalog and job rows.
 pub(super) const CREATE_SEGMENT_FIXED_MUTATIONS: u64 = 2;
 /// The most a cleanup segment writes besides its entries: on the last segment the catalog removal,
@@ -72,6 +74,16 @@ impl SegmentBudget {
     /// never larger. At least one entry is always allowed, charged exactly: it is refused only if
     /// its true cost does not fit.
     pub(super) fn plan(&self, requested: u64, reserve: WriteCost) -> (u64, u64) {
+        self.plan_for(requested, reserve, PROP_INDEX_ENTRY_MAX_MUTATIONS)
+    }
+
+    /// [`plan`](Self::plan) with entries priced at `per_entry` mutations (a cleanup scan's least).
+    pub(super) fn plan_for(
+        &self,
+        requested: u64,
+        reserve: WriteCost,
+        per_entry: u64,
+    ) -> (u64, u64) {
         if !self.fit {
             return (requested, u64::MAX);
         }
@@ -79,11 +91,17 @@ impl SegmentBudget {
             .limits
             .max_write_mutations
             .saturating_sub(reserve.mutations)
-            / PROP_INDEX_ENTRY_MAX_MUTATIONS;
+            / per_entry;
         (
             requested.min(fitting.max(1)),
             self.limits.max_write_bytes.saturating_sub(reserve.bytes),
         )
+    }
+
+    /// Whether `cost` finishes the segment inside the caps. A scheduler-run segment that cannot
+    /// finish splits its work; an explicit size always attempts it and is refused on a crossing.
+    pub(super) fn finalization_fits(&self, cost: WriteCost) -> bool {
+        !self.fit || check_write_caps(&self.limits, self.mutations, self.bytes, cost).is_ok()
     }
 
     #[cfg(any(test, feature = "fault-injection"))]

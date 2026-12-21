@@ -95,6 +95,18 @@ pub fn big_strings(n: usize) -> Vec<Option<Value>> {
 /// reopens under `limits`. A cleanup fixture has a finished backfill and a pending drop; a backfill
 /// fixture has a pending build.
 pub fn fixture(tag: &str, limits: WriteLimits, values: Vec<Option<Value>>, kind: Kind) -> Fixture {
+    fixture_with_job_error(tag, limits, values, kind, None)
+}
+
+/// [`fixture`] whose pending job record also carries `error`, persisted before the reopen.
+#[allow(dead_code)] // not every test binary using this module needs it
+pub fn fixture_with_job_error(
+    tag: &str,
+    limits: WriteLimits,
+    values: Vec<Option<Value>>,
+    kind: Kind,
+    error: Option<String>,
+) -> Fixture {
     let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
     let mut ids = None;
     let owned = OwnedTemporaryDatabase::create(&authority, |path| {
@@ -112,6 +124,13 @@ pub fn fixture(tag: &str, limits: WriteLimits, values: Vec<Option<Value>>, kind:
         if let Kind::Cleanup = kind {
             finish(&db, job);
             job = db.drop_index(LABEL, PROP)?;
+        }
+        if let Some(error) = error {
+            let mut record = db.snapshot_read()?.index_job(job.get())?.unwrap();
+            record.error = Some(error);
+            let w = db.begin_write()?;
+            w.set_index_job(job, &record)?;
+            w.commit()?;
         }
         ids = Some((job, index, generation));
         drop(db);
@@ -180,16 +199,21 @@ pub fn run_to_end(fx: &Fixture, batch_size: u64) -> Vec<(u64, u64)> {
 }
 
 /// Runs a scheduler until one of its ticks has failed.
+#[allow(dead_code)] // not every test binary using this module needs it
 pub fn run_until_refused(fx: &Fixture, batch_size: u64) -> Vec<(u64, u64)> {
     run_scheduler(fx, batch_size, |s| s.consecutive_failures() > 0)
 }
 
 /// Asserts `fx` holds the same work as `reference` in every `WORK_FAMILIES` row.
 pub fn assert_same_work(fx: &Fixture, reference: &StoreRows, what: &str) {
-    let rows = fx.rows();
+    assert_rows_match(&fx.rows(), reference, what);
+}
+
+#[allow(dead_code)] // not every test binary using this module needs it
+pub fn assert_rows_match(rows: &StoreRows, reference: &StoreRows, what: &str) {
     for name in WORK_FAMILIES {
         assert_eq!(
-            family(&rows, name),
+            family(rows, name),
             family(reference, name),
             "{what}: {name}"
         );

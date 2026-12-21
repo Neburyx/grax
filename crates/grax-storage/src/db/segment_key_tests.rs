@@ -444,16 +444,17 @@ fn active(
     (record, row)
 }
 
-fn reserve_of(db: &Database, job: IndexJobId, cleanup: bool) -> (u64, u64) {
+/// The reserves of each way the segment can end: recording progress, then (cleanup only) finishing.
+fn reserves_of(db: &Database, job: IndexJobId, cleanup: bool) -> Vec<(u64, u64)> {
     let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
     let (record, row) = active(w.session(), job, cleanup);
-    let reserve = if cleanup {
-        drop_segment_reserve(&row, &record)
+    let costs = if cleanup {
+        let (recording, finishing) = drop_segment_routes(&row, &record).unwrap();
+        vec![recording, finishing]
     } else {
-        create_segment_reserve(&row, &record)
-    }
-    .unwrap();
-    (reserve.mutations, reserve.bytes)
+        vec![create_segment_reserve(&row, &record).unwrap()]
+    };
+    costs.iter().map(|c| (c.mutations, c.bytes)).collect()
 }
 
 /// Runs one sized segment under `limits` and rolls it back; returns its outcome and accounting.
@@ -491,7 +492,7 @@ fn the_reserve_covers_every_bookkeeping_write_a_segment_can_end_with() {
             building("reserve-build")
         };
         let db = f.owned.handle();
-        let (reserve_mutations, reserve_bytes) = reserve_of(db, f.job, cleanup);
+        let reserves = reserves_of(db, f.job, cleanup);
         let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
         let (record, row) = active(w.session(), f.job, cleanup);
         let mut tables = w.session().mutation_batch().unwrap();
@@ -535,7 +536,7 @@ fn the_reserve_covers_every_bookkeeping_write_a_segment_can_end_with() {
                 )
                 .unwrap(),
             ];
-            endings.extend([sum(&progress), sum(&terminal)]);
+            endings.extend([(0, sum(&progress)), (1, sum(&terminal))]);
         } else {
             let failure = order_key::encode(&Value::Map(Default::default())).unwrap_err();
             let error = Some(format!("node {}: {failure}", u64::MAX));
@@ -555,10 +556,11 @@ fn the_reserve_covers_every_bookkeeping_write_a_segment_can_end_with() {
                     batch_apply_set_index_job(&mut tables, f.job.get(), &job_with(status, error))
                         .unwrap(),
                 ];
-                endings.push(sum(&rows));
+                endings.push((0, sum(&rows)));
             }
         }
-        for (mutations, bytes) in endings {
+        for (route, (mutations, bytes)) in endings {
+            let (reserve_mutations, reserve_bytes) = reserves[route];
             assert!(
                 mutations <= reserve_mutations,
                 "cleanup={cleanup}: {mutations}"
@@ -587,7 +589,8 @@ fn the_byte_room_holds_exactly_the_entries_that_provably_fit() {
             building("boundary-build")
         };
         let db = f.owned.handle();
-        let (_, reserve) = reserve_of(db, f.job, cleanup);
+        // Two entries followed by a third leave the segment recording progress.
+        let reserve = reserves_of(db, f.job, cleanup)[0].1;
         let at = |bytes| {
             let limits = WriteLimits {
                 max_write_bytes: bytes,
@@ -609,4 +612,57 @@ fn the_byte_room_holds_exactly_the_entries_that_provably_fit() {
             "cleanup={cleanup}: one byte below"
         );
     }
+}
+
+#[test]
+fn going_online_costs_the_same_as_recording_progress() {
+    // A backfill segment that can record its progress can always also finish, so only cleanup
+    // needs its closing writes split off.
+    let f = building("online-cost");
+    let w = f
+        .owned
+        .handle()
+        .begin_maintenance_write_maybe_controlled(None)
+        .unwrap();
+    let (record, row) = active(w.session(), f.job, false);
+    let mut tables = w.session().mutation_batch().unwrap();
+    let mut cost = |state, status| {
+        let catalog = CatalogRow {
+            state,
+            error: None,
+            watermark: Some(4),
+            job_id: row.job_id,
+        };
+        let job = JobRecord {
+            status,
+            progress: Some(4),
+            ..record.clone()
+        };
+        let a = batch_apply_set_index_catalog(&mut tables, 1, 1, &catalog).unwrap();
+        let b = batch_apply_set_index_job(&mut tables, f.job.get(), &job).unwrap();
+        (a.mutations + b.mutations, a.bytes + b.bytes)
+    };
+    assert_eq!(
+        cost(IndexState::Online, JobStatus::Online),
+        cost(IndexState::Building, JobStatus::Building)
+    );
+}
+
+#[test]
+fn choosing_the_affordable_prefix_of_a_huge_batch_is_linear() {
+    // Distinct values, a batch far past what fits, a tight mutation cap: a selection that
+    // re-priced every shorter prefix would take minutes.
+    let keys: Vec<Vec<u8>> = (0..200_000u64)
+        .map(|i| k_prop_index(1, 1, &i.to_be_bytes(), i))
+        .collect();
+    let mut recording = WriteCost::default();
+    recording.add(2, 100);
+    let budget = SegmentBudget::sized(WriteLimits {
+        max_write_mutations: 3 * 100_000 + 2,
+        ..WriteLimits::default()
+    });
+    let started = std::time::Instant::now();
+    let keep = affordable_prefix(&keys, u64::MAX, recording, &budget).unwrap();
+    assert_eq!(keep, 100_000);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }

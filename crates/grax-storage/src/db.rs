@@ -60,6 +60,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
 mod segment_budget;
+#[cfg(test)]
+mod segment_key_tests;
 mod shutdown;
 
 use segment_budget::{check_write_caps, SegmentBudget};
@@ -5784,12 +5786,14 @@ fn scan_generation_prefix_neutral(
     let mut out = Vec::new();
     let mut more = false;
     while let Some(entry) = cursor.next_entry()? {
-        let key = entry.key().to_vec();
+        let key = entry.key();
         if !key.starts_with(&prefix) {
             break;
         }
+        // Before the limit branch, so the lookahead key that only decides `more` is checked too.
+        checked_prop_index_parts(key)?;
         if (out.len() as u64) < limit {
-            out.push(key);
+            out.push(key.to_vec());
         } else {
             more = true;
             break;
@@ -6031,6 +6035,16 @@ fn run_create_segment(
     }
 }
 
+/// Splits a scanned `prop_index` key into its order-key bytes and node, refusing a key too short
+/// to hold the generation prefix, an order key and a node. Corrupt, not a codec error: this guards
+/// a maintenance path that must not continue past an entry this code could not have written.
+fn checked_prop_index_parts(key: &[u8]) -> Result<(&[u8], u64), StorageError> {
+    let node = try_split_prop_index_node(key).ok_or_else(|| {
+        StorageError::Corrupt("property-index key shorter than its fixed parts".to_owned())
+    })?;
+    Ok((&key[8..key.len() - 8], node))
+}
+
 /// One cleanup segment: deletes up to `batch_size` more physical `prop_index` entries under this
 /// generation's prefix (see [`scan_generation_prefix_neutral`] for why no positional cursor is
 /// needed). Finding nothing left removes the (by-then-empty) `index_catalog`/stat rows outright and
@@ -6048,6 +6062,10 @@ fn run_create_segment(
 /// `batch_remove_index_stats` — all MutationBatch-backed, keeping every physical deletion, catalog/
 /// stat removal, and terminal job status write inside the same one atomic commit. No raw
 /// transaction parameter remains.
+///
+/// A scanned key too short to hold a generation prefix, an order key and a node is refused
+/// [`StorageError::Corrupt`] before the first removal (the scan checks every key it meets,
+/// including the one past the batch).
 fn run_drop_segment(
     tables: &mut impl MutationBatch,
     row: &CatalogRow,
@@ -6062,8 +6080,7 @@ fn run_drop_segment(
     let (keys, more) = scan_generation_prefix_neutral(tables, index_id, generation, batch_size)?;
     let mut removed = row.watermark.unwrap_or(0);
     for key in &keys {
-        let node = split_prop_index_node(key);
-        let order_key_bytes = &key[8..key.len() - 8];
+        let (order_key_bytes, node) = checked_prop_index_parts(key)?;
         budget.charge(batch_apply_prop_index_remove(
             tables,
             index_id,

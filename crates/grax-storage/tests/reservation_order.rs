@@ -250,3 +250,39 @@ fn an_open_of_a_missing_store_leaves_nothing_reserved() {
     assert_eq!(error.phase, OpenPhase::BeforeEngine);
     assert_released(&held, "open of a missing store");
 }
+
+/// The engine's own create refusing the location (a parent directory it may not write into): a
+/// different route from an injected step, after both fixed reservations were taken.
+#[cfg(unix)]
+#[test]
+fn a_create_the_engine_itself_refuses_releases_the_reservations() {
+    use std::os::unix::fs::PermissionsExt;
+    let target = TemporaryDatabaseTarget::reserve("reservation-order-engine-create").unwrap();
+    let parent = target.path().join("locked");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let held = governor();
+    let result = Database::create_with_governor_for_test(
+        parent.join("store"),
+        WriteLimits::default(),
+        MemoryConfig::default(),
+        held.clone(),
+    );
+    // The same location with a governor that cannot fund the budget is refused for memory, not for
+    // the directory: the reservation step runs before the location is touched, so the refusal
+    // above came after both reservations had been taken.
+    let unfunded = Database::create_with_governor_for_test(
+        parent.join("store"),
+        WriteLimits::default(),
+        MemoryConfig::default(),
+        MemoryGovernor::new(1 << 20),
+    )
+    .err()
+    .expect("an unfunded create succeeded");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(io_text(&unfunded).contains("memory limit"), "{unfunded:?}");
+    let error = result.err().expect("the create succeeded");
+    assert!(matches!(error, StorageError::Io(_)), "{error:?}");
+    assert_released(&held, "engine create refused");
+    assert!(!parent.join("store").exists());
+}

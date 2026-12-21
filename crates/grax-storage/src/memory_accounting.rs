@@ -94,8 +94,10 @@ const MIB: usize = 1 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NativeOverheadCondition {
-    /// Only samples taken while no write transaction was open, which leaves out the memory a wide
-    /// transaction holds while it is built (the allocator may still have kept some of it).
+    /// Only samples tagged as taken while no write transaction was open, which leaves out the
+    /// memory a wide transaction holds while it is built (the allocator may still have kept some of
+    /// it). The tag was read just after the resident size, so a sample at the edge of a transaction
+    /// may be tagged wrongly.
     NoWriteTransactionOpen,
     /// Every sample that had a cache-usage reading, including those taken while a write
     /// transaction was being built (a sample without that reading yields no residual).
@@ -220,7 +222,8 @@ pub enum BoundKind {
     Capacity,
     /// A threshold the engine acts on but does not enforce as a ceiling.
     SoftThreshold,
-    /// A configured limit Grax enforces.
+    /// A configured limit Grax enforces on what it is defined over, which a class's note says; the
+    /// class's use may count more than that.
     ConfiguredLimit,
     /// A configured limit on a count, which implies no limit on bytes.
     CountLimit,
@@ -385,8 +388,11 @@ pub(crate) fn build_classes(input: &ClassInputs<'_>) -> Vec<MemoryClass> {
             bound: bytes_bound(BoundKind::ConfiguredLimit, input.write_lane_bytes),
             used: ClassUse::Available(input.foreground_in_use as u64),
             context: Vec::new(),
-            note: "the governor's write-overlay charge for foreground write transactions; \
-                   maintenance writes are exempt",
+            note:
+                "the bound is the limit on one transaction's logical write bytes; the use is the \
+                   governor's whole write-overlay charge, which also holds the separately \
+                   charged edge-counter accumulator of a bulk ingest, so it can sit above one \
+                   transaction's limit; maintenance writes are exempt",
         },
         MemoryClass {
             name: MemoryClassName::PinnedCachePressure,

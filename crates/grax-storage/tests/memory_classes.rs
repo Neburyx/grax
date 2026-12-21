@@ -278,6 +278,46 @@ fn non_default_limits_and_a_live_query_charge_are_reported() {
     db.close().unwrap();
 }
 
+/// Every class except `skipped` keeps its expected availability, with all context entries read.
+fn assert_unaffected_rows(accounting: &grax_storage::MemoryAccounting, skipped: MemoryClassName) {
+    for row in &accounting.classes {
+        if row.name == skipped {
+            continue;
+        }
+        match row.name {
+            MemoryClassName::SharedCache | MemoryClassName::ForegroundWriteBatches => {
+                assert!(matches!(row.used, ClassUse::Available(_)), "{:?}", row.name)
+            }
+            MemoryClassName::WriteBuffers => {
+                assert!(matches!(row.used, ClassUse::Available(_)))
+            }
+            MemoryClassName::PinnedCachePressure => {
+                assert!(matches!(row.used, ClassUse::Partial(..)))
+            }
+            MemoryClassName::GovernedReadReservations | MemoryClassName::CompactionWork => {
+                assert!(
+                    matches!(row.used, ClassUse::NotExposed(_)),
+                    "{:?}",
+                    row.name
+                )
+            }
+            MemoryClassName::NativeOverhead => {
+                assert!(matches!(row.used, ClassUse::Partial(..)))
+            }
+            _ => panic!("an unclassified row {:?}", row.name),
+        }
+        if row.name != MemoryClassName::WriteBuffers || skipped != MemoryClassName::WriteBuffers {
+            assert!(
+                row.context
+                    .iter()
+                    .all(|c| matches!(c.value, ClassUse::Available(_))),
+                "{:?}",
+                row.name
+            );
+        }
+    }
+}
+
 #[test]
 fn an_unreadable_engine_figure_fails_only_the_rows_that_use_it() {
     let target = TemporaryDatabaseTarget::reserve("memory-classes-failure").unwrap();
@@ -297,36 +337,7 @@ fn an_unreadable_engine_figure_fails_only_the_rows_that_use_it() {
         }
         other => panic!("{other:?}"),
     }
-    let used = |name| class(&accounting.classes, name).used.clone();
-    assert!(matches!(
-        used(MemoryClassName::SharedCache),
-        ClassUse::Available(_)
-    ));
-    assert!(matches!(
-        used(MemoryClassName::WriteBuffers),
-        ClassUse::Available(_)
-    ));
-    assert!(matches!(
-        used(MemoryClassName::ForegroundWriteBatches),
-        ClassUse::Available(_)
-    ));
-    assert!(matches!(
-        used(MemoryClassName::PinnedCachePressure),
-        ClassUse::Partial(..)
-    ));
-    assert!(matches!(
-        used(MemoryClassName::GovernedReadReservations),
-        ClassUse::NotExposed(_)
-    ));
-    assert!(matches!(
-        used(MemoryClassName::CompactionWork),
-        ClassUse::NotExposed(_)
-    ));
-    let buffers = class(&accounting.classes, MemoryClassName::WriteBuffers);
-    assert!(buffers
-        .context
-        .iter()
-        .all(|c| matches!(c.value, ClassUse::Available(_))));
+    assert_unaffected_rows(&accounting, MemoryClassName::NativeOverhead);
 
     let accounting = db
         .memory_accounting_overriding_for_test(
@@ -335,6 +346,7 @@ fn an_unreadable_engine_figure_fails_only_the_rows_that_use_it() {
             Err("injected".to_owned()),
         )
         .unwrap();
+    assert_unaffected_rows(&accounting, MemoryClassName::WriteBuffers);
     let buffers = class(&accounting.classes, MemoryClassName::WriteBuffers);
     assert!(matches!(buffers.used, ClassUse::Available(_)));
     let state = |label: &str| {
@@ -390,5 +402,39 @@ fn a_non_default_write_buffer_percent_moves_the_class_bound_with_the_engine_limi
         other => panic!("{other:?}"),
     };
     assert!(matches!(&native.used, ClassUse::Partial(bytes, _) if *bytes == readers));
+    db.close().unwrap();
+}
+
+#[test]
+fn the_foreground_row_includes_the_bulk_ingest_accumulator_charge() {
+    let target = TemporaryDatabaseTarget::reserve("memory-classes-ingest").unwrap();
+    let db = create(&target, 16 * MIB);
+    let foreground = |db: &Database| match class(
+        &db.memory_accounting().unwrap().classes,
+        MemoryClassName::ForegroundWriteBatches,
+    )
+    .used
+    .clone()
+    {
+        ClassUse::Available(bytes) => bytes as usize,
+        other => panic!("{other:?}"),
+    };
+    let w = db.begin_write().unwrap();
+    let a = w.create_node(vec![], BTreeMap::new()).unwrap();
+    let b = w.create_node(vec![], BTreeMap::new()).unwrap();
+    let before = foreground(&db);
+    w.ingest(|batch| {
+        batch.create_edge(a, b, grax_core::RelTypeId(0), BTreeMap::new())?;
+        let during = foreground(&db);
+        assert_eq!(during, db.governor().in_use_by(MemoryOwner::WriteOverlay));
+        assert!(
+            during > before,
+            "the accumulator's charge is part of the row: {during} vs {before}"
+        );
+        Ok(())
+    })
+    .unwrap();
+    w.commit().unwrap();
+    assert_eq!(foreground(&db), 0);
     db.close().unwrap();
 }

@@ -251,38 +251,28 @@ fn an_open_of_a_missing_store_leaves_nothing_reserved() {
     assert_released(&held, "open of a missing store");
 }
 
-/// The engine's own create refusing the location (a parent directory it may not write into): a
-/// different route from an injected step, after both fixed reservations were taken.
-#[cfg(unix)]
+/// The engine's own create refusing the store: its lock path is unusable, so the refusal comes from
+/// the engine after both fixed reservations were taken and the store directory exists, not from an
+/// injected failure.
 #[test]
 fn a_create_the_engine_itself_refuses_releases_the_reservations() {
-    use std::os::unix::fs::PermissionsExt;
-    let target = TemporaryDatabaseTarget::reserve("reservation-order-engine-create").unwrap();
-    let parent = target.path().join("locked");
-    std::fs::create_dir_all(&parent).unwrap();
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut target = TemporaryDatabaseTarget::reserve("reservation-order-engine-create").unwrap();
     let held = governor();
-    let result = Database::create_with_governor_for_test(
-        parent.join("store"),
-        WriteLimits::default(),
-        MemoryConfig::default(),
-        held.clone(),
-    );
-    // The same location with a governor that cannot fund the budget is refused for memory, not for
-    // the directory: the reservation step runs before the location is touched, so the refusal
-    // above came after both reservations had been taken.
-    let unfunded = Database::create_with_governor_for_test(
-        parent.join("store"),
-        WriteLimits::default(),
-        MemoryConfig::default(),
-        MemoryGovernor::new(1 << 20),
-    )
-    .err()
-    .expect("an unfunded create succeeded");
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(io_text(&unfunded).contains("memory limit"), "{unfunded:?}");
-    let error = result.err().expect("the create succeeded");
+    let plan = FaultPlan::new();
+    plan.arm_create_step_unusable_lock(CreateStep::AfterReservation, target.path());
+    let error =
+        Database::create_with_fault_plan_and_governor_for_test(target.path(), plan, held.clone())
+            .err()
+            .expect("the create succeeded");
     assert!(matches!(error, StorageError::Io(_)), "{error:?}");
+    let text = io_text(&error);
+    assert!(
+        !text.contains("injected") && !text.contains("plant lock"),
+        "the engine itself refused: {text}"
+    );
     assert_released(&held, "engine create refused");
-    assert!(!parent.join("store").exists());
+    // The directory the engine refused is left for the caller; it holds the planted entry.
+    assert!(target.path().join("LOCK").is_dir());
+    std::fs::remove_dir_all(target.path()).unwrap();
+    target.cleanup().unwrap_or(());
 }

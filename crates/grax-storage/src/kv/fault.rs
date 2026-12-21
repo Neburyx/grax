@@ -180,6 +180,9 @@ pub(crate) enum CreateAction {
     Fail,
     /// Publishes the marker beside the target, then ends the process.
     Abort(std::path::PathBuf),
+    /// Plants a directory named `LOCK` inside the store directory, so the engine's own create
+    /// refuses it.
+    PlantUnusableLock(std::path::PathBuf),
 }
 
 /// The one-shot commit failure that is armed: a payload returned verbatim, or a status the backend
@@ -274,6 +277,19 @@ impl FaultPlan {
     /// the process that reaches the step. One-shot, and it replaces any earlier arm.
     pub fn arm_create_step_abort(&self, step: CreateStep, marker: impl Into<std::path::PathBuf>) {
         *self.state.create_step.lock().unwrap() = Some((step, CreateAction::Abort(marker.into())));
+    }
+
+    /// Arm exactly one future create to make the engine's own create fail: at `step` (use
+    /// `AfterReservation`, which runs once the store directory exists and before the engine is
+    /// asked to create the store) a directory named `LOCK` is planted inside `store`, which the
+    /// engine cannot use as its lock file. One-shot, and it replaces any earlier arm.
+    pub fn arm_create_step_unusable_lock(
+        &self,
+        step: CreateStep,
+        store: impl Into<std::path::PathBuf>,
+    ) {
+        *self.state.create_step.lock().unwrap() =
+            Some((step, CreateAction::PlantUnusableLock(store.into())));
     }
 
     /// Consumed by the selected implementation at each create step: the armed action when it is for

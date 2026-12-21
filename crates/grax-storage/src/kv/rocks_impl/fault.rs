@@ -130,6 +130,8 @@ fn perform_create_step(plan: &FaultPlan, step: CreateStep) -> Result<(), Storage
             publish_marker(&marker, step)?;
             std::process::abort()
         }
+        Some(CreateAction::PlantUnusableLock(store)) => std::fs::create_dir(store.join("LOCK"))
+            .map_err(|error| StorageError::Io(format!("plant lock: {error}"))),
     }
 }
 

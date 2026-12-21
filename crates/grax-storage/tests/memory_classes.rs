@@ -280,6 +280,44 @@ fn non_default_limits_and_a_live_query_charge_are_reported() {
 
 /// Every class except `skipped` keeps its expected availability, with all context entries read.
 fn assert_unaffected_rows(accounting: &grax_storage::MemoryAccounting, skipped: MemoryClassName) {
+    let mut names: Vec<_> = accounting
+        .classes
+        .iter()
+        .map(|c| format!("{:?}", c.name))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "CompactionWork",
+            "ForegroundWriteBatches",
+            "GovernedReadReservations",
+            "NativeOverhead",
+            "PinnedCachePressure",
+            "SharedCache",
+            "WriteBuffers",
+        ]
+    );
+    let labels = |name: MemoryClassName| -> Vec<&'static str> {
+        class(&accounting.classes, name)
+            .context
+            .iter()
+            .map(|c| c.label)
+            .collect()
+    };
+    assert_eq!(
+        labels(MemoryClassName::WriteBuffers),
+        [
+            "overshoot",
+            "active memtables",
+            "active and unflushed memtables",
+            "memtables including flushed ones kept for conflict checking",
+        ]
+    );
+    assert_eq!(
+        labels(MemoryClassName::GovernedReadReservations),
+        ["query bytes in use", "open read transactions"]
+    );
     for row in &accounting.classes {
         if row.name == skipped {
             continue;
@@ -423,17 +461,21 @@ fn the_foreground_row_includes_the_bulk_ingest_accumulator_charge() {
     let a = w.create_node(vec![], BTreeMap::new()).unwrap();
     let b = w.create_node(vec![], BTreeMap::new()).unwrap();
     let before = foreground(&db);
+    let logical_before = w.mutation_progress().1 as usize;
+    assert_eq!(before, logical_before);
     w.ingest(|batch| {
         batch.create_edge(a, b, grax_core::RelTypeId(0), BTreeMap::new())?;
+        let logical = w.mutation_progress().1 as usize;
         let during = foreground(&db);
         assert_eq!(during, db.governor().in_use_by(MemoryOwner::WriteOverlay));
         assert!(
-            during > before,
-            "the accumulator's charge is part of the row: {during} vs {before}"
+            during > logical,
+            "the row holds the accumulator's charge beyond the logical charge: {during} vs {logical}"
         );
         Ok(())
     })
     .unwrap();
+    assert_eq!(foreground(&db), w.mutation_progress().1 as usize);
     w.commit().unwrap();
     assert_eq!(foreground(&db), 0);
     db.close().unwrap();

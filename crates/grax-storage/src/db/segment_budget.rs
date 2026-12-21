@@ -29,6 +29,8 @@ pub(super) fn check_write_caps(
 /// The most mutations one property-index entry costs: the entry itself plus the entry-count and
 /// distinct-count statistics, the latter only when its value is new (or becomes empty).
 pub(super) const PROP_INDEX_ENTRY_MAX_MUTATIONS: u64 = 3;
+/// Bytes one property-index entry costs beyond its key: the two 8-byte statistic updates.
+pub(super) const PROP_INDEX_ENTRY_FIXED_BYTES: u64 = 16;
 /// The mutations a backfill segment writes besides its entries: the catalog and job rows.
 pub(super) const CREATE_SEGMENT_FIXED_MUTATIONS: u64 = 2;
 /// The most a cleanup segment writes besides its entries: on the last segment the catalog removal,
@@ -64,18 +66,24 @@ impl SegmentBudget {
         }
     }
 
-    /// The entry count for a segment asked to cover `requested` entries, given the `fixed`
-    /// mutations it writes besides them. Sized to the worst case, so a segment that stays inside it
-    /// cannot cross the mutation cap; it may be smaller than the exact optimum, never larger. At
-    /// least one entry is always allowed, charged exactly: it is refused only if its true cost does
-    /// not fit.
-    pub(super) fn plan(&self, requested: u64, fixed: u64) -> u64 {
+    /// The entry count and the byte room for entries of a segment asked to cover `requested`
+    /// entries, given the fixed `reserve` it writes besides them. Sized to the worst case, so a
+    /// segment that stays inside it cannot cross a cap; it may be smaller than the exact optimum,
+    /// never larger. At least one entry is always allowed, charged exactly: it is refused only if
+    /// its true cost does not fit.
+    pub(super) fn plan(&self, requested: u64, reserve: WriteCost) -> (u64, u64) {
         if !self.fit {
-            return requested;
+            return (requested, u64::MAX);
         }
-        let fitting =
-            self.limits.max_write_mutations.saturating_sub(fixed) / PROP_INDEX_ENTRY_MAX_MUTATIONS;
-        requested.min(fitting.max(1))
+        let fitting = self
+            .limits
+            .max_write_mutations
+            .saturating_sub(reserve.mutations)
+            / PROP_INDEX_ENTRY_MAX_MUTATIONS;
+        (
+            requested.min(fitting.max(1)),
+            self.limits.max_write_bytes.saturating_sub(reserve.bytes),
+        )
     }
 
     #[cfg(any(test, feature = "fault-injection"))]

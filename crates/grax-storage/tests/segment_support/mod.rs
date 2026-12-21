@@ -16,6 +16,9 @@ pub type StoreRows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
 
 pub const LABEL: LabelId = LabelId(1);
 pub const PROP: PropKeyId = PropKeyId(1);
+#[allow(dead_code)] // not every test binary using this module needs it
+pub const DEFAULT_MUTATIONS: u64 = 1_000_000;
+#[allow(dead_code)] // not every test binary using this module needs it
 pub const DEFAULT_BYTES: u64 = 268_435_456;
 /// The rows two stores that did the same work must agree on.
 pub const WORK_FAMILIES: [&str; 6] = [
@@ -33,6 +36,7 @@ pub enum Kind {
     Cleanup,
 }
 
+#[allow(dead_code)] // not every test binary using this module needs it
 pub struct Fixture {
     pub owned: OwnedTemporaryDatabase<Arc<Database>>,
     pub job: IndexJobId,
@@ -75,8 +79,16 @@ pub fn limits(mutations: u64, bytes: u64) -> WriteLimits {
     }
 }
 
+#[allow(dead_code)] // not every test binary using this module needs it
 pub fn ints(n: i64) -> Vec<Option<Value>> {
     (0..n).map(|i| Some(Value::Int(i))).collect()
+}
+
+#[allow(dead_code)] // not every test binary using this module needs it
+pub fn big_strings(n: usize) -> Vec<Option<Value>> {
+    (0..n)
+        .map(|i| Some(Value::Str(format!("{i:03}{}", "x".repeat(300)))))
+        .collect()
 }
 
 /// Seeds under default limits (a node per value; `None` is a node without the property), then

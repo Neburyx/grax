@@ -390,7 +390,7 @@ fn the_probe_records_the_cursors_live_at_a_write() {
 
 #[test]
 fn entry_costs_stay_inside_the_constants_segment_sizing_relies_on() {
-    use super::segment_budget::PROP_INDEX_ENTRY_MAX_MUTATIONS;
+    use super::segment_budget::{PROP_INDEX_ENTRY_FIXED_BYTES, PROP_INDEX_ENTRY_MAX_MUTATIONS};
 
     let f = dropping("entry-costs", &[]);
     let w = f
@@ -405,11 +405,208 @@ fn entry_costs_stay_inside_the_constants_segment_sizing_relies_on() {
 
     let first = batch_apply_prop_index_insert(&mut tables, 900, 1, &enc, 1).unwrap();
     let repeat = batch_apply_prop_index_insert(&mut tables, 900, 1, &enc, 2).unwrap();
-    assert_eq!(cost(first), (PROP_INDEX_ENTRY_MAX_MUTATIONS, key + 16));
+    assert_eq!(
+        cost(first),
+        (
+            PROP_INDEX_ENTRY_MAX_MUTATIONS,
+            key + PROP_INDEX_ENTRY_FIXED_BYTES
+        )
+    );
     assert_eq!(cost(repeat), (2, key + 8));
 
     let gone = batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, 2).unwrap();
     let last = batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, 1).unwrap();
     assert_eq!(cost(gone), (2, key + 8));
-    assert_eq!(cost(last), (PROP_INDEX_ENTRY_MAX_MUTATIONS, key + 16));
+    assert_eq!(
+        cost(last),
+        (
+            PROP_INDEX_ENTRY_MAX_MUTATIONS,
+            key + PROP_INDEX_ENTRY_FIXED_BYTES
+        )
+    );
+}
+
+/// The job record and active catalog row of `job`, read before the mutation batch opens.
+fn active(
+    session: &SelectedWriteSession<'_>,
+    job: IndexJobId,
+    cleanup: bool,
+) -> (JobRecord, CatalogRow) {
+    let view = IndexJobRead::new(session.local_read());
+    let record = view.index_job(job.get()).unwrap().unwrap();
+    let row = if cleanup {
+        drop_segment_active_row(&view, job.get(), &record)
+    } else {
+        create_segment_active_row(&view, job.get(), &record)
+    }
+    .unwrap()
+    .unwrap();
+    (record, row)
+}
+
+fn reserve_of(db: &Database, job: IndexJobId, cleanup: bool) -> (u64, u64) {
+    let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
+    let (record, row) = active(w.session(), job, cleanup);
+    let reserve = if cleanup {
+        drop_segment_reserve(&row, &record)
+    } else {
+        create_segment_reserve(&row, &record)
+    }
+    .unwrap();
+    (reserve.mutations, reserve.bytes)
+}
+
+/// Runs one sized segment under `limits` and rolls it back; returns its outcome and accounting.
+fn run_sized(
+    db: &Database,
+    job: IndexJobId,
+    cleanup: bool,
+    limits: WriteLimits,
+) -> (SegmentOutcome, (u64, u64)) {
+    let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
+    let session = w.session();
+    let (record, row) = active(session, job, cleanup);
+    let mut tables = session.mutation_batch().unwrap();
+    let mut budget = SegmentBudget::sized(limits);
+    let outcome = if cleanup {
+        run_drop_segment(&mut tables, &row, job.get(), &record, 512, &mut budget)
+    } else {
+        run_create_segment(&mut tables, &row, job.get(), &record, 512, &mut budget)
+    }
+    .unwrap();
+    (outcome, budget.totals())
+}
+
+#[test]
+fn the_reserve_covers_every_bookkeeping_write_a_segment_can_end_with() {
+    let sum = |costs: &[WriteCost]| {
+        costs
+            .iter()
+            .fold((0, 0), |(m, b), c| (m + c.mutations, b + c.bytes))
+    };
+    for cleanup in [true, false] {
+        let f = if cleanup {
+            dropping("reserve-drop", &[])
+        } else {
+            building("reserve-build")
+        };
+        let db = f.owned.handle();
+        let (reserve_mutations, reserve_bytes) = reserve_of(db, f.job, cleanup);
+        let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
+        let (record, row) = active(w.session(), f.job, cleanup);
+        let mut tables = w.session().mutation_batch().unwrap();
+        let (index, generation) = (record.index_id.get(), record.generation.get());
+        let catalog = |state, error: Option<String>| CatalogRow {
+            state,
+            error,
+            watermark: Some(4),
+            job_id: row.job_id,
+        };
+        let job_with = |status, error: Option<String>| JobRecord {
+            status,
+            error,
+            progress: Some(4),
+            ..record.clone()
+        };
+        let mut endings = Vec::new();
+        if cleanup {
+            let progress = [
+                batch_apply_set_index_catalog(
+                    &mut tables,
+                    index,
+                    generation,
+                    &catalog(IndexState::Dropping, row.error.clone()),
+                )
+                .unwrap(),
+                batch_apply_set_index_job(
+                    &mut tables,
+                    f.job.get(),
+                    &job_with(JobStatus::Dropping, None),
+                )
+                .unwrap(),
+            ];
+            let terminal = [
+                batch_remove_index_catalog(&mut tables, index, generation).unwrap(),
+                batch_remove_index_stats(&mut tables, index, generation).unwrap(),
+                batch_apply_set_index_job(
+                    &mut tables,
+                    f.job.get(),
+                    &job_with(JobStatus::Removed, None),
+                )
+                .unwrap(),
+            ];
+            endings.extend([sum(&progress), sum(&terminal)]);
+        } else {
+            let failure = order_key::encode(&Value::Map(Default::default())).unwrap_err();
+            let error = Some(format!("node {}: {failure}", u64::MAX));
+            for (state, status, error) in [
+                (IndexState::Building, JobStatus::Building, None),
+                (IndexState::Online, JobStatus::Online, None),
+                (IndexState::Failed, JobStatus::Failed, error),
+            ] {
+                let rows = [
+                    batch_apply_set_index_catalog(
+                        &mut tables,
+                        index,
+                        generation,
+                        &catalog(state, error.clone()),
+                    )
+                    .unwrap(),
+                    batch_apply_set_index_job(&mut tables, f.job.get(), &job_with(status, error))
+                        .unwrap(),
+                ];
+                endings.push(sum(&rows));
+            }
+        }
+        for (mutations, bytes) in endings {
+            assert!(
+                mutations <= reserve_mutations,
+                "cleanup={cleanup}: {mutations}"
+            );
+            assert!(
+                bytes <= reserve_bytes,
+                "cleanup={cleanup}: {bytes} > {reserve_bytes}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_byte_room_holds_exactly_the_entries_that_provably_fit() {
+    let entry = |value: Value| 8 + order_key::encode(&value).unwrap().len() as u64 + 8 + 16;
+    for cleanup in [true, false] {
+        // The first two entries in the order each segment takes them.
+        let two = if cleanup {
+            entry(Value::Str("alpha".into())) + entry(Value::Str("beta".into()))
+        } else {
+            entry(Value::Int(0)) + entry(Value::Int(1))
+        };
+        let f = if cleanup {
+            dropping("boundary-drop", &[])
+        } else {
+            building("boundary-build")
+        };
+        let db = f.owned.handle();
+        let (_, reserve) = reserve_of(db, f.job, cleanup);
+        let at = |bytes| {
+            let limits = WriteLimits {
+                max_write_bytes: bytes,
+                ..WriteLimits::default()
+            };
+            let (outcome, (mutations, used)) = run_sized(db, f.job, cleanup, limits);
+            assert_eq!(outcome, SegmentOutcome::Progressed, "cleanup={cleanup}");
+            assert!(used <= bytes, "cleanup={cleanup}: {used} > {bytes}");
+            (mutations - 2) / 3
+        };
+        assert_eq!(
+            at(reserve + two),
+            2,
+            "cleanup={cleanup}: the exact fit of two entries"
+        );
+        assert_eq!(
+            at(reserve + two - 1),
+            1,
+            "cleanup={cleanup}: one byte below"
+        );
+    }
 }

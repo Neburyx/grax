@@ -66,6 +66,7 @@ mod shutdown;
 
 use segment_budget::{
     check_write_caps, SegmentBudget, CREATE_SEGMENT_FIXED_MUTATIONS, DROP_SEGMENT_FIXED_MUTATIONS,
+    PROP_INDEX_ENTRY_FIXED_BYTES,
 };
 
 type PropMap = BTreeMap<grax_core::PropKeyId, Value>;
@@ -5845,6 +5846,7 @@ fn scan_generation_prefix_neutral(
     index_id: u32,
     generation: u32,
     limit: u64,
+    byte_room: u64,
 ) -> Result<(Vec<Vec<u8>>, bool), StorageError> {
     let prefix = k_gen(index_id, generation);
     let mut cursor = local.traverse(
@@ -5855,6 +5857,7 @@ fn scan_generation_prefix_neutral(
         },
     )?;
     let mut out = Vec::new();
+    let mut spent = 0u64;
     let mut more = false;
     while let Some(entry) = cursor.next_entry()? {
         let key = entry.key();
@@ -5863,7 +5866,11 @@ fn scan_generation_prefix_neutral(
         }
         // Before the limit branch, so the lookahead key that only decides `more` is checked too.
         checked_prop_index_parts(key)?;
-        if (out.len() as u64) < limit {
+        let cost = key.len() as u64 + PROP_INDEX_ENTRY_FIXED_BYTES;
+        // The first key is always taken, so a segment always makes progress and is charged exactly.
+        let fits = out.is_empty() || spent.saturating_add(cost) <= byte_room;
+        if (out.len() as u64) < limit && fits {
+            spent = spent.saturating_add(cost);
             out.push(key.to_vec());
         } else {
             more = true;
@@ -6031,24 +6038,46 @@ fn run_create_segment(
     let generation = job.generation.get();
 
     let start = row.watermark.map_or(0, |wm| wm.saturating_add(1));
-    let entries = budget.plan(batch_size, CREATE_SEGMENT_FIXED_MUTATIONS);
-    let (nodes, more) = scan_label_from_neutral(tables, job.label.get(), start, entries)?;
+    let (entries, byte_room) = budget.plan(batch_size, create_segment_reserve(row, job)?);
+    let (nodes, mut more) = scan_label_from_neutral(tables, job.label.get(), start, entries)?;
 
     let mut watermark = row.watermark;
-    for node in nodes {
+    let mut spent = 0u64;
+    let mut inserted = false;
+    let count = nodes.len();
+    for (position, node) in nodes.into_iter().enumerate() {
         let rec = read_node_rec_neutral(tables, NodeId(node))?
             .ok_or(StorageError::MissingNode(NodeId(node)))?;
-        watermark = Some(node);
         let Some(value) = rec.props.get(&job.prop) else {
+            watermark = Some(node);
             continue;
         };
         match order_key::encode(value) {
             Ok(enc) => {
+                // The entry key is `8 + enc + 8` bytes, known before anything is written.
+                let cost = enc.len() as u64 + 16 + PROP_INDEX_ENTRY_FIXED_BYTES;
+                // The first entry is always taken, so a segment always makes progress and is
+                // charged exactly. A later one that would not fit waits for the next segment, with
+                // the watermark left at the last node handled.
+                if inserted && spent.saturating_add(cost) > byte_room {
+                    more = true;
+                    break;
+                }
+                spent = spent.saturating_add(cost);
+                inserted = true;
+                watermark = Some(node);
                 budget.charge(batch_apply_prop_index_insert(
                     tables, index_id, generation, &enc, node,
                 )?)?;
+                // An entry taken past the room ends its segment, so a later node (a failure's
+                // rows, or a wider watermark across skipped nodes) is charged on its own.
+                if spent > byte_room {
+                    more = more || position + 1 < count;
+                    break;
+                }
             }
             Err(e) => {
+                watermark = Some(node);
                 let error = Some(format!("node {node}: {e}"));
                 budget.charge(batch_apply_set_index_catalog(
                     tables,
@@ -6117,6 +6146,70 @@ fn checked_prop_index_parts(key: &[u8]) -> Result<(&[u8], u64), StorageError> {
     Ok((&key[8..key.len() - 8], node))
 }
 
+/// The worst-case cost of the fixed rows a backfill segment writes besides its entries: the
+/// progress, `Online` or `Failed` catalog row and the job row, each with the widest watermark and,
+/// for `Failed`, the longest error text the encoder can produce.
+fn create_segment_reserve(row: &CatalogRow, job: &JobRecord) -> Result<WriteCost, StorageError> {
+    let error = Some(format!(
+        "node {}: {}",
+        u64::MAX,
+        order_key::OrderKeyError::TooLarge {
+            encoded_len: usize::MAX,
+            max: usize::MAX,
+        }
+    ));
+    let mut bytes = 0;
+    for (state, status, error) in [
+        (IndexState::Building, JobStatus::Building, None),
+        (IndexState::Online, JobStatus::Online, None),
+        (IndexState::Failed, JobStatus::Failed, error),
+    ] {
+        let catalog = CatalogRow {
+            state,
+            error: error.clone(),
+            watermark: Some(u64::MAX),
+            job_id: row.job_id,
+        };
+        // Only the failure rows replace the job's own error; the others keep it.
+        let mut job = job.clone();
+        job.status = status;
+        if state == IndexState::Failed {
+            job.error = error;
+        }
+        job.progress = Some(u64::MAX);
+        let rows = 8 + encode(&catalog)?.len() as u64 + 4 + encode(&job)?.len() as u64;
+        bytes = bytes.max(rows);
+    }
+    let mut reserve = WriteCost::default();
+    reserve.add(CREATE_SEGMENT_FIXED_MUTATIONS, bytes);
+    Ok(reserve)
+}
+
+/// The worst-case cost of the fixed rows a cleanup segment writes besides its entries: the
+/// progress rows, or on the last segment the catalog and statistic removals and the job row.
+fn drop_segment_reserve(row: &CatalogRow, job: &JobRecord) -> Result<WriteCost, StorageError> {
+    let catalog = CatalogRow {
+        state: IndexState::Dropping,
+        error: row.error.clone(),
+        watermark: Some(u64::MAX),
+        job_id: row.job_id,
+    };
+    let mut progress = job.clone();
+    progress.progress = Some(u64::MAX);
+    let mut removed = progress.clone();
+    removed.status = JobStatus::Removed;
+    let job_rows =
+        |job: &JobRecord| -> Result<u64, StorageError> { Ok(4 + encode(job)?.len() as u64) };
+    let progress_bytes = 8 + encode(&catalog)?.len() as u64 + job_rows(&progress)?;
+    let removed_bytes = 8 + 16 + job_rows(&removed)?;
+    let mut reserve = WriteCost::default();
+    reserve.add(
+        DROP_SEGMENT_FIXED_MUTATIONS,
+        progress_bytes.max(removed_bytes),
+    );
+    Ok(reserve)
+}
+
 /// One cleanup segment: deletes up to `batch_size` more physical `prop_index` entries under this
 /// generation's prefix (see [`scan_generation_prefix_neutral`] for why no positional cursor is
 /// needed). Finding nothing left removes the (by-then-empty) `index_catalog`/stat rows outright and
@@ -6149,8 +6242,9 @@ fn run_drop_segment(
     let index_id = job.index_id.get();
     let generation = job.generation.get();
 
-    let entries = budget.plan(batch_size, DROP_SEGMENT_FIXED_MUTATIONS);
-    let (keys, more) = scan_generation_prefix_neutral(tables, index_id, generation, entries)?;
+    let (entries, byte_room) = budget.plan(batch_size, drop_segment_reserve(row, job)?);
+    let (keys, more) =
+        scan_generation_prefix_neutral(tables, index_id, generation, entries, byte_room)?;
     let mut removed = row.watermark.unwrap_or(0);
     for key in &keys {
         let (order_key_bytes, node) = checked_prop_index_parts(key)?;

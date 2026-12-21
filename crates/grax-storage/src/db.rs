@@ -313,6 +313,11 @@ pub struct MemoryConfig {
     /// filesystem is touched. It is applied to the engine as the write-buffer manager's limit, which does
     /// not stall writers.
     pub write_buffer_percent: u8,
+    /// The pressure thresholds, each between 1 and 100 inclusive. A value outside that range is
+    /// refused at create and at open, before the filesystem is touched, and the validated values
+    /// are readable through [`Database::pressure_thresholds`]. Library configuration only: they
+    /// are not stored in the database.
+    pub thresholds: crate::PressureThresholds,
 }
 
 /// The write-buffer limit and the per-family buffer size derived from a [`MemoryConfig`].
@@ -351,6 +356,7 @@ impl MemoryConfig {
             total_ceiling,
             store_cache: total_ceiling / 4,
             write_buffer_percent: Self::DEFAULT_WRITE_BUFFER_PERCENT,
+            thresholds: crate::PressureThresholds::default(),
         }
     }
 
@@ -392,6 +398,9 @@ impl MemoryConfig {
     /// `max_read_concurrency`-covering guard on top of this.
     fn validate(&self, limits: &WriteLimits) -> Result<(), StorageError> {
         let invalid = |reason: String| Err(StorageError::MemoryConfigInvalid { reason });
+        if let Err(reason) = self.thresholds.validate() {
+            return invalid(reason);
+        }
         let Some(floors) = self.store_cache.checked_add(DICT_CACHE_BUDGET_BYTES) else {
             return invalid(format!(
                 "store_cache ({}) + fixed floors ({}) overflows",
@@ -432,6 +441,7 @@ impl Default for MemoryConfig {
             total_ceiling: Self::DEFAULT_TOTAL_CEILING,
             store_cache: Self::DEFAULT_STORE_CACHE,
             write_buffer_percent: Self::DEFAULT_WRITE_BUFFER_PERCENT,
+            thresholds: crate::PressureThresholds::default(),
         }
     }
 }
@@ -585,6 +595,12 @@ struct FixedReservations {
     dict: DictCache,
 }
 
+/// What a handle retains of its validated configuration.
+struct Configured {
+    limits: WriteLimits,
+    thresholds: crate::PressureThresholds,
+}
+
 /// A memory configuration with the governor its reservations are taken from.
 struct Budget {
     memory: MemoryConfig,
@@ -628,6 +644,8 @@ struct DatabaseInner {
     dict: DictCache,
     /// Bounded-write caps applied to every explicit `WriteTxn` (durability.md §5).
     limits: WriteLimits,
+    /// The validated pressure thresholds this handle was created or opened with.
+    thresholds: crate::PressureThresholds,
     /// Post-commit effects consumer (ADR-036/048/061). `NoopEffectsSink` in P1; P7's cache is the
     /// real consumer.
     effects_sink: Box<dyn EffectsSink>,
@@ -785,7 +803,10 @@ impl Database {
             owner,
             uuid,
             path,
-            limits,
+            Configured {
+                limits,
+                thresholds: memory.thresholds,
+            },
             reservations,
             effects_sink,
             path_lock,
@@ -1359,7 +1380,10 @@ impl Database {
             owner,
             uuid,
             path,
-            limits,
+            Configured {
+                limits,
+                thresholds: memory.thresholds,
+            },
             reservations,
             effects_sink,
             path_lock,
@@ -1370,7 +1394,7 @@ impl Database {
         owner: SelectedDatabaseOwner,
         uuid: DatabaseId,
         path: PathBuf,
-        limits: WriteLimits,
+        configured: Configured,
         reservations: FixedReservations,
         effects_sink: Box<dyn EffectsSink>,
         path_lock: PathLock,
@@ -1380,6 +1404,7 @@ impl Database {
             cache: cache_reservation,
             dict,
         } = reservations;
+        let Configured { limits, thresholds } = configured;
         Database {
             core: Arc::new(DatabaseInner {
                 owner,
@@ -1390,6 +1415,7 @@ impl Database {
                 _cache_reservation: cache_reservation,
                 dict,
                 limits,
+                thresholds,
                 effects_sink,
                 _path_lock: path_lock,
                 txn_registry: TxnRegistry::new(limits.max_open_read_txns),
@@ -2104,6 +2130,11 @@ impl Database {
     /// budget here.
     pub fn governor(&self) -> &MemoryGovernor {
         &self.core.governor
+    }
+
+    /// The pressure thresholds this database was created or opened with, validated at that time.
+    pub fn pressure_thresholds(&self) -> crate::PressureThresholds {
+        self.core.thresholds
     }
 
     /// What the engine reports about its own memory: the shared block cache and the write-buffer
@@ -6359,6 +6390,7 @@ mod phase5_tests {
             total_ceiling: usize::MAX,
             store_cache,
             write_buffer_percent,
+            thresholds: crate::PressureThresholds::default(),
         };
         // Three bytes over 400 MiB at one percent is 4 MiB and a fraction: it rounds down.
         assert_eq!(
@@ -6394,6 +6426,7 @@ mod phase5_tests {
                 total_ceiling: usize::MAX,
                 store_cache,
                 write_buffer_percent: 50,
+                thresholds: crate::PressureThresholds::default(),
             }
             .write_buffer_split()
             .unwrap()
@@ -6412,6 +6445,7 @@ mod phase5_tests {
             total_ceiling: 1 << 20, // 1 MiB
             store_cache: 2 << 20,   // 2 MiB
             write_buffer_percent: MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
+            thresholds: crate::PressureThresholds::default(),
         };
         // A deliberate, expected-to-fail construction: kept as a raw, unwrapped call (there is no
         // successful handle for `OwnedTemporaryDatabase` to manage), against a bare
@@ -6441,6 +6475,7 @@ mod phase5_tests {
             total_ceiling: 32 << 20, // 32 MiB - comfortably covers a 16 MiB store_cache + 1 MiB dict floor
             store_cache: 16 << 20,
             write_buffer_percent: MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
+            thresholds: crate::PressureThresholds::default(),
         };
         // The 256 MiB default lane no longer fits a 32 MiB ceiling, so the lane is lowered to fit.
         let limits = WriteLimits {

@@ -15,6 +15,7 @@ mod maintenance;
 mod memory_accounting;
 mod open_report;
 pub mod order_key;
+mod pressure;
 pub mod prop_index;
 mod read;
 mod record;
@@ -69,6 +70,7 @@ pub use memory_accounting::{
     NativeOverheadEvidence, NativeOverheadFigure, SharedCacheFigures, WriteBufferFigures,
 };
 pub use open_report::{BudgetCheck, OpenPhase, OpenReport, OpenReportError, RecoveryBudget};
+pub use pressure::PressureThresholds;
 pub use prop_index::{
     CatalogRow, Generation, IndexDefinitionRow, IndexId, IndexJobId, IndexJobProjection,
     IndexRegistration, IndexState, JobKind, JobRecord, JobStatus,

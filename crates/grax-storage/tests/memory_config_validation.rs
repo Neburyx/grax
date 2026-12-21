@@ -2,7 +2,10 @@
 //! total ceiling is refused at create and at open, before any file is touched.
 #![cfg(unix)]
 
-use grax_storage::{CommitEffects, Database, EffectsSink, MemoryConfig, StorageError, WriteLimits};
+use grax_storage::{
+    CommitEffects, Database, EffectsSink, MemoryConfig, OpenPhase, PressureThresholds,
+    RecoveryBudget, RecoveryConfig, StorageError, WriteLimits,
+};
 use grax_testkit::TemporaryDatabaseTarget;
 
 const MIB: usize = 1 << 20;
@@ -44,6 +47,7 @@ fn config(total_ceiling: usize, store_cache: usize) -> MemoryConfig {
         total_ceiling,
         store_cache,
         write_buffer_percent: MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
+        thresholds: PressureThresholds::default(),
     }
 }
 
@@ -167,6 +171,16 @@ fn shipped_defaults_are_accepted() {
     .unwrap();
     // 256 MiB cache + 1 MiB floor + 256 MiB lane = 513 MiB, within the 1 GiB ceiling.
     assert_eq!(db.write_lane_bytes(), 256 * MIB);
+    assert_eq!(db.pressure_thresholds(), PressureThresholds::default());
+    assert_eq!(
+        db.pressure_thresholds(),
+        PressureThresholds {
+            governed_percent: 80,
+            write_buffer_percent_of_limit: 100,
+            cache_percent_of_capacity: 100,
+            pinned_percent_of_capacity: 50,
+        }
+    );
     drop(db);
     target.cleanup().unwrap();
 }
@@ -256,5 +270,249 @@ fn a_lane_that_does_not_fit_is_reported_before_an_invalid_split() {
         text,
         "store_cache (5242880) + fixed floors (1048576) + write lane (8388608) = 14680064 exceeds total_ceiling (8388608)"
     );
+    target.cleanup().unwrap();
+}
+
+type Set = fn(&mut PressureThresholds, u8);
+
+/// Each threshold field with the setter that changes only it.
+const FIELDS: [(&str, Set); 4] = [
+    ("governed_percent", |t, v| t.governed_percent = v),
+    ("write_buffer_percent_of_limit", |t, v| {
+        t.write_buffer_percent_of_limit = v
+    }),
+    ("cache_percent_of_capacity", |t, v| {
+        t.cache_percent_of_capacity = v
+    }),
+    ("pinned_percent_of_capacity", |t, v| {
+        t.pinned_percent_of_capacity = v
+    }),
+];
+
+fn with_threshold(set: Set, value: u8) -> MemoryConfig {
+    let mut memory = config(64 * MIB, MIN_BUDGET);
+    set(&mut memory.thresholds, value);
+    memory
+}
+
+#[test]
+fn each_threshold_accepts_one_and_one_hundred() {
+    for (name, set) in FIELDS {
+        for value in [1u8, 100] {
+            let mut target = TemporaryDatabaseTarget::reserve("memcfg-threshold-ok").unwrap();
+            let db = create(target.path(), with_threshold(set, value), lane(0))
+                .unwrap_or_else(|e| panic!("{name}={value}: {e}"));
+            drop(db);
+            target.cleanup().unwrap();
+        }
+    }
+}
+
+#[test]
+fn each_threshold_outside_one_to_one_hundred_is_refused_before_any_file_exists() {
+    for (name, set) in FIELDS {
+        for value in [0u8, 101, 255] {
+            let mut target = TemporaryDatabaseTarget::reserve("memcfg-threshold-bad").unwrap();
+            let text = reason(create(target.path(), with_threshold(set, value), lane(0)));
+            assert!(text.contains(name), "{name}={value}: {text}");
+            assert!(
+                !target.path().exists(),
+                "{name}={value}: nothing was created"
+            );
+            target.cleanup().unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_invalid_threshold_refuses_an_open_and_the_store_is_intact() {
+    let mut target = TemporaryDatabaseTarget::reserve("memcfg-threshold-open").unwrap();
+    let valid = config(64 * MIB, MIN_BUDGET);
+    let db = create(target.path(), valid, lane(3 * MIB)).unwrap();
+    let node = db.create_node(vec![], Default::default()).unwrap();
+    drop(db);
+    for (name, set) in FIELDS {
+        for value in [0u8, 101] {
+            let text = reason(Database::open_with_config(
+                target.path(),
+                lane(3 * MIB),
+                with_threshold(set, value),
+                Box::new(Sink),
+            ));
+            assert!(text.contains(name), "{name}={value}: {text}");
+        }
+    }
+    let db =
+        Database::open_with_config(target.path(), lane(3 * MIB), valid, Box::new(Sink)).unwrap();
+    assert!(
+        db.node(node).unwrap().is_some(),
+        "the store was left intact"
+    );
+    drop(db);
+    target.cleanup().unwrap();
+}
+
+fn reported(
+    path: &std::path::Path,
+    memory: MemoryConfig,
+) -> Result<(Database, grax_storage::OpenReport), grax_storage::OpenReportError> {
+    Database::open_reported_with_config(
+        path,
+        lane(0),
+        memory,
+        RecoveryConfig::default(),
+        Box::new(Sink),
+        RecoveryBudget::default(),
+    )
+}
+
+#[test]
+fn each_threshold_accepts_one_and_one_hundred_on_reopen() {
+    let mut target = TemporaryDatabaseTarget::reserve("memcfg-threshold-reopen-ok").unwrap();
+    drop(create(target.path(), config(64 * MIB, MIN_BUDGET), lane(0)).unwrap());
+    for (name, set) in FIELDS {
+        for value in [1u8, 100] {
+            let memory = with_threshold(set, value);
+            let db = Database::open_with_config(target.path(), lane(0), memory, Box::new(Sink))
+                .unwrap_or_else(|e| panic!("{name}={value}: {e}"));
+            assert_eq!(
+                db.pressure_thresholds(),
+                memory.thresholds,
+                "{name}={value}"
+            );
+            drop(db);
+            let (db, _) = reported(target.path(), memory)
+                .unwrap_or_else(|e| panic!("{name}={value} reported: {e}"));
+            assert_eq!(
+                db.pressure_thresholds(),
+                memory.thresholds,
+                "{name}={value}"
+            );
+            drop(db);
+        }
+    }
+    target.cleanup().unwrap();
+}
+
+#[test]
+fn an_invalid_threshold_is_refused_before_a_missing_target_is_resolved() {
+    let mut target = TemporaryDatabaseTarget::reserve("memcfg-threshold-missing").unwrap();
+    for (name, set) in FIELDS {
+        for value in [0u8, 101] {
+            let text = reason(Database::open_with_config(
+                target.path(),
+                lane(0),
+                with_threshold(set, value),
+                Box::new(Sink),
+            ));
+            assert!(text.contains(name), "{name}={value}: {text}");
+        }
+    }
+    assert!(!target.path().exists(), "nothing was created");
+    target.cleanup().unwrap();
+}
+
+#[test]
+fn an_invalid_threshold_refuses_a_reported_open_before_the_engine() {
+    let mut target = TemporaryDatabaseTarget::reserve("memcfg-threshold-reported").unwrap();
+    // First a missing target, then an existing store.
+    for existing in [false, true] {
+        if existing {
+            drop(create(target.path(), config(64 * MIB, MIN_BUDGET), lane(0)).unwrap());
+        }
+        for (name, set) in FIELDS {
+            for value in [0u8, 101] {
+                let refused = reported(target.path(), with_threshold(set, value))
+                    .err()
+                    .expect("the open succeeded");
+                match &refused.error {
+                    StorageError::MemoryConfigInvalid { reason } => {
+                        assert!(reason.contains(name), "{name}={value}: {reason}")
+                    }
+                    other => {
+                        panic!("{name}={value}: expected a configuration refusal, got {other:?}")
+                    }
+                }
+                assert_eq!(
+                    (refused.phase, refused.elapsed),
+                    (OpenPhase::BeforeEngine, None),
+                    "{name}={value}"
+                );
+            }
+        }
+    }
+    target.cleanup().unwrap();
+}
+
+fn distinct() -> PressureThresholds {
+    PressureThresholds {
+        governed_percent: 7,
+        write_buffer_percent_of_limit: 33,
+        cache_percent_of_capacity: 64,
+        pinned_percent_of_capacity: 99,
+    }
+}
+
+#[test]
+fn thresholds_given_at_create_are_readable() {
+    let mut target = TemporaryDatabaseTarget::reserve("memcfg-threshold-create").unwrap();
+    let memory = MemoryConfig {
+        thresholds: distinct(),
+        ..config(64 * MIB, MIN_BUDGET)
+    };
+    let db = create(target.path(), memory, lane(0)).unwrap();
+    assert_eq!(db.pressure_thresholds(), distinct());
+    drop(db);
+    target.cleanup().unwrap();
+}
+
+#[test]
+fn thresholds_given_at_open_are_readable_and_are_not_stored_in_the_database() {
+    let mut target = TemporaryDatabaseTarget::reserve("memcfg-threshold-reopen").unwrap();
+    let base = config(64 * MIB, MIN_BUDGET);
+    drop(
+        create(
+            target.path(),
+            MemoryConfig {
+                thresholds: distinct(),
+                ..base
+            },
+            lane(0),
+        )
+        .unwrap(),
+    );
+
+    // An open without thresholds of its own gets the defaults, not the ones used at create.
+    let db = Database::open_with_config(target.path(), lane(0), base, Box::new(Sink)).unwrap();
+    assert_eq!(db.pressure_thresholds(), PressureThresholds::default());
+    drop(db);
+
+    let db = Database::open_with_config(
+        target.path(),
+        lane(0),
+        MemoryConfig {
+            thresholds: distinct(),
+            ..base
+        },
+        Box::new(Sink),
+    )
+    .unwrap();
+    assert_eq!(db.pressure_thresholds(), distinct());
+    drop(db);
+
+    let (db, _report) = Database::open_reported_with_config(
+        target.path(),
+        lane(0),
+        MemoryConfig {
+            thresholds: distinct(),
+            ..base
+        },
+        RecoveryConfig::default(),
+        Box::new(Sink),
+        RecoveryBudget::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(db.pressure_thresholds(), distinct());
+    drop(db);
     target.cleanup().unwrap();
 }

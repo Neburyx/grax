@@ -28,6 +28,7 @@ impl Budget {
             total_ceiling: self.ceiling_mib << 20,
             store_cache: self.cache_mib << 20,
             write_buffer_percent: grax_storage::MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
+            thresholds: grax_storage::PressureThresholds::default(),
         }
     }
 }

@@ -3054,6 +3054,7 @@ mod tests {
             total_ceiling: 32 << 20,
             store_cache: 16 << 20,
             write_buffer_percent: grax_storage::MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
+            thresholds: grax_storage::PressureThresholds::default(),
         };
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
             let storage = grax_storage::Database::create_with_config(
@@ -3365,6 +3366,7 @@ mod tests {
             total_ceiling: 32 << 20,
             store_cache: 16 << 20,
             write_buffer_percent: grax_storage::MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
+            thresholds: grax_storage::PressureThresholds::default(),
         };
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
             let storage = grax_storage::Database::create_with_config(
@@ -3860,6 +3862,7 @@ mod tests {
             total_ceiling: 32 << 20,
             store_cache: 16 << 20,
             write_buffer_percent: grax_storage::MemoryConfig::DEFAULT_WRITE_BUFFER_PERCENT,
+            thresholds: grax_storage::PressureThresholds::default(),
         };
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
             let storage = grax_storage::Database::create_with_config(

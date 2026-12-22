@@ -316,7 +316,7 @@ pub(super) fn take_staging_log() -> Option<Vec<(&'static str, usize)>> {
 /// None has a governed pending-batch reservation, so only the caps are checked. A refused charge
 /// adds nothing: a segment then drops its uncommitted transaction, a pruning chunk commits the
 /// deletions already charged, or fails if there are none, and a reclamation chunk commits what it
-/// has charged, or retires a first generation that does not fit by itself.
+/// has charged, or, with nothing charged, leaves that generation and goes on to the next.
 pub(super) struct SegmentBudget {
     limits: WriteLimits,
     mutations: u64,

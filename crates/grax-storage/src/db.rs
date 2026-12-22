@@ -142,19 +142,19 @@ fn io<E: std::fmt::Display>(e: E) -> StorageError {
 
 /// Bounded-write caps for one explicit `WriteTxn` (durability.md §5, ADR-052), and for each index
 /// maintenance segment and each chunk of job-history pruning or failed-generation reclamation, which
-/// are held to both the mutation and the byte cap (one exception: see below). Mutation count and
-/// byte estimates are **deterministic logical admission measures** — not a promise about the
-/// selected backend's physical bytes. Provisional defaults match `spec/durability.md` §8;
-/// configurable per [`Database::create_with_limits`]/[`Database::open_with_limits`].
+/// are held to both the mutation and the byte cap. Mutation count and byte estimates are
+/// **deterministic logical admission measures** — not a promise about the selected backend's
+/// physical bytes. Provisional defaults match `spec/durability.md` §8; configurable per
+/// [`Database::create_with_limits`]/[`Database::open_with_limits`].
 #[derive(Clone, Copy, Debug)]
 pub struct WriteLimits {
     /// The most mutations of one explicit write, index maintenance segment, pruning chunk or
-    /// reclamation chunk. A single reclaimed generation that needs more is retired alone, in a chunk
-    /// that exceeds it. Pruning spends one for each job record it deletes.
+    /// reclamation chunk. A generation whose reclamation needs more by itself is left `Failed` (see
+    /// [`Database::reclaim_failed_generations`]). Pruning spends one for each job record it deletes.
     pub max_write_mutations: u64,
     /// The most logical key and value bytes of one explicit write, index maintenance segment,
-    /// pruning chunk or reclamation chunk. A single reclaimed generation that needs more is retired
-    /// alone, in a chunk that exceeds it. Pruning spends four for each job record it deletes.
+    /// pruning chunk or reclamation chunk. A generation whose reclamation needs more by itself is
+    /// left `Failed`, as above. Pruning spends four for each job record it deletes.
     pub max_write_bytes: u64,
     pub max_detach_relationships: u64,
     /// Bounds concurrent open read snapshots across embedded and server use (durability.md §5).
@@ -2022,10 +2022,9 @@ impl Database {
     /// `MemoryOwner::JobStaging`, so it needs that many free governor bytes; a scheduler-sized
     /// segment takes only what the governor can hold. Pruning reserves its list of candidates the
     /// same way, whole, and keeps it between its chunks, and reclaim does the same with its lists of
-    /// generations and new job ids. Each chunk of pruning or reclaim is held to the mutation and byte
-    /// limits, except that a reclaim chunk holds one generation that exceeds them by itself.
-    /// Admission and the waiter-charge refusal are unchanged, so a maintenance writer that must queue
-    /// can still be refused.
+    /// generations and new job ids. Each chunk of pruning or reclaim is held to the mutation and
+    /// byte limits. Admission and the waiter-charge refusal are unchanged, so a maintenance writer
+    /// that must queue can still be refused.
     fn begin_maintenance_write_maybe_controlled(
         &self,
         cancel: Option<&CancellationToken>,
@@ -2510,11 +2509,20 @@ impl Database {
     /// The generations to retire are listed from one snapshot before the write lane is asked for.
     /// They are retired in as many transactions as the write limits
     /// ([`WriteLimits::max_write_mutations`], [`WriteLimits::max_write_bytes`]) ask for, with the
-    /// write lane released between them. One generation whose writes exceed a limit on their own is
-    /// not refused: it is retired alone, in a transaction that exceeds the limit. Each is read again
-    /// in the transaction that retires it: one that is no longer `Failed`, or whose job record is
-    /// gone, is left alone. One that fails after the listing waits for the next call. With nothing to
-    /// retire no write transaction is opened.
+    /// write lane released between them. Each is read again in the transaction that retires it: one
+    /// that is no longer `Failed`, or whose job record is gone, is left alone. One that fails after
+    /// the listing waits for the next call. With nothing to retire no write transaction is opened.
+    ///
+    /// A generation whose own writes do not fit a limit is left `Failed`, with no job id taken for
+    /// it, and the others are still retired. Once the whole list has been gone through, the call
+    /// returns [`StorageError::WriteTooLarge`] for the first such generation. It is retired by a
+    /// call made after the store is reopened with limits that admit it. While such a generation can
+    /// still be listed (it is `Failed` and its job record is present), every scheduler tick whose
+    /// reclamation gets as far as it, and that no other failure or shutdown ends, is a refused
+    /// tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added to
+    /// each wait can make it a quarter longer), and neither the idle count nor the completed wake
+    /// is published. The rest of the tick's work, the cleanup jobs just created included, still
+    /// runs unless another failure or a shutdown stops it, and a new wake cuts the wait short.
     ///
     /// The lists are held under [`MemoryOwner::JobStaging`]: eight bytes for each listed generation
     /// and four for its new job id. If both do not fit, the call is refused whole with
@@ -2530,12 +2538,15 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// A failure before anything of this call's committed is returned as it is, and nothing changed,
-    /// unless it is the engine's commit itself that failed. A later failure ahead of a commit (a
-    /// refused or cancelled wait for the lane included) is returned as
-    /// [`StorageError::PartialCompletion`] with the cleanup jobs the committed transactions created
-    /// and [`CommitOutcome::Definite`]. A failure **of a commit itself** (I/O, a full device,
-    /// stopped writes, corruption, a conflict) is returned as
+    /// A failure before anything of this call's committed is returned as it is, and nothing
+    /// changed, unless it is the engine's commit itself that failed.
+    /// [`StorageError::WriteTooLarge`] for a generation left `Failed` is returned only when nothing
+    /// else stopped the call: as it is if nothing committed, and otherwise as
+    /// [`StorageError::PartialCompletion`] with the jobs created and [`CommitOutcome::Definite`]. A
+    /// later failure ahead of a commit (a refused or cancelled wait for the lane included) is
+    /// returned as [`StorageError::PartialCompletion`] with the cleanup jobs the committed
+    /// transactions created and [`CommitOutcome::Definite`]. A failure **of a commit itself** (I/O,
+    /// a full device, stopped writes, corruption, a conflict) is returned as
     /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`], not as
     /// [`StorageError::Io`], [`StorageError::Busy`] or the like, which are its cause.
     /// [`StorageError::code`] gives the cause's code, but [`StorageError::Io`],
@@ -2543,8 +2554,8 @@ impl Database {
     /// [`StorageError::WriteStopped`] share one, so a caller that needs the exact failure or the
     /// store's health must look at the cause. The `Reclaimed` list holds the jobs of earlier
     /// commits only: those of the failed transaction are left out, even if its writes landed. On a
-    /// store that is still usable, calling again is safe; a cause of [`StorageError::Corrupt`] means
-    /// it is not usable.
+    /// store that is still usable, calling again is safe; a cause of [`StorageError::Corrupt`]
+    /// means it is not usable.
     ///
     /// So that the report itself needs no further allocation or reservation, the call also holds
     /// the size of one [`StorageError`] under [`MemoryOwner::JobStaging`] from before the write
@@ -2647,14 +2658,15 @@ impl Database {
             frontier,
             next: 0,
             ids,
+            skipped: None,
         }))
     }
 
     /// One chunk of reclamation, under the maintenance permit: listed generations are read again
-    /// and retired if they still may be, up to what fits the write limits (one that does not fit
-    /// them by itself is retired alone), then one commit, or a rollback (with no `commit_seq`
-    /// advance) if none was. The frontier is handed back if more of it is left, and otherwise freed
-    /// while the permit is still held. The ids of this chunk are kept only if its commit succeeds.
+    /// and retired if they still may be, up to what fits the write limits, then one commit, or a
+    /// rollback (with no `commit_seq` advance) if none was. The frontier is handed back if more of
+    /// it is left, and otherwise freed while the permit is still held. The ids of this chunk are
+    /// kept only if its commit succeeds. When the list is finished, a kept refusal is returned.
     fn run_reclaim_admitted_phase(
         w: WriteTxn<'_>,
         scope: ReclaimScope,
@@ -2663,11 +2675,13 @@ impl Database {
             frontier,
             mut next,
             mut ids,
+            mut skipped,
         } = scope;
         let confirmed = ids.items.len();
         #[cfg(any(test, feature = "fault-injection"))]
         segment_budget::claim_write_end(w.identity());
-        let chunk = retire_listed_generations(&w, &frontier.items, &mut next, &mut ids.items);
+        let chunk =
+            retire_listed_generations(&w, &frontier.items, &mut next, &mut ids.items, &mut skipped);
         #[cfg(any(test, feature = "fault-injection"))]
         w.core.park_maintenance_commit();
         let failure = match chunk {
@@ -2678,7 +2692,7 @@ impl Database {
             Ok(()) if ids.items.len() == confirmed => {
                 drop(frontier);
                 w.rollback();
-                return Ok(ReclaimStep::Done(ids));
+                return finished_reclaim(ids, skipped);
             }
             Ok(()) => {
                 let more = next < frontier.items.len();
@@ -2688,9 +2702,10 @@ impl Database {
                             frontier,
                             next,
                             ids,
+                            skipped,
                         }))
                     }
-                    Ok(None) => return Ok(ReclaimStep::Done(ids)),
+                    Ok(None) => return finished_reclaim(ids, skipped),
                     Err(failure) => failure,
                 }
             }
@@ -6432,6 +6447,23 @@ struct ReclaimScope {
     next: usize,
     /// The cleanup jobs created so far, with room for one for each listed generation.
     ids: StagedList<IndexJobId>,
+    /// The first refusal of a generation that does not fit the write limits by itself. It is
+    /// returned once the whole list has been gone through; any other failure takes its place.
+    skipped: Option<StorageError>,
+}
+
+/// The end of a list: the jobs created, or the refusal of the first generation skipped.
+fn finished_reclaim(
+    ids: StagedList<IndexJobId>,
+    skipped: Option<StorageError>,
+) -> Result<ReclaimStep, ReclaimStop> {
+    match skipped {
+        None => Ok(ReclaimStep::Done(ids)),
+        Some(refused) => Err(ReclaimStop {
+            ids: Some(ids),
+            failure: refused.into(),
+        }),
+    }
 }
 
 /// What one chunk of reclamation left to do.
@@ -6448,12 +6480,14 @@ struct ReclaimStop {
 }
 
 /// Retires listed generations from `next` while their planned writes fit the write limits together.
-/// The first one of a chunk is retired even if it does not fit by itself, and ends the chunk.
+/// One that does not fit by itself is left as it is, with nothing written and no job id taken, and
+/// its refusal is kept in `skipped` if it is the first.
 fn retire_listed_generations(
     w: &WriteTxn<'_>,
     frontier: &[(u32, u32)],
     next: &mut usize,
     ids: &mut Vec<IndexJobId>,
+    skipped: &mut Option<StorageError>,
 ) -> Result<(), StorageError> {
     let mut budget = SegmentBudget::new(w.core.limits);
     let confirmed = ids.len();
@@ -6462,18 +6496,20 @@ fn retire_listed_generations(
             *next += 1;
             continue;
         };
-        let alone = match budget.charge(plan.cost) {
-            Ok(()) => false,
-            Err(_) if ids.len() == confirmed => true,
+        match budget.charge(plan.cost) {
+            Ok(()) => {}
+            // Nothing is charged yet, so the refusal is of this generation's own writes.
+            Err(refused) if ids.len() == confirmed => {
+                skipped.get_or_insert(refused);
+                *next += 1;
+                continue;
+            }
             // It is planned again in the next chunk's transaction.
             Err(_) => break,
-        };
+        }
         let job_id = apply_reclaim_failed_generation(w.session(), index_id, generation, plan)?;
         ids.push(IndexJobId(job_id));
         *next += 1;
-        if alone {
-            break;
-        }
     }
     Ok(())
 }
@@ -9718,28 +9754,38 @@ mod phase5_tests {
 
     #[test]
     fn an_error_in_a_later_chunk_reports_only_the_committed_reclaim_ids() {
-        // Two generations of three mutations each to a chunk: nothing is mapped here.
+        // Two generations of three mutations each to a chunk: nothing is mapped here. The first
+        // keeps an error text no chunk has room for, so it is skipped before anything commits.
         let limits = WriteLimits {
             max_write_mutations: 6,
+            max_write_bytes: 2_000,
             ..WriteLimits::default()
         };
         let authority = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve("reclaim-later-error").unwrap(),
         );
+        let mut keys = Vec::new();
         let owned = OwnedTemporaryDatabase::create(&authority, |path| {
-            Database::create_with_limits(path, limits)
+            let db = Database::create(path)?;
+            for error in [Some("x".repeat(4_000)), None, None, None, None] {
+                let w = db.begin_write()?;
+                let (index, generation, job) = fail_a_generation(&w);
+                let row = CatalogRow {
+                    state: IndexState::Failed,
+                    error,
+                    watermark: None,
+                    job_id: Some(job),
+                };
+                w.set_index_catalog(index, generation, &row)?;
+                w.commit()?;
+                keys.push((index.get(), generation.get()));
+            }
+            drop(db);
+            Database::open_with_limits(path, limits)
         })
         .unwrap();
         let db = owned.handle();
-        let keys: Vec<(u32, u32)> = (0..4)
-            .map(|_| {
-                let w = db.begin_write().unwrap();
-                let (index, generation, _) = fail_a_generation(&w);
-                w.commit().unwrap();
-                (index.get(), generation.get())
-            })
-            .collect();
-        let last = keys[3];
+        let last = keys[4];
         db.arm_reclaim_gap_hook_at_for_test(1, move |db| {
             let deadline = Some(grax_core::Deadline::after(std::time::Duration::from_secs(
                 10,
@@ -9774,9 +9820,12 @@ mod phase5_tests {
         let row = |key: (u32, u32)| read.index_catalog(key.0, key.1).unwrap().unwrap();
         assert_eq!(
             ids.iter().map(|id| Some(*id)).collect::<Vec<_>>(),
-            [row(keys[0]).job_id, row(keys[1]).job_id]
+            [row(keys[1]).job_id, row(keys[2]).job_id]
         );
-        assert_eq!(row(keys[2]).state, IndexState::Failed);
+        assert_eq!(
+            [row(keys[0]).state, row(keys[3]).state],
+            [IndexState::Failed; 2]
+        );
         drop(read);
         owned.close().unwrap();
     }

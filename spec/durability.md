@@ -211,10 +211,19 @@ reported open and refuses nothing; only backup's space preflight enforces.
   job-history pruning and a chunk of failed-generation reclaim are held to `max_write_mutations` and
   `max_write_bytes` too, and are sized to stay within them; a pruned job record costs one mutation
   and four bytes, and a reclaimed generation the writes that retire it (three, or four where its
-  definition is withdrawn, with the error text its catalog row keeps among the bytes). One exception:
-  a single reclaimed generation that exceeds a limit by itself is not refused, but applied by itself,
-  in a chunk that exceeds the limit. In an explicit `WriteTxn`, crossing a cap makes
-  the txn **rollback-only** (commit cannot preserve an earlier prefix).
+  definition is withdrawn, with the error text its catalog row keeps among the bytes). A generation
+  that exceeds a limit by itself is left `Failed`, with nothing written and no job id taken, and the
+  others are still retired. Once the whole list has been gone through, the call returns
+  `WriteTooLarge`, as it is if nothing committed and otherwise as the cause of a partial completion;
+  a failure that stops the call earlier (a refused or cancelled wait, a read or commit error) is
+  returned instead. The generation is retired after a reopen with limits that admit it. While it can
+  still be listed (`Failed`, its job record present), every scheduler tick whose reclamation gets as
+  far as it, and that no other failure or shutdown ends, is a refused tick: the failure count grows,
+  the base wait doubles up to its ceiling (the jitter added to each wait can make it a quarter
+  longer), and neither the idle count nor the completed wake is published. The rest of the tick's
+  work still runs unless another failure or a shutdown stops it, and a new wake cuts the wait short.
+  In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
+  an earlier prefix).
 - **User statements stay atomic.** An oversized supernode `DETACH DELETE` is **preflighted** and
   returns **`WriteTooLarge`** *before* it mutates the transaction (its self-loop counts once,
   ADR-052); atomic segmentation of one statement is intentionally **not** implied.
@@ -268,8 +277,7 @@ reported open and refuses nothing; only backup's space preflight enforces.
   a pruning that finds nothing to delete still returns zero. A maintenance writer that must queue
   reserves its waiter charge, as before, and can still be refused. The exemption is not a bound on
   the memory those writes use: an index segment's pending bytes are bounded by the write limits and
-  the scheduler batch size, and a pruning or reclaim chunk's by the write limits, except for a
-  reclaim chunk of one generation that exceeds them by itself.
+  the scheduler batch size, and a pruning or reclaim chunk's by the write limits.
 - **Partial completion of maintenance.** `reclaim_failed_generations` and `prune_index_job_history`
   return a failure that comes before anything of theirs committed as it is, with nothing changed,
   as any transaction does, unless it is the engine's commit itself that failed. Either may have
@@ -512,8 +520,8 @@ compacted away — the registry reports its age).
 
 | Constant | Provisional default | Owner / notes |
 |----------|--------------------|---------------|
-| `max_write_mutations` | `1_000_000` | per explicit `WriteTxn`, index maintenance segment, job-history pruning chunk and reclaim chunk, cumulative; one reclaimed generation above it is applied by itself |
-| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative, per explicit `WriteTxn`, index maintenance segment, job-history pruning chunk and reclaim chunk (one reclaimed generation above it is applied by itself); also the write lane, which counts against the memory ceiling at create and open |
+| `max_write_mutations` | `1_000_000` | per explicit `WriteTxn`, index maintenance segment, job-history pruning chunk and reclaim chunk, cumulative; a reclaimed generation above it by itself is left `Failed` |
+| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative, per explicit `WriteTxn`, index maintenance segment, job-history pruning chunk and reclaim chunk (a reclaimed generation above it by itself is left `Failed`); also the write lane, which counts against the memory ceiling at create and open |
 | `max_detach_relationships` | `100_000` | preflighted; `WriteTooLarge` above |
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |

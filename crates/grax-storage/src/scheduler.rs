@@ -546,12 +546,18 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// takes the shutdown token, so shutdown prevents any later acquisition. What is already under way
 /// can still finish: an admitted transaction (an index segment, or one chunk of reclamation or of
 /// history pruning) commits, rolls back or fails, and a read outside the lane, such as the scan that
-/// lists what reclamation will retire or pruning will delete, runs to its end. A reclamation chunk
-/// of one generation that exceeds the write limits by itself may exceed them.
+/// lists what reclamation will retire or pruning will delete, runs to its end.
 /// A resource refusal of any step is noted and the sweep carries on with the rest; any other error
 /// ends it. `position` is where the next sweep must begin: the start
 /// of the batch being consumed, then the key after the last one examined; a sweep that ends early
 /// leaves it at the first job it did not finish, and a complete one resets it.
+///
+/// A `Failed` generation whose reclamation does not fit the write limits by itself makes each tick
+/// that gets as far as it, and that no other failure or shutdown ends, a refused one, for as long
+/// as it is `Failed` and its job record is present: the failure count grows, the base wait doubles
+/// up to its ceiling (the jitter added to each wait can make it a quarter longer), and neither the
+/// idle count nor the completed wake is published. The sweep still drives the other jobs unless
+/// another failure or a shutdown stops the tick, and a new wake still cuts the wait short.
 fn run_tick(
     db: &Database,
     shared: &SchedulerShared,

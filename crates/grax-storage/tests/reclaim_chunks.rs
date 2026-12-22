@@ -1,19 +1,21 @@
 //! Reclamation retires failed generations in as many transactions as the write limits ask for,
 //! releases the write lane between them, and returns exactly the cleanup jobs its own commits made.
+//! A generation that does not fit the limits by itself is left `Failed` and reported at the end.
 #![cfg(unix)]
 
 mod bounded_support;
 
-use bounded_support::lane_is_free;
+use bounded_support::{lane_is_free, Scheduler};
 use grax_core::{CancellationToken, Deadline, LabelId, MemoryOwner, PropKeyId};
 use grax_storage::{
-    CatalogRow, CommitOutcome, Database, FaultPlan, Generation, IndexId, IndexJobId,
-    IndexReadProduct, IndexState, JobKind, JobRecord, JobStatus, MaintenanceProgress, MemoryConfig,
-    StorageError, WriteLimits,
+    CatalogRow, CommitOutcome, Database, FaultPlan, FaultStatusKind, Generation, IndexId,
+    IndexJobId, IndexReadProduct, IndexState, JobKind, JobRecord, JobStatus, MaintenanceProgress,
+    MemoryConfig, SchedulerConfig, StorageError, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -325,29 +327,316 @@ fn a_chunk_takes_as_many_generations_as_the_byte_limit_admits() {
     }
 }
 
-#[test]
-fn a_generation_over_the_limits_is_retired_alone() {
-    let (owned, all) = reopened("reclaim-no-room", limits(0, 0), Seed::default());
-    reclaims_in(owned.handle(), all, 1, 3);
-    owned.close().unwrap();
+/// What a skip must leave of `kept`: its row, its definition and its build's record, and no
+/// cleanup job.
+fn as_left(db: &Database, kept: Failed, prop: u32) -> impl PartialEq + std::fmt::Debug {
+    assert_eq!(cleanups(db, kept), []);
+    let read = db.snapshot_read().unwrap();
+    (
+        catalog_row(db, kept),
+        read.index_definition(1, prop).unwrap(),
+        read.index_job(kept.2.get()).unwrap(),
+    )
+}
 
-    // A limit two small generations meet exactly, and one large one exceeds.
-    for (name, errors, first, commits) in [
-        ("first", [8 * 1024, 0, 0], 1, 2),
-        ("middle", [0, 8 * 1024, 0], 1, 3),
-    ] {
+#[test]
+fn a_generation_is_retired_at_its_cost_and_left_failed_one_byte_below() {
+    // The large one first, in the middle and last, with the chunks its skip leaves to commit.
+    for (large, commits) in [(0, 1), (1, 2), (2, 1)] {
+        let mut errors = [0; 3];
+        errors[large] = 8 * 1024;
         let how = Seed {
             errors,
             ..Seed::default()
         };
-        let cost = costs(&format!("reclaim-large-cost-{name}"), how);
-        let small = *cost.iter().min().unwrap();
-        assert!(*cost.iter().max().unwrap() > 2 * small, "{cost:?}");
-        let under = bytes(2 * small);
-        let (owned, all) = reopened(&format!("reclaim-large-{name}"), under, how);
-        reclaims_in(owned.handle(), all, first, commits);
+        let cost = costs(&format!("reclaim-large-cost-{large}"), how);
+
+        let under = bytes(cost[large]);
+        let (owned, all) = reopened(&format!("reclaim-at-cost-{large}"), under, how);
+        let ids = owned.handle().reclaim_failed_generations().unwrap();
+        retired(owned.handle(), &ids, &all);
+        owned.close().unwrap();
+
+        let under = bytes(cost[large] - 1);
+        let (owned, all) = reopened(&format!("reclaim-below-cost-{large}"), under, how);
+        let db = owned.handle();
+        let prop = large as u32 + 1;
+        let before = as_left(db, all[large], prop);
+        let (seq, next) = (db.commit_seq().unwrap(), next_job_id(db));
+
+        let (ids, cause) = stopped(db.reclaim_failed_generations(), CommitOutcome::Definite);
+
+        assert!(
+            matches!(cause, StorageError::WriteTooLarge { .. }),
+            "{cause:?}"
+        );
+        let mut others = all.to_vec();
+        others.remove(large);
+        retired(db, &ids, &others);
+        assert_eq!(ids, [IndexJobId(next), IndexJobId(next + 1)]);
+        assert_eq!(next_job_id(db), next + 2);
+        assert_eq!(db.commit_seq().unwrap() - seq, commits);
+        assert_eq!(as_left(db, all[large], prop), before);
+        assert_eq!(staged(db), 0);
+
+        // A twin in which that generation is not there to be listed takes the same ids.
+        let (twin, theirs) = reopened(
+            &format!("reclaim-without-{large}"),
+            WriteLimits::default(),
+            how,
+        );
+        let (index, generation, job) = theirs[large];
+        let w = twin.handle().begin_write().unwrap();
+        w.set_index_catalog(index, generation, &row(IndexState::Online, Some(job)))
+            .unwrap();
+        w.commit().unwrap();
+        assert_eq!(twin.handle().reclaim_failed_generations().unwrap(), ids);
+        twin.close().unwrap();
         owned.close().unwrap();
     }
+}
+
+#[test]
+fn with_every_generation_over_the_limits_the_first_refusal_is_returned_as_it_is() {
+    let how = Seed {
+        errors: [100, 200, 300],
+        ..Seed::default()
+    };
+    let first = costs("reclaim-none-cost", how)[0];
+    for (tag, under, names) in [
+        ("reclaim-no-bytes", bytes(1), format!("bytes {first}/1")),
+        (
+            "reclaim-no-mutations",
+            mutations(MAPPED - 1),
+            "mutations 4/3".to_owned(),
+        ),
+        ("reclaim-nothing", limits(0, 0), "mutations 4/0".to_owned()),
+    ] {
+        let mut all = None;
+        let owned = OwnedTemporaryDatabase::create(&authority(tag), |path| {
+            let db = Database::create(path)?;
+            all = Some(seed(&db, how));
+            drop(db);
+            let db = Database::open_with_limits(path, under)?;
+            let before = (db.store_rows_for_test().unwrap(), db.commit_seq().unwrap());
+
+            let refused = db.reclaim_failed_generations();
+
+            assert!(
+                matches!(refused, Err(StorageError::WriteTooLarge { ref reason })
+                    if reason.contains(&names)),
+                "{refused:?}"
+            );
+            assert!(
+                before == (db.store_rows_for_test().unwrap(), db.commit_seq().unwrap()),
+                "something was committed"
+            );
+            assert_eq!(staged(&db), 0);
+            drop(db);
+            Database::open(path)
+        })
+        .unwrap();
+        // Reopened with room, each is retired.
+        let db = owned.handle();
+        let ids = db.reclaim_failed_generations().unwrap();
+        retired(db, &ids, &all.unwrap());
+        owned.close().unwrap();
+    }
+}
+
+/// Three failed generations under a mutation limit of three, seeded a row or two to a
+/// transaction. The first keeps its definition, so its four writes are over the limit; the other
+/// two have moved on and take three each, one to a chunk.
+fn planned_with_a_skip(tag: &str) -> (Owned, FaultPlan, [Failed; 3]) {
+    let plan = FaultPlan::new();
+    let owned = OwnedTemporaryDatabase::create(&authority(tag), |path| {
+        let memory = MemoryConfig::default();
+        Database::create_with_fault_plan_and_config_for_test(
+            path,
+            plan.clone(),
+            mutations(UNMAPPED),
+            memory,
+        )
+    })
+    .unwrap();
+    let db = owned.handle();
+    let all = [1, 2, 3].map(|prop| {
+        let w = db.begin_write().unwrap();
+        let index = w.next_index_id().unwrap();
+        let generation = w.next_generation(index).unwrap();
+        w.commit().unwrap();
+        let w = db.begin_write().unwrap();
+        let job = w.next_index_job_id().unwrap();
+        let record = JobRecord {
+            kind: JobKind::Create,
+            index_id: index,
+            generation,
+            label: LabelId(1),
+            prop: PropKeyId(prop),
+            status: JobStatus::Failed,
+            error: None,
+            progress: None,
+        };
+        w.set_index_job(job, &record).unwrap();
+        w.commit().unwrap();
+        let mapped = if prop == 1 { generation } else { Generation(7) };
+        let w = db.begin_write().unwrap();
+        w.set_index_definition(LabelId(1), PropKeyId(prop), index, mapped)
+            .unwrap();
+        w.set_index_catalog(index, generation, &row(IndexState::Failed, Some(job)))
+            .unwrap();
+        w.commit().unwrap();
+        (index, generation, job)
+    });
+    (owned, plan, all)
+}
+
+/// The cause of a call stopped in the gap after the chunk that skipped the first generation and
+/// retired the second.
+fn stopped_after_a_skip(
+    tag: &str,
+    arm: impl FnOnce(&Database, &CancellationToken) + Send + 'static,
+) -> StorageError {
+    let (owned, _, all) = planned_with_a_skip(tag);
+    let db = owned.handle();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    in_gap(db, 1, move |db| arm(db, &token));
+
+    let result = db.reclaim_failed_generations_controlled_for_test(&cancel);
+
+    let (ids, cause) = stopped(result, CommitOutcome::Definite);
+    retired(db, &ids, &all[1..2]);
+    assert_eq!(states(db, all), [Left, Gone, Left]);
+    assert_eq!(staged(db), 0);
+    owned.close().unwrap();
+    cause
+}
+
+#[test]
+fn a_skip_is_reported_after_the_commits_that_follow_it() {
+    let (owned, _, all) = planned_with_a_skip("reclaim-skip-kept");
+    let db = owned.handle();
+    let seq = db.commit_seq().unwrap();
+
+    let (ids, cause) = stopped(db.reclaim_failed_generations(), CommitOutcome::Definite);
+
+    // The skipped generation's own four writes, not a chunk's total.
+    assert!(
+        matches!(cause, StorageError::WriteTooLarge { ref reason }
+            if reason.contains("mutations 4/3")),
+        "{cause:?}"
+    );
+    retired(db, &ids, &all[1..]);
+    assert_eq!(db.commit_seq().unwrap() - seq, 2);
+    assert_eq!(states(db, all), [Left, Gone, Gone]);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_refused_admission_after_a_skip_is_what_the_call_returns() {
+    let cause = stopped_after_a_skip("reclaim-skip-refused", |db, _| {
+        db.refuse_next_maintenance_admission_for_test();
+    });
+    assert!(
+        matches!(cause, StorageError::Resource(ref limit)
+            if limit.owner == MemoryOwner::WriteWaiter),
+        "{cause:?}"
+    );
+}
+
+#[test]
+fn a_cancellation_after_a_skip_and_a_commit_is_what_the_call_returns() {
+    let cause = stopped_after_a_skip("reclaim-skip-cancel", |_, cancel| cancel.cancel());
+    assert!(matches!(cause, StorageError::Cancelled), "{cause:?}");
+}
+
+#[test]
+fn a_corrupt_commit_after_a_skip_is_what_the_call_returns() {
+    let (owned, plan, all) = planned_with_a_skip("reclaim-skip-corrupt");
+    let db = owned.handle();
+    let before = (db.store_rows_for_test().unwrap(), db.commit_seq().unwrap());
+    plan.arm_next_commit_failure_with_status(FaultStatusKind::Corruption, "planted");
+
+    let failed = db.reclaim_failed_generations();
+
+    assert!(
+        matches!(failed, Err(StorageError::Corrupt(_))),
+        "{failed:?}"
+    );
+    assert!(
+        before == (db.store_rows_for_test().unwrap(), db.commit_seq().unwrap()),
+        "something was committed"
+    );
+    assert_eq!(states(db, all), [Left; 3]);
+    owned.close().unwrap();
+}
+
+/// Counts the reclamation calls that listed something, rearming itself from inside each.
+fn count_reclaims(db: &Database, entered: Arc<AtomicUsize>) {
+    db.arm_reclaim_gap_hook_for_test(move |db| {
+        entered.fetch_add(1, Ordering::AcqRel);
+        count_reclaims(db, entered);
+    });
+}
+
+#[test]
+fn a_skipped_generation_refuses_every_tick_whose_other_jobs_still_run() {
+    let how = Seed {
+        errors: [8 * 1024, 0, 0],
+        ..Seed::default()
+    };
+    let under = bytes(costs("reclaim-tick-cost", how)[0] - 1);
+    let mut all = None;
+    let owned = OwnedTemporaryDatabase::create(&authority("reclaim-tick"), |path| {
+        let db = Database::create(path)?;
+        all = Some(seed(&db, how));
+        drop(db);
+        Database::open_with_limits(path, under).map(Arc::new)
+    })
+    .unwrap();
+    let (db, all) = (owned.handle(), all.unwrap());
+    let before = as_left(db, all[0], 1);
+    let hour = Duration::from_secs(3600);
+    // Every tick lists the skipped generation, so this counts the ticks that began.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    count_reclaims(db, ticks.clone());
+    let mut scheduler = Scheduler::spawn(
+        db,
+        SchedulerConfig {
+            batch_size: 4,
+            poll_interval: hour,
+            base_backoff: hour,
+            max_backoff: hour,
+        },
+    );
+
+    wait_until(|| scheduler.consecutive_failures() == 1);
+    // The first tick was the refused one, and the worker now waits for an hour: it did all of this.
+    assert_eq!(ticks.load(Ordering::Acquire), 1);
+    for generation in &all[1..] {
+        let [cleanup] = cleanups(db, *generation)[..] else {
+            panic!("not one cleanup job");
+        };
+        let read = db.snapshot_read().unwrap();
+        let job = read.index_job(cleanup.get()).unwrap().unwrap();
+        assert_eq!(job.status, JobStatus::Removed);
+    }
+    assert_eq!(as_left(db, all[0], 1), before);
+    let untold = |s: &Scheduler| (s.idle_waits(), s.completed_post_commit_wake());
+    assert_eq!(untold(&scheduler), (0, 0));
+
+    // A wake cuts the wait short, and the next tick is refused again.
+    scheduler.note_post_commit_wake_for_test(7);
+    scheduler.wake();
+    wait_until(|| scheduler.consecutive_failures() == 2);
+    assert_eq!(ticks.load(Ordering::Acquire), 2);
+    assert_eq!(untold(&scheduler), (0, 0));
+    assert_eq!(as_left(db, all[0], 1), before);
+
+    scheduler.stop();
+    drop(scheduler);
+    owned.close().unwrap();
 }
 
 #[test]

@@ -27,6 +27,82 @@ pub(super) fn check_write_caps(
     }
 }
 
+/// A maintenance list and the `JobStaging` bytes it was allocated under. `items` is declared first,
+/// so the buffer is freed before its bytes are released.
+pub(super) struct StagedList<T> {
+    pub(super) items: Vec<T>,
+    _reserved: Reservation,
+}
+
+/// Reserves the bytes of `capacity` items, then allocates exactly that many. A refusal is the
+/// governor's typed error and allocates nothing.
+pub(super) fn staged_list<T>(
+    governor: &MemoryGovernor,
+    list: &'static str,
+    capacity: usize,
+) -> Result<StagedList<T>, StorageError> {
+    let reserved = governor.try_reserve(
+        MemoryOwner::JobStaging,
+        capacity.saturating_mul(std::mem::size_of::<T>()),
+    )?;
+    observe_staging(list, governor);
+    Ok(StagedList {
+        items: Vec::with_capacity(capacity),
+        _reserved: reserved,
+    })
+}
+
+/// One armed record of the `JobStaging` total at the end of one transaction of this thread.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Clone, Copy, Default)]
+enum WriteEnd {
+    #[default]
+    Unarmed,
+    Armed,
+    /// The transaction with this registration is the one witnessed.
+    Claimed(u64),
+    Noted(usize),
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static WRITE_END: std::cell::Cell<WriteEnd> = std::cell::Cell::default();
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn arm_write_end() {
+    WRITE_END.with(|end| end.set(WriteEnd::Armed));
+}
+
+/// Makes `reg_id` the witnessed transaction, if a record is armed and unclaimed.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn claim_write_end(reg_id: u64) {
+    WRITE_END.with(|end| {
+        if matches!(end.get(), WriteEnd::Armed) {
+            end.set(WriteEnd::Claimed(reg_id));
+        }
+    });
+}
+
+/// Notes the total as transaction `reg_id` ends, its permit still held, if it was claimed.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn note_write_end(reg_id: u64, governor: &MemoryGovernor) {
+    WRITE_END.with(|end| {
+        if matches!(end.get(), WriteEnd::Claimed(claimed) if claimed == reg_id) {
+            end.set(WriteEnd::Noted(governor.in_use_by(MemoryOwner::JobStaging)));
+        }
+    });
+}
+
+/// Consumes the record; `None` if nothing was noted.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn take_write_end() -> Option<usize> {
+    match WRITE_END.with(|end| end.take()) {
+        WriteEnd::Noted(held) => Some(held),
+        _ => None,
+    }
+}
+
 /// The most mutations one property-index entry costs: the entry itself plus the entry-count and
 /// distinct-count statistics, the latter only when its value is new (or becomes empty).
 pub(super) const PROP_INDEX_ENTRY_MAX_MUTATIONS: u64 = 3;

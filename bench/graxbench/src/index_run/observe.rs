@@ -6,20 +6,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use grax_storage::{resident_size, Availability};
 use serde_json::{json, Value};
 
-use super::{write_line, RunError};
+use super::limits::{Limits, STEP_TIME};
+use super::{check, write_line, RunError};
 
 type Reader<'a> = Box<dyn FnMut() -> Option<u64> + 'a>;
+/// The sample time the stop marker holds, if there is one.
+type Marker<'a> = Box<dyn FnMut() -> Result<Option<u64>, RunError> + 'a>;
 
 pub(super) struct Probe<'a> {
     resident: Reader<'a>,
     folder: Reader<'a>,
     now_ms: Box<dyn FnMut() -> u64 + 'a>,
+    marker: Marker<'a>,
+    limits: Limits,
     folder_read_ms: Option<u64>,
     started_ms: u64,
+    end: Option<Value>,
 }
 
 impl<'a> Probe<'a> {
-    pub(super) fn of(store: &'a Path) -> Self {
+    pub(super) fn of(store: &'a Path, limits: Limits) -> Self {
         Probe {
             resident: Box::new(|| match resident_size() {
                 Ok(Availability::Available(bytes)) => Some(bytes),
@@ -30,8 +36,11 @@ impl<'a> Probe<'a> {
                 let since = SystemTime::now().duration_since(UNIX_EPOCH);
                 since.map_or(0, |since| since.as_millis() as u64)
             }),
+            marker: Box::new(|| stop_marker(&store.with_extension("stop"))),
+            limits,
             folder_read_ms: None,
             started_ms: 0,
+            end: None,
         }
     }
 
@@ -40,29 +49,63 @@ impl<'a> Probe<'a> {
     pub(super) fn start(&mut self, out: &mut dyn Write) -> Result<(), RunError> {
         let mut line = self.stamp(json!({"event": "operation_start"}), true);
         line["at_ms"] = json!((self.now_ms)());
+        let over = self.limits.over(&line);
         write_line(out, line)?;
+        if !over.is_empty() {
+            let names = over.join(", ");
+            return Err(check(format!(
+                "{names} over the limit at the start reading"
+            )));
+        }
         self.started_ms = (self.now_ms)();
         Ok(())
     }
 
-    /// Stamps a step record. The completing step's observation also becomes the `end` line.
-    pub(super) fn boundary(&mut self, record: Value, end: &mut Value) -> Value {
-        let last = record["outcome"] == "completed";
+    /// Stamps a step record and lists the limits it is over. Also returns the limit the run stops
+    /// at, if any; a step over its own time limit does not stop it. The observation of a boundary
+    /// that ends the run also becomes the `end` line.
+    pub(super) fn boundary(
+        &mut self,
+        record: Value,
+    ) -> (Value, Result<Option<&'static str>, RunError>) {
+        let last = record["outcome"] == "completed" || record["event"] == "unconfirmed_step";
         let mut record = self.stamp(record, last);
         record["started_ms"] = json!(self.started_ms);
-        if last {
-            *end = json!({"event": "operation_end", "at_ms": record["at_ms"],
-                "started_ms": record["started_ms"],
-                "resident": record["resident"], "folder": record["folder"]});
+        let mut over = self.limits.over(&record);
+        // A marker sampled before the start or after this boundary's stamp is not about it.
+        let at_ms = record["at_ms"].as_u64().unwrap_or(0);
+        let stop = (self.marker)().map(|sampled| {
+            if sampled.is_some_and(|at| (self.started_ms..=at_ms).contains(&at)) {
+                over.push("stop_marker");
+            }
+            over.iter().copied().find(|&name| name != STEP_TIME)
+        });
+        if !over.is_empty() {
+            record["over"] = json!(over);
         }
-        record
+        if last || !matches!(stop, Ok(None)) {
+            if record["folder"].is_null() {
+                record["folder"] = shown((self.folder)());
+            }
+            self.end = Some(end_line(&record));
+        }
+        (record, stop)
+    }
+
+    /// The line that ends the timed interval: the observation of the boundary that ended the run,
+    /// or a new one when the run failed outside a boundary.
+    pub(super) fn end(&mut self, operation_us: u64) -> Value {
+        self.end.take().unwrap_or_else(|| {
+            let mut now = self.stamp(json!({ "operation_us": operation_us }), true);
+            now["started_ms"] = json!(self.started_ms);
+            end_line(&now)
+        })
     }
 
     /// Returns `record` stamped with the readings. The folder, which takes longer to read, is left out
     /// within a second of its last reading unless `with_folder` asks for it.
     fn stamp(&mut self, mut record: Value, with_folder: bool) -> Value {
         let at_ms = (self.now_ms)();
-        let shown = |reading: Option<u64>| reading.map_or(json!("unread"), |bytes| json!(bytes));
         record["at_ms"] = json!(at_ms);
         record["resident"] = shown((self.resident)());
         if with_folder || self.folder_read_ms.is_none_or(|last| at_ms >= last + 1_000) {
@@ -70,6 +113,25 @@ impl<'a> Probe<'a> {
             record["folder"] = shown((self.folder)());
         }
         record
+    }
+}
+
+fn shown(reading: Option<u64>) -> Value {
+    reading.map_or(json!("unread"), |bytes| json!(bytes))
+}
+
+fn end_line(observed: &Value) -> Value {
+    json!({"event": "operation_end", "at_ms": observed["at_ms"],
+        "started_ms": observed["started_ms"], "operation_us": observed["operation_us"],
+        "resident": observed["resident"], "folder": observed["folder"]})
+}
+
+fn stop_marker(path: &Path) -> Result<Option<u64>, RunError> {
+    let unreadable = |why: &dyn std::fmt::Display| check(format!("unreadable stop marker: {why}"));
+    match fs::read_to_string(path) {
+        Ok(text) => text.trim().parse().map(Some).map_err(|e| unreadable(&e)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable(&error)),
     }
 }
 
@@ -90,22 +152,112 @@ fn folder_bytes(folder: &Path) -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::drive;
+    use super::super::tests::SlowFlush;
     use super::*;
+    use grax_storage::{SegmentOutcome, StorageError};
     use grax_testkit::TemporaryDatabaseTarget;
     use std::cell::Cell;
 
-    struct SlowFlush<'a>(&'a Cell<u64>, Vec<u8>);
+    const ROOMY: Limits = Limits {
+        step_us: 10,
+        operation_us: 1_200,
+        resident_bytes: 100,
+        folder_bytes: 100,
+    };
 
-    impl Write for SlowFlush<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.1.extend_from_slice(bytes);
-            Ok(bytes.len())
+    /// A probe with a clock that reads 50, a folder of 1 byte and the given memory and marker.
+    fn probe<'a>(resident: u64, marker: &'a Cell<u64>) -> Probe<'a> {
+        Probe {
+            resident: Box::new(move || Some(resident)),
+            folder: Box::new(|| Some(1)),
+            now_ms: Box::new(|| 50),
+            marker: Box::new(|| Ok(Some(marker.get()))),
+            limits: ROOMY,
+            folder_read_ms: None,
+            started_ms: 0,
+            end: None,
         }
+    }
 
-        fn flush(&mut self) -> io::Result<()> {
-            self.0.set(self.0.get() + 200);
-            Ok(())
-        }
+    #[test]
+    fn a_start_reading_over_a_limit_fails_the_run() {
+        let marker = Cell::new(0);
+        assert!(probe(100, &marker).start(&mut io::sink()).is_ok());
+        assert_eq!(probe(1, &marker).end(7)["operation_us"], 7);
+        let error = probe(101, &marker).start(&mut io::sink()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "resident over the limit at the start reading"
+        );
+    }
+
+    #[test]
+    fn a_marker_from_before_the_start_is_ignored_and_a_later_one_stops_the_run() {
+        let marker = Cell::new(49);
+        let mut probe = probe(1, &marker);
+        probe.start(&mut io::sink()).unwrap();
+        let (record, stop) = probe.boundary(json!({}));
+        assert!(record["over"].is_null() && stop.unwrap().is_none());
+        marker.set(51);
+        assert!(probe.boundary(json!({"outcome": "completed"})).0["over"].is_null());
+        marker.set(50);
+        let (record, stop) = probe.boundary(json!({}));
+        assert_eq!(record["over"], json!(["stop_marker"]));
+        assert_eq!(stop.unwrap(), Some("stop_marker"));
+    }
+
+    #[test]
+    fn a_recorded_breach_stands_when_a_storage_error_follows() {
+        let marker = Cell::new(0);
+        let mut probe = probe(1, &marker);
+        probe.start(&mut io::sink()).unwrap();
+        let mut steps = 0;
+        let mut out = Vec::new();
+        let step = || {
+            steps += 1;
+            let read = match steps {
+                1 => Ok(512),
+                _ => Err(RunError::Storage(StorageError::Corrupt("gone".into()))),
+            };
+            Ok((SegmentOutcome::Progressed, read, 11))
+        };
+        let result = drive(&mut out, || 0, |line| probe.boundary(line), step);
+        assert!(matches!(result, Err(RunError::Storage(_))));
+        let lines: Vec<Value> = serde_json::Deserializer::from_slice(&out)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(lines[0]["over"], json!([STEP_TIME]));
+        assert_eq!(lines[1]["event"], "unconfirmed_step");
+        assert_eq!(
+            (&lines[1]["elapsed_us"], &lines[1]["over"]),
+            (&json!(11), &lines[0]["over"])
+        );
+        assert_eq!(probe.end(9_000)["operation_us"], lines[1]["operation_us"]);
+    }
+
+    #[test]
+    fn a_stop_is_decided_on_elapsed_time_and_observed_before_its_record_is_written() {
+        let clock = Cell::new(50);
+        let marker = Cell::new(0);
+        let mut probe = probe(1, &marker);
+        probe.now_ms = Box::new(|| clock.get());
+        probe.start(&mut io::sink()).unwrap();
+        let mut out = SlowFlush(&clock, Vec::new());
+        let step = || Ok((SegmentOutcome::Progressed, Ok(512), 0));
+        let result = drive(&mut out, || 1_201, |line| probe.boundary(line), step);
+        assert!(matches!(
+            result,
+            Err(RunError::Stopped {
+                limit: "operation_time"
+            })
+        ));
+        assert_eq!(
+            probe.end(9_000),
+            json!({"event": "operation_end", "at_ms": 50, "started_ms": 50, "operation_us": 1_201,
+                "resident": 1, "folder": 1})
+        );
     }
 
     #[test]
@@ -121,8 +273,11 @@ mod tests {
             }),
             folder: Box::new(|| folder.next().unwrap()),
             now_ms: Box::new(|| clock.get()),
+            marker: Box::new(|| Ok(None)),
+            limits: ROOMY,
             folder_read_ms: None,
             started_ms: 0,
+            end: None,
         };
         let mut out = SlowFlush(&clock, Vec::new());
         probe.start(&mut out).unwrap();
@@ -130,14 +285,9 @@ mod tests {
             serde_json::from_slice::<Value>(&out.1).unwrap(),
             json!({"event": "operation_start", "at_ms": 600, "resident": 7, "folder": 1})
         );
-        let mut end = Value::Null;
         let completed = json!({"outcome": "completed"});
         assert_eq!(
-            [
-                probe.boundary(json!({}), &mut end),
-                probe.boundary(json!({}), &mut end),
-                probe.boundary(completed, &mut end),
-            ],
+            [json!({}), json!({}), completed].map(|record| probe.boundary(record).0),
             [
                 json!({"at_ms": 800, "started_ms": 800, "resident": "unread"}),
                 json!({"at_ms": 1_400, "started_ms": 800, "resident": 8, "folder": "unread"}),
@@ -146,8 +296,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            end,
-            json!({"event": "operation_end", "at_ms": 2_000, "started_ms": 800, "resident": 9,
+            probe.end(0),
+            json!({"event": "operation_end", "at_ms": 2_000, "started_ms": 800, "operation_us": null,
+                "resident": 9,
                 "folder": 2})
         );
         let mut reserved = TemporaryDatabaseTarget::reserve("index-run-size").unwrap();

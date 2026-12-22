@@ -621,7 +621,7 @@ impl SegmentGate {
 }
 
 #[cfg(any(test, feature = "fault-injection"))]
-type PruneGapHook = Box<dyn FnOnce(&Database) + Send>;
+type GapHook = Box<dyn FnOnce(&Database) + Send>;
 
 #[cfg(any(test, feature = "fault-injection"))]
 impl DatabaseInner {
@@ -723,7 +723,11 @@ struct DatabaseInner {
     /// Test seam: run once by a pruning call that captured something, when it has committed this
     /// many chunks and is about to ask for the write lane.
     #[cfg(any(test, feature = "fault-injection"))]
-    prune_gap_hook: Mutex<Option<(u64, PruneGapHook)>>,
+    prune_gap_hook: Mutex<Option<(u64, GapHook)>>,
+    /// Test seam: run once by a reclamation call that listed something, before it asks for the
+    /// write lane.
+    #[cfg(any(test, feature = "fault-injection"))]
+    reclaim_gap_hook: Mutex<Option<GapHook>>,
     /// Test seam: the next maintenance transaction to reach its end parks here once.
     #[cfg(any(test, feature = "fault-injection"))]
     maintenance_park: segment_budget::Park,
@@ -1546,6 +1550,8 @@ impl Database {
                 #[cfg(any(test, feature = "fault-injection"))]
                 prune_gap_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "fault-injection"))]
+                reclaim_gap_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "fault-injection"))]
                 maintenance_park: segment_budget::Park::default(),
                 #[cfg(any(test, feature = "fault-injection"))]
                 segment_probe: Arc::default(),
@@ -1650,6 +1656,15 @@ impl Database {
     #[doc(hidden)]
     pub fn arm_prune_gap_hook_for_test(&self, hook: impl FnOnce(&Database) + Send + 'static) {
         self.arm_prune_gap_hook_at_for_test(0, hook);
+    }
+
+    /// The next reclamation call that listed something and, if it reports, reserved its report slot
+    /// runs `hook` before it asks for the write lane, holding no snapshot and no permit. A call that
+    /// stops earlier leaves the hook armed.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn arm_reclaim_gap_hook_for_test(&self, hook: impl FnOnce(&Database) + Send + 'static) {
+        *self.core.reclaim_gap_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// [`Database::arm_prune_gap_hook_for_test`] for the gap after `chunks` committed chunks of a
@@ -2538,6 +2553,13 @@ impl Database {
         };
         if let Some(slot) = report {
             *slot = Some(report_slot(&self.core.governor)?);
+        }
+        #[cfg(any(test, feature = "fault-injection"))]
+        {
+            let hook = self.core.reclaim_gap_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
         }
         let w = self.begin_maintenance_write_maybe_controlled(cancel)?;
         Self::run_reclaim_admitted_phase(w, scope).map(Some)

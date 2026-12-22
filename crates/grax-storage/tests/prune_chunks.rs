@@ -21,6 +21,8 @@ const SLOT: usize = 48;
 const ACTIVE: u32 = 1;
 
 type Owned = OwnedTemporaryDatabase<Arc<Database>>;
+/// Every row of each family Grax writes.
+type Rows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
 
 fn limits(cap: u32, mutations: u64) -> WriteLimits {
     WriteLimits {
@@ -475,5 +477,217 @@ fn shutting_down_between_chunks_ends_the_scheduler_without_a_failure() {
     assert_eq!(left(db, 7), [ACTIVE, 4, 5, 6, 7]);
     assert_eq!(staged(db), 0);
     drop(scheduler);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_commit_that_applied_and_failed_is_left_out_of_the_count() {
+    let (owned, plan) = seeded("chunk-after-commit", 0, 2, 6);
+    let db = owned.handle();
+    in_gap(db, 1, move |_| plan.arm_after_commit_failure());
+    let seq = db.commit_seq().unwrap();
+
+    let result = db.prune_index_job_history();
+
+    let Err(StorageError::PartialCompletion {
+        done,
+        outcome,
+        cause,
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(done, MaintenanceProgress::Pruned(2));
+    assert_eq!(outcome, CommitOutcome::Unknown);
+    assert!(
+        matches!(&*cause, StorageError::Io(m) if m.contains("after the commit")),
+        "{cause:?}"
+    );
+    // The failed chunk landed all the same.
+    assert_eq!(db.commit_seq().unwrap(), seq + 2);
+    assert_eq!(left(db, 7), [ACTIVE, 6, 7]);
+    assert_eq!(staged(db), 0);
+    assert_eq!(db.prune_index_job_history().unwrap(), 2);
+    assert_eq!(left(db, 7), [ACTIVE]);
+    assert_eq!(db.commit_seq().unwrap(), seq + 3);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_stopped_call_counts_its_own_deletions_and_not_an_interlopers() {
+    let (owned, _) = seeded("chunk-both-stopped", 0, 2, 10);
+    let db = owned.handle();
+    let (theirs, their_result) = mpsc::channel();
+    in_gap(db, 1, move |db| {
+        // Another call deletes 4 and 5 and is cancelled before its second chunk.
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        in_gap(db, 1, move |_| token.cancel());
+        let result = db.prune_index_job_history_controlled_for_test(&cancel);
+        theirs.send((result, left(db, 11))).unwrap();
+        // This call then passes over 4 and 5, takes 6 and 7, and is refused a third chunk.
+        in_gap(db, 2, |db| db.refuse_next_maintenance_admission_for_test());
+    });
+    let seq = db.commit_seq().unwrap();
+
+    let result = db.prune_index_job_history();
+
+    let cause = stopped_after(result, 4);
+    assert!(
+        matches!(cause, StorageError::Resource(ref limit)
+            if limit.owner == MemoryOwner::WriteWaiter),
+        "{cause:?}"
+    );
+    let (their_result, then_left) = their_result.try_recv().unwrap();
+    let their_cause = stopped_after(their_result, 2);
+    assert!(
+        matches!(their_cause, StorageError::Cancelled),
+        "{their_cause:?}"
+    );
+    assert_eq!(then_left, [ACTIVE, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(db.commit_seq().unwrap(), seq + 3);
+    assert_eq!(left(db, 11), [ACTIVE, 8, 9, 10, 11]);
+    assert_eq!(staged(db), 0);
+    assert_eq!(db.prune_index_job_history().unwrap(), 4);
+    assert_eq!(left(db, 11), [ACTIVE]);
+    owned.close().unwrap();
+}
+
+/// Names job `id` from a `Failed` catalog row, which protects its record.
+fn protect(db: &Database, id: u32) {
+    let failed = CatalogRow {
+        state: IndexState::Failed,
+        error: None,
+        watermark: None,
+        job_id: Some(IndexJobId(id)),
+    };
+    let w = db.begin_write().unwrap();
+    w.set_index_catalog(IndexId(id), Generation(1), &failed)
+        .unwrap();
+    w.commit().unwrap();
+}
+
+/// One running record, twenty finished ones (2 to 21), three of them protected; reopened under
+/// `under`.
+fn mixed(tag: &str, under: WriteLimits) -> Owned {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    OwnedTemporaryDatabase::create(&authority, |path| {
+        let db = Database::create(path)?;
+        seed(&db, 20);
+        for id in [2, 7, 12] {
+            protect(&db, id);
+        }
+        drop(db);
+        Database::open_with_limits(path, under).map(Arc::new)
+    })
+    .unwrap()
+}
+
+/// The rows of Grax's own families (the engine's `default` family, which Grax never writes, is not
+/// read) without two of `meta`, returned apart: the commit counter, and the store's own id, which
+/// no two stores share.
+fn rows_counter_and_uuid(db: &Database) -> (Rows, u64, Vec<u8>) {
+    let mut rows = db.store_rows_for_test().unwrap();
+    let (_, meta) = rows.iter_mut().find(|(name, _)| *name == "meta").unwrap();
+    let before = meta.len();
+    let counter = meta.iter().find(|(key, _)| key == b"commit_seq").unwrap();
+    let counter = u64::from_be_bytes(counter.1.as_slice().try_into().unwrap());
+    let uuid = meta
+        .iter()
+        .find(|(key, _)| key == b"uuid")
+        .unwrap()
+        .1
+        .clone();
+    meta.retain(|(key, _)| key != b"uuid" && key != b"commit_seq");
+    assert_eq!(meta.len(), before - 2);
+    assert_eq!(counter, db.commit_seq().unwrap());
+    (rows, counter, uuid)
+}
+
+/// Prunes [`mixed`] under `under` in `commits` chunks and an unbounded twin in one, and compares
+/// what is stored. `late` is protected between the chunks, and in the twin before its call.
+fn ends_like_an_unbounded_pass(tag: &str, under: WriteLimits, commits: u64, late: Option<u32>) {
+    let unbounded = WriteLimits {
+        max_index_job_history: under.max_index_job_history,
+        ..WriteLimits::default()
+    };
+    let chunked = mixed(tag, under);
+    let single = mixed(&format!("{tag}-twin"), unbounded);
+    let (db, twin) = (chunked.handle(), single.handle());
+    let (rows, seq, uuid) = rows_counter_and_uuid(db);
+    let (twin_rows, twin_seq, twin_uuid) = rows_counter_and_uuid(twin);
+    assert!(rows == twin_rows, "the twins differ before pruning");
+    assert_eq!(seq, twin_seq);
+    if let Some(id) = late {
+        in_gap(db, 1, move |db| protect(db, id));
+        protect(twin, id);
+    }
+
+    let pruned = db.prune_index_job_history().unwrap();
+    assert_eq!(twin.prune_index_job_history().unwrap(), pruned);
+
+    let kept: Vec<u32> = match late {
+        // Cap 5: the three protected and the two newest.
+        None => vec![ACTIVE, 2, 7, 12, 20, 21],
+        Some(late) => vec![ACTIVE, 2, 7, 12, late],
+    };
+    assert_eq!(left(db, 21), kept);
+    assert_eq!(left(twin, 21), kept);
+    assert_eq!(pruned, 21 - kept.len() as u64);
+    let (rows, after, uuid_after) = rows_counter_and_uuid(db);
+    let (twin_rows, twin_after, twin_uuid_after) = rows_counter_and_uuid(twin);
+    assert_eq!((uuid_after, twin_uuid_after), (uuid, twin_uuid));
+    assert!(rows == twin_rows, "the stores differ after pruning");
+    // The protecting write is one commit in each.
+    let protecting = u64::from(late.is_some());
+    assert_eq!(after - seq, commits + protecting);
+    assert_eq!(twin_after - twin_seq, 1 + protecting);
+    assert_eq!(db.prune_index_job_history().unwrap(), 0);
+    assert_eq!(db.commit_seq().unwrap(), after);
+    chunked.close().unwrap();
+    single.close().unwrap();
+}
+
+#[test]
+fn chunks_under_the_mutation_limit_end_like_an_unbounded_pass() {
+    ends_like_an_unbounded_pass("end-mutations", limits(5, 4), 4, None);
+}
+
+#[test]
+fn chunks_under_the_byte_limit_end_like_an_unbounded_pass() {
+    let under = WriteLimits {
+        max_write_bytes: 24,
+        ..limits(5, 1_000)
+    };
+    ends_like_an_unbounded_pass("end-bytes", under, 3, None);
+}
+
+#[test]
+fn a_record_protected_between_chunks_ends_like_one_protected_before() {
+    // Cap 3 makes the capture take every unprotected record, so neither pass has another to take
+    // in the place of the late one.
+    ends_like_an_unbounded_pass("end-late", limits(3, 4), 4, Some(15));
+}
+
+#[test]
+fn records_that_finish_between_chunks_wait_for_the_next_call() {
+    let (owned, _) = seeded("chunk-newcomers", 2, 2, 7);
+    let db = owned.handle();
+    // Id 5, inside the range the call lists, is still running when it does.
+    put_job(db, 5, JobStatus::Building);
+    in_gap(db, 1, |db| {
+        put_job(db, 5, JobStatus::Removed);
+        put_job(db, 100, JobStatus::Removed);
+        put_job(db, 101, JobStatus::Removed);
+    });
+
+    assert_eq!(db.prune_index_job_history().unwrap(), 4);
+
+    assert_eq!(left(db, 101), [ACTIVE, 5, 7, 8, 100, 101]);
+    let (seen, at_first_gap) = mpsc::channel();
+    in_gap(db, 1, move |db| seen.send(left(db, 101)).unwrap());
+    assert_eq!(db.prune_index_job_history().unwrap(), 3);
+    assert_eq!(at_first_gap.try_recv(), Ok(vec![ACTIVE, 8, 100, 101]));
+    assert_eq!(left(db, 101), [ACTIVE, 100, 101]);
     owned.close().unwrap();
 }

@@ -416,3 +416,30 @@ fn a_refused_or_cancelled_admission_releases_both_lists() {
     assert_eq!(untouched(db), before);
     owned.close().unwrap();
 }
+
+#[test]
+fn a_build_that_fails_before_the_lane_is_asked_for_waits_for_the_next_call() {
+    let owned = owned("reclaim-gap");
+    let db = owned.handle();
+    let listed = [failed(db, 1), failed(db, 2)];
+    let (made, newcomer) = std::sync::mpsc::channel();
+    db.arm_reclaim_gap_hook_for_test(move |db| {
+        // Both lists and the report slot are already reserved.
+        assert_eq!(staged(db), 2 * 12 + SLOT);
+        // A lane held across the gap fails the test instead of hanging it.
+        let deadline = Some(grax_core::Deadline::after(BOUND));
+        let w = db.begin_write_controlled(&CancellationToken::new(), deadline);
+        w.expect("the lane is held in the gap").rollback();
+        made.send(failed(db, 3)).unwrap();
+    });
+
+    let ids = db.reclaim_failed_generations().unwrap();
+
+    let newcomer = newcomer.try_recv().unwrap();
+    assert_eq!(targets(db, &ids), listed.map(|f| (f.0, f.1)));
+    assert_eq!(state(db, newcomer), IndexState::Failed);
+    let next = db.reclaim_failed_generations().unwrap();
+    assert_eq!(targets(db, &next), [(newcomer.0, newcomer.1)]);
+    assert_eq!(db.reclaim_failed_generations().unwrap(), vec![]);
+    owned.close().unwrap();
+}

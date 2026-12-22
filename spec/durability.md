@@ -214,14 +214,16 @@ reported open and refuses nothing; only backup's space preflight enforces.
   definition is withdrawn, with the error text its catalog row keeps among the bytes). A generation
   that exceeds a limit by itself is left `Failed`, with nothing written and no job id taken, and the
   others are still retired. Once the whole list has been gone through, the call returns
-  `WriteTooLarge`, as it is if nothing committed and otherwise as the cause of a partial completion;
-  a failure that stops the call earlier (a refused or cancelled wait, a read or commit error) is
-  returned instead. The generation is retired after a reopen with limits that admit it. While it can
-  still be listed (`Failed`, its job record present), every scheduler tick whose reclamation gets as
-  far as it, and that no other failure or shutdown ends, is a refused tick: the failure count grows,
-  the base wait doubles up to its ceiling (the jitter added to each wait can make it a quarter
-  longer), and neither the idle count nor the completed wake is published. The rest of the tick's
-  work still runs unless another failure or a shutdown stops it, and a new wake cuts the wait short.
+  `WriteTooLarge`, as it is if nothing committed and otherwise as the cause of a partial completion
+  that lists every cleanup job the call created, for generations before and after that one; a
+  failure that stops the call earlier (a refused or cancelled wait, a read or commit error) is
+  returned instead. The generation is retired by a call made after the store is reopened with limits
+  that admit it. While it can still be listed (`Failed`, its job record present), every scheduler
+  tick whose reclamation gets as far as it, and that no other failure or shutdown ends, is a refused
+  tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added to each
+  wait can make it a quarter longer), and neither the idle count nor the completed wake is
+  published. The rest of the tick's work still runs unless another failure or a shutdown stops it,
+  and a new wake cuts the wait short.
   In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
   an earlier prefix).
 - **User statements stay atomic.** An oversized supernode `DETACH DELETE` is **preflighted** and
@@ -283,15 +285,16 @@ reported open and refuses nothing; only backup's space preflight enforces.
   as any transaction does, unless it is the engine's commit itself that failed. Either may have
   committed earlier chunks: then a failure before a later chunk's engine commit, a refused or
   cancelled wait for the lane included, is `StorageError::PartialCompletion` with the cleanup jobs
-  those chunks created, or the number of records they deleted, and the outcome `Definite`. A
-  failure of the engine's commit itself (I/O, a full device, stopped writes, corruption, a
-  conflict), on any chunk, is returned as `StorageError::PartialCompletion`, with the work
+  those chunks created, or the number of records they deleted, and the outcome `Definite`. So is a
+  reclaim that went through its whole list, committed something and left a generation too large for
+  a limit. A failure of the engine's commit itself (I/O, a full device, stopped writes, corruption,
+  a conflict), on any chunk, is returned as `StorageError::PartialCompletion`, with the work
   confirmed durable, the outcome `Unknown` and the failure as its cause. Either way the error code
   is the cause's, but `Io`, `NoSpace`, `BackgroundFailure` and `WriteStopped` share one code, so a
   caller that needs the exact failure or the store's health must look at the typed cause inside
   `PartialCompletion`. The work confirmed is that of earlier commits only: the `Reclaimed` list and
-  the `Pruned` count leave out the chunk that failed. On a store that is still usable, calling
-  again is safe whether or not the writes landed; a `Corrupt` cause means it is not usable.
+  the `Pruned` count leave out the chunk that failed. On a store that is still usable, calling again
+  is safe whether or not the writes landed; a `Corrupt` cause means it is not usable.
   So that the report itself needs no further allocation or reservation after the commit, a public
   call that has something to do also reserves the size of one `StorageError` before it asks for the
   write lane, beside its lists (for pruning, after the references are freed), and is refused like

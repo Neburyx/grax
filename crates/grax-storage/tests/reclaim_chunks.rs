@@ -32,7 +32,7 @@ const SLOT: usize = 48;
 const MAPPED: u64 = 4;
 const UNMAPPED: u64 = 3;
 /// A mutation limit under which each chunk takes one generation: two need eight. It also admits the
-/// five writes of [`failed`].
+/// six writes of [`failed`], three of them counters.
 const ONE_EACH: u64 = 2 * MAPPED - 1;
 
 type Owned = OwnedTemporaryDatabase<Database>;

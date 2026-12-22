@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
+import { devProxy } from './scripts/dev-proxy.ts';
 import { provenance } from './scripts/provenance.ts';
 
 const at = (path: string) => fileURLToPath(new URL(path, import.meta.url));
@@ -11,7 +12,8 @@ export default defineConfig({
   cacheDir: at('node_modules/.vite'),
   // Nothing reaches the output except through the build, where it is recorded.
   publicDir: false,
-  plugins: [record.main],
+  // The database server's own default address.
+  plugins: [record.main, devProxy('http://127.0.0.1:8080')],
   worker: { plugins: record.worker },
   build: {
     outDir: at('../target/frontend/dist'),

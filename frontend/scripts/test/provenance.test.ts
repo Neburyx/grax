@@ -141,12 +141,15 @@ describe('a real build', () => {
 });
 
 describe('the record', () => {
-  it.each(['scripts/guard.ts', 'e2e/server.ts', 'vite.config.ts', '../crates/a.js'])(
-    'refuses %s',
-    (module) => {
-      expect(shippedPackages(folder, [module]).refused).toHaveLength(1);
-    },
-  );
+  it.each([
+    'scripts/guard.ts',
+    'scripts/dev-proxy.ts',
+    'e2e/server.ts',
+    'vite.config.ts',
+    '../crates/a.js',
+  ])('refuses %s', (module) => {
+    expect(shippedPackages(folder, [module]).refused).toHaveLength(1);
+  });
 
   it('refuses a package that only sits in a node_modules folder, or is not locked', () => {
     write('test-page/node_modules/left/package.json', '{"name":"esm","version":"1.0.0"}');

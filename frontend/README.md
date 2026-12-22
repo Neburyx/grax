@@ -16,6 +16,20 @@ folder:
 pnpm install --frozen-lockfile --ignore-scripts
 ```
 
+## Development server
+
+```sh
+pnpm exec vite
+```
+
+It serves the test page on `http://127.0.0.1:5173` and forwards `GET /health` and `POST /query` to a
+database server on `127.0.0.1:8080`, for requests of its own page only. That check is development and
+test tooling: a local program can forge the headers it reads, and it does not protect the database
+server's own port.
+
+The example database server accepts a `text/plain` POST from any web page, without a preflight. Until
+it checks this itself, do not run it with data you value while untrusted pages are open.
+
 ## Gate
 
 ```sh

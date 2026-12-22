@@ -1,0 +1,327 @@
+import { once } from 'node:events';
+import {
+  createServer,
+  type IncomingMessage,
+  type RequestListener,
+  request,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
+import { type AddressInfo, connect, createServer as createTcp } from 'node:net';
+import { text } from 'node:stream/consumers';
+import { afterEach, describe, expect, it } from 'vitest';
+import { guard } from '../guard.ts';
+
+const servers: Server[] = [];
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  }
+});
+
+async function listen(listener: RequestListener): Promise<number> {
+  const server = createServer(listener);
+  // The idle limit, short so that the cases that wait for it are quick.
+  server.keepAliveTimeout = 1_000;
+  servers.push(server);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return (server.address() as AddressInfo).port;
+}
+
+/** A guarded server before an upstream that records what reaches it. */
+async function guarded(answer: (request: IncomingMessage, response: ServerResponse) => void) {
+  const seen: IncomingMessage[] = [];
+  const upstream = await listen((incoming, response) => {
+    seen.push(incoming);
+    answer(incoming, response);
+  });
+  const judged = guard(new URL(`http://127.0.0.1:${upstream}`));
+  const port = await listen((incoming, response) => {
+    judged(incoming, response, () => response.end('local'));
+  });
+  return { port, seen, upstream };
+}
+
+const sent = (port: number) => ({
+  Origin: `http://127.0.0.1:${port}`,
+  'Sec-Fetch-Site': 'same-origin',
+  'Content-Type': 'application/json',
+});
+
+function query(port: number, headers: Record<string, string> = {}) {
+  return request({
+    port,
+    host: '127.0.0.1',
+    method: 'POST',
+    path: '/query',
+    headers: { ...sent(port), ...headers },
+    agent: false,
+  });
+}
+
+async function answerTo(outgoing: ReturnType<typeof request>): Promise<IncomingMessage> {
+  const [response] = (await once(outgoing, 'response')) as [IncomingMessage];
+  return response;
+}
+
+/** Writes these bytes and returns all that comes back before the server closes the connection. */
+async function raw(port: number, ...lines: string[]): Promise<string> {
+  const socket = connect(port, '127.0.0.1');
+  socket.write(lines.join('\r\n'));
+  return text(socket);
+}
+
+const head = (port: number, ...more: string[]) => [
+  'POST /query HTTP/1.1',
+  `Host: 127.0.0.1:${port}`,
+  `Origin: http://127.0.0.1:${port}`,
+  'Sec-Fetch-Site: same-origin',
+  'Content-Type: application/json',
+  ...more,
+];
+
+const ok = (incoming: IncomingMessage, response: ServerResponse) => {
+  incoming.resume().on('end', () => response.end('{}'));
+};
+
+describe('forwarder', { timeout: 30_000 }, () => {
+  it('passes on the body and only the listed headers, both ways', async () => {
+    let body = '';
+    const { port, seen, upstream } = await guarded(async (incoming, response) => {
+      body = await text(incoming);
+      response.writeHead(409, {
+        'Content-Type': 'application/json',
+        'X-Request-Id': '7',
+        'Set-Cookie': 'a=b',
+        'Access-Control-Allow-Origin': '*',
+        'Keep-Alive': 'timeout=9',
+        'Proxy-Authenticate': 'Basic',
+      });
+      response.end('{"a":1}');
+    });
+    const outgoing = query(port, { Cookie: 'c=d', Referer: 'http://x/', 'X-Other': '1' });
+    outgoing.end('{"q":1}');
+    const response = await answerTo(outgoing);
+    expect([response.statusCode, await text(response)]).toEqual([409, '{"a":1}']);
+    expect(body).toBe('{"q":1}');
+    expect(Object.keys(seen[0]?.headers ?? {}).sort()).toEqual(
+      ['connection', 'content-length', 'content-type', 'host'].sort(),
+    );
+    expect(seen[0]?.headers.host).toBe(`127.0.0.1:${upstream}`);
+    expect(response.headers['x-request-id']).toBe('7');
+    for (const name of ['set-cookie', 'access-control-allow-origin', 'proxy-authenticate']) {
+      expect(response.headers[name]).toBeUndefined();
+    }
+    expect(response.headers['keep-alive']).not.toBe('timeout=9');
+  });
+
+  it('keeps a refused request from the upstream and closes its connection', async () => {
+    const { port, seen } = await guarded(ok);
+    // The body announced is never sent: the server must not wait for it.
+    const crossSite = await raw(
+      port,
+      'POST /query HTTP/1.1',
+      `Host: 127.0.0.1:${port}`,
+      'Origin: http://evil.example',
+      'Sec-Fetch-Site: cross-site',
+      'Content-Type: text/plain',
+      'Content-Length: 1000',
+      '',
+      '',
+    );
+    expect(crossSite).toMatch(/^HTTP\/1\.1 403 /);
+    expect(crossSite).not.toMatch(/access-control/i);
+    const rebound = await raw(port, 'GET /health HTTP/1.1', 'Host: evil.example', '', '');
+    expect(rebound).toMatch(/^HTTP\/1\.1 403 /);
+    const twice = head(port, `Host: 127.0.0.1:${port}`, 'Content-Length: 0', '', '');
+    expect(await raw(port, ...twice)).toMatch(/^HTTP\/1\.1 403 /);
+    const both = head(port, 'Content-Length: 1', 'Transfer-Encoding: chunked', '', '');
+    expect(await raw(port, ...both)).toMatch(/^HTTP\/1\.1 400 /);
+    expect(seen).toHaveLength(0);
+  });
+
+  it('answers an expected continue, and forwards no expectation', async () => {
+    const { port, seen } = await guarded(ok);
+    const expecting = ['Expect: 100-continue', 'Connection: close', 'Content-Length: 2', '', '{}'];
+    const accepted = await raw(port, ...head(port, ...expecting));
+    expect(accepted).toMatch(/^HTTP\/1\.1 100 Continue\r\n\r\nHTTP\/1\.1 200 /);
+    expect(seen[0]?.headers.expect).toBeUndefined();
+    const refused = head(port, ...expecting).map((line) => line.replace('application/', 'text/'));
+    expect(await raw(port, ...refused)).toMatch(/^HTTP\/1\.1 100 [\s\S]*HTTP\/1\.1 415 /);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('forwards no upgrade and no tunnel', async () => {
+    const { port, seen } = await guarded(ok);
+    const upgrade = await raw(
+      port,
+      'GET /health HTTP/1.1',
+      `Host: 127.0.0.1:${port}`,
+      'Connection: Upgrade, close',
+      'Upgrade: websocket',
+      '',
+      '',
+    );
+    // With no listener for upgrades Node judges it as any request: here, with no fetch site.
+    expect(upgrade).toMatch(/^HTTP\/1\.1 403 /);
+    expect(await raw(port, 'CONNECT 127.0.0.1:1 HTTP/1.1', 'Host: a', '', '')).toBe('');
+    expect(seen).toHaveLength(0);
+  });
+
+  it.each([
+    ['chunks', 'Transfer-Encoding: chunked', ['5', 'POST ', '0', '', '']],
+    ['a length', 'Content-Length: 5', ['POST ']],
+  ])('gives a GET no body, framed by %s, to the upstream', async (_, framing, body) => {
+    // The bytes themselves are read: an HTTP server would hide what follows a request that closes.
+    let got = '';
+    let ended = () => {};
+    const closed = new Promise<void>((done) => {
+      ended = done;
+    });
+    const upstream = createTcp((socket) => {
+      socket.on('data', (part) => {
+        got += part;
+        socket.end('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
+      });
+      socket.on('close', ended);
+    }).listen(0, '127.0.0.1');
+    try {
+      await once(upstream, 'listening');
+      const judged = guard(new URL(`http://127.0.0.1:${(upstream.address() as AddressInfo).port}`));
+      const port = await listen((incoming, response) => judged(incoming, response, () => {}));
+      await raw(
+        port,
+        'GET /health HTTP/1.1',
+        `Host: 127.0.0.1:${port}`,
+        'Sec-Fetch-Site: same-origin',
+        'Connection: close',
+        framing,
+        '',
+        ...body,
+      );
+      await closed;
+      expect(got).toMatch(/^GET \/health [\s\S]*\r\n\r\n$/);
+      expect(got).not.toMatch(/POST|content-length|transfer-encoding/i);
+    } finally {
+      upstream.close();
+    }
+  });
+
+  it('streams both ways', async () => {
+    let finish = () => {};
+    const { port } = await guarded((incoming, response) => {
+      // The first piece of the request is answered while the rest is still to come.
+      incoming.once('data', (first) => response.write(first));
+      incoming.on('end', () => {
+        finish = () => response.end('last');
+        response.write('ended');
+      });
+    });
+    const outgoing = query(port);
+    outgoing.write('first');
+    const response = await answerTo(outgoing);
+    const pieces = response[Symbol.asyncIterator]();
+    expect(String((await pieces.next()).value)).toBe('first');
+    outgoing.end();
+    expect(String((await pieces.next()).value)).toBe('ended');
+    finish();
+    expect(String((await pieces.next()).value)).toBe('last');
+  });
+
+  // With the upstream silent, and with its headers sent and no body yet.
+  it.each([false, true])('closes the upstream request when the browser leaves', async (answers) => {
+    let arrived = (_: Promise<unknown>) => {};
+    const reached = new Promise<{ closed: Promise<unknown> }>((done) => {
+      arrived = (closed) => done({ closed });
+    });
+    const { port } = await guarded((_, response) => {
+      arrived(once(response, 'close'));
+      if (answers) response.flushHeaders();
+    });
+    const outgoing = query(port).on('error', () => {});
+    outgoing.end('{}');
+    const { closed } = await reached;
+    if (answers) await answerTo(outgoing);
+    outgoing.destroy();
+    await closed;
+  });
+
+  it('breaks the response off when the upstream dies in the middle of it', async () => {
+    let cut = () => {};
+    const { port } = await guarded((_, response) => {
+      response.write('start');
+      cut = () => response.destroy();
+    });
+    const outgoing = query(port);
+    outgoing.end('{}');
+    const response = await answerTo(outgoing);
+    await once(response, 'data');
+    const rest = text(response);
+    cut();
+    await expect(rest).rejects.toThrow();
+    expect(response.complete).toBe(false);
+  });
+
+  it('answers 502 for an upstream that fails before it answers, and closes', async () => {
+    const { port } = await guarded((incoming) => incoming.socket.destroy());
+    const answer = await raw(port, ...head(port, 'Content-Length: 1000', '', ''));
+    expect(answer).toMatch(/^HTTP\/1\.1 502 /);
+  });
+
+  it('sends the headers upstream while no byte of the body has come', async () => {
+    let arrived = () => {};
+    const reached = new Promise<void>((done) => {
+      arrived = done;
+    });
+    const { port } = await guarded(() => arrived());
+    const outgoing = query(port, { 'Content-Length': '10' }).on('error', () => {});
+    outgoing.flushHeaders();
+    await reached;
+    outgoing.destroy();
+  });
+
+  // The answer comes on the first piece; the sender goes on to the end of what it announced.
+  const sending = (port: number, ...more: string[]) => {
+    const size = 16 * 1024 * 1024;
+    const body = [...head(port, ...more, `Content-Length: ${size}`), '', 'x'.repeat(size)];
+    return raw(port, ...body);
+  };
+
+  it('gets an early answer to a sender still sending, and ends both sockets', async () => {
+    let upstreamEnded: Promise<unknown> | undefined;
+    const { port } = await guarded((incoming, response) => {
+      upstreamEnded = new Promise((done) => incoming.socket.once('close', done));
+      incoming.once('data', () => response.writeHead(413).end('full'));
+    });
+    expect(await sending(port)).toMatch(/^HTTP\/1\.1 413 [\s\S]*full/);
+    await upstreamEnded;
+  });
+
+  it('gets a 502 to a sender still sending, when the upstream resets', async () => {
+    const { port } = await guarded((incoming) => {
+      incoming.once('data', () => incoming.socket.resetAndDestroy());
+    });
+    expect(await sending(port)).toMatch(/^HTTP\/1\.1 502 /);
+  });
+
+  it('gets a refusal to a sender still sending', async () => {
+    const { port, seen } = await guarded(ok);
+    expect(await sending(port, `Origin: http://127.0.0.1:${port}`)).toMatch(/^HTTP\/1\.1 403 /);
+    expect(seen).toHaveLength(0);
+  });
+
+  it('serves the rest itself', async () => {
+    const { port, seen } = await guarded(ok);
+    const outgoing = request({
+      port,
+      host: '127.0.0.1',
+      path: '/health?x',
+      headers: { 'Sec-Fetch-Site': 'same-origin' },
+      agent: false,
+    }).end();
+    expect(await text(await answerTo(outgoing))).toBe('local');
+    expect(seen).toHaveLength(0);
+  });
+});

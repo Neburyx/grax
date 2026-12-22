@@ -1,0 +1,146 @@
+import { describe, expect, it } from 'vitest';
+import { judge, type Verdict } from '../guard.ts';
+
+const OWN = '127.0.0.1:5173';
+const ORIGIN = `http://${OWN}`;
+type Headers = [string, string][];
+
+const page: Headers = [
+  ['Host', OWN],
+  ['Sec-Fetch-Site', 'same-origin'],
+];
+const post: Headers = [...page, ['Origin', ORIGIN], ['Content-Type', 'application/json']];
+const without = (headers: Headers, name: string) => headers.filter(([each]) => each !== name);
+const set = (headers: Headers, name: string, ...values: string[]): Headers => [
+  ...without(headers, name),
+  ...values.map((value): [string, string] => [name, value]),
+];
+const verdict = (method: string, target: string, headers: Headers) =>
+  judge(method, target, headers.flat(), 5173);
+
+describe('guard', () => {
+  it('forwards the two routes for the page of this server', () => {
+    expect(verdict('GET', '/health', page)).toBe('forward');
+    expect(verdict('GET', '/health', [...page, ['Origin', ORIGIN]])).toBe('forward');
+    expect(verdict('POST', '/query', post)).toBe('forward');
+    const lower = post.map(([name, value]): [string, string] => [name.toLowerCase(), value]);
+    expect(verdict('post', '/query', lower)).toBe('forward');
+  });
+
+  it.each<[string, Verdict, string, string, Headers]>([
+    ['an absolute target', 404, 'GET', `${ORIGIN}/health`, page],
+    ['no host', 403, 'GET', '/health', without(page, 'Host')],
+    ['two hosts', 403, 'GET', '/health', set(page, 'Host', OWN, OWN)],
+    ...['localhost:5173', 'evil.example:5173', '127.0.0.1', '127.0.0.1:5174'].map(
+      (host): [string, Verdict, string, string, Headers] => [
+        `host ${host}`,
+        403,
+        'GET',
+        '/',
+        set(page, 'Host', host),
+      ],
+    ),
+    ...[
+      'null',
+      'https://127.0.0.1:5173',
+      'http://localhost:5173',
+      'http://127.0.0.1:5174',
+      'http://evil.example',
+    ].map((origin): [string, Verdict, string, string, Headers] => [
+      `origin ${origin}`,
+      403,
+      'GET',
+      '/',
+      set(page, 'Origin', origin),
+    ]),
+    ['two origins', 403, 'GET', '/health', set(page, 'Origin', ORIGIN, ORIGIN)],
+    ...['cross-site', 'same-site', 'none'].map(
+      (site): [string, Verdict, string, string, Headers] => [
+        `fetched ${site}`,
+        403,
+        'GET',
+        '/health',
+        set(page, 'Sec-Fetch-Site', site),
+      ],
+    ),
+    ['no fetch site', 403, 'GET', '/health', without(page, 'Sec-Fetch-Site')],
+    ['two fetch sites', 403, 'GET', '/health', set(page, 'Sec-Fetch-Site', 'same-origin', 'none')],
+    ['a POST with no origin', 403, 'POST', '/query', without(post, 'Origin')],
+    ['a preflight', 405, 'OPTIONS', '/query', post],
+    ['HEAD of health', 405, 'HEAD', '/health', page],
+    ['PUT of health', 405, 'PUT', '/health', page],
+    ['GET of a query', 405, 'GET', '/query', page],
+    ['a POST of a file', 405, 'POST', '/', post],
+    ['no content type', 415, 'POST', '/query', without(post, 'Content-Type')],
+    ...['text/plain', 'application/x-www-form-urlencoded', 'application/json; charset=utf-8'].map(
+      (type): [string, Verdict, string, string, Headers] => [
+        type,
+        415,
+        'POST',
+        '/query',
+        set(post, 'Content-Type', type),
+      ],
+    ),
+    [
+      'two content types',
+      415,
+      'POST',
+      '/query',
+      set(post, 'Content-Type', 'application/json', 'text/plain'),
+    ],
+    ['two lengths', 400, 'POST', '/query', set(post, 'Content-Length', '1', '1')],
+    [
+      'a length and chunks',
+      400,
+      'POST',
+      '/query',
+      [...post, ['Content-Length', '1'], ['Transfer-Encoding', 'chunked']],
+    ],
+  ])('refuses %s', (_, expected, method, target, headers) => {
+    expect(verdict(method, target, headers)).toBe(expected);
+  });
+
+  it.each([
+    '/',
+    '/health?x',
+    '/health/',
+    '//health',
+    '/%68ealth',
+    '/./health',
+    '/a/../health',
+    '/Health',
+    '/query?mode=read',
+  ])('never forwards %s', (target) => {
+    for (const method of ['GET', 'HEAD']) expect(verdict(method, target, page)).toBe('local');
+    expect(verdict('POST', target, post)).toBe(405);
+  });
+
+  const others = ['/__open-in-editor', '/?x', '//', '/@vite/client', '/main.ts'];
+  const asked = (headers: Headers) => others.map((target) => verdict('GET', target, headers));
+
+  it('serves the rest only to a request that says it is no other site', () => {
+    for (const site of ['none', 'same-origin']) {
+      expect(asked(set(page, 'Sec-Fetch-Site', site))).toEqual(others.map(() => 'local'));
+    }
+    for (const sites of [
+      [],
+      ['same-site'],
+      ['cross-site'],
+      ['Same-Origin'],
+      ['none, cross-site'],
+      [''],
+      ['same-origin', 'same-origin'],
+    ]) {
+      expect(asked(set(page, 'Sec-Fetch-Site', ...sites))).toEqual(others.map(() => 403));
+    }
+  });
+
+  it('opens the page itself to a link from anywhere, and to a browser that says nothing', () => {
+    for (const sites of [[], ['none'], ['same-origin'], ['same-site'], ['cross-site']]) {
+      expect(verdict('GET', '/', set(page, 'Sec-Fetch-Site', ...sites))).toBe('local');
+    }
+    for (const sites of [['Same-Origin'], ['none, cross-site'], [''], ['none', 'none']]) {
+      expect(verdict('GET', '/', set(page, 'Sec-Fetch-Site', ...sites))).toBe(403);
+    }
+  });
+});

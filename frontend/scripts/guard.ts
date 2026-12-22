@@ -1,0 +1,138 @@
+/**
+ * What a development or test server lets through to the database server, which checks neither the
+ * host nor the origin of a request. It protects against web pages, not against local programs.
+ */
+import { type IncomingMessage, type ServerResponse, request as send } from 'node:http';
+import { pipeline } from 'node:stream';
+
+/** The only request targets that are forwarded, compared byte for byte, with their methods. */
+const API = new Map([
+  ['/health', 'GET'],
+  ['/query', 'POST'],
+]);
+const TO_UPSTREAM = ['content-type', 'accept', 'content-length'];
+const TO_BROWSER = ['content-type', 'content-length', 'cache-control', 'x-request-id'];
+const RELOAD = ['vite-hmr', 'vite-ping'];
+/** The values of `Sec-Fetch-Site`: the first two say that no other site sent the request. */
+const OWN_SITES = ['same-origin', 'none'];
+const SITES = [...OWN_SITES, 'same-site', 'cross-site'];
+
+export type Verdict = 'forward' | 'local' | number;
+
+/** `rawHeaders` rather than `headers`, which drops or joins a header that is sent twice. */
+export function judge(method: string, target: string, rawHeaders: string[], port: number): Verdict {
+  const values = (name: string) =>
+    rawHeaders.filter((_, at) => at % 2 === 1 && rawHeaders[at - 1]?.toLowerCase() === name);
+  const verb = method.toUpperCase();
+  const own = `127.0.0.1:${port}`;
+  const [host, ...hosts] = values('host');
+  const origins = values('origin');
+  const lengths = values('content-length');
+
+  if (!target.startsWith('/')) return 404;
+  if (host !== own || hosts.length > 0) return 403;
+  if (origins.length > 1 || origins.some((origin) => origin !== `http://${own}`)) return 403;
+  if (lengths.length > 1 || (lengths.length > 0 && values('transfer-encoding').length > 0)) {
+    return 400;
+  }
+  const sites = values('sec-fetch-site');
+  const allowed = API.get(target);
+  if (allowed === undefined) {
+    if (verb !== 'GET' && verb !== 'HEAD') return 405;
+    // A development server acts on some addresses and serves sources. A browser sends no
+    // `Origin` with an image or a link, and an old one no `Sec-Fetch-Site` either: all but the
+    // page itself needs a request that says it is no other site's.
+    if (sites.length > 1) return 403;
+    const [site] = sites;
+    if (target === '/') return site === undefined || SITES.includes(site) ? 'local' : 403;
+    return site !== undefined && OWN_SITES.includes(site) ? 'local' : 403;
+  }
+  if (sites.length !== 1 || sites[0] !== 'same-origin') return 403;
+  if (verb !== allowed) return 405;
+  if (verb === 'POST') {
+    // A browser names the origin of every POST.
+    if (origins.length === 0) return 403;
+    const types = values('content-type');
+    if (types.length !== 1 || types[0] !== 'application/json') return 415;
+  }
+  return 'forward';
+}
+
+/**
+ * Answers without a body. Node reads off what is still to come of the request and keeps the
+ * connection until it is idle: closing on unread bytes would reset it and lose the answer.
+ */
+function refuse(response: ServerResponse, status: number): void {
+  response.writeHead(status, { 'Content-Length': 0 }).end();
+}
+
+const pick = (from: IncomingMessage, names: string[]) =>
+  Object.fromEntries(
+    names.flatMap((name) => {
+      const value = from.headers[name];
+      return value === undefined ? [] : [[name, value]];
+    }),
+  );
+
+/** Streams both ways. The request carries no `Origin`, nor anything else that is not listed. */
+function forward(request: IncomingMessage, response: ServerResponse, upstream: URL): void {
+  const posted = request.method?.toUpperCase() === 'POST';
+  const outgoing = send({
+    host: upstream.hostname,
+    port: upstream.port,
+    method: request.method?.toUpperCase(),
+    path: request.url,
+    // What describes a body goes only with a body.
+    headers: { ...pick(request, posted ? TO_UPSTREAM : ['accept']), host: upstream.host },
+    agent: false,
+  });
+  let answered = false;
+  // Also when the browser leaves: the upstream request goes with it.
+  response.on('close', () => outgoing.destroy());
+  outgoing.on('response', (answer) => {
+    answered = true;
+    response.writeHead(answer.statusCode ?? 502, pick(answer, TO_BROWSER));
+    response.flushHeaders();
+    // A cut answer breaks the response off: it is never ended as if it were whole.
+    // What is left of the request after the answer is read and dropped, never cut off.
+    pipeline(answer, response, () => request.unpipe(outgoing).resume());
+  });
+  outgoing.on('error', () => {
+    // Read on, as after an answer: a paused upload would be reset when the connection ends.
+    request.unpipe(outgoing).resume();
+    // After an answer has begun, its own stream says how it ends.
+    if (answered || response.destroyed) return;
+    refuse(response, 502);
+  });
+  // A GET has no body to pass on; unframed bytes would be read as another request.
+  if (posted) {
+    // Node holds the headers back until the first piece of a body, which may be long in coming.
+    outgoing.flushHeaders();
+    request.pipe(outgoing);
+  } else outgoing.end();
+}
+
+/** Judges one request; `local` serves what is not the database server's. */
+export function guard(upstream: URL) {
+  return (request: IncomingMessage, response: ServerResponse, local: () => void): void => {
+    const { method = '', url = '', rawHeaders, socket } = request;
+    const verdict = judge(method, url, rawHeaders, socket.localPort ?? 0);
+    if (verdict === 'local') local();
+    else if (verdict === 'forward') forward(request, response, upstream);
+    else refuse(response, verdict);
+  };
+}
+
+/**
+ * No upgrade is forwarded; only the hot reload socket of the development server is left alone. A
+ * browser names the origin of every WebSocket, and may say nothing of the site.
+ */
+export function allowsUpgrade(request: IncomingMessage, reloadPath: string): boolean {
+  const { url = '', rawHeaders, headers, socket } = request;
+  return (
+    judge('GET', '/', rawHeaders, socket.localPort ?? 0) === 'local' &&
+    headers.origin !== undefined &&
+    url.split('?', 1)[0] === reloadPath &&
+    RELOAD.includes(headers['sec-websocket-protocol'] ?? '')
+  );
+}

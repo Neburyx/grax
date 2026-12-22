@@ -31,6 +31,7 @@ pub const WORK_FAMILIES: [&str; 6] = [
 ];
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // not every test binary using this module needs every kind
 pub enum Kind {
     Backfill,
     Cleanup,
@@ -49,6 +50,7 @@ impl Fixture {
         self.owned.handle()
     }
 
+    #[allow(dead_code)] // not every test binary using this module needs it
     pub fn rows(&self) -> StoreRows {
         self.db().store_rows_for_test().unwrap()
     }
@@ -71,6 +73,7 @@ pub fn family<'a>(rows: &'a StoreRows, name: &str) -> &'a Rows {
         .1
 }
 
+#[allow(dead_code)] // not every test binary using this module needs it
 pub fn limits(mutations: u64, bytes: u64) -> WriteLimits {
     WriteLimits {
         max_write_mutations: mutations,
@@ -149,6 +152,71 @@ pub fn fixture_with_job_error(
     }
 }
 
+/// Two jobs of one kind: `big` over long string keys (label 1, first in catalog order) and `small`
+/// over small ints (label 2), seeded under default limits and reopened under `limits`.
+#[allow(dead_code)] // not every test binary using this module needs it
+pub struct Pair {
+    pub owned: OwnedTemporaryDatabase<Arc<Database>>,
+    pub big: IndexJobId,
+    pub small: IndexJobId,
+}
+
+#[allow(dead_code)] // not every test binary using this module needs it
+pub fn pair(tag: &str, limits: WriteLimits, kind: Kind) -> Pair {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    let mut jobs = None;
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        let db = Database::create(path)?;
+        for i in 0..3i64 {
+            let big = Value::Str(format!("{i}{}", "k".repeat(2000)));
+            db.create_node(vec![LabelId(1)], BTreeMap::from([(PROP, big)]))?;
+            db.create_node(vec![LabelId(2)], BTreeMap::from([(PROP, Value::Int(i))]))?;
+        }
+        let (mut big, mut small) = (
+            db.create_index(LabelId(1), PROP)?,
+            db.create_index(LabelId(2), PROP)?,
+        );
+        if let Kind::Cleanup = kind {
+            finish(&db, big);
+            finish(&db, small);
+            big = db.drop_index(LabelId(1), PROP)?;
+            small = db.drop_index(LabelId(2), PROP)?;
+        }
+        jobs = Some((big, small));
+        drop(db);
+        Database::open_with_limits(path, limits).map(Arc::new)
+    })
+    .unwrap();
+    let (big, small) = jobs.unwrap();
+    Pair { owned, big, small }
+}
+
+/// Reopens the store under `limits` once every other handle to it is gone.
+#[allow(dead_code)] // not every test binary using this module needs it
+pub fn reopen_with(owned: &mut OwnedTemporaryDatabase<Arc<Database>>, limits: WriteLimits) {
+    let path = owned.borrow().path().to_owned();
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("held").unwrap());
+    let holder =
+        OwnedTemporaryDatabase::create(&authority, |p| Database::create(p).map(Arc::new)).unwrap();
+    drop(std::mem::replace(
+        owned.handle_mut(),
+        holder.handle().clone(),
+    ));
+    *owned.handle_mut() = Arc::new(Database::open_with_limits(&path, limits).unwrap());
+}
+
+/// A scheduler configuration that runs its first tick and then parks, so a test sees exactly one.
+#[allow(dead_code)] // not every test binary using this module needs it
+pub fn parked() -> SchedulerConfig {
+    SchedulerConfig {
+        batch_size: 100,
+        poll_interval: Duration::from_secs(3600),
+        base_backoff: Duration::from_secs(3600),
+        max_backoff: Duration::from_secs(3600),
+    }
+}
+
 pub fn finish(db: &Database, job: IndexJobId) {
     while db.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
 }
@@ -213,6 +281,7 @@ pub fn run_until_refused(fx: &Fixture, batch_size: u64) -> Vec<(u64, u64)> {
 }
 
 /// Asserts `fx` holds the same work as `reference` in every `WORK_FAMILIES` row.
+#[allow(dead_code)] // not every test binary using this module needs it
 pub fn assert_same_work(fx: &Fixture, reference: &StoreRows, what: &str) {
     assert_rows_match(&fx.rows(), reference, what);
 }

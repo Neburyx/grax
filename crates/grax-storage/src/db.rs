@@ -690,6 +690,10 @@ struct DatabaseInner {
     /// releases the permit and all accounting. Absent from production/dependency builds.
     #[cfg(test)]
     fail_store_begin_write: AtomicBool,
+    /// Test seam: when set, the next maintenance admission is refused as a queued writer the
+    /// governor cannot hold (one-shot).
+    #[cfg(any(test, feature = "fault-injection"))]
+    refuse_next_maintenance: AtomicBool,
 }
 
 impl DatabaseInner {
@@ -1485,6 +1489,8 @@ impl Database {
                 segment_log: Mutex::new(SegmentLog::default()),
                 #[cfg(test)]
                 fail_store_begin_write: AtomicBool::new(false),
+                #[cfg(any(test, feature = "fault-injection"))]
+                refuse_next_maintenance: AtomicBool::new(false),
             }),
         }
     }
@@ -1497,6 +1503,16 @@ impl Database {
     /// How many segments have blocked on the armed test barrier (observability for the unit tests).
     pub fn segment_gate_arrivals_for_test(&self) -> u64 {
         self.core.seg_gate.arrivals()
+    }
+
+    /// Makes the next maintenance admission (a segment, reclamation or pruning) fail as a queued
+    /// writer the governor cannot hold; one-shot.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn refuse_next_maintenance_admission_for_test(&self) {
+        self.core
+            .refuse_next_maintenance
+            .store(true, Ordering::Release);
     }
 
     /// Release the test-only in-segment barrier (disarm + wake the blocked segment).
@@ -1767,6 +1783,19 @@ impl Database {
         &self,
         cancel: Option<&CancellationToken>,
     ) -> Result<WriteTxn<'_>, StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if self
+            .core
+            .refuse_next_maintenance
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(StorageError::Resource(grax_core::ResourceLimit {
+                owner: MemoryOwner::WriteWaiter,
+                requested: crate::gate::WAITER_BYTES,
+                in_use: self.core.governor.in_use(),
+                cap: self.core.governor.cap(),
+            }));
+        }
         let permit = self
             .core
             .gate

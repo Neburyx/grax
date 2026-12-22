@@ -371,6 +371,15 @@ impl IndexScheduler {
         self.shared.wake.notify();
     }
 
+    /// Records a post-commit wake as the commit of a DDL would, without waking the worker.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn note_post_commit_wake_for_test(&self, wake_id: u64) {
+        self.shared
+            .notified_post_commit_wake
+            .fetch_max(wake_id, Ordering::AcqRel);
+    }
+
     /// Request shutdown: thread-safe, non-blocking, idempotent. Sets the stop flag, advances state to
     /// `ShutdownRequested`, and wakes any idle/backoff wait immediately so no further step starts.
     pub fn begin_shutdown(&self) {
@@ -413,7 +422,8 @@ impl IndexScheduler {
         }
     }
 
-    /// Consecutive tick-level failures since the last successful tick (ADR-060 observability).
+    /// Consecutive tick-level failures since the last successful tick (ADR-060 observability). A tick
+    /// in which any step was refused for want of resources counts once, however much else it did.
     pub fn consecutive_failures(&self) -> u64 {
         self.shared.consecutive_failures.load(Ordering::Acquire)
     }
@@ -495,42 +505,78 @@ impl Drop for IndexScheduler {
     }
 }
 
+/// What one tick did: whether it started any segment, and whether any step was refused for want of
+/// resources (a write limit or the governor) and left for a later tick.
+struct TickReport {
+    progressed: bool,
+    refused: bool,
+}
+
+/// A refusal that says only that this step does not fit now, so the tick goes on to the next.
+fn is_resource_refusal(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::WriteTooLarge { .. } | StorageError::Resource(_)
+    )
+}
+
 /// One full pass over currently-due work: reclaim bare `Failed` generations, then drive every
 /// `Building`/`Dropping` job to completion (or to `NoOp`). `run_index_job_segment` reacquires
 /// `WriteGate` fresh for every single segment, so a foreground writer gets a fair FIFO turn between
 /// every step. Checks `stop` before every segment (not just once per tick), so shutdown only ever
-/// waits out one already-in-flight segment.
+/// waits out one already-in-flight segment. A resource refusal of any step is noted and the tick
+/// carries on with the rest; any other error ends it.
 fn run_tick(
     db: &Database,
     shared: &SchedulerShared,
     batch_size: u64,
-) -> Result<bool, StorageError> {
+) -> Result<TickReport, StorageError> {
     // Every maintenance acquisition passes the shutdown token (Slice 03), so one still queued for the
     // write lane when shutdown is requested is cancelled promptly rather than blocking behind a
     // foreground writer. An already-acquired bounded segment is unaffected and runs to its commit.
     let cancel = &shared.shutdown;
-    let mut any = false;
-    let mut due = db.reclaim_failed_generations_controlled(cancel)?;
+    let mut report = TickReport {
+        progressed: false,
+        refused: false,
+    };
+    let mut due = match db.reclaim_failed_generations_controlled(cancel) {
+        Ok(ids) => ids,
+        Err(e) if is_resource_refusal(&e) => {
+            report.refused = true;
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
     due.extend(db.due_index_jobs_ungoverned()?);
     for job_id in due {
         loop {
             if shared.stop.load(Ordering::Acquire) {
-                return Ok(any);
+                return Ok(report);
             }
-            any = true;
+            report.progressed = true;
             shared.segments_started.fetch_add(1, Ordering::AcqRel);
-            match db.run_index_job_segment_controlled(job_id, batch_size, cancel)? {
-                SegmentOutcome::Progressed => continue,
-                SegmentOutcome::Completed | SegmentOutcome::NoOp => break,
+            match db.run_index_job_segment_controlled(job_id, batch_size, cancel) {
+                Ok(SegmentOutcome::Progressed) => continue,
+                Ok(SegmentOutcome::Completed | SegmentOutcome::NoOp) => break,
+                // This job stays as it was for a later tick; the next one gets its turn.
+                Err(e) if is_resource_refusal(&e) => {
+                    report.refused = true;
+                    break;
+                }
+                Err(e) => return Err(e),
             }
         }
     }
     // Terminal `index_jobs` history pruning rides along on the same tick (its own cheap read-only
-    // pre-check makes it free when the bound already holds). Not counted toward `any`.
+    // pre-check makes it free when the bound already holds). Not counted toward `progressed`.
     if !shared.stop.load(Ordering::Acquire) {
-        db.prune_index_job_history_controlled(cancel)?;
+        match db.prune_index_job_history_controlled(cancel) {
+            Ok(_) => {}
+            Err(e) if is_resource_refusal(&e) => report.refused = true,
+            Err(e) => return Err(e),
+        }
     }
-    Ok(any)
+    Ok(report)
 }
 
 fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
@@ -547,13 +593,24 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
         // remains pending and cannot be reported complete by this tick; a later tick observes it.
         let observed_post_commit_wake = shared.notified_post_commit_wake.load(Ordering::Acquire);
         match run_tick(db, shared, config.batch_size) {
-            Ok(made_progress) => {
+            Ok(TickReport { refused: true, .. }) => {
+                // Some step was refused for want of resources: one failed tick, however many steps
+                // were refused and however much else succeeded, and it never counts as idle or
+                // completes the wake it observed.
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                shared.consecutive_failures.fetch_add(1, Ordering::AcqRel);
+                shared.wake.wait(jittered(backoff));
+                backoff = (backoff * 2).min(config.max_backoff);
+            }
+            Ok(TickReport { progressed, .. }) => {
                 shared.consecutive_failures.store(0, Ordering::Release);
                 backoff = config.base_backoff;
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
-                if !made_progress {
+                if !progressed {
                     // The scan that began after `observed_post_commit_wake` found no work left. Publish
                     // that exact correlated watermark before the generic idle counter/condvar wait;
                     // spurious condition-variable returns therefore cannot advance completion.
@@ -702,6 +759,95 @@ mod phase5_tests {
         s.close();
 
         owned.close().unwrap();
+    }
+
+    /// An error that is not a resource refusal ends the tick and is returned; a refusal is not
+    /// mistaken for one.
+    #[test]
+    fn a_store_error_ends_the_tick() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-store-error").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        seed_building_index(db, LabelId(1), PropKeyId(1), 3);
+        db.arm_store_begin_write_failure_for_test();
+        let shared = SchedulerShared::new();
+        let report = run_tick(db, &shared, 4);
+        assert!(matches!(report, Err(StorageError::Io(_))));
+        assert!(!is_resource_refusal(&StorageError::Cancelled));
+    }
+
+    /// A refusal to admit pruning is a tolerated step of an otherwise ordinary tick: the tick returns
+    /// `Ok` with the refusal flagged (an error would look the same from outside the loop), changes
+    /// nothing, and in the loop is one failed tick that neither idles nor completes the wake it
+    /// observed; the next tick prunes, completes that wake and resets the count.
+    #[test]
+    fn a_refused_pruning_admission_is_one_failed_tick_and_pruning_succeeds_on_retry() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-prune-refused").unwrap(),
+        );
+        let limits = crate::WriteLimits {
+            max_index_job_history: 1,
+            ..Default::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits).map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let config = SchedulerConfig {
+            batch_size: 4,
+            poll_interval: Duration::from_secs(3600),
+            base_backoff: Duration::from_secs(3600),
+            max_backoff: Duration::from_secs(3600),
+        };
+        let jobs: Vec<_> = [LabelId(1), LabelId(2)]
+            .into_iter()
+            .map(|label| {
+                db.create_node(vec![label], BTreeMap::from([(PropKeyId(1), Value::Int(1))]))
+                    .unwrap();
+                let job = db.create_index(label, PropKeyId(1)).unwrap();
+                while db.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
+                job
+            })
+            .collect();
+        let present = |job: IndexJobId| {
+            let read = db.snapshot_read().unwrap();
+            read.index_job(job.get()).unwrap().is_some()
+        };
+        assert!(present(jobs[0]) && present(jobs[1]));
+        let state = || (db.store_rows_for_test().unwrap(), db.commit_seq().unwrap());
+        let before = state();
+
+        // The tick itself: `Ok`, refusal flagged, nothing started, nothing changed.
+        db.refuse_next_maintenance_admission_for_test();
+        let report = run_tick(db, &SchedulerShared::new(), 4).unwrap();
+        assert!(report.refused && !report.progressed);
+        assert_eq!(state(), before);
+
+        // The loop: with nothing else due, the first tick's only step is the refused pruning.
+        db.refuse_next_maintenance_admission_for_test();
+        let s = IndexScheduler::spawn_with_config(db.clone(), config).unwrap();
+        assert!(wait_until(|| s.consecutive_failures() == 1));
+        // A second refused tick, now with a wake noted before it: it must not be completed.
+        s.note_post_commit_wake_for_test(7);
+        db.refuse_next_maintenance_admission_for_test();
+        s.wake();
+        assert!(wait_until(|| s.consecutive_failures() == 2));
+        assert_eq!((s.idle_waits(), s.completed_post_commit_wake()), (0, 0));
+        assert_eq!(s.segments_started(), 0);
+        assert_eq!(state(), before);
+        assert!(present(jobs[0]) && present(jobs[1]));
+
+        s.wake();
+        assert!(wait_until(|| s.completed_post_commit_wake() == 7));
+        assert_eq!(s.consecutive_failures(), 0);
+        assert!(!present(jobs[0]) && present(jobs[1]));
+        s.begin_shutdown();
+        s.join().unwrap();
     }
 
     /// Generic idle ticks (including an explicit wake with no durable work) cannot advance the

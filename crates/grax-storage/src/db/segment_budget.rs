@@ -76,6 +76,25 @@ pub(super) fn observe_staging(list: &'static str, governor: &MemoryGovernor) {
 #[cfg(not(any(test, feature = "fault-injection")))]
 pub(super) fn observe_staging(_: &'static str, _: &MemoryGovernor) {}
 
+// Kept here, not in the parent module: a top-level macro in the parent of test-only child modules
+// makes the coverage diff count those modules as production code.
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static STAGED_NODES_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Notes how many node ids a backfill segment holds at once on this thread.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn note_staged_nodes(len: usize) {
+    STAGED_NODES_PEAK.with(|peak| peak.set(peak.get().max(len)));
+}
+
+/// The most node ids held at once on this thread since the last call.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn take_staged_nodes_peak() -> usize {
+    STAGED_NODES_PEAK.with(|peak| peak.replace(0))
+}
+
 /// Counts one traversal of a segment's list family and fails the one a test chose.
 #[cfg(any(test, feature = "fault-injection"))]
 pub(super) fn note_list_scan() -> Result<(), StorageError> {

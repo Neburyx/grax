@@ -66,6 +66,8 @@ mod segment_budget;
 mod segment_key_tests;
 mod shutdown;
 
+#[cfg(any(test, feature = "fault-injection"))]
+use segment_budget::note_staged_nodes;
 use segment_budget::{
     check_write_caps, SegmentBudget, CREATE_SEGMENT_FIXED_MUTATIONS, DROP_SEGMENT_FIXED_MUTATIONS,
     PROP_INDEX_ENTRY_FIXED_BYTES, PROP_INDEX_ENTRY_MAX_MUTATIONS, PROP_INDEX_ENTRY_MIN_FIXED_BYTES,
@@ -2215,7 +2217,7 @@ impl Database {
     #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn take_staged_nodes_peak_for_test() -> usize {
-        STAGED_NODES_PEAK.with(|peak| peak.replace(0))
+        segment_budget::take_staged_nodes_peak()
     }
 
     /// One segment exactly as the scheduler runs it, for tests that step a job one commit at a time.
@@ -6557,16 +6559,6 @@ fn run_create_segment(
         budget.charge(batch_apply_set_index_job(tables, job_id, &job)?)?;
         Ok(SegmentOutcome::Completed)
     }
-}
-
-#[cfg(any(test, feature = "fault-injection"))]
-thread_local! {
-    static STAGED_NODES_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(any(test, feature = "fault-injection"))]
-fn note_staged_nodes(len: usize) {
-    STAGED_NODES_PEAK.with(|peak| peak.set(peak.get().max(len)));
 }
 
 /// Splits a scanned `prop_index` key into its order-key bytes and node, refusing a key too short

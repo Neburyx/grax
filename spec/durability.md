@@ -207,10 +207,13 @@ reported open and refuses nothing; only backup's space preflight enforces.
 ### Bounded atomic writes (ADR-052/065)
 - **`max_write_mutations`**, **`max_write_bytes`** (deterministic *logical* encoded key/value bytes —
   **not** a promise about the engine's physical write amplification), and **`max_detach_relationships`**
-  accumulate across an explicit multi-statement `WriteTxn`. An index maintenance segment and a chunk
-  of job-history pruning are held to `max_write_mutations` and `max_write_bytes` too, and are sized
-  to stay within them; a pruned job record costs one mutation and four bytes. Failed-generation
-  reclaim is held to neither. In an explicit `WriteTxn`, crossing a cap makes
+  accumulate across an explicit multi-statement `WriteTxn`. An index maintenance segment, a chunk of
+  job-history pruning and a chunk of failed-generation reclaim are held to `max_write_mutations` and
+  `max_write_bytes` too, and are sized to stay within them; a pruned job record costs one mutation
+  and four bytes, and a reclaimed generation the writes that retire it (three, or four where its
+  definition is withdrawn, with the error text its catalog row keeps among the bytes). One exception:
+  a single reclaimed generation that exceeds a limit by itself is not refused, but applied by itself,
+  in a chunk that exceeds the limit. In an explicit `WriteTxn`, crossing a cap makes
   the txn **rollback-only** (commit cannot preserve an earlier prefix).
 - **User statements stay atomic.** An oversized supernode `DETACH DELETE` is **preflighted** and
   returns **`WriteTooLarge`** *before* it mutates the transaction (its self-loop counts once,
@@ -245,7 +248,9 @@ reported open and refuses nothing; only backup's space preflight enforces.
   temporary: where other work holds the memory, a later call can succeed at the same ceiling.
   Reclaim needs eight bytes for each failed generation it lists and four for that one's new job id;
   where that does not fit even with the store otherwise idle, only a larger memory ceiling helps,
-  since no setting bounds how many failed generations there are, the history cap included. Pruning
+  since no setting bounds how many failed generations there are, the history cap included. Reclaim
+  keeps both lists whole until its last chunk, between chunks too, and releases the write lane
+  between chunks; each chunk reads each of its generations again. Pruning
   needs four bytes for each candidate for deletion it lists, a reservation it keeps whole until its
   last chunk, between chunks too, plus, only while the list is built, four for every `Failed`
   catalog row with a job id, rows naming the same or a missing job included. To get past a pruning
@@ -263,23 +268,22 @@ reported open and refuses nothing; only backup's space preflight enforces.
   a pruning that finds nothing to delete still returns zero. A maintenance writer that must queue
   reserves its waiter charge, as before, and can still be refused. The exemption is not a bound on
   the memory those writes use: an index segment's pending bytes are bounded by the write limits and
-  the scheduler batch size, and a pruning chunk's by the write limits, but the pending writes of
-  reclaim are bounded by no write limit, grow with the generations it retires, and their mutation
-  costs remain discarded.
+  the scheduler batch size, and a pruning or reclaim chunk's by the write limits, except for a
+  reclaim chunk of one generation that exceeds them by itself.
 - **Partial completion of maintenance.** `reclaim_failed_generations` and `prune_index_job_history`
-  return a failure that comes before anything of theirs committed as it is, with nothing changed, as
-  any transaction does, unless it is the engine's commit itself that failed. Reclamation is one
-  commit. Pruning may have committed earlier chunks: then a failure before a later chunk's engine
-  commit, a refused or cancelled wait for the lane included, is `StorageError::PartialCompletion`
-  with the number of records those chunks deleted and the outcome `Definite`. A failure of the
-  engine's commit itself (I/O, a full device, stopped writes, corruption, a conflict), on any chunk,
-  is returned as `StorageError::PartialCompletion`, with the work confirmed durable, the outcome
-  `Unknown` and the failure as its cause. Either way the error code is the cause's, but `Io`,
-  `NoSpace`, `BackgroundFailure` and `WriteStopped` share one code, so a caller that needs the exact
-  failure or the store's health must look at the typed cause inside `PartialCompletion`. The work
-  confirmed is that of earlier commits only: the `Reclaimed` list is always empty, and the `Pruned`
-  count leaves out the chunk that failed. On a store that is still usable, calling again is safe
-  whether or not the writes landed; a `Corrupt` cause means it is not usable.
+  return a failure that comes before anything of theirs committed as it is, with nothing changed,
+  as any transaction does, unless it is the engine's commit itself that failed. Either may have
+  committed earlier chunks: then a failure before a later chunk's engine commit, a refused or
+  cancelled wait for the lane included, is `StorageError::PartialCompletion` with the cleanup jobs
+  those chunks created, or the number of records they deleted, and the outcome `Definite`. A
+  failure of the engine's commit itself (I/O, a full device, stopped writes, corruption, a
+  conflict), on any chunk, is returned as `StorageError::PartialCompletion`, with the work
+  confirmed durable, the outcome `Unknown` and the failure as its cause. Either way the error code
+  is the cause's, but `Io`, `NoSpace`, `BackgroundFailure` and `WriteStopped` share one code, so a
+  caller that needs the exact failure or the store's health must look at the typed cause inside
+  `PartialCompletion`. The work confirmed is that of earlier commits only: the `Reclaimed` list and
+  the `Pruned` count leave out the chunk that failed. On a store that is still usable, calling
+  again is safe whether or not the writes landed; a `Corrupt` cause means it is not usable.
   So that the report itself needs no further allocation or reservation after the commit, a public
   call that has something to do also reserves the size of one `StorageError` before it asks for the
   write lane, beside its lists (for pruning, after the references are freed), and is refused like
@@ -508,8 +512,8 @@ compacted away — the registry reports its age).
 
 | Constant | Provisional default | Owner / notes |
 |----------|--------------------|---------------|
-| `max_write_mutations` | `1_000_000` | per explicit `WriteTxn`, index maintenance segment and job-history pruning chunk, cumulative |
-| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative, per explicit `WriteTxn`, index maintenance segment and job-history pruning chunk; also the write lane, which counts against the memory ceiling at create and open |
+| `max_write_mutations` | `1_000_000` | per explicit `WriteTxn`, index maintenance segment, job-history pruning chunk and reclaim chunk, cumulative; one reclaimed generation above it is applied by itself |
+| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative, per explicit `WriteTxn`, index maintenance segment, job-history pruning chunk and reclaim chunk (one reclaimed generation above it is applied by itself); also the write lane, which counts against the memory ceiling at create and open |
 | `max_detach_relationships` | `100_000` | preflighted; `WriteTooLarge` above |
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |

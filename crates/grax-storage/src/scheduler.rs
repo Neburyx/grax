@@ -544,9 +544,10 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// segment, so a foreground writer gets a fair FIFO turn between every step. Checks `stop` before
 /// every segment and every discovery step (not just once per tick), and every wait for the lane
 /// takes the shutdown token, so shutdown prevents any later acquisition. What is already under way
-/// can still finish: an admitted transaction (an index segment, one chunk of history pruning, or
-/// reclamation, which is one commit that no write limit bounds) commits, rolls back or fails, and a
-/// read outside the lane, such as the scan that lists what pruning will delete, runs to its end.
+/// can still finish: an admitted transaction (an index segment, or one chunk of reclamation or of
+/// history pruning) commits, rolls back or fails, and a read outside the lane, such as the scan that
+/// lists what reclamation will retire or pruning will delete, runs to its end. A reclamation chunk
+/// of one generation that exceeds the write limits by itself may exceed them.
 /// A resource refusal of any step is noted and the sweep carries on with the rest; any other error
 /// ends it. `position` is where the next sweep must begin: the start
 /// of the batch being consumed, then the key after the last one examined; a sweep that ends early
@@ -560,7 +561,8 @@ fn run_tick(
     // Every maintenance acquisition passes the shutdown token (Slice 03), so one still queued for the
     // write lane when shutdown is requested is cancelled promptly rather than blocking behind a
     // foreground writer. The token does not reach a transaction already acquired, which commits, rolls
-    // back or fails as it would have; pruning asks for the lane, with this token, once per chunk.
+    // back or fails as it would have; reclamation and pruning ask for the lane, with this token, once
+    // per chunk.
     let cancel = &shared.shutdown;
     let mut report = TickReport {
         progressed: false,

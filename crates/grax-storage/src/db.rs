@@ -141,19 +141,20 @@ fn io<E: std::fmt::Display>(e: E) -> StorageError {
 }
 
 /// Bounded-write caps for one explicit `WriteTxn` (durability.md §5, ADR-052), and for each index
-/// maintenance segment and each chunk of job-history pruning, which are held to both the mutation
-/// and the byte cap. Mutation count and
+/// maintenance segment and each chunk of job-history pruning or failed-generation reclamation, which
+/// are held to both the mutation and the byte cap (one exception: see below). Mutation count and
 /// byte estimates are **deterministic logical admission measures** — not a promise about the
 /// selected backend's physical bytes. Provisional defaults match `spec/durability.md` §8;
 /// configurable per [`Database::create_with_limits`]/[`Database::open_with_limits`].
 #[derive(Clone, Copy, Debug)]
 pub struct WriteLimits {
-    /// The most mutations of one explicit write, index maintenance segment or pruning chunk;
-    /// reclamation is not held to it. Pruning spends one for each job record it deletes.
+    /// The most mutations of one explicit write, index maintenance segment, pruning chunk or
+    /// reclamation chunk. A single reclaimed generation that needs more is retired alone, in a chunk
+    /// that exceeds it. Pruning spends one for each job record it deletes.
     pub max_write_mutations: u64,
-    /// The most logical key and value bytes of one explicit write, index maintenance segment or
-    /// pruning chunk; reclamation is not held to it. Pruning spends four for each job record it
-    /// deletes.
+    /// The most logical key and value bytes of one explicit write, index maintenance segment,
+    /// pruning chunk or reclamation chunk. A single reclaimed generation that needs more is retired
+    /// alone, in a chunk that exceeds it. Pruning spends four for each job record it deletes.
     pub max_write_bytes: u64,
     pub max_detach_relationships: u64,
     /// Bounds concurrent open read snapshots across embedded and server use (durability.md §5).
@@ -727,7 +728,7 @@ struct DatabaseInner {
     /// Test seam: run once by a reclamation call that listed something, before it asks for the
     /// write lane.
     #[cfg(any(test, feature = "fault-injection"))]
-    reclaim_gap_hook: Mutex<Option<GapHook>>,
+    reclaim_gap_hook: Mutex<Option<(u64, GapHook)>>,
     /// Test seam: the next maintenance transaction to reach its end parks here once.
     #[cfg(any(test, feature = "fault-injection"))]
     maintenance_park: segment_budget::Park,
@@ -1659,12 +1660,24 @@ impl Database {
     }
 
     /// The next reclamation call that listed something and, if it reports, reserved its report slot
-    /// runs `hook` before it asks for the write lane, holding no snapshot and no permit. A call that
-    /// stops earlier leaves the hook armed.
+    /// runs `hook` before it first asks for the write lane, holding no snapshot and no permit. A
+    /// call that stops earlier leaves the hook armed.
     #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn arm_reclaim_gap_hook_for_test(&self, hook: impl FnOnce(&Database) + Send + 'static) {
-        *self.core.reclaim_gap_hook.lock().unwrap() = Some(Box::new(hook));
+        self.arm_reclaim_gap_hook_at_for_test(0, hook);
+    }
+
+    /// [`Database::arm_reclaim_gap_hook_for_test`] for the gap after `chunks` committed chunks of a
+    /// reclamation call.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn arm_reclaim_gap_hook_at_for_test(
+        &self,
+        chunks: u64,
+        hook: impl FnOnce(&Database) + Send + 'static,
+    ) {
+        *self.core.reclaim_gap_hook.lock().unwrap() = Some((chunks, Box::new(hook)));
     }
 
     /// [`Database::arm_prune_gap_hook_for_test`] for the gap after `chunks` committed chunks of a
@@ -2008,9 +2021,9 @@ impl Database {
     /// limits, and it reserves the list it stages (cleanup keys, backfill node ids) under
     /// `MemoryOwner::JobStaging`, so it needs that many free governor bytes; a scheduler-sized
     /// segment takes only what the governor can hold. Pruning reserves its list of candidates the
-    /// same way, whole, and keeps it between its chunks, and reclaim reserves its lists of
-    /// generations and new job ids. Each chunk of pruning is held to the mutation and byte limits;
-    /// reclaim is not bounded by them, and its mutation costs remain discarded.
+    /// same way, whole, and keeps it between its chunks, and reclaim does the same with its lists of
+    /// generations and new job ids. Each chunk of pruning or reclaim is held to the mutation and byte
+    /// limits, except that a reclaim chunk holds one generation that exceeds them by itself.
     /// Admission and the waiter-charge refusal are unchanged, so a maintenance writer that must queue
     /// can still be refused.
     fn begin_maintenance_write_maybe_controlled(
@@ -2492,36 +2505,46 @@ impl Database {
     /// this, a `Failed` generation's physical keys only get reclaimed if a caller happens to retry
     /// `CREATE INDEX` or run `DROP INDEX` on it later — but ADR-060 says a failed build's partial
     /// keys are "cleaned asynchronously," not "cleaned if someone asks." The background scheduler
-    /// (P3 scope item 6) calls this every tick so discovery doesn't depend on user action.
+    /// calls this every tick so discovery doesn't depend on user action.
     ///
-    /// The generations to retire are listed from one snapshot before the write lane is asked for,
-    /// and retired in one commit. Each is read again under the lane: one that is no longer `Failed`,
-    /// or whose job record is gone, is left alone. One that fails after the listing waits for the
-    /// next call. With nothing to retire no write transaction is opened.
+    /// The generations to retire are listed from one snapshot before the write lane is asked for.
+    /// They are retired in as many transactions as the write limits
+    /// ([`WriteLimits::max_write_mutations`], [`WriteLimits::max_write_bytes`]) ask for, with the
+    /// write lane released between them. One generation whose writes exceed a limit on their own is
+    /// not refused: it is retired alone, in a transaction that exceeds the limit. Each is read again
+    /// in the transaction that retires it: one that is no longer `Failed`, or whose job record is
+    /// gone, is left alone. One that fails after the listing waits for the next call. With nothing to
+    /// retire no write transaction is opened.
     ///
     /// The lists are held under [`MemoryOwner::JobStaging`]: eight bytes for each listed generation
     /// and four for its new job id. If both do not fit, the call is refused whole with
     /// [`StorageError::Resource`] and writes nothing. That may be temporary: where other work holds
     /// the memory, a later call can succeed at the same ceiling. Lists that do not fit even with
     /// the store otherwise idle need a larger memory ceiling, since no setting bounds how many
-    /// failed generations there are, the history bound included. The bytes for the returned ids are
-    /// released as the call returns them. The writes themselves are held to no write limit.
+    /// failed generations there are, the history bound included. Both lists are kept until the last
+    /// transaction, between transactions too, and the bytes for the returned ids are released as the
+    /// call returns them.
     ///
     /// The listing reads and decodes every catalog row and each job record a `Failed` row names, so
     /// such a row that cannot be read fails the call before the write lane is asked for.
     ///
     /// # Errors
     ///
-    /// A failure ahead of the engine's commit is returned as it is, and nothing changed. A failure
-    /// **of the commit itself** (I/O, a full device, stopped writes, corruption, a conflict) is
-    /// returned as [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`], not as
+    /// A failure before anything of this call's committed is returned as it is, and nothing changed,
+    /// unless it is the engine's commit itself that failed. A later failure ahead of a commit (a
+    /// refused or cancelled wait for the lane included) is returned as
+    /// [`StorageError::PartialCompletion`] with the cleanup jobs the committed transactions created
+    /// and [`CommitOutcome::Definite`]. A failure **of a commit itself** (I/O, a full device,
+    /// stopped writes, corruption, a conflict) is returned as
+    /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`], not as
     /// [`StorageError::Io`], [`StorageError::Busy`] or the like, which are its cause.
     /// [`StorageError::code`] gives the cause's code, but [`StorageError::Io`],
     /// [`StorageError::NoSpace`], [`StorageError::BackgroundFailure`] and
     /// [`StorageError::WriteStopped`] share one, so a caller that needs the exact failure or the
-    /// store's health must look at the cause. A reclamation is one commit, so its `Reclaimed` list
-    /// is empty. On a store that is still usable, calling again is safe whether or not the writes
-    /// landed; a cause of [`StorageError::Corrupt`] means it is not usable.
+    /// store's health must look at the cause. The `Reclaimed` list holds the jobs of earlier
+    /// commits only: those of the failed transaction are left out, even if its writes landed. On a
+    /// store that is still usable, calling again is safe; a cause of [`StorageError::Corrupt`] means
+    /// it is not usable.
     ///
     /// So that the report itself needs no further allocation or reservation, the call also holds
     /// the size of one [`StorageError`] under [`MemoryOwner::JobStaging`] from before the write
@@ -2531,7 +2554,7 @@ impl Database {
         self.reclaim_reporting(None)
     }
 
-    /// The public call, with `cancel` on the wait for the write lane.
+    /// The public call, with `cancel` on every wait for the write lane.
     fn reclaim_reporting(
         &self,
         cancel: Option<&CancellationToken>,
@@ -2539,42 +2562,70 @@ impl Database {
         let mut slot = None;
         match self.reclaim_failed_generations_inner(cancel, Some(&mut slot)) {
             Ok(ids) => Ok(ids.map_or_else(Vec::new, |ids| ids.items)),
-            Err(failure) => Err(reported(failure, slot, false, || {
-                MaintenanceProgress::Reclaimed(Vec::new())
-            })),
+            Err(stop) => {
+                // The list stays whole, so its bytes are released only with or after its buffer.
+                let confirmed = stop.ids.as_ref().is_some_and(|ids| !ids.items.is_empty());
+                Err(reported(stop.failure, slot, confirmed, move || {
+                    let ids = stop.ids.map_or_else(Vec::new, |ids| ids.items);
+                    MaintenanceProgress::Reclaimed(ids)
+                }))
+            }
         }
     }
 
-    /// [`Database::reclaim_failed_generations`] whose maintenance-lane wait is cancellable (Slice 03);
-    /// see [`Database::run_index_job_segment_controlled`]. Crate-private (scheduler only): the ids
-    /// come with the reservation they are held under, to be kept until they are consumed.
+    /// [`Database::reclaim_failed_generations`] whose maintenance-lane waits are cancellable; see
+    /// [`Database::run_index_job_segment_controlled`]. Crate-private (scheduler only): the ids come
+    /// with the reservation they are held under, to be kept until they are consumed. A failure is
+    /// the raw cause, after earlier commits too.
     pub(crate) fn reclaim_failed_generations_controlled(
         &self,
         cancel: &CancellationToken,
     ) -> Result<Option<StagedList<IndexJobId>>, StorageError> {
-        Ok(self.reclaim_failed_generations_inner(Some(cancel), None)?)
+        self.reclaim_failed_generations_inner(Some(cancel), None)
+            .map_err(|stop| stop.failure.error)
     }
 
+    /// Retires what one capture listed, one maintenance transaction for each chunk the write limits
+    /// allow, and returns the ids of the cleanup jobs created. The lane is free between chunks.
     fn reclaim_failed_generations_inner(
         &self,
         cancel: Option<&CancellationToken>,
         report: Option<&mut Option<ReportSlot>>,
-    ) -> Result<Option<StagedList<IndexJobId>>, CommitError> {
-        let Some(scope) = self.capture_reclaim_scope()? else {
+    ) -> Result<Option<StagedList<IndexJobId>>, ReclaimStop> {
+        let unstarted = |error: StorageError| ReclaimStop {
+            ids: None,
+            failure: error.into(),
+        };
+        let Some(mut scope) = self.capture_reclaim_scope().map_err(unstarted)? else {
             return Ok(None);
         };
         if let Some(slot) = report {
-            *slot = Some(report_slot(&self.core.governor)?);
+            *slot = Some(report_slot(&self.core.governor).map_err(unstarted)?);
         }
         #[cfg(any(test, feature = "fault-injection"))]
-        {
-            let hook = self.core.reclaim_gap_hook.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook(self);
+        let mut chunks = 0;
+        loop {
+            #[cfg(any(test, feature = "fault-injection"))]
+            self.run_gap_hook(&self.core.reclaim_gap_hook, chunks);
+            // A refused or cancelled wait drops the frontier here, with no permit held.
+            let w = match self.begin_maintenance_write_maybe_controlled(cancel) {
+                Ok(w) => w,
+                Err(error) => {
+                    return Err(ReclaimStop {
+                        ids: Some(scope.ids),
+                        failure: error.into(),
+                    })
+                }
+            };
+            match Self::run_reclaim_admitted_phase(w, scope)? {
+                ReclaimStep::More(rest) => scope = rest,
+                ReclaimStep::Done(ids) => return Ok(Some(ids)),
+            }
+            #[cfg(any(test, feature = "fault-injection"))]
+            {
+                chunks += 1;
             }
         }
-        let w = self.begin_maintenance_write_maybe_controlled(cancel)?;
-        Self::run_reclaim_admitted_phase(w, scope).map(Some)
     }
 
     /// The generations reclamation may retire, read from one snapshot, with room for the ids of
@@ -2592,47 +2643,63 @@ impl Database {
         let mut frontier = staged_list(&self.core.governor, "reclaim frontier", count)?;
         let ids = staged_list(&self.core.governor, "reclaimed ids", count)?;
         for_each_reclaimable(&snapshot, |generation| frontier.items.push(generation))?;
-        Ok(Some(ReclaimScope { frontier, ids }))
+        Ok(Some(ReclaimScope {
+            frontier,
+            next: 0,
+            ids,
+        }))
     }
 
-    /// The admitted phase of reclamation, under the maintenance permit: each listed generation is
-    /// read again and retired if it still may be, then one commit if any was or a rollback (with no
-    /// `commit_seq` advance) otherwise. The frontier is freed before the permit on every path; the
-    /// ids and their reservation go to the caller.
+    /// One chunk of reclamation, under the maintenance permit: listed generations are read again
+    /// and retired if they still may be, up to what fits the write limits (one that does not fit
+    /// them by itself is retired alone), then one commit, or a rollback (with no `commit_seq`
+    /// advance) if none was. The frontier is handed back if more of it is left, and otherwise freed
+    /// while the permit is still held. The ids of this chunk are kept only if its commit succeeds.
     fn run_reclaim_admitted_phase(
         w: WriteTxn<'_>,
         scope: ReclaimScope,
-    ) -> Result<StagedList<IndexJobId>, CommitError> {
-        let ReclaimScope { frontier, mut ids } = scope;
+    ) -> Result<ReclaimStep, ReclaimStop> {
+        let ReclaimScope {
+            frontier,
+            mut next,
+            mut ids,
+        } = scope;
+        let confirmed = ids.items.len();
         #[cfg(any(test, feature = "fault-injection"))]
         segment_budget::claim_write_end(w.identity());
-        let applied = frontier
-            .items
-            .iter()
-            .try_for_each(|&(index_id, generation)| {
-                if let Some((job_id, _cost)) =
-                    apply_reclaim_failed_generation(w.session(), index_id, generation)?
-                {
-                    ids.items.push(IndexJobId(job_id));
-                }
-                Ok::<_, StorageError>(())
-            });
+        let chunk = retire_listed_generations(&w, &frontier.items, &mut next, &mut ids.items);
         #[cfg(any(test, feature = "fault-injection"))]
         w.core.park_maintenance_commit();
-        match applied {
+        let failure = match chunk {
             Err(error) => {
                 drop(frontier);
-                return Err(error.into());
+                error.into()
             }
-            Ok(()) if ids.items.is_empty() => {
+            Ok(()) if ids.items.len() == confirmed => {
                 drop(frontier);
                 w.rollback();
+                return Ok(ReclaimStep::Done(ids));
             }
             Ok(()) => {
-                w.commit_reporting(move |_| drop(frontier))?;
+                let more = next < frontier.items.len();
+                match w.commit_reporting(move |committed| (committed && more).then_some(frontier)) {
+                    Ok(Some(frontier)) => {
+                        return Ok(ReclaimStep::More(ReclaimScope {
+                            frontier,
+                            next,
+                            ids,
+                        }))
+                    }
+                    Ok(None) => return Ok(ReclaimStep::Done(ids)),
+                    Err(failure) => failure,
+                }
             }
-        }
-        Ok(ids)
+        };
+        ids.items.truncate(confirmed);
+        Err(ReclaimStop {
+            ids: Some(ids),
+            failure,
+        })
     }
 
     /// Delete the oldest excess **terminal** `index_jobs` rows once there are more than
@@ -2734,7 +2801,7 @@ impl Database {
         let mut chunks = 0;
         while let Some(scope) = remaining.take() {
             #[cfg(any(test, feature = "fault-injection"))]
-            self.run_prune_gap_hook(chunks);
+            self.run_gap_hook(&self.core.prune_gap_hook, chunks);
             // A refused or cancelled wait drops the list here, with no permit held.
             let w = self.begin_maintenance_write_maybe_controlled(cancel);
             let w = w.map_err(|e| stopped(pruned)(e.into()))?;
@@ -2752,13 +2819,8 @@ impl Database {
 
     /// Runs the armed hook if it was armed for this point, taking it first.
     #[cfg(any(test, feature = "fault-injection"))]
-    fn run_prune_gap_hook(&self, chunks: u64) {
-        let hook = self
-            .core
-            .prune_gap_hook
-            .lock()
-            .unwrap()
-            .take_if(|(at, _)| *at == chunks);
+    fn run_gap_hook(&self, armed: &Mutex<Option<(u64, GapHook)>>, chunks: u64) {
+        let hook = armed.lock().unwrap().take_if(|(at, _)| *at == chunks);
         if let Some((_, hook)) = hook {
             hook(self);
         }
@@ -6363,11 +6425,57 @@ struct PruneStop {
     failure: CommitError,
 }
 
-/// What one reclamation call listed before asking for the write lane.
+/// What one reclamation call listed before asking for the write lane, and how far it has got.
 struct ReclaimScope {
     frontier: StagedList<(u32, u32)>,
-    /// Empty, with room for one id for each listed generation.
+    /// The first listed generation not yet dealt with.
+    next: usize,
+    /// The cleanup jobs created so far, with room for one for each listed generation.
     ids: StagedList<IndexJobId>,
+}
+
+/// What one chunk of reclamation left to do.
+enum ReclaimStep {
+    More(ReclaimScope),
+    Done(StagedList<IndexJobId>),
+}
+
+/// Where a reclamation call stopped: the failure, and the cleanup jobs its earlier commits created,
+/// with no list if it stopped before it first asked for the lane.
+struct ReclaimStop {
+    ids: Option<StagedList<IndexJobId>>,
+    failure: CommitError,
+}
+
+/// Retires listed generations from `next` while their planned writes fit the write limits together.
+/// The first one of a chunk is retired even if it does not fit by itself, and ends the chunk.
+fn retire_listed_generations(
+    w: &WriteTxn<'_>,
+    frontier: &[(u32, u32)],
+    next: &mut usize,
+    ids: &mut Vec<IndexJobId>,
+) -> Result<(), StorageError> {
+    let mut budget = SegmentBudget::new(w.core.limits);
+    let confirmed = ids.len();
+    while let Some(&(index_id, generation)) = frontier.get(*next) {
+        let Some(plan) = plan_reclaim_failed_generation(w.session(), index_id, generation)? else {
+            *next += 1;
+            continue;
+        };
+        let alone = match budget.charge(plan.cost) {
+            Ok(()) => false,
+            Err(_) if ids.len() == confirmed => true,
+            // It is planned again in the next chunk's transaction.
+            Err(_) => break,
+        };
+        let job_id = apply_reclaim_failed_generation(w.session(), index_id, generation, plan)?;
+        ids.push(IndexJobId(job_id));
+        *next += 1;
+        if alone {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Every `(IndexId, Generation)` whose `Failed` row names a job record that exists.
@@ -6495,22 +6603,20 @@ fn plan_reclaim_failed_generation(
 /// this; the scheduler discovered it on its own via a catalog scan. `label`/`prop` come from the
 /// original create job's own record (`index_by_definition` may already point somewhere else, or
 /// nowhere, by the time this runs — the job record is the one place that target reliably survives,
-/// same reasoning as `DROP INDEX`'s withdrawal, see [`JobRecord`]'s doc comment). Returns `None`
-/// (a no-op) if the row is no longer `Failed`, or has no attributable driving job, by the time this
-/// re-reads it — the row is re-checked fresh here too, not just by the caller's pre-check. Neutral
-/// over the selected write session (Phase R Slice 5 sub-slice 5e Story 1): every read goes through
-/// `crate::read::index_catalog`/`index_definition` and `ddl_read_registered_job`, and every write
-/// goes through `ddl_remove_index_definition`/`ddl_alloc_u32`/`ddl_set_index_job`/
+/// same reasoning as `DROP INDEX`'s withdrawal, see [`JobRecord`]'s doc comment). `plan` must come
+/// from [`plan_reclaim_failed_generation`] over this same transaction, which re-reads the row and
+/// plans nothing if it is no longer `Failed` or has no attributable driving job. Returns the
+/// cleanup job's id. Neutral over the selected write session: the plan reads through
+/// `crate::read::index_catalog`/`index_definition` and `ddl_read_registered_job`, and the writes
+/// here go through `ddl_remove_index_definition`/`ddl_alloc_u32`/`ddl_set_index_job`/
 /// `ddl_set_index_catalog` — the same neutral helpers `apply_create_index`/`apply_drop_index`
 /// already established, so this function no longer constructs `IndexJobRead` at all.
 fn apply_reclaim_failed_generation(
     session: &SelectedWriteSession<'_>,
     index_id: u32,
     generation: u32,
-) -> Result<Option<(u32, WriteCost)>, StorageError> {
-    let Some(plan) = plan_reclaim_failed_generation(session, index_id, generation)? else {
-        return Ok(None);
-    };
+    plan: ReclaimPlan,
+) -> Result<u32, StorageError> {
     let mut cost = WriteCost::default();
 
     // Withdraw `index_by_definition` for this (label, prop) — exactly as `DROP INDEX` does before
@@ -6534,7 +6640,7 @@ fn apply_reclaim_failed_generation(
         (cost.mutations, cost.bytes),
         (plan.cost.mutations, plan.cost.bytes)
     );
-    Ok(Some((cleanup_job_id, cost)))
+    Ok(cleanup_job_id)
 }
 
 /// The number of `index_jobs` rows currently in a terminal [`JobStatus`] (see
@@ -9474,7 +9580,7 @@ mod phase5_tests {
         // Invoke the admitted phase directly, simulating the case where the cheap precheck already
         // observed the (now-stale) Failed row before the interloper's own commit landed.
         let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
-        let spawned = Database::run_reclaim_admitted_phase(w, scope).unwrap();
+        let spawned = only_chunk(w, scope).unwrap();
 
         assert!(
             spawned.items.is_empty(),
@@ -9504,6 +9610,18 @@ mod phase5_tests {
         read.rollback();
 
         owned.close().unwrap();
+    }
+
+    /// Runs the one chunk the default limits make of `scope`.
+    fn only_chunk(
+        w: WriteTxn<'_>,
+        scope: ReclaimScope,
+    ) -> Result<StagedList<IndexJobId>, StorageError> {
+        match Database::run_reclaim_admitted_phase(w, scope) {
+            Ok(ReclaimStep::Done(ids)) => Ok(ids),
+            Ok(ReclaimStep::More(_)) => panic!("more than one chunk"),
+            Err(stop) => Err(stop.failure.error),
+        }
     }
 
     /// A store with `n` `Failed` generations, each naming its own job record.
@@ -9584,18 +9702,82 @@ mod phase5_tests {
         let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
         Database::arm_staging_at_write_end_for_test();
 
-        let refused = Database::run_reclaim_admitted_phase(w, scope)
-            .map(|ids| ids.items.len())
-            .map_err(StorageError::from);
+        let refused = only_chunk(w, scope).map(|ids| ids.items.len());
 
         assert!(
             matches!(refused, Err(StorageError::Codec(_))),
             "{refused:?}"
         );
-        assert_eq!(Database::take_staging_at_write_end_for_test(), Some(0));
+        // The frontier is gone. The ids' buffer, two of them, leaves with the failure.
+        assert_eq!(Database::take_staging_at_write_end_for_test(), Some(8));
         assert_eq!(db.store_rows_for_test().unwrap(), rows);
         assert_eq!(db.commit_seq().unwrap(), seq);
         assert_eq!(db.governor().in_use(), held);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn an_error_in_a_later_chunk_reports_only_the_committed_reclaim_ids() {
+        // Two generations of three mutations each to a chunk: nothing is mapped here.
+        let limits = WriteLimits {
+            max_write_mutations: 6,
+            ..WriteLimits::default()
+        };
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("reclaim-later-error").unwrap(),
+        );
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let keys: Vec<(u32, u32)> = (0..4)
+            .map(|_| {
+                let w = db.begin_write().unwrap();
+                let (index, generation, _) = fail_a_generation(&w);
+                w.commit().unwrap();
+                (index.get(), generation.get())
+            })
+            .collect();
+        let last = keys[3];
+        db.arm_reclaim_gap_hook_at_for_test(1, move |db| {
+            let deadline = Some(grax_core::Deadline::after(std::time::Duration::from_secs(
+                10,
+            )));
+            let w = db.begin_write_controlled(&CancellationToken::new(), deadline);
+            let w = w.expect("the lane is held in the gap");
+            w.batch()
+                .unwrap()
+                .blind_put(
+                    CfId::IndexCatalog,
+                    LogicalValue::Bytes(&catalog_key(last)),
+                    LogicalValue::Bytes(&[0xff]),
+                )
+                .unwrap();
+            w.commit().unwrap();
+            let w = db.begin_write_controlled(&CancellationToken::new(), deadline);
+            w.expect("the lane is held in the gap").rollback();
+        });
+
+        let stopped = db.reclaim_failed_generations();
+
+        let Err(StorageError::PartialCompletion {
+            done: MaintenanceProgress::Reclaimed(ids),
+            outcome: CommitOutcome::Definite,
+            cause,
+        }) = stopped
+        else {
+            panic!("{stopped:?}");
+        };
+        assert!(matches!(*cause, StorageError::Codec(_)), "{cause:?}");
+        let read = db.snapshot_read().unwrap();
+        let row = |key: (u32, u32)| read.index_catalog(key.0, key.1).unwrap().unwrap();
+        assert_eq!(
+            ids.iter().map(|id| Some(*id)).collect::<Vec<_>>(),
+            [row(keys[0]).job_id, row(keys[1]).job_id]
+        );
+        assert_eq!(row(keys[2]).state, IndexState::Failed);
+        drop(read);
         owned.close().unwrap();
     }
 
@@ -9628,7 +9810,7 @@ mod phase5_tests {
         w.commit().unwrap();
 
         let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
-        let ids = Database::run_reclaim_admitted_phase(w, scope).unwrap();
+        let ids = only_chunk(w, scope).unwrap();
 
         assert_eq!(ids.items.len(), 1);
         let read = db.snapshot_read().unwrap();

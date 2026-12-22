@@ -69,7 +69,7 @@ impl TraverseError {
 }
 
 /// Maps a write-path storage failure. `WriteTooLarge` stays structured so callers can report the
-/// reason; the 28 other variants are wrapped in [`TraverseError::Storage`] unchanged.
+/// reason; the 29 other variants are wrapped in [`TraverseError::Storage`] unchanged.
 ///
 /// Every variant is named and there is no wildcard, so a future `StorageError` variant must be
 /// classified here to compile. `NodeHasEdges` is wrapped like the rest: `Delete` turns storage's
@@ -77,7 +77,8 @@ impl TraverseError {
 pub fn map_write_error(e: StorageError) -> TraverseError {
     match e {
         StorageError::WriteTooLarge { reason } => TraverseError::WriteTooLarge(reason),
-        e @ (StorageError::Io(_)
+        e @ (StorageError::PartialCompletion { .. }
+        | StorageError::Io(_)
         | StorageError::Codec(_)
         | StorageError::Corrupt(_)
         | StorageError::UnsupportedFile

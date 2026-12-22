@@ -1,6 +1,7 @@
 //! Maintenance writes are not charged for a pending batch: with the governor occupied, index backfill
 //! and cleanup segments (which keep only their staged list), failed-generation reclaim and
-//! job-history pruning still make progress, while a foreground write is refused.
+//! job-history pruning (which keep their lists and, for a public call, its report) still make
+//! progress, while a foreground write is refused.
 #![cfg(unix)]
 
 use grax_core::{LabelId, MemoryOwner, PropKeyId, Reservation, Value};
@@ -22,25 +23,6 @@ fn open(tag: &str, limits: WriteLimits) -> OwnedTemporaryDatabase<Database> {
         Database::create_with_limits(path, limits)
     })
     .unwrap()
-}
-
-/// Occupy every free byte of the governor, and show a foreground write is refused under it.
-fn exhaust(db: &Database) -> Reservation {
-    let gov = db.governor();
-    let squeeze = gov
-        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use())
-        .unwrap();
-    let w = db.begin_write().unwrap();
-    let refused = w.create_node(vec![], Props::new());
-    assert!(matches!(
-        refused,
-        Err(StorageError::Resource(ref limit)) if limit.owner == MemoryOwner::WriteOverlay
-    ));
-    drop(w);
-    // Immediately before the maintenance operation: still no free byte.
-    assert_eq!(gov.in_use(), gov.cap());
-    assert!(gov.try_reserve(MemoryOwner::WriteOverlay, 1).is_err());
-    squeeze
 }
 
 /// What a foreground node carrying a string of `len` bytes charges the governor, measured on the
@@ -228,13 +210,23 @@ fn cleanup_progresses_with_an_exhausted_governor() {
 }
 
 #[test]
-fn reclaim_progresses_with_an_exhausted_governor() {
+fn reclaim_progresses_with_room_for_its_lists_and_report_alone() {
     let owned = open("maintenance-reclaim", WriteLimits::default());
     let db = owned.handle();
     let (job, index, generation) = indexed(db, 2, Value::Map(BTreeMap::new()));
     run_segments(db, job, 100, 1);
     assert_eq!(state(db, index, generation), Some(IndexState::Failed));
-    let _squeeze = exhaust(db);
+    // One generation to list, at eight bytes, one new job id, at four, and the 48 of the report.
+    let gov = db.governor();
+    let _squeeze = gov
+        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - (12 + 48))
+        .unwrap();
+    let w = db.begin_write().unwrap();
+    assert!(matches!(
+        w.create_node(vec![], text(1024)),
+        Err(StorageError::Resource(ref limit)) if limit.owner == MemoryOwner::WriteOverlay
+    ));
+    drop(w);
     let spawned = db.reclaim_failed_generations().unwrap();
     assert_eq!(spawned.len(), 1);
     assert_eq!(state(db, index, generation), Some(IndexState::Dropping));
@@ -242,7 +234,7 @@ fn reclaim_progresses_with_an_exhausted_governor() {
 }
 
 #[test]
-fn prune_progresses_with_an_exhausted_governor() {
+fn prune_progresses_with_room_for_its_list_and_report() {
     let limits = WriteLimits {
         max_index_job_history: 2,
         ..WriteLimits::default()
@@ -257,7 +249,17 @@ fn prune_progresses_with_an_exhausted_governor() {
             SegmentOutcome::Completed
         );
     }
-    let _squeeze = exhaust(db);
+    // Four ids to delete, at four bytes each, and the 48 of the report.
+    let gov = db.governor();
+    let _squeeze = gov
+        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - (16 + 48))
+        .unwrap();
+    let w = db.begin_write().unwrap();
+    assert!(matches!(
+        w.create_node(vec![], text(1024)),
+        Err(StorageError::Resource(ref limit)) if limit.owner == MemoryOwner::WriteOverlay
+    ));
+    drop(w);
     assert_eq!(
         db.prune_index_job_history().unwrap(),
         4,

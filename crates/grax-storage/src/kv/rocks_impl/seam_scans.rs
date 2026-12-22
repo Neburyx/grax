@@ -1393,13 +1393,13 @@ fn commit_path_guard_rejects_each_mutation() {
         ("write.rs", "tables::M_COMMIT_SEQ, true)", "tables::M_COMMIT_SEQ, false)", "tracked read order"),
         (
             "write.rs",
-            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::Commit))?;",
-            "self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::Commit))?;\n        self.owner.before_commit(&self.txn)?;",
+            "self.owner.before_commit(&self.txn)?;\n        // Every error of the engine's own commit leaves the outcome unknown: one status covers both\n        // the validation, which writes nothing, and the write after it.\n        self.txn.commit().map_err(|error| CommitError {\n            error: engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;",
+            "self.txn.commit().map_err(|error| CommitError {\n            error: engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;\n        self.owner.before_commit(&self.txn)?;",
             "tracked read order",
         ),
         (
             "write.rs",
-            "self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::Commit))?;",
+            "self.txn.commit().map_err(|error| CommitError {\n            error: engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;",
             "loop {\n            if self.txn.commit().is_ok() {\n                break;\n            }\n        }",
             "write session commit contains a looping construct",
         ),

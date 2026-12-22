@@ -1,13 +1,14 @@
 //! Backend-neutral fault-injection vocabulary. A `FaultPlan` is a live, `Clone`-able handle: a test
 //! arms it after construction, and the selected implementation consumes it at its own create steps
 //! (before the leaf is reserved, after it is reserved, after the engine has created the store, and
-//! after the initialization commit is durable), at its commit boundary, and at four points of a
+//! after the initialization commit is durable), around its commit, and at four points of a
 //! maintenance run (once its write lane is held, once reads are closed, inside the run, and just
 //! after its write lane is released), where a maintenance report reads its figures, and at the result of each flush and compaction step.
-//! Inactive by default. Thirteen capabilities exist: a one-shot failure or process abort at a step of
+//! Inactive by default. Its capabilities include a one-shot failure or process abort at a step of
 //! the create (an abort publishes a marker file beside the target first, and is for a child process
 //! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
-//! backend classifies as it would a real one), a persistent semantic no-space byte budget, a
+//! backend classifies as it would a real one), a one-shot failure reported after the engine applied a
+//! write session's commit (not a partial sync, which is not modeled), a persistent semantic no-space byte budget, a
 //! persistent intermittent commit failure, a persistent blocked-commit barrier with both
 //! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot
 //! durability-stage panic, a one-shot hold of a maintenance run at one of four points, and persistent answers for the
@@ -205,6 +206,7 @@ pub struct FaultPlan {
 #[derive(Debug, Default)]
 struct FaultState {
     commit_failure: Mutex<Option<CommitFailure>>,
+    after_commit_failure: std::sync::atomic::AtomicBool,
     create_step: Mutex<Option<(CreateStep, CreateAction)>>,
     no_space_remaining_bytes: Mutex<Option<u64>>,
     intermittent_commit_failure_armed: std::sync::atomic::AtomicBool,
@@ -331,6 +333,20 @@ impl FaultPlan {
             kind,
             message: message.into(),
         });
+    }
+
+    /// Arm exactly one future write-session commit to fail **after** the engine applied it, so the
+    /// writes are durable and the caller is told the commit failed. One-shot.
+    pub fn arm_after_commit_failure(&self) {
+        self.state
+            .after_commit_failure
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn take_after_commit_failure(&self) -> bool {
+        self.state
+            .after_commit_failure
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// Consumed by the selected implementation at its commit boundary: `Some(failure)` at most once

@@ -7,9 +7,9 @@ use crate::{
         codec::{Codec, CodecError, DecodedValue, LogicalValue},
         family::CfId,
         point::PointRead,
-        write::WriteSession,
+        write::{CommitError, WriteSession},
     },
-    tables, StorageError,
+    tables, CommitOutcome, StorageError,
 };
 
 use super::{
@@ -124,7 +124,7 @@ impl WriteSession for RocksWriteSession<'_> {
 
     /// Reads `commit_seq` through this transaction, writes it back one higher and commits once.
     /// Nothing is applied when the stored counter is malformed or at its maximum.
-    fn commit(self) -> Result<u64, StorageError> {
+    fn commit(self) -> Result<u64, CommitError> {
         let meta = self.owner.family_handle(CfId::Meta)?;
         let current = self
             .txn
@@ -141,9 +141,17 @@ impl WriteSession for RocksWriteSession<'_> {
             .map_err(|error| engine_status(&error, Site::Write))?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.owner.before_commit(&self.txn)?;
-        self.txn
-            .commit()
-            .map_err(|error| engine_status(&error, Site::Commit))?;
+        // Every error of the engine's own commit leaves the outcome unknown: one status covers both
+        // the validation, which writes nothing, and the write after it.
+        self.txn.commit().map_err(|error| CommitError {
+            error: engine_status(&error, Site::Commit),
+            outcome: CommitOutcome::Unknown,
+        })?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.owner.after_commit().map_err(|error| CommitError {
+            error,
+            outcome: CommitOutcome::Unknown,
+        })?;
         Ok(next)
     }
 
@@ -602,7 +610,13 @@ mod tests {
             )
             .unwrap();
         raw_put(&owner.inner, CfId::Nodes, &1u64.to_be_bytes(), b"theirs");
-        let error = expect_err(session.commit());
+        let failure = session.commit().unwrap_err();
+        assert_eq!(failure.outcome, CommitOutcome::Unknown);
+        assert_eq!(
+            raw_get(&owner.inner, CfId::Nodes, &1u64.to_be_bytes()).as_deref(),
+            Some(&b"theirs"[..])
+        );
+        let error = failure.error;
         assert!(
             matches!(&error, StorageError::Busy { reason }
                 if reason == "write conflict at commit"

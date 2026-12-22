@@ -109,7 +109,8 @@ pub enum JobKind {
 /// A durable `index_jobs` row's lifecycle status (ADR-060). A `Create` job moves
 /// `Building -> Online | Failed | Cancelled`; a `Drop` job moves `Dropping -> Removed`. `Building`/
 /// `Dropping` are the only non-terminal statuses; `max_index_job_history` bounds terminal rows,
-/// never active ones.
+/// never active ones. A terminal row that a `Failed` generation's catalog row names counts toward
+/// the bound but is kept until that generation is reclaimed or dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobStatus {
     Building,
@@ -122,7 +123,8 @@ pub enum JobStatus {
 
 impl JobStatus {
     /// Terminal statuses are the only ones eligible for `max_index_job_history` pruning
-    /// (`Building`/`Dropping` — the two in-progress statuses — are never pruned).
+    /// (`Building`/`Dropping` — the two in-progress statuses — are never pruned), and a terminal
+    /// row is still kept while a `Failed` generation's catalog row names it.
     pub const fn is_terminal(self) -> bool {
         !matches!(self, JobStatus::Building | JobStatus::Dropping)
     }

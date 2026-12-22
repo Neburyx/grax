@@ -121,11 +121,26 @@ use grax_core::{
 /// | store-degraded | `NoSpace`, `BackgroundFailure`, `WriteStopped`, `CommitSequenceExhausted` |
 /// | store-unusable | `Corrupt` |
 ///
+/// `PartialCompletion` is in the class of its cause.
+///
 /// `Io` is the fallback for a failure that carries no store-level signal, and never indicates a
 /// degraded store by itself. `Codec` is request-scoped even when the undecodable bytes are a stored
 /// record, so a store health signal must not be derived from it.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
+    /// A maintenance call ([`Database::reclaim_failed_generations`],
+    /// [`Database::prune_index_job_history`]) failed after it may have changed the store. `done`
+    /// is the work confirmed durable and nothing else, so a caller may act on all of it; `outcome`
+    /// says whether the step that failed may also have landed. [`StorageError::code`] gives the
+    /// code of `cause`; several causes share one, so read `cause` itself for the exact failure or
+    /// the store's health. On a store that is still usable, calling again is safe; a `cause` of
+    /// [`StorageError::Corrupt`] means it is not usable.
+    #[error("partial completion: {done} confirmed, {outcome}: {cause}")]
+    PartialCompletion {
+        done: MaintenanceProgress,
+        outcome: CommitOutcome,
+        cause: Box<StorageError>,
+    },
     #[error("io error: {0}")]
     Io(String),
     #[error("codec error: {0}")]
@@ -237,8 +252,8 @@ pub enum StorageError {
     #[error("no index exists for (label={label:?}, prop={prop:?})")]
     IndexNotFound { label: LabelId, prop: PropKeyId },
     /// A backfill/cleanup segment ([`Database::run_index_job_segment`]) named a job id that has no
-    /// durable `index_jobs` row -- caller error (a stale/bogus id), not a runtime race: job rows are
-    /// never deleted (only `max_index_job_history` pruning, not yet implemented, would remove one).
+    /// durable `index_jobs` row: the id was never allocated, or it names a finished job whose row
+    /// history pruning (`max_index_job_history`) has since removed.
     #[error("index job {job_id:?} does not exist")]
     IndexJobNotFound { job_id: IndexJobId },
     #[error(transparent)]
@@ -258,6 +273,45 @@ pub enum StorageError {
     /// before it stages the new counter value, so nothing is applied.
     #[error("the commit sequence counter is exhausted; no further commit can succeed")]
     CommitSequenceExhausted,
+}
+
+/// The work a failed maintenance call had confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaintenanceProgress {
+    /// The cleanup jobs created for retired generations. A reclamation is one commit, so this
+    /// list is empty when that commit fails.
+    Reclaimed(Vec<IndexJobId>),
+    /// The number of job records the call's committed chunks deleted.
+    Pruned(u64),
+}
+
+impl std::fmt::Display for MaintenanceProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MaintenanceProgress::Reclaimed(jobs) => {
+                write!(f, "{} reclaimed generation(s)", jobs.len())
+            }
+            MaintenanceProgress::Pruned(count) => write!(f, "{count} pruned job record(s)"),
+        }
+    }
+}
+
+/// Whether the step that failed can have changed the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// It changed nothing.
+    Definite,
+    /// The engine's commit itself failed, so its writes may or may not be durable.
+    Unknown,
+}
+
+impl std::fmt::Display for CommitOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CommitOutcome::Definite => "nothing further applied",
+            CommitOutcome::Unknown => "outcome of the last commit unknown",
+        })
+    }
 }
 
 impl StorageError {
@@ -319,6 +373,7 @@ impl StorageError {
     /// is by discriminant only, per [`grax_core::ErrorCode`]'s own contract.
     pub const fn code(&self) -> grax_core::ErrorCode {
         match self {
+            StorageError::PartialCompletion { cause, .. } => cause.code(),
             StorageError::Io(_) => grax_core::ErrorCode::IoError,
             StorageError::Codec(_) => grax_core::ErrorCode::CodecError,
             StorageError::Corrupt(_) => grax_core::ErrorCode::Corruption,

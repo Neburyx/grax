@@ -141,13 +141,19 @@ fn io<E: std::fmt::Display>(e: E) -> StorageError {
 }
 
 /// Bounded-write caps for one explicit `WriteTxn` (durability.md §5, ADR-052), and for each index
-/// maintenance segment, which is held to both the mutation and the byte cap. Mutation count and
+/// maintenance segment and each chunk of job-history pruning, which are held to both the mutation
+/// and the byte cap. Mutation count and
 /// byte estimates are **deterministic logical admission measures** — not a promise about the
 /// selected backend's physical bytes. Provisional defaults match `spec/durability.md` §8;
 /// configurable per [`Database::create_with_limits`]/[`Database::open_with_limits`].
 #[derive(Clone, Copy, Debug)]
 pub struct WriteLimits {
+    /// The most mutations of one explicit write, index maintenance segment or pruning chunk;
+    /// reclamation is not held to it. Pruning spends one for each job record it deletes.
     pub max_write_mutations: u64,
+    /// The most logical key and value bytes of one explicit write, index maintenance segment or
+    /// pruning chunk; reclamation is not held to it. Pruning spends four for each job record it
+    /// deletes.
     pub max_write_bytes: u64,
     pub max_detach_relationships: u64,
     /// Bounds concurrent open read snapshots across embedded and server use (durability.md §5).
@@ -714,10 +720,10 @@ struct DatabaseInner {
     /// Test seam: a barrier between the scheduler's discovery batches, which holds no write lane.
     #[cfg(any(test, feature = "fault-injection"))]
     batch_gate: SegmentGate,
-    /// Test seam: run once by the next pruning call that captured something, before it asks for the
-    /// write lane.
+    /// Test seam: run once by a pruning call that captured something, when it has committed this
+    /// many chunks and is about to ask for the write lane.
     #[cfg(any(test, feature = "fault-injection"))]
-    prune_gap_hook: Mutex<Option<PruneGapHook>>,
+    prune_gap_hook: Mutex<Option<(u64, PruneGapHook)>>,
     /// Test seam: the next maintenance transaction to reach its end parks here once.
     #[cfg(any(test, feature = "fault-injection"))]
     maintenance_park: segment_budget::Park,
@@ -1637,12 +1643,25 @@ impl Database {
             .store(true, Ordering::Release);
     }
 
-    /// The next pruning call that captured something runs `hook` before it asks for the write lane,
-    /// holding no snapshot and no permit.
+    /// The next pruning call that captured something and, if it reports, reserved its report slot
+    /// runs `hook` before it first asks for the write lane, holding no snapshot and no permit. A
+    /// call that stops earlier leaves the hook armed.
     #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn arm_prune_gap_hook_for_test(&self, hook: impl FnOnce(&Database) + Send + 'static) {
-        *self.core.prune_gap_hook.lock().unwrap() = Some(Box::new(hook));
+        self.arm_prune_gap_hook_at_for_test(0, hook);
+    }
+
+    /// [`Database::arm_prune_gap_hook_for_test`] for the gap after `chunks` committed chunks of a
+    /// pruning call.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn arm_prune_gap_hook_at_for_test(
+        &self,
+        chunks: u64,
+        hook: impl FnOnce(&Database) + Send + 'static,
+    ) {
+        *self.core.prune_gap_hook.lock().unwrap() = Some((chunks, Box::new(hook)));
     }
 
     /// Parks the next maintenance transaction once, its writes done and neither committed nor rolled
@@ -1683,7 +1702,7 @@ impl Database {
         &self,
         cancel: &CancellationToken,
     ) -> Result<u64, StorageError> {
-        self.prune_index_job_history_controlled(cancel)
+        self.prune_reporting(Some(cancel))
     }
 
     /// [`Database::reclaim_failed_generations`] with a caller's token on the wait for the write
@@ -1960,7 +1979,7 @@ impl Database {
     }
 
     /// Claims the write lane's reserved maintenance slot (bypasses the foreground waiter bound; still
-    /// fair-FIFO once queued) for a bounded maintenance transaction. Not `pub` — the only callers are
+    /// fair-FIFO once queued) for a maintenance transaction. Not `pub` — the only callers are
     /// the maintenance drivers; a maintenance slot is not something arbitrary multi-statement callers
     /// should be able to claim. `cancel` (Slice 03) makes only the lane **wait** cancellable: the
     /// scheduler passes its shutdown token so a maintenance acquisition still queued when shutdown is
@@ -1974,9 +1993,10 @@ impl Database {
     /// reserved from the governor for them. An index segment's pending bytes are bounded by the write
     /// limits, and it reserves the list it stages (cleanup keys, backfill node ids) under
     /// `MemoryOwner::JobStaging`, so it needs that many free governor bytes; a scheduler-sized
-    /// segment takes only what the governor can hold. Pruning reserves the list of jobs it will
-    /// delete the same way, whole, and reclaim its lists of generations and new job ids. Neither is
-    /// bounded by the write limits, and the mutation costs of both remain discarded.
+    /// segment takes only what the governor can hold. Pruning reserves its list of candidates the
+    /// same way, whole, and keeps it between its chunks, and reclaim reserves its lists of
+    /// generations and new job ids. Each chunk of pruning is held to the mutation and byte limits;
+    /// reclaim is not bounded by them, and its mutation costs remain discarded.
     /// Admission and the waiter-charge refusal are unchanged, so a maintenance writer that must queue
     /// can still be refused.
     fn begin_maintenance_write_maybe_controlled(
@@ -2492,7 +2512,7 @@ impl Database {
         let mut slot = None;
         match self.reclaim_failed_generations_inner(None, Some(&mut slot)) {
             Ok(ids) => Ok(ids.map_or_else(Vec::new, |ids| ids.items)),
-            Err(failure) => Err(reported(failure, slot, || {
+            Err(failure) => Err(reported(failure, slot, false, || {
                 MaintenanceProgress::Reclaimed(Vec::new())
             })),
         }
@@ -2575,7 +2595,7 @@ impl Database {
                 w.rollback();
             }
             Ok(()) => {
-                w.commit_reporting(move || drop(frontier))?;
+                w.commit_reporting(move |_| drop(frontier))?;
             }
         }
         Ok(ids)
@@ -2593,12 +2613,23 @@ impl Database {
     /// [`Database::reclaim_failed_generations`] needs it. It still counts toward the bound, so the
     /// next oldest rows are removed in its place, and the history stays above the bound while such
     /// rows outnumber it.
+    ///
+    /// The rows go in chunks, each its own transaction and as large as
+    /// [`WriteLimits::max_write_mutations`] and [`WriteLimits::max_write_bytes`] admit at one
+    /// mutation and four bytes a row, and the write lane is released between them. Each chunk counts
+    /// the history and reads the catalog again, so nothing is deleted below the bound and a row that
+    /// has become protected stays; rows that became deletable after the call listed its candidates
+    /// wait for the next call. The result counts the rows this call deleted. Under limits that admit
+    /// not even one deletion, the first deletion a call attempts refuses it with
+    /// [`StorageError::WriteTooLarge`], nothing deleted; a call that finds nothing to delete still
+    /// returns `Ok(0)`.
     /// A cheap read-only pre-check skips opening a write transaction on a tick where the bound
     /// already holds, which is the common case once a database is caught up.
     ///
-    /// The ids to delete are listed before the write lane is asked for, under
-    /// [`MemoryOwner::JobStaging`]: four bytes for each, plus, only while the list is built, four
-    /// for every `Failed` catalog row with a job id, rows naming the same or a missing job
+    /// The candidates for deletion are listed before the write lane is first asked for, under
+    /// [`MemoryOwner::JobStaging`]: four bytes for each, held whole until the call's last chunk,
+    /// between chunks too, plus, only while the list is built, four for every `Failed` catalog row
+    /// with a job id, rows naming the same or a missing job
     /// included. A list that does not fit is refused whole with [`StorageError::Resource`] and
     /// nothing is deleted. To get past it, raise the memory ceiling, or reopen with a history bound
     /// high enough that only part of the backlog is above it and lower the bound in steps across
@@ -2609,16 +2640,28 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// As [`Database::reclaim_failed_generations`]: a failure of the engine's commit is returned as
-    /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`] and `Pruned(0)`, in place
-    /// of the [`StorageError::Io`], [`StorageError::Busy`] or other cause it carries; the report's
-    /// bytes are held beside the list of jobs to delete.
+    /// A failure before anything was deleted is returned as it is, and nothing changed, unless it
+    /// is the engine's commit itself that failed. Once a chunk has committed, a failure before a
+    /// later chunk's engine commit (a refused or cancelled wait for the lane, a read error) is
+    /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Definite`] and `Pruned` counting
+    /// the rows of the committed chunks; those stay deleted. An error from the engine's commit
+    /// itself, on any chunk, is that wrapper with [`CommitOutcome::Unknown`], and `Pruned` counts
+    /// the earlier chunks alone, which may be none. The cause and code are the wrapped error's, so
+    /// match on [`StorageError::code`]. On a store that is still usable, calling again is safe. The
+    /// report's bytes are held beside the list of jobs to delete.
     pub fn prune_index_job_history(&self) -> Result<u64, StorageError> {
+        self.prune_reporting(None)
+    }
+
+    /// The public call, with `cancel` on every wait for the write lane.
+    fn prune_reporting(&self, cancel: Option<&CancellationToken>) -> Result<u64, StorageError> {
         let mut slot = None;
-        match self.prune_index_job_history_inner(None, Some(&mut slot)) {
-            Ok(deleted) => Ok(deleted),
-            Err(failure) => Err(reported(failure, slot, || MaintenanceProgress::Pruned(0))),
-        }
+        self.prune_in_chunks(cancel, Some(&mut slot))
+            .map_err(|stop| {
+                reported(stop.failure, slot, stop.pruned > 0, || {
+                    MaintenanceProgress::Pruned(stop.pruned)
+                })
+            })
     }
 
     /// [`Database::prune_index_job_history`] whose maintenance-lane wait is cancellable (Slice 03);
@@ -2627,30 +2670,61 @@ impl Database {
         &self,
         cancel: &CancellationToken,
     ) -> Result<u64, StorageError> {
-        Ok(self.prune_index_job_history_inner(Some(cancel), None)?)
+        self.prune_in_chunks(Some(cancel), None)
+            .map_err(|stop| stop.failure.error)
     }
 
-    fn prune_index_job_history_inner(
+    /// Deletes what one capture listed, one maintenance transaction for each chunk the write limits
+    /// allow, and returns how many records this call deleted. The lane is free between chunks.
+    fn prune_in_chunks(
         &self,
         cancel: Option<&CancellationToken>,
         report: Option<&mut Option<ReportSlot>>,
-    ) -> Result<u64, CommitError> {
+    ) -> Result<u64, PruneStop> {
+        let mut pruned = 0;
+        let stopped = |pruned| move |failure| PruneStop { pruned, failure };
         let cap = self.core.limits.max_index_job_history;
-        let Some(scope) = self.capture_prune_scope(cap)? else {
-            return Ok(0);
+        let captured = self.capture_prune_scope(cap);
+        let Some(scope) = captured.map_err(|e| stopped(pruned)(e.into()))? else {
+            return Ok(pruned);
         };
+        if let Some(slot) = report {
+            let reserved = report_slot(&self.core.governor);
+            *slot = Some(reserved.map_err(|e| stopped(pruned)(e.into()))?);
+        }
+        let mut remaining = Some(scope);
         #[cfg(any(test, feature = "fault-injection"))]
-        {
-            let hook = self.core.prune_gap_hook.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook(self);
+        let mut chunks = 0;
+        while let Some(scope) = remaining.take() {
+            #[cfg(any(test, feature = "fault-injection"))]
+            self.run_prune_gap_hook(chunks);
+            // A refused or cancelled wait drops the list here, with no permit held.
+            let w = self.begin_maintenance_write_maybe_controlled(cancel);
+            let w = w.map_err(|e| stopped(pruned)(e.into()))?;
+            let (deleted, rest) =
+                Self::run_prune_admitted_phase(w, cap, scope).map_err(stopped(pruned))?;
+            pruned += deleted;
+            remaining = rest;
+            #[cfg(any(test, feature = "fault-injection"))]
+            {
+                chunks += 1;
             }
         }
-        if let Some(slot) = report {
-            *slot = Some(report_slot(&self.core.governor)?);
+        Ok(pruned)
+    }
+
+    /// Runs the armed hook if it was armed for this point, taking it first.
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn run_prune_gap_hook(&self, chunks: u64) {
+        let hook = self
+            .core
+            .prune_gap_hook
+            .lock()
+            .unwrap()
+            .take_if(|(at, _)| *at == chunks);
+        if let Some((_, hook)) = hook {
+            hook(self);
         }
-        let w = self.begin_maintenance_write_maybe_controlled(cancel)?;
-        Self::run_prune_admitted_phase(w, cap, scope)
     }
 
     /// The ids pruning may delete, ascending, read from one snapshot: the oldest terminal jobs that
@@ -2693,33 +2767,35 @@ impl Database {
         Ok(Some(scope))
     }
 
-    /// The admitted-phase body of [`Database::prune_index_job_history_inner`]: under the maintenance
-    /// permit it deletes what of `scope` is still deletable, then commits, or rolls back (with no
-    /// `commit_seq` advance) if nothing was. The list is freed while the permit is still held. Kept
-    /// apart so a test can run this phase against a scope that has gone stale.
+    /// One chunk of pruning, under the maintenance permit: it deletes what of `scope` is still
+    /// deletable and fits the write limits, then commits, or rolls back (with no `commit_seq`
+    /// advance) if nothing was. It returns the number deleted and, if more of the list can still be
+    /// deleted, the list. Otherwise the list is freed while the permit is still held. Kept apart so
+    /// a test can run a chunk against a scope that has gone stale.
     fn run_prune_admitted_phase(
         w: WriteTxn<'_>,
         cap: u32,
         mut scope: StagedList<u32>,
-    ) -> Result<u64, CommitError> {
+    ) -> Result<(u64, Option<StagedList<u32>>), CommitError> {
         #[cfg(any(test, feature = "fault-injection"))]
         segment_budget::claim_write_end(w.identity());
-        let deleted = delete_captured_jobs(&w, cap, &mut scope.items);
+        let chunk = delete_captured_jobs(&w, cap, &mut scope.items);
         #[cfg(any(test, feature = "fault-injection"))]
         w.core.park_maintenance_commit();
-        match deleted {
+        match chunk {
             Err(error) => {
                 drop(scope);
                 Err(error.into())
             }
-            Ok(0) => {
+            Ok((0, _)) => {
                 drop(scope);
                 w.rollback();
-                Ok(0)
+                Ok((0, None))
             }
-            Ok(deleted) => {
-                w.commit_reporting(move || drop(scope))?;
-                Ok(deleted)
+            Ok((deleted, more)) => {
+                let rest =
+                    w.commit_reporting(move |committed| (committed && more).then_some(scope))?;
+                Ok((deleted, rest))
             }
         }
     }
@@ -3367,10 +3443,8 @@ fn ddl_remove_index_definition(
 
 /// Neutral counterpart of raw `remove_index_job` (Phase R Slice 5 sub-slice 5e Story 2): identical
 /// key construction, over `WriteSession::blind_delete`. Serves
-/// `prune_index_job_history_inner`'s own terminal-history removal only. Unlike the DDL row
-/// setters/removers above, terminal-history pruning was never charged against `WriteCost` (see
-/// [`Database::prune_index_job_history`]'s own doc comment); this neutral counterpart preserves
-/// that and returns no cost.
+/// job-history pruning only. Unlike the DDL row setters and removers above, it returns no cost:
+/// pruning charges each deletion, one mutation and the four key bytes, before it makes it.
 fn ddl_remove_index_job(
     session: &SelectedWriteSession<'_>,
     job_id: u32,
@@ -4630,8 +4704,8 @@ impl<'db> WriteTxn<'db> {
     }
 
     /// Set (create or overwrite) the durable `index_jobs` row for one `IndexJobId`. The raw table
-    /// write; enforcing DDL's transition rules (`Building -> Online|Failed|Cancelled`,
-    /// `Dropping -> Removed`, terminal-history pruning) is a later slice's concern.
+    /// write: it checks no status transition and prunes nothing. The bound on finished rows is
+    /// applied by [`Database::prune_index_job_history`].
     pub fn set_index_job(
         &self,
         job_id: IndexJobId,
@@ -4958,12 +5032,15 @@ impl<'db> WriteTxn<'db> {
         (std::ptr::from_ref(self.registry) as usize, self.reg_id)
     }
 
-    /// [`WriteTxn::commit`], then `after` whether or not the commit succeeded, run while this
-    /// transaction still holds its write permit.
-    fn commit_reporting(mut self, after: impl FnOnce()) -> Result<u64, CommitError> {
+    /// [`WriteTxn::commit`], then `after` with whether it succeeded, run while this transaction
+    /// still holds its write permit. `after` owns what must be freed under that permit and returns
+    /// what must outlive it, which the caller gets if the commit succeeded. It is declared after
+    /// `self`, so that if the commit panics it is dropped, with what it owns, before this
+    /// transaction releases the permit.
+    fn commit_reporting<T>(mut self, after: impl FnOnce(bool) -> T) -> Result<T, CommitError> {
         let result = self.commit_inner(|| Ok(()));
-        after();
-        result
+        let kept = after(result.is_ok());
+        result.map(|_| kept)
     }
 
     /// [`WriteTxn::commit`], then `after`, run while this transaction still holds its write permit.
@@ -6225,17 +6302,28 @@ fn any_catalog_row_in_state(
     Ok(false)
 }
 
-/// What a public maintenance call returns for `failure`: the cause as it is if nothing changed,
-/// else the partial completion built in the slot the call took before it asked for the write lane.
+/// What a maintenance call returns for `failure`. It is the partial completion, built in the slot
+/// the call took before it asked for the write lane, if an earlier commit of the call changed the
+/// store (`committed`), or if the failure is from a commit whose outcome is unknown; otherwise, and
+/// without a slot, it is the cause as it is.
 fn reported(
     failure: CommitError,
     slot: Option<ReportSlot>,
+    committed: bool,
     confirmed: impl FnOnce() -> MaintenanceProgress,
 ) -> StorageError {
-    match (failure.outcome, slot) {
-        (CommitOutcome::Unknown, Some(slot)) => slot.unknown(confirmed(), failure.error),
+    match slot {
+        Some(slot) if committed || failure.outcome == CommitOutcome::Unknown => {
+            slot.report(confirmed(), failure.outcome, failure.error)
+        }
         _ => failure.error,
     }
+}
+
+/// Where a pruning call stopped: what its earlier commits deleted, and the failure.
+struct PruneStop {
+    pruned: u64,
+    failure: CommitError,
 }
 
 /// What one reclamation call listed before asking for the write lane.
@@ -6480,13 +6568,15 @@ fn count_terminal_index_jobs(local: &impl BorrowingTraversal) -> Result<usize, S
     Ok(count)
 }
 
-/// Deletes the captured jobs that may still go, never more than the bound is now exceeded by, and
-/// returns how many. The capture is only a list of candidates: each is checked again here.
+/// Deletes, from the front of the captured list, the jobs that may still go, never more than the
+/// bound is now exceeded by nor than the write limits admit. It takes what it examined off the list
+/// and returns how many it deleted and whether more may go. The capture is only a list of
+/// candidates: each is checked again here. A first deletion the limits refuse is the error.
 fn delete_captured_jobs(
     w: &WriteTxn<'_>,
     cap: u32,
     scope: &mut Vec<u32>,
-) -> Result<u64, StorageError> {
+) -> Result<(u64, bool), StorageError> {
     let excess = {
         let batch = w.session().mutation_batch()?;
         let excess = count_terminal_index_jobs(&batch)?.saturating_sub(cap as usize);
@@ -6495,18 +6585,28 @@ fn delete_captured_jobs(
         }
         excess
     };
-    let mut deleted = 0;
+    let mut budget = SegmentBudget::new(w.core.limits);
+    let (mut examined, mut deleted) = (0, 0);
     for &job_id in scope.iter() {
         if deleted == excess {
             break;
         }
         let job = ddl_read_registered_job(w.session(), job_id)?;
         if job.is_some_and(|job| job.status.is_terminal()) {
+            let mut cost = WriteCost::default();
+            cost.add(1, 4);
+            match budget.charge(cost) {
+                Ok(()) => {}
+                Err(refused) if deleted == 0 => return Err(refused),
+                Err(_) => break,
+            }
             ddl_remove_index_job(w.session(), job_id)?;
             deleted += 1;
         }
+        examined += 1;
     }
-    Ok(deleted as u64)
+    scope.drain(..examined);
+    Ok((deleted as u64, !scope.is_empty() && deleted < excess))
 }
 
 /// Up to `limit` node ids carrying `label`, `label_index`-ordered, strictly after `start - 1` (i.e.
@@ -9784,7 +9884,9 @@ mod phase5_tests {
         let scope = staged_list(&db.core.governor, "prune scope", 0).unwrap();
         Database::arm_staging_at_write_end_for_test();
 
-        let refused = Database::run_prune_admitted_phase(w, 0, scope).map_err(StorageError::from);
+        let refused = Database::run_prune_admitted_phase(w, 0, scope)
+            .map(|(deleted, _)| deleted)
+            .map_err(StorageError::from);
 
         assert!(
             matches!(refused, Err(StorageError::Corrupt(_))),
@@ -9860,7 +9962,7 @@ mod phase5_tests {
         let commit_seq_before = db.commit_seq().unwrap();
 
         let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
-        let removed = Database::run_prune_admitted_phase(w, 1, scope).unwrap();
+        let (removed, _) = Database::run_prune_admitted_phase(w, 1, scope).unwrap();
 
         assert_eq!(
             removed, 0,

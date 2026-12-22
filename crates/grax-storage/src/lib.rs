@@ -250,8 +250,8 @@ pub enum StorageError {
     #[error("no index exists for (label={label:?}, prop={prop:?})")]
     IndexNotFound { label: LabelId, prop: PropKeyId },
     /// A backfill/cleanup segment ([`Database::run_index_job_segment`]) named a job id that has no
-    /// durable `index_jobs` row -- caller error (a stale/bogus id), not a runtime race: job rows are
-    /// never deleted (only `max_index_job_history` pruning, not yet implemented, would remove one).
+    /// durable `index_jobs` row: the id was never allocated, or it names a finished job whose row
+    /// history pruning (`max_index_job_history`) has since removed.
     #[error("index job {job_id:?} does not exist")]
     IndexJobNotFound { job_id: IndexJobId },
     #[error(transparent)]
@@ -279,7 +279,7 @@ pub enum MaintenanceProgress {
     /// The cleanup jobs created for retired generations. A reclamation is one commit, so this
     /// list is empty when that commit fails.
     Reclaimed(Vec<IndexJobId>),
-    /// The number of job records deleted.
+    /// The number of job records the call's committed chunks deleted.
     Pruned(u64),
 }
 

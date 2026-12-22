@@ -165,8 +165,8 @@ pub(crate) struct SchedulerShared {
     stop: AtomicBool,
     /// Runtime-neutral shutdown token bridged to `stop` (Slice 03): `begin_shutdown` cancels it so a
     /// maintenance acquisition still *queued* for the write lane is dropped promptly (typed
-    /// `Cancelled`) instead of blocking behind a foreground writer. An already-acquired bounded
-    /// segment is unaffected: a commit once begun is not interrupted, and its result is never
+    /// `Cancelled`) instead of blocking behind a foreground writer. A transaction already
+    /// acquired is unaffected: a commit once begun is not interrupted, and its result is never
     /// reinterpreted as a cancellation or an expiry. A failure before the engine's commit changed
     /// nothing; an error from that commit leaves the outcome unknown. Fresh per spawn (each
     /// `SchedulerShared::new`), so a later reopen starts with an un-cancelled token.
@@ -542,9 +542,13 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// `Building`/`Dropping` job to completion (or to `NoOp`) in catalog order, starting at `position`
 /// and wrapping round to it. `run_index_job_segment` reacquires `WriteGate` fresh for every single
 /// segment, so a foreground writer gets a fair FIFO turn between every step. Checks `stop` before
-/// every segment and every discovery step (not just once per tick), so shutdown only ever waits out
-/// one already-in-flight segment. A resource refusal of any step is noted and the sweep carries on
-/// with the rest; any other error ends it. `position` is where the next sweep must begin: the start
+/// every segment and every discovery step (not just once per tick), and every wait for the lane
+/// takes the shutdown token, so shutdown prevents any later acquisition. What is already under way
+/// can still finish: an admitted transaction (an index segment, one chunk of history pruning, or
+/// reclamation, which is one commit that no write limit bounds) commits, rolls back or fails, and a
+/// read outside the lane, such as the scan that lists what pruning will delete, runs to its end.
+/// A resource refusal of any step is noted and the sweep carries on with the rest; any other error
+/// ends it. `position` is where the next sweep must begin: the start
 /// of the batch being consumed, then the key after the last one examined; a sweep that ends early
 /// leaves it at the first job it did not finish, and a complete one resets it.
 fn run_tick(
@@ -555,7 +559,8 @@ fn run_tick(
 ) -> Result<TickReport, StorageError> {
     // Every maintenance acquisition passes the shutdown token (Slice 03), so one still queued for the
     // write lane when shutdown is requested is cancelled promptly rather than blocking behind a
-    // foreground writer. An already-acquired bounded segment is unaffected and runs to its commit.
+    // foreground writer. The token does not reach a transaction already acquired, which commits, rolls
+    // back or fails as it would have; pruning asks for the lane, with this token, once per chunk.
     let cancel = &shared.shutdown;
     let mut report = TickReport {
         progressed: false,
@@ -988,6 +993,72 @@ mod phase5_tests {
         }
 
         tick_reports_the_cause(db, &plan);
+    }
+
+    /// Two records above the bound under a limit of one deletion a chunk: `arm` runs between the
+    /// two chunks, and the tick's result is returned with one record deleted and nothing staged.
+    fn tick_stopped_at_the_second_chunk(
+        tag: &str,
+        arm: impl FnOnce(&Database, &FaultPlan) + Send + 'static,
+    ) -> Result<TickReport, StorageError> {
+        let plan = FaultPlan::new();
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        let limits = crate::WriteLimits {
+            max_index_job_history: 0,
+            max_write_mutations: 1,
+            ..Default::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let memory = crate::MemoryConfig::default();
+            Database::create_with_fault_plan_and_config_for_test(path, plan.clone(), limits, memory)
+        })
+        .unwrap();
+        let db = owned.handle();
+        for id in [1, 2] {
+            let record = crate::JobRecord {
+                kind: crate::JobKind::Create,
+                index_id: crate::IndexId(1),
+                generation: crate::Generation(1),
+                label: LabelId(1),
+                prop: PropKeyId(1),
+                status: crate::JobStatus::Removed,
+                error: None,
+                progress: None,
+            };
+            let w = db.begin_write().unwrap();
+            w.set_index_job(IndexJobId(id), &record).unwrap();
+            w.commit().unwrap();
+        }
+        let armed = plan.clone();
+        db.arm_prune_gap_hook_at_for_test(1, move |db| arm(db, &armed));
+
+        let report = run_tick(db, &SchedulerShared::new(), 4, &mut None);
+
+        let read = db.snapshot_read().unwrap();
+        assert!(read.index_job(1).unwrap().is_none() && read.index_job(2).unwrap().is_some());
+        assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
+        report
+    }
+
+    #[test]
+    fn a_refusal_after_a_pruned_chunk_is_a_refused_tick() {
+        let report = tick_stopped_at_the_second_chunk("tick-chunk-refused", |db, _| {
+            db.refuse_next_maintenance_admission_for_test();
+        });
+        assert!(report.unwrap().refused);
+    }
+
+    #[test]
+    fn a_failure_after_a_pruned_chunk_ends_the_tick_with_its_cause() {
+        let report = tick_stopped_at_the_second_chunk("tick-chunk-fault", |_, plan| {
+            plan.arm_next_commit_failure();
+        });
+        assert!(
+            matches!(report, Err(StorageError::Io(_))),
+            "{:?}",
+            report.map(|_| ())
+        );
     }
 
     /// A refusal to admit pruning is a tolerated step of an otherwise ordinary tick: the tick returns

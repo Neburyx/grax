@@ -56,26 +56,30 @@ pub(super) fn staged_list<T>(
     })
 }
 
-/// The box a public maintenance call reports the cause of an unknown commit in, allocated and
-/// reserved before that commit so that the report itself needs no further allocation or
-/// reservation (the cause's own text may still be allocated). `cause` is declared first.
+/// The box a public maintenance call reports its cause in when it returns a partial completion:
+/// for a failure after confirmed work, or a commit of unknown outcome with or without any. It is
+/// allocated and reserved before the call first asks for the write lane, so that the report itself
+/// needs no further allocation or reservation (the cause's own text may still be allocated).
+/// `cause` is declared first.
 pub(super) struct ReportSlot {
     cause: Box<StorageError>,
     _reserved: Reservation,
 }
 
 impl ReportSlot {
-    /// The partial completion for a commit that failed with `cause` and may have landed. The box
-    /// goes to the caller, and its reservation ends here.
-    pub(super) fn unknown(
+    /// The partial completion for a call that stopped with `cause` after `done` was committed, or
+    /// with a commit that may have landed. The box goes to the caller, and its reservation ends
+    /// here.
+    pub(super) fn report(
         mut self,
         done: MaintenanceProgress,
+        outcome: CommitOutcome,
         cause: StorageError,
     ) -> StorageError {
         *self.cause = cause;
         StorageError::PartialCompletion {
             done,
-            outcome: CommitOutcome::Unknown,
+            outcome,
             cause: self.cause,
         }
     }
@@ -308,9 +312,10 @@ pub(super) fn take_staging_log() -> Option<Vec<(&'static str, usize)>> {
     })
 }
 
-/// Running total of one segment's logical writes. A segment has no governed pending-batch
-/// reservation, so the caps are its only bound; a refusal leaves the caller to drop the
-/// uncommitted transaction.
+/// Running total of the logical writes of one index segment or pruning chunk. Neither has a governed
+/// pending-batch reservation, so the caps are its only bound. A refused charge adds nothing: a
+/// segment then drops its uncommitted transaction, and a pruning chunk commits the deletions already
+/// charged, or fails if there are none.
 pub(super) struct SegmentBudget {
     limits: WriteLimits,
     mutations: u64,

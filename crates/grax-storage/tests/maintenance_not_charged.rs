@@ -1,7 +1,7 @@
 //! Maintenance writes are not charged for a pending batch: with the governor occupied, index backfill
 //! and cleanup segments (which keep only their staged list), failed-generation reclaim and
-//! job-history pruning (which keep only their lists) still make progress, while a foreground write
-//! is refused.
+//! job-history pruning (which keep their lists and, for a public call, its report) still make
+//! progress, while a foreground write is refused.
 #![cfg(unix)]
 
 use grax_core::{LabelId, MemoryOwner, PropKeyId, Reservation, Value};
@@ -234,7 +234,7 @@ fn reclaim_progresses_with_an_exhausted_governor() {
 }
 
 #[test]
-fn prune_progresses_with_room_for_its_list_alone() {
+fn prune_progresses_with_room_for_its_list_and_report() {
     let limits = WriteLimits {
         max_index_job_history: 2,
         ..WriteLimits::default()

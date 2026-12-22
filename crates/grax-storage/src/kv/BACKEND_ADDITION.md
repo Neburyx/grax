@@ -201,7 +201,7 @@ Every operation category below is owned by an ordinary module, never by a select
 
 Five of the eight categories collapse onto `db.rs` because `Database` is this crate's one central
 type and these are all its own methods (`reclaim_failed_generations_inner`,
-`prune_index_job_history_inner`, the DDL `create_index`/`apply_drop_index` family, and ordinary
+`prune_in_chunks`, the DDL `create_index`/`apply_drop_index` family, and ordinary
 mutation/recovery paths); this is the expected shape, not a modeling gap.
 
 ## Fault injection decorator

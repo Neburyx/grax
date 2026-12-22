@@ -523,7 +523,11 @@ fn a_refused_or_cancelled_admission_frees_the_list_and_changes_nothing() {
         let holder = db.begin_write().unwrap();
         let caller = scope.spawn(|| db.prune_index_job_history_controlled_for_test(&cancel));
         wait_until(|| db.write_waiter_count() == 1);
-        assert_eq!(staged(db), 8, "the list is held while queued");
+        assert_eq!(
+            staged(db),
+            8 + SLOT,
+            "the list and the slot are held while queued"
+        );
         cancel.cancel();
         wait_until(|| caller.is_finished());
         holder.rollback();

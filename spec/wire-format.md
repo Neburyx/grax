@@ -933,8 +933,8 @@ readiness encoder omits readiness.
 JSON and protobuf decode the same consumer seam (above) to logically equivalent results. Parity
 is defined over:
 
-- decoded `WireCell` values (the same value graph, not the same bytes) — subject to JSON's own
-  documented float round-trip caveat below;
+- decoded `WireCell` values (the same value graph, not the same bytes) — except that NaN payloads
+  canonicalize to one NaN in JSON;
 - resolved entity names and database identity;
 - plan structure (`WirePlanDocument`'s segment/child/argument order);
 - outcome kind (which `ConsumerOutcome` variant a success decodes to);
@@ -947,12 +947,10 @@ This is exactly what `wire_parity_embedded_json_protobuf` and `wire_error_code_p
 result directly against a protobuf-decoded result, but by independently checking each against the
 same third, independently generated expected value. `wire_error_code_parity_http_grpc` holds both
 to plain exact equality (`ConsumerFailure`'s fields carry no float). `wire_parity_embedded_json_protobuf`
-holds protobuf to fully bit-exact equality (protobuf's `double` field is a raw IEEE-754 write with
-no imprecision), but holds JSON to a float-round-trip-*aware* equality — `serde_json`'s own
-documented parsing behavior can decode a finite float to its adjacent representable value. Parity
-therefore holds exactly for entity names, plan structure, outcome kind, and failure fields, and
-holds for `WireCell` float values up to that one documented, bounded JSON round-trip caveat — not
-as an unqualified bit-for-bit guarantee across transports.
+holds protobuf to fully bit-exact equality (protobuf's `double` field is a raw IEEE-754 write), and
+holds JSON to the same bit equality for every float that is not a NaN: JSON numbers are read
+correctly rounded, so finite floats round-trip bit-exactly, and the infinities and `-0.0` travel
+exactly in their tagged forms. A NaN stays a NaN, but its payload is not preserved in JSON.
 
 **Explicitly excluded from parity** — these differ by design, not by defect:
 

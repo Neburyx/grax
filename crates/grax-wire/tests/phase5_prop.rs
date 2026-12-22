@@ -2,7 +2,7 @@
 //! `wire_error_code_parity_http_grpc` (piece 5b). A generated logical case or failure is sent
 //! through every encoding the server uses for it, each result is folded by `consume_*`, and each is
 //! compared with one test-local expectation, never with another encoding. Protobuf and failures are
-//! held to exact equality; JSON successes to the float-round-trip-aware equality of spec :874-880.
+//! held to exact equality; JSON successes to bit equality with every NaN equal.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -511,17 +511,12 @@ fn proto_unary(case: &Case, body: &WireResponseBody) -> ReadOutcome {
     consume_proto_run(&[through_bytes(&batch)]).expect("folds")
 }
 
-// ---- the JSON float-round-trip-aware comparator (spec :874-880) --------------------------------
+// ---- the JSON float comparator ---------------------------------------------------------------
 
-/// A finite `f64` must equal a bare `serde_json` round trip of the expected value; every NaN
-/// equals every NaN (JSON canonicalizes NaN, U-16); the other exceptional values are exact.
+/// Bit equality, except that every NaN equals every NaN (JSON canonicalizes NaN, U-16).
 fn json_float_eq(expected: f64, actual: f64) -> bool {
     if expected.is_nan() {
         actual.is_nan()
-    } else if expected.is_finite() {
-        let text = serde_json::to_string(&expected).expect("finite floats encode");
-        let round_trip: f64 = serde_json::from_str(&text).expect("and decode");
-        actual.to_bits() == round_trip.to_bits()
     } else {
         actual.to_bits() == expected.to_bits()
     }

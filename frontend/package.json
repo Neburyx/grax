@@ -1,0 +1,21 @@
+{
+  "name": "grax-frontend",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.16.1",
+  "engines": {
+    "node": ">=24.22.2 <25"
+  },
+  "scripts": {
+    "gate": "node scripts/gate.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@grax/client": "workspace:*",
+    "@playwright/test": "1.66.1",
+    "@types/node": "24.19.5",
+    "typescript": "7.1.2",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  }
+}

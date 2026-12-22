@@ -1,0 +1,6 @@
+packages:
+  - packages/*
+engineStrict: true
+verifyDepsBeforeRun: false
+allowBuilds:
+  fsevents: false

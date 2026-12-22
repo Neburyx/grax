@@ -1,0 +1,46 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "formatter": {
+    "indentStyle": "space",
+    "lineWidth": 100
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single"
+    }
+  },
+  "html": {
+    "experimentalFullSupportEnabled": true,
+    "formatter": {
+      "enabled": true
+    }
+  },
+  "linter": {
+    "rules": {
+      "preset": "recommended"
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["packages/wire/**", "test-page/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "Only client makes requests.",
+                  "XMLHttpRequest": "Only client makes requests.",
+                  "WebSocket": "Only client makes requests.",
+                  "EventSource": "Only client makes requests.",
+                  "sendBeacon": "Only client makes requests."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

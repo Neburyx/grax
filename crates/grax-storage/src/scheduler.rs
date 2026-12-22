@@ -113,6 +113,9 @@ struct WakeSignal {
     waiters: AtomicU64,
     #[cfg(test)]
     condvar_returns: AtomicU64,
+    /// The duration [`WakeSignal::wait`] was last asked for.
+    #[cfg(test)]
+    asked: Mutex<Duration>,
 }
 
 impl WakeSignal {
@@ -124,6 +127,8 @@ impl WakeSignal {
             waiters: AtomicU64::new(0),
             #[cfg(test)]
             condvar_returns: AtomicU64::new(0),
+            #[cfg(test)]
+            asked: Mutex::new(Duration::ZERO),
         }
     }
 
@@ -135,6 +140,10 @@ impl WakeSignal {
 
     /// Block for up to `timeout` unless already (or newly) woken; always consumes any pending wake.
     fn wait(&self, timeout: Duration) {
+        #[cfg(test)]
+        {
+            *self.asked.lock().unwrap() = timeout;
+        }
         let deadline = std::time::Instant::now() + timeout;
         let mut pending = self.pending.lock().unwrap();
         while !*pending {
@@ -1010,6 +1019,14 @@ mod phase5_tests {
         tick_reports_the_cause(db, &plan);
     }
 
+    /// Under a deadline: a lane kept by the work before this fails the test, not hangs it.
+    fn lane_is_free(db: &Database) {
+        let ten_seconds = grax_core::Deadline::after(Duration::from_secs(10));
+        let cancel = CancellationToken::new();
+        let free = db.begin_write_controlled(&cancel, Some(ten_seconds));
+        free.expect("the lane is held").rollback();
+    }
+
     /// Two records above the bound under a limit of one deletion a chunk: `arm` runs between the
     /// two chunks, and the tick's result is returned with one record deleted and nothing staged.
     fn tick_stopped_at_the_second_chunk(
@@ -1047,11 +1064,7 @@ mod phase5_tests {
         }
         let armed = plan.clone();
         db.arm_prune_gap_hook_at_for_test(1, move |db| {
-            // Under a deadline: a lane kept by the first chunk fails the test, not hangs it.
-            let ten_seconds = grax_core::Deadline::after(Duration::from_secs(10));
-            let cancel = CancellationToken::new();
-            let free = db.begin_write_controlled(&cancel, Some(ten_seconds));
-            free.expect("the lane is held in the gap").rollback();
+            lane_is_free(db);
             arm(db, &armed);
         });
 
@@ -1081,6 +1094,278 @@ mod phase5_tests {
             "{:?}",
             report.map(|_| ())
         );
+    }
+
+    /// An index over one node whose value cannot be encoded, built until it fails: its generation
+    /// is then there for reclamation, which takes four writes.
+    fn failed_backfill(db: &Database, label: u32) -> (u32, u32) {
+        let props = BTreeMap::from([(PropKeyId(1), Value::Map(Default::default()))]);
+        db.create_node(vec![LabelId(label)], props).unwrap();
+        let job = db.create_index(LabelId(label), PropKeyId(1)).unwrap();
+        run_to_end(db, job);
+        let read = db.snapshot_read().unwrap();
+        let (index, generation) = read.index_definition(label, 1).unwrap().unwrap();
+        (index.get(), generation.get())
+    }
+
+    /// Three failed generations under a limit that admits two to the first chunk of their
+    /// reclamation and leaves one for the second. `arm` runs between the two.
+    fn two_chunks(
+        tag: &str,
+        arm: impl FnOnce(&Database, &FaultPlan) + Send + 'static,
+    ) -> (OwnedTemporaryDatabase<Arc<Database>>, [(u32, u32); 3]) {
+        let plan = FaultPlan::new();
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        let limits = crate::WriteLimits {
+            max_write_mutations: 11,
+            ..Default::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let memory = crate::MemoryConfig::default();
+            Database::create_with_fault_plan_and_config_for_test(path, plan.clone(), limits, memory)
+                .map(Arc::new)
+        })
+        .unwrap();
+        let generations = [1, 2, 3].map(|label| failed_backfill(owned.handle(), label));
+        let armed = plan.clone();
+        owned
+            .handle()
+            .arm_reclaim_gap_hook_at_for_test(1, move |db| {
+                lane_is_free(db);
+                arm(db, &armed);
+            });
+        (owned, generations)
+    }
+
+    /// What is left of each generation: its row's state and the status of the job the row names,
+    /// or nothing once its cleanup removed the row.
+    fn left_of(
+        db: &Database,
+        generations: [(u32, u32); 3],
+    ) -> [Option<(IndexState, crate::JobStatus)>; 3] {
+        let read = db.snapshot_read().unwrap();
+        generations.map(|(index, generation)| {
+            let row = read.index_catalog(index, generation).unwrap()?;
+            let job = read.index_job(row.job_id.unwrap().get()).unwrap();
+            Some((row.state, job.unwrap().status))
+        })
+    }
+
+    /// The statuses of the cleanup jobs, which follow the three builds' ids.
+    fn cleanup_statuses(db: &Database) -> Vec<crate::JobStatus> {
+        let read = db.snapshot_read().unwrap();
+        (3..=5)
+            .filter_map(|id| read.index_job(id).unwrap())
+            .map(|job| {
+                assert_eq!(job.kind, crate::JobKind::Drop);
+                job.status
+            })
+            .collect()
+    }
+
+    const UNTOUCHED: Option<(IndexState, crate::JobStatus)> =
+        Some((IndexState::Failed, crate::JobStatus::Failed));
+    /// Retired by reclamation, and its cleanup not yet run.
+    const RETIRED: Option<(IndexState, crate::JobStatus)> =
+        Some((IndexState::Dropping, crate::JobStatus::Dropping));
+
+    #[test]
+    fn a_refusal_after_a_reclaimed_chunk_is_a_refused_tick_that_drives_its_cleanups() {
+        let (owned, generations) = two_chunks("tick-reclaim-refused", |db, _| {
+            db.refuse_next_maintenance_admission_for_test();
+        });
+        let db = owned.handle();
+
+        let report = run_tick(db, &SchedulerShared::new(), 4, &mut None).unwrap();
+
+        assert!(report.refused && report.progressed);
+        assert_eq!(left_of(db, generations), [None, None, UNTOUCHED]);
+        assert_eq!(cleanup_statuses(db), [crate::JobStatus::Removed; 2]);
+        assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
+    }
+
+    #[test]
+    fn a_failure_after_a_reclaimed_chunk_ends_the_tick_with_its_cause() {
+        let (owned, generations) = two_chunks("tick-reclaim-fault", |_, plan| {
+            plan.arm_next_commit_failure_with_payload("planted at the second chunk");
+        });
+        let db = owned.handle();
+
+        let report = run_tick(db, &SchedulerShared::new(), 4, &mut None);
+
+        assert!(
+            matches!(&report, Err(StorageError::Io(cause)) if cause.contains("planted at the second chunk")),
+            "{:?}",
+            report.map(|_| ())
+        );
+        assert_eq!(left_of(db, generations), [RETIRED, RETIRED, UNTOUCHED]);
+        assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
+    }
+
+    /// Asks the worker of `shared` to stop, as [`IndexScheduler::begin_shutdown`] does.
+    fn request_stop(shared: &SchedulerShared) {
+        shared.stop.store(true, Ordering::Release);
+        shared.shutdown.cancel();
+        shared.wake.notify();
+    }
+
+    /// The worker loop on a thread of its own, asked to stop on drop if the test has not joined it.
+    /// It has thirty seconds from the request to end, after any wait [`Worker::joined`] made for it.
+    /// A worker that never ends is left running, and the store's files may then stay behind.
+    struct Worker {
+        shared: Arc<SchedulerShared>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Worker {
+        fn spawn(
+            db: &Arc<Database>,
+            shared: Arc<SchedulerShared>,
+            config: SchedulerConfig,
+        ) -> Self {
+            let (db, theirs) = (db.clone(), shared.clone());
+            let thread = std::thread::spawn(move || run_loop(&db, &theirs, config));
+            Self {
+                shared,
+                thread: Some(thread),
+            }
+        }
+
+        /// Waits for the worker to end and joins it. It asks for no stop itself: the test, or what
+        /// it armed, has. A worker that does not end is left to `drop`.
+        fn joined(mut self) {
+            if let Err(why) = self.end() {
+                panic!("{why}");
+            }
+        }
+
+        fn end(&mut self) -> Result<(), &'static str> {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+            {
+                if Instant::now() >= deadline {
+                    return Err("the worker did not end within the bound");
+                }
+                std::thread::yield_now();
+            }
+            match self.thread.take().map(std::thread::JoinHandle::join) {
+                Some(Err(_)) => Err("the worker panicked"),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            if self.thread.is_none() {
+                return;
+            }
+            request_stop(&self.shared);
+            if let Err(why) = self.end() {
+                // A second panic while unwinding would abort the whole test process.
+                if std::thread::panicking() {
+                    eprintln!("{why}");
+                } else {
+                    panic!("{why}");
+                }
+            }
+        }
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn a_shutdown_between_reclaimed_chunks_ends_the_worker_without_a_failure() {
+        let shared = Arc::new(SchedulerShared::new());
+        let theirs = shared.clone();
+        let (owned, generations) =
+            two_chunks("tick-reclaim-shutdown", move |_, _| request_stop(&theirs));
+        let db = owned.handle();
+        let config = SchedulerConfig {
+            batch_size: 4,
+            poll_interval: HOUR,
+            base_backoff: HOUR,
+            max_backoff: HOUR,
+        };
+
+        Worker::spawn(db, shared.clone(), config).joined();
+
+        assert_eq!(shared.consecutive_failures.load(Ordering::Acquire), 0);
+        assert_eq!(left_of(db, generations), [RETIRED, RETIRED, UNTOUCHED]);
+        assert_eq!(shared.segments_started.load(Ordering::Acquire), 0);
+        assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
+    }
+
+    /// The wait grows with each refused tick, up to its maximum, and work made between ticks is
+    /// still done.
+    #[test]
+    fn the_wait_of_refused_ticks_doubles_up_to_its_maximum() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-backoff").unwrap(),
+        );
+        let limits = crate::WriteLimits {
+            max_write_bytes: 4096,
+            ..Default::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let db = Database::create(path)?;
+            let (index, generation) = failed_backfill(&db, 1);
+            let mut row = db
+                .snapshot_read()?
+                .index_catalog(index, generation)?
+                .unwrap();
+            // Retiring the generation writes this text again, which alone is over the limit.
+            row.error = Some("x".repeat(8192));
+            let w = db.begin_write()?;
+            w.set_index_catalog(crate::IndexId(index), crate::Generation(generation), &row)?;
+            w.commit()?;
+            drop(db);
+            Database::open_with_limits(path, limits).map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let shared = Arc::new(SchedulerShared::new());
+        let config = SchedulerConfig {
+            batch_size: 4,
+            poll_interval: HOUR,
+            base_backoff: HOUR,
+            max_backoff: 4 * HOUR,
+        };
+        let worker = Worker::spawn(db, shared.clone(), config);
+        let mut cleanup = None;
+
+        for (refused, base) in [(1, HOUR), (2, 2 * HOUR), (3, 4 * HOUR), (4, 4 * HOUR)] {
+            assert!(wait_until(|| {
+                shared.consecutive_failures.load(Ordering::Acquire) == refused
+                    && shared.wake.waiters.load(Ordering::Acquire) == 1
+            }));
+            let asked = *shared.wake.asked.lock().unwrap();
+            assert!(
+                base <= asked && asked <= base + base / 4,
+                "wait {refused} was {asked:?}"
+            );
+            match cleanup {
+                None => {
+                    lane_is_free(db);
+                    db.create_index(LabelId(2), PropKeyId(1)).unwrap();
+                    lane_is_free(db);
+                    cleanup = Some(db.drop_index(LabelId(2), PropKeyId(1)).unwrap());
+                }
+                Some(job) => {
+                    let read = db.snapshot_read().unwrap();
+                    let record = read.index_job(job.get()).unwrap().unwrap();
+                    assert_eq!(record.status, crate::JobStatus::Removed);
+                }
+            }
+            shared.wake.notify();
+        }
+
+        request_stop(&shared);
+        worker.joined();
     }
 
     #[test]

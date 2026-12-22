@@ -11,6 +11,11 @@ use grax_storage::{
     Database, IndexJobId, IndexReadProduct, JobStatus, SegmentOutcome, StorageError,
 };
 
+mod observe;
+mod start;
+
+use observe::Probe;
+
 const SEGMENT_SIZE: u64 = 512;
 const LOAD_BATCH: u64 = 10_000;
 const LABEL: LabelId = LabelId(1);
@@ -115,14 +120,15 @@ pub fn backfill(
     out: &mut dyn Write,
     prepare: impl FnOnce(Database) -> Result<Database, RunError>,
 ) -> Result<(Database, Summary), RunError> {
+    start::setup(out, Operation::Backfill.name(), fixture)?;
     let db = Database::create(path)?;
     load(&db, fixture)?;
-    let db = prepare(db)?;
+    let db = start::settle(prepare(db)?, path, out)?;
 
-    let started = Instant::now();
-    let job = db.create_index(LABEL, PROP)?;
+    let (job, driven) = timed(&db, path, Operation::Backfill, out, || {
+        Ok(db.create_index(LABEL, PROP)?)
+    })?;
     let index = definition(&db)?.ok_or_else(|| check("the new index has no definition"))?;
-    let driven = drive_job(&db, job, Operation::Backfill, out, started)?;
 
     expect_state(
         observe(&db, job, index, driven.covered)?,
@@ -135,6 +141,7 @@ pub fn backfill(
             covered: fixture.nodes,
         },
     )?;
+    let db = start::reopen(db, path, "logs-after")?;
     let summary = driven.summary();
     write_summary(out, Operation::Backfill, fixture, summary)?;
     Ok((db, summary))
@@ -149,6 +156,7 @@ pub fn cleanup(
     out: &mut dyn Write,
     prepare: impl FnOnce(Database) -> Result<Database, RunError>,
 ) -> Result<(Database, Summary), RunError> {
+    start::setup(out, Operation::Cleanup.name(), fixture)?;
     let db = Database::create(path)?;
     build_on_empty(&db)?;
     load(&db, fixture)?;
@@ -163,9 +171,11 @@ pub fn cleanup(
         )));
     }
 
-    let started = Instant::now();
-    let job = db.drop_index(LABEL, PROP)?;
-    let driven = drive_job(&db, job, Operation::Cleanup, out, started)?;
+    let db = start::settle(db, path, out)?;
+
+    let (job, driven) = timed(&db, path, Operation::Cleanup, out, || {
+        Ok(db.drop_index(LABEL, PROP)?)
+    })?;
 
     expect_state(
         observe(&db, job, index, driven.covered)?,
@@ -179,9 +189,28 @@ pub fn cleanup(
         },
     )?;
     expect_nodes_as_loaded(&db, fixture)?;
+    let db = start::reopen(db, path, "logs-after")?;
     let summary = driven.summary();
     write_summary(out, Operation::Cleanup, fixture, summary)?;
     Ok((db, summary))
+}
+
+fn timed(
+    db: &Database,
+    store: &Path,
+    operation: Operation,
+    out: &mut dyn Write,
+    begin: impl FnOnce() -> Result<IndexJobId, RunError>,
+) -> Result<(IndexJobId, Driven), RunError> {
+    let mut probe = Probe::of(store);
+    probe.start(out)?;
+    let started = Instant::now();
+    let job = begin()?;
+    let mut end = serde_json::Value::Null;
+    let boundary = |line| probe.boundary(line, &mut end);
+    let driven = drive_job(db, job, operation, out, started, boundary)?;
+    write_line(out, end)?;
+    Ok((job, driven))
 }
 
 #[derive(Clone, Copy)]
@@ -212,7 +241,8 @@ fn build_on_empty(db: &Database) -> Result<(), RunError> {
     let started = Instant::now();
     let job = db.create_index(LABEL, PROP)?;
     let index = definition(db)?.ok_or_else(|| check("the new index has no definition"))?;
-    let driven = drive_job(db, job, Operation::Backfill, &mut io::sink(), started)?;
+    let mut out = io::sink();
+    let driven = drive_job(db, job, Operation::Backfill, &mut out, started, |line| line)?;
     expect_state(
         observe(db, job, index, driven.covered)?,
         State {
@@ -250,9 +280,10 @@ fn drive_job(
     operation: Operation,
     out: &mut dyn Write,
     operation_started: Instant,
+    boundary: impl FnMut(serde_json::Value) -> serde_json::Value,
 ) -> Result<Driven, RunError> {
     let elapsed = || micros(operation_started);
-    drive(out, elapsed, || {
+    drive(out, elapsed, boundary, || {
         let started = Instant::now();
         let outcome = db.run_index_job_segment(job, SEGMENT_SIZE)?;
         let elapsed_us = micros(started);
@@ -283,6 +314,7 @@ impl Driven {
 fn drive(
     out: &mut dyn Write,
     elapsed: impl Fn() -> u64,
+    mut boundary: impl FnMut(serde_json::Value) -> serde_json::Value,
     mut step: impl FnMut() -> Result<(SegmentOutcome, u64, u64), RunError>,
 ) -> Result<Driven, RunError> {
     let mut segments = 0;
@@ -303,14 +335,14 @@ fn drive(
         let done_us = (outcome == "completed").then(&elapsed);
         write_line(
             out,
-            serde_json::json!({
+            boundary(serde_json::json!({
                 "event": "step",
                 "step": number,
                 "size": size,
                 "covered": total,
                 "outcome": outcome,
                 "elapsed_us": elapsed_us,
-            }),
+            })),
         )?;
         segments = number;
         covered = total;
@@ -463,14 +495,25 @@ mod tests {
     }
 
     impl Lines {
-        fn records(&self) -> Vec<serde_json::Value> {
+        fn all(&self) -> Vec<serde_json::Value> {
             std::str::from_utf8(&self.bytes)
                 .unwrap()
                 .lines()
-                .map(|line| {
-                    let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
-                    let elapsed = record.as_object_mut().unwrap().remove("elapsed_us");
-                    assert!(elapsed.is_some_and(|value| value.is_u64()), "{line}");
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn records(&self) -> Vec<serde_json::Value> {
+            self.all()
+                .into_iter()
+                .filter(|record| record["event"] == "step" || record["event"] == "summary")
+                .map(|mut record| {
+                    let fields = record.as_object_mut().unwrap();
+                    for field in ["at_ms", "started_ms", "resident", "folder"] {
+                        fields.remove(field);
+                    }
+                    let elapsed = fields.remove("elapsed_us");
+                    assert!(elapsed.is_some_and(|value| value.is_u64()), "{record}");
                     record
                 })
                 .collect()
@@ -494,7 +537,18 @@ mod tests {
         let mut lines = Lines::default();
         let mut summary = None;
         let opened = OwnedTemporaryDatabase::create(&authority, |path| {
-            let (db, done) = driver(path, Fixture { nodes, values }, &mut lines, prepare)?;
+            let done = driver(path, Fixture { nodes, values }, &mut lines, prepare);
+            let [before, after] = ["logs-before", "logs-after"].map(|s| path.with_extension(s));
+            if done.is_ok() {
+                assert!(std::fs::metadata(before.join("LOG")).unwrap().len() > 0);
+                let mut names = std::fs::read_dir(&after)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name());
+                assert!(names.any(|name| name.to_string_lossy().starts_with("LOG.old.")));
+            }
+            let _ = std::fs::remove_dir_all(before);
+            let _ = std::fs::remove_dir_all(after);
+            let (db, done) = done?;
             summary = Some(done);
             Ok::<_, RunError>(db)
         });
@@ -551,7 +605,21 @@ mod tests {
             "segments": sizes.len(),
         }));
         assert_eq!(lines.records(), expected);
-        assert_eq!(lines.flushes, expected.len());
+        let all = lines.all();
+        assert_eq!(lines.flushes, all.len());
+        assert_eq!(all[0]["event"], "setup");
+        let stamped =
+            |line: &&serde_json::Value| line["at_ms"].is_u64() && !line["resident"].is_null();
+        let timed: Vec<_> = all.iter().filter(stamped).collect();
+        assert_eq!(timed.len(), sizes.len() + 2);
+        assert!(timed[1..]
+            .iter()
+            .all(|line| line["started_ms"] == timed[1]["started_ms"]
+                && line["started_ms"].as_u64() >= timed[0]["at_ms"].as_u64()));
+        for (line, event) in [(0, "operation_start"), (sizes.len() + 1, "operation_end")] {
+            assert_eq!(timed[line]["event"], event);
+            assert!(timed[line]["folder"].as_u64() > Some(0));
+        }
         assert_eq!(summary.segments, sizes.len() as u64);
     }
 
@@ -642,7 +710,7 @@ mod tests {
             Ok(db)
         });
         assert_eq!(error, "599 index entries before the drop, expected 600");
-        assert!(lines.bytes.is_empty());
+        assert!(lines.records().is_empty());
     }
 
     #[test]
@@ -692,9 +760,12 @@ mod tests {
         );
         let owned =
             OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
-        let db = owned.handle();
+        let (db, store) = (owned.handle(), authority.path().unwrap());
         let bad = BTreeMap::from([(PROP, Value::Map(BTreeMap::new()))]);
         db.create_node(vec![LABEL], bad).unwrap();
+        let mut out = Vec::new();
+        let begun = timed(db, &store, Operation::Cleanup, &mut out, || Err(check("")));
+        assert!(begun.is_err() && String::from_utf8(out).unwrap().contains("operation_start"));
         let error = build_on_empty(db).unwrap_err().to_string();
         assert!(error.contains("found State { status: Failed"), "{error}");
         owned.close().unwrap();
@@ -721,6 +792,10 @@ mod tests {
         let driven = drive(
             &mut SlowFlush(&clock),
             || clock.get(),
+            |line| {
+                clock.set(clock.get() + 100);
+                line
+            },
             || {
                 clock.set(clock.get() + 10);
                 total += 512;
@@ -728,8 +803,8 @@ mod tests {
             },
         )
         .unwrap();
-        // Two segments of 10 and the first record's 1000; not the second record's.
-        assert_eq!(driven.elapsed_us, 1_020);
+        // Two segments of 10 and the first boundary and record; nothing of the second's.
+        assert_eq!(driven.elapsed_us, 1_120);
     }
 
     fn driven(answers: &[(SegmentOutcome, u64)]) -> Result<(u64, u64), RunError> {
@@ -739,7 +814,7 @@ mod tests {
             let &(outcome, total) = answers.next().ok_or_else(|| check("ran on"))?;
             Ok((outcome, total, 0))
         };
-        drive(&mut io::sink(), || 0, step).map(|done| (done.segments, done.covered))
+        drive(&mut io::sink(), || 0, |line| line, step).map(|done| (done.segments, done.covered))
     }
 
     #[test]

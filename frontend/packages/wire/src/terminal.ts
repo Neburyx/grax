@@ -1,6 +1,15 @@
 import type { Members } from './cells.ts';
 import { ERROR_CODES, type ErrorCode, PUBLIC_MESSAGES } from './codes.ts';
-import { checkVersion, member, objectOf, only, stringIn, U64_MAX, unsigned } from './document.ts';
+import {
+  checkVersion,
+  known,
+  member,
+  objectOf,
+  only,
+  stringIn,
+  U64_MAX,
+  unsigned,
+} from './document.ts';
 import { WireError } from './error.ts';
 import { type Node, readDocument } from './reader.ts';
 import { type Metadata, metadataOf } from './response.ts';
@@ -25,16 +34,8 @@ export type TerminalBody =
 /** How an admitted statement ended. */
 export type Terminal = Metadata & { body: TerminalBody };
 
-/** A name from a closed list, written as a string. */
-function known<T extends string>(text: string, node: Node, names: readonly T[]): T {
-  const written = stringIn(text, node);
-  const name = names.find((each) => each === written);
-  if (name === undefined) throw new WireError('invalid-member');
-  return name;
-}
-
 /** A server's error: a known code with its public message, so no other text passes for it. */
-function failureOf(text: string, members: Members) {
+export function failureOf(text: string, members: Members) {
   const code = known(text, member(members, 'code'), ERROR_CODES);
   const message = stringIn(text, member(members, 'message'));
   if (message !== PUBLIC_MESSAGES.get(code)) throw new WireError('non-canonical-message');

@@ -35,3 +35,25 @@ export const failed = (change: Change = {}) =>
     message: '"An internal error occurred."',
     ...change,
   });
+
+// The members of each document, after its version.
+export const FLAT: Change = { code: '"BUSY"', message: '"The database is busy; try again later."' };
+export const HEALTH: Change = {
+  state: '"running"',
+  active_reads: '0',
+  active_writes: '0',
+  read_queue_depth: '0',
+  reserved_bytes: '0',
+  scheduler_id: '0',
+  config_fingerprint: '0',
+};
+export const JOB: Change = {
+  job_id: '0',
+  kind: '"create"',
+  index_id: '0',
+  generation: '0',
+  label: '"l"',
+  property: '"p"',
+  state: '"online"',
+};
+export const SCHEMA: Change = { labels: '[]', relationship_types: '[]', property_keys: '[]' };

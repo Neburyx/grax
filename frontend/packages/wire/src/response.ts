@@ -3,6 +3,7 @@ import {
   booleanIn,
   checkVersion,
   itemsOf,
+  known,
   member,
   objectOf,
   only,
@@ -15,9 +16,16 @@ import { WireError } from './error.ts';
 import { type Plan, planOf } from './plan.ts';
 import { type Node, readDocument } from './reader.ts';
 
-const STATES = ['building', 'online', 'failed', 'cancelled', 'dropping', 'removed'] as const;
+export const JOB_STATES = [
+  'building',
+  'online',
+  'failed',
+  'cancelled',
+  'dropping',
+  'removed',
+] as const;
 
-export type IndexJobState = (typeof STATES)[number];
+export type IndexJobState = (typeof JOB_STATES)[number];
 
 export type EffectiveDeadline = { timeoutMs: bigint; clamped: boolean };
 
@@ -33,13 +41,13 @@ export type WireResponse = Metadata & { body: ResponseBody };
 export type Metadata = { handle: string | null; effectiveDeadline: EffectiveDeadline | null };
 
 /** 16 bytes in unpadded base64url: the last character carries two bits. */
-function handleOf(text: string, node: Node): string {
+export function handleOf(text: string, node: Node): string {
   const handle = stringIn(text, node);
   if (!/^[A-Za-z0-9_-]{21}[AQgw]$/.test(handle)) throw new WireError('invalid-member');
   return handle;
 }
 
-function deadlineOf(text: string, node: Node): EffectiveDeadline {
+export function deadlineOf(text: string, node: Node): EffectiveDeadline {
   const members = only(objectOf(text, node), 'timeout_ms', 'clamped');
   return {
     timeoutMs: unsigned(text, member(members, 'timeout_ms'), U64_MAX),
@@ -82,9 +90,7 @@ function bodyOf(text: string, node: Node): ResponseBody {
       return { kind, ...tableOf(text, members) };
     case 'ddl': {
       only(members, 'kind', 'job_id', 'index_id', 'generation', 'state');
-      const written = stringIn(text, member(members, 'state'));
-      const state = STATES.find((known) => known === written);
-      if (!state) throw new WireError('invalid-member');
+      const state = known(text, member(members, 'state'), JOB_STATES);
       return {
         kind,
         jobId: u32('job_id'),

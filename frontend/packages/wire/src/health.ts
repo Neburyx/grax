@@ -1,0 +1,122 @@
+import {
+  checkVersion,
+  itemsOf,
+  known,
+  member,
+  objectOf,
+  only,
+  stringIn,
+  U64_MAX,
+  unsigned,
+  versioned,
+} from './document.ts';
+import { WireError } from './error.ts';
+import type { Node } from './reader.ts';
+
+export const SERVICE_STATES = ['running', 'draining', 'stopping', 'stopped', 'failed'] as const;
+
+const LIMITS = {
+  entries: 64,
+  idBytes: 128,
+  metadataEntries: 8,
+  keyBytes: 64,
+  valueBytes: 256,
+};
+
+export type Capability = { id: string; metadata: Map<string, string> };
+
+export type Health = {
+  state: (typeof SERVICE_STATES)[number];
+  activeReads: bigint;
+  activeWrites: bigint;
+  readQueueDepth: bigint;
+  reservedBytes: bigint;
+  schedulerId: bigint;
+  configFingerprint: bigint;
+  capabilities: Capability[];
+};
+
+const refuse = () => new WireError('invalid-metadata');
+
+function utf8Length(text: string): number {
+  let bytes = 0;
+  for (const char of text) {
+    const point = char.codePointAt(0) ?? 0;
+    bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+  }
+  return bytes;
+}
+
+/**
+ * The bounded strings under `reserved`, as capability metadata and cancel control hold them. The
+ * object around it is open: members beside `reserved` are not read.
+ */
+export function reservedBeside(text: string, node: Node): Map<string, string> {
+  const reserved = objectOf(text, member(objectOf(text, node), 'reserved'));
+  if (reserved.size > LIMITS.metadataEntries) throw refuse();
+  const entries = new Map<string, string>();
+  for (const [key, value] of reserved) {
+    if (value.kind !== 'string') throw refuse();
+    const string = stringIn(text, value);
+    if (utf8Length(key) > LIMITS.keyBytes || utf8Length(string) > LIMITS.valueBytes) throw refuse();
+    entries.set(key, string);
+  }
+  return entries;
+}
+
+function capabilityOf(text: string, node: Node): Capability {
+  const members = only(objectOf(text, node), 'id', 'metadata');
+  const id = stringIn(text, member(members, 'id'));
+  if (!/^[A-Za-z0-9._-]+$/.test(id) || id.length > LIMITS.idBytes) throw refuse();
+  return { id, metadata: reservedBeside(text, member(members, 'metadata')) };
+}
+
+/** The entries of an advertisement whose version has been judged; ids strictly ascend. */
+function entriesOf(text: string, node: Node): Capability[] {
+  const items = itemsOf(node);
+  // Counted before any entry is looked at.
+  if (items.length > LIMITS.entries) throw refuse();
+  const entries = items.map((each) => capabilityOf(text, each));
+  if (entries.some(({ id }, at) => at > 0 && id <= (entries[at - 1]?.id ?? ''))) throw refuse();
+  return entries;
+}
+
+export function decodeCapabilities(text: string): Capability[] {
+  return entriesOf(text, member(versioned(text, 'entries'), 'entries'));
+}
+
+/** The advertisement inside another document; it carries and is judged by its own version. */
+function nestedCapabilities(text: string, node: Node): Capability[] {
+  checkVersion(text, node);
+  const members = only(objectOf(text, node), 'format_version', 'entries');
+  return entriesOf(text, member(members, 'entries'));
+}
+
+export function decodeHealth(text: string): Health {
+  const members = versioned(
+    text,
+    'state',
+    'active_reads',
+    'active_writes',
+    'read_queue_depth',
+    'reserved_bytes',
+    'scheduler_id',
+    'config_fingerprint',
+    'capabilities',
+  );
+  const u64 = (name: string) => unsigned(text, member(members, name), U64_MAX);
+  // Before the health fields, so that a newer advertisement is reported as such whatever they hold.
+  const nested = members.get('capabilities');
+  // Absent is an empty advertisement; `null` is not.
+  const capabilities = nested ? nestedCapabilities(text, nested) : [];
+  return {
+    state: known(text, member(members, 'state'), SERVICE_STATES),
+    activeReads: u64('active_reads'),
+    activeWrites: u64('active_writes'),
+    readQueueDepth: u64('read_queue_depth'),
+    reservedBytes: u64('reserved_bytes'),
+    schedulerId: u64('scheduler_id'),
+    configFingerprint: u64('config_fingerprint'),
+    capabilities,
+  };
+}

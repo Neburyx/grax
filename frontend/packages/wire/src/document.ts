@@ -1,6 +1,6 @@
 import { type Members, membersOf } from './cells.ts';
 import { WireError } from './error.ts';
-import { type Node, stringOf } from './reader.ts';
+import { type Node, readDocument, stringOf } from './reader.ts';
 
 /** The one wire version that is read. */
 const VERSION = 2n;
@@ -70,4 +70,19 @@ export function soleMember(text: string, node: Node, name: string): Node {
 export function checkVersion(text: string, node: Node): void {
   const version = soleMember(text, node, 'format_version');
   if (unsigned(text, version, U32_MAX) !== VERSION) throw new WireError('version-mismatch');
+}
+
+/** The members of a versioned document: its version first, then no member that is not listed. */
+export function versioned(text: string, ...names: string[]): Members {
+  const root = readDocument(text);
+  checkVersion(text, root);
+  return only(objectOf(text, root), 'format_version', ...names);
+}
+
+/** A name from a closed list, written as a string. */
+export function known<T extends string>(text: string, node: Node, names: readonly T[]): T {
+  const written = stringIn(text, node);
+  const name = names.find((each) => each === written);
+  if (name === undefined) throw invalid();
+  return name;
 }

@@ -18,6 +18,7 @@ export type WireErrorKind =
   | 'duplicate-header'
   | 'missing-terminal'
   | 'trailing-record'
+  | 'invalid-metadata'
   | 'nesting-too-deep'
   | 'too-large';
 

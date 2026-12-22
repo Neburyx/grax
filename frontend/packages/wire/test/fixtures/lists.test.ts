@@ -2,7 +2,16 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { decodeTerminal, ERROR_CODES, TERMINAL_REASONS } from '../../src/index.ts';
+import { INDEX_STATES, JOB_KINDS } from '../../src/admin.ts';
+import { SERVICE_STATES } from '../../src/health.ts';
+import {
+  decodeCapabilities,
+  decodeTerminal,
+  ERROR_CODES,
+  TERMINAL_REASONS,
+  WireError,
+} from '../../src/index.ts';
+import { JOB_STATES } from '../../src/response.ts';
 
 // The closed lists are held to the server's sources, not only to the cases it happens to write.
 const CRATES = new URL('../../../../../crates/', import.meta.url);
@@ -55,4 +64,64 @@ describe('closed lists', () => {
     const reasons = variants('grax-wire/src/dto.rs', 'WireTerminalReason', 'snake_case');
     expect([...TERMINAL_REASONS]).toEqual(reasons.map(snake));
   });
+
+  it.each([
+    ['service state', 'WireServiceState', 'lowercase', SERVICE_STATES],
+    ['job kind', 'WireJobKind', 'lowercase', JOB_KINDS],
+    ['index state', 'WireIndexState', 'lowercase', INDEX_STATES],
+    ['job state', 'WireIndexJobState', 'snake_case', JOB_STATES],
+  ])('has every %s of the server, and no other', (_, name, renaming, held) => {
+    const rename = renaming === 'lowercase' ? (each: string) => each.toLowerCase() : snake;
+    expect([...held]).toEqual(variants('grax-wire/src/dto.rs', name, renaming).map(rename));
+  });
+});
+
+describe('capability bounds', () => {
+  const text = source('grax-core/src/capability.rs');
+  const bound = (name: string) => {
+    const [, value] = new RegExp(`const MAX_CAPABILITY_${name}: usize = (\\d+);`).exec(text) ?? [];
+    expect(value).toBeDefined();
+    return Number(value);
+  };
+  type Entry = { id: string; metadata: { reserved: Record<string, string> } };
+  const entry = (id: string, reserved: Record<string, string> = {}): Entry => ({
+    id,
+    metadata: { reserved },
+  });
+  const decode = (...entries: Entry[]) =>
+    decodeCapabilities(JSON.stringify({ format_version: 2, entries }));
+  const holds = (limit: number, built: (size: number) => Entry[]) => {
+    expect(() => decode(...built(limit))).not.toThrow();
+    expect(() => decode(...built(limit + 1))).toThrow(new WireError('invalid-metadata'));
+  };
+
+  it('holds the number of entries', () => {
+    holds(bound('ENTRIES'), (size) =>
+      Array.from({ length: size }, (_, at) => entry(`c${1000 + at}`)),
+    );
+  });
+
+  it('holds the bytes of an id', () => {
+    holds(bound('ID_BYTES'), (size) => [entry('i'.repeat(size))]);
+  });
+
+  it('holds the number of metadata entries', () => {
+    holds(bound('METADATA_ENTRIES'), (size) => [
+      entry('c', Object.fromEntries(Array.from({ length: size }, (_, at) => [`k${at}`, '']))),
+    ]);
+  });
+
+  // Characters of one to four bytes, so that a count of characters or of UTF-16 units differs.
+  const sized = (bytes: number, char: string) => {
+    const width = new TextEncoder().encode(char).length;
+    return char.repeat(Math.floor(bytes / width)) + 'x'.repeat(bytes % width);
+  };
+
+  it.each(['x', '\u00e9', '\u20ac', '\u{1f600}'])(
+    'holds the bytes of a key and a value: %s',
+    (char) => {
+      holds(bound('METADATA_KEY_BYTES'), (size) => [entry('c', { [sized(size, char)]: '' })]);
+      holds(bound('METADATA_VALUE_BYTES'), (size) => [entry('c', { k: sized(size, char) })]);
+    },
+  );
 });

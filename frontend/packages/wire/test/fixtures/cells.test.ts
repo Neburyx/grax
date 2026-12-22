@@ -12,6 +12,7 @@ import {
   type WireResponse,
 } from '../../src/index.ts';
 import { corpusFiles, type Entry, manifest, partitionProblems, textOf } from './corpus.ts';
+import { DOCUMENT_DECODERS } from './documents.ts';
 import { readStream, STREAM_DECODERS } from './streams.ts';
 
 const int = (value: number | bigint) => ({ type: 'int', value }) as const;
@@ -115,23 +116,7 @@ const RESPONSES: Record<string, WireResponse> = {
 
 /** Cases that wait for their decoder, by family. */
 const PENDING = Object.entries({
-  admin: 'index_ddl_request index_job index_list schema',
-  control: `bound_capability_entries_exact bound_capability_entries_one_over cancel_request
-    cancel_response capability_advertisement deadline_clamped deadline_effective
-    deadline_requested query_handle unsupported_version_cancel_request
-    unsupported_version_capability_advertisement unsupported_version_error_response
-    unsupported_version_health_response unsupported_version_index_ddl_request
-    unsupported_version_index_job unsupported_version_index_list unsupported_version_request
-    unsupported_version_schema_response`,
-  error: `already_serving arithmetic_overflow busy cancelled capacity_error codec_error corruption
-    database_busy ddl_requires_auto_commit deadline_exceeded edge_not_found index_already_exists
-    index_encoding_error index_job_not_found index_not_found internal_error invalid_argument
-    invalid_configuration invalid_query io_error migration_required missing_endpoint
-    node_has_edges node_not_found request_too_large resource_limit response_buffer_overflow
-    scheduler_already_running scheduler_panicked scheduler_stopped syntax_error type_error
-    undefined_variable unknown_function unknown_parameter unsupported_file unsupported_statement
-    unsupported_version write_too_large`,
-  health: 'capability_default capability_populated',
+  control: 'unsupported_version_request',
   request: 'framing_ndjson mode_auto mode_read mode_write params requested_deadline',
 }).flatMap(([family, names]) => names.split(/\s+/).map((name) => `${family}.${name}`));
 
@@ -144,6 +129,7 @@ const DECODERS = [
     refused: { 'control.unsupported_version_response': 'version-mismatch' as const },
   },
   ...STREAM_DECODERS,
+  ...DOCUMENT_DECODERS,
 ];
 const ACCEPTED = DECODERS.flatMap(({ decode, expected }) =>
   Object.entries(expected).map(([id, value]) => [id, value, decode] as const),
@@ -189,7 +175,7 @@ describe('fixture cells', () => {
 
   it('lists every file, and every JSON case as handled or pending', () => {
     expect(partitionProblems(entries, corpusFiles(), HANDLED, PENDING)).toEqual([]);
-    expect([HANDLED.length, PENDING.length]).toEqual([65, 69]);
+    expect([HANDLED.length, PENDING.length]).toEqual([127, 7]);
   });
 
   it.each(ACCEPTED)('decodes %s', (id, expected, decode) => {

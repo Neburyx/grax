@@ -1,6 +1,32 @@
+export {
+  decodeIndexDdlRequest,
+  decodeIndexJob,
+  decodeIndexList,
+  decodeSchema,
+  type IndexDdlRequest,
+  type IndexDescriptor,
+  type IndexJob,
+  type Schema,
+} from './admin.ts';
 export { type Cell, decodeCell } from './cells.ts';
 export { ERROR_CODES, type ErrorCode } from './codes.ts';
+export {
+  type CancelRequest,
+  decodeCancelRequest,
+  decodeCancelResponse,
+  decodeDeadline,
+  decodeErrorResponse,
+  decodeQueryHandle,
+  decodeRequestedDeadline,
+  type ErrorResponse,
+} from './control.ts';
 export { WireError, type WireErrorKind } from './error.ts';
+export {
+  type Capability,
+  decodeCapabilities,
+  decodeHealth,
+  type Health,
+} from './health.ts';
 export type { Plan, PlanNode, PlanProfile } from './plan.ts';
 export {
   decodeResponse,

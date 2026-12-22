@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  decodeCancelRequest,
+  decodeCapabilities,
+  decodeErrorResponse,
+  decodeHealth,
+  decodeIndexDdlRequest,
+  decodeIndexJob,
+  decodeIndexList,
   decodeRecord,
   decodeResponse,
+  decodeSchema,
   decodeTerminal,
   WireError,
   type WireErrorKind,
@@ -9,11 +17,15 @@ import {
 import {
   type Change,
   clean,
+  FLAT,
   failed,
+  HEALTH,
   header,
+  JOB,
   OVER_U64,
   object,
   row,
+  SCHEMA,
   stopped,
   terminal,
   U64,
@@ -79,6 +91,14 @@ describe('version before structure', () => {
     ['a terminal record', decodeRecord, { kind: '"terminal"', body }, 'body'],
     ['a terminal envelope', decodeTerminal, { body }, 'body'],
     ['a response', decodeResponse, { body: '{"kind":"committed"}' }, 'body'],
+    ['a flat error', decodeErrorResponse, FLAT, 'code'],
+    ['health', decodeHealth, HEALTH, 'state'],
+    ['an advertisement', decodeCapabilities, { entries: '[]' }, 'entries'],
+    ['a cancel request', decodeCancelRequest, { handle: `"${'A'.repeat(22)}"` }, 'handle'],
+    ['an index job', decodeIndexJob, JOB, 'label'],
+    ['an index list', decodeIndexList, { indexes: '[]' }, 'indexes'],
+    ['a schema', decodeSchema, SCHEMA, 'labels'],
+    ['an index request', decodeIndexDdlRequest, { label: '"l"', property: '"p"' }, 'label'],
   ] as const)('holds in %s', (_, decode, members: Change, needed) => {
     const faults = (version: string): [string, WireErrorKind][] => {
       const written = (change: Change) =>

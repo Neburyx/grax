@@ -55,6 +55,8 @@ use grax_core::{
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "fault-injection"))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -555,6 +557,8 @@ enum MaintenanceTerminalForTest {
 struct SegGateState {
     armed: bool,
     arrivals: u64,
+    /// Arrivals up to this one have been let through while the barrier stays armed.
+    passed: u64,
 }
 
 struct SegmentGate {
@@ -575,6 +579,12 @@ impl SegmentGate {
     fn arrivals(&self) -> u64 {
         self.state.lock().unwrap().arrivals
     }
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn pass_arrived(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.passed = st.arrivals;
+        self.cv.notify_all();
+    }
     fn release(&self) {
         let mut st = self.state.lock().unwrap();
         st.armed = false;
@@ -585,8 +595,9 @@ impl SegmentGate {
         let mut st = self.state.lock().unwrap();
         if st.armed {
             st.arrivals += 1;
+            let mine = st.arrivals;
             self.cv.notify_all();
-            while st.armed {
+            while st.armed && st.passed < mine {
                 st = self.cv.wait(st).unwrap();
             }
         }
@@ -694,6 +705,12 @@ struct DatabaseInner {
     /// governor cannot hold (one-shot).
     #[cfg(any(test, feature = "fault-injection"))]
     refuse_next_maintenance: AtomicBool,
+    /// Test seam: a nonzero capacity replaces the production discovery batch size.
+    #[cfg(any(test, feature = "fault-injection"))]
+    due_batch_capacity: AtomicUsize,
+    /// Test seam: how many discovery attempts have been made, collected or refused.
+    #[cfg(any(test, feature = "fault-injection"))]
+    due_batches: AtomicU64,
 }
 
 impl DatabaseInner {
@@ -1491,6 +1508,10 @@ impl Database {
                 fail_store_begin_write: AtomicBool::new(false),
                 #[cfg(any(test, feature = "fault-injection"))]
                 refuse_next_maintenance: AtomicBool::new(false),
+                #[cfg(any(test, feature = "fault-injection"))]
+                due_batch_capacity: AtomicUsize::new(0),
+                #[cfg(any(test, feature = "fault-injection"))]
+                due_batches: AtomicU64::new(0),
             }),
         }
     }
@@ -1503,6 +1524,30 @@ impl Database {
     /// How many segments have blocked on the armed test barrier (observability for the unit tests).
     pub fn segment_gate_arrivals_for_test(&self) -> u64 {
         self.core.seg_gate.arrivals()
+    }
+
+    /// How many discovery attempts the scheduler has made so far, whether the batch was collected or
+    /// refused.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn due_batches_for_test(&self) -> u64 {
+        self.core.due_batches.load(Ordering::Acquire)
+    }
+
+    /// Replaces the scheduler's discovery batch size (zero restores the production size).
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn set_due_batch_capacity_for_test(&self, capacity: usize) {
+        self.core
+            .due_batch_capacity
+            .store(capacity, Ordering::Release);
+    }
+
+    /// Lets the segments now blocked at the in-segment barrier run, keeping it armed for the next.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn pass_segment_gate_for_test(&self) {
+        self.core.seg_gate.pass_arrived();
     }
 
     /// Makes the next maintenance admission (a segment, reclamation or pruning) fail as a queued
@@ -2186,10 +2231,45 @@ impl Database {
         Ok(out)
     }
 
-    /// [`Database::due_index_jobs`] without the staging reservation: the scheduler's own discovery
-    /// until its collection is governed.
-    pub(crate) fn due_index_jobs_ungoverned(&self) -> Result<Vec<IndexJobId>, StorageError> {
-        due_index_jobs_in(self.snapshot_read()?.lease())
+    /// The most due jobs one discovery batch holds.
+    pub(crate) fn due_batch_capacity(&self) -> usize {
+        #[cfg(any(test, feature = "fault-injection"))]
+        {
+            let set = self.core.due_batch_capacity.load(Ordering::Acquire);
+            if set != 0 {
+                return set;
+            }
+        }
+        DUE_BATCH_JOBS
+    }
+
+    /// The scheduler's discovery: the next batch of due jobs in catalog key order, strictly after the
+    /// key `after`, read from one snapshot. The batch is counted, its exact bytes reserved under
+    /// `MemoryOwner::JobStaging`, and only then allocated; the reservation lives as long as the
+    /// batch. A refusal is the governor's typed error and allocates nothing.
+    pub(crate) fn due_job_batch(
+        &self,
+        after: Option<&[u8; 8]>,
+        capacity: usize,
+    ) -> Result<DueBatch, StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.core.due_batches.fetch_add(1, Ordering::AcqRel);
+        let snapshot = self.snapshot_read()?;
+        let lease = snapshot.lease();
+        let mut count = 0usize;
+        let next = walk_due_jobs(lease, after, capacity, &mut |_| count += 1)?;
+        let staged = self
+            .core
+            .governor
+            .try_reserve(MemoryOwner::JobStaging, count * size_of::<IndexJobId>())?;
+        segment_budget::observe_staging("due batch", &self.core.governor);
+        let mut jobs = Vec::with_capacity(count);
+        walk_due_jobs(lease, after, count, &mut |job| jobs.push(job))?;
+        Ok(DueBatch {
+            jobs,
+            next,
+            _staged: staged,
+        })
     }
 
     /// Autonomously retire every bare `Failed` generation (one with no cleanup already driving it)
@@ -5717,11 +5797,63 @@ fn for_each_due_job(
     Ok(())
 }
 
-/// The jobs of every due generation, ungoverned (the scheduler's own discovery).
+/// The jobs of every due generation read through `lease`, all at once (the unit tests' reference).
+#[cfg(test)]
 fn due_index_jobs_in(lease: &SnapshotLease) -> Result<Vec<IndexJobId>, StorageError> {
     let mut out = Vec::new();
     for_each_due_job(lease, |job| out.push(job))?;
     Ok(out)
+}
+
+/// The most due jobs one discovery batch holds in production.
+const DUE_BATCH_JOBS: usize = 64;
+
+/// One discovery batch. The list is declared before its reservation, so it is freed first.
+pub(crate) struct DueBatch {
+    pub(crate) jobs: Vec<IndexJobId>,
+    /// The last catalog key examined when more rows follow; `None` once the catalog is exhausted.
+    pub(crate) next: Option<[u8; 8]>,
+    _staged: Reservation,
+}
+
+/// Calls `visit` with up to `take` due jobs from the catalog rows strictly after `after`, and
+/// returns the last key examined if a further row follows them.
+fn walk_due_jobs(
+    lease: &SnapshotLease,
+    after: Option<&[u8; 8]>,
+    take: usize,
+    visit: &mut dyn FnMut(IndexJobId),
+) -> Result<Option<[u8; 8]>, StorageError> {
+    let start = match after {
+        Some(key) => TraversalBound::Excluded(LogicalValue::Bytes(key)),
+        None => TraversalBound::Unbounded,
+    };
+    let mut cursor = lease.traverse(
+        CfId::IndexCatalog,
+        TraversalBounds {
+            start,
+            end: TraversalBound::Unbounded,
+        },
+    )?;
+    let (mut taken, mut last) = (0usize, None);
+    while let Some(entry) = cursor.next_entry()? {
+        if taken == take {
+            return Ok(last);
+        }
+        last = Some(
+            <[u8; 8]>::try_from(entry.key())
+                .map_err(|_| StorageError::Corrupt("index_catalog key not 8 bytes".to_owned()))?,
+        );
+        let row: CatalogRow = decode(entry.value())?;
+        if let (true, Some(job)) = (
+            matches!(row.state, IndexState::Building | IndexState::Dropping),
+            row.job_id,
+        ) {
+            visit(job);
+            taken += 1;
+        }
+    }
+    Ok(None)
 }
 
 /// Whether any `index_catalog` row currently has `state`. A full-table scan (bounded by DDL

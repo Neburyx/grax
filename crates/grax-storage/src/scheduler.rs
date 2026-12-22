@@ -523,9 +523,9 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// One full pass over currently-due work: reclaim bare `Failed` generations, then drive every
 /// `Building`/`Dropping` job to completion (or to `NoOp`). `run_index_job_segment` reacquires
 /// `WriteGate` fresh for every single segment, so a foreground writer gets a fair FIFO turn between
-/// every step. Checks `stop` before every segment (not just once per tick), so shutdown only ever
-/// waits out one already-in-flight segment. A resource refusal of any step is noted and the tick
-/// carries on with the rest; any other error ends it.
+/// every step. Checks `stop` before every segment and every discovery step (not just once per tick),
+/// so shutdown only ever waits out one already-in-flight segment. A resource refusal of any step is
+/// noted and the tick carries on with the rest; any other error ends it.
 fn run_tick(
     db: &Database,
     shared: &SchedulerShared,
@@ -539,7 +539,10 @@ fn run_tick(
         progressed: false,
         refused: false,
     };
-    let mut due = match db.reclaim_failed_generations_controlled(cancel) {
+    // Reclaimed ids are consumed on their own, ahead of the catalog walk, and released before the
+    // first batch is collected. Their list is not governed, so a refusal beside it is never met by
+    // resizing anything.
+    let reclaimed = match db.reclaim_failed_generations_controlled(cancel) {
         Ok(ids) => ids,
         Err(e) if is_resource_refusal(&e) => {
             report.refused = true;
@@ -547,24 +550,44 @@ fn run_tick(
         }
         Err(e) => return Err(e),
     };
-    due.extend(db.due_index_jobs_ungoverned()?);
-    for job_id in due {
-        loop {
-            if shared.stop.load(Ordering::Acquire) {
-                return Ok(report);
-            }
-            report.progressed = true;
-            shared.segments_started.fetch_add(1, Ordering::AcqRel);
-            match db.run_index_job_segment_controlled(job_id, batch_size, cancel) {
-                Ok(SegmentOutcome::Progressed) => continue,
-                Ok(SegmentOutcome::Completed | SegmentOutcome::NoOp) => break,
-                // This job stays as it was for a later tick; the next one gets its turn.
-                Err(e) if is_resource_refusal(&e) => {
-                    report.refused = true;
+    let drove = drive_jobs(db, shared, batch_size, &reclaimed, false, &mut report)?;
+    drop(reclaimed);
+    if drove == Drove::Stopped {
+        return Ok(report);
+    }
+    // A batch is held while its jobs run, so it can itself be what starves a step beside it. A refused
+    // attempt is always recorded; the batch is then retried smaller. Capacity only ever falls, so the
+    // retries are bounded by its logarithm.
+    let mut capacity = db.due_batch_capacity();
+    let mut after: Option<[u8; 8]> = None;
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            return Ok(report);
+        }
+        let batch = match db.due_job_batch(after.as_ref(), capacity) {
+            Ok(batch) => batch,
+            Err(e) if is_resource_refusal(&e) => {
+                report.refused = true;
+                if capacity == 1 {
                     break;
                 }
-                Err(e) => return Err(e),
+                capacity /= 2;
+                continue;
             }
+            Err(e) => return Err(e),
+        };
+        let drove = drive_jobs(db, shared, batch_size, &batch.jobs, true, &mut report)?;
+        let (held, next) = (batch.jobs.len(), batch.next);
+        // The list is freed, then its reservation is released, before the next batch is built.
+        drop(batch);
+        match drove {
+            Drove::Stopped => return Ok(report),
+            // Retry from the same place with fewer jobs held beside the one that did not fit.
+            Drove::Squeezed => capacity = (held / 2).max(1),
+            Drove::Done => match next {
+                Some(_) => after = next,
+                None => break,
+            },
         }
     }
     // Terminal `index_jobs` history pruning rides along on the same tick (its own cheap read-only
@@ -577,6 +600,56 @@ fn run_tick(
         }
     }
     Ok(report)
+}
+
+/// How `drive_jobs` ended.
+#[derive(PartialEq)]
+enum Drove {
+    /// Every job was run or left refused.
+    Done,
+    /// `stop` was seen.
+    Stopped,
+    /// A job met a resource refusal while a batch of several was held; the caller retries with a
+    /// smaller batch.
+    Squeezed,
+}
+
+/// Runs each of `jobs` to completion, or to its first resource refusal, which leaves that job for a
+/// later tick and moves on to the next. With `held_batch`, a resource refusal while several jobs are
+/// held (their staging, a write limit that smaller staging would have met, or writer admission) ends
+/// the run as `Squeezed` instead, since the held list may be what caused it.
+fn drive_jobs(
+    db: &Database,
+    shared: &SchedulerShared,
+    batch_size: u64,
+    jobs: &[IndexJobId],
+    held_batch: bool,
+    report: &mut TickReport,
+) -> Result<Drove, StorageError> {
+    for &job_id in jobs {
+        loop {
+            if shared.stop.load(Ordering::Acquire) {
+                return Ok(Drove::Stopped);
+            }
+            report.progressed = true;
+            shared.segments_started.fetch_add(1, Ordering::AcqRel);
+            match db.run_index_job_segment_controlled(job_id, batch_size, &shared.shutdown) {
+                Ok(SegmentOutcome::Progressed) => continue,
+                Ok(SegmentOutcome::Completed | SegmentOutcome::NoOp) => break,
+                Err(e) if held_batch && jobs.len() > 1 && is_resource_refusal(&e) => {
+                    report.refused = true;
+                    return Ok(Drove::Squeezed);
+                }
+                // This job stays as it was for a later tick; the next one gets its turn.
+                Err(e) if is_resource_refusal(&e) => {
+                    report.refused = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(Drove::Done)
 }
 
 fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
@@ -761,8 +834,8 @@ mod phase5_tests {
         owned.close().unwrap();
     }
 
-    /// An error that is not a resource refusal ends the tick and is returned; a refusal is not
-    /// mistaken for one.
+    /// An error that is not a resource refusal ends the tick, is returned, and leaves nothing
+    /// reserved; a refusal is not mistaken for one.
     #[test]
     fn a_store_error_ends_the_tick() {
         let authority = TemporaryCleanupAuthority::new(
@@ -777,6 +850,7 @@ mod phase5_tests {
         let shared = SchedulerShared::new();
         let report = run_tick(db, &shared, 4);
         assert!(matches!(report, Err(StorageError::Io(_))));
+        assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
         assert!(!is_resource_refusal(&StorageError::Cancelled));
     }
 
@@ -848,6 +922,70 @@ mod phase5_tests {
         assert!(!present(jobs[0]) && present(jobs[1]));
         s.begin_shutdown();
         s.join().unwrap();
+    }
+
+    /// A discovery batch reserves exactly its ids: one id's bytes suffice, one byte fewer is the
+    /// governor's typed refusal naming the request, and nothing changes either way.
+    #[test]
+    fn a_batch_reservation_is_exact_and_a_refusal_changes_nothing() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("batch-boundary").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        seed_building_index(db, LabelId(1), PropKeyId(1), 1);
+        let gov = db.governor();
+        let (rows, seq, start) = (
+            db.store_rows_for_test().unwrap(),
+            db.commit_seq().unwrap(),
+            gov.in_use(),
+        );
+        let size = size_of::<IndexJobId>();
+        for (free, fits) in [(size, true), (size - 1, false)] {
+            let squeeze = gov
+                .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - free)
+                .unwrap();
+            match db.due_job_batch(None, 1) {
+                Ok(batch) => assert!(fits && batch.jobs.len() == 1 && batch.next.is_none()),
+                Err(StorageError::Resource(limit)) => {
+                    assert!(!fits);
+                    assert_eq!(
+                        (limit.owner, limit.requested),
+                        (MemoryOwner::JobStaging, size)
+                    );
+                }
+                Err(other) => panic!("{other:?}"),
+            }
+            drop(squeeze);
+            assert_eq!(gov.in_use(), start);
+            assert_eq!(
+                (db.store_rows_for_test().unwrap(), db.commit_seq().unwrap()),
+                (rows.clone(), seq)
+            );
+        }
+    }
+
+    /// A catalog key that is not eight bytes is a typed corruption, not a position to continue from.
+    #[test]
+    fn a_malformed_catalog_key_is_refused_while_discovering() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("batch-bad-key").unwrap(),
+        );
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            drop(Database::create(path)?);
+            let row = (crate::CfId::IndexCatalog, vec![1, 2, 3], Vec::new());
+            crate::kv::plant_rows_for_test(path, &[row]);
+            Database::open(path).map(Arc::new)
+        })
+        .unwrap();
+        let result = owned.handle().due_job_batch(None, 4);
+        assert!(matches!(result, Err(StorageError::Corrupt(_))));
+        assert_eq!(
+            owned.handle().governor().in_use_by(MemoryOwner::JobStaging),
+            0
+        );
     }
 
     /// Generic idle ticks (including an explicit wake with no durable work) cannot advance the

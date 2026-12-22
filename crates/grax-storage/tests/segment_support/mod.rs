@@ -152,8 +152,9 @@ pub fn fixture_with_job_error(
     }
 }
 
-/// Two jobs of one kind: `big` over long string keys (label 1, first in catalog order) and `small`
-/// over small ints (label 2), seeded under default limits and reopened under `limits`.
+/// Two jobs of one kind: `big` over `nodes` long string keys (label 1, first in catalog order) and
+/// `small` over `nodes` small ints (label 2), seeded under default limits and reopened under
+/// `limits`; `long` false makes both small.
 #[allow(dead_code)] // not every test binary using this module needs it
 pub struct Pair {
     pub owned: OwnedTemporaryDatabase<Arc<Database>>,
@@ -162,13 +163,17 @@ pub struct Pair {
 }
 
 #[allow(dead_code)] // not every test binary using this module needs it
-pub fn pair(tag: &str, limits: WriteLimits, kind: Kind) -> Pair {
+pub fn pair_of(tag: &str, limits: WriteLimits, kind: Kind, nodes: i64, long: bool) -> Pair {
     let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
     let mut jobs = None;
     let owned = OwnedTemporaryDatabase::create(&authority, |path| {
         let db = Database::create(path)?;
-        for i in 0..3i64 {
-            let big = Value::Str(format!("{i}{}", "k".repeat(2000)));
+        for i in 0..nodes {
+            let big = if long {
+                Value::Str(format!("{i}{}", "k".repeat(2000)))
+            } else {
+                Value::Int(i)
+            };
             db.create_node(vec![LabelId(1)], BTreeMap::from([(PROP, big)]))?;
             db.create_node(vec![LabelId(2)], BTreeMap::from([(PROP, Value::Int(i))]))?;
         }
@@ -189,6 +194,18 @@ pub fn pair(tag: &str, limits: WriteLimits, kind: Kind) -> Pair {
     .unwrap();
     let (big, small) = jobs.unwrap();
     Pair { owned, big, small }
+}
+
+/// Three long keys and three small ints.
+#[allow(dead_code)] // not every test binary using this module needs it
+pub fn pair(tag: &str, limits: WriteLimits, kind: Kind) -> Pair {
+    pair_of(tag, limits, kind, 3, true)
+}
+
+/// Two backfills over `nodes` small ints each, under default limits.
+#[allow(dead_code)] // not every test binary using this module needs it
+pub fn small_pair(tag: &str, nodes: i64) -> Pair {
+    pair_of(tag, WriteLimits::default(), Kind::Backfill, nodes, false)
 }
 
 /// Reopens the store under `limits` once every other handle to it is gone.

@@ -18,6 +18,8 @@ use std::time::Duration;
 const STOP: Duration = Duration::from_secs(10);
 /// The scheduler's own reservation, taken at spawn.
 const SPAWN_BYTES: usize = 4096;
+/// One due job in a discovery batch.
+const JOB_BYTES: usize = 4;
 
 fn spawn(db: &Arc<Database>, config: SchedulerConfig) -> IndexScheduler {
     IndexScheduler::spawn_with_config(db.clone(), config).unwrap()
@@ -212,10 +214,10 @@ fn a_refusal_to_queue_for_reclamation_is_tolerated() {
     let record = record.unwrap();
     let (index, gen) = (record.index_id.get(), record.generation.get());
     let held = db.begin_write().unwrap();
-    // Nothing is free beside the scheduler, so a maintenance acquisition that must queue behind the
-    // foreground writer cannot take its waiter charge. The probe runs in a worker the test can walk
+    // Only the discovery batch fits beside the scheduler, so a maintenance acquisition that must
+    // queue behind the foreground writer cannot take its waiter charge. The probe runs in a worker the test can walk
     // away from: were it admitted it would wait on the lane the test holds.
-    let (squeezed, stand_in) = squeeze(db, 0);
+    let (squeezed, stand_in) = squeeze(db, JOB_BYTES);
     let (sender, receiver) = std::sync::mpsc::channel();
     let probe = {
         let db = db.clone();

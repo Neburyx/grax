@@ -16,6 +16,7 @@ pub use load::{
 };
 
 pub mod diff;
+pub mod index_run;
 
 use std::time::Duration;
 

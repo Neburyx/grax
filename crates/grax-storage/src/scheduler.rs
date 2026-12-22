@@ -1061,6 +1061,80 @@ mod phase5_tests {
         );
     }
 
+    #[test]
+    fn a_pruning_the_write_limit_refuses_is_a_refused_tick() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-prune-limit").unwrap(),
+        );
+        // No mutation at all, so not even one record can go.
+        let limits = crate::WriteLimits {
+            max_index_job_history: 0,
+            max_write_mutations: 0,
+            ..Default::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let db = Database::create(path)?;
+            let record = crate::JobRecord {
+                kind: crate::JobKind::Create,
+                index_id: crate::IndexId(1),
+                generation: crate::Generation(1),
+                label: LabelId(1),
+                prop: PropKeyId(1),
+                status: crate::JobStatus::Removed,
+                error: None,
+                progress: None,
+            };
+            let w = db.begin_write()?;
+            w.set_index_job(IndexJobId(1), &record)?;
+            w.commit()?;
+            drop(db);
+            Database::open_with_limits(path, limits).map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let state = || (db.store_rows_for_test().unwrap(), db.commit_seq().unwrap());
+        let before = state();
+
+        let report = run_tick(db, &SchedulerShared::new(), 4, &mut None).unwrap();
+
+        assert!(report.refused && !report.progressed);
+        assert!(state() == before, "something was committed");
+        assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
+    }
+
+    /// The classifier reads the outer variant only. A partial completion is never a refusal to it:
+    /// the maintenance calls the scheduler makes return the raw cause.
+    #[test]
+    fn only_an_unwrapped_resource_or_write_limit_error_is_a_refusal() {
+        let resource = || {
+            StorageError::Resource(grax_core::ResourceLimit {
+                owner: MemoryOwner::JobStaging,
+                requested: 4,
+                in_use: 4,
+                cap: 4,
+            })
+        };
+        let too_large = StorageError::WriteTooLarge {
+            reason: "mutations".to_owned(),
+        };
+
+        assert!(is_resource_refusal(&resource()));
+        assert!(is_resource_refusal(&too_large));
+        for other in [
+            StorageError::Io("io".to_owned()),
+            StorageError::Corrupt("corrupt".to_owned()),
+            StorageError::NoSpace,
+            StorageError::Cancelled,
+            StorageError::PartialCompletion {
+                done: crate::MaintenanceProgress::Pruned(1),
+                outcome: crate::CommitOutcome::Definite,
+                cause: Box::new(resource()),
+            },
+        ] {
+            assert!(!is_resource_refusal(&other), "{other:?}");
+        }
+    }
+
     /// A refusal to admit pruning is a tolerated step of an otherwise ordinary tick: the tick returns
     /// `Ok` with the refusal flagged (an error would look the same from outside the loop), changes
     /// nothing, and in the loop is one failed tick that neither idles nor completes the wake it

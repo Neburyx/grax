@@ -34,7 +34,7 @@ const I64 = 1n << 63n;
 const MAX_ID = (1n << 64n) - 1n;
 const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
-type Members = Map<string, Node>;
+export type Members = Map<string, Node>;
 
 const refuse = (kind: WireErrorKind) => new WireError(kind);
 
@@ -98,7 +98,7 @@ function taggedInt(digits: string): Cell {
 }
 
 /** The members of an object by name; a name may come once, however it is spelled. */
-function membersOf(text: string, node: Extract<Node, { kind: 'object' }>): Members {
+export function membersOf(text: string, node: Extract<Node, { kind: 'object' }>): Members {
   const members: Members = new Map();
   for (const [key, value] of node.members) {
     const name = stringOf(text, key);
@@ -112,7 +112,7 @@ const isReserved = (members: Members) =>
   [...members.keys()].some((key) => key.startsWith(RESERVED));
 
 /** The depth of a child, taken before the child is visited. */
-function deeper(depth: number): number {
+export function deeper(depth: number): number {
   if (depth >= MAX_DEPTH) throw refuse('nesting-too-deep');
   return depth + 1;
 }
@@ -261,6 +261,12 @@ function cell(text: string, node: Node, depth: number): Cell {
       return { type: 'map', entries: valuesOf(text, members, depth) };
     }
   }
+}
+
+/** A top-level cell that is a value of a larger document; its own span is measured. */
+export function cellAt(text: string, node: Node): Cell {
+  if (tooLarge(text, node.start, node.end)) throw refuse('too-large');
+  return cell(text, node, 0);
 }
 
 /** Decodes one top-level cell, strictly. The limit is checked before anything is built. */

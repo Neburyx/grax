@@ -2,7 +2,15 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { type Cell, decodeCell, WireError, type WireErrorKind } from '../../src/index.ts';
+import {
+  type Cell,
+  decodeCell,
+  decodeResponse,
+  type PlanNode,
+  WireError,
+  type WireErrorKind,
+  type WireResponse,
+} from '../../src/index.ts';
 import { corpusFiles, type Entry, manifest, partitionProblems, textOf } from './corpus.ts';
 
 const int = (value: number | bigint) => ({ type: 'int', value }) as const;
@@ -74,6 +82,36 @@ const REFUSED: Record<string, WireErrorKind> = {
   'control.non_canonical_uuid_uppercase': 'invalid-entity',
 };
 
+const handle = 'AAAAAAAAAAAAAAAAAAAAAA';
+const answer = (body: WireResponse['body'], with_: string | null = handle): WireResponse => ({
+  handle: with_,
+  effectiveDeadline: null,
+  body,
+});
+const table = (kind: 'rows' | 'write', column: string) =>
+  answer({ kind, columns: [column], rows: [[int(1)]] });
+const operator = (id: bigint, name: string, timeCoarse: string, ...children: PlanNode[]) => ({
+  id,
+  name,
+  args: [],
+  children,
+  profile: { rows: 1n, work: 0n, timeCoarse },
+});
+
+const RESPONSES: Record<string, WireResponse> = {
+  'response.committed': answer({ kind: 'committed' }),
+  'response.ddl': answer(
+    { kind: 'ddl', jobId: 0, indexId: 0, generation: 0, state: 'building' },
+    null,
+  ),
+  'response.plan': answer({
+    kind: 'plan',
+    plan: { segments: [operator(0n, 'Create', '294750', operator(1n, 'Unit', '458'))] },
+  }),
+  'response.rows': table('rows', 'n'),
+  'response.write': table('write', 'created'),
+};
+
 /** Cases that wait for their decoder, by family. */
 const PENDING = Object.entries({
   admin: 'index_ddl_request index_job index_list schema',
@@ -89,7 +127,7 @@ const PENDING = Object.entries({
     unsupported_version_error_response unsupported_version_health_response
     unsupported_version_index_ddl_request unsupported_version_index_job
     unsupported_version_index_list unsupported_version_ndjson_header
-    unsupported_version_ndjson_terminal unsupported_version_request unsupported_version_response
+    unsupported_version_ndjson_terminal unsupported_version_request
     unsupported_version_schema_response unsupported_version_terminal_envelope`,
   error: `already_serving arithmetic_overflow busy cancelled capacity_error codec_error corruption
     database_busy ddl_requires_auto_commit deadline_exceeded edge_not_found index_already_exists
@@ -102,11 +140,17 @@ const PENDING = Object.entries({
   health: 'capability_default capability_populated',
   ndjson: 'header row terminal_clean',
   request: 'framing_ndjson mode_auto mode_read mode_write params requested_deadline',
-  response: 'committed ddl plan rows write',
 }).flatMap(([family, names]) => names.split(/\s+/).map((name) => `${family}.${name}`));
 
 /** Every decoder with the cases it owns. The tests and `HANDLED` both come from this list. */
-const DECODERS = [{ decode: decodeCell, expected: CELLS, refused: REFUSED }];
+const DECODERS = [
+  { decode: decodeCell, expected: CELLS, refused: REFUSED },
+  {
+    decode: decodeResponse,
+    expected: RESPONSES,
+    refused: { 'control.unsupported_version_response': 'version-mismatch' as const },
+  },
+];
 const ACCEPTED = DECODERS.flatMap(({ decode, expected }) =>
   Object.entries(expected).map(([id, value]) => [id, value, decode] as const),
 );
@@ -147,7 +191,7 @@ describe('fixture cells', () => {
 
   it('lists every file, and every JSON case as handled or pending', () => {
     expect(partitionProblems(entries, corpusFiles(), HANDLED, PENDING)).toEqual([]);
-    expect([HANDLED.length, PENDING.length]).toEqual([38, 96]);
+    expect([HANDLED.length, PENDING.length]).toEqual([44, 90]);
   });
 
   it.each(ACCEPTED)('decodes %s', (id, expected, decode) => {

@@ -7,10 +7,16 @@ export type WireErrorKind =
   | 'invalid-base64'
   | 'map-escape-required'
   | 'invalid-entity'
+  | 'version-mismatch'
+  | 'missing-member'
+  | 'unknown-member'
+  | 'invalid-member'
+  | 'row-shape'
+  | 'mixed-profile'
   | 'nesting-too-deep'
   | 'too-large';
 
-/** Text that is not a canonical wire document. */
+/** Text that is refused: not a canonical document of the supported version. */
 export class WireError extends Error {
   override readonly name = 'WireError';
   readonly kind: WireErrorKind;

@@ -1,5 +1,13 @@
 export { type Cell, decodeCell } from './cells.ts';
 export { WireError, type WireErrorKind } from './error.ts';
+export type { Plan, PlanNode, PlanProfile } from './plan.ts';
+export {
+  decodeResponse,
+  type EffectiveDeadline,
+  type IndexJobState,
+  type ResponseBody,
+  type WireResponse,
+} from './response.ts';
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 

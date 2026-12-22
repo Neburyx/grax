@@ -2,11 +2,14 @@
 //! left of a failed generation whose record is already gone.
 #![cfg(unix)]
 
+mod bounded_support;
+
+use bounded_support::Scheduler;
 use grax_core::{LabelId, PropKeyId, Value};
 use grax_storage::tables::k_gen;
 use grax_storage::{
-    CatalogRow, Database, Generation, IndexId, IndexJobId, IndexReadProduct, IndexScheduler,
-    IndexState, JobStatus, SchedulerConfig, SegmentOutcome, WriteLimits,
+    CatalogRow, Database, Generation, IndexId, IndexJobId, IndexReadProduct, IndexState, JobStatus,
+    SchedulerConfig, SegmentOutcome, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::collections::BTreeMap;
@@ -280,13 +283,13 @@ fn sweep(db: &Arc<Database>) {
         base_backoff: Duration::from_secs(3600),
         max_backoff: Duration::from_secs(3600),
     };
-    let scheduler = IndexScheduler::spawn_with_config(db.clone(), config).unwrap();
+    let mut scheduler = Scheduler::spawn(db, config);
     let deadline = Instant::now() + Duration::from_secs(60);
     while scheduler.idle_waits() == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     let idle = scheduler.idle_waits();
-    scheduler.close();
+    scheduler.stop();
     assert!(idle >= 1, "the scheduler completed an idle sweep");
 }
 

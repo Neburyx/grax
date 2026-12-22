@@ -1728,8 +1728,7 @@ impl Database {
         &self,
         cancel: &CancellationToken,
     ) -> Result<Vec<IndexJobId>, StorageError> {
-        let ids = self.reclaim_failed_generations_controlled(cancel)?;
-        Ok(ids.map_or_else(Vec::new, |ids| ids.items))
+        self.reclaim_reporting(Some(cancel))
     }
 
     /// Records, once, the `JobStaging` total held as the next pruning or reclamation transaction of
@@ -1993,16 +1992,16 @@ impl Database {
         self.begin_write_with_permit(permit, Some(cancel.clone()), deadline)
     }
 
-    /// Claims the write lane's reserved maintenance slot (bypasses the foreground waiter bound; still
-    /// fair-FIFO once queued) for a maintenance transaction. Not `pub` — the only callers are
-    /// the maintenance drivers; a maintenance slot is not something arbitrary multi-statement callers
-    /// should be able to claim. `cancel` (Slice 03) makes only the lane **wait** cancellable: the
-    /// scheduler passes its shutdown token so a maintenance acquisition still queued when shutdown is
-    /// requested is removed promptly instead of blocking behind a foreground writer; `None` is the
-    /// uncontrolled Phase 3 path. An already-acquired permit is unaffected either way: a commit once
-    /// begun is not interrupted, and its result is never reinterpreted as a cancellation or an
-    /// expiry. A failure before the engine's commit changed nothing; an error from that commit
-    /// leaves the outcome unknown.
+    /// Claims the write lane's reserved maintenance slot (bypasses the foreground waiter bound;
+    /// still fair-FIFO once queued) for a maintenance transaction. Not `pub` — the only callers are
+    /// the maintenance drivers; a maintenance slot is not something arbitrary multi-statement
+    /// callers should be able to claim. `cancel` makes only the lane **wait**
+    /// cancellable: the scheduler passes its shutdown token so a maintenance acquisition still
+    /// queued when shutdown is requested is removed promptly instead of blocking behind a
+    /// foreground writer; `None` leaves the wait uncancellable. An already-acquired permit is
+    /// unaffected either way: a commit once begun is not interrupted, and its result is never
+    /// reinterpreted as a cancellation or an expiry. A failure before the engine's commit changed
+    /// nothing; an error from that commit leaves the outcome unknown.
     ///
     /// Maintenance writes are exempt from pending-batch charging: no pending-batch bytes are
     /// reserved from the governor for them. An index segment's pending bytes are bounded by the write
@@ -2500,11 +2499,13 @@ impl Database {
     /// or whose job record is gone, is left alone. One that fails after the listing waits for the
     /// next call. With nothing to retire no write transaction is opened.
     ///
-    /// The lists are held under [`MemoryOwner::JobStaging`]: eight bytes for each listed
-    /// generation and four for its new job id. If both do not fit, the call is refused whole with
-    /// [`StorageError::Resource`] and writes nothing; only a larger memory ceiling helps. The bytes
-    /// for the returned ids are released as the call returns them. The writes themselves are held to
-    /// no write limit.
+    /// The lists are held under [`MemoryOwner::JobStaging`]: eight bytes for each listed generation
+    /// and four for its new job id. If both do not fit, the call is refused whole with
+    /// [`StorageError::Resource`] and writes nothing. That may be temporary: where other work holds
+    /// the memory, a later call can succeed at the same ceiling. Lists that do not fit even with
+    /// the store otherwise idle need a larger memory ceiling, since no setting bounds how many
+    /// failed generations there are, the history bound included. The bytes for the returned ids are
+    /// released as the call returns them. The writes themselves are held to no write limit.
     ///
     /// The listing reads and decodes every catalog row and each job record a `Failed` row names, so
     /// such a row that cannot be read fails the call before the write lane is asked for.
@@ -2514,18 +2515,29 @@ impl Database {
     /// A failure ahead of the engine's commit is returned as it is, and nothing changed. A failure
     /// **of the commit itself** (I/O, a full device, stopped writes, corruption, a conflict) is
     /// returned as [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`], not as
-    /// [`StorageError::Io`], [`StorageError::Busy`] or the like: its cause and code are those, but
-    /// match on [`StorageError::code`] rather than on the variant. A reclamation is one commit, so
-    /// its `Reclaimed` list is empty. On a store that is still usable, calling again is safe whether
-    /// or not the writes landed; a cause of [`StorageError::Corrupt`] means it is not usable.
+    /// [`StorageError::Io`], [`StorageError::Busy`] or the like, which are its cause.
+    /// [`StorageError::code`] gives the cause's code, but [`StorageError::Io`],
+    /// [`StorageError::NoSpace`], [`StorageError::BackgroundFailure`] and
+    /// [`StorageError::WriteStopped`] share one, so a caller that needs the exact failure or the
+    /// store's health must look at the cause. A reclamation is one commit, so its `Reclaimed` list
+    /// is empty. On a store that is still usable, calling again is safe whether or not the writes
+    /// landed; a cause of [`StorageError::Corrupt`] means it is not usable.
     ///
     /// So that the report itself needs no further allocation or reservation, the call also holds
     /// the size of one [`StorageError`] under [`MemoryOwner::JobStaging`] from before the write
     /// lane until it returns; if that does not fit, the call is refused like the lists, with nothing
     /// written. The text of the cause may still be allocated after the commit.
     pub fn reclaim_failed_generations(&self) -> Result<Vec<IndexJobId>, StorageError> {
+        self.reclaim_reporting(None)
+    }
+
+    /// The public call, with `cancel` on the wait for the write lane.
+    fn reclaim_reporting(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<IndexJobId>, StorageError> {
         let mut slot = None;
-        match self.reclaim_failed_generations_inner(None, Some(&mut slot)) {
+        match self.reclaim_failed_generations_inner(cancel, Some(&mut slot)) {
             Ok(ids) => Ok(ids.map_or_else(Vec::new, |ids| ids.items)),
             Err(failure) => Err(reported(failure, slot, false, || {
                 MaintenanceProgress::Reclaimed(Vec::new())
@@ -2651,14 +2663,15 @@ impl Database {
     /// The candidates for deletion are listed before the write lane is first asked for, under
     /// [`MemoryOwner::JobStaging`]: four bytes for each, held whole until the call's last chunk,
     /// between chunks too, plus, only while the list is built, four for every `Failed` catalog row
-    /// with a job id, rows naming the same or a missing job
-    /// included. A list that does not fit is refused whole with [`StorageError::Resource`] and
-    /// nothing is deleted. To get past it, raise the memory ceiling, or reopen with a history bound
-    /// high enough that only part of the backlog is above it and lower the bound in steps across
-    /// reopens. A step works only if both of its moments fit: first the references plus one id,
-    /// four bytes each, while the list is built; then, with the references freed, the four bytes of
-    /// one id plus the report described below (the size of one [`StorageError`], 48 bytes on a
-    /// 64-bit build today).
+    /// with a job id, rows naming the same or a missing job included. A list that does not fit is
+    /// refused whole with [`StorageError::Resource`] and nothing is deleted. That may be temporary:
+    /// where other work holds the memory, a later call can succeed. To get past a list that does
+    /// not fit even with the store otherwise idle, raise the memory ceiling, or reopen with a
+    /// history bound high enough that only part of the backlog is above it and lower the bound in
+    /// steps across reopens. A step works only if both of its moments fit: first the references
+    /// plus one id, four bytes each, while the list is built; then, with the references freed, the
+    /// four bytes of one id plus the report described below (the size of one [`StorageError`], 48
+    /// bytes on a 64-bit build today).
     ///
     /// # Errors
     ///
@@ -2668,9 +2681,11 @@ impl Database {
     /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Definite`] and `Pruned` counting
     /// the rows of the committed chunks; those stay deleted. An error from the engine's commit
     /// itself, on any chunk, is that wrapper with [`CommitOutcome::Unknown`], and `Pruned` counts
-    /// the earlier chunks alone, which may be none. The cause and code are the wrapped error's, so
-    /// match on [`StorageError::code`]. On a store that is still usable, calling again is safe. The
-    /// report's bytes are held beside the list of jobs to delete.
+    /// the earlier chunks alone, which may be none. [`StorageError::code`] gives the cause's code,
+    /// but [`StorageError::Io`], [`StorageError::NoSpace`], [`StorageError::BackgroundFailure`] and
+    /// [`StorageError::WriteStopped`] share one, so a caller that needs the exact failure or the
+    /// store's health must look at the cause. On a store that is still usable, calling again is
+    /// safe. The report's bytes are held beside the list of jobs to delete.
     pub fn prune_index_job_history(&self) -> Result<u64, StorageError> {
         self.prune_reporting(None)
     }
@@ -9847,7 +9862,11 @@ mod phase5_tests {
         let held = db.governor().in_use();
         let (rows, seq) = std::sync::mpsc::channel();
         db.arm_prune_gap_hook_for_test(move |db| {
-            let w = db.begin_write().unwrap();
+            // Under a deadline: a lane held across the gap fails the test instead of hanging it.
+            let ten_seconds = grax_core::Deadline::after(std::time::Duration::from_secs(10));
+            let cancel = grax_core::CancellationToken::new();
+            let w = db.begin_write_controlled(&cancel, Some(ten_seconds));
+            let w = w.expect("the lane is held in the gap");
             w.batch()
                 .unwrap()
                 .blind_put(

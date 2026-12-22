@@ -4,12 +4,13 @@
 //! tick ends.
 #![cfg(unix)]
 
+mod bounded_support;
 mod segment_support;
 
+use bounded_support::{run_within, Scheduler};
 use grax_core::{LabelId, MemoryOwner, Reservation, ResourceLimit, Value};
 use grax_storage::{
-    Database, FaultPlan, IndexJobId, IndexScheduler, JobKind, JobStatus, SegmentOutcome,
-    StorageError,
+    Database, FaultPlan, IndexJobId, JobKind, JobStatus, SegmentOutcome, StorageError,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use segment_support::*;
@@ -52,7 +53,10 @@ fn failed_build(db: &Database, good: i64) {
     }
     node(db, 3, Value::Map(Default::default()));
     let build = db.create_index(LabelId(3), PROP).unwrap();
-    while db.run_index_job_segment(build, 1).unwrap() == SegmentOutcome::Progressed {}
+    // One segment a node: the good ones, then the one that fails the build.
+    let ended = (0..=good)
+        .any(|_| db.run_index_job_segment(build, 1).unwrap() != SegmentOutcome::Progressed);
+    assert!(ended, "the build did not end");
 }
 
 /// A failed build whose cleanup stages one key, and, with `long`, a dropped index whose cleanup
@@ -62,7 +66,8 @@ fn one_key(tag: &str, plan: FaultPlan, long: bool) -> Owned {
         failed_build(db, 1);
         if long {
             node(db, 2, Value::Str("k".repeat(2000)));
-            finish(db, db.create_index(LabelId(2), PROP).unwrap());
+            // One node: a segment that takes it and, at most, one that finds nothing left.
+            run_within(db, db.create_index(LabelId(2), PROP).unwrap(), 100, 2);
             db.drop_index(LabelId(2), PROP).unwrap();
         }
     });
@@ -123,14 +128,14 @@ impl Drop for Open {
 
 /// A scheduler that runs one tick and then waits. The guard is declared after it, so it opens the
 /// barriers first on every exit path.
-fn spawn(db: &Arc<Database>) -> (IndexScheduler, Open) {
-    let s = IndexScheduler::spawn_with_config(db.clone(), parked()).unwrap();
+fn spawn(db: &Arc<Database>) -> (Scheduler, Open) {
+    let s = Scheduler::spawn(db, parked());
     (s, Open(db.clone()))
 }
 
 /// [`spawn`], held at the first segment before it stages anything: the reclaimed cleanup, with its
 /// id still held.
-fn at_first_cleanup(db: &Arc<Database>) -> (IndexScheduler, Open) {
+fn at_first_cleanup(db: &Arc<Database>) -> (Scheduler, Open) {
     db.arm_segment_gate_for_test();
     let (s, open) = spawn(db);
     assert!(wait_until_within(BOUND, || db
@@ -155,13 +160,12 @@ fn before_discovery(db: &Database) {
         >= 1));
 }
 
-fn failed_tick(s: &IndexScheduler) {
+fn failed_tick(s: &Scheduler) {
     assert!(wait_until_within(BOUND, || s.consecutive_failures() == 1));
 }
 
-fn joined(s: IndexScheduler, db: &Database) {
-    s.begin_shutdown();
-    s.join().unwrap();
+fn joined(mut s: Scheduler, db: &Database) {
+    s.stop();
     assert_eq!(staged(db), 0);
 }
 
@@ -305,12 +309,12 @@ fn shutdown_at_a_staged_cleanup_releases_the_ids() {
     let owned = one_key("overlap-shutdown", FaultPlan::new(), false);
     let db = owned.handle();
     let (at, release) = db.park_next_staged_segment_for_test();
-    let (s, _open) = spawn(db);
+    let (mut s, _open) = spawn(db);
     let release = release;
     arrived(&at);
     assert_eq!(staged(db), SCHEDULER + ID + KEY);
     s.begin_shutdown();
     drop(release);
-    s.join().unwrap();
+    s.stop();
     assert_eq!((staged(db), db.due_batches_for_test()), (0, 0));
 }

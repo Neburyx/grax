@@ -4,8 +4,9 @@
 
 use grax_core::{ErrorCode, LabelId, MemoryOwner, PropKeyId, Reservation, Value};
 use grax_storage::{
-    CommitOutcome, Database, FaultPlan, IndexJobId, MaintenanceProgress, MemoryConfig,
-    SegmentOutcome, StorageError, WriteLimits,
+    CommitOutcome, Database, FaultPlan, Generation, IndexId, IndexJobId, IndexReadProduct,
+    IndexState, JobKind, JobStatus, MaintenanceProgress, MemoryConfig, SegmentOutcome,
+    StorageError, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::collections::BTreeMap;
@@ -42,11 +43,49 @@ fn run(db: &Database, job: IndexJobId) {
     assert!(finished, "job {job:?} did not finish");
 }
 
+type FailedBuild = (IndexId, Generation, IndexJobId);
+
 /// One failed generation: a list of 8 bytes and one new job id of 4.
-fn one_failed_generation(db: &Database) {
+fn one_failed_generation(db: &Database) -> FailedBuild {
     let props = BTreeMap::from([(PROP, Value::Map(Default::default()))]);
     db.create_node(vec![LabelId(1)], props).unwrap();
-    run(db, db.create_index(LabelId(1), PROP).unwrap());
+    let build = db.create_index(LabelId(1), PROP).unwrap();
+    run(db, build);
+    let read = db.snapshot_read().unwrap();
+    let (index, generation) = read.index_definition(1, PROP.get()).unwrap().unwrap();
+    (index, generation, build)
+}
+
+/// The generation is retired: its definition withdrawn, and its row and one new cleanup job agree.
+fn retired(db: &Database, &(index, generation, build): &FailedBuild) {
+    let read = db.snapshot_read().unwrap();
+    assert_eq!(read.index_definition(1, PROP.get()).unwrap(), None);
+    // Job ids are handed out in order, and the build took the one before.
+    let cleanup = IndexJobId(build.0 + 1);
+    let row = read
+        .index_catalog(index.get(), generation.get())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.state, row.job_id),
+        (IndexState::Dropping, Some(cleanup))
+    );
+    let cleanups: Vec<_> = (0..=8)
+        .filter_map(|id| Some((id, read.index_job(id).unwrap()?)))
+        .filter(|(_, job)| job.kind == JobKind::Drop)
+        .map(|(id, job)| (id, job.index_id, job.generation, job.status))
+        .collect();
+    assert_eq!(
+        cleanups,
+        [(cleanup.0, index, generation, JobStatus::Dropping)]
+    );
+}
+
+fn job_ids(db: &Database) -> Vec<u32> {
+    let read = db.snapshot_read().unwrap();
+    (0..=8)
+        .filter(|&id| read.index_job(id).unwrap().is_some())
+        .collect()
 }
 
 /// A build and its cleanup, both finished and named by no catalog row: a list of 8 bytes and no
@@ -54,6 +93,7 @@ fn one_failed_generation(db: &Database) {
 fn two_finished_jobs(db: &Database) {
     run(db, db.create_index(LabelId(1), PROP).unwrap());
     run(db, db.drop_index(LabelId(1), PROP).unwrap());
+    assert_eq!(job_ids(db), [0, 1]);
 }
 
 fn state(db: &Database) -> (impl PartialEq + std::fmt::Debug, u64) {
@@ -72,18 +112,19 @@ fn occupy(db: &Database, free: usize) -> Reservation {
 }
 
 /// The commit applies and the call fails: a partial completion with nothing confirmed, holding no
-/// bytes, and calling again adds nothing.
-fn after_commit<T: std::fmt::Debug + PartialEq>(
+/// bytes, and calling again adds nothing. `landed` states what the commit left.
+fn after_commit<S, T: std::fmt::Debug + PartialEq>(
     tag: &str,
-    seed: fn(&Database),
+    seed: fn(&Database) -> S,
+    landed: fn(&Database, &S),
     call: Call<T>,
     confirmed: MaintenanceProgress,
     nothing: T,
 ) {
     let (owned, plan) = owned(tag);
     let db = owned.handle();
-    seed(db);
-    let (rows, seq) = state(db);
+    let seeded = seed(db);
+    let seq = db.commit_seq().unwrap();
     plan.arm_after_commit_failure();
 
     let failed = call(db).unwrap_err();
@@ -105,8 +146,8 @@ fn after_commit<T: std::fmt::Debug + PartialEq>(
         }
         other => panic!("{other:?}"),
     }
+    landed(db, &seeded);
     let applied = state(db);
-    assert!(applied.0 != rows, "the commit landed");
     assert_eq!(applied.1, seq + 1);
     assert_eq!(call(db).unwrap(), nothing);
     assert!(state(db) == applied, "the retry changed something");
@@ -118,6 +159,7 @@ fn a_reclamation_whose_commit_applied_and_failed_is_a_partial_completion() {
     after_commit(
         "partial-reclaim",
         one_failed_generation,
+        retired,
         Database::reclaim_failed_generations,
         MaintenanceProgress::Reclaimed(Vec::new()),
         Vec::new(),
@@ -129,6 +171,7 @@ fn a_pruning_whose_commit_applied_and_failed_is_a_partial_completion() {
     after_commit(
         "partial-prune",
         two_finished_jobs,
+        |db, ()| assert_eq!(job_ids(db), [0u32; 0]),
         Database::prune_index_job_history,
         MaintenanceProgress::Pruned(0),
         0,
@@ -137,9 +180,9 @@ fn a_pruning_whose_commit_applied_and_failed_is_a_partial_completion() {
 
 /// With `held` bytes of lists and one byte less than the report needs on top, the call is refused
 /// for the report without asking for the lane; with exactly that room it goes through.
-fn report_boundary<T: std::fmt::Debug + Send>(
+fn report_boundary<S, T: std::fmt::Debug + Send>(
     tag: &str,
-    seed: fn(&Database),
+    seed: fn(&Database) -> S,
     call: Call<T>,
     held: usize,
 ) {

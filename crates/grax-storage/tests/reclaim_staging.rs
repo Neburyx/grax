@@ -402,7 +402,7 @@ fn a_refused_or_cancelled_admission_releases_both_lists() {
         let held = db.begin_write().unwrap();
         let call = scope.spawn(|| db.reclaim_failed_generations_controlled_for_test(&token));
         wait_until(|| db.write_waiter_count() == 1);
-        assert_eq!(staged(db), LISTS);
+        assert_eq!(staged(db), LISTS + SLOT);
         token.cancel();
         let cancelled = joined(call);
         assert!(

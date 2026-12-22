@@ -3,8 +3,10 @@
 //! reports the wake it observed as complete.
 #![cfg(unix)]
 
+mod bounded_support;
 mod segment_support;
 
+use bounded_support::{run_within, Scheduler};
 use grax_core::{CancellationToken, LabelId, MemoryOwner, Reservation, Value};
 use grax_storage::{
     CatalogRow, Database, IndexJobId, IndexReadProduct, IndexScheduler, IndexState, JobKind,
@@ -208,7 +210,11 @@ fn a_refusal_to_queue_for_reclamation_is_tolerated() {
         Kind::Backfill,
     );
     let db = fx.db();
-    let failed = failed_generation(db, 3);
+    // A build that its one node fails, in one segment.
+    let bad = BTreeMap::from([(PROP, Value::Map(Default::default()))]);
+    db.create_node(vec![LabelId(3)], bad).unwrap();
+    let failed = db.create_index(LabelId(3), PROP).unwrap();
+    run_within(db, failed, 100, 1);
     let before = rows(db);
     let record = db.snapshot_read().unwrap().index_job(failed.get()).unwrap();
     let record = record.unwrap();
@@ -227,10 +233,10 @@ fn a_refusal_to_queue_for_reclamation_is_tolerated() {
     };
     let met = receiver.recv_timeout(STOP);
     if met.is_err() {
-        // Admitted: it waits on the lane the test holds. Free it, and let it finish and let go of
-        // its handle before anything is torn down.
+        // Admitted: it waits on the lane the test holds. Free it, and give it the chance to
+        // finish before anything is torn down.
         drop(held);
-        probe.join().unwrap();
+        let _ = receiver.recv_timeout(STOP);
         panic!("the probe was admitted and waited for the write lane");
     }
     probe.join().unwrap();
@@ -247,7 +253,7 @@ fn a_refusal_to_queue_for_reclamation_is_tolerated() {
     drop(stand_in);
     // The scheduler takes no report, so take those bytes back before it starts.
     let _report = db.governor().try_reserve(MemoryOwner::Query, 48).unwrap();
-    let s = spawn(db, parked());
+    let s = Scheduler::spawn(db, parked());
     // Rebound after the scheduler so the lane is released first on every exit path.
     let held = held;
     refused_ticks(&s, 2, &|| assert_eq!(rows(db), before));

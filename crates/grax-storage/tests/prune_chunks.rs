@@ -2,11 +2,14 @@
 //! write lane between them, and counts exactly the records its own commits deleted.
 #![cfg(unix)]
 
+mod bounded_support;
+
+use bounded_support::{lane_is_free, Scheduler};
 use grax_core::{CancellationToken, Deadline, LabelId, MemoryOwner, PropKeyId, Reservation};
 use grax_storage::{
-    CatalogRow, CommitOutcome, Database, FaultPlan, Generation, IndexId, IndexJobId,
-    IndexScheduler, IndexState, JobKind, JobRecord, JobStatus, MaintenanceProgress, MemoryConfig,
-    SchedulerConfig, StorageError, WriteLimits,
+    CatalogRow, CommitOutcome, Database, FaultPlan, Generation, IndexId, IndexJobId, IndexState,
+    JobKind, JobRecord, JobStatus, MaintenanceProgress, MemoryConfig, SchedulerConfig,
+    StorageError, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -97,14 +100,6 @@ fn state(db: &Database) -> (impl PartialEq + std::fmt::Debug, u64) {
 
 fn staged(db: &Database) -> usize {
     db.governor().in_use_by(MemoryOwner::JobStaging)
-}
-
-/// Takes and drops the write lane under a deadline: a lane held across the gap fails the test
-/// instead of hanging it.
-fn lane_is_free(db: &Database) {
-    let deadline = Some(Deadline::after(BOUND));
-    let w = db.begin_write_controlled(&CancellationToken::new(), deadline);
-    w.expect("the lane is held in the gap").rollback();
 }
 
 /// Runs `hook` in the gap after `chunks` commits, with the lane free.
@@ -298,7 +293,9 @@ fn a_cancellation_while_queued_for_a_later_chunk_reports_the_earlier_one() {
         let caller = scope.spawn(|| db.prune_index_job_history_controlled_for_test(&cancel));
         arrived.recv_timeout(BOUND).unwrap();
         // Declared here, so a failed assertion releases it before the caller is joined.
-        let holder = db.begin_write().unwrap();
+        let deadline = Some(Deadline::after(BOUND));
+        let holder = db.begin_write_controlled(&CancellationToken::new(), deadline);
+        let holder = holder.expect("the lane is free in the gap");
         go_on.send(()).unwrap();
         wait_until(|| db.write_waiter_count() == 1);
         assert_eq!(
@@ -466,12 +463,12 @@ fn shutting_down_between_chunks_ends_the_scheduler_without_a_failure() {
         max_backoff: Duration::from_secs(3600),
         ..SchedulerConfig::default()
     };
-    let scheduler = IndexScheduler::spawn_with_config(db.clone(), config).unwrap();
+    let mut scheduler = Scheduler::spawn(db, config);
     arrived.recv_timeout(BOUND).unwrap();
 
     scheduler.begin_shutdown();
     go_on.send(()).unwrap();
-    scheduler.join().unwrap();
+    scheduler.stop();
 
     assert_eq!(scheduler.consecutive_failures(), 0);
     assert_eq!(left(db, 7), [ACTIVE, 4, 5, 6, 7]);

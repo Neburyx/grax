@@ -1,11 +1,15 @@
 //! The scheduler reserves each discovery batch from the governor before allocating it, holds it
 //! only while the batch is consumed, and releases it before the next batch and when the tick ends,
-//! however it ends. The worker is read from outside: blocked in a segment at the in-segment barrier,
-//! the governor's `JobStaging` figure is the scheduler's own reservation plus the batch.
+//! however it ends. The worker is read from outside: blocked in a segment at the in-segment
+//! barrier, the governor's `JobStaging` figure is the scheduler's own reservation plus the batch,
+//! or plus the ids reclamation returned, which it holds in the same way while it runs their
+//! cleanups.
 #![cfg(unix)]
 
+mod bounded_support;
 mod segment_support;
 
+use bounded_support::{run_within, Scheduler};
 use grax_core::{LabelId, MemoryOwner, Reservation, Value};
 use grax_storage::{
     Database, IndexJobId, IndexReadProduct, IndexScheduler, JobKind, JobStatus, SchedulerState,
@@ -71,6 +75,21 @@ fn stop(s: &IndexScheduler, db: &Database) {
     db.release_segment_gate_for_test();
     s.begin_shutdown();
     s.join().unwrap();
+    assert_eq!(staged(db), 0);
+}
+
+/// [`blocked`] with a scheduler that cannot hang the test.
+fn blocked_within(db: &Arc<Database>) -> (Scheduler, Open) {
+    db.set_due_batch_capacity_for_test(1);
+    db.arm_segment_gate_for_test();
+    let s = Scheduler::spawn(db, parked());
+    (s, Open(db.clone()))
+}
+
+/// [`stop`] for such a scheduler.
+fn stop_within(mut s: Scheduler, db: &Database) {
+    db.release_segment_gate_for_test();
+    s.stop();
     assert_eq!(staged(db), 0);
 }
 
@@ -193,8 +212,8 @@ fn reclaimed_ids_are_consumed_before_any_batch_is_reserved_and_a_batch_follows()
     let bad = std::collections::BTreeMap::from([(PROP, Value::Map(Default::default()))]);
     db.create_node(vec![LabelId(3)], bad).unwrap();
     let failed = db.create_index(LabelId(3), PROP).unwrap();
-    finish(db, failed);
-    let (s, _open) = blocked(db);
+    run_within(db, failed, 100, 1);
+    let (s, _open) = blocked_within(db);
     // The first segment is the cleanup the reclamation spawned, run before discovery began, its id
     // still held.
     assert!(arrivals(db, 1));
@@ -209,7 +228,7 @@ fn reclaimed_ids_are_consumed_before_any_batch_is_reserved_and_a_batch_follows()
     db.pass_segment_gate_for_test();
     assert!(idle(&s));
     assert_eq!(staged(db), SPAWN_BYTES);
-    stop(&s, db);
+    stop_within(s, db);
 }
 
 #[test]
@@ -284,7 +303,8 @@ fn a_refused_reclaimed_job_does_not_stop_the_next_one_with_no_room_for_a_batch()
     // and the second still completes, though not even one id's batch fits beside them.
     let fx = fixture("ts-two", WriteLimits::default(), vec![None], Kind::Backfill);
     let db = fx.db();
-    finish(db, fx.job);
+    // The fixture's one node: a segment that takes it and, at most, one that finds nothing left.
+    run_within(db, fx.job, 100, 2);
     let bad = || std::collections::BTreeMap::from([(PROP, Value::Map(Default::default()))]);
     for i in 0..3 {
         let long = Value::Str(format!("{i}{}", "k".repeat(2000)));
@@ -299,9 +319,8 @@ fn a_refused_reclaimed_job_does_not_stop_the_next_one_with_no_room_for_a_batch()
     let mut generations = Vec::new();
     for label in [3, 4] {
         let job = db.create_index(LabelId(label), PROP).unwrap();
-        while db.run_index_job_segment(job, 1).unwrap() == grax_storage::SegmentOutcome::Progressed
-        {
-        }
+        // Label 3 has three good nodes and the bad one, a segment each; label 4 the bad one only.
+        run_within(db, job, 1, 4);
         let record = db.snapshot_read().unwrap().index_job(job.get()).unwrap();
         let record = record.unwrap();
         assert_eq!(record.status, JobStatus::Failed);
@@ -318,7 +337,7 @@ fn a_refused_reclaimed_job_does_not_stop_the_next_one_with_no_room_for_a_batch()
     let (first, second) = (generations[0], generations[1]);
     assert_eq!(entries(first), 3);
     // Squeezed once reclamation has returned, at the first cleanup, before it stages anything.
-    let (s, _open) = blocked(db);
+    let (mut s, _open) = blocked_within(db);
     assert!(arrivals(db, 1));
     let gov = db.governor();
     let squeezed = gov
@@ -352,8 +371,7 @@ fn a_refused_reclaimed_job_does_not_stop_the_next_one_with_no_room_for_a_batch()
     assert!(idle(&s));
     assert_eq!(cleanups(db, first.0, first.1), vec![JobStatus::Removed]);
     assert_eq!((entries(first), catalog(first)), (0, None));
-    s.begin_shutdown();
-    s.join().unwrap();
+    s.stop();
 }
 
 /// Two failed two-entry generations, reclaimed to cleanup jobs.

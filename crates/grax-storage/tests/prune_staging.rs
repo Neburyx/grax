@@ -2,7 +2,10 @@
 //! lane, checks that list again once admitted, and frees it before the lane passes on.
 #![cfg(unix)]
 
-use grax_core::{CancellationToken, LabelId, MemoryOwner, PropKeyId, Reservation, Value};
+mod bounded_support;
+
+use bounded_support::lane_is_free;
+use grax_core::{CancellationToken, Deadline, LabelId, MemoryOwner, PropKeyId, Reservation, Value};
 use grax_storage::{
     CatalogRow, Database, FaultPlan, Generation, IndexId, IndexJobId, IndexReadProduct, IndexState,
     JobStatus, MemoryConfig, SegmentOutcome, StorageError, WriteLimits,
@@ -106,6 +109,16 @@ fn wait_until(mut done: impl FnMut() -> bool) {
 fn joined<T>(handle: ScopedJoinHandle<'_, T>) -> T {
     wait_until(|| handle.is_finished());
     handle.join().unwrap()
+}
+
+/// Runs `hook` in the gap before the first chunk, checking around it that the lane is free: held
+/// across the gap, or kept by a commit the hook made, it would otherwise hang the call.
+fn in_first_gap(db: &Database, hook: impl FnOnce(&Database) + Send + 'static) {
+    db.arm_prune_gap_hook_for_test(move |db| {
+        lane_is_free(db);
+        hook(db);
+        lane_is_free(db);
+    });
 }
 
 /// One failed generation and one cycle under a bound of nothing: three terminal jobs, one of them
@@ -246,7 +259,7 @@ fn a_bound_met_between_capture_and_admission_deletes_nothing() {
     let db = owned.handle();
     let (named, _) = failed(db, 1);
     let cycled = cycle(db, 2);
-    db.arm_prune_gap_hook_for_test(|db| {
+    in_first_gap(db, |db| {
         db.reclaim_failed_generations().unwrap();
         assert_eq!(db.prune_index_job_history().unwrap(), 1);
     });
@@ -264,7 +277,7 @@ fn a_record_that_becomes_deletable_after_capture_is_left() {
     let db = owned.handle();
     let (named, _) = failed(db, 1);
     let cycled = cycle(db, 2);
-    db.arm_prune_gap_hook_for_test(|db| {
+    in_first_gap(db, |db| {
         db.reclaim_failed_generations().unwrap();
     });
 
@@ -281,7 +294,7 @@ fn a_record_named_after_capture_is_kept() {
     let db = owned.handle();
     let cycled = cycle(db, 1);
     let named = cycled[0];
-    db.arm_prune_gap_hook_for_test(move |db| {
+    in_first_gap(db, move |db| {
         let w = db.begin_write().unwrap();
         let index_id = w.next_index_id().unwrap();
         let generation = w.next_generation(index_id).unwrap();
@@ -307,8 +320,10 @@ fn a_captured_record_that_is_already_gone_is_not_counted_as_deleted() {
     let db = owned.handle();
     let cycled = cycle(db, 1);
     let (seq_after_hook, hook_seq) = std::sync::mpsc::channel();
-    db.arm_prune_gap_hook_for_test(move |db| {
+    in_first_gap(db, move |db| {
         assert_eq!(db.prune_index_job_history().unwrap(), 1);
+        // That call committed: what follows needs the lane back.
+        lane_is_free(db);
         cycle(db, 2);
         seq_after_hook.send(db.commit_seq().unwrap()).unwrap();
     });
@@ -338,7 +353,7 @@ fn a_captured_record_that_is_no_longer_terminal_is_kept() {
     let first = cycle(db, 1);
     // A third terminal job, so that the capture lists the oldest one.
     let failed_job = failed(db, 2).0;
-    db.arm_prune_gap_hook_for_test(move |db| {
+    in_first_gap(db, move |db| {
         revive(db, first[0]);
         cycle(db, 3);
     });
@@ -357,7 +372,7 @@ fn a_smaller_excess_at_admission_limits_the_deletions() {
     let [first, second] = cycle(db, 1);
     let [third, fourth] = cycle(db, 2);
     // Two are listed; the history then exceeds the bound by one.
-    db.arm_prune_gap_hook_for_test(move |db| revive(db, third));
+    in_first_gap(db, move |db| revive(db, third));
 
     assert_eq!(db.prune_index_job_history().unwrap(), 1);
 
@@ -391,7 +406,9 @@ fn handed_over(
         assert_eq!(arrived.recv_timeout(BOUND), Ok(()));
         let parked = staged(db);
         let writer = scope.spawn(|| {
-            let w = db.begin_write().unwrap();
+            let deadline = Some(Deadline::after(BOUND));
+            let w = db.begin_write_controlled(&CancellationToken::new(), deadline);
+            let w = w.expect("the lane was not handed on");
             let seen = staged(db);
             w.rollback();
             seen
@@ -465,7 +482,7 @@ fn the_list_is_freed_before_a_rollback_hands_the_lane_on() {
     failed(db, 1);
     let [create, _] = cycle(db, 2);
     // Leaves the oldest job the call listed non-terminal, and the history no longer above the bound.
-    db.arm_prune_gap_hook_for_test(move |db| revive(db, create));
+    in_first_gap(db, move |db| revive(db, create));
 
     let (result, parked, seen, at_end) = handed_over(db, || db.prune_index_job_history(), || {});
 

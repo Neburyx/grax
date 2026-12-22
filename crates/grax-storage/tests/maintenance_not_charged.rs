@@ -210,7 +210,7 @@ fn cleanup_progresses_with_an_exhausted_governor() {
 }
 
 #[test]
-fn reclaim_progresses_with_an_exhausted_governor() {
+fn reclaim_progresses_with_room_for_its_lists_and_report_alone() {
     let owned = open("maintenance-reclaim", WriteLimits::default());
     let db = owned.handle();
     let (job, index, generation) = indexed(db, 2, Value::Map(BTreeMap::new()));

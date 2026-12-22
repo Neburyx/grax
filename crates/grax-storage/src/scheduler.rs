@@ -967,6 +967,13 @@ mod phase5_tests {
         assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
     }
 
+    /// Runs the build of one node's index to its end, which two segments of this size always reach.
+    fn run_to_end(db: &Database, job: IndexJobId) {
+        let ended = (0..2)
+            .any(|_| db.run_index_job_segment(job, 100).unwrap() != SegmentOutcome::Progressed);
+        assert!(ended, "job {job:?} did not end");
+    }
+
     #[test]
     fn a_reclamation_commit_with_an_unknown_outcome_ends_the_tick_with_its_cause() {
         let plan = FaultPlan::new();
@@ -975,7 +982,7 @@ mod phase5_tests {
         let props = BTreeMap::from([(PropKeyId(1), Value::Map(Default::default()))]);
         db.create_node(vec![LabelId(1)], props).unwrap();
         let job = db.create_index(LabelId(1), PropKeyId(1)).unwrap();
-        while db.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
+        run_to_end(db, job);
 
         tick_reports_the_cause(db, &plan);
     }
@@ -989,7 +996,7 @@ mod phase5_tests {
             let props = BTreeMap::from([(PropKeyId(1), Value::Int(1))]);
             db.create_node(vec![label], props).unwrap();
             let job = db.create_index(label, PropKeyId(1)).unwrap();
-            while db.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
+            run_to_end(db, job);
         }
 
         tick_reports_the_cause(db, &plan);
@@ -1031,7 +1038,14 @@ mod phase5_tests {
             w.commit().unwrap();
         }
         let armed = plan.clone();
-        db.arm_prune_gap_hook_at_for_test(1, move |db| arm(db, &armed));
+        db.arm_prune_gap_hook_at_for_test(1, move |db| {
+            // Under a deadline: a lane kept by the first chunk fails the test, not hangs it.
+            let ten_seconds = grax_core::Deadline::after(Duration::from_secs(10));
+            let cancel = CancellationToken::new();
+            let free = db.begin_write_controlled(&cancel, Some(ten_seconds));
+            free.expect("the lane is held in the gap").rollback();
+            arm(db, &armed);
+        });
 
         let report = run_tick(db, &SchedulerShared::new(), 4, &mut None);
 

@@ -131,8 +131,10 @@ pub enum StorageError {
     /// A maintenance call ([`Database::reclaim_failed_generations`],
     /// [`Database::prune_index_job_history`]) failed after it may have changed the store. `done`
     /// is the work confirmed durable and nothing else, so a caller may act on all of it; `outcome`
-    /// says whether the step that failed may also have landed. On a store that is still usable,
-    /// calling again is safe; a `cause` of [`StorageError::Corrupt`] means it is not usable.
+    /// says whether the step that failed may also have landed. [`StorageError::code`] gives the
+    /// code of `cause`; several causes share one, so read `cause` itself for the exact failure or
+    /// the store's health. On a store that is still usable, calling again is safe; a `cause` of
+    /// [`StorageError::Corrupt`] means it is not usable.
     #[error("partial completion: {done} confirmed, {outcome}: {cause}")]
     PartialCompletion {
         done: MaintenanceProgress,

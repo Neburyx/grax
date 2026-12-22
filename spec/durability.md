@@ -30,16 +30,17 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
 - A successful return from `commit()` means **the write-ahead log has been synced** —
   persisted-when-it-returns.
   Grax calls this `Immediate` durability.
-- **Failed commit** → a transaction is committed as one engine write batch, so a commit that is refused
-  before the engine applies it leaves **no partial state** and the database stays consistent. A failure
-  surfaces as an `Err(StorageError::Io)` for an I/O failure, as `Err(StorageError::NoSpace)` when the
-  device has no space left (a commit conflict is a different error, such as `Busy`). What is demonstrated
-  is that case: a simulated no-space condition, injected after the commit's writes are pending and before
-  the engine commit (test: `disk_full_mid_commit_leaves_consistent_db`). A real failure after the
-  engine applied a commit, a partial sync, and how a handle behaves after a real device failure are
-  **not qualified**; a caller should be prepared to close and reopen the database. An error
-  from the engine's commit itself therefore does not say whether the transaction is durable. The two
-  public maintenance calls say so in the error they return (§5). A simulated failure, reported after a
+- **Failed commit** → a transaction is committed as one engine write batch, so a commit that is
+  refused before the engine applies it leaves **no partial state** and the database stays
+  consistent. A failure of an ordinary transaction's commit surfaces as an `Err(StorageError::Io)`
+  for an I/O failure, as `Err(StorageError::NoSpace)` when the device has no space left (a commit
+  conflict is a different error, such as `Busy`). What is demonstrated is that case: a simulated
+  no-space condition, injected after the commit's writes are pending and before the engine commit
+  (test: `disk_full_mid_commit_leaves_consistent_db`). A real failure after the engine applied a
+  commit, a partial sync, and how a handle behaves after a real device failure are **not
+  qualified**; a caller should be prepared to close and reopen the database. An error from the
+  engine's commit itself therefore does not say whether the transaction is durable. The two public
+  maintenance calls say so in the error they return (§5). A simulated failure, reported after a
   commit that did apply, is used only to test how such an error is reported.
 - **Crash model precision** — the process-abort and `SIGKILL` tests exercise **process crashes**
   only. They are not a crash qualification, and **power-loss / device** durability is not verified: it
@@ -240,29 +241,31 @@ reported open and refuses nothing; only backup's space preflight enforces.
   lists it stages, reserved before they are allocated. An index segment stages the cleanup keys or
   backfill node ids until it ends, and a scheduler-sized segment takes only what those bytes can
   hold. Reclaim and pruning reserve theirs before they ask for the write lane, and a list that does
-  not fit is refused whole with the typed memory-limit error, changing nothing. Reclaim needs
-  eight bytes for each failed generation it lists and four for that one's new job id; only a larger
-  memory ceiling helps there, since no setting bounds how many failed generations there are.
-  Pruning needs four bytes for each candidate for deletion it lists, a reservation it keeps whole
-  until its last chunk, between chunks too, plus, only while the list is built, four for every
-  `Failed` catalog row with a job id, rows naming the same or a missing job included. To
-  get past a refused pruning, raise the memory ceiling, or reopen with a history cap high enough
-  that only part of the backlog is above it and lower the cap in steps across reopens. A step works
-  only if both of its moments fit: first the references plus one id, four bytes each, while the
-  list is built; then, with the references freed, the four bytes of one id plus the report of a
-  public call (see partial completion below: the size of one `StorageError`, 48 bytes on a 64-bit
-  build today). Pruning deletes in chunks, each its own transaction under the write limits, with the
-  write lane released between them; each chunk counts the history again and reads the catalog again,
-  so it never goes below the cap. A refusal of the list, before the first chunk, deletes nothing; a
-  refusal or failure after a chunk has committed leaves what the committed chunks deleted. Under
-  limits that admit not even one deletion (`max_write_mutations = 0`, or `max_write_bytes` below 4),
-  the first deletion a pruning attempts refuses it with `WriteTooLarge`; a pruning that finds nothing
-  to delete still returns zero. A maintenance writer that must queue reserves its
-  waiter charge, as before, and can still be refused. The exemption is not a bound on the memory
-  those writes use: an index segment's pending bytes are bounded by the write limits and the
-  scheduler batch size, and a pruning chunk's by the write limits, but the pending writes of reclaim
-  are bounded by no write limit, grow with the generations it retires, and their mutation costs
-  remain discarded.
+  not fit is refused whole with the typed memory-limit error, changing nothing. A refusal may be
+  temporary: where other work holds the memory, a later call can succeed at the same ceiling.
+  Reclaim needs eight bytes for each failed generation it lists and four for that one's new job id;
+  where that does not fit even with the store otherwise idle, only a larger memory ceiling helps,
+  since no setting bounds how many failed generations there are, the history cap included. Pruning
+  needs four bytes for each candidate for deletion it lists, a reservation it keeps whole until its
+  last chunk, between chunks too, plus, only while the list is built, four for every `Failed`
+  catalog row with a job id, rows naming the same or a missing job included. To get past a pruning
+  refused even with the store otherwise idle, raise the memory ceiling, or reopen with a history cap
+  high enough that only part of the backlog is above it and lower the cap in steps across reopens. A
+  step works only if both of its moments fit: first the references plus one id, four bytes each,
+  while the list is built; then, with the references freed, the four bytes of one id plus the report
+  of a public call (see partial completion below: the size of one `StorageError`, 48 bytes on a
+  64-bit build today). Pruning deletes in chunks, each its own transaction under the write limits,
+  with the write lane released between them; each chunk counts the history again and reads the
+  catalog again, so it never goes below the cap. A refusal of the list, before the first chunk,
+  deletes nothing; a refusal or failure after a chunk has committed leaves what the committed chunks
+  deleted. Under limits that admit not even one deletion (`max_write_mutations = 0`, or
+  `max_write_bytes` below 4), the first deletion a pruning attempts refuses it with `WriteTooLarge`;
+  a pruning that finds nothing to delete still returns zero. A maintenance writer that must queue
+  reserves its waiter charge, as before, and can still be refused. The exemption is not a bound on
+  the memory those writes use: an index segment's pending bytes are bounded by the write limits and
+  the scheduler batch size, and a pruning chunk's by the write limits, but the pending writes of
+  reclaim are bounded by no write limit, grow with the generations it retires, and their mutation
+  costs remain discarded.
 - **Partial completion of maintenance.** `reclaim_failed_generations` and `prune_index_job_history`
   return a failure that comes before anything of theirs committed as it is, with nothing changed, as
   any transaction does, unless it is the engine's commit itself that failed. Reclamation is one
@@ -271,11 +274,12 @@ reported open and refuses nothing; only backup's space preflight enforces.
   with the number of records those chunks deleted and the outcome `Definite`. A failure of the
   engine's commit itself (I/O, a full device, stopped writes, corruption, a conflict), on any chunk,
   is returned as `StorageError::PartialCompletion`, with the work confirmed durable, the outcome
-  `Unknown` and the failure as its cause. Either way the error code is the cause's, so match on the
-  code and not on the variant. The work confirmed is that of earlier commits only: the `Reclaimed`
-  list is always empty, and the `Pruned` count leaves out the chunk that failed. On a store that is
-  still usable, calling again is safe whether or not the writes landed; a `Corrupt` cause means it is
-  not usable.
+  `Unknown` and the failure as its cause. Either way the error code is the cause's, but `Io`,
+  `NoSpace`, `BackgroundFailure` and `WriteStopped` share one code, so a caller that needs the exact
+  failure or the store's health must look at the typed cause inside `PartialCompletion`. The work
+  confirmed is that of earlier commits only: the `Reclaimed` list is always empty, and the `Pruned`
+  count leaves out the chunk that failed. On a store that is still usable, calling again is safe
+  whether or not the writes landed; a `Corrupt` cause means it is not usable.
   So that the report itself needs no further allocation or reservation after the commit, a public
   call that has something to do also reserves the size of one `StorageError` before it asks for the
   write lane, beside its lists (for pruning, after the references are freed), and is refused like

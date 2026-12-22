@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
+import { staticServer } from '../e2e/static-server.ts';
 import { boundaryBreaches } from './boundaries.ts';
 import {
   entryScript,
@@ -8,6 +9,9 @@ import {
   testReportProblems,
   unsupportedSources,
 } from './checks.ts';
+import { pageLoad } from './browser.ts';
+import { contentProblems } from './content.ts';
+import { loadedSize, loadProblems, sizeProblems } from './load.ts';
 import { installedPackages, lockEntries, registryPackages } from './packages.ts';
 import {
   licenceProblems,
@@ -157,7 +161,7 @@ async function unit(): Promise<number> {
   return results.length;
 }
 
-function build(): number {
+async function build(): Promise<number> {
   // `target` is a link to the build folder; nothing below it may redirect the delete.
   const dist = join(OUTPUT, 'dist');
   for (const path of [dirname(dist), dist]) {
@@ -173,6 +177,8 @@ function build(): number {
     .filter((entry) => entry.isFile())
     .map((entry) => relative(dist, join(entry.parentPath, entry.name)));
   refuse(recordProblems(WORKSPACE, buildRecord(), emitted));
+  const content = emitted.map((path) => contentProblems(path, readFileSync(join(dist, path))));
+  refuse((await Promise.all(content)).flat());
   return emitted.length;
 }
 
@@ -209,6 +215,24 @@ async function licences(): Promise<number> {
   return locked.length;
 }
 
+/** The first load of the built page; the count is of the files measured. */
+async function size(): Promise<number> {
+  const server = await staticServer(join(OUTPUT, 'dist'));
+  try {
+    const load = await pageLoad(server.origin);
+    refuse(loadProblems(server, load));
+    const measured = loadedSize(
+      server.files,
+      server.log.map(({ path }) => path),
+    );
+    console.log(`first load: ${measured.bytes} bytes gzipped`);
+    refuse(sizeProblems(measured.bytes));
+    return measured.files;
+  } finally {
+    await server.close();
+  }
+}
+
 /** In gate order. Each returns how much it checked. */
 export const STAGES: [string, () => number | Promise<number>][] = [
   ['install', install],
@@ -217,5 +241,6 @@ export const STAGES: [string, () => number | Promise<number>][] = [
   ['types', types],
   ['unit', unit],
   ['build', build],
+  ['size', size],
   ['licences', licences],
 ];

@@ -156,6 +156,10 @@ describe('the record', () => {
       `${store}/extra@1.0.0/node_modules/extra/index.js`,
     ];
     expect(shippedPackages(folder, modules).refused).toHaveLength(2);
+    const lock = readFileSync(join(folder, 'pnpm-lock.yaml'), 'utf8');
+    write('pnpm-lock.yaml', `---${lock}---\npackages:\n\nsnapshots:\n`);
+    expect(shippedPackages(folder, ['node_modules/esm/index.js']).refused).toHaveLength(1);
+    write('pnpm-lock.yaml', lock);
     expect(shippedPackages(folder, ['node_modules/esm/index.js']).refused).toEqual([]);
   });
 

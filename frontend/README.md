@@ -23,7 +23,14 @@ pnpm gate                  # every stage, in order
 pnpm gate --only lint      # one stage; not a gate result
 ```
 
-Stages so far: install, format, lint, types, unit, build, licences. Install and licences ask the
+The size stage needs the headless browser, installed once with
+`pnpm exec playwright install --only-shell chromium` (a download).
+
+Stages so far: install, format, lint, types, unit, build, size, licences. Install and licences ask the
 public npm registry about every locked package, so they need the network. The build holds the
-notices of what it ships in `THIRD-PARTY-NOTICES.txt`; `licences` reads the last build. Built and test output goes to
+notices of what it ships in `THIRD-PARTY-NOTICES.txt`; `size` and `licences` read the last build. `build`
+also refuses inline code, `eval`, telemetry calls and external references in what it emits. `size`
+loads the built page from a server on 127.0.0.1 that sends the database server's page headers, allows
+requests for built files only (the page must set `data-ready` on its root element when its first
+work is done), fails on any policy violation (in workers too), and limits what was loaded to 1,048,576 bytes gzipped. Built and test output goes to
 `target/frontend/` in the repository root; a file written anywhere else fails the gate.

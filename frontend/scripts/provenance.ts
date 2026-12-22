@@ -47,7 +47,12 @@ function shippedPackage(folder: string): Shipped {
 export function shippedPackages(workspace: string, modules: string[]) {
   const id = ({ name, version }: { name: string; version: string }) => `${name}@${version}`;
   const lock = readFileSync(join(workspace, 'pnpm-lock.yaml'), 'utf8');
-  const locked = new Set(lockEntries(lock).map(id));
+  // pnpm's own entries lock the package manager, not anything the project ships.
+  const locked = new Set(
+    lockEntries(lock)
+      .filter((entry) => !entry.manager)
+      .map(id),
+  );
   const known = installedPackages(workspace).filter((found) => locked.has(id(found)));
   const folders = new Set<string>();
   const refused: string[] = [];

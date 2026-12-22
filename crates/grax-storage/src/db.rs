@@ -156,7 +156,9 @@ pub struct WriteLimits {
     /// **terminal** (`Online`/`Failed`/`Cancelled`/`Removed`) rows exist, [`Database::prune_index_job_history`]
     /// deletes the oldest excess by `IndexJobId` (allocation order == chronological order). Active
     /// (`Building`/`Dropping`) rows are never counted against this bound and never pruned,
-    /// regardless of how old they are relative to newer terminal rows.
+    /// regardless of how old they are relative to newer terminal rows. A terminal row that a
+    /// `Failed` generation's catalog row names is counted but not deleted, because reclaiming that
+    /// generation needs it, so the history can exceed the bound while such rows outnumber it.
     pub max_index_job_history: u32,
 }
 
@@ -2409,6 +2411,11 @@ impl Database {
     /// "lowest id among the terminal ones" — no separate timestamp is needed. `Building`/`Dropping`
     /// rows are excluded from the count entirely and never removed, however old they are relative to
     /// newer terminal rows (an active job id is never "in the way" of this bound).
+    ///
+    /// A terminal row that a `Failed` generation's catalog row names is never removed, because
+    /// [`Database::reclaim_failed_generations`] needs it. It still counts toward the bound, so the
+    /// next oldest rows are removed in its place, and the history stays above the bound while such
+    /// rows outnumber it.
     /// A cheap read-only pre-check skips opening a write transaction on a tick where the bound
     /// already holds, which is the common case once a database is caught up.
     pub fn prune_index_job_history(&self) -> Result<u64, StorageError> {
@@ -2440,8 +2447,9 @@ impl Database {
     }
 
     /// The admitted-phase body of [`Database::prune_index_job_history_inner`]: a fresh
-    /// transactional rescan under the already-reserved maintenance permit, removing the lowest
-    /// `excess` terminal `IndexJobId`s if the cap is still exceeded, then one commit if anything was
+    /// transactional rescan under the already-reserved maintenance permit, removing at most `excess`
+    /// of the lowest terminal `IndexJobId`s that no `Failed` catalog row names if the cap is still
+    /// exceeded, then one commit if anything was
     /// removed or a rollback (with no `commit_seq` advance) otherwise. Factored out privately (Phase
     /// R Slice 5 sub-slice 5e Story 2) so a focused test can invoke this exact phase directly
     /// against a state manufactured after the cheap read-only precheck already ran — proving the
@@ -2450,21 +2458,27 @@ impl Database {
     /// per-id point delete begins, so a point-write family handle never coexists with the batch's
     /// own open `index_jobs` table.
     fn run_prune_admitted_phase(w: WriteTxn<'_>, cap: u32) -> Result<u64, StorageError> {
-        let mut terminal: Vec<u32> = {
+        let (terminal, excess) = {
             let batch = w.session().mutation_batch()?;
-            scan_terminal_index_job_ids(&batch)?
+            let mut terminal = scan_terminal_index_job_ids(&batch)?;
+            // Taken before the named rows are set aside: they count toward the cap.
+            let excess = terminal.len().saturating_sub(cap as usize);
+            if excess > 0 {
+                terminal.sort_unstable(); // ascending IndexJobId == chronological order
+                remove_reclaim_references(&batch, &mut terminal)?;
+            }
+            (terminal, excess)
         };
-        let excess = terminal.len().saturating_sub(cap as usize);
-        if excess == 0 {
+        let doomed = &terminal[..excess.min(terminal.len())];
+        if doomed.is_empty() {
             w.rollback();
             return Ok(0);
         }
-        terminal.sort_unstable(); // ascending IndexJobId == chronological order
-        for &job_id in &terminal[..excess] {
+        for &job_id in doomed {
             ddl_remove_index_job(w.session(), job_id)?;
         }
         w.commit()?;
-        Ok(excess as u64)
+        Ok(doomed.len() as u64)
     }
 
     /// The database's shared, engine-wide memory governor (ADR-058/070). This is the **single**
@@ -5970,6 +5984,99 @@ fn scan_catalog_ids_by_state(
     Ok(out)
 }
 
+/// The job record a catalog row's reclamation will read. Reclamation takes the target's label and
+/// property from that record, so pruning must keep every record this names.
+fn reclaim_reference(row: &CatalogRow) -> Option<IndexJobId> {
+    if row.state == IndexState::Failed {
+        row.job_id
+    } else {
+        None
+    }
+}
+
+/// Removes from `ids`, which is sorted ascending, every job a catalog row's reclamation will read.
+fn remove_reclaim_references(
+    local: &impl BorrowingTraversal,
+    ids: &mut Vec<u32>,
+) -> Result<(), StorageError> {
+    let mut cursor = local.traverse(CfId::IndexCatalog, TraversalBounds::UNBOUNDED)?;
+    while let Some(entry) = cursor.next_entry()? {
+        let row: CatalogRow = decode(entry.value())?;
+        if let Some(job_id) = reclaim_reference(&row) {
+            if let Ok(at) = ids.binary_search(&job_id.get()) {
+                ids.remove(at);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Everything one reclamation writes, read and priced before any of it is written.
+struct ReclaimPlan {
+    /// The `(label, prop)` mapping to withdraw, if it still points at the generation.
+    withdraw: Option<(u32, u32)>,
+    cleanup_job_id: u32,
+    job: JobRecord,
+    row: CatalogRow,
+    cost: WriteCost,
+}
+
+/// Reads what [`apply_reclaim_failed_generation`] would write, or `None` if it writes nothing.
+fn plan_reclaim_failed_generation(
+    session: &SelectedWriteSession<'_>,
+    index_id: u32,
+    generation: u32,
+) -> Result<Option<ReclaimPlan>, StorageError> {
+    let Some(row) = crate::read::index_catalog(session, index_id, generation)? else {
+        return Ok(None);
+    };
+    let Some(old_job_id) = reclaim_reference(&row) else {
+        return Ok(None);
+    };
+    let Some(old_job) = ddl_read_registered_job(session, old_job_id.get())? else {
+        return Ok(None);
+    };
+    let (label, prop) = (old_job.label.get(), old_job.prop.get());
+    let still_mapped = crate::read::index_definition(session, label, prop)?
+        == Some((IndexId(index_id), Generation(generation)));
+    let cleanup_job_id = u32::try_from(crate::read::meta_u64(session, M_NEXT_INDEX_JOB)?)
+        .map_err(|_| StorageError::CounterOverflow(M_NEXT_INDEX_JOB))?;
+    let job = JobRecord {
+        kind: JobKind::Drop,
+        index_id: IndexId(index_id),
+        generation: Generation(generation),
+        label: old_job.label,
+        prop: old_job.prop,
+        status: JobStatus::Dropping,
+        error: None,
+        progress: None,
+    };
+    let row = CatalogRow {
+        state: IndexState::Dropping,
+        error: row.error,
+        watermark: None,
+        job_id: Some(IndexJobId(cleanup_job_id)),
+    };
+
+    // Priced apart from the `ddl_*` helpers, so that applying the plan can check one against the
+    // other: the definition key, the counter value, then each record with its key.
+    let mut cost = WriteCost::default();
+    if still_mapped {
+        cost.add(1, 8);
+    }
+    cost.add(1, 8);
+    cost.add(1, 4 + encode(&job)?.len() as u64);
+    cost.add(1, 8 + encode(&row)?.len() as u64);
+
+    Ok(Some(ReclaimPlan {
+        withdraw: still_mapped.then_some((label, prop)),
+        cleanup_job_id,
+        job,
+        row,
+        cost,
+    }))
+}
+
 /// Retire one bare `Failed` generation to `Dropping` with a fresh cleanup job (see
 /// [`Database::reclaim_failed_generations`]) — mirrors `apply_create_index`'s `Failed` branch
 /// exactly, minus registering a replacement generation, since there is no create request driving
@@ -5989,19 +6096,10 @@ fn apply_reclaim_failed_generation(
     index_id: u32,
     generation: u32,
 ) -> Result<Option<(u32, WriteCost)>, StorageError> {
+    let Some(plan) = plan_reclaim_failed_generation(session, index_id, generation)? else {
+        return Ok(None);
+    };
     let mut cost = WriteCost::default();
-    let Some(row) = crate::read::index_catalog(session, index_id, generation)? else {
-        return Ok(None);
-    };
-    if row.state != IndexState::Failed {
-        return Ok(None);
-    }
-    let Some(old_job_id) = row.job_id else {
-        return Ok(None);
-    };
-    let Some(old_job) = ddl_read_registered_job(session, old_job_id.get())? else {
-        return Ok(None);
-    };
 
     // Withdraw `index_by_definition` for this (label, prop) — exactly as `DROP INDEX` does before
     // moving a generation to `Dropping`. Reclaim is an autonomous drop of a failed index; without
@@ -6009,44 +6107,21 @@ fn apply_reclaim_failed_generation(
     // later `CREATE`/`DROP INDEX` on the same (label, prop) would fault with `corrupt_catalog_missing`.
     // Guarded on the mapping still pointing *here*, so a retry that already remapped (label, prop) to
     // a newer generation is never clobbered.
-    let still_mapped =
-        crate::read::index_definition(session, old_job.label.get(), old_job.prop.get())?
-            == Some((IndexId(index_id), Generation(generation)));
-    if still_mapped {
-        cost.merge(ddl_remove_index_definition(
-            session,
-            old_job.label.get(),
-            old_job.prop.get(),
-        )?);
+    if let Some((label, prop)) = plan.withdraw {
+        cost.merge(ddl_remove_index_definition(session, label, prop)?);
     }
 
     let (cleanup_job_id, c) = ddl_alloc_u32(session, M_NEXT_INDEX_JOB)?;
+    debug_assert_eq!(cleanup_job_id, plan.cleanup_job_id);
     cost.merge(c);
-    cost.merge(ddl_set_index_job(
-        session,
-        cleanup_job_id,
-        &JobRecord {
-            kind: JobKind::Drop,
-            index_id: IndexId(index_id),
-            generation: Generation(generation),
-            label: old_job.label,
-            prop: old_job.prop,
-            status: JobStatus::Dropping,
-            error: None,
-            progress: None,
-        },
-    )?);
+    cost.merge(ddl_set_index_job(session, cleanup_job_id, &plan.job)?);
     cost.merge(ddl_set_index_catalog(
-        session,
-        index_id,
-        generation,
-        &CatalogRow {
-            state: IndexState::Dropping,
-            error: row.error,
-            watermark: None,
-            job_id: Some(IndexJobId(cleanup_job_id)),
-        },
+        session, index_id, generation, &plan.row,
     )?);
+    debug_assert_eq!(
+        (cost.mutations, cost.bytes),
+        (plan.cost.mutations, plan.cost.bytes)
+    );
     Ok(Some((cleanup_job_id, cost)))
 }
 
@@ -8936,6 +9011,69 @@ mod phase5_tests {
         );
         read.rollback();
 
+        owned.close().unwrap();
+    }
+
+    /// A catalog row that does not decode may name any terminal job, so pruning must delete
+    /// nothing. At the bound it does not read the catalog at all.
+    #[test]
+    fn pruning_refuses_an_undecodable_catalog_row_only_above_the_cap() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("prune-undecodable-row").unwrap(),
+        );
+        let limits = WriteLimits {
+            max_index_job_history: 2,
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let add_terminal_job = |w: &WriteTxn<'_>| {
+            let job_id = w.next_index_job_id().unwrap();
+            let record = JobRecord {
+                kind: JobKind::Create,
+                index_id: IndexId(1),
+                generation: Generation(1),
+                label: LabelId(1),
+                prop: PropKeyId(2),
+                status: JobStatus::Online,
+                error: None,
+                progress: None,
+            };
+            w.set_index_job(job_id, &record).unwrap();
+        };
+
+        let w = db.begin_write().unwrap();
+        add_terminal_job(&w);
+        add_terminal_job(&w);
+        w.batch()
+            .unwrap()
+            .blind_put(
+                CfId::IndexCatalog,
+                LogicalValue::Bytes(&k_gen(1, 1)),
+                LogicalValue::Bytes(&[0xff]),
+            )
+            .unwrap();
+        w.commit().unwrap();
+
+        let rows = db.store_rows_for_test().unwrap();
+        let commit_seq = db.commit_seq().unwrap();
+        assert_eq!(db.prune_index_job_history().unwrap(), 0);
+        assert_eq!(db.store_rows_for_test().unwrap(), rows);
+        assert_eq!(db.commit_seq().unwrap(), commit_seq);
+
+        let w = db.begin_write().unwrap();
+        add_terminal_job(&w);
+        w.commit().unwrap();
+
+        let rows = db.store_rows_for_test().unwrap();
+        let commit_seq = db.commit_seq().unwrap();
+        let pruned = db.prune_index_job_history();
+        assert!(matches!(pruned, Err(StorageError::Codec(_))), "{pruned:?}");
+        assert_eq!(db.store_rows_for_test().unwrap(), rows);
+        assert_eq!(db.commit_seq().unwrap(), commit_seq);
         owned.close().unwrap();
     }
 

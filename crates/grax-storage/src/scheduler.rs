@@ -166,7 +166,9 @@ pub(crate) struct SchedulerShared {
     /// Runtime-neutral shutdown token bridged to `stop` (Slice 03): `begin_shutdown` cancels it so a
     /// maintenance acquisition still *queued* for the write lane is dropped promptly (typed
     /// `Cancelled`) instead of blocking behind a foreground writer. An already-acquired bounded
-    /// segment is unaffected and runs to its definitive commit. Fresh per spawn (each
+    /// segment is unaffected: a commit once begun is not interrupted, and its result is never
+    /// reinterpreted as a cancellation or an expiry. A failure before the engine's commit changed
+    /// nothing; an error from that commit leaves the outcome unknown. Fresh per spawn (each
     /// `SchedulerShared::new`), so a later reopen starts with an un-cancelled token.
     shutdown: CancellationToken,
     wake: WakeSignal,
@@ -807,7 +809,7 @@ fn jittered(backoff: Duration) -> Duration {
 #[cfg(test)]
 mod phase5_tests {
     use super::*;
-    use crate::{IndexReadProduct, IndexState};
+    use crate::{FaultPlan, IndexReadProduct, IndexState};
     use grax_core::{LabelId, PropKeyId, Value};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
@@ -927,6 +929,65 @@ mod phase5_tests {
         assert!(matches!(report, Err(StorageError::Io(_))));
         assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
         assert!(!is_resource_refusal(&StorageError::Cancelled));
+    }
+
+    /// A store that keeps one terminal job, with the faults of `plan`.
+    fn faulted(tag: &str, plan: &FaultPlan) -> OwnedTemporaryDatabase<Arc<Database>> {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        let limits = crate::WriteLimits {
+            max_index_job_history: 1,
+            ..Default::default()
+        };
+        OwnedTemporaryDatabase::create(&authority, |path| {
+            let memory = crate::MemoryConfig::default();
+            Database::create_with_fault_plan_and_config_for_test(path, plan.clone(), limits, memory)
+                .map(Arc::new)
+        })
+        .unwrap()
+    }
+
+    /// Runs one tick whose next commit applies and then fails, and asserts that the tick reports
+    /// that commit's cause as it is, not a partial completion, with the commit in place.
+    fn tick_reports_the_cause(db: &Database, plan: &FaultPlan) {
+        let seq = db.commit_seq().unwrap();
+        plan.arm_after_commit_failure();
+        let report = run_tick(db, &SchedulerShared::new(), 4, &mut None);
+        assert!(
+            matches!(&report, Err(StorageError::Io(cause)) if cause.contains("after the commit")),
+            "{:?}",
+            report.map(|_| ())
+        );
+        assert_eq!(db.commit_seq().unwrap(), seq + 1);
+        assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
+    }
+
+    #[test]
+    fn a_reclamation_commit_with_an_unknown_outcome_ends_the_tick_with_its_cause() {
+        let plan = FaultPlan::new();
+        let owned = faulted("tick-reclaim-unknown", &plan);
+        let db = owned.handle();
+        let props = BTreeMap::from([(PropKeyId(1), Value::Map(Default::default()))]);
+        db.create_node(vec![LabelId(1)], props).unwrap();
+        let job = db.create_index(LabelId(1), PropKeyId(1)).unwrap();
+        while db.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
+
+        tick_reports_the_cause(db, &plan);
+    }
+
+    #[test]
+    fn a_pruning_commit_with_an_unknown_outcome_ends_the_tick_with_its_cause() {
+        let plan = FaultPlan::new();
+        let owned = faulted("tick-prune-unknown", &plan);
+        let db = owned.handle();
+        for label in [LabelId(1), LabelId(2)] {
+            let props = BTreeMap::from([(PropKeyId(1), Value::Int(1))]);
+            db.create_node(vec![label], props).unwrap();
+            let job = db.create_index(label, PropKeyId(1)).unwrap();
+            while db.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
+        }
+
+        tick_reports_the_cause(db, &plan);
     }
 
     /// A refusal to admit pruning is a tolerated step of an otherwise ordinary tick: the tick returns

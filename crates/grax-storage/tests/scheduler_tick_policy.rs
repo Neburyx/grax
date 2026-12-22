@@ -217,8 +217,9 @@ fn a_refusal_to_queue_for_reclamation_is_tolerated() {
     // Only the discovery batch fits beside the scheduler, so a maintenance acquisition that must
     // queue behind the foreground writer cannot take its waiter charge. The probe runs in a worker the test can walk
     // away from: were it admitted it would wait on the lane the test holds.
-    // Besides the batch, the twelve bytes reclamation lists its one generation in.
-    let (squeezed, stand_in) = squeeze(db, JOB_BYTES + 12);
+    // Besides the batch, the twelve bytes reclamation lists its one generation in, and the 48 a
+    // public call holds to report an unknown commit.
+    let (squeezed, stand_in) = squeeze(db, JOB_BYTES + 12 + 48);
     let (sender, receiver) = std::sync::mpsc::channel();
     let probe = {
         let db = db.clone();
@@ -244,6 +245,8 @@ fn a_refusal_to_queue_for_reclamation_is_tolerated() {
     }
     assert_eq!(rows(db), before);
     drop(stand_in);
+    // The scheduler takes no report, so take those bytes back before it starts.
+    let _report = db.governor().try_reserve(MemoryOwner::Query, 48).unwrap();
     let s = spawn(db, parked());
     // Rebound after the scheduler so the lane is released first on every exit path.
     let held = held;

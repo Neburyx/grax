@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 const PROP: PropKeyId = PropKeyId(1);
 const BOUND: Duration = Duration::from_secs(10);
+/// What a public call holds to report an unknown commit: one `StorageError`.
+const SLOT: usize = 48;
 
 type Owned = OwnedTemporaryDatabase<Database>;
 type Ids = (IndexId, Generation);
@@ -120,7 +122,14 @@ fn the_references_and_then_the_list_are_reserved_and_both_released() {
 
     let log = logged(|| assert_eq!(db.prune_index_job_history().unwrap(), 2));
 
-    assert_eq!(log, [("prune references", 4), ("prune scope", 12)]);
+    assert_eq!(
+        log,
+        [
+            ("prune references", 4),
+            ("prune scope", 12),
+            ("report slot", 8 + SLOT)
+        ]
+    );
     assert_eq!(staged(db), 0);
     assert_eq!(present(db, cycled), [false, false]);
     assert_eq!(present(db, [named]), [true]);
@@ -136,7 +145,7 @@ fn with_nothing_named_only_the_list_is_reserved() {
 
     let log = logged(|| assert_eq!(db.prune_index_job_history().unwrap(), 3));
 
-    assert_eq!(log, [("prune scope", 12)]);
+    assert_eq!(log, [("prune scope", 12), ("report slot", 12 + SLOT)]);
     assert_eq!(staged(db), 0);
     owned.close().unwrap();
 }
@@ -148,9 +157,10 @@ fn a_list_that_does_not_fit_is_refused_whole_and_one_that_fits_needs_no_pending_
     let (named, cycled) = three(db);
     let (rows, seq) = (db.store_rows_for_test().unwrap(), db.commit_seq().unwrap());
 
-    // What an empty node charges, measured with memory to spare.
+    // What a node larger than the room left charges, measured with memory to spare.
+    let node = || BTreeMap::from([(PROP, Value::Str("x".repeat(1024)))]);
     let w = db.begin_write().unwrap();
-    w.create_node(vec![], BTreeMap::new()).unwrap();
+    w.create_node(vec![], node()).unwrap();
     let pending = db.governor().in_use_by(MemoryOwner::WriteOverlay);
     drop(w);
 
@@ -172,10 +182,11 @@ fn a_list_that_does_not_fit_is_refused_whole_and_one_that_fits_needs_no_pending_
         drop(squeeze);
     }
 
-    let _squeeze = leave(db, 12);
+    // The list of 8 and the slot; the 4 reference bytes are gone before the slot is taken.
+    let _squeeze = leave(db, 8 + SLOT);
     let held = db.governor().in_use();
     let w = db.begin_write().unwrap();
-    let refused = w.create_node(vec![], BTreeMap::new());
+    let refused = w.create_node(vec![], node());
     assert!(
         matches!(
             refused,
@@ -432,14 +443,18 @@ fn the_list_is_held_into_the_commit_and_freed_before_the_lane_passes_on() {
         || db.prune_index_job_history(),
         move || {
             wait_until(|| unblock.0.blocked_commit_arrivals() == 1);
-            assert_eq!(staged(db), 8, "held at the native commit");
+            assert_eq!(staged(db), 8 + SLOT, "held at the native commit");
             drop(unblock);
         },
     );
 
     assert_eq!(result.unwrap(), 2);
-    assert_eq!(parked, 8, "the references are already gone");
-    assert_eq!((seen, at_end), (0, Some(0)));
+    assert_eq!(parked, 8 + SLOT, "the references are already gone");
+    assert_eq!(at_end, Some(SLOT), "the list is freed, the slot remains");
+    assert!(
+        seen == 0 || seen == SLOT,
+        "the list outlived the lane: {seen}"
+    );
     owned.close().unwrap();
 }
 
@@ -455,8 +470,12 @@ fn the_list_is_freed_before_a_rollback_hands_the_lane_on() {
     let (result, parked, seen, at_end) = handed_over(db, || db.prune_index_job_history(), || {});
 
     assert_eq!(result.unwrap(), 0);
-    assert_eq!(parked, 4);
-    assert_eq!((seen, at_end), (0, Some(0)));
+    assert_eq!(parked, 4 + SLOT);
+    assert_eq!(at_end, Some(SLOT), "the list is freed, the slot remains");
+    assert!(
+        seen == 0 || seen == SLOT,
+        "the list outlived the lane: {seen}"
+    );
     owned.close().unwrap();
 }
 
@@ -472,7 +491,11 @@ fn a_failed_commit_changes_nothing_and_frees_the_list_first() {
     let (refused, parked, seen, at_end) = handed_over(db, || db.prune_index_job_history(), || {});
 
     assert!(matches!(refused, Err(StorageError::Io(_))), "{refused:?}");
-    assert_eq!((parked, seen, at_end), (8, 0, Some(0)));
+    assert_eq!((parked, at_end), (8 + SLOT, Some(SLOT)));
+    assert!(
+        seen == 0 || seen == SLOT,
+        "the list outlived the lane: {seen}"
+    );
     assert_eq!(db.governor().in_use(), held);
     assert_eq!(db.store_rows_for_test().unwrap(), rows);
     assert_eq!(db.commit_seq().unwrap(), seq);

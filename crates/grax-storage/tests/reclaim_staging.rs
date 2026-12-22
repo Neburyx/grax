@@ -19,6 +19,8 @@ type Failed = (IndexId, Generation, IndexJobId);
 const BOUND: Duration = Duration::from_secs(10);
 /// Eight bytes for each listed generation and four for its new job id, for three of them.
 const LISTS: usize = 3 * 12;
+/// What a public call holds to report an unknown commit: one `StorageError`.
+const SLOT: usize = 48;
 
 fn owned(tag: &str) -> Owned {
     let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
@@ -137,9 +139,9 @@ fn the_lists_fit_exactly_and_the_writes_are_not_charged_as_a_pending_batch() {
     w.create_node(vec![], node()).unwrap();
     let charge = gov.in_use_by(MemoryOwner::WriteOverlay) - held;
     drop(w);
-    assert!(charge > LISTS, "not vacuous: {charge}");
+    assert!(charge > LISTS + SLOT, "not vacuous: {charge}");
 
-    let occupied = occupy(db, LISTS);
+    let occupied = occupy(db, LISTS + SLOT);
     let w = db.begin_write().unwrap();
     let refused = w.create_node(vec![], node());
     assert!(
@@ -154,7 +156,7 @@ fn the_lists_fit_exactly_and_the_writes_are_not_charged_as_a_pending_batch() {
     assert_eq!(targets(db, &ids), all.map(|(i, g, _)| (i, g)));
     assert_eq!(all.map(|f| state(db, f)), [IndexState::Dropping; 3]);
     assert_eq!(staged(db), 0);
-    assert_eq!(gov.cap() - gov.in_use(), LISTS);
+    assert_eq!(gov.cap() - gov.in_use(), LISTS + SLOT);
     drop(occupied);
     owned.close().unwrap();
 }
@@ -262,12 +264,12 @@ fn both_lists_are_held_into_the_commit_and_the_frontier_is_freed_under_the_permi
 
     let (ids, held, at_end) = parked(db, move || {
         wait_until(|| unblock.0.blocked_commit_arrivals() == 1);
-        assert_eq!(staged(db), LISTS, "held at the native commit");
+        assert_eq!(staged(db), LISTS + SLOT, "held at the native commit");
         drop(unblock);
     });
 
     let ids = ids.unwrap();
-    assert_eq!((held, at_end), (LISTS, Some(3 * 4)));
+    assert_eq!((held, at_end), (LISTS + SLOT, Some(3 * 4 + SLOT)));
     assert_eq!(targets(db, &ids), all.map(|(i, g, _)| (i, g)));
     assert_eq!(staged(db), 0);
     owned.close().unwrap();
@@ -284,7 +286,7 @@ fn a_failed_commit_changes_nothing_and_releases_both_lists() {
     let (refused, held, at_end) = parked(db, || {});
 
     assert!(matches!(refused, Err(StorageError::Io(_))), "{refused:?}");
-    assert_eq!((held, at_end), (LISTS, Some(3 * 4)));
+    assert_eq!((held, at_end), (LISTS + SLOT, Some(3 * 4 + SLOT)));
     assert_eq!(db.governor().in_use(), in_use);
     assert_eq!(untouched(db), before);
     owned.close().unwrap();
@@ -337,7 +339,7 @@ fn only_what_was_listed_and_is_still_failed_is_retired() {
     });
 
     let newcomer = newcomer.get().unwrap();
-    assert_eq!(listed, 4 * 12);
+    assert_eq!(listed, 4 * 12 + SLOT);
     assert_eq!(
         targets(db, &ids.unwrap()),
         [(kept.0, kept.1), (moved.0, moved.1)]
@@ -373,7 +375,7 @@ fn a_wholly_stale_list_commits_nothing() {
     });
 
     assert_eq!(ids.unwrap(), vec![]);
-    assert_eq!((listed, at_end), (LISTS, Some(3 * 4)));
+    assert_eq!((listed, at_end), (LISTS + SLOT, Some(3 * 4 + SLOT)));
     assert_eq!(db.commit_seq().unwrap(), seq.get());
     assert_eq!(staged(db), 0);
     owned.close().unwrap();

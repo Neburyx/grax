@@ -220,10 +220,10 @@ pub(super) fn assert_layout_rejection(error: &StorageError, finding: LayoutFindi
     }
 }
 
-pub(super) fn expect_err<T>(result: Result<T, StorageError>) -> StorageError {
+pub(super) fn expect_err<T>(result: Result<T, impl Into<StorageError>>) -> StorageError {
     match result {
         Ok(_) => panic!("expected an error"),
-        Err(error) => error,
+        Err(error) => error.into(),
     }
 }
 

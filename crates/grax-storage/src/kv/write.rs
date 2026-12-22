@@ -1,10 +1,33 @@
 //! Backend-neutral write-session terminal contract.
 
-use crate::StorageError;
+use crate::{CommitOutcome, StorageError};
 
 use super::{batch::MutationBatch, codec::LogicalValue, family::CfId, point::PointRead};
 
 pub(crate) type SelectedWriteSession<'db> = super::rocks_impl::RocksWriteSession<'db>;
+
+/// A failed commit, and whether the step that failed can have changed the store. Anything converted
+/// from a [`StorageError`] failed ahead of the engine's commit.
+#[derive(Debug)]
+pub(crate) struct CommitError {
+    pub(crate) error: StorageError,
+    pub(crate) outcome: CommitOutcome,
+}
+
+impl From<StorageError> for CommitError {
+    fn from(error: StorageError) -> Self {
+        Self {
+            error,
+            outcome: CommitOutcome::Definite,
+        }
+    }
+}
+
+impl From<CommitError> for StorageError {
+    fn from(failure: CommitError) -> Self {
+        failure.error
+    }
+}
 
 /// Consuming terminals for one exclusively owned write session.
 pub(crate) trait WriteSession: PointRead + Sized {
@@ -47,7 +70,7 @@ pub(crate) trait WriteSession: PointRead + Sized {
     /// own shape; every other family remains outside this boundary.
     fn blind_delete(&self, family: CfId, key: LogicalValue<'_>) -> Result<(), StorageError>;
 
-    fn commit(self) -> Result<u64, StorageError>;
+    fn commit(self) -> Result<u64, CommitError>;
 
     fn rollback(self);
 }

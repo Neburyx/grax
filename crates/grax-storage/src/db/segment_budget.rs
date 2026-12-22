@@ -1,7 +1,7 @@
 //! The write caps a maintenance segment is held to, shared with `WriteTxn::charge`.
 
 use super::{WriteCost, WriteLimits};
-use crate::StorageError;
+use crate::{CommitOutcome, MaintenanceProgress, StorageError};
 #[cfg(any(test, feature = "fault-injection"))]
 use grax_core::ResourceLimit;
 use grax_core::{MemoryGovernor, MemoryOwner, Reservation};
@@ -52,6 +52,41 @@ pub(super) fn staged_list<T>(
     observe_staging(list, governor);
     Ok(StagedList {
         items: Vec::with_capacity(capacity),
+        _reserved: reserved,
+    })
+}
+
+/// The box a public maintenance call reports the cause of an unknown commit in, allocated and
+/// reserved before that commit so that the report itself needs no further allocation or
+/// reservation (the cause's own text may still be allocated). `cause` is declared first.
+pub(super) struct ReportSlot {
+    cause: Box<StorageError>,
+    _reserved: Reservation,
+}
+
+impl ReportSlot {
+    /// The partial completion for a commit that failed with `cause` and may have landed. The box
+    /// goes to the caller, and its reservation ends here.
+    pub(super) fn unknown(
+        mut self,
+        done: MaintenanceProgress,
+        cause: StorageError,
+    ) -> StorageError {
+        *self.cause = cause;
+        StorageError::PartialCompletion {
+            done,
+            outcome: CommitOutcome::Unknown,
+            cause: self.cause,
+        }
+    }
+}
+
+/// Reserves the bytes of one report slot and allocates it, holding a placeholder that owns no heap.
+pub(super) fn report_slot(governor: &MemoryGovernor) -> Result<ReportSlot, StorageError> {
+    let reserved = governor.try_reserve(MemoryOwner::JobStaging, size_of::<StorageError>())?;
+    observe_staging("report slot", governor);
+    Ok(ReportSlot {
+        cause: Box::new(StorageError::Cancelled),
         _reserved: reserved,
     })
 }

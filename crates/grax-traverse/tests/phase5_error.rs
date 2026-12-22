@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 
 use grax_core::{EdgeId, ErrorCode, LabelId, MemoryOwner, NodeId, PropKeyId, ResourceLimit};
-use grax_storage::{IndexJobId, StorageError};
+use grax_storage::{CommitOutcome, IndexJobId, MaintenanceProgress, StorageError};
 use grax_topology::TopologyError;
 use grax_traverse::{map_write_error, TraverseError};
 
@@ -26,6 +26,7 @@ const LIMIT: ResourceLimit = ResourceLimit {
 /// as it breaks `map_write_error`.
 fn storage_variant(e: &StorageError) -> &'static str {
     match e {
+        StorageError::PartialCompletion { .. } => "PartialCompletion",
         StorageError::Io(_) => "Io",
         StorageError::Codec(_) => "Codec",
         StorageError::Corrupt(_) => "Corrupt",
@@ -60,6 +61,11 @@ fn storage_variant(e: &StorageError) -> &'static str {
 
 fn every_storage_error() -> Vec<StorageError> {
     vec![
+        StorageError::PartialCompletion {
+            done: MaintenanceProgress::Pruned(0),
+            outcome: CommitOutcome::Unknown,
+            cause: Box::new(StorageError::Io("cause".to_owned())),
+        },
         StorageError::Io("io".to_owned()),
         StorageError::Codec("codec".to_owned()),
         StorageError::Corrupt(CORRUPT_SECRET.to_owned()),
@@ -472,7 +478,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
     let names: BTreeSet<_> = all.iter().map(storage_variant).collect();
     assert_eq!(
         names.len(),
-        29,
+        30,
         "every StorageError variant is constructed once"
     );
 
@@ -492,7 +498,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
         }
         wrapped += 1;
     }
-    assert_eq!(wrapped, 28);
+    assert_eq!(wrapped, 29);
 }
 
 #[test]

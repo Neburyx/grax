@@ -31,7 +31,7 @@ use crate::kv::traversal::{
     BorrowingCursor, BorrowingTraversal, OwnedTraversal, SnapshotDiagnostics, SnapshotTraversal,
     TraversalBound, TraversalBounds, TraversalEntry,
 };
-use crate::kv::write::{SelectedWriteSession, WriteSession};
+use crate::kv::write::{CommitError, SelectedWriteSession, WriteSession};
 mod maintenance;
 
 use crate::lock::{DatabaseAdmission, PathLock};
@@ -48,7 +48,9 @@ use crate::record::{decode, encode, EdgeRecord, NodeRecord};
 use crate::registry::{TxnKind, TxnRegistry};
 use crate::scheduler::SchedulerShared;
 use crate::tables::*;
-use crate::{LocalRead, SnapshotRead, StorageError, TopologyReadProduct};
+use crate::{
+    CommitOutcome, LocalRead, MaintenanceProgress, SnapshotRead, StorageError, TopologyReadProduct,
+};
 use grax_core::{
     CancellationToken, DatabaseId, Deadline, EdgeId, EdgeSnapshot, LabelId, MemoryGovernor,
     MemoryOwner, NodeId, NodeSnapshot, PropKeyId, RelTypeId, Reservation, Value,
@@ -71,9 +73,9 @@ mod shutdown;
 #[cfg(any(test, feature = "fault-injection"))]
 use segment_budget::note_staged_nodes;
 use segment_budget::{
-    check_write_caps, staged_list, SegmentBudget, StagedList, CREATE_SEGMENT_FIXED_MUTATIONS,
-    DROP_SEGMENT_FIXED_MUTATIONS, PROP_INDEX_ENTRY_FIXED_BYTES, PROP_INDEX_ENTRY_MAX_MUTATIONS,
-    PROP_INDEX_ENTRY_MIN_FIXED_BYTES,
+    check_write_caps, report_slot, staged_list, ReportSlot, SegmentBudget, StagedList,
+    CREATE_SEGMENT_FIXED_MUTATIONS, DROP_SEGMENT_FIXED_MUTATIONS, PROP_INDEX_ENTRY_FIXED_BYTES,
+    PROP_INDEX_ENTRY_MAX_MUTATIONS, PROP_INDEX_ENTRY_MIN_FIXED_BYTES,
 };
 
 type PropMap = BTreeMap<grax_core::PropKeyId, Value>;
@@ -1963,8 +1965,10 @@ impl Database {
     /// should be able to claim. `cancel` (Slice 03) makes only the lane **wait** cancellable: the
     /// scheduler passes its shutdown token so a maintenance acquisition still queued when shutdown is
     /// requested is removed promptly instead of blocking behind a foreground writer; `None` is the
-    /// uncontrolled Phase 3 path. An already-acquired permit is unaffected either way — the bounded
-    /// segment runs to its definitive commit/rollback.
+    /// uncontrolled Phase 3 path. An already-acquired permit is unaffected either way: a commit once
+    /// begun is not interrupted, and its result is never reinterpreted as a cancellation or an
+    /// expiry. A failure before the engine's commit changed nothing; an error from that commit
+    /// leaves the outcome unknown.
     ///
     /// Maintenance writes are exempt from pending-batch charging: no pending-batch bytes are
     /// reserved from the governor for them. An index segment's pending bytes are bounded by the write
@@ -1996,10 +2000,11 @@ impl Database {
             .core
             .gate
             .acquire(WriterClass::Maintenance, cancel, None)?;
-        // The token gates only the *wait*: once the maintenance permit is acquired, the bounded
-        // segment must run to its definitive commit/rollback. So the returned txn carries an INERT
-        // commit context (`None`) — cancellation never aborts an acquired maintenance segment mid-flight
-        // (ADR-037/049: do not cancel inside durable commit).
+        // The token gates only the *wait*: an acquired maintenance segment is never cancelled
+        // mid-flight, so the returned txn carries an INERT commit context (`None`). A commit once
+        // begun is not interrupted, and its result is never reinterpreted as a cancellation or an
+        // expiry (ADR-037/049). A failure before the engine's commit changed nothing; an error from
+        // that commit leaves the outcome unknown.
         self.begin_write_with_permit(permit, None, None)
     }
 
@@ -2247,8 +2252,10 @@ impl Database {
 
     /// [`Database::run_index_job_segment`] whose maintenance-slot **wait** is cancellable (Slice 03):
     /// the scheduler passes its shutdown token so a segment still queued for the lane when shutdown is
-    /// requested is dropped promptly. Once the permit is acquired the segment runs to its definitive
-    /// commit/rollback regardless of cancellation. Crate-private: the scheduler is the only caller.
+    /// requested is dropped promptly. Once the permit is acquired, cancellation no longer affects the
+    /// segment: a commit once begun is not interrupted, and its result is never reinterpreted as a
+    /// cancellation or an expiry. A failure before the engine's commit changed nothing; an error from
+    /// that commit leaves the outcome unknown. Crate-private: the scheduler is the only caller.
     pub(crate) fn run_index_job_segment_controlled(
         &self,
         job_id: IndexJobId,
@@ -2466,9 +2473,29 @@ impl Database {
     ///
     /// The listing reads and decodes every catalog row and each job record a `Failed` row names, so
     /// such a row that cannot be read fails the call before the write lane is asked for.
+    ///
+    /// # Errors
+    ///
+    /// A failure ahead of the engine's commit is returned as it is, and nothing changed. A failure
+    /// **of the commit itself** (I/O, a full device, stopped writes, corruption, a conflict) is
+    /// returned as [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`], not as
+    /// [`StorageError::Io`], [`StorageError::Busy`] or the like: its cause and code are those, but
+    /// match on [`StorageError::code`] rather than on the variant. A reclamation is one commit, so
+    /// its `Reclaimed` list is empty. On a store that is still usable, calling again is safe whether
+    /// or not the writes landed; a cause of [`StorageError::Corrupt`] means it is not usable.
+    ///
+    /// So that the report itself needs no further allocation or reservation, the call also holds
+    /// the size of one [`StorageError`] under [`MemoryOwner::JobStaging`] from before the write
+    /// lane until it returns; if that does not fit, the call is refused like the lists, with nothing
+    /// written. The text of the cause may still be allocated after the commit.
     pub fn reclaim_failed_generations(&self) -> Result<Vec<IndexJobId>, StorageError> {
-        let ids = self.reclaim_failed_generations_inner(None)?;
-        Ok(ids.map_or_else(Vec::new, |ids| ids.items))
+        let mut slot = None;
+        match self.reclaim_failed_generations_inner(None, Some(&mut slot)) {
+            Ok(ids) => Ok(ids.map_or_else(Vec::new, |ids| ids.items)),
+            Err(failure) => Err(reported(failure, slot, || {
+                MaintenanceProgress::Reclaimed(Vec::new())
+            })),
+        }
     }
 
     /// [`Database::reclaim_failed_generations`] whose maintenance-lane wait is cancellable (Slice 03);
@@ -2478,16 +2505,20 @@ impl Database {
         &self,
         cancel: &CancellationToken,
     ) -> Result<Option<StagedList<IndexJobId>>, StorageError> {
-        self.reclaim_failed_generations_inner(Some(cancel))
+        Ok(self.reclaim_failed_generations_inner(Some(cancel), None)?)
     }
 
     fn reclaim_failed_generations_inner(
         &self,
         cancel: Option<&CancellationToken>,
-    ) -> Result<Option<StagedList<IndexJobId>>, StorageError> {
+        report: Option<&mut Option<ReportSlot>>,
+    ) -> Result<Option<StagedList<IndexJobId>>, CommitError> {
         let Some(scope) = self.capture_reclaim_scope()? else {
             return Ok(None);
         };
+        if let Some(slot) = report {
+            *slot = Some(report_slot(&self.core.governor)?);
+        }
         let w = self.begin_maintenance_write_maybe_controlled(cancel)?;
         Self::run_reclaim_admitted_phase(w, scope).map(Some)
     }
@@ -2517,7 +2548,7 @@ impl Database {
     fn run_reclaim_admitted_phase(
         w: WriteTxn<'_>,
         scope: ReclaimScope,
-    ) -> Result<StagedList<IndexJobId>, StorageError> {
+    ) -> Result<StagedList<IndexJobId>, CommitError> {
         let ReclaimScope { frontier, mut ids } = scope;
         #[cfg(any(test, feature = "fault-injection"))]
         segment_budget::claim_write_end(w.identity());
@@ -2530,14 +2561,14 @@ impl Database {
                 {
                     ids.items.push(IndexJobId(job_id));
                 }
-                Ok(())
+                Ok::<_, StorageError>(())
             });
         #[cfg(any(test, feature = "fault-injection"))]
         w.core.park_maintenance_commit();
         match applied {
             Err(error) => {
                 drop(frontier);
-                return Err(error);
+                return Err(error.into());
             }
             Ok(()) if ids.items.is_empty() => {
                 drop(frontier);
@@ -2569,11 +2600,25 @@ impl Database {
     /// [`MemoryOwner::JobStaging`]: four bytes for each, plus, only while the list is built, four
     /// for every `Failed` catalog row with a job id, rows naming the same or a missing job
     /// included. A list that does not fit is refused whole with [`StorageError::Resource`] and
-    /// nothing is deleted. To get past it, raise the memory ceiling; or, if there is room for those
-    /// references and at least one id, reopen with a history bound high enough that only part of
-    /// the backlog is above it and lower the bound in steps across reopens.
+    /// nothing is deleted. To get past it, raise the memory ceiling, or reopen with a history bound
+    /// high enough that only part of the backlog is above it and lower the bound in steps across
+    /// reopens. A step works only if both of its moments fit: first the references plus one id,
+    /// four bytes each, while the list is built; then, with the references freed, the four bytes of
+    /// one id plus the report described below (the size of one [`StorageError`], 48 bytes on a
+    /// 64-bit build today).
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::reclaim_failed_generations`]: a failure of the engine's commit is returned as
+    /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`] and `Pruned(0)`, in place
+    /// of the [`StorageError::Io`], [`StorageError::Busy`] or other cause it carries; the report's
+    /// bytes are held beside the list of jobs to delete.
     pub fn prune_index_job_history(&self) -> Result<u64, StorageError> {
-        self.prune_index_job_history_inner(None)
+        let mut slot = None;
+        match self.prune_index_job_history_inner(None, Some(&mut slot)) {
+            Ok(deleted) => Ok(deleted),
+            Err(failure) => Err(reported(failure, slot, || MaintenanceProgress::Pruned(0))),
+        }
     }
 
     /// [`Database::prune_index_job_history`] whose maintenance-lane wait is cancellable (Slice 03);
@@ -2582,13 +2627,14 @@ impl Database {
         &self,
         cancel: &CancellationToken,
     ) -> Result<u64, StorageError> {
-        self.prune_index_job_history_inner(Some(cancel))
+        Ok(self.prune_index_job_history_inner(Some(cancel), None)?)
     }
 
     fn prune_index_job_history_inner(
         &self,
         cancel: Option<&CancellationToken>,
-    ) -> Result<u64, StorageError> {
+        report: Option<&mut Option<ReportSlot>>,
+    ) -> Result<u64, CommitError> {
         let cap = self.core.limits.max_index_job_history;
         let Some(scope) = self.capture_prune_scope(cap)? else {
             return Ok(0);
@@ -2599,6 +2645,9 @@ impl Database {
             if let Some(hook) = hook {
                 hook(self);
             }
+        }
+        if let Some(slot) = report {
+            *slot = Some(report_slot(&self.core.governor)?);
         }
         let w = self.begin_maintenance_write_maybe_controlled(cancel)?;
         Self::run_prune_admitted_phase(w, cap, scope)
@@ -2652,7 +2701,7 @@ impl Database {
         w: WriteTxn<'_>,
         cap: u32,
         mut scope: StagedList<u32>,
-    ) -> Result<u64, StorageError> {
+    ) -> Result<u64, CommitError> {
         #[cfg(any(test, feature = "fault-injection"))]
         segment_budget::claim_write_end(w.identity());
         let deleted = delete_captured_jobs(&w, cap, &mut scope.items);
@@ -2661,7 +2710,7 @@ impl Database {
         match deleted {
             Err(error) => {
                 drop(scope);
-                Err(error)
+                Err(error.into())
             }
             Ok(0) => {
                 drop(scope);
@@ -4788,35 +4837,38 @@ impl<'db> WriteTxn<'db> {
     /// This exists so a caller with its own terminal-arbitration state can make "no cause has won"
     /// and "no cause can now win" true in one atomic step at the only truthful commit-entry boundary
     /// (ADR-037/ADR-049). The once-only cancel/deadline check does NOT move and is never repeated:
-    /// once the selected session's `commit()` begins, the outcome is definitive and is never
-    /// reinterpreted.
+    /// once the selected session's `commit()` begins, its result is final as regards cancellation
+    /// and expiry: it is never reinterpreted as either. Certainty has a later boundary, the engine's
+    /// own commit, which is the last step of that call: a failure ahead of it, inside the session or
+    /// before it, changed nothing, and an error from it leaves it unknown whether the writes are
+    /// durable.
     #[doc(hidden)]
     pub fn commit_with_fallible_entry(
         mut self,
         on_commit_entry: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<u64, StorageError> {
-        self.commit_inner(on_commit_entry)
+        Ok(self.commit_inner(on_commit_entry)?)
     }
 
     fn commit_inner(
         &mut self,
         on_commit_entry: impl FnOnce() -> Result<(), StorageError>,
-    ) -> Result<u64, StorageError> {
+    ) -> Result<u64, CommitError> {
         if let Some(reason) = self.poisoned.borrow().clone() {
-            return Err(reason.into_error());
+            return Err(reason.into_error().into());
         }
         // Slice 03 pre-commit cancellation boundary (ADR-037/049): check the control context ONCE,
         // immediately before taking the underlying transaction and starting the durable commit. If
         // cancelled or expired here, return the typed error without starting durable commit —
         // `self` drops, aborting the uncommitted write transaction, so no mutation lands. Past this
-        // point the durable commit/fsync runs to its own definitive outcome and is never
-        // re-checked, interrupted, or reinterpreted (a durable success is never turned into
-        // `Cancelled`/`DeadlineExceeded`).
+        // point the durable commit is never re-checked or interrupted, and its result is never
+        // reinterpreted as `Cancelled`/`DeadlineExceeded`. A failure before the engine's commit
+        // changed nothing; an error from that commit leaves the outcome unknown.
         if self.cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
-            return Err(StorageError::Cancelled);
+            return Err(StorageError::Cancelled.into());
         }
         if self.deadline.is_some_and(|d| d.is_expired()) {
-            return Err(StorageError::DeadlineExceeded);
+            return Err(StorageError::DeadlineExceeded.into());
         }
         // Q19: notify the caller that commit entry is reached — the only truthful edge-4 boundary.
         // A refusal here returns before the txn is taken, so the drop below aborts it.
@@ -4894,9 +4946,11 @@ impl<'db> WriteTxn<'db> {
     /// reservation is released when it ends, before the write lane is handed on. After a
     /// successful commit, and while the `WriteGate` permit is still held, interned names are
     /// published and accumulated [`CommitEffects`] are delivered. Both are best-effort/infallible
-    /// and cannot turn the `Ok` into an `Err` (ADR-036/041/048).
+    /// and cannot turn the `Ok` into an `Err` (ADR-036/041/048). A failure ahead of the engine's
+    /// commit changed nothing; an error from that commit leaves it unknown whether the writes are
+    /// durable.
     pub fn commit(mut self) -> Result<u64, StorageError> {
-        self.commit_inner(|| Ok(()))
+        Ok(self.commit_inner(|| Ok(()))?)
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -4906,7 +4960,7 @@ impl<'db> WriteTxn<'db> {
 
     /// [`WriteTxn::commit`], then `after` whether or not the commit succeeded, run while this
     /// transaction still holds its write permit.
-    fn commit_reporting(mut self, after: impl FnOnce()) -> Result<u64, StorageError> {
+    fn commit_reporting(mut self, after: impl FnOnce()) -> Result<u64, CommitError> {
         let result = self.commit_inner(|| Ok(()));
         after();
         result
@@ -6169,6 +6223,19 @@ fn any_catalog_row_in_state(
         }
     }
     Ok(false)
+}
+
+/// What a public maintenance call returns for `failure`: the cause as it is if nothing changed,
+/// else the partial completion built in the slot the call took before it asked for the write lane.
+fn reported(
+    failure: CommitError,
+    slot: Option<ReportSlot>,
+    confirmed: impl FnOnce() -> MaintenanceProgress,
+) -> StorageError {
+    match (failure.outcome, slot) {
+        (CommitOutcome::Unknown, Some(slot)) => slot.unknown(confirmed(), failure.error),
+        _ => failure.error,
+    }
 }
 
 /// What one reclamation call listed before asking for the write lane.
@@ -9380,7 +9447,9 @@ mod phase5_tests {
         let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
         Database::arm_staging_at_write_end_for_test();
 
-        let refused = Database::run_reclaim_admitted_phase(w, scope).map(|ids| ids.items.len());
+        let refused = Database::run_reclaim_admitted_phase(w, scope)
+            .map(|ids| ids.items.len())
+            .map_err(StorageError::from);
 
         assert!(
             matches!(refused, Err(StorageError::Codec(_))),
@@ -9677,7 +9746,8 @@ mod phase5_tests {
             matches!(refused, Err(StorageError::Codec(_))),
             "{refused:?}"
         );
-        assert_eq!(Database::take_staging_at_write_end_for_test(), Some(0));
+        // The list is freed; the public call still holds its 48-byte report slot.
+        assert_eq!(Database::take_staging_at_write_end_for_test(), Some(48));
         let (rows, commit_seq) = seq.try_recv().unwrap();
         assert_eq!(db.store_rows_for_test().unwrap(), rows);
         assert_eq!(db.commit_seq().unwrap(), commit_seq);
@@ -9714,7 +9784,7 @@ mod phase5_tests {
         let scope = staged_list(&db.core.governor, "prune scope", 0).unwrap();
         Database::arm_staging_at_write_end_for_test();
 
-        let refused = Database::run_prune_admitted_phase(w, 0, scope);
+        let refused = Database::run_prune_admitted_phase(w, 0, scope).map_err(StorageError::from);
 
         assert!(
             matches!(refused, Err(StorageError::Corrupt(_))),

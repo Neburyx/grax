@@ -216,14 +216,14 @@ fn reclaim_progresses_with_an_exhausted_governor() {
     let (job, index, generation) = indexed(db, 2, Value::Map(BTreeMap::new()));
     run_segments(db, job, 100, 1);
     assert_eq!(state(db, index, generation), Some(IndexState::Failed));
-    // One generation to list, at eight bytes, and one new job id, at four.
+    // One generation to list, at eight bytes, one new job id, at four, and the 48 of the report.
     let gov = db.governor();
     let _squeeze = gov
-        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - 12)
+        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - (12 + 48))
         .unwrap();
     let w = db.begin_write().unwrap();
     assert!(matches!(
-        w.create_node(vec![], Props::new()),
+        w.create_node(vec![], text(1024)),
         Err(StorageError::Resource(ref limit)) if limit.owner == MemoryOwner::WriteOverlay
     ));
     drop(w);
@@ -249,14 +249,14 @@ fn prune_progresses_with_room_for_its_list_alone() {
             SegmentOutcome::Completed
         );
     }
-    // Four ids to delete, at four bytes each.
+    // Four ids to delete, at four bytes each, and the 48 of the report.
     let gov = db.governor();
     let _squeeze = gov
-        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - 16)
+        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - (16 + 48))
         .unwrap();
     let w = db.begin_write().unwrap();
     assert!(matches!(
-        w.create_node(vec![], Props::new()),
+        w.create_node(vec![], text(1024)),
         Err(StorageError::Resource(ref limit)) if limit.owner == MemoryOwner::WriteOverlay
     ));
     drop(w);

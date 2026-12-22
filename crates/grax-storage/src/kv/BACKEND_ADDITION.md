@@ -213,8 +213,10 @@ the map. It states semantic commit and durability outcomes, never a physical cra
 
 The RocksDB decorator (`kv/rocks_impl/fault.rs`) acts once per commit, initialization included, after
 the commit's writes are pending and before the engine commit. The no-space budget counts the pending
-write batch, and the durability-stage panic fires before the engine commit. It cannot model a failure
-after the engine applied a commit, or a partial sync.
+write batch, and the durability-stage panic fires before the engine commit. One further fault acts
+after the engine commit, of a write session only: the commit has applied and the call reports an I/O
+failure, with the outcome unknown. It models "applied, then reported as failed"; a partial sync or a
+partly applied batch is not modeled.
 
 The maintenance hold is consulted at four points of a run, not at a commit: once the lane is held
 and before reads are closed, once reads are closed and before the open reads are judged, inside the
@@ -240,6 +242,7 @@ either form replaces the earlier.
 | Family | Construction/arm method(s) | Configuration method | Release/notification/observation control(s) |
 |---|---|---|---|
 | `commit_failure` | `arm_next_commit_failure`, `arm_next_commit_failure_with_payload`, `arm_next_commit_failure_with_status` | (none) | (none) |
+| `after_commit_failure` | `arm_after_commit_failure` | (none) | (none) |
 | `no_space` | `arm_no_space_after_bytes` | (none) | (none) |
 | `intermittent` | `arm_intermittent_commit_failure` | (none) | (none) |
 | `blocked_commit` | `arm_blocked_commit` | (none) | `release_blocked_commit`, `blocked_commit_arrivals`, `wait_until_blocked_commit_arrived` |

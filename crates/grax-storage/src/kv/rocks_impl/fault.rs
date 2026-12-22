@@ -5,8 +5,9 @@
 //! the store, and after the initialization commit is durable, the failure leaves what is on disk: an
 //! unfinished store in the first case, a complete one in the second. At the commit boundary, after
 //! every write of the commit is pending and before the engine commit, a refusal applies nothing and
-//! a panic unwinds through Grax's own frames only. A failure after the engine applied a commit, or a partial sync,
-//! is not modeled. A maintenance run parks at an armed hold once its lane is held, once reads are
+//! a panic unwinds through Grax's own frames only. One fault sits after the engine commit of a write
+//! session: the commit has applied and the call reports a failure. It models "applied, then reported
+//! as failed" and nothing else; a partial sync or a partly applied batch is not modeled. A maintenance run parks at an armed hold once its lane is held, once reads are
 //! closed, inside its run and just after its write lane is released, and the figures of its report
 //! answer from armed values where a test set them, and the result of a flush or compaction step is
 //! replaced by an armed failure, and a run's limit can be armed to run out right after a step
@@ -175,6 +176,20 @@ fn engine_kind(kind: FaultStatusKind) -> ErrorKind {
 
 #[cfg(any(test, feature = "fault-injection"))]
 impl RocksDatabaseOwner {
+    /// The one fault past the engine's commit: it has applied, and the caller is told it failed.
+    pub(super) fn after_commit(&self) -> Result<(), StorageError> {
+        let armed = self
+            .faults
+            .as_ref()
+            .is_some_and(FaultPlan::take_after_commit_failure);
+        match armed {
+            true => Err(StorageError::Io(
+                "simulated failure after the commit applied (neutral fault plan)".to_owned(),
+            )),
+            false => Ok(()),
+        }
+    }
+
     /// Runs the plan's armed faults against one pending commit, in a fixed order.
     pub(super) fn before_commit(&self, txn: &NativeTxn<'_>) -> Result<(), StorageError> {
         let Some(plan) = &self.faults else {

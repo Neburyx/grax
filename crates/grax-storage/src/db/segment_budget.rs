@@ -29,8 +29,8 @@ pub(super) fn check_write_caps(
 
 /// A maintenance list and the `JobStaging` bytes it was allocated under. `items` is declared first,
 /// so the buffer is freed before its bytes are released.
-pub(super) struct StagedList<T> {
-    pub(super) items: Vec<T>,
+pub(crate) struct StagedList<T> {
+    pub(crate) items: Vec<T>,
     _reserved: Reservation,
 }
 
@@ -52,6 +52,11 @@ pub(super) fn staged_list<T>(
     })
 }
 
+/// A write transaction as the record below tells it from every other: its database's registry and
+/// its registration there, since each database numbers from the start.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) type TxnIdentity = (usize, u64);
+
 /// One armed record of the `JobStaging` total at the end of one transaction of this thread.
 #[cfg(any(test, feature = "fault-injection"))]
 #[derive(Clone, Copy, Default)]
@@ -59,8 +64,7 @@ enum WriteEnd {
     #[default]
     Unarmed,
     Armed,
-    /// The transaction with this registration is the one witnessed.
-    Claimed(u64),
+    Claimed(TxnIdentity),
     Noted(usize),
 }
 
@@ -74,21 +78,21 @@ pub(super) fn arm_write_end() {
     WRITE_END.with(|end| end.set(WriteEnd::Armed));
 }
 
-/// Makes `reg_id` the witnessed transaction, if a record is armed and unclaimed.
+/// Makes `txn` the witnessed transaction, if a record is armed and unclaimed.
 #[cfg(any(test, feature = "fault-injection"))]
-pub(super) fn claim_write_end(reg_id: u64) {
+pub(super) fn claim_write_end(txn: TxnIdentity) {
     WRITE_END.with(|end| {
         if matches!(end.get(), WriteEnd::Armed) {
-            end.set(WriteEnd::Claimed(reg_id));
+            end.set(WriteEnd::Claimed(txn));
         }
     });
 }
 
-/// Notes the total as transaction `reg_id` ends, its permit still held, if it was claimed.
+/// Notes the total as transaction `txn` ends, its permit still held, if it was claimed.
 #[cfg(any(test, feature = "fault-injection"))]
-pub(super) fn note_write_end(reg_id: u64, governor: &MemoryGovernor) {
+pub(super) fn note_write_end(txn: TxnIdentity, governor: &MemoryGovernor) {
     WRITE_END.with(|end| {
-        if matches!(end.get(), WriteEnd::Claimed(claimed) if claimed == reg_id) {
+        if matches!(end.get(), WriteEnd::Claimed(claimed) if claimed == txn) {
             end.set(WriteEnd::Noted(governor.in_use_by(MemoryOwner::JobStaging)));
         }
     });

@@ -230,23 +230,23 @@ reported open and refuses nothing; only backup's space preflight enforces.
   the poisoned transaction's reservation is released when it ends, and a later write that is
   funded and admitted can commit normally (a governor that is still full continues to refuse it).
   Maintenance transactions (index backfill and cleanup segments, failed-generation reclaim and
-  job-history pruning) are not charged for a pending batch. Reclaim makes progress with no free
-  memory when the write lane admits it immediately. An index segment needs the free governor bytes
-  for the list it stages (the cleanup keys or backfill node ids, reserved before they are
-  allocated and released when the segment ends), and a scheduler-sized segment takes only what
-  those bytes can hold. Pruning needs them for the list of jobs it will delete, four bytes each,
-  plus, only while the list is built, four for every `Failed` catalog row with a job id, rows
-  naming the same or a missing job included. It reserves them before it asks for the write lane,
-  and a list that does not fit is refused whole with the typed memory-limit error, deleting
-  nothing. To get past it, raise the memory ceiling; or, if there is room for those references and
-  at least one id, reopen with a history cap high enough that only part of the backlog is above it
-  and lower the cap in steps across reopens. A maintenance writer that must queue reserves its
-  waiter charge, as before, and can still be refused. The exemption is not a bound on the memory those writes use:
-  an index segment's pending bytes are bounded by the write limits and the scheduler batch size,
-  but reclaim still allocates collections the governor does not see, whose size scales with the
-  number of eligible failed generations (each retired generation performs several writes), the
-  pending writes of pruning scale with the jobs it deletes, and the mutation costs of both remain
-  discarded.
+  job-history pruning) are not charged for a pending batch. Each needs free governor bytes for the
+  lists it stages, reserved before they are allocated. An index segment stages the cleanup keys or
+  backfill node ids until it ends, and a scheduler-sized segment takes only what those bytes can
+  hold. Reclaim and pruning reserve theirs before they ask for the write lane, and a list that does
+  not fit is refused whole with the typed memory-limit error, changing nothing. Reclaim needs
+  eight bytes for each failed generation it lists and four for that one's new job id; only a larger
+  memory ceiling helps there, since no setting bounds how many failed generations there are.
+  Pruning needs four bytes for each job it will delete, plus, only while the list is built, four
+  for every `Failed` catalog row with a job id, rows naming the same or a missing job included. To
+  get past a refused pruning, raise the memory ceiling; or, if there is room for those references
+  and at least one id, reopen with a history cap high enough that only part of the backlog is above
+  it and lower the cap in steps across reopens. A maintenance writer that must queue reserves its
+  waiter charge, as before, and can still be refused. The exemption is not a bound on the memory
+  those writes use: an index segment's pending bytes are bounded by the write limits and the
+  scheduler batch size, but the pending writes of reclaim are bounded by no write limit and grow
+  with the generations it retires, the pending writes of pruning grow with the jobs it deletes, and
+  the mutation costs of both remain discarded.
 - **Maintenance jobs** (index build/drop) have a **separate bounded-batch contract** (ADR-060), one
   bounded transaction per `WriteGate` acquisition.
 

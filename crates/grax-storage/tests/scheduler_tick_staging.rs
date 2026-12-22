@@ -195,9 +195,13 @@ fn reclaimed_ids_are_consumed_before_any_batch_is_reserved_and_a_batch_follows()
     let failed = db.create_index(LabelId(3), PROP).unwrap();
     finish(db, failed);
     let (s, _open) = blocked(db);
-    // The first segment is the cleanup the reclamation spawned, run before discovery began.
+    // The first segment is the cleanup the reclamation spawned, run before discovery began, its id
+    // still held.
     assert!(arrivals(db, 1));
-    assert_eq!((staged(db), db.due_batches_for_test()), (SPAWN_BYTES, 0));
+    assert_eq!(
+        (staged(db), db.due_batches_for_test()),
+        (SPAWN_BYTES + JOB_BYTES, 0)
+    );
     db.pass_segment_gate_for_test();
     // The job still pending follows, under a batch of its own.
     assert!(arrivals(db, 2));
@@ -276,8 +280,8 @@ fn jobs_that_stage_nothing_need_one_ids_room_when_batches_do_not_overlap() {
 #[test]
 fn a_refused_reclaimed_job_does_not_stop_the_next_one_with_no_room_for_a_batch() {
     // Two failed builds are reclaimed: the first has entries its cleanup cannot stage in three
-    // bytes, the second has none. The reclaimed ids are not a governed batch, so the first is only
-    // refused and the second still completes, though not even one id's batch would fit.
+    // bytes, the second has none. The reclaimed ids are not a batch, so the first is only refused
+    // and the second still completes, though not even one id's batch fits beside them.
     let fx = fixture("ts-two", WriteLimits::default(), vec![None], Kind::Backfill);
     let db = fx.db();
     finish(db, fx.job);
@@ -313,8 +317,29 @@ fn a_refused_reclaimed_job_does_not_stop_the_next_one_with_no_room_for_a_batch()
     };
     let (first, second) = (generations[0], generations[1]);
     assert_eq!(entries(first), 3);
-    let squeezed = squeeze(db, 3);
-    let s = IndexScheduler::spawn_with_config(db.clone(), parked()).unwrap();
+    // Squeezed once reclamation has returned, at the first cleanup, before it stages anything.
+    let (s, _open) = blocked(db);
+    assert!(arrivals(db, 1));
+    let gov = db.governor();
+    let squeezed = gov
+        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - 3)
+        .unwrap();
+    assert_eq!(
+        (staged(db), db.due_batches_for_test()),
+        (SPAWN_BYTES + 2 * JOB_BYTES, 0)
+    );
+    // Only the refused one goes on: the second runs straight after it, both ids still held.
+    db.pass_segment_gate_for_test();
+    assert!(arrivals(db, 2));
+    assert_eq!(
+        (
+            staged(db),
+            db.due_batches_for_test(),
+            gov.cap() - gov.in_use()
+        ),
+        (SPAWN_BYTES + 2 * JOB_BYTES, 0, 3)
+    );
+    db.release_segment_gate_for_test();
     assert!(wait_until_within(STOP, || s.consecutive_failures() == 1));
     assert_eq!(cleanups(db, first.0, first.1), vec![JobStatus::Dropping]);
     assert_eq!(cleanups(db, second.0, second.1), vec![JobStatus::Removed]);

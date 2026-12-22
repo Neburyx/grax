@@ -217,7 +217,8 @@ fn a_refusal_to_queue_for_reclamation_is_tolerated() {
     // Only the discovery batch fits beside the scheduler, so a maintenance acquisition that must
     // queue behind the foreground writer cannot take its waiter charge. The probe runs in a worker the test can walk
     // away from: were it admitted it would wait on the lane the test holds.
-    let (squeezed, stand_in) = squeeze(db, JOB_BYTES);
+    // Besides the batch, the twelve bytes reclamation lists its one generation in.
+    let (squeezed, stand_in) = squeeze(db, JOB_BYTES + 12);
     let (sender, receiver) = std::sync::mpsc::channel();
     let probe = {
         let db = db.clone();

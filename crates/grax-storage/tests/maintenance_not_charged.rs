@@ -1,7 +1,7 @@
 //! Maintenance writes are not charged for a pending batch: with the governor occupied, index backfill
 //! and cleanup segments (which keep only their staged list), failed-generation reclaim and
-//! job-history pruning (which keeps only the list of jobs it deletes) still make progress, while a
-//! foreground write is refused.
+//! job-history pruning (which keep only their lists) still make progress, while a foreground write
+//! is refused.
 #![cfg(unix)]
 
 use grax_core::{LabelId, MemoryOwner, PropKeyId, Reservation, Value};
@@ -23,25 +23,6 @@ fn open(tag: &str, limits: WriteLimits) -> OwnedTemporaryDatabase<Database> {
         Database::create_with_limits(path, limits)
     })
     .unwrap()
-}
-
-/// Occupy every free byte of the governor, and show a foreground write is refused under it.
-fn exhaust(db: &Database) -> Reservation {
-    let gov = db.governor();
-    let squeeze = gov
-        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use())
-        .unwrap();
-    let w = db.begin_write().unwrap();
-    let refused = w.create_node(vec![], Props::new());
-    assert!(matches!(
-        refused,
-        Err(StorageError::Resource(ref limit)) if limit.owner == MemoryOwner::WriteOverlay
-    ));
-    drop(w);
-    // Immediately before the maintenance operation: still no free byte.
-    assert_eq!(gov.in_use(), gov.cap());
-    assert!(gov.try_reserve(MemoryOwner::WriteOverlay, 1).is_err());
-    squeeze
 }
 
 /// What a foreground node carrying a string of `len` bytes charges the governor, measured on the
@@ -235,7 +216,17 @@ fn reclaim_progresses_with_an_exhausted_governor() {
     let (job, index, generation) = indexed(db, 2, Value::Map(BTreeMap::new()));
     run_segments(db, job, 100, 1);
     assert_eq!(state(db, index, generation), Some(IndexState::Failed));
-    let _squeeze = exhaust(db);
+    // One generation to list, at eight bytes, and one new job id, at four.
+    let gov = db.governor();
+    let _squeeze = gov
+        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - 12)
+        .unwrap();
+    let w = db.begin_write().unwrap();
+    assert!(matches!(
+        w.create_node(vec![], Props::new()),
+        Err(StorageError::Resource(ref limit)) if limit.owner == MemoryOwner::WriteOverlay
+    ));
+    drop(w);
     let spawned = db.reclaim_failed_generations().unwrap();
     assert_eq!(spawned.len(), 1);
     assert_eq!(state(db, index, generation), Some(IndexState::Dropping));

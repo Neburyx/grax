@@ -560,14 +560,15 @@ fn run_tick(
         refused: false,
         swept: false,
     };
-    // Reclaimed ids are consumed on their own, ahead of the catalog walk, and released before the
-    // first batch is collected. Their list is not governed, so a refusal beside it is never met by
-    // resizing anything. They are `Dropping` rows too, so the walk reaches them if this stops early.
+    // Reclaimed ids are consumed on their own, ahead of the catalog walk, and released with their
+    // reservation before the first batch is collected. Their list is not a batch, so a refusal
+    // beside it is never met by resizing anything. They are `Dropping` rows too, so the walk reaches
+    // them if this stops early.
     let reclaimed = match db.reclaim_failed_generations_controlled(cancel) {
         Ok(ids) => ids,
         Err(e) if is_resource_refusal(&e) => {
             report.refused = true;
-            Vec::new()
+            None
         }
         Err(e) => return Err(e),
     };
@@ -575,7 +576,7 @@ fn run_tick(
         db,
         shared,
         batch_size,
-        &reclaimed,
+        reclaimed.as_ref().map_or(&[], |ids| &ids.items),
         false,
         &mut 0,
         &mut report,

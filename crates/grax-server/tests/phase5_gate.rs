@@ -12227,11 +12227,18 @@ mod phase5_gate {
             pre_ddl.foreground + 1,
             "the DDL registration is exactly one Foreground grant on the one gate"
         );
+        let ddl_wake = db.post_commit_wake_count();
         db.wake();
         assert!(
             wait_until(|| db.write_gate_turns().maintenance > pre_ddl.maintenance),
             "the scheduler's maintenance segments acquire the SAME one gate while both transports \
              remain live"
+        );
+        // The scheduler stages a batch of due jobs and a segment's node ids while it works, so the
+        // budget is read only once a complete scan begun after the DDL's wake found nothing left.
+        assert!(
+            wait_until(|| db.scheduler_completed_post_commit_wake() >= ddl_wake),
+            "the scheduler completes a scan that begins after the DDL's wake"
         );
 
         let t = db.write_gate_turns();

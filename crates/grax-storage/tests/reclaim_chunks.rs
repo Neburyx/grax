@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 mod bounded_support;
+mod rows_support;
 
 use bounded_support::{lane_is_free, Scheduler};
 use grax_core::{CancellationToken, Deadline, LabelId, MemoryOwner, PropKeyId};
@@ -13,6 +14,7 @@ use grax_storage::{
     MemoryConfig, SchedulerConfig, StorageError, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use rows_support::rows_and_uuid;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -35,7 +37,6 @@ const ONE_EACH: u64 = 2 * MAPPED - 1;
 
 type Owned = OwnedTemporaryDatabase<Database>;
 type Failed = (IndexId, Generation, IndexJobId);
-type Rows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
 
 /// How a store's failed generations are built before the call under test.
 #[derive(Clone, Copy, Default)]
@@ -191,22 +192,6 @@ fn retired(db: &Database, ids: &[IndexJobId], of: &[Failed]) {
 
 fn staged(db: &Database) -> usize {
     db.governor().in_use_by(MemoryOwner::JobStaging)
-}
-
-/// Every row but the two of `meta` that differ between any two stores, and the store's own uuid.
-fn rows_and_uuid(db: &Database) -> (Rows, Vec<u8>) {
-    let mut rows = db.store_rows_for_test().unwrap();
-    let (_, meta) = rows.iter_mut().find(|(name, _)| *name == "meta").unwrap();
-    let before = meta.len();
-    let uuid = meta
-        .iter()
-        .find(|(key, _)| key == b"uuid")
-        .unwrap()
-        .1
-        .clone();
-    meta.retain(|(key, _)| key != b"uuid" && key != b"commit_seq");
-    assert_eq!(meta.len(), before - 2);
-    (rows, uuid)
 }
 
 /// The id the next job would take.
@@ -730,6 +715,46 @@ fn a_generation_that_fails_between_chunks_waits_for_the_next_call() {
     let next = db.reclaim_failed_generations().unwrap();
     retired(db, &next, &[newcomer]);
     owned.close().unwrap();
+}
+
+#[test]
+fn generations_that_fail_in_either_gap_are_the_next_calls_oldest_first() {
+    let (owned, all) = reopened("reclaim-newcomers", mutations(ONE_EACH), Seed::default());
+    let db = owned.handle();
+    // Older than every newcomer, and still building when the call lists what has failed.
+    let slow = failed(db, 4);
+    restate(db, slow, IndexState::Building);
+    let (made, newcomers) = mpsc::channel();
+    in_gap(db, 1, move |db| {
+        let fifth = failed(db, 5);
+        lane_is_free(db);
+        made.send([fifth, failed(db, 6)]).unwrap();
+        lane_is_free(db);
+        in_gap(db, 2, move |db| {
+            made.send([failed(db, 7), slow]).unwrap();
+            lane_is_free(db);
+            restate(db, slow, IndexState::Failed);
+            lane_is_free(db);
+        });
+    });
+
+    let ids = db.reclaim_failed_generations().unwrap();
+
+    let [fifth, sixth] = newcomers.try_recv().unwrap();
+    let [seventh, _] = newcomers.try_recv().unwrap();
+    let waiting = [slow, fifth, sixth, seventh];
+    retired(db, &ids, &all);
+    assert_eq!(waiting.map(|f| catalog_row(db, f).state), [Left; 4]);
+    let next = db.reclaim_failed_generations().unwrap();
+    retired(db, &next, &waiting);
+    owned.close().unwrap();
+}
+
+fn restate(db: &Database, (index, generation, job): Failed, state: IndexState) {
+    let w = db.begin_write().unwrap();
+    w.set_index_catalog(index, generation, &row(state, Some(job)))
+        .unwrap();
+    w.commit().unwrap();
 }
 
 #[test]

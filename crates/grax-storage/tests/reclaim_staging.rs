@@ -3,6 +3,9 @@
 //! listed, after reading each generation again.
 #![cfg(unix)]
 
+mod bounded_support;
+
+use bounded_support::lane_is_free;
 use grax_core::{CancellationToken, LabelId, MemoryOwner, PropKeyId, Reservation, Value};
 use grax_storage::{
     CatalogRow, Database, FaultPlan, Generation, IndexId, IndexJobId, IndexReadProduct, IndexState,
@@ -438,11 +441,10 @@ fn a_build_that_fails_before_the_lane_is_asked_for_waits_for_the_next_call() {
     db.arm_reclaim_gap_hook_for_test(move |db| {
         // Both lists and the report slot are already reserved.
         assert_eq!(staged(db), 2 * 12 + SLOT);
-        // A lane held across the gap fails the test instead of hanging it.
-        let deadline = Some(grax_core::Deadline::after(BOUND));
-        let w = db.begin_write_controlled(&CancellationToken::new(), deadline);
-        w.expect("the lane is held in the gap").rollback();
+        // A lane held across the gap, or kept by the build below, fails here instead of hanging.
+        lane_is_free(db);
         made.send(failed(db, 3)).unwrap();
+        lane_is_free(db);
     });
 
     let ids = db.reclaim_failed_generations().unwrap();

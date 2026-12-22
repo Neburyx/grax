@@ -380,6 +380,14 @@ impl IndexScheduler {
             .fetch_max(wake_id, Ordering::AcqRel);
     }
 
+    /// Delivers a post-commit wake through the entry the database uses after a DDL commit, with a
+    /// chosen id and no DDL, so a test can land one while a sweep is parked between batches.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn deliver_post_commit_wake_for_test(&self, wake_id: u64) {
+        self.shared.notify_post_commit_wake(wake_id);
+    }
+
     /// Request shutdown: thread-safe, non-blocking, idempotent. Sets the stop flag, advances state to
     /// `ShutdownRequested`, and wakes any idle/backoff wait immediately so no further step starts.
     pub fn begin_shutdown(&self) {

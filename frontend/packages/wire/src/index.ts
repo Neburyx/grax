@@ -1,4 +1,5 @@
 export { type Cell, decodeCell } from './cells.ts';
+export { ERROR_CODES, type ErrorCode } from './codes.ts';
 export { WireError, type WireErrorKind } from './error.ts';
 export type { Plan, PlanNode, PlanProfile } from './plan.ts';
 export {
@@ -8,6 +9,14 @@ export {
   type ResponseBody,
   type WireResponse,
 } from './response.ts';
+export { createStreamFold, decodeRecord, type StreamEnd, type StreamRecord } from './stream.ts';
+export {
+  decodeTerminal,
+  TERMINAL_REASONS,
+  type Terminal,
+  type TerminalBody,
+  type TerminalReason,
+} from './terminal.ts';
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 

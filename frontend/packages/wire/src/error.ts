@@ -13,6 +13,11 @@ export type WireErrorKind =
   | 'invalid-member'
   | 'row-shape'
   | 'mixed-profile'
+  | 'non-canonical-message'
+  | 'missing-header'
+  | 'duplicate-header'
+  | 'missing-terminal'
+  | 'trailing-record'
   | 'nesting-too-deep'
   | 'too-large';
 

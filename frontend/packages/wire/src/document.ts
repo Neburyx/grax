@@ -53,13 +53,21 @@ export function unsigned(text: string, node: Node, max: bigint): bigint {
 }
 
 /**
+ * The one member of a name, however it is spelled, found before the other members are judged.
+ */
+export function soleMember(text: string, node: Node, name: string): Node {
+  if (node.kind !== 'object') throw invalid();
+  const [first, second] = node.members.filter(([key]) => stringOf(text, key) === name);
+  if (!first) throw new WireError('missing-member');
+  if (second) throw new WireError('duplicate-key');
+  return first[1];
+}
+
+/**
  * Judges the version before anything else about the document: only the members of that name are
  * looked at, so another version is reported as one whatever else the document holds.
  */
 export function checkVersion(text: string, node: Node): void {
-  if (node.kind !== 'object') throw invalid();
-  const [first, second] = node.members.filter(([key]) => stringOf(text, key) === 'format_version');
-  if (!first) throw new WireError('missing-member');
-  if (second) throw new WireError('duplicate-key');
-  if (unsigned(text, first[1], U32_MAX) !== VERSION) throw new WireError('version-mismatch');
+  const version = soleMember(text, node, 'format_version');
+  if (unsigned(text, version, U32_MAX) !== VERSION) throw new WireError('version-mismatch');
 }

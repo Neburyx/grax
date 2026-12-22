@@ -28,11 +28,9 @@ export type ResponseBody =
   | { kind: 'committed' };
 
 /** The answer of a statement that completed. */
-export type WireResponse = {
-  handle: string | null;
-  effectiveDeadline: EffectiveDeadline | null;
-  body: ResponseBody;
-};
+export type WireResponse = Metadata & { body: ResponseBody };
+
+export type Metadata = { handle: string | null; effectiveDeadline: EffectiveDeadline | null };
 
 /** 16 bytes in unpadded base64url: the last character carries two bits. */
 function handleOf(text: string, node: Node): string {
@@ -46,6 +44,16 @@ function deadlineOf(text: string, node: Node): EffectiveDeadline {
   return {
     timeoutMs: unsigned(text, member(members, 'timeout_ms'), U64_MAX),
     clamped: booleanIn(member(members, 'clamped')),
+  };
+}
+
+/** The handle and the deadline of an envelope; each may be `null` or absent. */
+export function metadataOf(text: string, members: Members): Metadata {
+  const handle = members.get('handle');
+  const deadline = members.get('effective_deadline');
+  return {
+    handle: handle && handle.kind !== 'null' ? handleOf(text, handle) : null,
+    effectiveDeadline: deadline && deadline.kind !== 'null' ? deadlineOf(text, deadline) : null,
   };
 }
 
@@ -107,11 +115,5 @@ export function decodeResponse(text: string): WireResponse {
     'effective_deadline',
     'body',
   );
-  const handle = members.get('handle');
-  const deadline = members.get('effective_deadline');
-  return {
-    handle: handle && handle.kind !== 'null' ? handleOf(text, handle) : null,
-    effectiveDeadline: deadline && deadline.kind !== 'null' ? deadlineOf(text, deadline) : null,
-    body: bodyOf(text, member(members, 'body')),
-  };
+  return { ...metadataOf(text, members), body: bodyOf(text, member(members, 'body')) };
 }

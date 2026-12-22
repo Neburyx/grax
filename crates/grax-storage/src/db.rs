@@ -618,11 +618,7 @@ type PruneGapHook = Box<dyn FnOnce(&Database) + Send>;
 #[cfg(any(test, feature = "fault-injection"))]
 impl DatabaseInner {
     fn park_maintenance_commit(&self) {
-        let park = self.maintenance_park.lock().unwrap().take();
-        if let Some((arrived, release)) = park {
-            let _ = arrived.send(());
-            let _ = release.recv_timeout(std::time::Duration::from_secs(60));
-        }
+        self.maintenance_park.wait();
     }
 }
 
@@ -722,7 +718,10 @@ struct DatabaseInner {
     prune_gap_hook: Mutex<Option<PruneGapHook>>,
     /// Test seam: the next maintenance transaction to reach its end parks here once.
     #[cfg(any(test, feature = "fault-injection"))]
-    maintenance_park: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    maintenance_park: segment_budget::Park,
+    /// Test seams lent to every segment.
+    #[cfg(any(test, feature = "fault-injection"))]
+    segment_probe: Arc<segment_budget::SegmentProbe>,
     /// Set while a backup of this database runs, so a second one is refused.
     backup_claim: AtomicBool,
     /// Test-only: the accounted mutations and bytes of every maintenance segment that committed, in
@@ -1539,7 +1538,9 @@ impl Database {
                 #[cfg(any(test, feature = "fault-injection"))]
                 prune_gap_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "fault-injection"))]
-                maintenance_park: Mutex::new(None),
+                maintenance_park: segment_budget::Park::default(),
+                #[cfg(any(test, feature = "fault-injection"))]
+                segment_probe: Arc::default(),
                 backup_claim: AtomicBool::new(false),
                 #[cfg(any(test, feature = "fault-injection"))]
                 segment_log: Mutex::new(SegmentLog::default()),
@@ -1648,10 +1649,29 @@ impl Database {
     #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn park_next_maintenance_commit_for_test(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-        let (arrived, arrivals) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-        *self.core.maintenance_park.lock().unwrap() = Some((arrived, released));
-        (arrivals, release)
+        self.core.maintenance_park.arm()
+    }
+
+    /// Parks the next segment to have reserved its lists, as
+    /// [`Database::park_next_maintenance_commit_for_test`] parks a commit.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn park_next_staged_segment_for_test(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        self.core.segment_probe.staged.arm()
+    }
+
+    /// Starts waiting for a segment's list reservation to be refused; only the first is kept.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn arm_segment_refusal_record_for_test(&self) {
+        self.core.segment_probe.arm_refusal();
+    }
+
+    /// The refusal recorded and the `JobStaging` total at that moment, disarming the record.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn take_segment_refusal_for_test(&self) -> Option<(grax_core::ResourceLimit, usize)> {
+        self.core.segment_probe.take_refusal()
     }
 
     /// [`Database::prune_index_job_history`] with a caller's token on the wait for the write lane.
@@ -2261,6 +2281,10 @@ impl Database {
             SegmentBudget::new(w.limits)
         }
         .governed(&self.core.governor)?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        {
+            budget = budget.probed(&self.core.segment_probe);
+        }
         let outcome =
             run_index_job_segment_txn(w.session(), job_id.get(), batch_size, &mut budget)?;
         // The staging reservation goes before the writer permit, on every path, so the next writer
@@ -6713,6 +6737,7 @@ fn run_create_segment(
     let (entries, byte_room) = budget.plan(batch_size, create_segment_reserve(row, job)?);
     let (mut nodes, mut more) =
         scan_label_from_neutral(tables, job.label.get(), start, entries, budget)?;
+    budget.lists_staged();
 
     let mut watermark = row.watermark;
     let mut spent = 0u64;
@@ -7124,6 +7149,7 @@ fn run_drop_segment(
         scan_room,
         budget,
     )?;
+    budget.lists_staged();
     let base = row.watermark.unwrap_or(0);
     let all_then_finish = !more && !keys.is_empty() && {
         let mut whole = for_each_prefix_cost(&keys, keys.len(), |_, _, _| true)?;

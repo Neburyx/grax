@@ -1,6 +1,6 @@
-//! Maintenance writes are not charged for a pending batch: with the governor fully occupied, index
-//! backfill and cleanup segments, failed-generation reclaim and job-history pruning still make
-//! progress, while a foreground write is refused.
+//! Maintenance writes are not charged for a pending batch: with the governor occupied, index backfill
+//! and cleanup segments (which keep only their staged list), failed-generation reclaim and
+//! job-history pruning still make progress, while a foreground write is refused.
 #![cfg(unix)]
 
 use grax_core::{LabelId, MemoryOwner, PropKeyId, Reservation, Value};
@@ -43,6 +43,29 @@ fn exhaust(db: &Database) -> Reservation {
     squeeze
 }
 
+/// Occupy all but `free` bytes of the governor. A foreground reservation of the segment's `pending`
+/// bytes (more than `free`) is refused with the foreground owner, and one of exactly `free` bytes
+/// is not, so the segment is held to its staged list alone.
+fn squeeze(db: &Database, free: usize, pending: usize) -> Reservation {
+    assert!(
+        pending > free,
+        "not vacuous: {pending} pending, {free} free"
+    );
+    let gov = db.governor();
+    let squeeze = gov
+        .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - free)
+        .unwrap();
+    let refused = gov.try_reserve(MemoryOwner::WriteOverlay, pending);
+    assert!(matches!(
+        refused,
+        Err(ref limit) if limit.owner == MemoryOwner::WriteOverlay && limit.requested == pending
+    ));
+    drop(gov.try_reserve(MemoryOwner::WriteOverlay, free).unwrap());
+    // Immediately before the maintenance operation: exactly `free` bytes remain.
+    assert_eq!(gov.cap() - gov.in_use(), free);
+    squeeze
+}
+
 /// `count` nodes carrying `value` under the indexed property, then an index over them.
 fn indexed(db: &Database, count: usize, value: Value) -> (IndexJobId, IndexId, Generation) {
     for _ in 0..count {
@@ -72,6 +95,43 @@ fn run_segments(db: &Database, job: IndexJobId, batch: u64, limit: usize) -> usi
     panic!("the job did not complete within {limit} segments");
 }
 
+/// The pending-batch bytes of the first `batch`-entry segment of a build or cleanup over ten nodes
+/// and the staging it reserves, measured on a store with free memory.
+fn first_segment_cost(tag: &str, cleanup: bool, batch: u64) -> (usize, usize) {
+    let owned = open(tag, WriteLimits::default());
+    let db = owned.handle();
+    let (mut job, ..) = indexed(db, 10, Value::Int(1));
+    if cleanup {
+        run_segments(db, job, 100, 1);
+        job = db.drop_index(LABEL, PROP).unwrap();
+    }
+    db.arm_segment_log_for_test(8);
+    Database::arm_staging_log_for_test(8, None);
+    db.run_index_job_segment(job, batch).unwrap();
+    let pending = db.take_segment_log_for_test().unwrap()[0].1;
+    (
+        pending as usize,
+        Database::take_staging_log_for_test().unwrap()[0].1,
+    )
+}
+
+/// With `free` bytes left, segments stage within them and release them, though their pending bytes
+/// (`pending`, more than `free`) would be refused to a foreground write.
+fn assert_staged_within(db: &Database, list: &str, pending: usize, free: usize) {
+    assert!(
+        pending > free,
+        "not vacuous: {pending} pending, {free} free"
+    );
+    let log = Database::take_staging_log_for_test().unwrap();
+    assert!(
+        log.iter().all(|&(l, held)| l == list && held <= free),
+        "{log:?}"
+    );
+    assert_eq!(log[0].1, free, "the reservation is observed during growth");
+    assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
+    assert_eq!(db.governor().cap() - db.governor().in_use(), free);
+}
+
 fn state(db: &Database, index: IndexId, generation: Generation) -> Option<IndexState> {
     let view = db.snapshot_read().unwrap();
     let row = view.index_catalog(index.get(), generation.get()).unwrap();
@@ -80,10 +140,12 @@ fn state(db: &Database, index: IndexId, generation: Generation) -> Option<IndexS
 
 #[test]
 fn backfill_progresses_with_an_exhausted_governor() {
+    let (pending, free) = first_segment_cost("maintenance-backfill-ref", false, 4);
     let owned = open("maintenance-backfill", WriteLimits::default());
     let db = owned.handle();
     let (job, index, generation) = indexed(db, 10, Value::Int(1));
-    let _squeeze = exhaust(db);
+    let _squeeze = squeeze(db, free, pending);
+    Database::arm_staging_log_for_test(64, None);
     assert!(run_segments(db, job, 4, 3) > 1, "several segments commit");
     assert_eq!(state(db, index, generation), Some(IndexState::Online));
     let view = db.snapshot_read().unwrap();
@@ -97,19 +159,22 @@ fn backfill_progresses_with_an_exhausted_governor() {
         10
     );
     drop(view);
+    assert_staged_within(db, "nodes", pending, free);
     owned.close().unwrap();
 }
 
 #[test]
 fn cleanup_progresses_with_an_exhausted_governor() {
+    let (pending, free) = first_segment_cost("maintenance-cleanup-ref", true, 1);
     let owned = open("maintenance-cleanup", WriteLimits::default());
     let db = owned.handle();
     let (job, index, generation) = indexed(db, 10, Value::Int(1));
     run_segments(db, job, 100, 1);
     let cleanup = db.drop_index(LABEL, PROP).unwrap();
-    let _squeeze = exhaust(db);
+    let _squeeze = squeeze(db, free, pending);
+    Database::arm_staging_log_for_test(64, None);
     assert!(
-        run_segments(db, cleanup, 4, 3) > 1,
+        run_segments(db, cleanup, 1, 12) > 1,
         "several segments commit"
     );
     assert_eq!(state(db, index, generation), None);
@@ -124,6 +189,7 @@ fn cleanup_progresses_with_an_exhausted_governor() {
         0
     );
     drop(view);
+    assert_staged_within(db, "keys", pending, free);
     owned.close().unwrap();
 }
 

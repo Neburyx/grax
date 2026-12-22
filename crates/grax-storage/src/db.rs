@@ -1754,11 +1754,15 @@ impl Database {
     /// uncontrolled Phase 3 path. An already-acquired permit is unaffected either way — the bounded
     /// segment runs to its definitive commit/rollback.
     ///
-    /// Maintenance writes are exempt from pending-batch charging: they make progress with no free
-    /// memory when the lane admits them immediately. Admission and the waiter-charge refusal are
-    /// unchanged, so a maintenance writer that must queue can still be refused. The exemption is not
-    /// a small fixed bound: an index segment is bounded by the scheduler batch size, and reclaim and
-    /// pruning scale with the stored count of eligible generations or terminal job rows.
+    /// Maintenance writes are exempt from pending-batch charging: no pending-batch bytes are
+    /// reserved from the governor for them. An index segment's pending bytes are bounded by the write
+    /// limits, and it reserves the list it stages (cleanup keys, backfill node ids) under
+    /// `MemoryOwner::JobStaging`, so it needs that many free governor bytes; a scheduler-sized
+    /// segment takes only what the governor can hold. Reclaim and pruning are not bounded by the
+    /// write limits: they still allocate ungoverned collections that scale with the stored count of
+    /// eligible generations or terminal job rows, and their mutation costs remain discarded.
+    /// Admission and the waiter-charge refusal are unchanged, so a maintenance writer that must queue
+    /// can still be refused.
     fn begin_maintenance_write_maybe_controlled(
         &self,
         cancel: Option<&CancellationToken>,
@@ -2048,7 +2052,8 @@ impl Database {
             SegmentBudget::sized(w.limits)
         } else {
             SegmentBudget::new(w.limits)
-        };
+        }
+        .governed(&self.core.governor)?;
         let outcome =
             run_index_job_segment_txn(w.session(), job_id.get(), batch_size, &mut budget)?;
         if outcome == SegmentOutcome::NoOp {
@@ -2067,6 +2072,23 @@ impl Database {
         Ok(outcome)
     }
 
+    /// Starts recording, on this thread, up to `capacity` list reservations as `(list, JobStaging
+    /// bytes held)`, taken at the boundary after the reservation grew and before the list was
+    /// allocated, and discards earlier records. `fail_scan` makes that traversal (1-based, counted
+    /// from here) of a segment's list family fail with a corruption error.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn arm_staging_log_for_test(capacity: usize, fail_scan: Option<usize>) {
+        segment_budget::arm_observer(capacity, fail_scan);
+    }
+
+    /// The reservations recorded since the last call; `None` if never armed or a record was lost.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn take_staging_log_for_test() -> Option<Vec<(&'static str, usize)>> {
+        segment_budget::take_staging_log()
+    }
+
     /// The most node ids a backfill segment on this thread has held at once since the last call.
     #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
@@ -2081,8 +2103,9 @@ impl Database {
         &self,
         job_id: IndexJobId,
         batch_size: u64,
+        cancel: &CancellationToken,
     ) -> Result<SegmentOutcome, StorageError> {
-        self.run_index_job_segment_controlled(job_id, batch_size, &CancellationToken::new())
+        self.run_index_job_segment_controlled(job_id, batch_size, cancel)
     }
 
     /// Starts recording the accounted `(mutations, bytes)` of each committed maintenance segment,
@@ -2112,10 +2135,32 @@ impl Database {
     /// No scheduler state is consulted — this is the durable-catalog-scan recovery path itself, so a
     /// lost in-memory notification or a reopen after a crash finds exactly the same due work either
     /// way. `index_catalog` is expected to stay small (one row per live-or-dying generation, bounded
-    /// by DDL activity, not graph size), so a full scan here is cheap.
+    /// by DDL activity, not graph size), so a full scan here is cheap. The list is counted, then reserved
+    /// under `MemoryOwner::JobStaging`, then allocated at exactly that size, and the reservation is
+    /// released as the list is returned; a governor too small to hold it is a typed `Resource` refusal,
+    /// never a shorter list.
     pub fn due_index_jobs(&self) -> Result<Vec<IndexJobId>, StorageError> {
         let snapshot = self.snapshot_read()?;
-        due_index_jobs_in(snapshot.lease())
+        let lease = snapshot.lease();
+        // Counted first, then reserved, then allocated at exactly that capacity; the reservation
+        // is released when the list passes to the caller.
+        let mut count = 0usize;
+        for_each_due_job(lease, |_| count += 1)?;
+        let bytes = count.saturating_mul(size_of::<IndexJobId>());
+        let _staging = self
+            .core
+            .governor
+            .try_reserve(MemoryOwner::JobStaging, bytes)?;
+        segment_budget::observe_staging("due jobs", &self.core.governor);
+        let mut out = Vec::with_capacity(count);
+        for_each_due_job(lease, |job| out.push(job))?;
+        Ok(out)
+    }
+
+    /// [`Database::due_index_jobs`] without the staging reservation: the scheduler's own discovery
+    /// until its collection is governed.
+    pub(crate) fn due_index_jobs_ungoverned(&self) -> Result<Vec<IndexJobId>, StorageError> {
+        due_index_jobs_in(self.snapshot_read()?.lease())
     }
 
     /// Autonomously retire every bare `Failed` generation (one with no cleanup already driving it)
@@ -5627,18 +5672,26 @@ fn index_ddl_rows_in(lease: &SnapshotLease) -> Result<IndexDdlRowsForTest, Stora
     Ok(IndexDdlRowsForTest { definitions, jobs })
 }
 
-/// The jobs of every `Building` or `Dropping` generation, read through the one lease `lease`.
-fn due_index_jobs_in(lease: &SnapshotLease) -> Result<Vec<IndexJobId>, StorageError> {
+/// Calls `visit` with the job of every `Building` or `Dropping` generation, read through the one
+/// lease `lease`.
+fn for_each_due_job(
+    lease: &SnapshotLease,
+    mut visit: impl FnMut(IndexJobId),
+) -> Result<(), StorageError> {
     let mut cursor = lease.traverse(CfId::IndexCatalog, TraversalBounds::UNBOUNDED)?;
-    let mut out = Vec::new();
     while let Some(entry) = cursor.next_entry()? {
         let row: CatalogRow = decode(entry.value())?;
         if matches!(row.state, IndexState::Building | IndexState::Dropping) {
-            if let Some(job_id) = row.job_id {
-                out.push(job_id);
-            }
+            row.job_id.into_iter().for_each(&mut visit);
         }
     }
+    Ok(())
+}
+
+/// The jobs of every due generation, ungoverned (the scheduler's own discovery).
+fn due_index_jobs_in(lease: &SnapshotLease) -> Result<Vec<IndexJobId>, StorageError> {
+    let mut out = Vec::new();
+    for_each_due_job(lease, |job| out.push(job))?;
     Ok(out)
 }
 
@@ -5814,27 +5867,40 @@ fn scan_label_from_neutral(
     label: u32,
     start: u64,
     limit: u64,
+    budget: &mut SegmentBudget,
 ) -> Result<(Vec<u64>, bool), StorageError> {
-    let lo = k_label(label, start);
-    let hi = k_label(label, u64::MAX);
-    let mut cursor = local.traverse(
-        CfId::LabelIndex,
-        TraversalBounds {
-            start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
-            end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
-        },
-    )?;
-    let mut out = Vec::new();
-    let mut more = false;
-    while let Some(entry) = cursor.next_entry()? {
-        let node = decode_label_frontier_node(entry)?;
-        if (out.len() as u64) < limit {
-            out.push(node);
-        } else {
-            more = true;
-            break;
+    // Counted first, within what the governor can hold (at least one node), then reserved and
+    // allocated at exactly that capacity.
+    let limit = limit.min((budget.staging_room() / size_of::<u64>()).max(1) as u64);
+    let walk = |limit: u64, visit: &mut dyn FnMut(u64)| -> Result<bool, StorageError> {
+        let lo = k_label(label, start);
+        let hi = k_label(label, u64::MAX);
+        let mut cursor = local.traverse(
+            CfId::LabelIndex,
+            TraversalBounds {
+                start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
+                end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
+            },
+        )?;
+        segment_budget::note_list_scan()?;
+        let mut taken = 0u64;
+        while let Some(entry) = cursor.next_entry()? {
+            // Decoded before the limit branch, so the lookahead node that only decides `more` is
+            // validated too.
+            let node = decode_label_frontier_node(entry)?;
+            if taken == limit {
+                return Ok(true);
+            }
+            visit(node);
+            taken += 1;
         }
-    }
+        Ok(false)
+    };
+    let mut count = 0usize;
+    let more = walk(limit, &mut |_| count += 1)?;
+    budget.stage("nodes", count * size_of::<u64>())?;
+    let mut out = Vec::with_capacity(count);
+    walk(count as u64, &mut |node| out.push(node))?;
     Ok((out, more))
 }
 
@@ -5865,37 +5931,58 @@ fn scan_generation_prefix_neutral(
     generation: u32,
     limit: u64,
     byte_room: u64,
+    budget: &mut SegmentBudget,
 ) -> Result<(Vec<Vec<u8>>, bool), StorageError> {
     let prefix = k_gen(index_id, generation);
-    let mut cursor = local.traverse(
-        CfId::PropIndex,
-        TraversalBounds {
-            start: TraversalBound::Included(LogicalValue::Bytes(&prefix)),
-            end: TraversalBound::Unbounded,
-        },
-    )?;
-    let mut out = Vec::new();
-    let mut spent = 0u64;
-    let mut more = false;
-    while let Some(entry) = cursor.next_entry()? {
-        let key = entry.key();
-        if !key.starts_with(&prefix) {
-            break;
+    let walk = |take: &mut dyn FnMut(&[u8]) -> bool| -> Result<bool, StorageError> {
+        let mut cursor = local.traverse(
+            CfId::PropIndex,
+            TraversalBounds {
+                start: TraversalBound::Included(LogicalValue::Bytes(&prefix)),
+                end: TraversalBound::Unbounded,
+            },
+        )?;
+        segment_budget::note_list_scan()?;
+        while let Some(entry) = cursor.next_entry()? {
+            let key = entry.key();
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            // Before the limit branch, so the lookahead key that only decides `more` is checked too.
+            checked_prop_index_parts(key)?;
+            if !take(key) {
+                return Ok(true);
+            }
         }
-        // Before the limit branch, so the lookahead key that only decides `more` is checked too.
-        checked_prop_index_parts(key)?;
+        Ok(false)
+    };
+    // Counted first: the keys that fit the limit, the byte room and the governor (the first key is
+    // always taken, so a segment always makes progress and is charged exactly). The list and every
+    // key are then reserved at once, before anything is allocated.
+    let (mut count, mut spent, mut staged) = (0u64, 0u64, 0usize);
+    let room = budget.staging_room();
+    let more = walk(&mut |key| {
         // The least a removal can cost; the caller prices the keys exactly and cuts back.
         let cost = key.len() as u64 + PROP_INDEX_ENTRY_MIN_FIXED_BYTES;
-        // The first key is always taken, so a segment always makes progress and is charged exactly.
-        let fits = out.is_empty() || spent.saturating_add(cost) <= byte_room;
-        if (out.len() as u64) < limit && fits {
-            spent = spent.saturating_add(cost);
-            out.push(key.to_vec());
+        let held = size_of::<Vec<u8>>() + key.len();
+        let fits = count == 0
+            || (spent.saturating_add(cost) <= byte_room && staged.saturating_add(held) <= room);
+        if count < limit && fits {
+            (count, spent, staged) = (count + 1, spent + cost, staged + held);
+            true
         } else {
-            more = true;
-            break;
+            false
         }
-    }
+    })?;
+    budget.stage("keys", staged)?;
+    let mut out = Vec::with_capacity(count as usize);
+    walk(&mut |key| {
+        let more = (out.len() as u64) < count;
+        if more {
+            out.push(key.to_vec());
+        }
+        more
+    })?;
     Ok((out, more))
 }
 
@@ -6058,7 +6145,8 @@ fn run_create_segment(
 
     let start = row.watermark.map_or(0, |wm| wm.saturating_add(1));
     let (entries, byte_room) = budget.plan(batch_size, create_segment_reserve(row, job)?);
-    let (mut nodes, mut more) = scan_label_from_neutral(tables, job.label.get(), start, entries)?;
+    let (mut nodes, mut more) =
+        scan_label_from_neutral(tables, job.label.get(), start, entries, budget)?;
 
     let mut watermark = row.watermark;
     let mut spent = 0u64;
@@ -6078,12 +6166,16 @@ fn run_create_segment(
             if budget.finalization_fits(create_rows_cost(row, job, at, None)?) {
                 break;
             }
+            // The reservation is released only once the allocation it covered has been freed.
+            let held = nodes.len() * size_of::<u64>();
             drop(std::mem::take(&mut nodes));
+            budget.unstage(held);
             let (next, further) = scan_label_from_neutral(
                 tables,
                 job.label.get(),
                 at.saturating_add(1),
                 (batch_size - scanned).min(entries),
+                budget,
             )?;
             more = further;
             if next.is_empty() {
@@ -6468,8 +6560,14 @@ fn run_drop_segment(
     let mut least = recording;
     least.bytes = least.bytes.min(finishing.bytes);
     let (scan_entries, scan_room) = budget.plan_for(batch_size, least, 2);
-    let (mut keys, mut more) =
-        scan_generation_prefix_neutral(tables, index_id, generation, scan_entries, scan_room)?;
+    let (mut keys, mut more) = scan_generation_prefix_neutral(
+        tables,
+        index_id,
+        generation,
+        scan_entries,
+        scan_room,
+        budget,
+    )?;
     let base = row.watermark.unwrap_or(0);
     let all_then_finish = !more && !keys.is_empty() && {
         let mut whole = for_each_prefix_cost(&keys, keys.len(), |_, _, _| true)?;

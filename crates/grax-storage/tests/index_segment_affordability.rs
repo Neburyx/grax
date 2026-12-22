@@ -6,7 +6,7 @@
 
 mod segment_support;
 
-use grax_core::Value;
+use grax_core::{CancellationToken, Value};
 use grax_storage::IndexReadProduct as _;
 use grax_storage::{
     Database, FaultPlan, Generation, IndexId, IndexJobId, IndexState, JobStatus, MemoryConfig,
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use SegmentOutcome::{Completed, Progressed};
 
 fn step(db: &Database, job: IndexJobId) -> Result<SegmentOutcome, StorageError> {
-    db.run_sized_index_job_segment_for_test(job, 512)
+    db.run_sized_index_job_segment_for_test(job, 512, &CancellationToken::new())
 }
 
 /// Costs of cleaning three large entries by one-entry segments: a progress segment, then the last.
@@ -525,6 +525,16 @@ fn looking_past_the_derived_size_releases_each_used_up_chunk() {
     // too large, so the segment keeps looking, one chunk at a time, until the nodes run out.
     let fx = long_error_build("af-staged", limits(2, 500), vec![None; 60]);
     Database::take_staged_nodes_peak_for_test();
+    Database::arm_staging_log_for_test(64, None);
     assert_unchanged_after_refusal(&fx, fx.job);
     assert_eq!(Database::take_staged_nodes_peak_for_test(), 1);
+    // Every chunk was reserved on its own: the figure never accumulated across chunks.
+    let log = Database::take_staging_log_for_test().unwrap();
+    assert!(log.len() > 1 && log.iter().all(|&entry| entry == ("nodes", 8)));
+    assert_eq!(
+        fx.db()
+            .governor()
+            .in_use_by(grax_core::MemoryOwner::JobStaging),
+        0
+    );
 }

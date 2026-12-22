@@ -2,6 +2,7 @@
 
 use super::{WriteCost, WriteLimits};
 use crate::StorageError;
+use grax_core::{MemoryGovernor, MemoryOwner, Reservation};
 
 /// Adds `cost` to the running totals and checks both caps. `Err` carries the refusal reason;
 /// nothing is applied here.
@@ -39,6 +40,84 @@ pub(super) const CREATE_SEGMENT_FIXED_MUTATIONS: u64 = 2;
 /// the two statistic removals and the job row.
 pub(super) const DROP_SEGMENT_FIXED_MUTATIONS: u64 = 4;
 
+/// What the test seams on this thread record: armed explicitly, bounded, and flagged on overflow.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Default)]
+struct Observer {
+    capacity: Option<usize>,
+    overflowed: bool,
+    log: Vec<(&'static str, usize)>,
+    scans: usize,
+    fail_scan: Option<usize>,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static OBSERVER: std::cell::RefCell<Observer> = std::cell::RefCell::default();
+}
+
+/// Records, for tests that armed it, the `JobStaging` bytes held right after a list reservation
+/// grew. Nothing is kept unless this thread armed the log, and at most its capacity is.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn observe_staging(list: &'static str, governor: &MemoryGovernor) {
+    OBSERVER.with(|o| {
+        let mut o = o.borrow_mut();
+        match o.capacity {
+            Some(capacity) if o.log.len() < capacity => {
+                o.log
+                    .push((list, governor.in_use_by(MemoryOwner::JobStaging)));
+            }
+            Some(_) => o.overflowed = true,
+            None => {}
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+pub(super) fn observe_staging(_: &'static str, _: &MemoryGovernor) {}
+
+/// Counts one traversal of a segment's list family and fails the one a test chose.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn note_list_scan() -> Result<(), StorageError> {
+    OBSERVER.with(|o| {
+        let mut o = o.borrow_mut();
+        o.scans += 1;
+        match o.fail_scan {
+            Some(n) if n == o.scans => Err(StorageError::Corrupt("forced scan error".into())),
+            _ => Ok(()),
+        }
+    })
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+pub(super) fn note_list_scan() -> Result<(), StorageError> {
+    Ok(())
+}
+
+/// Arms the log of this thread to keep at most `capacity` reservations, discarding anything
+/// recorded, and restarts the list traversal count; `fail_scan` fails that traversal (1-based).
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn arm_observer(capacity: usize, fail_scan: Option<usize>) {
+    OBSERVER.with(|o| {
+        *o.borrow_mut() = Observer {
+            capacity: Some(capacity),
+            fail_scan,
+            ..Observer::default()
+        };
+    });
+}
+
+/// Takes the reservations observed on this thread; `None` if it was never armed or lost a record.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn take_staging_log() -> Option<Vec<(&'static str, usize)>> {
+    OBSERVER.with(|o| {
+        let mut o = o.borrow_mut();
+        let overflowed = std::mem::take(&mut o.overflowed);
+        let log = std::mem::take(&mut o.log);
+        (o.capacity.is_some() && !overflowed).then_some(log)
+    })
+}
+
 /// Running total of one segment's logical writes. A segment has no governed pending-batch
 /// reservation, so the caps are its only bound; a refusal leaves the caller to drop the
 /// uncommitted transaction.
@@ -49,6 +128,9 @@ pub(super) struct SegmentBudget {
     /// Whether the segment shrinks itself to provably fit the caps (scheduler runs) rather than
     /// running the requested size and refusing on a crossing (explicit sizes).
     fit: bool,
+    /// The segment's staged lists, reserved from the governor before they are allocated and
+    /// released when the budget is dropped, whatever way the segment ends. Absent when ungoverned.
+    staging: Option<(MemoryGovernor, Reservation)>,
 }
 
 impl SegmentBudget {
@@ -58,6 +140,40 @@ impl SegmentBudget {
             mutations: 0,
             bytes: 0,
             fit: false,
+            staging: None,
+        }
+    }
+
+    /// Governs the segment's staged lists by `governor`.
+    pub(super) fn governed(mut self, governor: &MemoryGovernor) -> Result<Self, StorageError> {
+        let reservation = governor.try_reserve(MemoryOwner::JobStaging, 0)?;
+        self.staging = Some((governor.clone(), reservation));
+        Ok(self)
+    }
+
+    /// Reserves `bytes` for a list about to be allocated, refusing with the governor's `Resource`
+    /// error and changing nothing. `list` names the list for the test observer.
+    pub(super) fn stage(&mut self, list: &'static str, bytes: usize) -> Result<(), StorageError> {
+        if let Some((governor, reservation)) = &mut self.staging {
+            reservation.try_grow(bytes)?;
+            observe_staging(list, governor);
+        }
+        Ok(())
+    }
+
+    /// Releases `bytes` of a list that was dropped.
+    pub(super) fn unstage(&mut self, bytes: usize) {
+        if let Some((_, reservation)) = &mut self.staging {
+            reservation.shrink(bytes);
+        }
+    }
+
+    /// The bytes a scheduler-sized segment may still stage, read advisorily from the governor. An
+    /// explicit size is not clamped: it attempts its list and is refused at the reservation.
+    pub(super) fn staging_room(&self) -> usize {
+        match &self.staging {
+            Some((governor, _)) if self.fit => governor.cap().saturating_sub(governor.in_use()),
+            _ => usize::MAX,
         }
     }
 
@@ -175,5 +291,57 @@ mod tests {
         budget.charge(cost(4, 40)).unwrap();
         assert!(budget.charge(cost(2, 0)).is_err());
         budget.charge(cost(1, 10)).unwrap();
+    }
+
+    #[test]
+    fn staging_is_reserved_refused_unchanged_released_and_clamped_only_when_sized() {
+        let governor = MemoryGovernor::new(100);
+        let mut budget = SegmentBudget::sized(limits(5, 50))
+            .governed(&governor)
+            .unwrap();
+        budget.stage("keys", 60).unwrap();
+        assert_eq!(governor.in_use_by(MemoryOwner::JobStaging), 60);
+        assert_eq!(budget.staging_room(), 40);
+        assert!(matches!(
+            budget.stage("keys", 41),
+            Err(StorageError::Resource(_))
+        ));
+        assert_eq!(governor.in_use(), 60);
+        budget.unstage(20);
+        assert_eq!(governor.in_use(), 40);
+        let explicit = SegmentBudget::new(limits(5, 50))
+            .governed(&governor)
+            .unwrap();
+        assert_eq!(explicit.staging_room(), usize::MAX);
+        drop((budget, explicit));
+        assert_eq!(governor.in_use(), 0);
+        SegmentBudget::new(limits(5, 50))
+            .stage("keys", usize::MAX)
+            .unwrap();
+    }
+
+    #[test]
+    fn the_staging_log_records_only_when_armed_and_flags_overflow() {
+        let governor = MemoryGovernor::new(100);
+        let mut budget = SegmentBudget::new(limits(5, 50))
+            .governed(&governor)
+            .unwrap();
+        OBSERVER.with(|o| *o.borrow_mut() = Observer::default());
+        budget.stage("keys", 10).unwrap();
+        assert!(
+            OBSERVER.with(|o| o.borrow().log.is_empty()),
+            "nothing is kept unless armed"
+        );
+        arm_observer(1, None);
+        budget.stage("keys", 10).unwrap();
+        assert_eq!(take_staging_log(), Some(vec![("keys", 20)]));
+        arm_observer(1, None);
+        budget.stage("keys", 10).unwrap();
+        budget.stage("keys", 10).unwrap();
+        assert_eq!(take_staging_log(), None, "a lost record is reported");
+        assert!(note_list_scan().is_ok());
+        arm_observer(1, Some(2));
+        assert!(note_list_scan().is_ok());
+        assert!(matches!(note_list_scan(), Err(StorageError::Corrupt(_))));
     }
 }

@@ -511,7 +511,7 @@ fn run_tick(
     let cancel = &shared.shutdown;
     let mut any = false;
     let mut due = db.reclaim_failed_generations_controlled(cancel)?;
-    due.extend(db.due_index_jobs()?);
+    due.extend(db.due_index_jobs_ungoverned()?);
     for job_id in due {
         loop {
             if shared.stop.load(Ordering::Acquire) {

@@ -21,6 +21,10 @@ struct Probe<'a, B: MutationBatch> {
     inner: &'a mut B,
     live: Cell<usize>,
     opened: Cell<usize>,
+    /// The family whose traversals `scans` counts: the one the segment's list is read from.
+    scanned: CfId,
+    scans: Cell<usize>,
+    scans_before_writes: Cell<usize>,
     fail_at: Cell<Option<usize>>,
     mutations: Cell<usize>,
     live_at_mutation: RefCell<Vec<usize>>,
@@ -76,6 +80,9 @@ impl<B: MutationBatch> BorrowingTraversal for Probe<'_, B> {
         let inner = (*self.inner).traverse(family, bounds)?;
         self.live.set(self.live.get() + 1);
         self.opened.set(self.opened.get() + 1);
+        if family == self.scanned {
+            self.scans.set(self.scans.get() + 1);
+        }
         Ok(ProbeCursor {
             inner,
             live: &self.live,
@@ -87,6 +94,9 @@ impl<B: MutationBatch> BorrowingTraversal for Probe<'_, B> {
 
 impl<B: MutationBatch> Probe<'_, B> {
     fn note(&self) {
+        if self.mutations.get() == 0 {
+            self.scans_before_writes.set(self.scans.get());
+        }
         self.mutations.set(self.mutations.get() + 1);
         self.live_at_mutation.borrow_mut().push(self.live.get());
     }
@@ -130,6 +140,8 @@ impl<B: MutationBatch> MutationBatch for Probe<'_, B> {
 
 struct Report {
     opened: usize,
+    /// Traversals of the list's own family made before the first mutation.
+    scans: usize,
     live_at_return: usize,
     mutations: usize,
     live_at_mutation: Vec<usize>,
@@ -166,6 +178,13 @@ fn probed(
         inner: &mut tables,
         live: Cell::new(0),
         opened: Cell::new(0),
+        scanned: if cleanup {
+            CfId::PropIndex
+        } else {
+            CfId::LabelIndex
+        },
+        scans: Cell::new(0),
+        scans_before_writes: Cell::new(0),
         fail_at: Cell::new(fail_at),
         mutations: Cell::new(0),
         live_at_mutation: RefCell::new(Vec::new()),
@@ -178,6 +197,7 @@ fn probed(
     };
     let mut report = Report {
         opened: probe.opened.get(),
+        scans: probe.scans_before_writes.get(),
         live_at_return: probe.live.get(),
         mutations: probe.mutations.get(),
         live_at_mutation: probe.live_at_mutation.borrow().clone(),
@@ -230,6 +250,11 @@ fn dropping(tag: &str, planted: &[&[u8]]) -> Fixture {
 
 /// A generation being built over five nodes that carry the property.
 fn building(tag: &str) -> Fixture {
+    building_with(tag, &[])
+}
+
+/// [`building`] with `planted` extra raw `label_index` keys.
+fn building_with(tag: &str, planted: &[Vec<u8>]) -> Fixture {
     let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
     let mut job = None;
     let owned = OwnedTemporaryDatabase::create(&authority, |path| {
@@ -240,7 +265,16 @@ fn building(tag: &str) -> Fixture {
             db.create_node(vec![LABEL], props)?;
         }
         job = Some(db.create_index(LABEL, PROP)?);
-        Ok::<Database, StorageError>(db)
+        if planted.is_empty() {
+            return Ok::<Database, StorageError>(db);
+        }
+        drop(db);
+        let rows: Vec<_> = planted
+            .iter()
+            .map(|key| (CfId::LabelIndex, key.clone(), Vec::new()))
+            .collect();
+        crate::kv::plant_rows_for_test(path, &rows);
+        Database::open(path)
     })
     .unwrap();
     Fixture {
@@ -301,7 +335,9 @@ fn the_drop_scan_is_released_before_the_first_mutation_on_exhaustion() {
     let refused = db.refused_writes_for_test();
     let (result, report) = probed(db, f.job, true, 100, None);
     assert_eq!(result.unwrap(), SegmentOutcome::Completed);
-    assert!(report.opened >= 1);
+    // Counted, then collected: two traversals of the list's own family, both released before the
+    // first mutation.
+    assert_eq!(report.scans, 2);
     // Three removals with their two statistic updates each, the catalog and two statistic removals,
     // and the job row.
     assert_eq!(report.mutations, 13);
@@ -329,13 +365,34 @@ fn the_drop_scan_is_released_before_the_first_mutation_on_a_forced_scan_error() 
 }
 
 #[test]
+fn a_malformed_label_key_met_only_as_lookahead_refuses_the_backfill_segment() {
+    // Eleven bytes, sorting after every node, so it is the lookahead of a segment that takes
+    // exactly the five nodes.
+    let bad = crate::tables::k_label(LABEL.get(), u64::MAX)[..11].to_vec();
+    for size in [5u64, 100] {
+        let f = building_with(
+            &format!("label-lookahead-{size}"),
+            std::slice::from_ref(&bad),
+        );
+        let (result, report) = probed(f.owned.handle(), f.job, false, size, None);
+        assert!(
+            matches!(result, Err(StorageError::Corrupt(_))),
+            "{size}: {result:?}"
+        );
+        assert_eq!((report.mutations, report.live_at_return), (0, 0));
+    }
+}
+
+#[test]
 fn the_backfill_scan_is_released_before_the_first_mutation_on_exhaustion() {
     let f = building("backfill-scan-exhausted");
     let db = f.owned.handle();
     let refused = db.refused_writes_for_test();
     let (result, report) = probed(db, f.job, false, 100, None);
     assert_eq!(result.unwrap(), SegmentOutcome::Completed);
-    assert!(report.opened >= 1);
+    // Counted, then collected: two traversals of the list's own family, both released before the
+    // first mutation.
+    assert_eq!(report.scans, 2);
     // Five insertions with their two statistic updates each, then the catalog and job rows.
     assert_eq!(report.mutations, 17);
     assert!(report.live_at_mutation.iter().all(|live| *live == 0));
@@ -374,6 +431,9 @@ fn the_probe_records_the_cursors_live_at_a_write() {
         inner: &mut tables,
         live: Cell::new(0),
         opened: Cell::new(0),
+        scanned: CfId::PropIndex,
+        scans: Cell::new(0),
+        scans_before_writes: Cell::new(0),
         fail_at: Cell::new(None),
         mutations: Cell::new(0),
         live_at_mutation: RefCell::new(Vec::new()),

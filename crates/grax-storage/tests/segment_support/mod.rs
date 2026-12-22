@@ -153,8 +153,14 @@ pub fn finish(db: &Database, job: IndexJobId) {
     while db.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
 }
 
-pub fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(60);
+pub fn wait_until(cond: impl FnMut() -> bool) -> bool {
+    wait_until_within(Duration::from_secs(60), cond)
+}
+
+/// Polls `cond` until it holds or `limit` passes.
+#[allow(dead_code)] // not every test binary using this module needs it
+pub fn wait_until_within(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if cond() {
             return true;
@@ -164,7 +170,8 @@ pub fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
     false
 }
 
-fn config(batch_size: u64) -> SchedulerConfig {
+#[allow(dead_code)] // not every test binary using this module needs it
+pub fn config(batch_size: u64) -> SchedulerConfig {
     SchedulerConfig {
         batch_size,
         poll_interval: Duration::from_millis(10),
@@ -192,6 +199,7 @@ pub fn run_scheduler(
 }
 
 /// Runs a scheduler until the job reaches a terminal status.
+#[allow(dead_code)] // not every test binary using this module needs it
 pub fn run_to_end(fx: &Fixture, batch_size: u64) -> Vec<(u64, u64)> {
     run_scheduler(fx, batch_size, |_| {
         fx.status().is_some_and(|s| s.is_terminal())

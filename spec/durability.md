@@ -229,13 +229,16 @@ reported open and refuses nothing; only backup's space preflight enforces.
   the poisoned transaction's reservation is released when it ends, and a later write that is
   funded and admitted can commit normally (a governor that is still full continues to refuse it).
   Maintenance transactions (index backfill and cleanup segments, failed-generation reclaim and
-  job-history pruning) are not charged for a pending batch. They make progress with no free
-  memory when the write lane admits them immediately; a maintenance writer that must queue
-  reserves its waiter charge, as before, and can still be refused. The exemption is not a small
-  fixed bound on the memory those writes use: an index segment is bounded by the scheduler batch
-  size, reclaim's pending changes scale with the number of eligible failed generations (each
-  retired generation performs several writes), and pruning's scale with the number of terminal
-  job rows above the history cap.
+  job-history pruning) are not charged for a pending batch. Reclaim and pruning make progress with
+  no free memory when the write lane admits them immediately; an index segment also needs the free
+  governor bytes for the list it stages (the cleanup keys or backfill node ids, reserved before
+  they are allocated and released when the segment ends), and a scheduler-sized segment takes only
+  what those bytes can hold. A maintenance writer that must queue reserves its waiter charge, as
+  before, and can still be refused. The exemption is not a bound on the memory those writes use:
+  an index segment's pending bytes are bounded by the write limits and the scheduler batch size,
+  but reclaim and pruning still allocate collections the governor does not see, whose size scales
+  with the number of eligible failed generations (each retired generation performs several writes)
+  or the terminal job rows above the history cap, and their mutation costs remain discarded.
 - **Maintenance jobs** (index build/drop) have a **separate bounded-batch contract** (ADR-060), one
   bounded transaction per `WriteGate` acquisition.
 

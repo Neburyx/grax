@@ -23,5 +23,7 @@ pnpm gate                  # every stage, in order
 pnpm gate --only lint      # one stage; not a gate result
 ```
 
-Stages so far: install, format, lint, types, unit, build. Built and test output goes to
+Stages so far: install, format, lint, types, unit, build, licences. Install and licences ask the
+public npm registry about every locked package, so they need the network. The build holds the
+notices of what it ships in `THIRD-PARTY-NOTICES.txt`; `licences` reads the last build. Built and test output goes to
 `target/frontend/` in the repository root; a file written anywhere else fails the gate.

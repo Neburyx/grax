@@ -8,7 +8,23 @@ import {
   testReportProblems,
   unsupportedSources,
 } from './checks.ts';
-import { REPOSITORY, run, tool, WORKSPACE, workspaceFiles } from './repository.ts';
+import { installedPackages, lockEntries, registryPackages } from './packages.ts';
+import {
+  licenceProblems,
+  managerProblems,
+  manifestProblems,
+  scriptProblems,
+  settingsProblems,
+} from './policy.ts';
+import {
+  type BuildRecord,
+  NOTICES,
+  noticeProblems,
+  RECORD,
+  recordProblems,
+  shippedPackages,
+} from './provenance.ts';
+import { REPOSITORY, run, tool, trackedFiles, WORKSPACE, workspaceFiles } from './repository.ts';
 
 const read = (path: string) => readFileSync(join(WORKSPACE, path), 'utf8');
 
@@ -16,9 +32,38 @@ function refuse(problems: string[]): void {
   if (problems.length > 0) throw new Error(problems.join('\n'));
 }
 
+const OUTPUT = join(REPOSITORY, 'target/frontend');
+
+// One answer per run serves both stages that need it.
+let registry: ReturnType<typeof registryPackages> | undefined;
+const lockedPackages = () => {
+  registry ??= registryPackages(lockEntries(read('pnpm-lock.yaml')));
+  return registry;
+};
+
 /** Installs from the lock alone; the count is of packages on disk, checked against the lock. */
-function install(): number {
+async function install(): Promise<number> {
+  const files = workspaceFiles();
+  const manifests = files
+    .filter((path) => /(^|\/)package\.json$/.test(path))
+    .map((path) => ({ path, json: JSON.parse(read(path)) as Record<string, unknown> }));
+  const lock = read('pnpm-lock.yaml');
+  const manager = manifests.find(({ path }) => path === 'package.json')?.json.packageManager;
+  const tracked = trackedFiles().includes('frontend/pnpm-lock.yaml');
+  refuse([
+    ...manifestProblems(manifests),
+    ...settingsProblems(files, read('pnpm-workspace.yaml'), tracked),
+    ...managerProblems(lock, manager),
+  ]);
+
   run('pnpm', ['install', '--frozen-lockfile', '--ignore-scripts']);
+  refuse(
+    scriptProblems([
+      ...manifests.map(({ path, json }) => ({ ...json, name: path, version: 'workspace' })),
+      ...installedPackages(WORKSPACE),
+      ...(await lockedPackages()),
+    ]),
+  );
   // The first document of the lock file is pnpm's own; the project's is the last.
   const project = read('pnpm-lock.yaml').split('\n---\n').at(-1) ?? '';
   const snapshots = project.split('\nsnapshots:\n')[1] ?? '';
@@ -114,17 +159,54 @@ async function unit(): Promise<number> {
 
 function build(): number {
   // `target` is a link to the build folder; nothing below it may redirect the delete.
-  const dist = join(REPOSITORY, 'target/frontend/dist');
+  const dist = join(OUTPUT, 'dist');
   for (const path of [dirname(dist), dist]) {
     if (existsSync(path) && !lstatSync(path).isDirectory()) refuse([`not a folder: ${path}`]);
   }
   rmSync(dist, { recursive: true, force: true });
+  rmSync(join(OUTPUT, RECORD), { force: true });
   tool('vite', ['build']);
   const entry = entryScript(readFileSync(join(dist, 'index.html'), 'utf8'));
   if (!entry || !existsSync(join(dist, entry)))
     refuse(['index.html names no emitted entry script']);
-  return readdirSync(dist, { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
-    .length;
+  const emitted = readdirSync(dist, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(dist, join(entry.parentPath, entry.name)));
+  refuse(recordProblems(WORKSPACE, buildRecord(), emitted));
+  return emitted.length;
+}
+
+const buildRecord = () => JSON.parse(readFileSync(join(OUTPUT, RECORD), 'utf8')) as BuildRecord;
+
+/** Installed tools, every locked package and every shipped one; the count is of locked packages. */
+async function licences(): Promise<number> {
+  const listed = Object.values(
+    JSON.parse(run('pnpm', ['licenses', 'list', '--recursive', '--json'])) as Record<
+      string,
+      { name: string; versions: string[]; license: string }[]
+    >,
+  )
+    .flat()
+    .flatMap(({ name, versions, license }) =>
+      versions.map((version) => ({ name, version, license })),
+    );
+  const id = ({ name, version }: { name: string; version: string }) => `${name}@${version}`;
+  const installed = installedPackages(WORKSPACE).map(id);
+  const named = listed.map(id);
+  refuse([
+    ...installed.filter((one) => !named.includes(one)).map((one) => `no licence listed: ${one}`),
+    ...named
+      .filter((one) => !installed.includes(one))
+      .map((one) => `listed, not installed: ${one}`),
+    ...licenceProblems(listed, true),
+  ]);
+  const locked = await lockedPackages();
+  refuse(licenceProblems(locked, true));
+
+  const { packages, refused } = shippedPackages(WORKSPACE, buildRecord().modules);
+  const text = readFileSync(join(OUTPUT, 'dist', NOTICES), 'utf8');
+  refuse([...refused, ...licenceProblems(packages, false), ...noticeProblems(text, packages)]);
+  return locked.length;
 }
 
 /** In gate order. Each returns how much it checked. */
@@ -135,4 +217,5 @@ export const STAGES: [string, () => number | Promise<number>][] = [
   ['types', types],
   ['unit', unit],
   ['build', build],
+  ['licences', licences],
 ];

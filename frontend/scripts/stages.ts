@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from 'node:f
 import { dirname, join, relative } from 'node:path';
 import { staticServer } from '../e2e/static-server.ts';
 import { boundaryBreaches } from './boundaries.ts';
+import { pageLoad } from './browser.ts';
 import {
   entryScript,
   type TestResult,
@@ -9,7 +10,6 @@ import {
   testReportProblems,
   unsupportedSources,
 } from './checks.ts';
-import { pageLoad } from './browser.ts';
 import { contentProblems } from './content.ts';
 import { loadedSize, loadProblems, sizeProblems } from './load.ts';
 import { installedPackages, lockEntries, registryPackages } from './packages.ts';
@@ -130,20 +130,21 @@ function types(): number {
   return sources.length;
 }
 
-async function unit(): Promise<number> {
+/** Runs one test project; every test it lists must run and pass. */
+async function testProject(project: string): Promise<number> {
   const tests = workspaceFiles().filter((path) => /(^|\/)test\/.*\.ts$|\.test\.ts$/.test(path));
   refuse((await Promise.all(tests.map((path) => testDisablers(path, read(path))))).flat());
 
-  const report = join(REPOSITORY, 'target/frontend/test-results/unit.json');
+  const report = join(REPOSITORY, `target/frontend/test-results/${project}.json`);
   rmSync(report, { force: true });
   const listed = JSON.parse(
-    tool('vitest', ['list', '--project', 'unit', '--json', '--no-static-parse']),
+    tool('vitest', ['list', '--project', project, '--json', '--no-static-parse']),
   ) as {
     name: string;
     file: string;
   }[];
   const reporters = ['--reporter=default', '--reporter=json', `--outputFile.json=${report}`];
-  tool('vitest', ['run', '--project', 'unit', ...reporters]);
+  tool('vitest', ['run', '--project', project, ...reporters]);
   const { testResults } = JSON.parse(readFileSync(report, 'utf8')) as {
     testResults: {
       name: string;
@@ -239,7 +240,8 @@ export const STAGES: [string, () => number | Promise<number>][] = [
   ['format', format],
   ['lint', lint],
   ['types', types],
-  ['unit', unit],
+  ['unit', () => testProject('unit')],
+  ['fixtures', () => testProject('fixtures')],
   ['build', build],
   ['size', size],
   ['licences', licences],

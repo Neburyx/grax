@@ -1,3 +1,6 @@
+export { type Cell, decodeCell } from './cells.ts';
+export { WireError, type WireErrorKind } from './error.ts';
+
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 
 /** A query handle is 16 bytes in unpadded base64url. */

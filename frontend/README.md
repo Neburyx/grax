@@ -26,7 +26,10 @@ pnpm gate --only lint      # one stage; not a gate result
 The size stage needs the headless browser, installed once with
 `pnpm exec playwright install --only-shell chromium` (a download).
 
-Stages so far: install, format, lint, types, unit, build, size, licences. Install and licences ask the
+`fixtures` decodes the server's wire fixtures in `crates/grax-wire/fixtures/v2/`; every case
+must be handled or listed as pending.
+
+Stages so far: install, format, lint, types, unit, fixtures, build, size, licences. Install and licences ask the
 public npm registry about every locked package, so they need the network. The build holds the
 notices of what it ships in `THIRD-PARTY-NOTICES.txt`; `size` and `licences` read the last build. `build`
 also refuses inline code, `eval`, telemetry calls and external references in what it emits. `size`

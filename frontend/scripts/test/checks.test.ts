@@ -16,6 +16,7 @@ it('has these stages, in this order', () => {
     'lint',
     'types',
     'unit',
+    'fixtures',
     'build',
     'size',
     'licences',

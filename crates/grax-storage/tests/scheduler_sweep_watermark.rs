@@ -176,6 +176,23 @@ fn first_refused_sweep(s: &IndexScheduler, db: &Database) {
 }
 
 #[test]
+fn a_sweep_stopped_part_way_leaves_an_earlier_failure_counted() {
+    let (owned, _) = store("db-sweep-stop-failed", 2);
+    let db = owned.handle();
+    db.refuse_next_maintenance_admission_for_test();
+    let s = IndexScheduler::spawn_with_config(db.clone(), parked()).unwrap();
+    let _park = Park(&s, db.clone());
+
+    first_refused_sweep(&s, db);
+    // The refused tick left one failure; the sweep that follows is stopped after its first batch.
+    pass(db, 4);
+    parked_at(db, 5);
+    stop(&s, db);
+    assert_eq!(s.consecutive_failures(), 1);
+    assert_eq!((s.idle_waits(), s.completed_post_commit_wake()), (0, 0));
+}
+
+#[test]
 fn refused_and_progressing_sweeps_complete_nothing_and_an_idle_one_completes_the_wake() {
     let (owned, jobs) = store("db-sweep-refused", 2);
     let db = owned.handle();

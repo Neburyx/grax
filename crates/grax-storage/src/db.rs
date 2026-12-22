@@ -133,7 +133,8 @@ fn io<E: std::fmt::Display>(e: E) -> StorageError {
     StorageError::Io(e.to_string())
 }
 
-/// Bounded-write caps for one explicit `WriteTxn` (durability.md §5, ADR-052). Mutation count and
+/// Bounded-write caps for one explicit `WriteTxn` (durability.md §5, ADR-052), and for each index
+/// maintenance segment, which is held to both the mutation and the byte cap. Mutation count and
 /// byte estimates are **deterministic logical admission measures** — not a promise about the
 /// selected backend's physical bytes. Provisional defaults match `spec/durability.md` §8;
 /// configurable per [`Database::create_with_limits`]/[`Database::open_with_limits`].
@@ -661,7 +662,8 @@ struct DatabaseInner {
     _cache_reservation: Reservation,
     /// Shared, bounded, non-authoritative dictionary read cache (ADR-041).
     dict: DictCache,
-    /// Bounded-write caps applied to every explicit `WriteTxn` (durability.md §5).
+    /// Bounded-write caps applied to every explicit `WriteTxn` and every maintenance segment
+    /// (durability.md §5).
     limits: WriteLimits,
     /// The validated pressure thresholds this handle was created or opened with.
     thresholds: crate::PressureThresholds,
@@ -2121,9 +2123,11 @@ impl Database {
     /// scheduler (a later slice) drives repeatedly; it has no retry/backoff/queueing of its own —
     /// one call is exactly one `WriteGate` turn and one commit (or, for a `NoOp`, no commit at all).
     /// Errors [`StorageError::IndexJobNotFound`] if `job_id` names no durable `index_jobs` row,
-    /// [`StorageError::InvalidArgument`] for a zero `batch_size`, and [`StorageError::WriteTooLarge`]
+    /// [`StorageError::InvalidArgument`] for a zero `batch_size`, [`StorageError::WriteTooLarge`]
     /// if the segment's writes (terminal bookkeeping included) would cross the database's write
-    /// limits; none of these commits anything.
+    /// limits (the mutation and the byte cap both apply), [`StorageError::Resource`] if the memory
+    /// governor cannot hold the list the segment stages (its entries or node ids), and
+    /// [`StorageError::Corrupt`] for a stored key of the wrong shape; none of these commits anything.
     pub fn run_index_job_segment(
         &self,
         job_id: IndexJobId,
@@ -2170,7 +2174,10 @@ impl Database {
         .governed(&self.core.governor)?;
         let outcome =
             run_index_job_segment_txn(w.session(), job_id.get(), batch_size, &mut budget)?;
+        // The staging reservation goes before the writer permit, on every path, so the next writer
+        // to take the lane never sees it charged.
         if outcome == SegmentOutcome::NoOp {
+            drop(budget);
             w.rollback();
         } else {
             // Recorded before the writer permit is released, so the log keeps commit order.
@@ -2181,6 +2188,7 @@ impl Database {
                     .lock()
                     .unwrap()
                     .record(budget.totals());
+                drop(budget);
             })?;
         }
         Ok(outcome)

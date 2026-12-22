@@ -4,8 +4,13 @@
 //! own, for as long as there's durable work to do.
 //!
 //! **The durable catalog is the only state that matters.** Every tick re-derives its work list from
-//! `index_catalog`/`index_jobs` on disk (`Database::due_index_jobs`/`reclaim_failed_generations`) —
-//! never from anything the scheduler remembers in memory. This is what makes "lost wakeup" and
+//! `index_catalog`/`index_jobs` on disk — due jobs are found by sweeping the catalog in governed
+//! batches (each batch's ids are reserved from the memory governor before they are collected, and
+//! a batch the governor cannot hold is halved down to a single row rather than refused outright),
+//! failed generations by `reclaim_failed_generations` — never from anything the scheduler remembers
+//! in memory beyond *where* the sweep stands: a position carried between batches and ticks, so a
+//! tick that stops early resumes at the job it was on and a refused window is revisited, not
+//! skipped. This is what makes "lost wakeup" and
 //! "reopen after a crash" the *same* code path as an ordinary idle tick: a notification is purely a
 //! latency optimization (skip the wait, re-scan sooner), never a correctness dependency.
 //!
@@ -30,8 +35,9 @@ use std::time::Duration;
 /// setting; tests use smaller values to keep runtimes short without changing behavior.
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
-    /// Nodes/entries per bounded segment (passed straight through to `run_index_job_segment`); at
-    /// least 1, or spawning is refused.
+    /// The most nodes/entries one maintenance segment covers; at least 1, or spawning is refused.
+    /// An upper bound: a segment that would cross a write limit, or that the memory governor cannot
+    /// hold the staged list for, runs with a smaller size.
     pub batch_size: u64,
     /// How long an idle tick (nothing due) waits before re-scanning, absent an earlier wake.
     pub poll_interval: Duration,
@@ -744,11 +750,12 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
             Ok(TickReport {
                 progressed, swept, ..
             }) => {
-                shared.consecutive_failures.store(0, Ordering::Release);
-                backoff = config.base_backoff;
+                // A sweep cut short by shutdown completed nothing, so it settles no earlier failure.
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
+                shared.consecutive_failures.store(0, Ordering::Release);
+                backoff = config.base_backoff;
                 if !progressed && swept {
                     // The complete sweep that began after `observed_post_commit_wake` found no work and
                     // no refusal. Publish that exact correlated watermark before the generic idle

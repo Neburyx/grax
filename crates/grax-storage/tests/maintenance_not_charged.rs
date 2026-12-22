@@ -43,24 +43,58 @@ fn exhaust(db: &Database) -> Reservation {
     squeeze
 }
 
-/// Occupy all but `free` bytes of the governor. A foreground reservation of the segment's `pending`
-/// bytes (more than `free`) is refused with the foreground owner, and one of exactly `free` bytes
-/// is not, so the segment is held to its staged list alone.
+/// What a foreground node carrying a string of `len` bytes charges the governor, measured on the
+/// transaction that is then dropped.
+fn charged_by(db: &Database, len: usize) -> usize {
+    let held = || db.governor().in_use_by(MemoryOwner::WriteOverlay);
+    let before = held();
+    let w = db.begin_write().unwrap();
+    w.create_node(vec![], text(len)).unwrap();
+    let charged = held() - before;
+    drop(w);
+    charged
+}
+
+fn text(len: usize) -> Props {
+    BTreeMap::from([(PROP, Value::Str("x".repeat(len)))])
+}
+
+/// A foreground node whose logical charge is exactly `bytes`, found by measuring.
+fn node_charging(db: &Database, bytes: usize) -> Props {
+    let mut len = bytes.saturating_sub(charged_by(db, 0));
+    for _ in 0..8 {
+        let charged = charged_by(db, len);
+        if charged == bytes {
+            return text(len);
+        }
+        len = (len + bytes).saturating_sub(charged);
+    }
+    panic!("no node charges {bytes} bytes");
+}
+
+/// Occupy all but `free` bytes of the governor. A foreground node charging the segment's `pending`
+/// bytes (more than `free`) is refused with the foreground owner and leaves the store as it was,
+/// so the segment is held to its staged list alone.
 fn squeeze(db: &Database, free: usize, pending: usize) -> Reservation {
     assert!(
         pending > free,
         "not vacuous: {pending} pending, {free} free"
     );
     let gov = db.governor();
+    let node = node_charging(db, pending);
     let squeeze = gov
         .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - free)
         .unwrap();
-    let refused = gov.try_reserve(MemoryOwner::WriteOverlay, pending);
+    let before = db.store_rows_for_test().unwrap();
+    let w = db.begin_write().unwrap();
+    let refused = w.create_node(vec![], node);
     assert!(matches!(
         refused,
-        Err(ref limit) if limit.owner == MemoryOwner::WriteOverlay && limit.requested == pending
+        Err(StorageError::Resource(ref limit))
+            if limit.owner == MemoryOwner::WriteOverlay && limit.requested == pending
     ));
-    drop(gov.try_reserve(MemoryOwner::WriteOverlay, free).unwrap());
+    drop(w);
+    assert_eq!(db.store_rows_for_test().unwrap(), before);
     // Immediately before the maintenance operation: exactly `free` bytes remain.
     assert_eq!(gov.cap() - gov.in_use(), free);
     squeeze

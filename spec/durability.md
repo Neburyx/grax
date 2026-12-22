@@ -202,8 +202,9 @@ reported open and refuses nothing; only backup's space preflight enforces.
 ### Bounded atomic writes (ADR-052/065)
 - **`max_write_mutations`**, **`max_write_bytes`** (deterministic *logical* encoded key/value bytes —
   **not** a promise about the engine's physical write amplification), and **`max_detach_relationships`**
-  accumulate across an explicit multi-statement `WriteTxn`. Crossing a cap makes the txn
-  **rollback-only** (commit cannot preserve an earlier prefix).
+  accumulate across an explicit multi-statement `WriteTxn`; an index maintenance segment is held to
+  `max_write_mutations` and `max_write_bytes` too, and is sized to stay within them. Crossing a cap makes
+  the txn **rollback-only** (commit cannot preserve an earlier prefix).
 - **User statements stay atomic.** An oversized supernode `DETACH DELETE` is **preflighted** and
   returns **`WriteTooLarge`** *before* it mutates the transaction (its self-loop counts once,
   ADR-052); atomic segmentation of one statement is intentionally **not** implied.
@@ -462,8 +463,8 @@ compacted away — the registry reports its age).
 
 | Constant | Provisional default | Owner / notes |
 |----------|--------------------|---------------|
-| `max_write_mutations` | `1_000_000` | per explicit `WriteTxn`, cumulative |
-| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative; also the write lane, which counts against the memory ceiling at create and open |
+| `max_write_mutations` | `1_000_000` | per explicit `WriteTxn` and per index maintenance segment, cumulative |
+| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative, per explicit `WriteTxn` and per index maintenance segment; also the write lane, which counts against the memory ceiling at create and open |
 | `max_detach_relationships` | `100_000` | preflighted; `WriteTooLarge` above |
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |

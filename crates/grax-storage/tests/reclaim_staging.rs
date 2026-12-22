@@ -292,17 +292,29 @@ fn a_failed_commit_changes_nothing_and_releases_both_lists() {
     owned.close().unwrap();
 }
 
+/// Cancels a queued call when dropped, so that a scope that unwinds can still join it.
+struct CancelOnDrop<'a>(&'a CancellationToken);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Lists `db`'s failed generations behind a held writer, lets `change` alter them through that
 /// writer, and returns the parked call's result and what it held.
 fn changed_before_admission(
     db: &Database,
     change: impl FnOnce(&grax_storage::WriteTxn<'_>),
 ) -> (Result<Vec<IndexJobId>, StorageError>, usize, Option<usize>) {
+    let token = CancellationToken::new();
     thread::scope(|scope| {
         let held = db.begin_write().unwrap();
+        // The writer is consumed by its commit: only the token ends a call still queued then.
+        let _cancel = CancelOnDrop(&token);
         let call = scope.spawn(|| {
             Database::arm_staging_at_write_end_for_test();
-            let result = db.reclaim_failed_generations();
+            let result = db.reclaim_failed_generations_controlled_for_test(&token);
             (result, Database::take_staging_at_write_end_for_test())
         });
         wait_until(|| db.write_waiter_count() == 1);

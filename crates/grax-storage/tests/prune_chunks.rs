@@ -375,6 +375,7 @@ fn the_count_leaves_out_what_another_call_deleted_between_chunks() {
         in_gap(db, 1, move |_| token.cancel());
         let result = db.prune_index_job_history_controlled_for_test(&cancel);
         theirs.send(result).unwrap();
+        lane_is_free(db);
     });
 
     assert_eq!(db.prune_index_job_history().unwrap(), 6);
@@ -390,7 +391,10 @@ fn a_full_prune_between_chunks_leaves_this_call_nothing_below_the_bound() {
     let db = owned.handle();
     let (theirs, their_count) = mpsc::channel();
     in_gap(db, 1, move |db| {
+        // The nested call takes two chunks: the lane is checked between them and after them.
+        in_gap(db, 1, |_| {});
         theirs.send(db.prune_index_job_history().unwrap()).unwrap();
+        lane_is_free(db);
     });
     let seq = db.commit_seq().unwrap();
 
@@ -521,6 +525,7 @@ fn a_stopped_call_counts_its_own_deletions_and_not_an_interlopers() {
         let token = cancel.clone();
         in_gap(db, 1, move |_| token.cancel());
         let result = db.prune_index_job_history_controlled_for_test(&cancel);
+        lane_is_free(db);
         theirs.send((result, left(db, 11))).unwrap();
         // This call then passes over 4 and 5, takes 6 and 7, and is refused a third chunk.
         in_gap(db, 2, |db| db.refuse_next_maintenance_admission_for_test());

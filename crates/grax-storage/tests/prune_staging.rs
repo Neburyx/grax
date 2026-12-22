@@ -261,6 +261,8 @@ fn a_bound_met_between_capture_and_admission_deletes_nothing() {
     let cycled = cycle(db, 2);
     in_first_gap(db, |db| {
         db.reclaim_failed_generations().unwrap();
+        // That call committed: the next one needs the lane back.
+        lane_is_free(db);
         assert_eq!(db.prune_index_job_history().unwrap(), 1);
     });
 

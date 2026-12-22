@@ -97,6 +97,7 @@ pub fn big_strings(n: usize) -> Vec<Option<Value>> {
 /// Seeds under default limits (a node per value; `None` is a node without the property), then
 /// reopens under `limits`. A cleanup fixture has a finished backfill and a pending drop; a backfill
 /// fixture has a pending build.
+#[allow(dead_code)] // not every test binary using this module needs it
 pub fn fixture(tag: &str, limits: WriteLimits, values: Vec<Option<Value>>, kind: Kind) -> Fixture {
     fixture_with_job_error(tag, limits, values, kind, None)
 }

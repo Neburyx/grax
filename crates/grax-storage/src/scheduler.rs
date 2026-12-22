@@ -18,7 +18,7 @@
 //! the scheduler's shared state (the post-commit wake target), so there is no `Arc` cycle: the
 //! scheduler strongly owns the storage handle and its worker; the core does not own the scheduler.
 
-use crate::db::SegmentOutcome;
+use crate::db::{SegmentOutcome, Start};
 use crate::{Database, IndexJobId, StorageError};
 use grax_core::{CancellationToken, MemoryOwner, Reservation};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -510,6 +510,8 @@ impl Drop for IndexScheduler {
 struct TickReport {
     progressed: bool,
     refused: bool,
+    /// Every catalog row was visited: the sweep went from where it began round to where it began.
+    swept: bool,
 }
 
 /// A refusal that says only that this step does not fit now, so the tick goes on to the next.
@@ -520,16 +522,20 @@ fn is_resource_refusal(error: &StorageError) -> bool {
     )
 }
 
-/// One full pass over currently-due work: reclaim bare `Failed` generations, then drive every
-/// `Building`/`Dropping` job to completion (or to `NoOp`). `run_index_job_segment` reacquires
-/// `WriteGate` fresh for every single segment, so a foreground writer gets a fair FIFO turn between
-/// every step. Checks `stop` before every segment and every discovery step (not just once per tick),
-/// so shutdown only ever waits out one already-in-flight segment. A resource refusal of any step is
-/// noted and the tick carries on with the rest; any other error ends it.
+/// One full sweep over currently-due work: reclaim bare `Failed` generations, then drive every
+/// `Building`/`Dropping` job to completion (or to `NoOp`) in catalog order, starting at `position`
+/// and wrapping round to it. `run_index_job_segment` reacquires `WriteGate` fresh for every single
+/// segment, so a foreground writer gets a fair FIFO turn between every step. Checks `stop` before
+/// every segment and every discovery step (not just once per tick), so shutdown only ever waits out
+/// one already-in-flight segment. A resource refusal of any step is noted and the sweep carries on
+/// with the rest; any other error ends it. `position` is where the next sweep must begin: the start
+/// of the batch being consumed, then the key after the last one examined; a sweep that ends early
+/// leaves it at the first job it did not finish, and a complete one resets it.
 fn run_tick(
     db: &Database,
     shared: &SchedulerShared,
     batch_size: u64,
+    position: &mut Option<Start>,
 ) -> Result<TickReport, StorageError> {
     // Every maintenance acquisition passes the shutdown token (Slice 03), so one still queued for the
     // write lane when shutdown is requested is cancelled promptly rather than blocking behind a
@@ -538,10 +544,11 @@ fn run_tick(
     let mut report = TickReport {
         progressed: false,
         refused: false,
+        swept: false,
     };
     // Reclaimed ids are consumed on their own, ahead of the catalog walk, and released before the
     // first batch is collected. Their list is not governed, so a refusal beside it is never met by
-    // resizing anything.
+    // resizing anything. They are `Dropping` rows too, so the walk reaches them if this stops early.
     let reclaimed = match db.reclaim_failed_generations_controlled(cancel) {
         Ok(ids) => ids,
         Err(e) if is_resource_refusal(&e) => {
@@ -550,46 +557,91 @@ fn run_tick(
         }
         Err(e) => return Err(e),
     };
-    let drove = drive_jobs(db, shared, batch_size, &reclaimed, false, &mut report)?;
+    let drove = drive_jobs(
+        db,
+        shared,
+        batch_size,
+        &reclaimed,
+        false,
+        &mut 0,
+        &mut report,
+    )?;
     drop(reclaimed);
     if drove == Drove::Stopped {
         return Ok(report);
     }
     // A batch is held while its jobs run, so it can itself be what starves a step beside it. A refused
-    // attempt is always recorded; the batch is then retried smaller. Capacity only ever falls, so the
-    // retries are bounded by its logarithm.
+    // attempt is always recorded; the batch is then retried smaller from the same place. Capacity only
+    // ever falls, so the retries are bounded by its logarithm.
     let mut capacity = db.due_batch_capacity();
-    let mut after: Option<[u8; 8]> = None;
-    loop {
-        if shared.stop.load(Ordering::Acquire) {
-            return Ok(report);
-        }
-        let batch = match db.due_job_batch(after.as_ref(), capacity) {
-            Ok(batch) => batch,
-            Err(e) if is_resource_refusal(&e) => {
-                report.refused = true;
-                if capacity == 1 {
-                    break;
-                }
-                capacity /= 2;
-                continue;
+    let origin = *position;
+    // Where the first range this sweep had to leave undone begins; the next sweep starts there.
+    let mut abandoned: Option<Option<Start>> = None;
+    // From the origin to the end of the catalog, then, if that was mid-catalog, from the beginning
+    // back to the origin.
+    let wrapped = origin.map(|o| (None, Some(o)));
+    for (mut cursor, until) in std::iter::once((origin, None)).chain(wrapped) {
+        loop {
+            *position = cursor;
+            db.between_batches();
+            if shared.stop.load(Ordering::Acquire) {
+                return Ok(report);
             }
-            Err(e) => return Err(e),
-        };
-        let drove = drive_jobs(db, shared, batch_size, &batch.jobs, true, &mut report)?;
-        let (held, next) = (batch.jobs.len(), batch.next);
-        // The list is freed, then its reservation is released, before the next batch is built.
-        drop(batch);
-        match drove {
-            Drove::Stopped => return Ok(report),
-            // Retry from the same place with fewer jobs held beside the one that did not fit.
-            Drove::Squeezed => capacity = (held / 2).max(1),
-            Drove::Done => match next {
-                Some(_) => after = next,
-                None => break,
-            },
+            let mut resume = None;
+            let batch = match db.due_job_batch(cursor, until, capacity, &mut resume) {
+                Ok(batch) => batch,
+                Err(e) if is_resource_refusal(&e) => {
+                    report.refused = true;
+                    if capacity > 1 {
+                        capacity /= 2;
+                        continue;
+                    }
+                    // Not even one job's id can be held: leave this range for the next sweep, which
+                    // begins here, and go on to the rest.
+                    abandoned.get_or_insert(cursor);
+                    match resume {
+                        Some(key) => cursor = Some(Start::After(key)),
+                        None => break,
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut at = 0;
+            let drove = drive_jobs(
+                db,
+                shared,
+                batch_size,
+                &batch.jobs,
+                true,
+                &mut at,
+                &mut report,
+            );
+            let held = batch.jobs.len();
+            let first_unattempted = batch.jobs.get(at).copied();
+            // The list is freed, then its reservation is released, before the next batch is built.
+            drop(batch);
+            // Early exit (stop, or an error such as a cancelled wait): resume at the job in hand.
+            if !matches!(drove, Ok(Drove::Done | Drove::Squeezed)) {
+                if let Some(start) =
+                    first_unattempted.and_then(|job| db.catalog_start_of_job(job).ok().flatten())
+                {
+                    *position = Some(start);
+                }
+            }
+            match drove? {
+                Drove::Stopped => return Ok(report),
+                // Retry from the same place with fewer jobs held beside the one that did not fit.
+                Drove::Squeezed => capacity = (held / 2).max(1),
+                Drove::Done => match resume {
+                    Some(key) => cursor = Some(Start::After(key)),
+                    None => break,
+                },
+            }
         }
     }
+    *position = abandoned.flatten();
+    report.swept = abandoned.is_none();
     // Terminal `index_jobs` history pruning rides along on the same tick (its own cheap read-only
     // pre-check makes it free when the bound already holds). Not counted toward `progressed`.
     if !shared.stop.load(Ordering::Acquire) {
@@ -624,9 +676,12 @@ fn drive_jobs(
     batch_size: u64,
     jobs: &[IndexJobId],
     held_batch: bool,
+    at: &mut usize,
     report: &mut TickReport,
 ) -> Result<Drove, StorageError> {
-    for &job_id in jobs {
+    for (index, &job_id) in jobs.iter().enumerate() {
+        // The job in hand, for a caller that must resume at it after an early exit.
+        *at = index;
         loop {
             if shared.stop.load(Ordering::Acquire) {
                 return Ok(Drove::Stopped);
@@ -654,6 +709,7 @@ fn drive_jobs(
 
 fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
     let mut backoff = config.base_backoff;
+    let mut position = None;
     loop {
         if shared.stop.load(Ordering::Acquire) {
             return;
@@ -665,7 +721,7 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
         // Capture the durable-work watermark before scanning. A notification racing after this load
         // remains pending and cannot be reported complete by this tick; a later tick observes it.
         let observed_post_commit_wake = shared.notified_post_commit_wake.load(Ordering::Acquire);
-        match run_tick(db, shared, config.batch_size) {
+        match run_tick(db, shared, config.batch_size, &mut position) {
             Ok(TickReport { refused: true, .. }) => {
                 // Some step was refused for want of resources: one failed tick, however many steps
                 // were refused and however much else succeeded, and it never counts as idle or
@@ -677,16 +733,19 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
                 shared.wake.wait(jittered(backoff));
                 backoff = (backoff * 2).min(config.max_backoff);
             }
-            Ok(TickReport { progressed, .. }) => {
+            Ok(TickReport {
+                progressed, swept, ..
+            }) => {
                 shared.consecutive_failures.store(0, Ordering::Release);
                 backoff = config.base_backoff;
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
-                if !progressed {
-                    // The scan that began after `observed_post_commit_wake` found no work left. Publish
-                    // that exact correlated watermark before the generic idle counter/condvar wait;
-                    // spurious condition-variable returns therefore cannot advance completion.
+                if !progressed && swept {
+                    // The complete sweep that began after `observed_post_commit_wake` found no work and
+                    // no refusal. Publish that exact correlated watermark before the generic idle
+                    // counter/condvar wait; spurious condition-variable returns therefore cannot
+                    // advance completion.
                     shared
                         .completed_post_commit_wake
                         .fetch_max(observed_post_commit_wake, Ordering::AcqRel);
@@ -848,7 +907,7 @@ mod phase5_tests {
         seed_building_index(db, LabelId(1), PropKeyId(1), 3);
         db.arm_store_begin_write_failure_for_test();
         let shared = SchedulerShared::new();
-        let report = run_tick(db, &shared, 4);
+        let report = run_tick(db, &shared, 4, &mut None);
         assert!(matches!(report, Err(StorageError::Io(_))));
         assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
         assert!(!is_resource_refusal(&StorageError::Cancelled));
@@ -898,7 +957,7 @@ mod phase5_tests {
 
         // The tick itself: `Ok`, refusal flagged, nothing started, nothing changed.
         db.refuse_next_maintenance_admission_for_test();
-        let report = run_tick(db, &SchedulerShared::new(), 4).unwrap();
+        let report = run_tick(db, &SchedulerShared::new(), 4, &mut None).unwrap();
         assert!(report.refused && !report.progressed);
         assert_eq!(state(), before);
 
@@ -947,8 +1006,9 @@ mod phase5_tests {
             let squeeze = gov
                 .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - free)
                 .unwrap();
-            match db.due_job_batch(None, 1) {
-                Ok(batch) => assert!(fits && batch.jobs.len() == 1 && batch.next.is_none()),
+            let mut resume = None;
+            match db.due_job_batch(None, None, 1, &mut resume) {
+                Ok(batch) => assert!(fits && batch.jobs.len() == 1 && resume.is_none()),
                 Err(StorageError::Resource(limit)) => {
                     assert!(!fits);
                     assert_eq!(
@@ -980,12 +1040,336 @@ mod phase5_tests {
             Database::open(path).map(Arc::new)
         })
         .unwrap();
-        let result = owned.handle().due_job_batch(None, 4);
+        let result = owned.handle().due_job_batch(None, None, 4, &mut None);
         assert!(matches!(result, Err(StorageError::Corrupt(_))));
         assert_eq!(
             owned.handle().governor().in_use_by(MemoryOwner::JobStaging),
             0
         );
+    }
+
+    /// Opens the in-segment barrier when dropped, so a failed assertion never leaves a worker parked.
+    struct OpenGate<'a>(&'a Database);
+
+    impl Drop for OpenGate<'_> {
+        fn drop(&mut self) {
+            self.0.release_segment_gate_for_test();
+        }
+    }
+
+    fn drive(db: &Database, job: IndexJobId, batch: u64) {
+        while db.run_index_job_segment(job, batch).unwrap() == SegmentOutcome::Progressed {}
+    }
+
+    /// Where a sweep resumes to attempt `job` again, worked out from its persisted record.
+    fn row_of(db: &Database, job: IndexJobId) -> Start {
+        let record = db.snapshot_read().unwrap().index_job(job.get()).unwrap();
+        let record = record.unwrap();
+        Start::At(crate::tables::k_gen(
+            record.index_id.get(),
+            record.generation.get(),
+        ))
+    }
+
+    /// Two pending builds, the first (`long`) over long keys that a tight write limit refuses and the
+    /// second (`short`) over small ints, seeded under default limits and reopened under `limits`.
+    fn long_and_short(
+        tag: &str,
+        limits: crate::WriteLimits,
+    ) -> (OwnedTemporaryDatabase<Arc<Database>>, [IndexJobId; 2]) {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        let mut jobs = Vec::new();
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let db = Database::create(path)?;
+            for (label, long) in [(1, true), (2, false)] {
+                for i in 0..3i64 {
+                    let value = if long {
+                        Value::Str(format!("{i}{}", "k".repeat(2000)))
+                    } else {
+                        Value::Int(i)
+                    };
+                    db.create_node(
+                        vec![LabelId(label)],
+                        BTreeMap::from([(PropKeyId(1), value)]),
+                    )?;
+                }
+                jobs.push(db.create_index(LabelId(label), PropKeyId(1))?);
+            }
+            drop(db);
+            Database::open_with_limits(path, limits).map(Arc::new)
+        })
+        .unwrap();
+        (owned, jobs.try_into().unwrap())
+    }
+
+    /// A sweep stopped inside a job resumes at that job, goes on to rows added meanwhile, then wraps
+    /// round to attempt the refused job it began behind; the rows are those of the same work done
+    /// without the interruption.
+    #[test]
+    fn a_stopped_sweep_resumes_at_the_job_in_hand_and_wraps_to_the_refused_job() {
+        let tight = || crate::WriteLimits {
+            max_write_bytes: 1500,
+            ..Default::default()
+        };
+        let extra = |db: &Database| {
+            let props = BTreeMap::from([(PropKeyId(1), Value::Int(0))]);
+            db.create_node(vec![LabelId(3)], props).unwrap();
+            db.create_index(LabelId(3), PropKeyId(1)).unwrap()
+        };
+        let (reference, [_, short]) = long_and_short("sweep-ref", tight());
+        drive(reference.handle(), short, 1);
+        let added = extra(reference.handle());
+        drive(reference.handle(), added, 1);
+
+        let (owned, [long, short]) = long_and_short("sweep-early", tight());
+        let db = owned.handle();
+        db.set_due_batch_capacity_for_test(1);
+        db.arm_segment_gate_for_test();
+        let (shared, mut position) = (SchedulerShared::new(), None);
+        let first = std::thread::scope(|scope| {
+            let _open = OpenGate(db);
+            let worker = scope.spawn(|| run_tick(db, &shared, 1, &mut position));
+            // The first job is refused at the barrier's first arrival; the second is held in a segment.
+            assert!(wait_until(|| db.segment_gate_arrivals_for_test() >= 1));
+            db.pass_segment_gate_for_test();
+            assert!(wait_until(|| db.segment_gate_arrivals_for_test() >= 2));
+            shared.stop.store(true, Ordering::Release);
+            db.release_segment_gate_for_test();
+            worker.join().unwrap().unwrap()
+        });
+        assert!(first.progressed && first.refused && !first.swept);
+        assert_eq!(position, Some(row_of(db, short)));
+
+        // Rows added while the position is carried are found ahead of it.
+        let added = extra(db);
+        shared.stop.store(false, Ordering::Release);
+        let second = run_tick(db, &shared, 1, &mut position).unwrap();
+        assert!(second.progressed && second.refused && second.swept);
+        assert_eq!(position, None);
+        let status = |job: IndexJobId| {
+            let record = db.snapshot_read().unwrap().index_job(job.get()).unwrap();
+            record.unwrap().status
+        };
+        assert_eq!(status(short), crate::JobStatus::Online);
+        assert_eq!(status(added), crate::JobStatus::Online);
+        assert_eq!(status(long), crate::JobStatus::Building);
+        // Two stores differ only in the identity each was created with.
+        let rows = |db: &Database| {
+            let mut rows = db.store_rows_for_test().unwrap();
+            for (_, family) in rows.iter_mut() {
+                family.retain(|(key, _)| key != b"uuid");
+            }
+            rows
+        };
+        assert_eq!(rows(db), rows(reference.handle()));
+    }
+
+    /// When dropped, opens the barrier between discovery batches, first asking the sweep to stop if
+    /// the test is failing, so a parked worker that is let go does not run on to the end.
+    struct OpenBatchGate<'a>(&'a Database, &'a SchedulerShared);
+
+    impl Drop for OpenBatchGate<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.1.stop.store(true, Ordering::Release);
+            }
+            self.0.release_batch_gate_for_test();
+        }
+    }
+
+    /// The most batches any sweep in these tests collects.
+    const MOST_BATCHES: u64 = 32;
+
+    /// One sweep with the barrier between batches armed: `at(n)` runs while the scheduler is parked
+    /// before its n-th batch, holding neither a snapshot nor the write lane, and the scheduler is
+    /// then let through that park only. A sweep that has not ended after `MOST_BATCHES` is a failure.
+    fn gated_tick(
+        db: &Database,
+        shared: &SchedulerShared,
+        position: &mut Option<Start>,
+        mut at: impl FnMut(u64),
+    ) -> Result<TickReport, StorageError> {
+        db.arm_batch_gate_for_test();
+        std::thread::scope(|scope| {
+            let _open = OpenBatchGate(db, shared);
+            let worker = scope.spawn(|| run_tick(db, shared, 4, position));
+            for n in 1..=MOST_BATCHES {
+                assert!(wait_until(
+                    || db.batch_gate_arrivals_for_test() >= n || worker.is_finished()
+                ));
+                if worker.is_finished() {
+                    break;
+                }
+                at(n);
+                db.pass_batch_gate_for_test();
+            }
+            assert!(
+                worker.is_finished() || wait_until(|| worker.is_finished()),
+                "the sweep did not end within {MOST_BATCHES} batches"
+            );
+            worker.join().unwrap()
+        })
+    }
+
+    fn open_store(tag: &str) -> OwnedTemporaryDatabase<Arc<Database>> {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+            .unwrap()
+    }
+
+    /// A pending build over one small int per node, on a label of its own.
+    fn pending(db: &Database, label: u32, nodes: i64) -> IndexJobId {
+        for i in 0..nodes {
+            let props = BTreeMap::from([(PropKeyId(1), Value::Int(i))]);
+            db.create_node(vec![LabelId(label)], props).unwrap();
+        }
+        db.create_index(LabelId(label), PropKeyId(1)).unwrap()
+    }
+
+    fn online(db: &Database, jobs: &[IndexJobId]) -> Vec<usize> {
+        let read = db.snapshot_read().unwrap();
+        (0..jobs.len())
+            .filter(|i| {
+                let record = read.index_job(jobs[*i].get()).unwrap();
+                record.is_some_and(|r| r.status == crate::JobStatus::Online)
+            })
+            .collect()
+    }
+
+    /// Rows that hold no due job still advance the position: stopped before the third batch of one
+    /// row each, it stands after the second row; the resumed sweep reaches the pending build last.
+    #[test]
+    fn batches_with_no_due_job_advance_the_position() {
+        let owned = open_store("sweep-empty");
+        let db = owned.handle();
+        let mut jobs: Vec<_> = (1..=4).map(|label| pending(db, label, 1)).collect();
+        jobs.iter().for_each(|job| drive(db, *job, 4));
+        jobs.push(pending(db, 5, 1));
+        let rows = db.store_rows_for_test().unwrap();
+        let catalog = rows.iter().find(|(family, _)| *family == "index_catalog");
+        let keys: Vec<Vec<u8>> = catalog.unwrap().1.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(keys.len(), 5);
+        db.set_due_batch_capacity_for_test(1);
+        let (shared, mut position) = (SchedulerShared::new(), None);
+        let first = gated_tick(db, &shared, &mut position, |n| {
+            if n == 3 {
+                shared.stop.store(true, Ordering::Release);
+            }
+        })
+        .unwrap();
+        assert!(!first.progressed && !first.swept);
+        assert_eq!(
+            position,
+            Some(Start::After(keys[1].clone().try_into().unwrap()))
+        );
+        assert_eq!(db.due_batches_for_test(), 2);
+        shared.stop.store(false, Ordering::Release);
+        let second = run_tick(db, &shared, 4, &mut position).unwrap();
+        assert!(second.progressed && second.swept && !second.refused);
+        assert_eq!((online(db, &jobs).len(), position), (5, None));
+    }
+
+    /// A range that cannot hold even one job's id is left for the next sweep, which begins there;
+    /// the sweep goes on to the jobs after it and round to the ones before it, and the sweep after
+    /// that finishes the abandoned one.
+    #[test]
+    fn an_abandoned_range_is_where_the_next_sweep_begins() {
+        let owned = open_store("sweep-abandon");
+        let db = owned.handle();
+        let jobs: Vec<_> = (1..=3).map(|label| pending(db, label, 1)).collect();
+        db.set_due_batch_capacity_for_test(1);
+        let origin = row_of(db, jobs[1]);
+        let (shared, mut position) = (SchedulerShared::new(), Some(origin));
+        let gov = db.governor();
+        let mut held = None;
+        let first = gated_tick(db, &shared, &mut position, |n| match n {
+            1 => held = Some(gov.try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - 3)),
+            2 => held = None,
+            _ => {}
+        })
+        .unwrap();
+        assert!(first.refused && first.progressed && !first.swept);
+        assert_eq!(position, Some(origin));
+        assert_eq!(online(db, &jobs), [0, 2]);
+        let second = run_tick(db, &shared, 4, &mut position).unwrap();
+        assert!(second.swept && !second.refused);
+        assert_eq!((online(db, &jobs).len(), position), (3, None));
+    }
+
+    /// An error at the second job of a batch of several, after the first finished, leaves the
+    /// position at the second; the next sweep runs it and the third, and not the first again.
+    #[test]
+    fn an_error_inside_a_batch_of_several_resumes_at_the_job_that_failed() {
+        let owned = open_store("sweep-batch-error");
+        let db = owned.handle();
+        let jobs: Vec<_> = (1..=3).map(|label| pending(db, label, 3)).collect();
+        db.arm_segment_gate_for_test();
+        let (shared, mut position) = (SchedulerShared::new(), None);
+        let first = std::thread::scope(|scope| {
+            let _open = OpenGate(db);
+            let worker = scope.spawn(|| run_tick(db, &shared, 4, &mut position));
+            assert!(wait_until(|| db.segment_gate_arrivals_for_test() >= 1));
+            db.arm_store_begin_write_failure_for_test();
+            db.release_segment_gate_for_test();
+            worker.join().unwrap()
+        });
+        assert!(matches!(first, Err(StorageError::Io(_))));
+        assert_eq!(position, Some(row_of(db, jobs[1])));
+        assert_eq!(online(db, &jobs), [0]);
+        let commits = db.commit_seq().unwrap();
+        let second = run_tick(db, &shared, 4, &mut position).unwrap();
+        assert!(second.swept && !second.refused);
+        assert_eq!((online(db, &jobs).len(), position), (3, None));
+        // Two segments, one for each job still pending: the first was not run again.
+        assert_eq!(db.commit_seq().unwrap(), commits + 2);
+    }
+
+    /// The order a sweep visits rows in from a position, with the row it names deleted or due, and
+    /// from the end of the catalog, observed one row at a time.
+    #[test]
+    fn a_sweep_visits_the_suffix_then_wraps_for_every_kind_of_position() {
+        // `Some` positions: the deleted row, after the deleted row, after a due row, after the last.
+        for (case, expected) in [
+            (0, [1, 2, 0]),
+            (1, [1, 2, 0]),
+            (2, [2, 0, 1]),
+            (3, [0, 1, 2]),
+        ] {
+            let owned = open_store("sweep-order");
+            let db = owned.handle();
+            let w = pending(db, 1, 1);
+            let x = pending(db, 2, 1);
+            let (y, z) = (pending(db, 3, 1), pending(db, 4, 1));
+            let at = |job| row_of(db, job);
+            let gone = at(x);
+            drive(db, x, 4);
+            drive(db, db.drop_index(LabelId(2), PropKeyId(1)).unwrap(), 4);
+            let key = |start: Start| match start {
+                Start::At(k) | Start::After(k) => k,
+            };
+            let mut position = Some(match case {
+                0 => gone,
+                1 => Start::After(key(gone)),
+                2 => Start::After(key(at(y))),
+                _ => Start::After(key(at(z))),
+            });
+            db.set_due_batch_capacity_for_test(1);
+            let (shared, jobs) = (SchedulerShared::new(), [w, y, z]);
+            let mut order: Vec<usize> = Vec::new();
+            let mut note = |db: &Database| {
+                for i in online(db, &jobs) {
+                    if !order.contains(&i) {
+                        order.push(i);
+                    }
+                }
+            };
+            let report = gated_tick(db, &shared, &mut position, |_| note(db)).unwrap();
+            note(db);
+            assert!(report.swept && report.progressed && !report.refused);
+            assert_eq!((order, position), (expected.to_vec(), None), "case {case}");
+        }
     }
 
     /// Generic idle ticks (including an explicit wake with no durable work) cannot advance the

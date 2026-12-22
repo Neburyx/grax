@@ -690,6 +690,9 @@ struct DatabaseInner {
     /// In-segment barrier for deterministic cross-crate tests (always present; `_for_test` naming
     /// signals test-only use). Unused in production paths.
     seg_gate: SegmentGate,
+    /// Test seam: a barrier between the scheduler's discovery batches, which holds no write lane.
+    #[cfg(any(test, feature = "fault-injection"))]
+    batch_gate: SegmentGate,
     /// Set while a backup of this database runs, so a second one is refused.
     backup_claim: AtomicBool,
     /// Test-only: the accounted mutations and bytes of every maintenance segment that committed, in
@@ -1501,6 +1504,8 @@ impl Database {
                 scheduler_hook: Mutex::new(None),
                 post_commit_wakes: AtomicU64::new(0),
                 seg_gate: SegmentGate::new(),
+                #[cfg(any(test, feature = "fault-injection"))]
+                batch_gate: SegmentGate::new(),
                 backup_claim: AtomicBool::new(false),
                 #[cfg(any(test, feature = "fault-injection"))]
                 segment_log: Mutex::new(SegmentLog::default()),
@@ -1548,6 +1553,41 @@ impl Database {
     #[doc(hidden)]
     pub fn pass_segment_gate_for_test(&self) {
         self.core.seg_gate.pass_arrived();
+    }
+
+    /// Arms the barrier between discovery batches: the scheduler parks before collecting each batch,
+    /// holding neither a snapshot nor the write lane, so a test can commit while a sweep is under way.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn arm_batch_gate_for_test(&self) {
+        self.core.batch_gate.arm();
+    }
+
+    /// How many times the scheduler has parked at the barrier between batches.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn batch_gate_arrivals_for_test(&self) -> u64 {
+        self.core.batch_gate.arrivals()
+    }
+
+    /// Lets the scheduler past the parks so far, keeping the barrier armed for the next.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn pass_batch_gate_for_test(&self) {
+        self.core.batch_gate.pass_arrived();
+    }
+
+    /// Disarms the barrier between batches and frees a parked scheduler.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn release_batch_gate_for_test(&self) {
+        self.core.batch_gate.release();
+    }
+
+    /// The scheduler's point between discovery batches (a no-op outside tests).
+    pub(crate) fn between_batches(&self) {
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.core.batch_gate.wait_if_armed();
     }
 
     /// Makes the next maintenance admission (a segment, reclamation or pruning) fail as a queued
@@ -2231,7 +2271,7 @@ impl Database {
         Ok(out)
     }
 
-    /// The most due jobs one discovery batch holds.
+    /// The most catalog rows one discovery batch examines.
     pub(crate) fn due_batch_capacity(&self) -> usize {
         #[cfg(any(test, feature = "fault-injection"))]
         {
@@ -2243,33 +2283,46 @@ impl Database {
         DUE_BATCH_JOBS
     }
 
-    /// The scheduler's discovery: the next batch of due jobs in catalog key order, strictly after the
-    /// key `after`, read from one snapshot. The batch is counted, its exact bytes reserved under
+    /// The scheduler's discovery: the due jobs among the next `capacity` catalog rows from `from` up
+    /// to the sweep origin `until` (neither bound need name an existing row), read from one snapshot.
+    /// `resume` is set to the last row examined when more rows follow, whether or not any was due,
+    /// and even when the reservation is refused. The batch is counted, its exact bytes reserved under
     /// `MemoryOwner::JobStaging`, and only then allocated; the reservation lives as long as the
     /// batch. A refusal is the governor's typed error and allocates nothing.
     pub(crate) fn due_job_batch(
         &self,
-        after: Option<&[u8; 8]>,
+        from: Option<Start>,
+        until: Option<Start>,
         capacity: usize,
+        resume: &mut Option<[u8; 8]>,
     ) -> Result<DueBatch, StorageError> {
         #[cfg(any(test, feature = "fault-injection"))]
         self.core.due_batches.fetch_add(1, Ordering::AcqRel);
         let snapshot = self.snapshot_read()?;
         let lease = snapshot.lease();
         let mut count = 0usize;
-        let next = walk_due_jobs(lease, after, capacity, &mut |_| count += 1)?;
+        *resume = walk_due_jobs(lease, from, until, capacity, &mut |_| count += 1)?;
         let staged = self
             .core
             .governor
             .try_reserve(MemoryOwner::JobStaging, count * size_of::<IndexJobId>())?;
         segment_budget::observe_staging("due batch", &self.core.governor);
         let mut jobs = Vec::with_capacity(count);
-        walk_due_jobs(lease, after, count, &mut |job| jobs.push(job))?;
+        walk_due_jobs(lease, from, until, capacity, &mut |job| jobs.push(job))?;
         Ok(DueBatch {
             jobs,
-            next,
             _staged: staged,
         })
+    }
+
+    /// Where a sweep resumes to attempt `job` again: its catalog row, from the persisted job record.
+    /// `None` if the record is gone.
+    pub(crate) fn catalog_start_of_job(
+        &self,
+        job: IndexJobId,
+    ) -> Result<Option<Start>, StorageError> {
+        let record = self.snapshot_read()?.index_job(job.get())?;
+        Ok(record.map(|r| Start::At(k_gen(r.index_id.get(), r.generation.get()))))
     }
 
     /// Autonomously retire every bare `Failed` generation (one with no cleanup already driving it)
@@ -5805,41 +5858,52 @@ fn due_index_jobs_in(lease: &SnapshotLease) -> Result<Vec<IndexJobId>, StorageEr
     Ok(out)
 }
 
-/// The most due jobs one discovery batch holds in production.
+/// The most catalog rows one discovery batch examines in production.
 const DUE_BATCH_JOBS: usize = 64;
 
 /// One discovery batch. The list is declared before its reservation, so it is freed first.
 pub(crate) struct DueBatch {
     pub(crate) jobs: Vec<IndexJobId>,
-    /// The last catalog key examined when more rows follow; `None` once the catalog is exhausted.
-    pub(crate) next: Option<[u8; 8]>,
     _staged: Reservation,
 }
 
-/// Calls `visit` with up to `take` due jobs from the catalog rows strictly after `after`, and
-/// returns the last key examined if a further row follows them.
+/// A position in the catalog's key order. Positions are bounds, not row lookups, so one whose row
+/// has been deleted still means "the next key at or after it".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// From this key, included.
+    At([u8; 8]),
+    /// From the key after this one.
+    After([u8; 8]),
+}
+
+/// Calls `visit` with each due job among up to `take` catalog rows at or after `from`, stopping short
+/// of the sweep origin `until`, and returns the last key examined if a further row in range follows,
+/// whether or not any examined row was due.
 fn walk_due_jobs(
     lease: &SnapshotLease,
-    after: Option<&[u8; 8]>,
+    from: Option<Start>,
+    until: Option<Start>,
     take: usize,
     visit: &mut dyn FnMut(IndexJobId),
 ) -> Result<Option<[u8; 8]>, StorageError> {
-    let start = match after {
-        Some(key) => TraversalBound::Excluded(LogicalValue::Bytes(key)),
+    let start = match &from {
+        Some(Start::At(key)) => TraversalBound::Included(LogicalValue::Bytes(key)),
+        Some(Start::After(key)) => TraversalBound::Excluded(LogicalValue::Bytes(key)),
         None => TraversalBound::Unbounded,
     };
-    let mut cursor = lease.traverse(
-        CfId::IndexCatalog,
-        TraversalBounds {
-            start,
-            end: TraversalBound::Unbounded,
-        },
-    )?;
-    let (mut taken, mut last) = (0usize, None);
+    let end = match &until {
+        Some(Start::At(key)) => TraversalBound::Excluded(LogicalValue::Bytes(key)),
+        Some(Start::After(key)) => TraversalBound::Included(LogicalValue::Bytes(key)),
+        None => TraversalBound::Unbounded,
+    };
+    let mut cursor = lease.traverse(CfId::IndexCatalog, TraversalBounds { start, end })?;
+    let (mut examined, mut last) = (0usize, None);
     while let Some(entry) = cursor.next_entry()? {
-        if taken == take {
+        if examined == take {
             return Ok(last);
         }
+        examined += 1;
         last = Some(
             <[u8; 8]>::try_from(entry.key())
                 .map_err(|_| StorageError::Corrupt("index_catalog key not 8 bytes".to_owned()))?,
@@ -5850,7 +5914,6 @@ fn walk_due_jobs(
             row.job_id,
         ) {
             visit(job);
-            taken += 1;
         }
     }
     Ok(None)

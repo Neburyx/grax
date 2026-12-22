@@ -13,9 +13,31 @@ const map = (...entries: [string, Cell][]) => ({ type: 'map', entries: new Map(e
 let depth64: Cell = int(1);
 for (let level = 0; level < 64; level++) depth64 = [depth64];
 
+const db = '00000000000000000000000000001234';
+const node = (id: string, labels: string[], ...props: [string, Cell][]) =>
+  ({ type: 'node', db, id, labels, props: new Map(props) }) as const;
+const path = (nodes: string[], edges: string[]) => ({ type: 'path', db, nodes, edges }) as const;
+
 // Written from the wire specification and the values the server's fixture producer encodes.
 const CELLS: Record<string, Cell> = {
   'cell.bytes': bytes(0, 1, 2, 255),
+  'cell.collect_node': [
+    node('42', ['Person'], ['name', 'Ada']),
+    node('43', ['Person'], ['name', 'Grace']),
+  ],
+  'cell.database_uuid': { ...node('1', []), db: 'fedcba98765432100123456789abcdef' },
+  'cell.edge': {
+    type: 'edge',
+    db,
+    id: '5',
+    relationshipType: 'KNOWS',
+    src: '42',
+    dst: '43',
+    props: new Map([['since', int(2026)]]),
+  },
+  'cell.node': node('42', ['Person'], ['age', int(36)], ['name', 'Ada']),
+  'cell.path': path(['42', '43'], ['5']),
+  'cell.path_single_node': path(['42'], []),
   'cell.float_nan': float('nan'),
   'cell.float_neg_zero': float('-0'),
   'cell.int_unsafe': int(9007199254740992n),
@@ -44,19 +66,20 @@ const REFUSED: Record<string, WireErrorKind> = {
   'control.non_canonical_base64_trailing_bits': 'invalid-base64',
   'control.non_canonical_base64_unpadded': 'invalid-base64',
   'control.non_canonical_f64_spelling': 'invalid-envelope',
+  'control.non_canonical_id_leading_zero': 'invalid-entity',
   'control.non_canonical_int_native_unsafe': 'invalid-int',
   'control.non_canonical_int_tag_leading_zero': 'invalid-int',
   'control.non_canonical_int_tag_safe': 'invalid-int',
   'control.non_canonical_map_escape_unreserved': 'invalid-envelope',
+  'control.non_canonical_uuid_uppercase': 'invalid-entity',
 };
 
 /** Cases that wait for their decoder, by family. */
 const PENDING = Object.entries({
   admin: 'index_ddl_request index_job index_list schema',
-  cell: 'collect_node database_uuid edge node path path_single_node',
   control: `bound_capability_entries_exact bound_capability_entries_one_over cancel_request
     cancel_response capability_advertisement deadline_clamped deadline_effective
-    deadline_requested non_canonical_id_leading_zero non_canonical_uuid_uppercase query_handle
+    deadline_requested query_handle
     stream_clean stream_empty_rows stream_mid_stream_error stream_reason_administrative_termination
     stream_reason_cancelled stream_reason_commit_critical stream_reason_deadline
     stream_reason_disconnect terminal_clean terminal_error
@@ -82,7 +105,15 @@ const PENDING = Object.entries({
   response: 'committed ddl plan rows write',
 }).flatMap(([family, names]) => names.split(/\s+/).map((name) => `${family}.${name}`));
 
-const HANDLED = [...Object.keys(CELLS), ...Object.keys(REFUSED)];
+/** Every decoder with the cases it owns. The tests and `HANDLED` both come from this list. */
+const DECODERS = [{ decode: decodeCell, expected: CELLS, refused: REFUSED }];
+const ACCEPTED = DECODERS.flatMap(({ decode, expected }) =>
+  Object.entries(expected).map(([id, value]) => [id, value, decode] as const),
+);
+const REFUSALS = DECODERS.flatMap(({ decode, refused }) =>
+  Object.entries(refused).map(([id, kind]) => [id, kind, decode] as const),
+);
+const HANDLED = [...ACCEPTED, ...REFUSALS].map(([id]) => id);
 const entries = manifest();
 const source = (id: string) => textOf(entries.find((entry) => entry.id === id)?.path ?? '');
 
@@ -92,7 +123,7 @@ function isNative(cell: Cell): boolean {
   if (Array.isArray(cell)) return cell.every(isNative);
   if (cell.type === 'int') return typeof cell.value === 'number';
   if (cell.type === 'float') return !['nan', 'inf', '-inf', '-0'].includes(cell.text);
-  if (cell.type === 'bytes') return false;
+  if (cell.type !== 'map') return false;
   return [...cell.entries].every(([key, value]) => !key.startsWith('$grax') && isNative(value));
 }
 
@@ -116,15 +147,15 @@ describe('fixture cells', () => {
 
   it('lists every file, and every JSON case as handled or pending', () => {
     expect(partitionProblems(entries, corpusFiles(), HANDLED, PENDING)).toEqual([]);
-    expect([HANDLED.length, PENDING.length]).toEqual([30, 104]);
+    expect([HANDLED.length, PENDING.length]).toEqual([38, 96]);
   });
 
-  it.each(Object.entries(CELLS))('decodes %s', (id, expected) => {
-    expect(decodeCell(source(id))).toEqual(expected);
+  it.each(ACCEPTED)('decodes %s', (id, expected, decode) => {
+    expect(decode(source(id))).toEqual(expected);
   });
 
-  it.each(Object.entries(REFUSED))('refuses %s as %s', (id, kind) => {
-    expect(() => decodeCell(source(id))).toThrow(new WireError(kind));
+  it.each(REFUSALS)('refuses %s as %s', (id, kind, decode) => {
+    expect(() => decode(source(id))).toThrow(new WireError(kind));
   });
 
   it.each(Object.keys(CELLS).filter((id) => id.startsWith('value.')))(

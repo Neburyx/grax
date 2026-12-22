@@ -101,9 +101,7 @@ const refused: Record<string, string[]> = {
     ...['[1]', '{}', '{"plain":1}'].map((payload) => tagged('map', payload)),
   ],
   'unknown-tag': [
-    ...['', 'INT', 'constructor', '__proto__', 'mystery', 'node', 'edge', 'path'].map((tag) =>
-      tagged(tag, '1'),
-    ),
+    ...['', 'INT', 'constructor', '__proto__', 'mystery'].map((tag) => tagged(tag, '1')),
     // The tag wins over anything wrong with the payload.
     tagged('mystery', '{"a":1,"a":2}'),
     tagged('mystery', '1e400'),

@@ -6,6 +6,7 @@ export type WireErrorKind =
   | 'invalid-int'
   | 'invalid-base64'
   | 'map-escape-required'
+  | 'invalid-entity'
   | 'nesting-too-deep'
   | 'too-large';
 

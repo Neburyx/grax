@@ -11,7 +11,19 @@ export type Cell =
   | { type: 'float'; text: string }
   | { type: 'bytes'; value: Uint8Array }
   | Cell[]
-  | { type: 'map'; entries: Map<string, Cell> };
+  | { type: 'map'; entries: Map<string, Cell> }
+  | { type: 'node'; db: string; id: string; labels: string[]; props: Map<string, Cell> }
+  | {
+      type: 'edge';
+      db: string;
+      id: string;
+      relationshipType: string;
+      src: string;
+      dst: string;
+      props: Map<string, Cell>;
+    }
+  /** Ids only, with one node more than there are edges. */
+  | { type: 'path'; db: string; nodes: string[]; edges: string[] };
 
 /** The largest accepted encoding of one top-level cell, in UTF-8 bytes. */
 const MAX_BYTES = 1 << 20;
@@ -19,6 +31,7 @@ const MAX_BYTES = 1 << 20;
 const MAX_DEPTH = 64;
 const RESERVED = '$grax';
 const I64 = 1n << 63n;
+const MAX_ID = (1n << 64n) - 1n;
 const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 type Members = Map<string, Node>;
@@ -104,10 +117,90 @@ function deeper(depth: number): number {
   return depth + 1;
 }
 
-function map(text: string, members: Members, depth: number): Cell {
-  const entries = new Map<string, Cell>();
-  for (const [key, value] of members) entries.set(key, cell(text, value, deeper(depth)));
-  return { type: 'map', entries };
+/** The values of a map or of an entity's properties, each one level deeper. */
+function valuesOf(text: string, members: Members, depth: number): Map<string, Cell> {
+  const values = new Map<string, Cell>();
+  for (const [key, value] of members) values.set(key, cell(text, value, deeper(depth)));
+  return values;
+}
+
+/** The payload of an entity: an object with exactly these members, returned in this order. */
+function partsOf<const N extends readonly string[]>(text: string, payload: Node, names: N) {
+  if (payload.kind !== 'object') throw refuse('invalid-envelope');
+  const members = membersOf(text, payload);
+  const parts = names.flatMap((name) => members.get(name) ?? []);
+  if (members.size !== names.length || parts.length !== names.length)
+    throw refuse('invalid-entity');
+  return parts as { [K in keyof N]: Node };
+}
+
+function entityString(text: string, node: Node): string {
+  if (node.kind !== 'string') throw refuse('invalid-entity');
+  return stringOf(text, node);
+}
+
+/** A database id is 32 lowercase hex digits. */
+function databaseId(text: string, node: Node): string {
+  const digits = entityString(text, node);
+  if (!/^[0-9a-f]{32}$/.test(digits)) throw refuse('invalid-entity');
+  return digits;
+}
+
+/** A node or edge id is a `u64` in decimal, spelled one way; it stays a string. */
+function entityId(text: string, node: Node): string {
+  const digits = entityString(text, node);
+  if (!/^(0|[1-9][0-9]{0,19})$/.test(digits) || BigInt(digits) > MAX_ID) {
+    throw refuse('invalid-entity');
+  }
+  return digits;
+}
+
+function stringsOf(text: string, node: Node, item: typeof entityString): string[] {
+  if (node.kind !== 'array') throw refuse('invalid-entity');
+  return node.items.map((each) => item(text, each));
+}
+
+/** Property names are literal: `$grax` in one is no envelope and needs no escape. */
+function propsOf(text: string, node: Node, depth: number): Map<string, Cell> {
+  if (node.kind !== 'object') throw refuse('invalid-entity');
+  return valuesOf(text, membersOf(text, node), depth);
+}
+
+function nodeCell(text: string, payload: Node, depth: number): Cell {
+  const [db, id, labels, props] = partsOf(text, payload, ['db', 'id', 'labels', 'props']);
+  return {
+    type: 'node',
+    db: databaseId(text, db),
+    id: entityId(text, id),
+    labels: stringsOf(text, labels, entityString),
+    props: propsOf(text, props, depth),
+  };
+}
+
+function edgeCell(text: string, payload: Node, depth: number): Cell {
+  const names = ['db', 'id', 'type', 'src', 'dst', 'props'] as const;
+  const [db, id, type, src, dst, props] = partsOf(text, payload, names);
+  return {
+    type: 'edge',
+    db: databaseId(text, db),
+    id: entityId(text, id),
+    relationshipType: entityString(text, type),
+    src: entityId(text, src),
+    dst: entityId(text, dst),
+    props: propsOf(text, props, depth),
+  };
+}
+
+function pathCell(text: string, payload: Node): Cell {
+  const [db, nodes, edges] = partsOf(text, payload, ['db', 'nodes', 'edges']);
+  const path = {
+    type: 'path' as const,
+    db: databaseId(text, db),
+    nodes: stringsOf(text, nodes, entityId),
+    edges: stringsOf(text, edges, entityId),
+  };
+  if (path.nodes.length !== path.edges.length + 1) throw refuse('invalid-entity');
+  return path;
 }
 
 /** A `$grax` object: exactly a known tag and its payload. */
@@ -135,8 +228,14 @@ function envelope(text: string, members: Members, depth: number): Cell {
       const escaped = membersOf(text, payload);
       // A map with no reserved key has a native form.
       if (!isReserved(escaped)) throw refuse('invalid-envelope');
-      return map(text, escaped, depth);
+      return { type: 'map', entries: valuesOf(text, escaped, depth) };
     }
+    case 'node':
+      return nodeCell(text, payload, depth);
+    case 'edge':
+      return edgeCell(text, payload, depth);
+    case 'path':
+      return pathCell(text, payload);
     default:
       throw refuse('unknown-tag');
   }
@@ -159,7 +258,7 @@ function cell(text: string, node: Node, depth: number): Cell {
       const members = membersOf(text, node);
       if (members.has(RESERVED)) return envelope(text, members, depth);
       if (isReserved(members)) throw refuse('map-escape-required');
-      return map(text, members, depth);
+      return { type: 'map', entries: valuesOf(text, members, depth) };
     }
   }
 }

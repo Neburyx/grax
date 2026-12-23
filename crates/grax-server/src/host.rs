@@ -12,10 +12,10 @@ use std::io::{ErrorKind, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
-use grax_storage::EngineIdentity;
+use grax_storage::{DatabaseTargetKind, EngineIdentity, RecordedEngine};
 
 use crate::bootstrap::{
-    resolve_and_validate_bootstrap, BootstrapOverride, BootstrapResolutionContext,
+    classify_bootstrap, BootstrapOverride, BootstrapRefusal, BootstrapResolutionContext,
     BootstrapValidationError, BootstrapValueSource, ValidatedBootstrapPlan,
 };
 use crate::panic_hook::{
@@ -323,9 +323,13 @@ impl Failure {
         self
     }
 
-    fn with_key(mut self, key: Option<&'static str>) -> Self {
-        if let Some(key) = key {
-            self.fields = format!("{} key={key}", self.fields);
+    fn with_key(self, key: Option<&'static str>) -> Self {
+        self.with_field("key", key)
+    }
+
+    fn with_field(mut self, name: &str, value: Option<&str>) -> Self {
+        if let Some(value) = value {
+            self.fields = format!("{} {name}={value}", self.fields);
         }
         self
     }
@@ -374,7 +378,48 @@ fn configure(
         .iter()
         .map(|(key, value)| BootstrapOverride::new(key, value))
         .collect();
-    resolve_and_validate_bootstrap(context, &environment, &command_line).map_err(refused)
+    classify_bootstrap(context, &environment, &command_line).map_err(refused_bootstrap)
+}
+
+fn refused_bootstrap(refusal: BootstrapRefusal) -> Failure {
+    match refusal.database_target {
+        Some(target) => refused_target(refusal.error, &target),
+        None => refused(refusal.error),
+    }
+}
+
+/// Name what a refused existing target is, from its shape alone. A database of an engine this build
+/// cannot open is refused by storage's class, as opening it would be.
+fn refused_target(error: BootstrapValidationError, target: &Path) -> Failure {
+    let failure = refused(error);
+    // A probe that fails adds nothing, and its error text is not shown.
+    let Ok(detected) = EngineIdentity::probe_target(target) else {
+        return failure;
+    };
+    let kind = detected.target_kind.map(|kind| match kind {
+        DatabaseTargetKind::File => "file",
+        DatabaseTargetKind::Directory => "directory",
+        DatabaseTargetKind::Other => "other",
+    });
+    let engine = match detected.engine {
+        RecordedEngine::FromShape(engine) => Some(engine),
+        _ => None,
+    };
+    let mut failure = failure.with_field("detected_kind", kind).with_field(
+        "detected_engine",
+        engine.map(EngineIdentity::persisted_name),
+    );
+    if engine == Some(EngineIdentity::Redb) {
+        failure.class = ExitClass::StorageRefused;
+        failure.detail = "migration_required_rebuild";
+        failure = failure
+            .with_field("detected_schema", Some("unobserved"))
+            .with_field(
+                "guidance",
+                Some("\"rebuild from source data; there is no migration tool\""),
+            );
+    }
+    failure
 }
 
 fn refused(error: BootstrapValidationError) -> Failure {

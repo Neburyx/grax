@@ -35,6 +35,7 @@ pub use path::{
 };
 pub use resolver::{resolve_bootstrap_layers, BootstrapValueSource, ResolvedBootstrapCandidate};
 pub use restart::{compare_restart_required, RestartRequiredDiff};
+pub(crate) use validation::{classify_bootstrap, BootstrapRefusal};
 pub use validation::{
     resolve_and_validate_bootstrap, validate_bootstrap_listener, BootstrapListenerError,
     BootstrapResolutionContext, BootstrapValidationError, ValidatedBootstrapPlan,

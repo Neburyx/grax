@@ -1,15 +1,16 @@
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::{GrpcConfig, HttpConfig, ListenerError, ServerConfig};
 
+use super::path::classify_database_path;
 use super::{
-    parse_bootstrap_file_layer, resolve_bootstrap_layers, validate_database_path,
-    BootstrapConfigError, BootstrapConfigKey, BootstrapExtendedKey, BootstrapLoggingError,
-    BootstrapOverride, BootstrapOverrideError, BootstrapShutdownLimits, BootstrapValueSource,
-    DatabasePathContext, DatabasePathError, ResolvedBootstrapCandidate, ValidatedDatabasePath,
+    parse_bootstrap_file_layer, resolve_bootstrap_layers, BootstrapConfigError, BootstrapConfigKey,
+    BootstrapExtendedKey, BootstrapLoggingError, BootstrapOverride, BootstrapOverrideError,
+    BootstrapShutdownLimits, BootstrapValueSource, DatabasePathContext, DatabasePathError,
+    ResolvedBootstrapCandidate, ValidatedDatabasePath,
 };
 
 const MIN_SHUTDOWN_LIMIT: Duration = Duration::from_millis(1);
@@ -164,12 +165,36 @@ impl fmt::Debug for ValidatedBootstrapPlan {
     }
 }
 
+/// A bootstrap refusal and, for a database path, the target that may be examined further.
+pub(crate) struct BootstrapRefusal {
+    pub(crate) error: BootstrapValidationError,
+    pub(crate) database_target: Option<PathBuf>,
+}
+
+impl From<BootstrapValidationError> for BootstrapRefusal {
+    fn from(error: BootstrapValidationError) -> Self {
+        Self {
+            error,
+            database_target: None,
+        }
+    }
+}
+
 /// Resolve and validate every bootstrap input atomically before constructing a consumer plan.
 pub fn resolve_and_validate_bootstrap(
     context: BootstrapResolutionContext<'_>,
     environment: &[BootstrapOverride<'_>],
     cli: &[BootstrapOverride<'_>],
 ) -> Result<ValidatedBootstrapPlan, BootstrapValidationError> {
+    classify_bootstrap(context, environment, cli).map_err(|refusal| refusal.error)
+}
+
+/// [`resolve_and_validate_bootstrap`], keeping a refused database target.
+pub(crate) fn classify_bootstrap(
+    context: BootstrapResolutionContext<'_>,
+    environment: &[BootstrapOverride<'_>],
+    cli: &[BootstrapOverride<'_>],
+) -> Result<ValidatedBootstrapPlan, BootstrapRefusal> {
     let (file, path_context) = match context {
         BootstrapResolutionContext::InvocationDirectory(path) => {
             (None, DatabasePathContext::invocation_directory(path))
@@ -186,8 +211,13 @@ pub fn resolve_and_validate_bootstrap(
     let candidate = resolve_bootstrap_layers(file.as_ref(), environment, cli)
         .map_err(BootstrapValidationError::Override)?;
     let config = candidate.config();
-    let database_path = validate_database_path(config.database_path(), &path_context)
-        .map_err(BootstrapValidationError::DatabasePath)?;
+    let database_path =
+        classify_database_path(config.database_path(), &path_context).map_err(|refusal| {
+            BootstrapRefusal {
+                error: BootstrapValidationError::DatabasePath(refusal.error),
+                database_target: refusal.target,
+            }
+        })?;
     validate_bootstrap_listener(config.listen()).map_err(BootstrapValidationError::Listener)?;
     validate_bootstrap_listener(config.grpc_listen).map_err(BootstrapValidationError::Listener)?;
     let tracing_config = config
@@ -203,7 +233,7 @@ pub fn resolve_and_validate_bootstrap(
         .iter()
         .all(|limit| (MIN_SHUTDOWN_LIMIT..=MAX_SHUTDOWN_LIMIT).contains(limit))
     {
-        return Err(BootstrapValidationError::DeadlinePolicy);
+        return Err(BootstrapValidationError::DeadlinePolicy.into());
     }
 
     Ok(ValidatedBootstrapPlan {

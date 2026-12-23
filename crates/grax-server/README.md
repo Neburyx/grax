@@ -30,7 +30,9 @@ The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`,
 `GRAX_SERVER_`, `GRAX_DATABASE_`, `GRAX_LOGGING_`, `GRAX_QUERY_` or `GRAX_SHUTDOWN_` is refused.
 The command line overrides the environment, which overrides the file.
 
-It exits with `0` when the configuration is valid and `2` when it is refused. If a line of the
+It exits with `0` when the configuration is valid and `2` when it is refused. A database path that
+holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
+source data, as there is no migration tool. If a line of the
 report cannot be written it exits with `4`, and after a panic during the start with `6`; a failure
 while a refusal is being reported keeps the refusal's number. Diagnostics name keys, error
 kinds and, for a panic, the code location, never values, paths of yours or panic messages. The same entry point is available as

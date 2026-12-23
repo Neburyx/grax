@@ -4,11 +4,13 @@
 #![allow(dead_code)] // not every test binary using this module needs all of it
 
 use grax_core::{LabelId, NodeId, PropKeyId, Value};
+use grax_index::{prop_seek, IndexKey, Predicate};
 use grax_storage::tables::k_gen;
 use grax_storage::{
     order_key, CatalogRow, Database, Generation, IndexId, IndexJobId, IndexReadProduct, IndexState,
     JobKind, JobRecord, JobStatus,
 };
+use std::ops::Bound;
 
 /// `(order key, node)`, in the order the store holds them.
 pub type Pairs = Vec<(Vec<u8>, u64)>;
@@ -116,4 +118,21 @@ pub fn record(
         error: None,
         progress,
     })
+}
+
+/// Every node a seek over the whole index returns, sorted, or `None` when the index is not offered.
+pub fn offered(db: &Database, of: Target) -> Option<Vec<u64>> {
+    let key = IndexKey {
+        label: of.label,
+        prop: of.prop,
+    };
+    let all = Predicate::Range {
+        lo: Bound::Unbounded,
+        hi: Bound::Unbounded,
+    };
+    let view = db.snapshot_read().unwrap();
+    let found = prop_seek(&view, key, &all, None).unwrap()?;
+    let mut found: Vec<u64> = found.map(|node| node.unwrap().get()).collect();
+    found.sort_unstable();
+    Some(found)
 }

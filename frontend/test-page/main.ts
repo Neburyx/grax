@@ -30,6 +30,7 @@ element('form').addEventListener('submit', async (event) => {
   outcome.textContent = 'running';
   delete outcome.dataset.kind;
   delete outcome.dataset.status;
+  delete outcome.dataset.state;
   delete outcome.dataset.tally;
   // In place of drawing, for measuring a large answer.
   const counted = element<HTMLInputElement>('tally').checked ? tally() : undefined;
@@ -61,6 +62,7 @@ element('form').addEventListener('submit', async (event) => {
     if (counted) outcome.dataset.tally = JSON.stringify(counted.result());
     outcome.dataset.kind = end.kind;
     outcome.dataset.status = String(end.status);
+    outcome.dataset.state = end.state;
   } finally {
     // Not kept: a run holds what the server answered.
     current = undefined;

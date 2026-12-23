@@ -1,12 +1,15 @@
 /** The page's side: it starts runs, hands their rows to the caller and settles each once. */
 import {
   type Cell,
+  ERROR_CODES,
   encodeRequest,
   type StatementMode,
   type StreamEnd,
+  TERMINAL_REASONS,
   WireError,
 } from '@grax/wire';
 import { newQueryHandle } from './handle.ts';
+import { classify, type Verdict } from './outcome.ts';
 import type { Failure, FromWorker, RunEnd, ToWorker } from './protocol.ts';
 
 /** The caller owns the rows: nothing here keeps them. */
@@ -19,12 +22,16 @@ export interface Run {
   id: number;
   queryHandle: string;
   mode: StatementMode;
-  done: Promise<RunEnd>;
+  done: Promise<RunResult>;
   close(): void;
 }
 
+/** How a run ended, and what that means for the statement. */
+export type RunResult = RunEnd & Verdict;
+
 /** What is needed of a `Worker`. */
 export interface WorkerPort {
+  /** If it throws, the message must not have been queued: the run is then told as never sent. */
   postMessage(message: ToWorker): void;
   terminate(): void;
   onmessage: ((event: { data: FromWorker }) => void) | null;
@@ -35,19 +42,18 @@ export interface WorkerPort {
 const startWorker = (): WorkerPort =>
   new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' }) as unknown as WorkerPort;
 
-/** Whether the answer is whole. A stream ended for a reason may lack rows, so it is not. */
-export function isComplete(end: RunEnd): boolean {
-  return end.kind === 'response' || (end.kind === 'stream' && end.end.body.kind === 'clean');
-}
-
 interface Live {
   sink: Sink;
   status: number | null;
   /** Set by the header. */
   width?: number;
   delivered: number;
-  settle(end: RunEnd): void;
+  mode: StatementMode;
+  settle(end: RunResult): void;
 }
+
+/** A code or a reason that the outcome table has a row for. */
+const listed = (list: readonly string[], name: unknown) => list.includes(name as string);
 
 /** Whether what a stream or a lone terminal ended with fits what this run has been sent. */
 function ends(run: Live, { body, delivered, lone }: StreamEnd): boolean {
@@ -55,15 +61,18 @@ function ends(run: Live, { body, delivered, lone }: StreamEnd): boolean {
   if (run.status === null || lone !== (run.width === undefined)) return false;
   if (delivered !== run.delivered) return false;
   // What says how it ended is there to be said.
-  if (body.kind === 'error') return typeof body.code === 'string';
+  if (body.kind === 'error') return listed(ERROR_CODES, body.code);
   const known =
-    (body.kind === 'reason' && typeof body.reason === 'string') || (body.kind === 'clean' && !lone);
+    (body.kind === 'reason' && listed(TERMINAL_REASONS, body.reason)) ||
+    (body.kind === 'clean' && !lone);
   return known && body.rowsReturned === BigInt(delivered);
 }
 
 /** Whether an end fits what this run has been sent. The answer itself was decoded in the worker. */
 function fits(run: Live, end: RunEnd): boolean {
   if (end.status !== run.status) return false;
+  // These are the page's to say. One from the worker would pass for the page's own.
+  if ('state' in end || 'text' in end || 'neverSent' in end) return false;
   const headed = run.width !== undefined;
   const answered = run.status !== null && !headed;
   switch (end.kind) {
@@ -75,7 +84,7 @@ function fits(run: Live, end: RunEnd): boolean {
         answered && ['rows', 'write', 'ddl', 'plan', 'committed'].includes(end.response.body.kind)
       );
     case 'refused':
-      return answered && typeof end.error.code === 'string';
+      return answered && listed(ERROR_CODES, end.error.code);
     case 'version-mismatch':
       // A later record of a stream can be in another version; an error document is a whole body.
       if (end.source === 'answer') return run.status !== null;
@@ -140,11 +149,14 @@ export function createClient(spawn = startWorker) {
   let worker: WorkerPort | undefined;
 
   const finish = (id: number, end: RunEnd) => {
-    live.get(id)?.settle(end);
+    const run = live.get(id);
+    run?.settle({ ...end, ...classify(run.mode, end) });
     live.delete(id);
   };
-  const fail = (id: number, failure: Failure) =>
-    finish(id, { kind: 'failure', failure, status: live.get(id)?.status ?? null });
+  const fail = (id: number, failure: Failure, neverSent?: true) => {
+    const status = live.get(id)?.status ?? null;
+    finish(id, { kind: 'failure', failure, status, ...(neverSent && { neverSent }) });
+  };
   const shut = (failure: Failure) => {
     dead ??= failure;
     for (const id of [...live.keys()]) fail(id, failure);
@@ -154,6 +166,7 @@ export function createClient(spawn = startWorker) {
     try {
       worker?.postMessage(message);
     } catch {
+      if (message.type === 'start') fail(message.runId, 'worker', true);
       shut('worker');
     }
   };
@@ -217,10 +230,10 @@ export function createClient(spawn = startWorker) {
       const { statement, mode, params } = taken;
       const body = encodeRequest({ queryHandle, statement, mode, params });
       const id = ++runs;
-      const done = new Promise<RunEnd>((settle) => {
-        live.set(id, { sink, status: null, delivered: 0, settle });
+      const done = new Promise<RunResult>((settle) => {
+        live.set(id, { sink, mode, status: null, delivered: 0, settle });
       });
-      if (dead) fail(id, dead);
+      if (dead) fail(id, dead, true);
       else send({ type: 'start', runId: id, queryHandle, body });
       return { id, queryHandle, mode, done, close: () => abort(id, 'aborted') };
     },

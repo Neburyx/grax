@@ -6,7 +6,8 @@ A pnpm workspace with two packages:
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
 `test-page/` is a minimal page that runs a statement through the client. The client sets no limit on the
-rows of a result and does not yet say whether a run that failed took effect: it is for this page only.
+rows of a result yet: it is for this page only. It says of each run whether the statement is complete,
+committed, stopped, past its deadline, failed, or *unknown*: it may or may not have taken effect.
 The page's Stop button breaks off the request; it does not send the server's cancel request. Neither
 server lets the page be framed.
 It runs one statement at a time and writes values in its own spelling: only strings and names are in

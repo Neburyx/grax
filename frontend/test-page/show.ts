@@ -2,7 +2,7 @@
  * What the page writes for what it received. Each kind of value has its own spelling, so that none
  * passes for another: only a string is in quotes.
  */
-import { isComplete, type RunEnd } from '@grax/client';
+import type { RunEnd, RunResult } from '@grax/client';
 import type { Cell } from '@grax/wire';
 
 /** What would not be seen, or would change how its neighbours are. */
@@ -48,7 +48,33 @@ export function linesOf(end: RunEnd): string[][] {
 }
 
 /** The end in words. Anything but a whole answer says so before all else. */
-export function words(end: RunEnd): string {
+export function words(end: RunResult): string {
+  if (end.state !== 'unknown') return told(end);
+  return `unknown, ${end.text ?? 'the statement may have run'}: ${detail(end)}`;
+}
+
+/** What is known of an end whose outcome is not, without a word on how the statement fared. */
+function detail(end: RunResult): string {
+  const partial = 'any rows shown may not be all';
+  switch (end.kind) {
+    case 'stream':
+    case 'terminal': {
+      const { body } = end.end;
+      if (body.kind === 'reason') return body.reason;
+      return body.kind === 'error' ? body.code : end.kind;
+    }
+    case 'refused':
+      return end.error.code;
+    case 'failure':
+      return `${end.failure}, ${partial}`;
+    case 'version-mismatch':
+      return `version-mismatch (${end.source}), ${partial}`;
+    case 'response':
+      return end.kind;
+  }
+}
+
+function told(end: RunResult): string {
   switch (end.kind) {
     case 'response': {
       const { body } = end.response;
@@ -60,7 +86,7 @@ export function words(end: RunEnd): string {
     }
     case 'stream':
     case 'terminal': {
-      if (isComplete(end)) return 'complete';
+      if (end.state === 'complete') return 'complete';
       const { body } = end.end;
       const rows = end.kind === 'stream' ? 'rows shown may not be all' : 'no rows came';
       if (body.kind === 'reason') return `ended early, ${rows}: ${body.reason}`;

@@ -20,7 +20,8 @@ export type Outcome =
       | { source: 'answer' | 'refusal' }
       | { source: 'terminal'; end: StreamEnd }
     ))
-  | { kind: 'failure'; failure: Failure };
+  /** `neverSent` is set by the page, when no request can have been made. */
+  | { kind: 'failure'; failure: Failure; neverSent?: true };
 
 /** The status is `null` when no answer came. */
 export type RunEnd = Outcome & { status: number | null };

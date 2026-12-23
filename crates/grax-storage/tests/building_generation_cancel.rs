@@ -122,6 +122,13 @@ fn a_build_dropped_part_way_never_reaches_the_index_that_replaces_it() {
         Some(nodes[1].get()),
     );
     assert_eq!(job(db, build), stopped);
+    let finished = record(
+        replacement,
+        JobKind::Create,
+        JobStatus::Online,
+        Some(nodes[4].get()),
+    );
+    assert_eq!(job(db, rebuild), finished);
     let waiting = record(cancelled, JobKind::Drop, JobStatus::Dropping, None);
     assert_eq!(job(db, cleanup), waiting);
     let complete = State {
@@ -153,6 +160,7 @@ fn a_build_dropped_part_way_never_reaches_the_index_that_replaces_it() {
     let removed = record(cancelled, JobKind::Drop, JobStatus::Removed, Some(2));
     assert_eq!(job(db, cleanup), removed);
     assert_eq!(job(db, build), stopped);
+    assert_eq!(job(db, rebuild), finished);
     assert_eq!(state(db, replacement), complete);
     assert_answers(db, &nodes);
 }

@@ -1368,6 +1368,117 @@ mod phase5_tests {
         worker.joined();
     }
 
+    /// The wait after a tick that ends in an error grows the same way as after a refused one.
+    #[test]
+    fn the_wait_of_failed_ticks_doubles_up_to_its_maximum() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-failed-backoff").unwrap(),
+        );
+        let plan = FaultPlan::new();
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_fault_plan_for_test(path, plan.clone()).map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let job = pending(db, 1, 3);
+        lane_is_free(db);
+        let seq = db.commit_seq().unwrap();
+        plan.arm_intermittent_commit_failure();
+        let shared = Arc::new(SchedulerShared::new());
+        let config = SchedulerConfig {
+            batch_size: 4,
+            poll_interval: HOUR,
+            base_backoff: HOUR,
+            max_backoff: 4 * HOUR,
+        };
+        let worker = Worker::spawn(db, shared.clone(), config);
+
+        for (failed, base) in [(1, HOUR), (2, 2 * HOUR), (3, 4 * HOUR), (4, 4 * HOUR)] {
+            assert!(wait_until(|| {
+                shared.consecutive_failures.load(Ordering::Acquire) == failed
+                    && shared.wake.waiters.load(Ordering::Acquire) == 1
+            }));
+            let asked = *shared.wake.asked.lock().unwrap();
+            assert!(
+                base <= asked && asked <= base + base / 4,
+                "wait {failed} was {asked:?}"
+            );
+            // Each tick started one segment, whose commit the armed fault fails.
+            assert_eq!(shared.segments_started.load(Ordering::Acquire), failed);
+            if failed < 4 {
+                shared.wake.notify();
+            }
+        }
+
+        request_stop(&shared);
+        worker.joined();
+
+        assert_eq!(db.commit_seq().unwrap(), seq);
+        let read = db.snapshot_read().unwrap();
+        let record = read.index_job(job.get()).unwrap().unwrap();
+        assert_eq!(record.status, crate::JobStatus::Building);
+        let row = read
+            .index_catalog(record.index_id.get(), record.generation.get())
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, IndexState::Building);
+    }
+
+    /// Any number of wakes that arrive while the worker is busy are one pending wake: it sweeps
+    /// once more for all of them and then waits.
+    #[test]
+    fn wakes_during_a_tick_leave_one_pending_wake() {
+        let owned = open_store("wake-coalesce");
+        let db = owned.handle();
+        pending(db, 1, 3);
+        db.arm_segment_gate_for_test();
+        let shared = Arc::new(SchedulerShared::new());
+        let config = SchedulerConfig {
+            batch_size: 4,
+            poll_interval: HOUR,
+            base_backoff: HOUR,
+            max_backoff: HOUR,
+        };
+        let worker = Worker::spawn(db, shared.clone(), config);
+        // Declared after the worker, so it opens the barrier first on every exit path.
+        let _open = OpenGate(db);
+        assert!(wait_until(|| db.segment_gate_arrivals_for_test() >= 1));
+
+        for _ in 0..64 {
+            shared.wake.notify();
+        }
+        db.release_segment_gate_for_test();
+
+        // The worker counts itself a waiter while it holds `pending`, and lets go of the lock only
+        // by waiting. So a waiter seen while this thread holds the lock is waiting, and can take
+        // no further step until the lock is dropped: the figures read under it cannot move. With a
+        // wake still pending the worker would not have begun to wait.
+        let mut parked = None;
+        assert!(wait_until(|| {
+            let pending = shared.wake.pending.lock().unwrap();
+            if shared.wake.waiters.load(Ordering::Acquire) == 1 {
+                parked = Some((
+                    u64::from(*pending),
+                    shared.idle_waits.load(Ordering::Acquire),
+                    shared.segments_started.load(Ordering::Acquire),
+                    shared.consecutive_failures.load(Ordering::Acquire),
+                ));
+            }
+            parked.is_some()
+        }));
+        // Asserted with the lock dropped: a failure while holding it would poison it for the stop.
+        // Of the two idle waits, the first consumed the pending wake at once and the second is the
+        // one seen here. No wake is left.
+        assert_eq!(
+            parked,
+            Some((0, 2, 1, 0)),
+            "(pending, idle, segments, failures)"
+        );
+
+        request_stop(&shared);
+        worker.joined();
+    }
+
     #[test]
     fn a_pruning_the_write_limit_refuses_is_a_refused_tick() {
         let authority = TemporaryCleanupAuthority::new(

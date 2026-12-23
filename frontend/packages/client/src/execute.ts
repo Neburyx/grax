@@ -7,48 +7,27 @@ import {
   decodeResponse,
   WireError,
 } from '@grax/wire';
+import { createSplitter, type Line } from './lines.ts';
 import type { FromWorker, Outcome, ToWorker } from './protocol.ts';
 
-type Line = { text: string; bytes: number; ended: boolean };
+/** The longest record of a stream, and the longest answer in one line; newlines count. */
+export const MAX_RECORD = 1 << 20;
+export const MAX_ANSWER = 10 << 20;
+/** Rows are posted once their lines reach this, and at the end of every piece. */
+export const BATCH = 1 << 19;
 
-function textOf(parts: Uint8Array[]): { text: string; bytes: number } {
-  const whole = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
-  let at = 0;
-  for (const part of parts) {
-    whole.set(part, at);
-    at += part.length;
-  }
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function textOf(bytes: Uint8Array): string {
   try {
-    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(whole);
-    return { text, bytes: whole.length };
+    return decoder.decode(bytes);
   } catch {
     throw new WireError('syntax');
   }
 }
 
-/** The lines of each piece that arrives; only the last one of a body may lack its newline. */
-async function* linesOf(body: ReadableStream<Uint8Array>): AsyncGenerator<Line[]> {
-  const reader = body.getReader();
-  let pending: Uint8Array[] = [];
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    const lines: Line[] = [];
-    let from = 0;
-    for (let at = value.indexOf(10); at >= 0; at = value.indexOf(10, from)) {
-      const { text, bytes } = textOf([...pending, value.subarray(from, at)]);
-      lines.push({ text, bytes: bytes + 1, ended: true });
-      pending = [];
-      from = at + 1;
-    }
-    if (from < value.length) pending.push(value.subarray(from));
-    yield lines;
-  }
-  if (pending.length > 0) yield [{ ...textOf(pending), ended: false }];
-}
-
-/** Which of the three shapes a body is, by its first line. Each is then decoded strictly. */
-function shapeOf(line: string): 'record' | 'error' | 'response' {
+/** What the first line says the body is. Each line is then decoded strictly. */
+function shapeOf(line: string): 'stream' | 'terminal' | 'error' | 'response' {
   let top: unknown;
   try {
     top = JSON.parse(line);
@@ -56,53 +35,96 @@ function shapeOf(line: string): 'record' | 'error' | 'response' {
     throw new WireError('syntax');
   }
   if (typeof top !== 'object' || top === null) throw new WireError('invalid-member');
-  if (Object.hasOwn(top, 'kind')) return 'record';
+  if (Object.hasOwn(top, 'kind')) {
+    return (top as { kind: unknown }).kind === 'terminal' ? 'terminal' : 'stream';
+  }
   return Object.hasOwn(top, 'code') ? 'error' : 'response';
 }
+
+/** A turn of the event loop, in which an abort can arrive. */
+const turn = () => new Promise((done) => setTimeout(done));
 
 async function read(
   body: ReadableStream<Uint8Array>,
   runId: number,
   queryHandle: string,
+  signal: AbortSignal,
   post: (message: FromWorker) => void,
 ): Promise<Outcome> {
   const fold = createStreamFold();
   let shape: ReturnType<typeof shapeOf> | undefined;
   let whole: Outcome | undefined;
+  let done = false;
+  // The shape is not known before the first line ends, so that one gets the larger bound.
+  const split = createSplitter(() => (done ? 0 : shape ? MAX_RECORD : MAX_ANSWER));
+  let rows: Cell[][] = [];
+  let bytes: number[] = [];
+  let batched = 0;
+  const flush = () => {
+    if (rows.length === 0) return;
+    post({ type: 'rows', runId, rows, bytes });
+    rows = [];
+    bytes = [];
+    batched = 0;
+  };
   /** An answer is to the request that was sent. */
   const echoed = (handle: string | null) => {
     // The server names it in every response and terminal; only an error document has none.
     if (handle !== queryHandle) throw new WireError('invalid-member');
   };
 
-  for await (const lines of linesOf(body)) {
-    const rows: Cell[][] = [];
-    const bytes: number[] = [];
-    for (const line of lines) {
-      if (whole) throw new WireError('trailing-record');
-      shape ??= shapeOf(line.text);
-      if (shape === 'error') {
-        whole = { kind: 'refused', error: decodeErrorResponse(line.text) };
-      } else if (shape === 'response') {
-        const response = decodeResponse(line.text);
-        echoed(response.handle);
-        whole = { kind: 'response', response };
+  const take = (line: Line) => {
+    const text = textOf(line.bytes);
+    if (!shape) {
+      shape = shapeOf(text);
+      if (shape === 'stream' && line.length > MAX_RECORD) throw new WireError('too-large');
+    }
+    if (shape === 'error') {
+      whole = { kind: 'refused', error: decodeErrorResponse(text) };
+      done = true;
+    } else if (shape === 'response') {
+      const response = decodeResponse(text);
+      echoed(response.handle);
+      whole = { kind: 'response', response };
+      done = true;
+    } else {
+      // A record without its newline is a body that was cut.
+      if (!line.ended) throw new WireError('syntax');
+      const record = decodeRecord(text);
+      fold.push(record);
+      if (record.kind === 'header') {
+        post({ type: 'header', runId, columns: record.columns, bytes: line.length });
+      } else if (record.kind === 'row') {
+        rows.push(record.values);
+        bytes.push(line.length);
+        batched += line.length;
       } else {
-        // A record without its newline is a body that was cut.
-        if (!line.ended) throw new WireError('syntax');
-        const record = decodeRecord(line.text);
-        fold.push(record);
-        if (record.kind === 'header') {
-          post({ type: 'header', runId, columns: record.columns, bytes: line.bytes });
-        } else if (record.kind === 'row') {
-          rows.push(record.values);
-          bytes.push(line.bytes);
-        } else {
-          echoed(record.handle);
-        }
+        echoed(record.handle);
+        done = true;
       }
     }
-    if (rows.length > 0) post({ type: 'rows', runId, rows, bytes });
+  };
+
+  const reader = body.getReader();
+  try {
+    for (;;) {
+      const piece = await reader.read();
+      if (piece.done) break;
+      for (const line of split.push(piece.value)) {
+        take(line);
+        if (batched >= BATCH) {
+          flush();
+          await turn();
+          signal.throwIfAborted();
+        }
+      }
+      flush();
+    }
+    const last = split.end();
+    if (last) take(last);
+  } finally {
+    // Rows that came before a failure are passed on, however the bytes were cut.
+    flush();
   }
   if (whole) return whole;
   const end = fold.end();
@@ -130,15 +152,15 @@ export async function execute(
     status = response.status;
     post({ type: 'response', runId, status });
     if (!response.body) throw new WireError('syntax');
-    outcome = await read(response.body, runId, queryHandle, post);
+    outcome = await read(response.body, runId, queryHandle, signal, post);
   } catch (error) {
     // Whatever was still coming is not wanted.
     stop.abort();
-    const failure = signal.aborted
-      ? 'aborted'
-      : error instanceof WireError
-        ? 'malformed'
-        : 'network';
+    let failure: 'aborted' | 'too-large' | 'malformed' | 'network' = 'network';
+    if (signal.aborted) failure = 'aborted';
+    else if (error instanceof WireError) {
+      failure = error.kind === 'too-large' ? 'too-large' : 'malformed';
+    }
     outcome = { kind: 'failure', failure };
   }
   post({ type: 'end', runId, end: { ...outcome, status } });

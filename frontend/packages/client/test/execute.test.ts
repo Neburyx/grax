@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { execute } from '../src/execute.ts';
+import { BATCH, execute, MAX_ANSWER, MAX_RECORD } from '../src/execute.ts';
 import type { FromWorker } from '../src/protocol.ts';
 
 const HANDLE = 'ABEiM0RVZneImaq7zN3u_w';
@@ -9,6 +9,8 @@ const row = '{"kind":"row","values":[1]}\n';
 const clean = (rows: number) =>
   `{"kind":"terminal",${meta},"body":{"kind":"clean","stats":{"rows_returned":${rows}}}}\n`;
 const failed = `{"kind":"terminal",${meta},"body":{"kind":"error","code":"SYNTAX_ERROR","message":"The statement is not valid."}}\n`;
+const reason = (rows: number) =>
+  `{"kind":"terminal",${meta},"body":{"kind":"reason","reason":"deadline","stats":{"rows_returned":${rows}}}}\n`;
 const refused =
   '{"format_version":2,"code":"SYNTAX_ERROR","message":"The statement is not valid."}';
 const response = `{${meta},"body":{"kind":"committed"}}`;
@@ -72,12 +74,18 @@ describe('a run in the worker', () => {
   });
 
   it.each<[string, string[], string]>([
+    ['a clean stream', [header, row, clean(1)], 'stream'],
     ['a stream that failed', [header, failed], 'stream'],
+    ['a stream ended for a reason', [header, row, reason(1)], 'stream'],
     ['a lone terminal', [failed], 'terminal'],
+    ['a lone reason', [reason(0)], 'terminal'],
     ['an error document', [refused], 'refused'],
     ['a response', [response], 'response'],
+    ['a response with its newline', [`${response}\n`], 'response'],
   ])('reads %s by its shape, whatever the status', async (_, pieces, kind) => {
-    expect((await run(pieces, 500)).end).toMatchObject({ kind, status: 500 });
+    for (const status of [200, 400, 500]) {
+      expect((await run(pieces, status)).end).toMatchObject({ kind, status });
+    }
   });
 
   it.each<[string, (string | Uint8Array)[]]>([
@@ -114,5 +122,173 @@ describe('a run in the worker', () => {
         { type: 'end', runId: 1, end: { kind: 'failure', failure, status: null } },
       ]);
     }
+  });
+});
+
+/** A document padded with the space JSON allows, to this many bytes, newline included. */
+function sized(document: string, length: number): string {
+  const end = document.endsWith('\n') ? '}\n' : '}';
+  const short = length - new TextEncoder().encode(document).length;
+  return document.slice(0, -end.length) + ' '.repeat(short) + end;
+}
+
+const pieces = (text: string, each = 1 << 16) => {
+  const bytes = new TextEncoder().encode(text);
+  return Array.from({ length: Math.ceil(bytes.length / each) }, (_, at) =>
+    bytes.subarray(at * each, (at + 1) * each),
+  );
+};
+
+const batches = (posted: FromWorker[]) =>
+  posted.flatMap((message) => (message.type === 'rows' ? [message] : []));
+
+/** What the page is left with: the same for every split, unlike the number of batches. */
+async function received(parts: Uint8Array[]) {
+  const { posted, end } = await run(parts);
+  const head = posted.filter((message) => message.type === 'header');
+  return { head, rows: batches(posted).flatMap((batch) => batch.rows), end };
+}
+
+describe('receiving', () => {
+  const text = 'é€😀 \\n \\u00e9 \\"';
+  const quoting = `{"kind":"row","values":["${text}"]}\n`;
+  const broken = { kind: 'failure', failure: 'malformed', status: 200 };
+
+  it.each<[string, string | Uint8Array, object, number]>([
+    ['a stream', `${header}${quoting}${row}${clean(2)}`, { kind: 'stream' }, 2],
+    [
+      'lines that end in \\r\\n',
+      `${header}${row}${clean(1)}`.replaceAll('\n', '\r\n'),
+      { kind: 'stream' },
+      1,
+    ],
+    ['a blank line', `${header}${row}\n${clean(1)}`, broken, 1],
+    ['a NUL', `${header}${row}\u0000\n${clean(1)}`, broken, 1],
+    ['a byte order mark', `\ufeff${header}${clean(0)}`, broken, 0],
+    ['bytes that are not UTF-8', notUtf8, broken, 0],
+    ['bytes after the last newline', `${header}${row}${clean(1)} `, broken, 1],
+    ['an unended last record', `${header}${row}${clean(1).trimEnd()}`, broken, 1],
+    ['a blank line after a response', `${response}\n\n`, broken, 0],
+    ['nothing', '', broken, 0],
+  ])('has one result for %s, however it is cut', async (_, body, end, rows) => {
+    const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body;
+    const whole = await received([bytes]);
+    expect(whole.end).toMatchObject(end);
+    expect(whole.rows).toHaveLength(rows);
+    for (let at = 0; at <= bytes.length; at++) {
+      expect(await received([bytes.subarray(0, at), bytes.subarray(at)])).toEqual(whole);
+    }
+    expect(await received(Array.from(bytes, (byte) => Uint8Array.of(byte)))).toEqual(whole);
+  });
+
+  const committed = response;
+  it.each<[string, string, string, number]>([
+    ['a row', header, row, MAX_RECORD],
+    ['a header', '', header, MAX_RECORD],
+    ['the terminal of a stream', header, clean(0), MAX_RECORD],
+    ['a response', '', committed, MAX_ANSWER],
+    ['a response and its newline', '', `${committed}\n`, MAX_ANSWER],
+    ['an error document', '', refused, MAX_ANSWER],
+    ['a lone terminal', '', failed, MAX_ANSWER],
+  ])('takes %s of its bound and not a byte more', async (name, before, document, bound) => {
+    const after = name === 'a row' ? clean(1) : name === 'a header' ? clean(0) : '';
+    const at = await run(pieces(before + sized(document, bound) + after));
+    expect(at.end).not.toMatchObject({ kind: 'failure' });
+    const over = await run(pieces(before + sized(document, bound + 1) + after));
+    expect(over.end).toEqual({ kind: 'failure', failure: 'too-large', status: 200 });
+  });
+
+  it('takes a write answer over the bound of a record', async () => {
+    const value = `"${'x'.repeat(900 * 1024)}"`;
+    const body = `{"kind":"write","columns":["a","b"],"rows":[[${value},${value}]],"stats":{"rows_returned":1}}`;
+    const answer = `{${meta},"body":${body}}\n`;
+    expect(answer.length).toBeGreaterThan(MAX_RECORD);
+    expect((await run(pieces(answer))).end).toMatchObject({ kind: 'response' });
+    // A cell has a bound of its own, the one of a record.
+    const wide = answer.replace(value, `"${'x'.repeat(MAX_RECORD)}"`);
+    expect((await run(pieces(wide))).end).toMatchObject({ failure: 'too-large' });
+  });
+
+  it.each<[string, string, number, string]>([
+    ['its first line', '', MAX_ANSWER, 'too-large'],
+    ['a record', header, MAX_RECORD, 'too-large'],
+    ['what follows an answer', `${response}\n`, 0, 'malformed'],
+    ['what follows a terminal', header + clean(0), 0, 'malformed'],
+  ])('stops reading when %s does not end', async (_, before, bound, failure) => {
+    let pulled = 0;
+    const size = 1 << 16;
+    const body = new ReadableStream({
+      start: (stream) => stream.enqueue(new TextEncoder().encode(before)),
+      pull: (stream) => {
+        pulled++;
+        // The end is far off: only the bound can stop the run before the test gives up.
+        if (pulled > 1000) stream.close();
+        else stream.enqueue(new Uint8Array(size).fill(32));
+      },
+    });
+    vi.stubGlobal('fetch', async () => new Response(body));
+    const posted: FromWorker[] = [];
+    const start = { type: 'start', runId: 1, queryHandle: HANDLE, body: '' } as const;
+    await execute(start, new AbortController().signal, (message) => posted.push(message));
+    expect(posted.at(-1)).toMatchObject({ end: { failure } });
+    expect(pulled).toBeLessThanOrEqual(bound / size + 3);
+  });
+
+  // Each of these rows is an eighth of a megabyte, so four of them fill a batch.
+  const wide = sized(row, BATCH / 4);
+
+  it.each<[number, number[]]>([
+    [1, [1]],
+    [4, [4]],
+    [10, [4, 4, 2]],
+  ])('posts %i rows of one piece in batches, none empty', async (count, sizes) => {
+    const whole = new TextEncoder().encode(header + wide.repeat(count) + clean(count));
+    const { posted, end } = await run([whole]);
+    expect(batches(posted).map((batch) => batch.rows.length)).toEqual(sizes);
+    expect(batches(posted).flatMap((batch) => batch.bytes)).toEqual(Array(count).fill(BATCH / 4));
+    expect(end).toMatchObject({ kind: 'stream', end: { delivered: count } });
+  });
+
+  it('passes on a row as large as a record', async () => {
+    const { posted } = await run(pieces(header + sized(row, MAX_RECORD) + clean(1)));
+    expect(batches(posted).map((batch) => batch.bytes)).toEqual([[MAX_RECORD]]);
+  });
+
+  it('passes on the rows before a failure in the same piece', async () => {
+    const { posted, end } = await run([`${header}${row}${row}nonsense\n`]);
+    expect(batches(posted).map((batch) => batch.rows.length)).toEqual([2]);
+    expect(end).toEqual(broken);
+  });
+
+  it('does not hold a row back until more has come', async () => {
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const body = new ReadableStream<Uint8Array>({
+      start: (given) => {
+        stream = given;
+      },
+    });
+    vi.stubGlobal('fetch', async () => new Response(body));
+    const posted: FromWorker[] = [];
+    const start = { type: 'start', runId: 1, queryHandle: HANDLE, body: '' } as const;
+    const ran = execute(start, new AbortController().signal, (message) => posted.push(message));
+    stream?.enqueue(new TextEncoder().encode(header + row));
+    await vi.waitFor(() => expect(batches(posted)).toHaveLength(1));
+    stream?.enqueue(new TextEncoder().encode(clean(1)));
+    stream?.close();
+    await ran;
+  });
+
+  it('stops in the middle of a piece when it is aborted', async () => {
+    const controller = new AbortController();
+    vi.stubGlobal('fetch', async () => new Response(header + wide.repeat(12) + clean(12)));
+    const posted: FromWorker[] = [];
+    const start = { type: 'start', runId: 1, queryHandle: HANDLE, body: '' } as const;
+    await execute(start, controller.signal, (message) => {
+      posted.push(message);
+      // As a message to a worker does, the abort comes in a turn of its own.
+      if (message.type === 'rows') setTimeout(() => controller.abort());
+    });
+    expect(batches(posted)).toHaveLength(1);
+    expect(posted.at(-1)).toMatchObject({ end: { kind: 'failure', failure: 'aborted' } });
   });
 });

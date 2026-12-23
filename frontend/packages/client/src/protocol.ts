@@ -10,7 +10,16 @@ export type Outcome =
   | { kind: 'response'; response: WireResponse }
   /** An error document: the statement did not run, or its answer could not be written. */
   | { kind: 'refused'; error: ErrorResponse }
-  | { kind: 'version-mismatch' }
+  /**
+   * Another wire version, and where that was learned. From an `answer` that could not be read
+   * nothing is known of the statement. A `refusal` is the server's error document saying that it
+   * does not read ours: the statement did not run. A `terminal` says the same at the end of a
+   * stream, and what was read of it is kept.
+   */
+  | ({ kind: 'version-mismatch' } & (
+      | { source: 'answer' | 'refusal' }
+      | { source: 'terminal'; end: StreamEnd }
+    ))
   | { kind: 'failure'; failure: Failure };
 
 /** The status is `null` when no answer came. */

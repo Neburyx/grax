@@ -2,7 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
 /** Tests that read the server's wire fixtures. */
-const FIXTURES = 'packages/*/test/fixtures/**/*.test.ts';
+const FIXTURES = ['packages/*/test/fixtures/**/*.test.ts', 'scripts/test/fixtures/**/*.test.ts'];
 
 export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
@@ -23,10 +23,10 @@ export default defineConfig({
             'scripts/test/**/*.test.ts',
             'test-page/test/**/*.test.ts',
           ],
-          exclude: [FIXTURES],
+          exclude: FIXTURES,
         },
       },
-      { extends: true, test: { name: 'fixtures', include: [FIXTURES] } },
+      { extends: true, test: { name: 'fixtures', include: FIXTURES } },
     ],
   },
 });

@@ -1,0 +1,42 @@
+import { once } from 'node:events';
+import { type IncomingMessage, request, type ServerResponse } from 'node:http';
+import { PassThrough } from 'node:stream';
+import { describe, expect, it, vi } from 'vitest';
+import { altering } from '../../e2e/altering.ts';
+import { closing } from '../../e2e/closing.ts';
+
+describe('the altering relay', () => {
+  it('drops its own request when whoever asked leaves before the answer', async () => {
+    await closing(async ({ listen }) => {
+      let arrived = () => {};
+      let left = () => {};
+      const asked = new Promise<void>((done) => (arrived = done));
+      const gone = new Promise<void>((done) => (left = done));
+      // Never answers.
+      const database = await listen((_, answer) => {
+        answer.on('close', left);
+        arrived();
+      });
+      const relay = await listen(altering(database, []));
+      const asking = request(`${relay}/query`, { method: 'POST' }).on('error', () => {});
+      asking.end('{}');
+      await asked;
+      asking.destroy();
+      await gone;
+    });
+  });
+
+  it('begins no request for one who has left', async () => {
+    const incoming = Object.assign(new PassThrough(), { url: '/query', headers: {} });
+    const send = vi.fn();
+    altering(
+      'http://127.0.0.1:1',
+      [],
+      send,
+    )(incoming as unknown as IncomingMessage, { destroyed: true } as ServerResponse);
+    const ended = once(incoming, 'end');
+    incoming.end('{}');
+    await ended;
+    expect(send).not.toHaveBeenCalled();
+  });
+});

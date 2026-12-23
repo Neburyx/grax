@@ -1,5 +1,11 @@
 /** The page's side: it starts runs, hands their rows to the caller and settles each once. */
-import { type Cell, encodeRequest, type StatementMode, WireError } from '@grax/wire';
+import {
+  type Cell,
+  encodeRequest,
+  type StatementMode,
+  type StreamEnd,
+  WireError,
+} from '@grax/wire';
 import { newQueryHandle } from './handle.ts';
 import type { Failure, FromWorker, RunEnd, ToWorker } from './protocol.ts';
 
@@ -43,6 +49,18 @@ interface Live {
   settle(end: RunEnd): void;
 }
 
+/** Whether what a stream or a lone terminal ended with fits what this run has been sent. */
+function ends(run: Live, { body, delivered, lone }: StreamEnd): boolean {
+  // Itself a boolean: the outcome of a run turns on it.
+  if (run.status === null || lone !== (run.width === undefined)) return false;
+  if (delivered !== run.delivered) return false;
+  // What says how it ended is there to be said.
+  if (body.kind === 'error') return typeof body.code === 'string';
+  const known =
+    (body.kind === 'reason' && typeof body.reason === 'string') || (body.kind === 'clean' && !lone);
+  return known && body.rowsReturned === BigInt(delivered);
+}
+
 /** Whether an end fits what this run has been sent. The answer itself was decoded in the worker. */
 function fits(run: Live, end: RunEnd): boolean {
   if (end.status !== run.status) return false;
@@ -50,15 +68,8 @@ function fits(run: Live, end: RunEnd): boolean {
   const answered = run.status !== null && !headed;
   switch (end.kind) {
     case 'stream':
-    case 'terminal': {
-      const { body, delivered, lone } = end.end;
-      const alone = end.kind === 'terminal';
-      if (run.status === null || alone !== lone || alone === headed) return false;
-      if (delivered !== run.delivered) return false;
-      if (body.kind === 'error') return true;
-      const known = body.kind === 'reason' || (body.kind === 'clean' && !alone);
-      return known && body.rowsReturned === BigInt(delivered);
-    }
+    case 'terminal':
+      return (end.kind === 'terminal') === end.end.lone && ends(run, end.end);
     case 'response':
       return (
         answered && ['rows', 'write', 'ddl', 'plan', 'committed'].includes(end.response.body.kind)
@@ -66,7 +77,15 @@ function fits(run: Live, end: RunEnd): boolean {
     case 'refused':
       return answered && typeof end.error.code === 'string';
     case 'version-mismatch':
-      return answered;
+      // A later record of a stream can be in another version; an error document is a whole body.
+      if (end.source === 'answer') return run.status !== null;
+      if (end.source === 'refusal') return answered;
+      if (end.source !== 'terminal') return false;
+      return (
+        end.end.body.kind === 'error' &&
+        end.end.body.code === 'UNSUPPORTED_VERSION' &&
+        ends(run, end.end)
+      );
     case 'failure':
       return ['network', 'malformed', 'too-large', 'aborted'].includes(end.failure);
     default:

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { decodeHealth, encodeQueryHandle, encodeRequest } from '@grax/wire';
 import { expect, type Page } from '@playwright/test';
 import { REPOSITORY } from '../scripts/repository.ts';
+import { altering, type Change } from './altering.ts';
 import { closing } from './closing.ts';
 import { loadPage, test } from './served.ts';
 import { staticServer } from './static-server.ts';
@@ -254,5 +255,53 @@ test('Stop ends a long answer, and its connection', async ({ page, site }) => {
     await ended(page, 'stream', 200, 'complete');
     expect(await rows(page)).toEqual([['"one"'], ['1']]);
     await asked('POST /query 200 cut', 'POST /query');
+  });
+});
+
+test('another version, on either side, is told as a mismatch and nothing is sent again', async ({
+  page,
+  site,
+}) => {
+  await closing(async ({ listen, later }) => {
+    const changes: Change[] = ['request', 'none', 'answer', 'answer', 'terminal'];
+    const proxy = await listen(altering(site.database, changes));
+    const served = await staticServer(join(REPOSITORY, 'target/frontend/dist'), proxy);
+    later(() => served.close());
+    const front = { ...served, database: site.database };
+    const asked = await loadPage(page, front);
+    const m = marker();
+    const make = `CREATE (:Version {m: '${m}'})`;
+    const count = `MATCH (n:Version {m: '${m}'}) RETURN count(n) AS c`;
+    const told = (source: string) => `failed, any ${NOT_ALL}: version-mismatch (${source})`;
+
+    // The server refuses the version of the request: nothing ran.
+    await submit(page, make, 'write');
+    await ended(page, 'version-mismatch', 400, told('refusal'));
+    await submit(page, count, 'read');
+    await ended(page, 'stream', 200, 'complete');
+    expect(await rows(page)).toEqual([['"c"'], ['0']]);
+    // The answer cannot be read; the write had run, and the page does not say either way.
+    await submit(page, make, 'write');
+    await ended(page, 'version-mismatch', 200, told('answer'));
+    expect(await rows(page)).toEqual([]);
+    await submit(page, 'MATCH (', 'read');
+    await ended(page, 'version-mismatch', 400, told('answer'));
+    // Only the terminal: the rows before it have been shown.
+    await submit(page, count, 'read');
+    await ended(page, 'version-mismatch', 200, told('answer'));
+    expect(await rows(page)).toEqual([['"c"'], ['1']]);
+
+    // The next run is as any other, and finds that the write ran once.
+    await submit(page, count, 'read');
+    await ended(page, 'stream', 200, 'complete');
+    expect(await rows(page)).toEqual([['"c"'], ['1']]);
+    await asked(
+      'POST /query 400',
+      'POST /query',
+      'POST /query',
+      'POST /query 400',
+      'POST /query',
+      'POST /query',
+    );
   });
 });

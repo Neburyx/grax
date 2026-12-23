@@ -78,7 +78,10 @@ describe('the end of a run', () => {
     [refused(null), 'refused: SYNTAX_ERROR'],
     [refused({}), 'refused: SYNTAX_ERROR, with a partial plan, which this page does not show'],
     [{ kind: 'failure', failure: 'network' }, 'failed, any rows shown may not be all: network'],
-    [{ kind: 'version-mismatch' }, 'failed, any rows shown may not be all: version-mismatch'],
+    [
+      { kind: 'version-mismatch', source: 'refusal' },
+      'failed, any rows shown may not be all: version-mismatch (refusal)',
+    ],
   ])('is told %#', (end, text) => {
     expect(words(end as RunEnd)).toBe(text);
   });

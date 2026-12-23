@@ -35,10 +35,19 @@ function shapeOf(line: string): 'stream' | 'terminal' | 'error' | 'response' {
     throw new WireError('syntax');
   }
   if (typeof top !== 'object' || top === null) throw new WireError('invalid-member');
-  if (Object.hasOwn(top, 'kind')) {
-    return (top as { kind: unknown }).kind === 'terminal' ? 'terminal' : 'stream';
-  }
+  const { kind } = top as { kind?: unknown };
+  if (kind === 'terminal') return 'terminal';
+  // Any other `kind` is read as a document, whose version is judged before all else about it.
+  if (kind === 'header' || kind === 'row') return 'stream';
   return Object.hasOwn(top, 'code') ? 'error' : 'response';
+}
+
+/** How a run ends that could not be read to its end. */
+function failed(error: unknown, aborted: boolean): Outcome {
+  if (aborted) return { kind: 'failure', failure: 'aborted' };
+  if (!(error instanceof WireError)) return { kind: 'failure', failure: 'network' };
+  if (error.kind === 'version-mismatch') return { kind: 'version-mismatch', source: 'answer' };
+  return { kind: 'failure', failure: error.kind === 'too-large' ? 'too-large' : 'malformed' };
 }
 
 /** A turn of the event loop, in which an abort can arrive. */
@@ -80,7 +89,12 @@ async function read(
       if (shape === 'stream' && line.length > MAX_RECORD) throw new WireError('too-large');
     }
     if (shape === 'error') {
-      whole = { kind: 'refused', error: decodeErrorResponse(text) };
+      const error = decodeErrorResponse(text);
+      // The server's word that it does not read our version.
+      whole =
+        error.code === 'UNSUPPORTED_VERSION'
+          ? { kind: 'version-mismatch', source: 'refusal' }
+          : { kind: 'refused', error };
       done = true;
     } else if (shape === 'response') {
       const response = decodeResponse(text);
@@ -130,6 +144,9 @@ async function read(
   }
   if (whole) return whole;
   const end = fold.end();
+  if (end.body.kind === 'error' && end.body.code === 'UNSUPPORTED_VERSION') {
+    return { kind: 'version-mismatch', source: 'terminal', end };
+  }
   return { kind: end.lone ? 'terminal' : 'stream', end };
 }
 
@@ -158,12 +175,7 @@ export async function execute(
   } catch (error) {
     // Whatever was still coming is not wanted.
     stop.abort();
-    let failure: 'aborted' | 'too-large' | 'malformed' | 'network' = 'network';
-    if (signal.aborted) failure = 'aborted';
-    else if (error instanceof WireError) {
-      failure = error.kind === 'too-large' ? 'too-large' : 'malformed';
-    }
-    outcome = { kind: 'failure', failure };
+    outcome = failed(error, signal.aborted);
   }
   post({ type: 'end', runId, end: { ...outcome, status } });
 }

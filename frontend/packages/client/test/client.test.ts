@@ -103,6 +103,17 @@ describe('client', () => {
   const row = { type: 'rows', rows: [[1]], bytes: [1] };
   const ended = { type: 'end', end: done };
   const empty = { type: 'rows', rows: [], bytes: [] };
+  const mismatch = (status: number | null, source: string | null = 'answer') => ({
+    kind: 'version-mismatch',
+    source,
+    status,
+  });
+  /** An end by a terminal that refuses our version, with what `body` changes of it. */
+  function refusing(body: object, delivered = 0, lone = true) {
+    const error = { kind: 'error', code: 'UNSUPPORTED_VERSION', ...body };
+    const end = { body: error, delivered, lone };
+    return { type: 'end', end: { ...mismatch(200, 'terminal'), end } };
+  }
   it.each<[string, (object | null)[]]>([
     ['nothing at all', [null]],
     ['an unknown type', [{ type: 'more' }]],
@@ -135,6 +146,21 @@ describe('client', () => {
     ['a stream without a header', [response200, stream('clean', 0)]],
     ['a clean terminal alone', [response200, stream('clean', 0, 0, true)]],
     ['a response after a header', [response200, header, ended]],
+    ['a version mismatch without an answer', [{ type: 'end', end: mismatch(null) }]],
+    ['a mismatch of no source', [response200, { type: 'end', end: mismatch(200, null) }]],
+    ['a mismatch of another source', [response200, { type: 'end', end: mismatch(200, 'page') }]],
+    [
+      'a refusal after a header',
+      [response200, header, { type: 'end', end: mismatch(200, 'refusal') }],
+    ],
+    ['a refusing terminal of another code', [response200, refusing({ code: 'SYNTAX_ERROR' })]],
+    [
+      'a refusing terminal that is no error',
+      [response200, refusing({ kind: 'reason', rowsReturned: 0n })],
+    ],
+    ['a refusing terminal with a count of its own', [response200, refusing({}, 1)]],
+    ['a refusing terminal said to be alone after a header', [response200, header, refusing({}, 0)]],
+    ['a refusing terminal said to follow a header', [response200, refusing({}, 0, false)]],
     ['an end with another status', [{ ...response200, status: 201 }, ended]],
     ['a failure only the page declares', [{ type: 'end', end: failure('closed') }]],
   ])('takes %s for a broken worker', async (_, messages) => {
@@ -144,6 +170,81 @@ describe('client', () => {
       worker.onmessage?.({ data: (message && { runId: run.id, ...message }) as never });
     }
     expect(await run.done).toMatchObject({ kind: 'failure', failure: 'worker' });
+  });
+
+  it.each<[string, object[], object]>([
+    ['a refusal as a document', [response200], mismatch(200, 'refusal')],
+    ['a refusal as a terminal alone', [response200], refusing({}).end],
+    ['a refusal as a terminal after rows', [response200, header, row], refusing({}, 1, false).end],
+  ])('takes %s', async (_, before, end) => {
+    const { client, sink, say } = setup();
+    const run = client.start(statement, sink);
+    for (const message of [...before, { type: 'end', end }]) {
+      say({ runId: run.id, ...message } as never);
+    }
+    expect(await run.done).toEqual(end);
+  });
+
+  it('takes a version mismatch after rows, and sends the next run as any other', async () => {
+    const { client, sent, sink, say } = setup();
+    const first = client.start(statement, sink);
+    for (const message of [response200, header, row, { type: 'end', end: mismatch(200) }]) {
+      say({ runId: first.id, ...message } as never);
+    }
+    const end = await first.done;
+    expect(end).toEqual(mismatch(200));
+    expect(isComplete(end)).toBe(false);
+    // Nothing is sent again by itself, and nothing is kept of the mismatch.
+    expect(sent).toHaveLength(1);
+    const next = client.start(statement, sink);
+    expect(sent).toHaveLength(2);
+    say({ type: 'response', runId: next.id, status: 200 });
+    say({ type: 'end', runId: next.id, end: done });
+    expect(await next.done).toEqual(done);
+  });
+
+  const failedBy = (kind: string, lone: unknown, more: object = {}) => {
+    const body = { kind: 'error', code: 'UNSUPPORTED_VERSION' };
+    const end = { body, delivered: 0, lone, ...more };
+    const source = kind === 'version-mismatch' ? { source: 'terminal' } : {};
+    return { type: 'end', end: { kind, ...source, status: 200, end } };
+  };
+  it.each(['stream', 'terminal', 'version-mismatch'])(
+    'takes a %s whose `lone` is no boolean for a broken worker',
+    async (kind) => {
+      for (const before of [[response200], [response200, header]]) {
+        for (const lone of [undefined, null, 0, 1, '', 'false']) {
+          const { client, sink, say } = setup();
+          const run = client.start(statement, sink);
+          for (const message of [...before, failedBy(kind, lone)]) {
+            say({ runId: run.id, ...message } as never);
+          }
+          expect(await run.done).toEqual(failure('worker', 200));
+        }
+      }
+    },
+  );
+
+  it.each<[string, object]>([
+    ['no end at all', { type: 'end' }],
+    ['a stream that ends with nothing', { type: 'end', end: { kind: 'terminal', status: 200 } }],
+    ['a terminal without a body', failedBy('terminal', true, { body: undefined })],
+    ['an error without its code', failedBy('terminal', true, { body: { kind: 'error' } })],
+    ['a code that is no text', failedBy('terminal', true, { body: { kind: 'error', code: 1 } })],
+    [
+      'a reason terminal without its reason',
+      failedBy('terminal', true, { body: { kind: 'reason', rowsReturned: 0n } }),
+    ],
+    [
+      'a mismatch that ends with nothing',
+      { type: 'end', end: { kind: 'version-mismatch', source: 'terminal', status: 200 } },
+    ],
+  ])('takes %s for a broken worker, and throws nothing', async (_, message) => {
+    const { client, sink, say } = setup();
+    const run = client.start(statement, sink);
+    say({ runId: run.id, ...response200 } as never);
+    expect(() => say({ runId: run.id, ...message } as never)).not.toThrow();
+    expect(await run.done).toEqual(failure('worker', 200));
   });
 
   it('settles every run when its worker cannot start or be told, and silences its error', async () => {

@@ -162,6 +162,98 @@ describe('a run in the worker', () => {
   });
 });
 
+const other = (document: string) => document.replace('"format_version":2', '"format_version":3');
+const unread = '"code":"UNSUPPORTED_VERSION","message":"The wire format version is not supported."';
+const unreadError = `{"format_version":2,${unread}}`;
+const unreadTerminal = `{"kind":"terminal",${meta},"body":{"kind":"error",${unread}}}\n`;
+
+describe('another version', () => {
+  it.each<[string, string[], number]>([
+    ['the header of a stream', [other(header), row, clean(1)], 0],
+    ['the terminal of a stream', [header, row, other(clean(1))], 1],
+    ['a lone terminal', [other(failed)], 0],
+    ['a response', [other(response)], 0],
+    ['an error document', [other(refused)], 0],
+    ['a document with a kind of its own', [other(`{${meta},"kind":"new"}`)], 0],
+  ])('in %s ends the run as an answer that cannot be read', async (_, parts, rows) => {
+    for (const status of [200, 400]) {
+      const { asked, posted, end } = await run(parts, status);
+      expect(end).toEqual({ kind: 'version-mismatch', source: 'answer', status });
+      expect(batches(posted).flatMap((batch) => batch.rows)).toHaveLength(rows);
+      expect(asked).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("is told as the server's refusal of ours when its error document says so", async () => {
+    const { asked, end } = await run([unreadError], 400);
+    expect(end).toEqual({ kind: 'version-mismatch', source: 'refusal', status: 400 });
+    expect(asked).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, string[], boolean, number]>([
+    ['alone', [unreadTerminal], true, 0],
+    ['after rows', [header, row, unreadTerminal], false, 1],
+  ])('keeps what a terminal that refuses ours says, %s', async (_, parts, lone, delivered) => {
+    const { end } = await run(parts, 400);
+    expect(end).toEqual({
+      kind: 'version-mismatch',
+      source: 'terminal',
+      status: 400,
+      end: {
+        handle: HANDLE,
+        effectiveDeadline: null,
+        body: {
+          kind: 'error',
+          code: 'UNSUPPORTED_VERSION',
+          message: 'The wire format version is not supported.',
+        },
+        delivered,
+        lone,
+      },
+    });
+  });
+
+  // What follows another version may be right in it, so it is not judged by ours.
+  const foreign: [string, string[]][] = [
+    ['an answer', [`${other(response)}\n`]],
+    ['a terminal', [header, row, other(clean(1))]],
+  ];
+  it.each(foreign)('settles %s of another version whatever follows it', async (_, parts) => {
+    const mismatch = { kind: 'version-mismatch', source: 'answer', status: 200 };
+    const more = parts.join('') + row;
+    for (const pieces of [[more], [parts.join(''), row]]) {
+      expect((await run(pieces)).end).toEqual(mismatch);
+    }
+    // And when the connection is cut behind it.
+    const left = [new TextEncoder().encode(parts.join(''))];
+    const cut = new ReadableStream<Uint8Array>({
+      pull(stream) {
+        const piece = left.shift();
+        if (piece) stream.enqueue(piece);
+        else stream.error(new TypeError('network'));
+      },
+    });
+    vi.stubGlobal('fetch', async () => new Response(cut));
+    const posted: FromWorker[] = [];
+    const start = { type: 'start', runId: 7, queryHandle: HANDLE, body: '' } as const;
+    await execute(start, new AbortController().signal, (message) => posted.push(message));
+    expect(posted.at(-1)).toEqual({ type: 'end', runId: 7, end: mismatch });
+  });
+
+  it.each<[string, string[]]>([
+    ['without a version', [response.replace('"format_version":2,', '')]],
+    ['with its version twice', [`{"format_version":3,${other(response).slice(1)}`]],
+    ['with a version that is no integer', [response.replace(':2', ':3.0')]],
+    ['with a version that is a string', [response.replace(':2', ':"3"')]],
+    ['with a new kind and our version', [`{${meta},"kind":"new"}`]],
+    ['broken, whatever it says of its version', [other(response).slice(0, -1)]],
+    ["with more after the server's refusal of ours", [`${unreadError}\n`, response]],
+    ['with a row after that refusal as a terminal', [header, unreadTerminal, row]],
+  ])('takes a body %s for malformed, not for another version', async (_, parts) => {
+    expect((await run(parts)).end).toEqual({ kind: 'failure', failure: 'malformed', status: 200 });
+  });
+});
+
 /** A document padded with the space JSON allows, to this many bytes, newline included. */
 function sized(document: string, length: number): string {
   const end = document.endsWith('\n') ? '}\n' : '}';

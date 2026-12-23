@@ -75,6 +75,6 @@ export function words(end: RunEnd): string {
     case 'failure':
       return `failed, any rows shown may not be all: ${end.failure}`;
     case 'version-mismatch':
-      return 'failed, any rows shown may not be all: version-mismatch';
+      return `failed, any rows shown may not be all: version-mismatch (${end.source})`;
   }
 }

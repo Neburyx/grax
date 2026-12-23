@@ -19,7 +19,8 @@ thread_local! {
     static INJECTION: RefCell<Option<Injection>> = const { RefCell::new(None) };
 }
 
-/// Runs as the last step of an edge creation on this thread, once per armed injection.
+/// Runs inside an edge creation on this thread, after every other write and just before the created
+/// count is raised, once per armed injection.
 pub(super) fn at_end_of_creation() -> Result<(), StorageError> {
     match INJECTION.with(|slot| slot.borrow_mut().take()) {
         None => Ok(()),

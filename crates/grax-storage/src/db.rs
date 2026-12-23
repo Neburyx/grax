@@ -194,9 +194,9 @@ impl Default for WriteLimits {
 /// Why a `WriteTxn` became rollback-only. Carries what [`WriteTxn::check_not_poisoned`]/`commit()`
 /// need to reconstruct the exact original [`StorageError`] on every subsequent call, rather than
 /// collapsing every poison cause into one hardcoded variant. `pub(crate)` (not merely private) so
-/// [`crate::read::LocalRead`] can recognize the two counter-related reasons and reproduce their
-/// exact error via [`Self::into_error`] — a structurally-written-but-counter-
-/// incomplete transaction must stay permanently unreadable, not only uncommittable.
+/// [`crate::read::LocalRead`] can recognize the counter-related reasons and a failed edge creation,
+/// and reproduce their exact error via [`Self::into_error`] — a partly written transaction must
+/// stay permanently unreadable, not only uncommittable.
 #[derive(Clone)]
 pub(crate) enum PoisonReason {
     WriteTooLarge(String),
@@ -4543,8 +4543,9 @@ pub struct WriteTxn<'db> {
     /// Cumulative logical mutation/byte counts, checked against `limits` on every mutating call.
     mutation_count: std::cell::Cell<u64>,
     byte_count: std::cell::Cell<u64>,
-    /// Set once a cap is crossed, a governed growth is refused, or an `Online` index encoding
-    /// fails; the txn is rollback-only from then on (durability.md §5, ADR-030).
+    /// Set once a cap is crossed, a governed growth is refused, an `Online` index encoding fails,
+    /// a counter flush fails or an edge creation fails partway; the txn is rollback-only from then
+    /// on (durability.md §5, ADR-030).
     poisoned: std::cell::RefCell<Option<PoisonReason>>,
     /// Set by [`IngestGuard::acquire`] for the exact duration of one [`WriteTxn::ingest`] call
     /// (the borrowing-batch acquisition attempt itself, through the unconditional deferred-counter
@@ -4619,7 +4620,7 @@ impl<'db> WriteTxn<'db> {
 
     /// Refuse with the typed [`StorageError::BulkIngestActive`] while this transaction's active
     /// bulk-ingest interval is open. Distinct from `check_not_poisoned` above (which
-    /// already covers every poison reason, including the two counter-related ones
+    /// already covers every poison reason, including the ones
     /// [`crate::read::LocalRead::check_ingest_policy`] specifically matches on) — dictionary
     /// interning already calls `check_not_poisoned`, so the only piece it was missing is this one.
     fn check_ingest_active(&self) -> Result<(), StorageError> {
@@ -4765,10 +4766,9 @@ impl<'db> WriteTxn<'db> {
     /// `ingest`'s borrowing batch — not an incidental table-open conflict. Called normally, after
     /// `ingest` has returned, this has no caveat.
     ///
-    /// Separately: once this transaction is poisoned for a counter-related reason, or by an edge
-    /// creation that failed while staging the edge —
-    /// a failed counter flush or `Batch`'s own incomplete-flush backstop, or an edge creation that
-    /// failed after allocating its id, a refused or overflowing coalesced counter bump included
+    /// Separately: once this transaction is poisoned by a failed counter flush, by `Batch`'s own
+    /// incomplete-flush backstop, or by an edge creation that failed after allocating its id, a
+    /// refused or overflowing coalesced counter bump included
     /// ([`PoisonReason::CounterFlushFailed`] / [`PoisonReason::CounterResourceFailed`] /
     /// [`PoisonReason::CreationFailed`]) — every
     /// operation on the returned handle instead refuses with that exact poison error
@@ -5421,13 +5421,14 @@ impl<'db> WriteTxn<'db> {
     }
 
     /// Advance `commit_seq` by one and fsync (`Immediate`). Returns the new `commit_seq`. Refuses
-    /// (`WriteTooLarge`, or the typed resource error of a refused governed growth) before consuming
-    /// the selected session if the transaction was poisoned by an earlier refused mutation, so
-    /// commit never preserves an earlier prefix (durability.md §5). The transaction's governed
-    /// reservation is released when it ends, before the write lane is handed on. After a
-    /// successful commit, and while the `WriteGate` permit is still held, interned names are
-    /// published and accumulated [`CommitEffects`] are delivered. Both are best-effort/infallible
-    /// and cannot turn the `Ok` into an `Err` (ADR-036/041/048). A failure ahead of the engine's
+    /// before consuming the selected session if an earlier failure made the transaction
+    /// rollback-only, so commit never preserves an earlier prefix (durability.md §5). The error is
+    /// that failure's: `WriteTooLarge`, the typed resource error of a refused governed growth, an
+    /// index encoding or counter error, or the original error of a failed edge creation. The
+    /// transaction's governed reservation is released when it ends, before the write lane is handed
+    /// on. After a successful commit, and while the `WriteGate` permit is still held, interned
+    /// names are published and accumulated [`CommitEffects`] are delivered. Both are
+    /// best-effort/infallible and cannot turn the `Ok` into an `Err` (ADR-036/041/048). A failure ahead of the engine's
     /// commit changed nothing; an error from that commit leaves it unknown whether the writes are
     /// durable.
     pub fn commit(mut self) -> Result<u64, StorageError> {

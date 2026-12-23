@@ -34,6 +34,7 @@ use grax_storage::{IndexState, JobKind, StorageError};
 
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
+use crate::hosted::HostedOptions;
 use crate::lifecycle::{
     AdmissionError, Lifecycle, LifecycleState, ShutdownActionError, ShutdownActions,
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
@@ -557,6 +558,9 @@ pub struct ExecutionService {
     /// `signal_stop()` call from that action publishes to the same receivers this field's
     /// `subscribe()` hands out.
     listener_control: StopListeners,
+    /// Set for a hosted service; read by its shutdown steps.
+    #[allow(dead_code)]
+    hosted: Option<HostedOptions>,
 }
 
 /// The **process-global** monotonic request-id counter (Phase 5 Slice 16a). Deliberately a single
@@ -746,7 +750,9 @@ impl ExecutionService {
                         ShutdownActionError::new(error.to_string())
                     })
             }), // JoinLog
-            // ReleaseBackend (Q27): release both db clones first, then both guard shares.
+            // ReleaseBackend (Q27): release both db clones first, then both guard shares. That order
+            // is required: `DatabaseCell::acquire` takes a guard share while it holds a database
+            // cell, and relies on that database cell being emptied before any guard cell is.
             // Db releases first: by slot-9 entry, admission is sealed and every reader/writer is
             // drained; clone_db() can never be called again. Guard releases last: db.is_serving()
             // stays true during the db-clone teardown, clearing only when the last Arc<Guard> drops.
@@ -805,6 +811,7 @@ impl ExecutionService {
         writer: WriterLane,
         lifecycle: Lifecycle,
         listener_control: StopListeners,
+        hosted: Option<HostedOptions>,
     ) -> grax::Result<Arc<ExecutionService>> {
         // Resolve injected or construct a default controller from the service's own governor.
         // Map Q21 construction errors to the existing grax error variants.
@@ -821,6 +828,10 @@ impl ExecutionService {
         };
         // Wrap in Arc<Mutex<>> for shared ownership between the service field and the slot-8 closure.
         let log_controller = Arc::new(Mutex::new(controller));
+        #[cfg(test)]
+        if hosted.is_some() {
+            crate::hosted::start_panic_point();
+        }
         let read_guard = read_executor.guard_cell();
         let read_db_cell = read_executor.db_cell();
         // Consume bare db into a DatabaseCell; extract scheduler_db for slot 5 first (Q27).
@@ -849,6 +860,7 @@ impl ExecutionService {
             log_controller,
             shutdown_coordinator,
             listener_control,
+            hosted,
         )
     }
 
@@ -886,6 +898,7 @@ impl ExecutionService {
         log_controller: Arc<Mutex<BoundedLogController>>,
         shutdown_coordinator: ShutdownCoordinator,
         listener_control: StopListeners,
+        hosted: Option<HostedOptions>,
     ) -> grax::Result<Arc<ExecutionService>> {
         let query_registry =
             QueryRegistry::for_service(&config).map_err(grax::Error::InvalidServerConfig)?;
@@ -909,6 +922,7 @@ impl ExecutionService {
             shutdown_coordinator,
             lifecycle,
             listener_control,
+            hosted,
         });
         // The process-global hook chains the host hook that existed before the first successful
         // server start. `Once` inside the installer makes subsequent successful starts no-ops.
@@ -943,6 +957,25 @@ impl ExecutionService {
             db,
             config,
             production_capability_snapshot_state(),
+            None,
+        )
+    }
+
+    /// [`ExecutionService::start`] for a host process that needs a bounded, reported shutdown.
+    ///
+    /// # Errors
+    /// Those of [`ExecutionService::start`], and `Error::InvalidServerConfig(_)` if a deadline in
+    /// `options` is outside 1 ms to 1 h.
+    pub fn start_hosted(
+        db: Database,
+        config: ServerConfig,
+        options: HostedOptions,
+    ) -> grax::Result<Arc<ExecutionService>> {
+        Self::start_with_capability_snapshot_state(
+            db,
+            config,
+            production_capability_snapshot_state(),
+            Some(options),
         )
     }
 
@@ -952,6 +985,7 @@ impl ExecutionService {
         db: Database,
         config: ServerConfig,
         capability_snapshot_state: Arc<CapabilitySnapshotState>,
+        hosted: Option<HostedOptions>,
     ) -> grax::Result<Arc<ExecutionService>> {
         // 1. Derive the diagnostic fingerprint (Slice 09b); this never fails.
         let fingerprint = config.fingerprint();
@@ -967,6 +1001,9 @@ impl ExecutionService {
         // 4. VALIDATE against the live capacity. On `Err`, the `?` drops `guard` here (RAII release),
         //    so a failed start leaves the database idle for a later valid start.
         config.validate(&db.memory_capacity())?;
+        if let Some(options) = &hosted {
+            options.deadlines.validate()?;
+        }
         // 5. Reuse the database's governor by cloning the shared `Arc` (pointer-identical; never a
         //    second budget). Wrap the just-won serving guard in an `Arc` so its lifetime can extend
         //    past this service to cover in-flight reads (Slice 10a): during ordered shutdown (D7), slot
@@ -1009,6 +1046,7 @@ impl ExecutionService {
             writer,
             Lifecycle::new(),
             listener_control,
+            hosted,
         )
     }
 
@@ -1020,7 +1058,7 @@ impl ExecutionService {
         config: ServerConfig,
         capability_snapshot_state: Arc<CapabilitySnapshotState>,
     ) -> grax::Result<Arc<ExecutionService>> {
-        Self::start_with_capability_snapshot_state(db, config, capability_snapshot_state)
+        Self::start_with_capability_snapshot_state(db, config, capability_snapshot_state, None)
     }
 
     /// [`ExecutionService::start`] with deterministic read/writer hooks installed. This test-only
@@ -1087,6 +1125,7 @@ impl ExecutionService {
             writer,
             lifecycle,
             listener_control,
+            None,
         )
     }
 
@@ -1128,6 +1167,7 @@ impl ExecutionService {
             writer,
             lifecycle,
             listener_control,
+            None,
         )
     }
 
@@ -1194,6 +1234,7 @@ impl ExecutionService {
             log_controller,
             shutdown_coordinator,
             listener_control,
+            None,
         )
     }
 
@@ -1353,6 +1394,11 @@ impl ExecutionService {
     /// clones); the service creates no scheduler of its own.
     pub fn scheduler_id(&self) -> u64 {
         self.cached_scheduler_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hosted_options(&self) -> Option<HostedOptions> {
+        self.hosted
     }
 
     /// The service's own database cell (Q26/Q27). Test accessor — the production slot-9 closure

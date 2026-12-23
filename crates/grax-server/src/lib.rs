@@ -10,6 +10,7 @@ mod bootstrap;
 mod capabilities;
 mod config;
 mod grpc;
+mod hosted;
 mod http;
 mod lifecycle;
 mod listener;
@@ -56,6 +57,9 @@ pub use bootstrap::{
     SCHEMA_V1_VALUE_KEYS,
 };
 pub use config::ServerConfig;
+// The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
+pub use grax_storage::CloseLimits;
+pub use hosted::{HostedOptions, ShutdownDeadlines};
 // The minimal public shutdown facade: the step names, their
 // outcomes and causes, the closed terminal status, an immutable post-hoc report, and one
 // listener-free async trigger. Deliberately narrower than the internal `lifecycle`/

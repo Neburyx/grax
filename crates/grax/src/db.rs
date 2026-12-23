@@ -2245,7 +2245,7 @@ mod tests {
     }
 
     /// Start a facade over a clone of `handle`, panic once its scheduler runs, and check that the
-    /// handle is afterwards as if nothing had happened.
+    /// handle is still usable, the reservations are recovered and a scheduler starts again.
     fn panic_while_starting_then_start_again(handle: &StorageDatabase) {
         let committed = handle.create_node(Vec::new(), Default::default()).unwrap();
         let reserved = handle.governor().in_use();

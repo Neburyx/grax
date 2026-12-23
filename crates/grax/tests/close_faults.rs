@@ -120,7 +120,7 @@ fn a_worker_that_panicked_is_reported_by_join_and_does_not_stop_the_close() {
 }
 
 #[test]
-fn a_close_that_unwinds_releases_the_path_the_reservations_and_the_claim() {
+fn a_close_that_unwinds_frees_the_path_and_the_reservations() {
     bounded("close-unwinds", |path| {
         let plan = FaultPlan::new();
         let handle = StorageDatabase::create_with_fault_plan_for_test(path, plan.clone()).unwrap();
@@ -138,6 +138,8 @@ fn a_close_that_unwinds_releases_the_path_the_reservations_and_the_claim() {
         let said = payload.downcast_ref::<&str>().copied().unwrap_or_default();
         assert!(said.contains("log sync"), "{said}");
         assert_eq!(governor.in_use(), 0);
+        // The path claim is gone with the unwound handle. The guard is a serving claim on that
+        // database and is still held: the reopened one has a serving claim of its own.
         let reopened = Database::open(path).unwrap();
         assert_eq!(node_rows(&reopened), 1);
         drop(reopened.try_claim_service(2).unwrap());

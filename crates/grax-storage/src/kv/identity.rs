@@ -808,13 +808,13 @@ mod tests {
                     expected,
                     compatibility,
                 } => {
-                    assert_eq!((reported, expected), (0, 3));
+                    assert_eq!((reported, expected), (0, 4));
                     assert_eq!(
                         *compatibility,
                         CompatibilityMismatch {
                             intended: IntendedIdentity {
                                 engine: intended,
-                                schema: 3,
+                                schema: 4,
                             },
                             detected: DetectedIdentity {
                                 target_kind: Some(kind),
@@ -872,7 +872,7 @@ mod tests {
         CompatibilityMismatch {
             intended: IntendedIdentity {
                 engine: intended,
-                schema: 3,
+                schema: 4,
             },
             detected: DetectedIdentity {
                 target_kind: Some(kind),
@@ -1026,7 +1026,7 @@ mod tests {
                     found: reported,
                     expected,
                     ..
-                } => assert_eq!((*reported, *expected), (0, 3)),
+                } => assert_eq!((*reported, *expected), (0, 4)),
                 other => panic!("unexpected error {other:?}"),
             }
             let value = compatibility_of(error);

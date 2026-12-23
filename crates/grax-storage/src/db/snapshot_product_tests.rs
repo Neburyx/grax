@@ -1028,7 +1028,7 @@ fn pins(f: &Fixture) -> Vec<(&'static str, String, String)> {
         ("likes id", "None", "Some(RelTypeId(1))"),
         ("definition", "[Some((IndexId(0), Generation(0))), Some((IndexId(1), Generation(0)))]", "[Some((IndexId(0), Generation(0))), Some((IndexId(1), Generation(0)))]"),
         ("index_next_generation", "[Some([0, 0, 0, 1]), Some([0, 0, 0, 1])]", "[Some([0, 0, 0, 1]), Some([0, 0, 0, 1])]"),
-        ("space", "SpaceReport { node_records: 51, edge_records: 36, b_adjacency: 168, e_pair_index: 84, degree_counters: 125, label_index: 36, stats_meta: 339, prop_index: 84 }", "SpaceReport { node_records: 85, edge_records: 48, b_adjacency: 224, e_pair_index: 112, degree_counters: 168, label_index: 60, stats_meta: 351, prop_index: 280 }"),
+        ("space", "SpaceReport { node_records: 51, edge_records: 36, b_adjacency: 168, e_pair_index: 84, degree_counters: 125, label_index: 36, stats_meta: 330, prop_index: 84 }", "SpaceReport { node_records: 85, edge_records: 48, b_adjacency: 224, e_pair_index: 112, degree_counters: 168, label_index: 60, stats_meta: 342, prop_index: 280 }"),
         ("avg_degree", "1.0", "0.8"),
         ("max_degree", "6", "10"),
         ("admin", "None", "Some(1)"),

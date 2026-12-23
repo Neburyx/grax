@@ -1185,7 +1185,7 @@ mod tests {
                         expected,
                         compatibility,
                     } => {
-                        assert_eq!((*found, *expected), (3, SCHEMA_VERSION as u64));
+                        assert_eq!((*found, *expected), (4, SCHEMA_VERSION as u64));
                         assert_eq!(
                             **compatibility,
                             CompatibilityMismatch {
@@ -1531,13 +1531,13 @@ mod tests {
             tables::M_NEXT_INDEX_JOB,
             tables::M_NODE_COUNT,
             tables::M_EDGE_COUNT,
-            tables::M_MAX_DEGREE_UPPER_BOUND,
+            tables::M_EDGES_CREATED,
         ];
         expected.sort_unstable();
         assert_eq!(meta.keys().collect::<Vec<_>>(), expected);
 
         assert_eq!(tables::M_STORAGE_ENGINE, "storage_engine");
-        assert_eq!(meta[tables::M_SCHEMA_VERSION], 3u64.to_be_bytes());
+        assert_eq!(meta[tables::M_SCHEMA_VERSION], 4u64.to_be_bytes());
         assert_eq!(meta[tables::M_STORAGE_ENGINE], b"rocksdb");
         assert_eq!(meta[tables::M_COMMIT_SEQ], 0u64.to_be_bytes());
         let uuid = &meta[tables::M_UUID];
@@ -1562,10 +1562,47 @@ mod tests {
         set_meta(&path, tables::M_STORAGE_ENGINE, Some(b"redb"));
         assert_identity_rejection(
             &expect_err(Database::open(&path).map(drop)),
-            3,
+            4,
             RecordedEngine::Recorded(EngineIdentity::Redb),
-            Some(3),
+            Some(4),
         );
+    }
+
+    #[test]
+    fn a_schema_three_store_is_rejected_inert_and_opens_once_restored() {
+        let dir = ScratchDir::new();
+        let path = dir.store();
+        let id = Database::create(&path).unwrap().database_id();
+        // The `meta` rows as version 3 laid them out.
+        set_meta(&path, tables::M_SCHEMA_VERSION, Some(&3u64.to_be_bytes()));
+        set_meta(&path, "stat_edges_created", None);
+        set_meta(
+            &path,
+            "stat_max_degree_upper_bound",
+            Some(&0u64.to_be_bytes()),
+        );
+
+        assert_rejected_open_is_inert(&path, rocks_fingerprint, |error| {
+            assert_identity_rejection(
+                error,
+                3,
+                RecordedEngine::Recorded(EngineIdentity::RocksDb),
+                Some(3),
+            );
+            assert_eq!(
+                error.to_string(),
+                "migration required: on-disk schema 3, expected 4"
+            );
+        });
+
+        set_meta(
+            &path,
+            tables::M_SCHEMA_VERSION,
+            Some(&(SCHEMA_VERSION as u64).to_be_bytes()),
+        );
+        set_meta(&path, tables::M_EDGES_CREATED, Some(&0u64.to_be_bytes()));
+        set_meta(&path, "stat_max_degree_upper_bound", None);
+        assert_reopens_with_id(&path, id);
     }
 
     #[test]

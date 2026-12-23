@@ -7,7 +7,7 @@ use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryD
 
 #[test]
 fn composite_key_consumers_preserve_prefix_order_and_counts() {
-    assert_eq!(tables::SCHEMA_VERSION, 3);
+    assert_eq!(tables::SCHEMA_VERSION, 4);
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("fixed-consumers").unwrap(),
     );

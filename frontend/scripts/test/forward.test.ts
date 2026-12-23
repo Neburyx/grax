@@ -20,10 +20,11 @@ afterEach(async () => {
   }
 });
 
-async function listen(listener: RequestListener): Promise<number> {
+async function listen(listener: RequestListener, idle = 200): Promise<number> {
   const server = createServer(listener);
-  // The idle limit, short so that the cases that wait for it are quick.
-  server.keepAliveTimeout = 1_000;
+  // Many cases end when the server closes an idle connection, so its limit is set short.
+  server.keepAliveTimeout = idle;
+  server.keepAliveTimeoutBuffer = 0;
   servers.push(server);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -31,7 +32,10 @@ async function listen(listener: RequestListener): Promise<number> {
 }
 
 /** A guarded server before an upstream that records what reaches it. */
-async function guarded(answer: (request: IncomingMessage, response: ServerResponse) => void) {
+async function guarded(
+  answer: (request: IncomingMessage, response: ServerResponse) => void,
+  idle?: number,
+) {
   const seen: IncomingMessage[] = [];
   const upstream = await listen((incoming, response) => {
     seen.push(incoming);
@@ -40,7 +44,7 @@ async function guarded(answer: (request: IncomingMessage, response: ServerRespon
   const judged = guard(new URL(`http://127.0.0.1:${upstream}`));
   const port = await listen((incoming, response) => {
     judged(incoming, response, () => response.end('local'));
-  });
+  }, idle);
   return { port, seen, upstream };
 }
 
@@ -282,6 +286,8 @@ describe('forwarder', { timeout: 30_000 }, () => {
     outgoing.destroy();
   });
 
+  const SENDING = 1_000;
+
   // The answer comes on the first piece; the sender goes on to the end of what it announced.
   const sending = (port: number, ...more: string[]) => {
     const size = 16 * 1024 * 1024;
@@ -294,7 +300,7 @@ describe('forwarder', { timeout: 30_000 }, () => {
     const { port } = await guarded((incoming, response) => {
       upstreamEnded = new Promise((done) => incoming.socket.once('close', done));
       incoming.once('data', () => response.writeHead(413).end('full'));
-    });
+    }, SENDING);
     expect(await sending(port)).toMatch(/^HTTP\/1\.1 413 [\s\S]*full/);
     await upstreamEnded;
   });
@@ -302,12 +308,12 @@ describe('forwarder', { timeout: 30_000 }, () => {
   it('gets a 502 to a sender still sending, when the upstream resets', async () => {
     const { port } = await guarded((incoming) => {
       incoming.once('data', () => incoming.socket.resetAndDestroy());
-    });
+    }, SENDING);
     expect(await sending(port)).toMatch(/^HTTP\/1\.1 502 /);
   });
 
   it('gets a refusal to a sender still sending', async () => {
-    const { port, seen } = await guarded(ok);
+    const { port, seen } = await guarded(ok, SENDING);
     expect(await sending(port, `Origin: http://127.0.0.1:${port}`)).toMatch(/^HTTP\/1\.1 403 /);
     expect(seen).toHaveLength(0);
   });

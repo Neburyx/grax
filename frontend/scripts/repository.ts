@@ -7,12 +7,12 @@ export const WORKSPACE = resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const REPOSITORY = resolve(WORKSPACE, '..');
 
 /** Runs a command in the workspace and returns everything it printed; a failure throws it. */
-export function run(command: string, args: string[]): string {
+export function run(command: string, args: string[], timeout = 600_000): string {
   const done = spawnSync(command, args, {
     cwd: WORKSPACE,
     encoding: 'utf8',
     maxBuffer: 1 << 27,
-    timeout: 600_000,
+    timeout,
   });
   const output = `${done.stdout ?? ''}${done.stderr ?? ''}`;
   if (done.status !== 0) {
@@ -38,6 +38,21 @@ export function workspaceFiles(): string[] {
   return gitPaths(['ls-files', '-z', '-co', '--exclude-standard', '--', 'frontend'])
     .map((path) => path.slice('frontend/'.length))
     .filter((path) => existsSync(join(WORKSPACE, path)));
+}
+
+/** The commit that is checked out. */
+export function head(): string {
+  return gitPaths(['rev-parse', 'HEAD'])[0]?.trim() ?? '';
+}
+
+/** Changed, staged and untracked files that the server is built from. */
+export function uncommittedServerFiles(): string[] {
+  const of = ['crates', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo'];
+  return gitPaths(['status', '--porcelain', '-z', '-uall', '--', ...of]);
+}
+
+export function changesOutsideWorkspace(): string[] {
+  return gitPaths(['status', '--porcelain', '-z', '-uall', '--', '.', ':!frontend']);
 }
 
 export function trackedFiles(): string[] {

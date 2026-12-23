@@ -4,10 +4,14 @@ import { staticServer } from '../e2e/static-server.ts';
 import { boundaryBreaches } from './boundaries.ts';
 import { pageLoad } from './browser.ts';
 import {
+  type BrowserSuite,
+  browserResults,
   entryScript,
+  specProblems,
   type TestResult,
   testDisablers,
   testReportProblems,
+  uncommittedServer,
   unsupportedSources,
 } from './checks.ts';
 import { contentProblems } from './content.ts';
@@ -28,7 +32,15 @@ import {
   recordProblems,
   shippedPackages,
 } from './provenance.ts';
-import { REPOSITORY, run, tool, trackedFiles, WORKSPACE, workspaceFiles } from './repository.ts';
+import {
+  REPOSITORY,
+  run,
+  tool,
+  trackedFiles,
+  uncommittedServerFiles,
+  WORKSPACE,
+  workspaceFiles,
+} from './repository.ts';
 
 const read = (path: string) => readFileSync(join(WORKSPACE, path), 'utf8');
 
@@ -234,6 +246,37 @@ async function size(): Promise<number> {
   }
 }
 
+/** The browser tests, on the built page and a server built from this checkout. */
+async function browser(): Promise<number> {
+  refuse(uncommittedServer(uncommittedServerFiles()));
+  const specs = workspaceFiles().filter((path) => path.startsWith('e2e/'));
+  refuse((await Promise.all(specs.map((path) => testDisablers(path, read(path))))).flat());
+  const built = existsSync(join(OUTPUT, 'dist/index.html'));
+  refuse(built ? [] : ['there is no build to test: run `pnpm gate --only build` first']);
+
+  const report = join(OUTPUT, 'test-results/browser.json');
+  const playwright = (args: string[]) => {
+    rmSync(report, { force: true });
+    process.env.PLAYWRIGHT_JSON_OUTPUT_NAME = report;
+    // The first build of the server takes minutes.
+    run(join(WORKSPACE, 'node_modules/.bin/playwright'), args, 1_800_000);
+    return JSON.parse(readFileSync(report, 'utf8')) as { suites: BrowserSuite[] };
+  };
+  const files = playwright(['test', '--list', '--reporter=list,json']).suites;
+  const listed = browserResults(files);
+  const results = browserResults(playwright(['test', '--reporter=list,json']).suites);
+  const present = specs.filter((path) => path.endsWith('.spec.ts')).map((path) => path.slice(4));
+  const titles = files.map(({ title }) => title);
+  refuse(specProblems(present, titles));
+  refuse(
+    testReportProblems(
+      listed.map(({ name }) => name),
+      results,
+    ),
+  );
+  return results.length;
+}
+
 /** In gate order. Each returns how much it checked. */
 export const STAGES: [string, () => number | Promise<number>][] = [
   ['install', install],
@@ -245,4 +288,5 @@ export const STAGES: [string, () => number | Promise<number>][] = [
   ['build', build],
   ['size', size],
   ['licences', licences],
+  ['browser', browser],
 ];

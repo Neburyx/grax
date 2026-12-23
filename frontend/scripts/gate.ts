@@ -1,8 +1,18 @@
-import { inventoryDifference, trackedBuildOutput } from './checks.ts';
-import { inventory, strayIgnoredFiles, trackedFiles } from './repository.ts';
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { GATE, inventoryDifference, type StageResult, trackedBuildOutput } from './checks.ts';
+import {
+  changesOutsideWorkspace,
+  head,
+  inventory,
+  REPOSITORY,
+  strayIgnoredFiles,
+  trackedFiles,
+} from './repository.ts';
 import { STAGES } from './stages.ts';
+import { wholeRun } from './summary.ts';
 
-const TOTAL_STAGES = 10;
+const SUMMARY = join(REPOSITORY, 'target/frontend/gate-summary.json');
 
 function checkOutputs(before: Map<string, string>): void {
   const problems = [
@@ -19,15 +29,22 @@ async function gate(args: string[]): Promise<void> {
   if ((args.length > 0 && (args.length !== 2 || only === undefined)) || selected.length === 0) {
     throw new Error(`usage: pnpm gate [--only ${STAGES.map(([name]) => name).join('|')}]`);
   }
+  const checkout = { head, outside: changesOutsideWorkspace };
+  const record = only === undefined ? wholeRun(SUMMARY, checkout) : undefined;
   const before = inventory();
   // Against itself: only the tracked and ignored files can be wrong before anything has run.
   checkOutputs(before);
+  // A part of a run leaves no earlier summary standing either.
+  rmSync(SUMMARY, { force: true });
+  const results: StageResult[] = [];
   for (const [name, stage] of selected) {
     const started = Date.now();
     try {
       const count = await stage();
       if (!(count > 0)) throw new Error('nothing to check');
-      console.log(`ok ${name}: ${count} in ${((Date.now() - started) / 1000).toFixed(1)} s`);
+      const seconds = Number(((Date.now() - started) / 1000).toFixed(1));
+      results.push({ stage: name, count, seconds });
+      console.log(`ok ${name}: ${count} in ${seconds} s`);
     } catch (error) {
       console.error(`FAILED ${name}`);
       throw error;
@@ -35,11 +52,12 @@ async function gate(args: string[]): Promise<void> {
     if (name === 'build') checkOutputs(before);
   }
   checkOutputs(before);
-  console.log(
-    only === undefined
-      ? `${selected.length} of ${TOTAL_STAGES} stages passed (incomplete)`
-      : 'partial run passed',
-  );
+  if (!record) {
+    console.log('partial run passed');
+    return;
+  }
+  record(results);
+  console.log(`${results.length} of ${GATE.length} stages passed`);
 }
 
 try {

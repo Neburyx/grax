@@ -37,13 +37,23 @@ pnpm gate                  # every stage, in order
 pnpm gate --only lint      # one stage; not a gate result
 ```
 
-The size stage needs the headless browser, installed once with
+A whole run that passes writes `target/frontend/gate-summary.json`: the commit and each stage's
+count and time. It starts and ends only with every change outside `frontend/` committed or set
+aside.
+
+`browser` builds the database server from this checkout (minutes and gigabytes the first time, in
+`target/frontend/cargo/`), starts it on a database made for the run and deletes that afterwards (a run that is killed or ends abruptly can leave the
+folder in `target/frontend/test-db/`). It
+needs `cargo` and `lsof`, and refuses uncommitted changes to the Rust files: if you change those and
+`frontend/` together, commit the Rust part before running it.
+
+The `size` and `browser` stages need the headless browser, installed once with
 `pnpm exec playwright install --only-shell chromium` (a download).
 
 `fixtures` decodes the server's wire fixtures in `crates/grax-wire/fixtures/v2/`; every case
 must be handled or listed as pending.
 
-Stages so far: install, format, lint, types, unit, fixtures, build, size, licences. Install and licences ask the
+Stages so far: install, format, lint, types, unit, fixtures, build, size, licences, browser. Install and licences ask the
 public npm registry about every locked package, so they need the network. The build holds the
 notices of what it ships in `THIRD-PARTY-NOTICES.txt`; `size` and `licences` read the last build. `build`
 also refuses inline code, `eval`, telemetry calls and external references in what it emits. `size`

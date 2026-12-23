@@ -1,13 +1,22 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  browserResults,
   entryScript,
+  GATE,
+  gateSummary,
   inventoryDifference,
+  specProblems,
   testDisablers,
   testReportProblems,
   trackedBuildOutput,
+  uncommittedServer,
   unsupportedSources,
 } from '../checks.ts';
+import { REPOSITORY } from '../repository.ts';
 import { STAGES } from '../stages.ts';
+import { wholeRun } from '../summary.ts';
 
 it('has these stages, in this order', () => {
   expect(STAGES.map(([name]) => name)).toEqual([
@@ -20,7 +29,108 @@ it('has these stages, in this order', () => {
     'build',
     'size',
     'licences',
+    'browser',
   ]);
+  expect(GATE).toEqual(STAGES.map(([name]) => name));
+});
+
+describe('the summary of a run', () => {
+  const all = GATE.map((stage) => ({ stage, count: 1, seconds: 0 }));
+
+  it.each([
+    ['a stage short', all.slice(0, -1)],
+    ['another order', [...all].reverse()],
+    ['a stage twice', [...all, all[0] as (typeof all)[number]]],
+    ['a stage that checked nothing', all.map((each, at) => ({ ...each, count: at ? 1 : 0 }))],
+  ])('is not written for %s', (_, stages) => {
+    expect(() => gateSummary('c', stages)).toThrow();
+  });
+});
+
+describe('browser report', () => {
+  const report = (expectedStatus: string, ...statuses: string[]) => [
+    {
+      title: 'a.spec.ts',
+      suites: [
+        {
+          title: 'group',
+          specs: [
+            {
+              title: 'x',
+              tests: [{ expectedStatus, results: statuses.map((status) => ({ status })) }],
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  const problems = (suites: ReturnType<typeof report>) =>
+    testReportProblems(['a.spec.ts > group > x'], browserResults(suites));
+
+  it('accepts a test that was meant to pass and did, once', () => {
+    expect(problems(report('passed', 'passed'))).toEqual([]);
+  });
+
+  it.each<[string, string, string[]]>([
+    ['an expected failure', 'failed', ['failed']],
+    ['a skip', 'skipped', ['skipped']],
+    ['a failure', 'passed', ['failed']],
+    ['a retry', 'passed', ['failed', 'passed']],
+    ['a test not run', 'passed', []],
+  ])('refuses %s', (_, expected, statuses) => {
+    expect(problems(report(expected, ...statuses))).not.toEqual([]);
+  });
+});
+
+it('asks for every spec file to be listed, and for the two that must be there', () => {
+  const both = ['health.spec.ts', 'load.spec.ts'];
+  expect(specProblems(both, both)).toEqual([]);
+  expect(specProblems(['load.spec.ts'], ['load.spec.ts'])).toHaveLength(1);
+  expect(specProblems([...both, 'x.spec.ts'], both)).toEqual(['spec not run: x.spec.ts']);
+  expect(specProblems(both, [...both, 'y.spec.ts'])).toEqual(['unknown spec: y.spec.ts']);
+});
+
+describe('the record of a whole run', () => {
+  const stages = GATE.map((stage) => ({ stage, count: 1, seconds: 0 }));
+  type Now = { head: string; outside: string[] };
+  /** A run over an old summary, with the checkout changed before it and during it. */
+  const run = (before: Partial<Now>, during: Partial<Now> = {}) => {
+    const results = join(REPOSITORY, 'target/frontend/test-results');
+    mkdirSync(results, { recursive: true });
+    const summary = join(mkdtempSync(join(results, 'summary-')), 'summary.json');
+    writeFileSync(summary, 'old');
+    const now: Now = { head: 'c', outside: [], ...before };
+    const read = () => (existsSync(summary) ? readFileSync(summary, 'utf8') : 'none');
+    try {
+      const record = wholeRun(summary, { head: () => now.head, outside: () => now.outside });
+      Object.assign(now, during);
+      record(stages);
+      return read();
+    } catch (error) {
+      return `${read()}: ${(error as Error).message}`;
+    } finally {
+      rmSync(join(summary, '..'), { recursive: true });
+    }
+  };
+
+  it('replaces the old one', () => {
+    expect(JSON.parse(run({}))).toEqual({ commit: 'c', stages });
+  });
+
+  it.each<[string, Partial<Now>, Partial<Now>, RegExp]>([
+    ['a change outside before it, gone later', { outside: ['?? a.md'] }, { outside: [] }, /a\.md/],
+    ['a change outside during it', {}, { outside: [' M b.md'] }, /b\.md/],
+    ['another commit', {}, { head: 'd' }, /another commit/],
+  ])('leaves none after %s', (_, before, during, said) => {
+    const left = run(before, during);
+    expect(left).toMatch(/^none: /);
+    expect(left).toMatch(said);
+  });
+});
+
+it('asks for the server files to be committed, naming them', () => {
+  expect(uncommittedServer([])).toEqual([]);
+  expect(uncommittedServer([' M crates/a.rs'])).toHaveLength(2);
 });
 
 describe('tracked build output', () => {
@@ -67,7 +177,7 @@ describe('unsupported sources', () => {
 });
 
 describe('test disablers', () => {
-  it.each(['skip', 'skipIf', 'runIf', 'todo', 'only', 'fails', 'fixme'])(
+  it.each(['skip', 'skipIf', 'runIf', 'todo', 'only', 'fail', 'fails', 'fixme'])(
     'finds .%s',
     async (name) => {
       expect(await testDisablers('a.ts', `it.${name}('x', () => {});`)).toEqual([`a.ts: .${name}`]);

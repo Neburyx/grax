@@ -12,6 +12,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
     "@grax/client": "workspace:*",
+    "@grax/wire": "workspace:*",
     "@playwright/test": "1.66.1",
     "@types/node": "24.19.5",
     "typescript": "7.1.2",

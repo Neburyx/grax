@@ -172,6 +172,9 @@ importers:
       '@grax/client':
         specifier: workspace:*
         version: link:packages/client
+      '@grax/wire':
+        specifier: workspace:*
+        version: link:packages/wire
       '@playwright/test':
         specifier: 1.66.1
         version: 1.66.1

@@ -2,7 +2,7 @@ import { bare, type Node, propertyName, syntaxNodes } from './source.ts';
 
 const BUILT = /^target\/|(^|\/)node_modules\/|\.tsbuildinfo$/;
 const BUILT_FRONTEND = /^frontend\/(.*\/)?(dist|build|coverage|test-results|playwright-report)\//;
-const DISABLERS = new Set(['skip', 'skipIf', 'runIf', 'todo', 'only', 'fails', 'fixme']);
+const DISABLERS = new Set(['skip', 'skipIf', 'runIf', 'todo', 'only', 'fail', 'fails', 'fixme']);
 const TEST_APIS = ['it', 'test', 'describe', 'suite'];
 const HOOKS = ['beforeEach', 'afterEach'];
 const UNSUPPORTED = /\.([cm]?[jt]sx?|vue|svelte|astro|mdx)$/i;
@@ -112,6 +112,82 @@ export function testReportProblems(listed: string[], results: TestResult[]): str
     }
   }
   return problems;
+}
+
+export interface BrowserSuite {
+  title: string;
+  suites?: BrowserSuite[];
+  specs?: {
+    title: string;
+    tests: { expectedStatus: string; results: { status: string }[] }[];
+  }[];
+}
+
+/** The tests of a Playwright report: passed only if meant to pass, run once, and passed. */
+export function browserResults(suites: BrowserSuite[], path: string[] = []): TestResult[] {
+  return suites.flatMap((suite) => {
+    const here = [...path, suite.title];
+    const own = (suite.specs ?? []).flatMap((spec) =>
+      spec.tests.map(({ expectedStatus, results }) => {
+        const ran = results.map((result) => result.status).join(', ') || 'not run';
+        const passed = expectedStatus === 'passed' && ran === 'passed';
+        const status = passed ? 'passed' : `expected ${expectedStatus}, ${ran}`;
+        return { name: [...here, spec.title].join(' > '), status };
+      }),
+    );
+    return [...own, ...browserResults(suite.suites ?? [], here)];
+  });
+}
+
+/** Spec files that must run whatever else there is. */
+const REQUIRED_SPECS = ['health.spec.ts', 'load.spec.ts'];
+
+/** The spec files of the workspace and those Playwright lists must be the same, by name. */
+export function specProblems(present: string[], listed: string[]): string[] {
+  const wanted = [...new Set([...REQUIRED_SPECS, ...present])];
+  return [
+    ...wanted.filter((file) => !listed.includes(file)).map((file) => `spec not run: ${file}`),
+    ...listed.filter((file) => !present.includes(file)).map((file) => `unknown spec: ${file}`),
+  ];
+}
+
+/** The stages of a whole gate run, in order. */
+export const GATE = [
+  'install',
+  'format',
+  'lint',
+  'types',
+  'unit',
+  'fixtures',
+  'build',
+  'size',
+  'licences',
+  'browser',
+];
+
+export interface StageResult {
+  stage: string;
+  count: number;
+  seconds: number;
+}
+
+/** What a whole run records; anything short of every stage, in order, with work done, throws. */
+export function gateSummary(commit: string, stages: StageResult[]) {
+  const ran = stages.map(({ stage }) => stage).join(' ');
+  if (ran !== GATE.join(' ')) throw new Error(`not every stage ran in order: ${ran}`);
+  const idle = stages.filter(({ count }) => !(count > 0));
+  if (idle.length > 0) throw new Error(`checked nothing: ${idle.map((s) => s.stage).join(' ')}`);
+  return { commit, stages };
+}
+
+/** What has to be committed before the browser stage can name the server it built. */
+export function uncommittedServer(changes: string[]): string[] {
+  if (changes.length === 0) return [];
+  const why =
+    'The browser stage builds the database server from this checkout and records its commit, so ' +
+    'the Rust files may hold no uncommitted change. Commit or set aside these first, or run ' +
+    '`pnpm exec playwright test` for a run that does not count:';
+  return [why, ...changes];
 }
 
 /** The script a built page starts with. */

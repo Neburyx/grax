@@ -192,6 +192,11 @@ describe('static server', () => {
     expect((await get('/a.woff2')).headers['content-type']).toBe('font/woff2');
   });
 
+  it('fails, rather than waiting, on a port it cannot have', async () => {
+    const taken = Number(new URL(server.origin).port);
+    await expect(staticServer(folder, undefined, taken)).rejects.toThrow('EADDRINUSE');
+  });
+
   it('refuses a file it has no type for', async () => {
     writeFileSync(join(folder, 'a.bin'), 'x');
     // Closed again should it open after all.

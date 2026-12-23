@@ -1,8 +1,9 @@
 import { readdirSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, join, relative } from 'node:path';
 import { INERT } from '../scripts/content.ts';
+import { guard } from '../scripts/guard.ts';
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -51,11 +52,15 @@ function builtFiles(folder: string): Map<string, Buffer> {
   return files.set('/', page);
 }
 
-/** Serves the build and nothing else, on a free loopback port. */
-export async function staticServer(folder: string) {
+/**
+ * Serves the build on a free loopback port and, given a database server, forwards to it what the
+ * guard lets through. Every request is logged.
+ */
+export async function staticServer(folder: string, upstream?: string, port = 0) {
   const files = builtFiles(folder);
   const log: Served[] = [];
   const violations: string[] = [];
+  const judged = upstream === undefined ? undefined : guard(new URL(upstream));
   const server = createServer((incoming, answer) => {
     const { method = '', url = '' } = incoming;
     if (method === 'POST' && url === REPORTS) {
@@ -71,9 +76,20 @@ export async function staticServer(folder: string) {
       });
       return;
     }
+    const entry = { method, path: url, status: 0 };
+    log.push(entry);
+    // What the guard answers or forwards gets its status when the answer has gone.
+    answer.on('finish', () => {
+      entry.status = answer.statusCode;
+    });
+    if (judged) judged(incoming, answer, () => file(entry, answer));
+    else file(entry, answer);
+  });
+  const file = (entry: Served, answer: ServerResponse) => {
+    const { method, path: url } = entry;
     const readable = method === 'GET' || method === 'HEAD';
     const body = readable ? files.get(url) : undefined;
-    log.push({ method, path: url, status: body ? 200 : 404 });
+    entry.status = body ? 200 : 404;
     if (!body) {
       answer.writeHead(404, { ...PROTECTED, 'Cache-Control': 'no-store' }).end();
       return;
@@ -87,8 +103,13 @@ export async function staticServer(folder: string) {
         : 'no-cache',
     });
     answer.end(method === 'HEAD' ? undefined : body);
+  };
+  await new Promise<void>((done, failed) => {
+    server.once('error', failed).listen(port, '127.0.0.1', () => {
+      server.off('error', failed);
+      done();
+    });
   });
-  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   return {
     origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     files,

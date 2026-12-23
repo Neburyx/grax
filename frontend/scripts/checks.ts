@@ -241,6 +241,7 @@ const REQUIRED_SPECS = [
   'load.spec.ts',
   'run.spec.ts',
   'shapes.spec.ts',
+  'states.spec.ts',
   'stop.spec.ts',
   'stream.spec.ts',
 ];

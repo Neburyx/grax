@@ -2,7 +2,12 @@
 import { expect, type Page } from '@playwright/test';
 
 /** Puts a statement into the page and runs it; a long one is not typed. */
-export function submit(page: Page, statement: string, mode: 'read' | 'write', params = '') {
+export function submit(
+  page: Page,
+  statement: string,
+  mode: 'read' | 'write' | 'auto',
+  params = '',
+) {
   return page.evaluate(
     ([statement = '', mode = '', params = '']) => {
       (document.getElementById('statement') as HTMLTextAreaElement).value = statement;
@@ -28,16 +33,20 @@ export async function ended(
   status: number | RegExp,
   words: string | RegExp,
   state: string,
+  /** What is left of the caller's own time limit, in place of the usual ones. */
+  left?: () => number,
 ) {
   const outcome = page.locator('#outcome');
-  await expect(outcome).toHaveText(words, { timeout: 30_000 });
-  await expect(outcome).toHaveAttribute('data-state', state);
-  await expect(outcome).toHaveAttribute('data-kind', kind);
+  const within = () => (left ? { timeout: left() } : {});
+  await expect(outcome).toHaveText(words, { timeout: left?.() ?? 30_000 });
+  await expect(outcome).toHaveAttribute('data-state', state, within());
+  await expect(outcome).toHaveAttribute('data-kind', kind, within());
   await expect(outcome).toHaveAttribute(
     'data-status',
     typeof status === 'number' ? `${status}` : status,
+    within(),
   );
-  await expect(page.getByRole('button', { name: 'Run' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Run' })).toBeEnabled(within());
   await expect(page.getByRole('button', { name: 'Stop' })).toBeDisabled();
 }
 

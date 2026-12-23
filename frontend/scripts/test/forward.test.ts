@@ -286,7 +286,8 @@ describe('forwarder', { timeout: 30_000 }, () => {
     outgoing.destroy();
   });
 
-  const SENDING = 1_000;
+  // Idle for this long ends a connection; a loaded machine must not be taken for idle.
+  const SENDING = 5_000;
 
   // The answer comes on the first piece; the sender goes on to the end of what it announced.
   const sending = (port: number, ...more: string[]) => {

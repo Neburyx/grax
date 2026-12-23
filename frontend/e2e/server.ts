@@ -43,7 +43,7 @@ export async function freePort(): Promise<number> {
 }
 
 /** Whether this process, and not some other, is the one listening; nothing if lsof did not say. */
-function listens(port: number, pid: number, limit: number): boolean | undefined {
+export function listens(port: number, pid: number, limit: number): boolean | undefined {
   const done = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], {
     encoding: 'utf8',
     timeout: Math.max(1, limit),
@@ -55,7 +55,7 @@ function listens(port: number, pid: number, limit: number): boolean | undefined 
 }
 
 /** Nothing if the server says it is well, else what came of asking. */
-const health = (origin: string, limit: number): Promise<string> =>
+export const health = (origin: string, limit: number): Promise<string> =>
   fetch(`${origin}/health`, { signal: AbortSignal.timeout(limit) }).then(
     (answer) => (answer.ok ? '' : `/health answered ${answer.status}`),
     (error: Error) =>
@@ -63,12 +63,12 @@ const health = (origin: string, limit: number): Promise<string> =>
   );
 
 /** What the child is doing, by its own account or else by that of `ps`. */
-function childState(child: ChildProcess): string {
+export function childState(child: ChildProcess, limit = 2_000): string {
   const { exitCode, signalCode, pid } = child;
   if (exitCode !== null || signalCode !== null) return `ended with ${signalCode ?? exitCode}`;
   const done = spawnSync('ps', ['-o', 'state=,time=', '-p', String(pid)], {
     encoding: 'utf8',
-    timeout: 2_000,
+    timeout: limit,
     killSignal: 'SIGKILL',
   });
   const [state, time] = done.stdout?.trim().split(/\s+/) ?? [];
@@ -79,7 +79,10 @@ function childState(child: ChildProcess): string {
 const unheld = (held: false | undefined) =>
   held === false ? 'not listening' : 'lsof gave no answer';
 
-const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+const CLOCK = {
+  now: () => Date.now(),
+  pause: (ms: number) => new Promise((done) => setTimeout(done, ms)),
+};
 
 export interface Options {
   /** The server program and any arguments before the database path and the address. */
@@ -90,12 +93,17 @@ export interface Options {
   /** Lets a test put something into the folder made for the database. */
   prepare?: (directory: string) => void;
   remove?: (directory: string) => void;
+  // How the server is looked at, and by what time: a test gives its own, to depend on no speed.
   owns?: typeof listens;
+  ask?: typeof health;
+  state?: typeof childState;
+  clock?: typeof CLOCK;
   limits?: { ready: number; request: number; stop: number };
 }
 
 export async function startServer(options: Options) {
   const { command, parent, port: pick = freePort, owns = listens } = options;
+  const { ask = health, state: seen = childState, clock = CLOCK } = options;
   const { ready, request, stop } = options.limits ?? { ready: 30_000, request: 2_000, stop: 5_000 };
   const remove = options.remove ?? ((path) => rmSync(path, { recursive: true, force: true }));
   mkdirSync(parent, { recursive: true });
@@ -141,20 +149,23 @@ export async function startServer(options: Options) {
           else if (!owns(port, child.pid ?? 0, stop + request))
             lost = 'no longer holds its port, or lsof did not say';
         }
-      } finally {
-        await close();
+      } catch (error) {
+        await close().catch(() => {});
+        throw error;
       }
+      await close();
       if (lost) throw new Error(`the server ${lost}\n${quoted()}`);
     };
 
     const origin = `http://127.0.0.1:${port}`;
-    const began = Date.now();
-    const deadline = began + ready;
-    let probes = 0;
-    let last = 'no look finished';
-    const timeLeft = () => deadline - Date.now() > LEAST;
-    const holds = (pid: number) => owns(port, pid, deadline - Date.now());
+    // Whatever throws from here on, the diagnosis and the clock too, ends in the same cleanup.
     try {
+      const began = clock.now();
+      const deadline = began + ready;
+      let probes = 0;
+      let last = 'no look finished';
+      const timeLeft = () => deadline - clock.now() > LEAST;
+      const holds = (pid: number) => owns(port, pid, deadline - clock.now());
       // The time is looked at before every question; without it, what was last seen stays.
       while (!over() && timeLeft()) {
         probes += 1;
@@ -162,38 +173,39 @@ export async function startServer(options: Options) {
         const held = pid ? holds(pid) : false;
         if (!held) last = unheld(held);
         else if (timeLeft()) {
-          const unwell = await health(origin, Math.min(request, deadline - Date.now()));
+          const unwell = await ask(origin, Math.min(request, deadline - clock.now()));
           if (unwell) last = unwell;
           else if (timeLeft()) {
             // Whoever answered: by the child only if it holds the port still, which also says
             // that it lives. The time is looked at last, after all that can take some.
             const still = holds(pid);
-            if (still && Date.now() < deadline) {
+            if (still && clock.now() < deadline) {
               return { origin, directory, pid, stop: stopServer };
             }
             last = still ? 'confirmed only after the time was up' : unheld(still);
           }
         }
-        await pause(50);
+        await clock.pause(50);
+      }
+      const exited = over();
+      // Seen before it is stopped.
+      const waited = ((clock.now() - began) / 1_000).toFixed(1);
+      const state = seen(child);
+      const stopping = clock.now();
+      await close();
+      const stopped = ((clock.now() - stopping) / 1_000).toFixed(1);
+      // Only a port taken between the probe and the start is worth another try.
+      if (!exited || !output.includes('AddrInUse') || attempt === ATTEMPTS) {
+        const how = exited ? 'ended' : 'was not ready in time';
+        throw new Error(
+          `the server ${how}: waited ${waited} s, ${probes} probes, last: ${last}; ` +
+            `child ${state}, stopped in ${stopped} s\n${quoted()}`,
+        );
       }
     } catch (error) {
-      await close();
+      // The first error is the one reported, also when the cleanup fails after it.
+      await close().catch(() => {});
       throw error;
-    }
-    const exited = over();
-    // Seen before it is stopped.
-    const waited = ((Date.now() - began) / 1_000).toFixed(1);
-    const state = childState(child);
-    const stopping = Date.now();
-    await close();
-    const stopped = ((Date.now() - stopping) / 1_000).toFixed(1);
-    // Only a port taken between the probe and the start is worth another try.
-    if (!exited || !output.includes('AddrInUse') || attempt === ATTEMPTS) {
-      const how = exited ? 'ended' : 'was not ready in time';
-      throw new Error(
-        `the server ${how}: waited ${waited} s, ${probes} probes, last: ${last}; ` +
-          `child ${state}, stopped in ${stopped} s\n${quoted()}`,
-      );
     }
   }
 }

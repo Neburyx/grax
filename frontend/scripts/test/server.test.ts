@@ -1,10 +1,19 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import type { RequestListener } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { freePort, type Options, startServer } from '../../e2e/server.ts';
+import { closing } from '../../e2e/closing.ts';
+import {
+  childState,
+  freePort,
+  health,
+  listens,
+  type Options,
+  startServer,
+} from '../../e2e/server.ts';
 import { REPOSITORY, WORKSPACE } from '../repository.ts';
 
 const spawned = vi.hoisted((): ChildProcess[] => []);
@@ -25,14 +34,7 @@ const [mode, database, address] = process.argv.slice(2);
 const [host, port] = address.split(':');
 mkdirSync(database);
 if (mode === 'fail') { console.error('Error: no good ' + database, require('node:os').homedir()); process.exit(1); }
-const server = require('node:http').createServer((_, answer) => {
-  if (mode === 'slow') return setTimeout(() => answer.end('{}'), 8000);
-  // Gives up its port once it has answered, and stays alive.
-  if (mode === 'leaves') return answer.end('{}', () => server.close(() => setInterval(() => {}, 1000)));
-  if (mode === 'drops') return answer.destroy();
-  answer.statusCode = mode === 'unwell' ? 500 : 200;
-  answer.end('{}');
-});
+const server = require('node:http').createServer((_, answer) => answer.end('{}'));
 server.on('error', (error) => { console.error('Error: AddrInUse ' + error.code); process.exit(1); });
 if (mode !== 'silent') server.listen(Number(port), host);
 else setInterval(() => {}, 1000);
@@ -55,15 +57,27 @@ afterAll(() => {
 
 const alive = (pid: number) => spawnSync('kill', ['-0', String(pid)]).status === 0;
 const databases = () => readdirSync(join(folder, 'db'));
+/** Longer than any tool takes, also on a loaded machine: no test is about how fast one is. */
+const AMPLE = 60_000;
+const LIMITS = { ready: AMPLE, request: AMPLE, stop: 200 };
 const start = (mode: string, more: Partial<Options> = {}) =>
   startServer({
     command: [process.execPath, fake, mode],
     parent: join(folder, 'db'),
-    limits: { ready: 20_000, request: 2_000, stop: 200 },
+    limits: LIMITS,
     ...more,
   });
+/** Time that passes only when a test says so, or all at once when the harness pauses: one look. */
+function clock() {
+  let at = 0;
+  const pass = (ms: number) => {
+    at += ms;
+  };
+  return { now: () => at, pass, pause: async () => pass(AMPLE) };
+}
+const RUNNING = 'running (state S, CPU 0:00.01)';
 
-describe('server harness', { timeout: 60_000 }, () => {
+describe('server harness', { timeout: 3 * AMPLE }, () => {
   it.each(['ok', 'stubborn'])(
     'waits for a server (%s) to end before it deletes its database',
     async (mode) => {
@@ -116,10 +130,8 @@ describe('server harness', { timeout: 60_000 }, () => {
           ),
         )
         .toBe(true);
-      const limits = { ready: 500, request: 200, stop: 200 };
-      await expect(start('silent', { port: async () => port, limits })).rejects.toThrow(
-        'not ready',
-      );
+      const one = { port: async () => port, clock: clock() };
+      await expect(start('silent', one)).rejects.toThrow('last: not listening;');
       expect([alive(other.pid ?? 0), databases()]).toEqual([true, []]);
     } finally {
       other.kill();
@@ -143,75 +155,136 @@ describe('server harness', { timeout: 60_000 }, () => {
     expect([tries, databases()]).toEqual([1, []]);
   });
 
-  const SHORT = { ready: 1_500, request: 5_000, stop: 200 };
   const taken = (directory: string) => writeFileSync(join(directory, 'db'), 'data');
-  it.each<[string, string, Partial<Options>, string]>([
-    ['meets a database it did not make', 'ok', { prepare: taken }, 'there is a database'],
-    ['cannot have a port', 'ok', { port: () => Promise.reject(new Error('no port')) }, 'no port'],
-    ['cannot start the server', 'ok', { command: [''] }, 'file'],
-    ['loses its port by the time of the answer', 'leaves', { limits: SHORT }, 'not ready'],
-  ])('leaves no folder when it %s', async (_, mode, options, said) => {
-    await expect(start(mode, options)).rejects.toThrow(said);
+  it.each<[string, Partial<Options>, string]>([
+    ['meets a database it did not make', { prepare: taken }, 'there is a database'],
+    ['cannot have a port', { port: () => Promise.reject(new Error('no port')) }, 'no port'],
+    ['cannot start the server', { command: [''] }, 'file'],
+  ])('leaves no folder when it %s', async (_, options, said) => {
+    await expect(start('ok', options)).rejects.toThrow(said);
     expect(databases()).toEqual([]);
   });
 
-  it.each([
-    ['silent', 'not listening'],
-    ['unwell', '/health answered 500'],
-    ['drops', '/health failed'],
-    ['slow', '/health gave no answer in time'],
-  ])('says of a %s server how long it looked and what it saw last', async (mode, seen) => {
-    const said = new RegExp(
-      `not ready in time: waited \\d+\\.\\d s, [1-9]\\d* probes, last: ${seen}; ` +
-        'child running \\(state \\S+, CPU [\\d:.]+\\), stopped in \\d+\\.\\d s\n',
+  it.each<[boolean | undefined, string, string]>([
+    [false, '', 'not listening'],
+    [undefined, '', 'lsof gave no answer'],
+    [true, '/health answered 500', '/health answered 500'],
+    [true, '/health failed', '/health failed'],
+    [true, '/health gave no answer in time', '/health gave no answer in time'],
+  ])('says how long it looked and what it saw last (%s %s)', async (held, unwell, seen) => {
+    const given = { owns: () => held, ask: async () => unwell, state: () => RUNNING };
+    await expect(start('silent', { ...given, clock: clock() })).rejects.toThrow(
+      `not ready in time: waited 60.0 s, 1 probes, last: ${seen}; child ${RUNNING}, stopped in 0.0 s\n`,
     );
-    await expect(start(mode, { limits: SHORT })).rejects.toThrow(said);
     expect(databases()).toEqual([]);
   });
 
-  it('cuts a question short when the time to be ready is up', async () => {
-    const began = Date.now();
-    await expect(start('slow', { limits: SHORT })).rejects.toThrow('not ready');
-    expect(Date.now() - began).toBeLessThan(4_000);
+  /** A start looked at once, with what the looks say and how much time each of them takes. */
+  async function lookedOnce(
+    looks: [took: number, held: boolean][],
+    asked: [took: number, unwell: string],
+  ) {
+    const time = clock();
+    const limits = { owns: [] as number[], ask: [] as number[] };
+    let looked = 0;
+    const owns = (_: number, __: number, limit: number) => {
+      limits.owns.push(limit);
+      const [took, held] = looks[looked++] ?? [0, false];
+      time.pass(took);
+      return held;
+    };
+    const ask = async (_: string, limit: number) => {
+      limits.ask.push(limit);
+      time.pass(asked[0]);
+      return asked[1];
+    };
+    const { message } = await start('silent', { owns, ask, clock: time }).then(
+      () => new Error('started'),
+      (error: Error) => error,
+    );
+    expect(databases()).toEqual([]);
+    return { said: message.split('last: ')[1]?.split(';')[0], limits };
+  }
+  const LATE = 'confirmed only after the time was up';
+
+  it.each<[string, Parameters<typeof lookedOnce>, object]>([
+    [
+      'does not count a server that lost its port by the time of the answer',
+      [
+        [
+          [1_000, true],
+          [0, false],
+        ],
+        [2_000, ''],
+      ],
+      {
+        said: 'not listening',
+        limits: { owns: [AMPLE, AMPLE - 3_000], ask: [AMPLE - 1_000] },
+      },
+    ],
+    [
+      'gives a question only the time that is left',
+      [[[AMPLE - 500, true]], [500, '/health gave no answer in time']],
+      { said: '/health gave no answer in time', limits: { owns: [AMPLE], ask: [500] } },
+    ],
+    [
+      'does not count a server confirmed only after the time is up',
+      [
+        [
+          [0, true],
+          [AMPLE, true],
+        ],
+        [0, ''],
+      ],
+      { said: LATE, limits: { owns: [AMPLE, AMPLE], ask: [AMPLE] } },
+    ],
+    [
+      'asks no /health with the time all but up',
+      [[[AMPLE - 50, true]], [0, '']],
+      { said: 'no look finished', limits: { owns: [AMPLE], ask: [] } },
+    ],
+    [
+      'asks no second lsof with the time all but up',
+      [[[0, true]], [AMPLE - 50, '']],
+      { said: 'no look finished', limits: { owns: [AMPLE], ask: [AMPLE] } },
+    ],
+  ])('%s', async (_, look, result) => {
+    expect(await lookedOnce(...look)).toEqual(result);
   });
 
-  it('does not count a server confirmed as its own only after the time is up', async () => {
-    vi.stubGlobal('fetch', async () => ({ ok: true }));
-    let asked = 0;
-    const owns = () => {
-      asked += 1;
-      if (asked === 2) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000);
-      return true;
-    };
-    try {
-      await expect(start('ok', { owns, limits: SHORT })).rejects.toThrow('not ready');
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  const wait = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  it.each<[string, 'lsof' | 'health', number[], string]>([
-    ['no /health', 'lsof', [1, 0], 'no look finished'],
-    ['no second lsof', 'health', [1, 1], 'no look finished'],
-  ])('asks %s with the time all but up', async (_, slow, asked, last) => {
-    let looks = 0;
-    const owns = () => {
-      looks += 1;
-      if (slow === 'lsof') wait(SHORT.ready - 50);
-      return true;
-    };
-    const fetched = vi.fn(async () => {
-      if (slow === 'health') wait(SHORT.ready - 50);
-      return { ok: true };
-    });
-    vi.stubGlobal('fetch', fetched);
-    try {
-      await expect(start('ok', { owns, limits: SHORT })).rejects.toThrow(`last: ${last};`);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-    expect([looks, fetched.mock.calls.length]).toEqual(asked);
+  const broken = () => {
+    throw new Error('broken look');
+  };
+  /** The look that is made of a server that was not ready fails: its clock, or its child's state. */
+  it.each<[string, () => Partial<Options>]>([
+    ['the diagnosis', () => ({ clock: clock(), state: broken })],
+    [
+      'the clock after it',
+      () => {
+        const time = clock();
+        let armed = false;
+        const state = () => {
+          armed = true;
+          return RUNNING;
+        };
+        return { clock: { ...time, now: () => (armed ? broken() : time.now()) }, state };
+      },
+    ],
+    [
+      'the diagnosis, and the cleanup after it,',
+      () => ({
+        clock: clock(),
+        state: broken,
+        remove: (directory: string) => {
+          rmSync(directory, { recursive: true });
+          throw new Error('no removal');
+        },
+      }),
+    ],
+  ])('stops and deletes, and says what failed, when %s fails', async (_, options) => {
+    await expect(start('silent', options())).rejects.toThrow('broken look');
+    const child = spawned.at(-1) as ChildProcess;
+    expect([alive(child.pid ?? 0), databases()]).toEqual([false, []]);
   });
 
   it('outlives an error of a pipe to the server', async () => {
@@ -230,9 +303,16 @@ describe('server harness', { timeout: 60_000 }, () => {
     ['no look', noLook],
   ])('stops and deletes, and says %s, when stopping', async (said, atStop) => {
     let stopping = false;
-    const server = await start('ok', { owns: () => !stopping || atStop() });
+    const limits: number[] = [];
+    const owns = (_: number, __: number, limit: number) => {
+      if (!stopping) return true;
+      limits.push(limit);
+      return atStop();
+    };
+    const server = await start('ok', { owns });
     stopping = true;
     await expect(server.stop()).rejects.toThrow(said);
+    expect(limits).toEqual([LIMITS.stop + LIMITS.request]);
     expect([alive(server.pid), databases()]).toEqual([false, []]);
   });
 
@@ -244,19 +324,14 @@ describe('server harness', { timeout: 60_000 }, () => {
     expect(databases()).toEqual([]);
   });
 
-  it.each([
-    ['is not there', () => '', 'lsof is needed'],
-    ['does not answer', () => folder, '1 probes, last: lsof gave no answer'],
-  ])('stops and deletes when lsof %s', async (_, path, said) => {
+  it('stops and deletes when lsof is not there', async () => {
     const { PATH } = process.env;
-    process.env.PATH = path();
-    const began = Date.now();
+    process.env.PATH = '';
     try {
-      await expect(start('ok', { limits: SHORT })).rejects.toThrow(said);
+      await expect(start('ok')).rejects.toThrow('lsof is needed');
     } finally {
       process.env.PATH = PATH;
     }
-    expect(Date.now() - began).toBeLessThan(4_000);
     expect(databases()).toEqual([]);
   });
 
@@ -270,7 +345,7 @@ describe('server harness', { timeout: 60_000 }, () => {
       const server = await startServer(${JSON.stringify({
         command: [process.execPath, fake, 'stubborn'],
         parent: join(folder, 'db'),
-        limits: { ready: 20_000, request: 2_000, stop: 200 },
+        limits: LIMITS,
       })});
       console.log(server.pid);
       setTimeout(() => { ${last} }, 100);
@@ -284,5 +359,51 @@ describe('server harness', { timeout: 60_000 }, () => {
     // An abrupt end cannot wait for the server, so its folder stays.
     expect([signal, databases().length]).toEqual(last ? [null, 1] : [way, 0]);
     for (const left of databases()) rmSync(join(folder, 'db', left), { recursive: true });
+  });
+});
+
+/** The looks themselves, with the real tools and the real clock. */
+describe('looks', { timeout: 3 * AMPLE }, () => {
+  it('finds by lsof who is listening, and who is not', async () => {
+    await closing(async ({ listen }) => {
+      const port = Number(new URL(await listen((_, answer) => answer.end())).port);
+      expect(listens(port, process.pid, AMPLE)).toBe(true);
+      expect(listens(port, process.ppid, AMPLE)).toBe(false);
+    });
+  });
+
+  it('says nothing of an lsof that does not answer in its time', () => {
+    const { PATH } = process.env;
+    // Stands in for lsof with one that sleeps far past the limit.
+    process.env.PATH = folder;
+    try {
+      expect(listens(1, process.pid, 200)).toBeUndefined();
+    } finally {
+      process.env.PATH = PATH;
+    }
+  });
+
+  it('sees by ps a child that runs, and by itself one that has ended', async () => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+    const gone = once(child, 'close');
+    try {
+      expect(childState(child, AMPLE)).toMatch(/^running \(state \S+, CPU [\d:.]+\)$/);
+    } finally {
+      child.kill('SIGKILL');
+      await gone;
+    }
+    expect(childState(child)).toBe('ended with SIGKILL');
+  });
+
+  it.each<[string, RequestListener, number, string]>([
+    ['well', (_, answer) => answer.end('{}'), AMPLE, ''],
+    ['unwell', (_, answer) => answer.writeHead(500).end(), AMPLE, '/health answered 500'],
+    ['dropping', (_, answer) => answer.destroy(), AMPLE, '/health failed'],
+    // Never answered, so that the limit is over however fast the machine is.
+    ['silent', () => {}, 200, '/health gave no answer in time'],
+  ])('asks a %s server for its health', async (_, listener, limit, said) => {
+    await closing(async ({ listen }) => {
+      expect(await health(await listen(listener), limit)).toBe(said);
+    });
   });
 });

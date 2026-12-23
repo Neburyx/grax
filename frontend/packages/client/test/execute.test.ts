@@ -309,7 +309,7 @@ describe('receiving', () => {
     const start = { type: 'start', runId: 1, queryHandle: HANDLE, body: '' } as const;
     const ran = execute(start, new AbortController().signal, (message) => posted.push(message));
     stream?.enqueue(new TextEncoder().encode(header + row));
-    await vi.waitFor(() => expect(batches(posted)).toHaveLength(1));
+    await vi.waitFor(() => expect(batches(posted)).toHaveLength(1), { timeout: 60_000 });
     stream?.enqueue(new TextEncoder().encode(clean(1)));
     stream?.close();
     await ran;

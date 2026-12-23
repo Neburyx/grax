@@ -9,6 +9,10 @@ export default defineConfig({
   test: {
     allowOnly: false,
     retry: 0,
+    // No test is about how fast the machine is, and it may be loaded.
+    testTimeout: 60_000,
+    hookTimeout: 120_000,
+    expect: { poll: { timeout: 60_000 } },
     projects: [
       {
         extends: true,

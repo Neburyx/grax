@@ -1,7 +1,9 @@
 //! The mutation batch: point reads, puts and deletes over the column families one write session
 //! can touch together, and the borrowing traversal of the seven it may scan.
 
-use std::sync::Arc;
+#[cfg(test)]
+use std::cell::RefCell;
+use std::{cell::Cell, sync::Arc};
 
 use rocksdb::BoundColumnFamily;
 
@@ -72,7 +74,52 @@ fn unsupported(family: CfId) -> StorageError {
 
 /// Column-family handles resolved once for one borrow of a write session. A family without a
 /// handle (never supported, or skipped by a core-only batch) fails closed on every operation.
+/// The puts and deletes one write transaction has accepted, through its batches or directly.
+#[derive(Default)]
+pub(crate) struct StagedRows {
+    count: Cell<u64>,
+    #[cfg(test)]
+    fault: RefCell<Option<(u64, Option<StorageError>)>>,
+}
+
+impl StagedRows {
+    pub(crate) fn count(&self) -> u64 {
+        self.count.get()
+    }
+
+    pub(super) fn record(&self) {
+        self.count.set(self.count.get() + 1);
+    }
+
+    /// Arms one fault: the write made once `rows` more are staged returns `error`, or panics
+    /// without one.
+    #[cfg(test)]
+    pub(crate) fn fail_after(&self, rows: u64, error: Option<StorageError>) {
+        *self.fault.borrow_mut() = Some((self.count() + rows, error));
+    }
+
+    /// Whether the armed fault has not happened yet; disarms it.
+    #[cfg(test)]
+    pub(crate) fn disarm(&self) -> bool {
+        self.fault.borrow_mut().take().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_fault(&self) -> Result<(), StorageError> {
+        let mut fault = self.fault.borrow_mut();
+        match fault.take_if(|(at, _)| *at == self.count()) {
+            None => Ok(()),
+            Some((_, Some(error))) => Err(error),
+            Some((_, None)) => {
+                drop(fault);
+                panic!("injected panic at a staged write")
+            }
+        }
+    }
+}
+
 pub(crate) struct RocksMutationBatch<'session> {
+    staged: &'session StagedRows,
     txn: &'session NativeTxn<'session>,
     live: &'session LiveReads,
     handles: [Option<Arc<BoundColumnFamily<'session>>>; 24],
@@ -83,6 +130,7 @@ impl<'session> RocksMutationBatch<'session> {
         owner: &'session RocksDatabaseOwner,
         txn: &'session NativeTxn<'session>,
         live: &'session LiveReads,
+        staged: &'session StagedRows,
         core_only: bool,
     ) -> Result<Self, StorageError> {
         live.refuse_write()?;
@@ -98,7 +146,12 @@ impl<'session> RocksMutationBatch<'session> {
                 handles[family as usize] = Some(owner.family_handle(family)?);
             }
         }
-        Ok(Self { txn, live, handles })
+        Ok(Self {
+            staged,
+            txn,
+            live,
+            handles,
+        })
     }
 
     fn handle(&self, family: CfId) -> Result<&Arc<BoundColumnFamily<'session>>, StorageError> {
@@ -127,9 +180,12 @@ impl<'session> RocksMutationBatch<'session> {
         } else {
             None
         };
+        #[cfg(test)]
+        self.staged.check_fault()?;
         self.txn
             .put_cf(handle, key.as_bytes(), value.as_bytes())
             .map_err(|error| engine_status(&error, Site::Write))?;
+        self.staged.record();
         Ok(prior)
     }
 
@@ -147,9 +203,12 @@ impl<'session> RocksMutationBatch<'session> {
         } else {
             None
         };
+        #[cfg(test)]
+        self.staged.check_fault()?;
         self.txn
             .delete_cf(handle, key.as_bytes())
             .map_err(|error| engine_status(&error, Site::Write))?;
+        self.staged.record();
         Ok(prior)
     }
 }

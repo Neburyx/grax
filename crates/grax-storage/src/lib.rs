@@ -180,7 +180,7 @@ pub enum StorageError {
     /// identifier and index counters, statistics counts, degree and self-loop arithmetic and
     /// aggregate sums; an incomplete deferred-counter flush (an ingest closure that unwound before
     /// its counters were written poisons the transaction with this variant although no arithmetic
-    /// overflowed), and an edge creation that unwound before it completed. Exhaustion of the commit sequence counter is
+    /// overflowed), and a write that unwound after it had staged a row. Exhaustion of the commit sequence counter is
     /// [`StorageError::CommitSequenceExhausted`] instead.
     #[error("checked counter overflow: {0}")]
     CounterOverflow(&'static str),

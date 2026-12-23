@@ -8518,6 +8518,218 @@ async fn write_coalescing_a_half_made_edge_aborts_the_whole_group() {
     }
 }
 
+/// What makes a member's write fail after it has staged a row.
+#[derive(Clone, Copy)]
+enum PartialFailure {
+    /// The relationship is removed, then the node still has a row naming it.
+    DetachDelete,
+    /// The node record is rewritten, then the index definition cannot be read.
+    RemoveProperty,
+}
+
+/// Runs `failure` as the second member of a shared write, first claiming `claim` for it if given,
+/// and returns what that member was told. Nothing of the group may be stored.
+async fn partial_write_in_a_group(
+    failure: PartialFailure,
+    claim: Option<grax_wire::WireTerminalReason>,
+) -> ServerWriteError {
+    let path = tmp_path("coalesce-partial-write");
+    let _g = TempPath(path.clone());
+    let (a_label, prop, ty, a, edge) = {
+        let db = TemporaryDatabase::create(&path, |path| Database::create(path))
+            .expect("create database");
+        let w = db.storage().begin_write().expect("seed");
+        let a_label = w.intern_label("A").expect("intern A");
+        let other = w.intern_label("B").expect("intern B");
+        let prop = w.intern_propkey("p").expect("intern p");
+        let ty = w.intern_reltype("R").expect("intern R");
+        let a = w
+            .create_node(vec![a_label], [(prop, Value::Int(1))].into_iter().collect())
+            .expect("node A");
+        let b = w
+            .create_node(vec![other], Default::default())
+            .expect("node B");
+        let edge = w
+            .create_edge(b, b, ty, Default::default())
+            .expect("edge of B");
+        w.commit().expect("seed commit");
+        (a_label, prop, ty, a, edge)
+    };
+    let statement = match failure {
+        PartialFailure::DetachDelete => "MATCH (a:A) DETACH DELETE a",
+        PartialFailure::RemoveProperty => {
+            grax_storage::Database::plant_malformed_index_definition_for_test(&path, a_label, prop)
+                .expect("plant a malformed index definition");
+            "MATCH (a:A) REMOVE a.p"
+        }
+    };
+    let db =
+        TemporaryDatabase::create(&path, |path| Database::open(path)).expect("open the database");
+    if matches!(failure, PartialFailure::DetachDelete) {
+        db.storage()
+            .plant_stray_adjacency_for_test(a, ty, edge)
+            .expect("plant a stray adjacency row");
+    }
+
+    let (entry_tx, entry_rx) = std::sync::mpsc::channel::<()>();
+    let entry = Arc::new(Latch::new(entry_tx));
+    let (between_tx, between_rx) = std::sync::mpsc::channel::<()>();
+    let between = Arc::new(Latch::new(between_tx));
+    let handles = Arc::new(Mutex::new(Vec::<Option<QueryHandle>>::new()));
+    let writer_hook = WriterHook {
+        entry_latch: Some(Arc::clone(&entry)),
+        between_phase1_members_latch: Some(Arc::clone(&between)),
+        all_member_handles: Some(Arc::clone(&handles)),
+        ..WriterHook::default()
+    };
+    let service = ExecutionService::start_with_test_hooks(
+        db.clone(),
+        ServerConfig::default(),
+        TestHook::default(),
+        writer_hook,
+    )
+    .expect("start hooked service");
+    // Declared after the service, so a failing assertion opens both before the writer is joined.
+    let _open_entry = OpenLatchOnDrop(Arc::clone(&entry));
+    let _open_between = OpenLatchOnDrop(Arc::clone(&between));
+    let submit =
+        |statement: &str| Box::pin(service.execute_write(statement.to_owned(), no_params()));
+
+    let mut sentinel = submit("CREATE (:Sentinel)");
+    assert!(poll_once(&mut sentinel).is_pending());
+    entry_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("sentinel parked");
+    let mut earlier = submit("CREATE (:Earlier)");
+    assert!(poll_once(&mut earlier).is_pending());
+    let mut partial = submit(statement);
+    assert!(poll_once(&mut partial).is_pending());
+    let mut later = submit("CREATE (:Later)");
+    assert!(poll_once(&mut later).is_pending());
+
+    entry.open();
+    sentinel.await.expect("sentinel terminal");
+    between_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("paused after the first member");
+    let before = db.storage().store_rows_for_test().expect("rows before");
+    if let Some(reason) = claim {
+        // The token stays untouched, so the member passes its admission check and runs.
+        let handle = handles.lock().unwrap()[1]
+            .clone()
+            .expect("a registered member");
+        let won = service.claim_query_cause_for_test(&handle, QueryTerminalOutcome::Reason(reason));
+        assert!(
+            matches!(won, Some(QueryTerminalClaimResult::Won)),
+            "{won:?}"
+        );
+    }
+    between.open();
+
+    let (earlier, partial, later) = (earlier.await, partial.await, later.await);
+    let after = db.storage().store_rows_for_test().expect("rows after");
+    assert_eq!(after, before, "no member of the group left a row");
+    for member in [earlier, later] {
+        assert!(
+            matches!(member, Err(ServerWriteError::BatchAborted)),
+            "{member:?}"
+        );
+    }
+    partial.expect_err("the write cannot complete")
+}
+
+#[tokio::test]
+async fn write_coalescing_a_half_done_detach_delete_aborts_the_whole_group() {
+    let error = partial_write_in_a_group(PartialFailure::DetachDelete, None).await;
+    let error = format!("{error:?}");
+    assert!(error.contains("NodeHasEdges"), "{error}");
+}
+
+#[tokio::test]
+async fn write_coalescing_a_half_done_property_removal_aborts_the_whole_group() {
+    let error = partial_write_in_a_group(PartialFailure::RemoveProperty, None).await;
+    let error = format!("{error:?}");
+    assert!(error.contains("Codec"), "{error}");
+}
+
+/// A cancel or deadline that claims the member's outcome first may be what the caller is told, so
+/// none of the write may be committed then either. The writer's own reply stays the storage error.
+#[tokio::test]
+async fn write_coalescing_a_half_done_write_claimed_by_cancel_or_deadline_aborts_the_group() {
+    use grax_wire::WireTerminalReason::{Cancelled, Deadline};
+    for failure in [PartialFailure::DetachDelete, PartialFailure::RemoveProperty] {
+        for reason in [Cancelled, Deadline] {
+            partial_write_in_a_group(failure, Some(reason)).await;
+        }
+    }
+}
+
+/// A delete refused before it stages anything fails alone.
+#[tokio::test]
+async fn write_coalescing_a_refused_delete_leaves_the_other_members_committed() {
+    let path = tmp_path("coalesce-refused-delete");
+    let _g = TempPath(path.clone());
+    let limits = grax_storage::WriteLimits {
+        max_detach_relationships: 1,
+        ..grax_storage::WriteLimits::default()
+    };
+    let db = TemporaryDatabase::create(&path, |path| Database::create_with_limits(path, limits))
+        .expect("create database");
+    {
+        let w = db.storage().begin_write().expect("seed");
+        let a_label = w.intern_label("A").expect("intern A");
+        let ty = w.intern_reltype("R").expect("intern R");
+        let a = w
+            .create_node(vec![a_label], Default::default())
+            .expect("node A");
+        for _ in 0..2 {
+            w.create_edge(a, a, ty, Default::default()).expect("edge");
+        }
+        w.commit().expect("seed commit");
+    }
+    let (entry_tx, entry_rx) = std::sync::mpsc::channel::<()>();
+    let entry = Arc::new(Latch::new(entry_tx));
+    let hook = WriterHook {
+        entry_latch: Some(Arc::clone(&entry)),
+        ..WriterHook::default()
+    };
+    let lane =
+        WriterLane::new_with_hook(db.clone(), &cfg(64), claim(&db), hook).expect("build lane");
+    let _open_entry = OpenLatchOnDrop(Arc::clone(&entry));
+    let submit = |statement: &str| {
+        Box::pin(lane.execute_write(
+            statement.into(),
+            no_params(),
+            CancellationToken::new(),
+            None,
+        ))
+    };
+
+    let mut sentinel = submit("CREATE (:Sentinel)");
+    assert!(poll_once(&mut sentinel).is_pending());
+    entry_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("sentinel parked");
+    let mut earlier = submit("CREATE (:Earlier)");
+    assert!(poll_once(&mut earlier).is_pending());
+    let mut plain = submit("MATCH (a:A) DELETE a");
+    assert!(poll_once(&mut plain).is_pending());
+    let mut over_cap = submit("MATCH (a:A) DETACH DELETE a");
+    assert!(poll_once(&mut over_cap).is_pending());
+    let mut later = submit("CREATE (:Later)");
+    assert!(poll_once(&mut later).is_pending());
+
+    entry.open();
+    sentinel.await.expect("sentinel terminal");
+    let plain = format!("{:?}", plain.await.expect_err("the node has relationships"));
+    assert!(plain.contains("NodeHasEdges"), "{plain}");
+    let over_cap = format!("{:?}", over_cap.await.expect_err("over the detach cap"));
+    assert!(over_cap.contains("WriteTooLarge"), "{over_cap}");
+    earlier.await.expect("earlier member commits");
+    later.await.expect("later member commits");
+    assert_eq!(node_count(&db), 4, "A, the sentinel and both other members");
+}
+
 /// A panic genuinely AFTER every survivor has already won the arbiter's edge 4 (commit-entry) --
 /// raised from within the commit after the transaction has been taken, not from a synthetic hook
 /// inside the commit-entry callback -- must not strand them in `CommitEntered`. Every one of them

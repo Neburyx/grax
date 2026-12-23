@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    batch::RocksMutationBatch,
+    batch::{RocksMutationBatch, StagedRows},
     codec_error,
     definitions::NativeTxn,
     read::{read_guard, RocksLocalRead, RocksValueGuard},
@@ -29,7 +29,12 @@ impl<'db> RocksWriteSession<'db> {
             owner,
             txn: owner.native_txn(),
             live: owner.live_reads(),
+            staged: StagedRows::default(),
         }
+    }
+
+    pub(crate) fn staged_rows(&self) -> &StagedRows {
+        &self.staged
     }
 }
 
@@ -37,6 +42,7 @@ pub(crate) struct RocksWriteSession<'db> {
     owner: &'db RocksDatabaseOwner,
     txn: NativeTxn<'db>,
     pub(super) live: LiveReads,
+    staged: StagedRows,
 }
 
 fn blind_put_supported(family: CfId) -> bool {
@@ -73,11 +79,11 @@ impl WriteSession for RocksWriteSession<'_> {
         Self: 'session;
 
     fn mutation_batch(&self) -> Result<Self::Batch<'_>, StorageError> {
-        RocksMutationBatch::open(self.owner, &self.txn, &self.live, false)
+        RocksMutationBatch::open(self.owner, &self.txn, &self.live, &self.staged, false)
     }
 
     fn mutation_batch_core_only(&self) -> Result<Self::Batch<'_>, StorageError> {
-        RocksMutationBatch::open(self.owner, &self.txn, &self.live, true)
+        RocksMutationBatch::open(self.owner, &self.txn, &self.live, &self.staged, true)
     }
 
     fn local_read(&self) -> Self::LocalRead<'_> {
@@ -103,9 +109,13 @@ impl WriteSession for RocksWriteSession<'_> {
         }
         let handle = self.owner.family_handle(family)?;
         self.live.refuse_write()?;
+        #[cfg(test)]
+        self.staged.check_fault()?;
         self.txn
             .put_cf(&handle, key.as_bytes(), value.as_bytes())
-            .map_err(|error| engine_status(&error, Site::Write))
+            .map_err(|error| engine_status(&error, Site::Write))?;
+        self.staged.record();
+        Ok(())
     }
 
     fn blind_delete(&self, family: CfId, key: LogicalValue<'_>) -> Result<(), StorageError> {
@@ -117,9 +127,13 @@ impl WriteSession for RocksWriteSession<'_> {
         }
         let handle = self.owner.family_handle(family)?;
         self.live.refuse_write()?;
+        #[cfg(test)]
+        self.staged.check_fault()?;
         self.txn
             .delete_cf(&handle, key.as_bytes())
-            .map_err(|error| engine_status(&error, Site::Write))
+            .map_err(|error| engine_status(&error, Site::Write))?;
+        self.staged.record();
+        Ok(())
     }
 
     /// Reads `commit_seq` through this transaction, writes it back one higher and commits once.

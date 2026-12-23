@@ -8,7 +8,7 @@ use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryD
 use super::*;
 
 const TY: RelTypeId = RelTypeId(0);
-const UNWOUND: &str = "edge creation unwound before it completed";
+const UNWOUND: &str = "a write unwound before it completed";
 
 enum Injection {
     Fail(StorageError),

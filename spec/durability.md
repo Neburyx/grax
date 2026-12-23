@@ -223,8 +223,14 @@ reported open and refuses nothing; only backup's space preflight enforces.
   tick whose reclamation gets as far as it, and that no other failure or shutdown ends, is a refused
   tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added to each
   wait can make it a quarter longer), and neither the idle count nor the completed wake is
-  published. The rest of the tick's work still runs unless another failure or a shutdown stops it,
-  and a new wake cuts the wait short.
+  published. The rest of the tick's work still runs unless a failure that ends the tick or a
+  shutdown stops it, and a new wake cuts the wait short.
+- **One job's own failure.** A segment of an index job that fails on that job's data (a row that
+  cannot be decoded, a missing row, node or job record, a damaged key, an entry count at its
+  maximum) commits nothing, and the scheduler goes on with the other jobs and with history pruning.
+  The tick counts and backs off like a refused one. Any other failure ends the tick, a corruption
+  reported by the engine included. `IndexScheduler::failures` lists at most sixteen failing or
+  refused subjects, with their error codes and counts, and says when the list left one out.
   In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
   an earlier prefix).
 - **User statements stay atomic.** An oversized supernode `DETACH DELETE` is **preflighted** and
@@ -307,7 +313,8 @@ reported open and refuses nothing; only backup's space preflight enforces.
   caller that needs the exact failure or the store's health must look at the typed cause inside
   `PartialCompletion`. The work confirmed is that of earlier commits only: the `Reclaimed` list and
   the `Pruned` count leave out the chunk that failed. On a store that is still usable, calling again
-  is safe whether or not the writes landed; a `Corrupt` cause means it is not usable.
+  is safe whether or not the writes landed. A `Corrupt` cause that the engine reported means the
+  store cannot be relied on; one from a check Grax makes on its own rows may concern one record.
   So that the report itself needs no further allocation or reservation after the commit, a public
   call that has something to do also reserves the size of one `StorageError` before it asks for the
   write lane, beside its lists (for pruning, after the references are freed), and is refused like

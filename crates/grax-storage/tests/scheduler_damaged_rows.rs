@@ -1,0 +1,549 @@
+//! A job that fails on its own rows is skipped: the others and history pruning still run, its rows
+//! stay as they were, and the scheduler reports it.
+#![cfg(unix)]
+
+mod bounded_support;
+#[allow(dead_code)]
+mod segment_support;
+
+use bounded_support::{lane_is_free, run_within, Scheduler};
+use grax_core::{ErrorCode, LabelId, NodeId, Value};
+use grax_storage::{
+    Database, FailureSubject, Generation, IndexId, IndexJobId, IndexReadProduct, IndexState,
+    JobStatus, SchedulerFailure, WriteLimits,
+};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use segment_support::{limits, parked, wait_until_within, StoreRows, PROP};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+const STOP: Duration = Duration::from_secs(30);
+const NODES: i64 = 3;
+
+/// Writes `value` under `key` of `family` straight into the closed store.
+fn plant(path: &Path, family: &str, key: &[u8], value: &[u8]) {
+    let options = rocksdb::Options::default();
+    let families = rocksdb::DB::list_cf(&options, path).unwrap();
+    let db = rocksdb::DB::open_cf(&options, path, &families).unwrap();
+    let handle = db.cf_handle(family).unwrap();
+    db.put_cf(&handle, key, value).unwrap();
+}
+
+/// One index build over `values`, a node each under `label`.
+fn build_over(db: &Database, label: u32, values: Vec<Value>) -> (IndexJobId, Vec<NodeId>) {
+    let nodes = values
+        .into_iter()
+        .map(|value| {
+            let props = BTreeMap::from([(PROP, value)]);
+            let node = db.create_node(vec![LabelId(label)], props).unwrap();
+            lane_is_free(db);
+            node
+        })
+        .collect();
+    (db.create_index(LabelId(label), PROP).unwrap(), nodes)
+}
+
+fn build(db: &Database, label: u32) -> (IndexJobId, Vec<NodeId>) {
+    build_over(db, label, (0..NODES).map(Value::Int).collect())
+}
+
+/// What a damage function is given: the job to damage and where its rows are.
+struct Target {
+    job: IndexJobId,
+    index: IndexId,
+    generation: Generation,
+    nodes: Vec<NodeId>,
+}
+
+impl Target {
+    fn new(db: &Database, label: u32, job: IndexJobId, nodes: Vec<NodeId>) -> Self {
+        let record = db
+            .snapshot_read()
+            .unwrap()
+            .index_job(job.get())
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.label, LabelId(label));
+        Self {
+            job,
+            index: record.index_id,
+            generation: record.generation,
+            nodes,
+        }
+    }
+
+    fn catalog_key(&self) -> Vec<u8> {
+        [
+            self.index.get().to_be_bytes(),
+            self.generation.get().to_be_bytes(),
+        ]
+        .concat()
+    }
+}
+
+/// A build under `label` and where its rows are.
+fn build_target(db: &Database, label: u32) -> Target {
+    let (job, nodes) = build(db, label);
+    Target::new(db, label, job, nodes)
+}
+
+/// A store filled by `seed`, closed, given `damage` and reopened under `limits`, with what `seed`
+/// made.
+fn damaged_store<T>(
+    tag: &str,
+    limits: WriteLimits,
+    seed: impl FnOnce(&Database) -> T,
+    damage: impl FnOnce(&Path, &T),
+) -> (OwnedTemporaryDatabase<Arc<Database>>, T) {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    let mut seeded = None;
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        let db = Database::create(path)?;
+        let made = seed(&db);
+        drop(db);
+        damage(path, &made);
+        seeded = Some(made);
+        Database::open_with_limits(path, limits).map(Arc::new)
+    })
+    .unwrap();
+    (owned, seeded.unwrap())
+}
+
+/// Limits that keep `records` finished job records.
+fn history(records: u32) -> WriteLimits {
+    WriteLimits {
+        max_index_job_history: records,
+        ..Default::default()
+    }
+}
+
+/// The rows of one generation: its entries, counters, catalog row and job record.
+fn generation_rows(rows: &StoreRows, target: &Target) -> StoreRows {
+    let key = target.catalog_key();
+    let job = target.job.get().to_be_bytes();
+    rows.iter()
+        .filter_map(|(family, rows)| {
+            let ours = |row: &[u8]| match *family {
+                "prop_index" => row.starts_with(&key),
+                "index_catalog" | "stat_index_entry_count" | "stat_index_distinct_count" => {
+                    row == key
+                }
+                "index_jobs" => row == job,
+                _ => false,
+            };
+            let rows: Vec<_> = rows.iter().filter(|(k, _)| ours(k)).cloned().collect();
+            (!rows.is_empty()).then_some((*family, rows))
+        })
+        .collect()
+}
+
+fn status(db: &Database, job: IndexJobId) -> Option<JobStatus> {
+    db.snapshot_read()
+        .unwrap()
+        .index_job(job.get())
+        .unwrap()
+        .map(|record| record.status)
+}
+
+fn state(db: &Database, target: &Target) -> IndexState {
+    db.snapshot_read()
+        .unwrap()
+        .index_catalog(target.index.get(), target.generation.get())
+        .unwrap()
+        .unwrap()
+        .state
+}
+
+fn job_failure(job: IndexJobId, code: ErrorCode, consecutive: u32) -> SchedulerFailure {
+    SchedulerFailure {
+        subject: FailureSubject::Job(job),
+        code,
+        consecutive,
+    }
+}
+
+fn job_of(failure: &SchedulerFailure) -> u32 {
+    match failure.subject {
+        FailureSubject::Job(job) => job.get(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Spawns a scheduler that parks after its first tick, and waits for that tick to have failed.
+fn first_tick(db: &Arc<Database>) -> Scheduler {
+    let scheduler = Scheduler::spawn(db, parked());
+    assert!(
+        wait_until_within(STOP, || scheduler.consecutive_failures() == 1),
+        "the first tick was not a failed one: {:?}",
+        scheduler.failures()
+    );
+    scheduler
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Work {
+    Build,
+    /// The damaged job is the cleanup of a finished build.
+    Cleanup,
+}
+
+/// Damage to the closed store, or through the public API of a store opened for it.
+type Damage = fn(&Path, &Target);
+
+fn edit(path: &Path, edit: impl FnOnce(&Database)) {
+    let db = Database::open(path).unwrap();
+    edit(&db);
+}
+
+/// Seeds a damaged job ahead of a healthy build, runs one tick and checks that the healthy build
+/// finished, that the damaged generation's rows did not change and that the report names it.
+fn skipped(tag: &str, work: Work, damage: Damage, code: ErrorCode, reported_job: Option<u32>) {
+    let seed = |db: &Database| {
+        let (mut job, nodes) = build(db, 1);
+        if work == Work::Cleanup {
+            run_within(db, job, 100, 2);
+            job = db.drop_index(LabelId(1), PROP).unwrap();
+        }
+        (Target::new(db, 1, job, nodes), build_target(db, 2))
+    };
+    let (owned, (target, healthy)) = damaged_store(tag, WriteLimits::default(), seed, |path, t| {
+        damage(path, &t.0)
+    });
+    let db = owned.handle();
+    let before = generation_rows(&db.store_rows_for_test().unwrap(), &target);
+    assert!(before.iter().any(|(family, _)| *family == "index_catalog"));
+    if work == Work::Cleanup {
+        assert!(before.iter().any(|(family, _)| *family == "prop_index"));
+    }
+
+    let mut scheduler = first_tick(db);
+    let report = scheduler.failures();
+    scheduler.stop();
+
+    let reported = reported_job.map_or(target.job, IndexJobId);
+    assert_eq!(report.entries, [job_failure(reported, code, 1)], "{tag}");
+    assert!(!report.truncated, "{tag}");
+    assert_eq!(state(db, &healthy), IndexState::Online, "{tag}");
+    let after = generation_rows(&db.store_rows_for_test().unwrap(), &target);
+    assert_eq!(after, before, "{tag}");
+}
+
+/// The record names a generation that has no catalog row.
+fn missing_catalog_row(path: &Path, target: &Target) {
+    edit(path, |db| {
+        let read = db.snapshot_read().unwrap();
+        let mut record = read.index_job(target.job.get()).unwrap().unwrap();
+        record.index_id = IndexId(999);
+        record.generation = Generation(999);
+        drop(read);
+        let w = db.begin_write().unwrap();
+        w.set_index_job(target.job, &record).unwrap();
+        w.commit().unwrap();
+    });
+}
+
+#[test]
+fn a_missing_catalog_row_is_one_jobs_error() {
+    // The rows the record named stay: the report's code is all that changes.
+    skipped(
+        "dr-missing-row",
+        Work::Build,
+        missing_catalog_row,
+        ErrorCode::Corruption,
+        None,
+    );
+}
+
+#[test]
+fn a_label_index_key_of_the_wrong_length_is_one_jobs_error() {
+    let damage: Damage = |path, _| {
+        // Thirteen bytes, sorting after the real nodes.
+        let key = [&1u32.to_be_bytes()[..], &999_999u64.to_be_bytes(), &[0]].concat();
+        plant(path, "label_index", &key, &[]);
+    };
+    skipped(
+        "dr-label-key",
+        Work::Build,
+        damage,
+        ErrorCode::Corruption,
+        None,
+    );
+}
+
+/// An entry key that ends before its node id.
+fn short_property_key(path: &Path, target: &Target) {
+    edit(path, |db| {
+        let w = db.begin_write().unwrap();
+        w.prop_index_insert(target.index, target.generation, &[], target.nodes[0])
+            .unwrap();
+        w.commit().unwrap();
+    });
+}
+
+#[test]
+fn a_short_property_index_key_is_one_jobs_error() {
+    skipped(
+        "dr-prop-key",
+        Work::Cleanup,
+        short_property_key,
+        ErrorCode::Corruption,
+        None,
+    );
+}
+
+#[test]
+fn a_node_the_label_index_names_but_nodes_lacks_is_one_jobs_error() {
+    // Sorts after the real nodes, so their entries are staged by the time it is met.
+    let damage: Damage = |path, _| {
+        let key = [&1u32.to_be_bytes()[..], &999_999u64.to_be_bytes()].concat();
+        plant(path, "label_index", &key, &[]);
+    };
+    skipped(
+        "dr-missing-node",
+        Work::Build,
+        damage,
+        ErrorCode::NodeNotFound,
+        None,
+    );
+}
+
+#[test]
+fn a_catalog_row_naming_an_absent_job_record_is_one_jobs_error() {
+    let damage: Damage = |path, target| {
+        edit(path, |db| {
+            let (index, generation) = (target.index, target.generation);
+            let read = db.snapshot_read().unwrap();
+            let mut row = read
+                .index_catalog(index.get(), generation.get())
+                .unwrap()
+                .unwrap();
+            row.job_id = Some(IndexJobId(999));
+            drop(read);
+            let w = db.begin_write().unwrap();
+            w.set_index_catalog(index, generation, &row).unwrap();
+            w.commit().unwrap();
+        });
+    };
+    skipped(
+        "dr-absent-record",
+        Work::Build,
+        damage,
+        ErrorCode::IndexJobNotFound,
+        Some(999),
+    );
+}
+
+fn maximal_entry_count(path: &Path, target: &Target) {
+    let key = target.catalog_key();
+    plant(
+        path,
+        "stat_index_entry_count",
+        &key,
+        &u64::MAX.to_be_bytes(),
+    );
+}
+
+#[test]
+fn an_entry_count_at_its_maximum_is_one_jobs_error() {
+    skipped(
+        "dr-count-max",
+        Work::Build,
+        maximal_entry_count,
+        ErrorCode::CapacityError,
+        None,
+    );
+}
+
+fn unreadable_node(path: &Path, target: &Target) {
+    // The last node, so the entries of the others are staged by the time it is met.
+    let node = target.nodes[target.nodes.len() - 1];
+    plant(path, "nodes", &node.0.to_be_bytes(), &[0xff]);
+}
+
+#[test]
+fn an_unreadable_node_record_is_one_jobs_error() {
+    skipped(
+        "dr-node",
+        Work::Build,
+        unreadable_node,
+        ErrorCode::CodecError,
+        None,
+    );
+}
+
+fn short_entry_count(path: &Path, target: &Target) {
+    let key = target.catalog_key();
+    plant(path, "stat_index_entry_count", &key, &[1, 2, 3]);
+}
+
+#[test]
+fn an_unreadable_entry_count_is_one_jobs_error_when_entries_are_added() {
+    skipped(
+        "dr-count-insert",
+        Work::Build,
+        short_entry_count,
+        ErrorCode::CodecError,
+        None,
+    );
+}
+
+#[test]
+fn an_unreadable_entry_count_is_one_jobs_error_when_entries_are_removed() {
+    skipped(
+        "dr-count-remove",
+        Work::Cleanup,
+        short_entry_count,
+        ErrorCode::CodecError,
+        None,
+    );
+}
+
+/// History pruning still reads every record strictly, so this tick also ends in that error: the
+/// job behind has had its turn by then.
+#[test]
+fn an_unreadable_job_record_does_not_stop_the_jobs_behind_it() {
+    // No history kept, so that pruning reads the records.
+    let (owned, (job, healthy)) = damaged_store(
+        "dr-record",
+        history(0),
+        |db| (build(db, 1).0, build_target(db, 2)),
+        |path, (job, _)| plant(path, "index_jobs", &job.get().to_be_bytes(), &[0xff; 3]),
+    );
+    let db = owned.handle();
+
+    let mut scheduler = first_tick(db);
+    let report = scheduler.failures();
+    scheduler.stop();
+
+    assert_eq!(report.entries, [job_failure(job, ErrorCode::CodecError, 1)]);
+    assert_eq!(report.ended_by, Some(ErrorCode::CodecError));
+    assert_eq!(state(db, &healthy), IndexState::Online);
+}
+
+#[test]
+fn a_damaged_cleanup_stops_neither_the_other_jobs_nor_history_pruning() {
+    let seed = |db: &Database| {
+        let mut finished = Vec::new();
+        for label in [10, 11, 12] {
+            let (job, _) = build(db, label);
+            run_within(db, job, 100, 2);
+            finished.push(job);
+        }
+        let (built, nodes) = build(db, 1);
+        run_within(db, built, 100, 2);
+        finished.push(built);
+        let cleanup = db.drop_index(LabelId(1), PROP).unwrap();
+        let target = Target::new(db, 1, cleanup, nodes);
+        (finished, target, build_target(db, 2))
+    };
+    let (owned, (finished, target, healthy)) =
+        damaged_store("dr-cleanup", history(1), seed, |path, (_, target, _)| {
+            short_property_key(path, target)
+        });
+    let db = owned.handle();
+    let before = generation_rows(&db.store_rows_for_test().unwrap(), &target);
+    for &job in &finished {
+        assert!(status(db, job).is_some(), "{job:?}");
+    }
+
+    let mut scheduler = first_tick(db);
+    let report = scheduler.failures();
+    scheduler.stop();
+
+    assert_eq!(
+        report.entries,
+        [job_failure(target.job, ErrorCode::Corruption, 1)]
+    );
+    assert_eq!(report.ended_by, None);
+    assert_eq!(state(db, &healthy), IndexState::Online);
+    assert_eq!(status(db, healthy.job), Some(JobStatus::Online));
+    assert_eq!(status(db, target.job), Some(JobStatus::Dropping));
+    for &job in &finished {
+        assert_eq!(status(db, job), None, "{job:?} was not pruned");
+    }
+    let after = generation_rows(&db.store_rows_for_test().unwrap(), &target);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn the_report_holds_sixteen_jobs_counts_each_tick_once_and_says_it_left_some_out() {
+    let (owned, (targets, healthy)) = damaged_store(
+        "dr-bound",
+        WriteLimits::default(),
+        |db| {
+            let targets: Vec<Target> = (1..=20).map(|label| build_target(db, label)).collect();
+            (targets, build_target(db, 21))
+        },
+        |path, (targets, _)| {
+            for target in targets {
+                missing_catalog_row(path, target);
+            }
+        },
+    );
+    let db = owned.handle();
+    let first_sixteen: Vec<u32> = targets[..16].iter().map(|t| t.job.get()).collect();
+
+    let mut scheduler = first_tick(db);
+    for tick in 1..=3u32 {
+        assert!(wait_until_within(STOP, || {
+            scheduler.consecutive_failures() == u64::from(tick)
+        }));
+        let report = scheduler.failures();
+        assert!(report.truncated, "tick {tick}");
+        assert_eq!(report.ended_by, None);
+        let mut jobs: Vec<u32> = report.entries.iter().map(job_of).collect();
+        jobs.sort_unstable();
+        assert_eq!(jobs, first_sixteen, "tick {tick}");
+        for failure in &report.entries {
+            assert_eq!(failure.code, ErrorCode::Corruption);
+            assert_eq!(failure.consecutive, tick, "{failure:?}");
+        }
+        if tick < 3 {
+            scheduler.wake();
+        }
+    }
+    scheduler.stop();
+    assert_eq!(state(db, &healthy), IndexState::Online);
+}
+
+/// A job over the write limit, met after a damaged one in the same batch, makes the sweep retry
+/// with a smaller batch, which meets the damaged job a second time in the tick.
+#[test]
+fn a_skipped_job_met_again_by_a_retried_batch_is_counted_once() {
+    let seed = |db: &Database| {
+        let damaged = build_target(db, 1);
+        let long = |i| Value::Str(format!("{i}{}", "k".repeat(2000)));
+        let (big, _) = build_over(db, 2, (0..NODES).map(long).collect());
+        (damaged, big, build_target(db, 3))
+    };
+    let tight = limits(segment_support::DEFAULT_MUTATIONS, 1500);
+    let (owned, (damaged, big, healthy)) =
+        damaged_store("dr-squeeze", tight, seed, |path, (damaged, _, _)| {
+            missing_catalog_row(path, damaged)
+        });
+    let damaged = damaged.job;
+    let db = owned.handle();
+    let expected = |consecutive| {
+        [
+            job_failure(damaged, ErrorCode::Corruption, consecutive),
+            job_failure(big, ErrorCode::WriteTooLarge, consecutive),
+        ]
+    };
+
+    let mut scheduler = first_tick(db);
+    assert_eq!(scheduler.failures().entries, expected(1));
+    // The damaged and the big job twice each, as the squeeze retries them, then the healthy one.
+    assert_eq!(scheduler.segments_started(), 5);
+    assert_eq!(state(db, &healthy), IndexState::Online);
+    scheduler.deliver_post_commit_wake_for_test(7);
+    assert!(wait_until_within(STOP, || {
+        scheduler.consecutive_failures() == 2
+    }));
+    assert_eq!(scheduler.failures().entries, expected(2));
+    assert_eq!(scheduler.completed_post_commit_wake(), 0);
+    assert_eq!(scheduler.idle_waits(), 0);
+    scheduler.stop();
+    assert_eq!(status(db, big), Some(JobStatus::Building));
+}

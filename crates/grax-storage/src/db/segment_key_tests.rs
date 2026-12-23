@@ -454,6 +454,7 @@ fn the_drop_scan_is_released_before_the_first_mutation_on_a_forced_scan_error() 
         matches!(&result, Err(StorageError::Corrupt(text)) if text == "forced scan error"),
         "{result:?}"
     );
+    assert!(!crate::db::is_job_error(result.as_ref().unwrap_err()));
     assert_eq!(report.opened, 1);
     assert_eq!(report.mutations, 0);
     assert_eq!(report.live_at_return, 0);
@@ -508,6 +509,7 @@ fn the_backfill_scan_is_released_before_the_first_mutation_on_a_forced_scan_erro
         matches!(&result, Err(StorageError::Corrupt(text)) if text == "forced scan error"),
         "{result:?}"
     );
+    assert!(!crate::db::is_job_error(result.as_ref().unwrap_err()));
     assert_eq!(report.opened, 1);
     assert_eq!(report.mutations, 0);
     assert_eq!(report.live_at_return, 0);

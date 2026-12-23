@@ -569,8 +569,10 @@ mod tests {
                 LogicalValue::Bytes(b"row"),
             )
             .unwrap();
+        let error = expect_err(session.commit());
+        assert!(!crate::db::is_job_error(&error));
         assert!(matches!(
-            expect_err(session.commit()),
+            error,
             StorageError::Corrupt(reason) if reason == "meta[commit_seq] not 8 bytes"
         ));
         assert_eq!(

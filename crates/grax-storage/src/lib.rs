@@ -86,7 +86,10 @@ pub use prop_index::{
 pub use read::{LocalRead, SnapshotRead};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
-pub use scheduler::{IndexScheduler, SchedulerConfig, SchedulerJoinError, SchedulerState};
+pub use scheduler::{
+    FailureSubject, IndexScheduler, SchedulerConfig, SchedulerFailure, SchedulerFailures,
+    SchedulerJoinError, SchedulerState,
+};
 pub use shutdown::{Alive, CloseCause, CloseError, CloseLimits, CloseReport, CloseStep};
 pub use stats::StoreGraphStats;
 
@@ -106,8 +109,9 @@ use grax_core::{
 
 /// Storage-layer errors.
 ///
-/// Each variant has a severity class, carried by the variant itself so a consumer needs no
-/// classifier:
+/// Each variant has a severity class. The variant itself carries it, so a consumer needs no
+/// classifier, except for `Corrupt`, whose class depends on where it came from: the variant alone
+/// does not say.
 ///
 /// - **request-scoped**: the failing request fails; the store's ability to serve later requests is
 ///   unchanged.
@@ -119,7 +123,7 @@ use grax_core::{
 /// |---|---|
 /// | request-scoped | `Io`, `Codec`, `UnsupportedFile`, `MigrationRequired`, `TargetExists`, `MissingEndpoint`, `MissingNode`, `MissingEdge`, `NodeHasEdges`, `CounterOverflow`, `DatabaseBusy`, `Busy`, `BulkIngestActive`, `Cancelled`, `DeadlineExceeded`, `SchedulerAlreadyRunning`, `MemoryConfigInvalid`, `WriteTooLarge`, `InvalidArgument`, `IndexEncodingError`, `IndexAlreadyExists`, `IndexNotFound`, `IndexJobNotFound`, `Resource` |
 /// | store-degraded | `NoSpace`, `BackgroundFailure`, `WriteStopped`, `CommitSequenceExhausted` |
-/// | store-unusable | `Corrupt` |
+/// | by origin: store-unusable if the storage engine reported it, possibly one record only if a check Grax makes on its own rows did | `Corrupt` |
 ///
 /// `PartialCompletion` is in the class of its cause.
 ///
@@ -133,8 +137,9 @@ pub enum StorageError {
     /// is the work confirmed durable and nothing else, so a caller may act on all of it; `outcome`
     /// says whether the step that failed may also have landed. [`StorageError::code`] gives the
     /// code of `cause`; several causes share one, so read `cause` itself for the exact failure or
-    /// the store's health. On a store that is still usable, calling again is safe; a `cause` of
-    /// [`StorageError::Corrupt`] means it is not usable.
+    /// the store's health. On a store that is still usable, calling again is safe. A `cause` of
+    /// [`StorageError::Corrupt`] that the engine reported means the store cannot be relied on; one
+    /// from a check Grax makes on its own rows may concern one record.
     #[error("partial completion: {done} confirmed, {outcome}: {cause}")]
     PartialCompletion {
         done: MaintenanceProgress,

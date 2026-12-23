@@ -2826,7 +2826,8 @@ impl Database {
     /// tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added to
     /// each wait can make it a quarter longer), and neither the idle count nor the completed wake
     /// is published. The rest of the tick's work, the cleanup jobs just created included, still
-    /// runs unless another failure or a shutdown stops it, and a new wake cuts the wait short.
+    /// runs unless a failure that ends the tick (one that is not a single job's own) or a shutdown
+    /// stops it, and a new wake cuts the wait short.
     ///
     /// The lists are held under [`MemoryOwner::JobStaging`]: eight bytes for each listed generation
     /// and four for its new job id. If both do not fit, the call is refused whole with
@@ -2858,8 +2859,9 @@ impl Database {
     /// [`StorageError::WriteStopped`] share one, so a caller that needs the exact failure or the
     /// store's health must look at the cause. The `Reclaimed` list holds the jobs of earlier
     /// commits only: those of the failed transaction are left out, even if its writes landed. On a
-    /// store that is still usable, calling again is safe; a cause of [`StorageError::Corrupt`]
-    /// means it is not usable.
+    /// store that is still usable, calling again is safe. A cause of [`StorageError::Corrupt`]
+    /// that the engine reported means the store cannot be relied on; one from a check Grax makes
+    /// on its own rows may concern one record.
     ///
     /// So that the report itself needs no further allocation or reservation, the call also holds
     /// the size of one [`StorageError`] under [`MemoryOwner::JobStaging`] from before the write
@@ -4207,7 +4209,7 @@ fn batch_stat_inc_gen(
     let cur = batch_read_u64(tables, family, LogicalValue::Bytes(&key))?;
     let next = cur
         .checked_add(1)
-        .ok_or(StorageError::CounterOverflow("stat_index_count"))?;
+        .ok_or(StorageError::CounterOverflow(INDEX_COUNT_STAT))?;
     batch_write_u64(tables, family, LogicalValue::Bytes(&key), next)
 }
 
@@ -6432,9 +6434,36 @@ fn batch_apply_set_label(
     Ok(cost)
 }
 
+/// Texts of Grax's own checks on one job's rows, shared with [`is_job_error`].
+const CATALOG_ROW_MISSING: &str = "index_catalog missing a row for ";
+const LABEL_INDEX_KEY_LEN: &str = "label_index key not 12 bytes";
+const PROP_INDEX_KEY_SHORT: &str = "property-index key shorter than its fixed parts";
+/// Names the per-generation entry counter, whose overflow is one job's.
+const INDEX_COUNT_STAT: &str = "stat_index_count";
+
+/// Whether `error`, from a segment of one index job, concerns only that job's data. Such a segment
+/// failed before its commit, and the other jobs can still run. Anything not listed here may say
+/// that the store itself cannot be relied on, the engine's own corruption reports included.
+pub(crate) fn is_job_error(error: &StorageError) -> bool {
+    match error {
+        // Every `Codec` a segment can meet comes from a row's bytes or the adapter's own checks:
+        // the engine's statuses never become one.
+        StorageError::Codec(_)
+        | StorageError::MissingNode(_)
+        | StorageError::IndexJobNotFound { .. } => true,
+        StorageError::Corrupt(text) => {
+            text.starts_with(CATALOG_ROW_MISSING)
+                || text == LABEL_INDEX_KEY_LEN
+                || text == PROP_INDEX_KEY_SHORT
+        }
+        StorageError::CounterOverflow(counter) => *counter == INDEX_COUNT_STAT,
+        _ => false,
+    }
+}
+
 fn corrupt_catalog_missing(index_id: IndexId, generation: Generation) -> StorageError {
     StorageError::Corrupt(format!(
-        "index_catalog missing a row for {index_id:?}/{generation:?} that index_by_definition points at"
+        "{CATALOG_ROW_MISSING}{index_id:?}/{generation:?} that index_by_definition points at"
     ))
 }
 
@@ -7248,7 +7277,7 @@ fn decode_label_frontier_node(entry: TraversalEntry<'_>) -> Result<u64, StorageE
     let key: &[u8; 12] = entry
         .key()
         .try_into()
-        .map_err(|_| StorageError::Corrupt("label_index key not 12 bytes".to_owned()))?;
+        .map_err(|_| StorageError::Corrupt(LABEL_INDEX_KEY_LEN.to_owned()))?;
     Ok(split_label(key))
 }
 
@@ -7745,9 +7774,8 @@ fn run_create_segment(
 /// to hold the generation prefix, an order key and a node. Corrupt, not a codec error: this guards
 /// a maintenance path that must not continue past an entry this code could not have written.
 fn checked_prop_index_parts(key: &[u8]) -> Result<(&[u8], u64), StorageError> {
-    let node = try_split_prop_index_node(key).ok_or_else(|| {
-        StorageError::Corrupt("property-index key shorter than its fixed parts".to_owned())
-    })?;
+    let node = try_split_prop_index_node(key)
+        .ok_or_else(|| StorageError::Corrupt(PROP_INDEX_KEY_SHORT.to_owned()))?;
     Ok((&key[8..key.len() - 8], node))
 }
 
@@ -11482,6 +11510,7 @@ mod identity_validator_tests {
             matches!(&error, StorageError::Corrupt(text) if text == "meta[schema_version] not 8 bytes"),
             "{error:?}"
         );
+        assert!(!is_job_error(&error));
         // The schema read fails first, so the engine value is never read.
         assert_eq!(
             *meta.reads.borrow(),

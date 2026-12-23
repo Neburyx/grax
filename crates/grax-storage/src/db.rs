@@ -52,8 +52,8 @@ use crate::{
     CommitOutcome, LocalRead, MaintenanceProgress, SnapshotRead, StorageError, TopologyReadProduct,
 };
 use grax_core::{
-    CancellationToken, DatabaseId, Deadline, EdgeId, EdgeSnapshot, LabelId, MemoryGovernor,
-    MemoryOwner, NodeId, NodeSnapshot, PropKeyId, RelTypeId, Reservation, Value,
+    ActiveServiceClaim, CancellationToken, DatabaseId, Deadline, EdgeId, EdgeSnapshot, LabelId,
+    MemoryGovernor, MemoryOwner, NodeId, NodeSnapshot, PropKeyId, RelTypeId, Reservation, Value,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -773,6 +773,8 @@ struct DatabaseInner {
     /// (upgraded and notified after a successful `create_index`/`drop_index` commit). It never owns
     /// the scheduler, so the facade→scheduler→`Arc<Database>`→core graph cannot cycle.
     scheduler_hook: Mutex<Option<Weak<SchedulerShared>>>,
+    /// The one-active-service claim of this open database, see [`Database::serving_claim`].
+    serving_claim: ActiveServiceClaim,
     /// Count of post-commit scheduler wakes published (Slice 02 observability): incremented once per
     /// committed txn that created scheduler work (a `create_index`/`drop_index` registration, or a
     /// foreground mutation that transitioned a building generation to `Failed`). A failed or
@@ -1796,6 +1798,7 @@ impl Database {
                 _path_lock: path_lock,
                 txn_registry: TxnRegistry::new(limits.max_open_read_txns),
                 scheduler_hook: Mutex::new(None),
+                serving_claim: ActiveServiceClaim::new(),
                 post_commit_wakes: AtomicU64::new(0),
                 seg_gate: SegmentGate::new(),
                 #[cfg(any(test, feature = "fault-injection"))]
@@ -3216,6 +3219,14 @@ impl Database {
                 Ok((deleted, rest))
             }
         }
+    }
+
+    /// The one-active-service claim of this open database. Every clone of this handle returns the
+    /// same claim, so every service built over this database competes for one slot. Opening the
+    /// database again gives a new claim. A guard holds only the claim's state: it may outlive the
+    /// database and never refuses a close.
+    pub fn serving_claim(&self) -> &ActiveServiceClaim {
+        &self.core.serving_claim
     }
 
     /// The database's shared, engine-wide memory governor (ADR-058/070). This is the **single**

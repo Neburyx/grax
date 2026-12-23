@@ -53,9 +53,9 @@ use grax_query::{
     StatementModifier,
 };
 use grax_storage::{
-    Database as StorageDatabase, IndexJobId, IndexScheduler, QueryReadProduct, RefCatalog,
-    SchedulerConfig, SchedulerState, SnapshotRead, StorageError, StoreGraphStats, WriteGateTurns,
-    WriteGateWaiters, WriteLimits,
+    CloseError, CloseLimits, CloseReport, Database as StorageDatabase, IndexJobId, IndexScheduler,
+    QueryReadProduct, RefCatalog, SchedulerConfig, SchedulerState, SnapshotRead, StorageError,
+    StoreGraphStats, WriteGateTurns, WriteGateWaiters, WriteLimits,
 };
 use grax_topology::TopologyImpl;
 
@@ -68,10 +68,10 @@ use crate::{Error, Result};
 struct FacadeInner {
     scheduler: IndexScheduler,
     storage: StorageDatabase,
-    /// The database's single transport-neutral one-active-service claim (Phase 5 Slice 09a). One per
-    /// database, shared across every [`Database`] clone via `Arc<FacadeInner>`; the future
-    /// `ExecutionService` (Slice 09c) claims against it. It holds NO server type (no `Arc`/`Weak` into
-    /// `grax-server`), so the facade→claim graph never cycles.
+    /// The open database's one-active-service claim, a clone of
+    /// [`StorageDatabase::serving_claim`](grax_storage::Database::serving_claim), so every facade
+    /// over one open database shares it. It holds no server type, so the facade→claim graph never
+    /// cycles.
     service_claim: ActiveServiceClaim,
 }
 
@@ -185,14 +185,33 @@ impl Database {
     }
 
     fn assemble(storage: StorageDatabase, config: SchedulerConfig) -> Result<Self> {
+        let service_claim = storage.serving_claim().clone();
         let scheduler = IndexScheduler::spawn_with_config(Arc::new(storage.clone()), config)?;
+        #[cfg(test)]
+        tests::panic_after_scheduler_start_if_armed(&scheduler);
         Ok(Database {
             inner: Arc::new(FacadeInner {
                 scheduler,
                 storage,
-                service_claim: ActiveServiceClaim::new(),
+                service_claim,
             }),
         })
+    }
+
+    /// Build a facade over a storage database the caller has created or opened, and start its
+    /// index scheduler. For a caller that configures the handle itself or keeps its open report.
+    ///
+    /// Pass a clone to keep the handle. A construction that fails, or panics, releases its shares
+    /// and settles any scheduler it started, and the caller's handle stays usable; index
+    /// maintenance that scheduler had already committed may persist. While the caller keeps a clone after success, the
+    /// database stays open when the facade is dropped, and a storage close of the clone is refused
+    /// as shared while the facade lives. A second facade over the same database cannot start while
+    /// the first one's scheduler is registered, and shares its serving claim.
+    ///
+    /// Before closing the facade with [`Database::close_with`], drop any clone you kept. If storage
+    /// refuses that close, carry on with the storage handle the error gives back.
+    pub fn from_storage(storage: StorageDatabase, config: SchedulerConfig) -> Result<Database> {
+        Self::assemble(storage, config)
     }
 
     /// Build a facade [`Database`] over an already-constructed [`grax_storage::Database`] backend
@@ -538,6 +557,62 @@ impl Database {
         self.inner.scheduler.join().map_err(Error::from)
     }
 
+    /// Close this database, releasing its path for another open in this process. It needs the
+    /// only facade handle.
+    ///
+    /// While another exists (a clone or a [`ReadTxn`], including the one a stream owns) the close
+    /// is refused as [`DatabaseCloseError::Held`] and nothing is stopped. The counts it carries are
+    /// read after the refusal is decided: another thread may have dropped a handle or a read by
+    /// then, so either can be lower than what refused the close, down to zero.
+    ///
+    /// Otherwise the index scheduler is stopped and joined, and then the storage database closes
+    /// under `limits`, as
+    /// [`grax_storage::Database::close_with`](grax_storage::Database::close_with) describes. The
+    /// join waits for maintenance the scheduler has already started, which may still commit; it
+    /// has no time limit and `limits` does not cover it.
+    ///
+    /// A panic of the scheduler's worker is not reported here. To see it, call
+    /// [`Database::begin_shutdown`], then [`Database::join`], keep its result, and then close.
+    /// `join` alone waits without end for a healthy worker, which nothing has asked to stop. A
+    /// close that is then refused as `Held` leaves the scheduler stopped.
+    ///
+    /// The elapsed time of the [`CloseReport`], and of a storage refusal, measures the storage
+    /// phase only, not the join. Destroying the storage handle is part of that phase and may take
+    /// it past the limit.
+    ///
+    /// A storage refusal is [`DatabaseCloseError::Storage`] and gives the storage handle back.
+    /// The scheduler stays stopped. Close that handle again, or build a new facade over it with
+    /// [`Database::from_storage`], which shares the same serving claim.
+    pub fn close_with(
+        self,
+        limits: CloseLimits,
+    ) -> std::result::Result<CloseReport, DatabaseCloseError> {
+        match Arc::try_unwrap(self.inner) {
+            Ok(FacadeInner {
+                scheduler,
+                storage,
+                service_claim: _,
+            }) => {
+                #[cfg(test)]
+                tests::report_about_to_settle();
+                // Dropping the scheduler joins it and releases its share of the storage database.
+                drop(scheduler);
+                storage
+                    .close_with(limits)
+                    .map_err(DatabaseCloseError::Storage)
+            }
+            Err(inner) => {
+                let facade_holders = Arc::strong_count(&inner).saturating_sub(1);
+                let open_reads = inner.storage.open_read_txn_count();
+                Err(DatabaseCloseError::Held {
+                    database: Database { inner },
+                    facade_holders,
+                    open_reads,
+                })
+            }
+        }
+    }
+
     /// Register a property index and publish the post-commit scheduler wake.
     pub fn create_index(&self, label: LabelId, prop: PropKeyId) -> Result<IndexJobId> {
         Ok(self.inner.storage.create_index(label, prop)?)
@@ -546,6 +621,47 @@ impl Database {
     /// Drop a property index and publish the post-commit scheduler wake.
     pub fn drop_index(&self, label: LabelId, prop: PropKeyId) -> Result<IndexJobId> {
         Ok(self.inner.storage.drop_index(label, prop)?)
+    }
+}
+
+/// Why [`Database::close_with`] did not close. Each variant gives a usable handle back.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum DatabaseCloseError {
+    /// Another facade handle exists: a clone or a [`ReadTxn`], including the one a stream owns.
+    /// Nothing was stopped.
+    #[error(
+        "close refused: the facade was shared ({facade_holders} other handles and {open_reads} open \
+         reads observed)"
+    )]
+    Held {
+        /// The facade, as it was before the call.
+        database: Database,
+        /// How many facade handles other than `database` were seen.
+        facade_holders: usize,
+        /// How many reads were seen open.
+        open_reads: u64,
+    },
+    /// The scheduler was stopped and storage then did not close. The error carries the storage
+    /// handle, and the path is still held.
+    #[error(transparent)]
+    Storage(CloseError),
+}
+
+impl std::fmt::Debug for DatabaseCloseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held {
+                facade_holders,
+                open_reads,
+                ..
+            } => f
+                .debug_struct("Held")
+                .field("facade_holders", facade_holders)
+                .field("open_reads", open_reads)
+                .finish_non_exhaustive(),
+            Self::Storage(error) => f.debug_tuple("Storage").field(error).finish(),
+        }
     }
 }
 
@@ -1969,11 +2085,216 @@ fn run_in_write_txn_controlled(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
+
+    thread_local! {
+        /// Armed for one facade assembly on this thread.
+        static PANIC_AFTER_SCHEDULER_START: Cell<bool> = const { Cell::new(false) };
+    }
+
+    const AFTER_SCHEDULER_START: &str = "armed panic after the scheduler started";
+
+    pub(super) fn panic_after_scheduler_start_if_armed(scheduler: &IndexScheduler) {
+        if PANIC_AFTER_SCHEDULER_START.take() {
+            assert_eq!(scheduler.state(), SchedulerState::Running);
+            panic!("{AFTER_SCHEDULER_START}");
+        }
+    }
+
+    thread_local! {
+        /// Told once, by a close on this thread that is about to settle its scheduler.
+        static ABOUT_TO_SETTLE: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn report_about_to_settle() {
+        if let Some(about) = ABOUT_TO_SETTLE.take() {
+            about.send(()).unwrap();
+        }
+    }
+
+    fn wait_until(what: &str, mut reached: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !reached() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Releases the segment gate when dropped, also by a failed assertion.
+    struct ReleaseSegmentGate(StorageDatabase);
+
+    impl Drop for ReleaseSegmentGate {
+        fn drop(&mut self) {
+            self.0.release_segment_gate_for_test();
+        }
+    }
+
+    /// Releases the commit barrier when dropped, also by a failed assertion.
+    struct ReleaseCommit(grax_storage::FaultPlan);
+
+    impl Drop for ReleaseCommit {
+        fn drop(&mut self) {
+            self.0.release_blocked_commit();
+        }
+    }
+
+    fn job_progress(storage: &StorageDatabase, job: u32) -> Option<u64> {
+        let snapshot = storage.snapshot_read().unwrap();
+        snapshot.index_job(job).unwrap().unwrap().progress
+    }
+
+    /// Hold the commit of a backfill segment, close, and release the commit.
+    fn close_while_a_segment_commit_is_held(path: &std::path::Path) {
+        let plan = grax_storage::FaultPlan::new();
+        let handle = StorageDatabase::create_with_fault_plan_for_test(path, plan.clone()).unwrap();
+        let governor = handle.governor().clone();
+        let one_entry_segments = SchedulerConfig {
+            batch_size: 1,
+            ..SchedulerConfig::default()
+        };
+        let database = Database::from_storage(handle, one_entry_segments).unwrap();
+        for value in 0..2 {
+            database
+                .session()
+                .run(&format!("CREATE (:P {{v: {value}}})"), Default::default())
+                .unwrap();
+        }
+        // Each guard is declared after the database, so an unwind releases before it joins, and
+        // before what it releases is armed. The index job that gives the worker a segment to hold
+        // is registered last.
+        let gate = ReleaseSegmentGate(database.storage().clone());
+        gate.0.arm_segment_gate_for_test();
+        let job = gate.0.create_index_named("P", "v").unwrap().job_id.get();
+        wait_until("a segment at its gate", || {
+            gate.0.segment_gate_arrivals_for_test() > 0
+        });
+        let commit = ReleaseCommit(plan.clone());
+        plan.arm_blocked_commit();
+        drop(gate);
+        wait_until("the segment's commit at its barrier", || {
+            plan.blocked_commit_arrivals() > 0
+        });
+        assert_eq!(job_progress(database.storage(), job), None);
+
+        let (settling, about_to_settle) = mpsc::channel();
+        let (done, closed) = mpsc::channel();
+        // The closer gets the database only once it runs: a failed spawn destroys its closure,
+        // and destroying the database there would join the held worker before the release.
+        let (hand_over, handed) = mpsc::channel::<Database>();
+        let closer = std::thread::Builder::new()
+            .spawn(move || {
+                let database = handed.recv_timeout(Duration::from_secs(30)).unwrap();
+                ABOUT_TO_SETTLE.set(Some(settling));
+                let result = database.close_with(Default::default());
+                done.send(result.map(drop).map_err(|error| error.to_string()))
+                    .unwrap();
+            })
+            .unwrap();
+        if let Err(mpsc::SendError(database)) = hand_over.send(database) {
+            drop(commit);
+            drop(database);
+            panic!("the closer stopped before it was given the database");
+        }
+        about_to_settle
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the close never came to settle its scheduler");
+        assert_eq!(
+            closed.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "the close finished while a commit was held"
+        );
+        drop(commit);
+        closed
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the close did not finish")
+            .unwrap();
+        closer.join().unwrap();
+        assert_eq!(governor.in_use(), 0);
+
+        let reopened = StorageDatabase::open(path).unwrap();
+        assert!(job_progress(&reopened, job).is_some());
+        assert_eq!(reopened.node_count().unwrap(), 2);
+        reopened.close_with(Default::default()).unwrap();
+    }
+
+    #[test]
+    fn a_close_waits_for_a_commit_the_scheduler_has_begun() {
+        let (done, finished) = mpsc::channel();
+        let scenario = std::thread::spawn(move || {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve("facade-close-held-commit").unwrap(),
+            );
+            close_while_a_segment_commit_is_held(&authority.path().unwrap());
+            authority.checked_cleanup().unwrap();
+            done.send(()).unwrap();
+        });
+        match finished.recv_timeout(Duration::from_secs(90)) {
+            Ok(()) => scenario.join().unwrap(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(scenario.join().unwrap_err())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the scenario did not finish"),
+        }
+    }
+
+    /// Start a facade over a clone of `handle`, panic once its scheduler runs, and check that the
+    /// handle is still usable, the reservations are recovered and a scheduler starts again.
+    fn panic_while_starting_then_start_again(handle: &StorageDatabase) {
+        let committed = handle.create_node(Vec::new(), Default::default()).unwrap();
+        let reserved = handle.governor().in_use();
+        let clone = handle.clone();
+        PANIC_AFTER_SCHEDULER_START.set(true);
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Database::from_storage(clone, SchedulerConfig::default()).map(drop)
+        }))
+        .expect_err("the armed panic did not fire");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some(AFTER_SCHEDULER_START)
+        );
+        assert_eq!(handle.governor().in_use(), reserved);
+        assert!(handle.node(committed).unwrap().is_some());
+
+        let database = Database::from_storage(handle.clone(), SchedulerConfig::default()).unwrap();
+        drop(database.try_claim_service(1).unwrap());
+    }
+
+    #[test]
+    fn a_panic_after_the_scheduler_starts_leaves_the_callers_handle_usable() {
+        let (done, finished) = mpsc::channel();
+        let scenario = std::thread::spawn(move || {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve("facade-start-panic").unwrap(),
+            );
+            let path = authority.path().unwrap();
+            for reopen in [false, true] {
+                let handle = if reopen {
+                    StorageDatabase::open(&path).unwrap()
+                } else {
+                    StorageDatabase::create(&path).unwrap()
+                };
+                panic_while_starting_then_start_again(&handle);
+                // Refused if the unwound or the dropped facade still held a share or a scheduler.
+                handle.close_with(Default::default()).unwrap();
+            }
+            authority.checked_cleanup().unwrap();
+            done.send(()).unwrap();
+        });
+        match finished.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => scenario.join().unwrap(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(scenario.join().unwrap_err())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the scenario did not finish"),
+        }
+    }
 
     /// AC3, pre-commit half: a token cancelled before the call even starts never reaches the write
     /// drive at all — [`grax_storage::Database::begin_write_controlled`] eagerly checks the token

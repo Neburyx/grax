@@ -32,7 +32,7 @@ pub use db::{
     drive_write_autocommit, drive_write_autocommit_with, drive_write_autocommit_with_entry,
     drive_write_autocommit_with_fallible_entry, drive_write_batch_member,
 };
-pub use db::{Database, DatabaseCapacity, ReadTxn, Session, WriteTxn};
+pub use db::{Database, DatabaseCapacity, DatabaseCloseError, ReadTxn, Session, WriteTxn};
 /// The public lifecycle state of one durable index-DDL job (Phase 6 Slice 4b) — 6 variants
 /// (`Building`/`Online`/`Failed`/`Cancelled`/`Dropping`/`Removed`), core-owned (not
 /// `grax_storage`-owned like `IndexState`) and produced only through
@@ -56,6 +56,8 @@ pub use grax_storage::IndexState;
 /// Whether a durable index job is a `CREATE INDEX` build or a `DROP INDEX` cleanup (Phase 6 Slice
 /// 4b). Re-exported for the same reason as `IndexState`/`IndexJobState`.
 pub use grax_storage::JobKind;
+/// The limits, the report and the storage refusal of [`Database::close_with`].
+pub use grax_storage::{CloseError, CloseLimits, CloseReport};
 /// Scheduler configuration and lifecycle state, plus the bounded-write caps ([`WriteLimits`])
 /// applied to every explicit [`WriteTxn`], for the in-process database facade.
 pub use grax_storage::{

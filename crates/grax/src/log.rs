@@ -321,7 +321,27 @@ pub fn init_tracing_explicit(
     sink_config: LogConfig,
     tracing_config: &TracingConfig,
 ) -> Result<LogSink, TracingInitError> {
-    let sink = LogSink::for_destination(governor, sink_config, tracing_config.destination())?;
+    let writer = select_destination_writer(
+        tracing_config.destination(),
+        || Box::new(io::stderr()),
+        || Box::new(io::stdout()),
+    );
+    init_tracing_explicit_with_writer(governor, sink_config, tracing_config, writer)
+}
+
+/// [`init_tracing_explicit`] writing to `writer` instead of a process stream; the policy's
+/// destination is not used.
+///
+/// The writer is moved to the sink's writer thread and is the only code of the caller's that runs
+/// there. On an error it has been dropped and nothing is left running. Failing to start that
+/// thread panics, as it does for [`LogSink::with_writer`].
+pub fn init_tracing_explicit_with_writer<W: Write + Send + 'static>(
+    governor: &MemoryGovernor,
+    sink_config: LogConfig,
+    tracing_config: &TracingConfig,
+    writer: W,
+) -> Result<LogSink, TracingInitError> {
+    let sink = LogSink::with_writer(governor, sink_config, writer)?;
     let dispatch = build_dispatch(
         &sink,
         tracing_config.filter.clone(),

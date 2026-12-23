@@ -5,9 +5,11 @@
 //! bytes or one directory entry and carries no on-disk string. A rejection can be inspected
 //! structurally and never needs the engine's own error text.
 
-use std::{fmt, io::Read};
+use std::{fmt, io::Read, path::Path};
 
-use super::lifecycle::{DatabaseTarget, DatabaseTargetKind};
+use super::lifecycle::{
+    DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind, SelectedDatabaseLifecycle,
+};
 use crate::{tables, StorageError};
 
 const REDB_NAME: &str = "redb";
@@ -28,6 +30,26 @@ pub enum EngineIdentity {
 }
 
 impl EngineIdentity {
+    /// The engine this build creates and opens databases with.
+    pub fn of_this_build() -> Self {
+        SelectedDatabaseLifecycle::ENGINE
+    }
+
+    /// What the shape of `path` says, without opening a database: its kind and, when it looks like
+    /// a known engine's, [`RecordedEngine::FromShape`]; otherwise [`RecordedEngine::NotRead`]. No
+    /// metadata is read, so there is no schema and no layout is inspected. Nothing is written or
+    /// locked, and a missing path has no kind. A path that cannot be resolved is an error.
+    pub fn probe_target(path: impl AsRef<Path>) -> Result<DetectedIdentity, StorageError> {
+        let target = SelectedDatabaseLifecycle::resolve_target(path.as_ref())?;
+        Ok(DetectedIdentity {
+            target_kind: target.kind(),
+            engine: shaped_engine(&target)
+                .map_or(RecordedEngine::NotRead, RecordedEngine::FromShape),
+            schema: None,
+            layout: LayoutFinding::NotInspected,
+        })
+    }
+
     /// The spelling persisted in a database's metadata: the engine's name as plain UTF-8, with no
     /// terminator, length prefix or version.
     pub const fn persisted_name(self) -> &'static str {

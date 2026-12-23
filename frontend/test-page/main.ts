@@ -1,6 +1,51 @@
-import { newQueryHandle } from '@grax/client';
+import { createClient, type Run } from '@grax/client';
+import { linesOf, quoted, shown, words } from './show.ts';
 
-const output = document.querySelector('#handle');
-if (output) output.textContent = newQueryHandle();
+const client = createClient();
+const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const table = element<HTMLTableElement>('result');
+const outcome = element('outcome');
+const button = element<HTMLButtonElement>('run');
+// Spaces within a value are part of it.
+table.style.whiteSpace = 'pre-wrap';
+
+function add(cells: string[]) {
+  const line = table.insertRow();
+  // As text only: nothing from the database is ever read as markup.
+  for (const cell of cells) line.insertCell().textContent = cell;
+}
+
+element('form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  // One run at a time: two would write into the same table.
+  if (button.disabled) return;
+  button.disabled = true;
+  table.replaceChildren();
+  outcome.textContent = 'running';
+  const statement = element<HTMLTextAreaElement>('statement').value;
+  const mode = element<HTMLSelectElement>('mode').value as 'read' | 'write' | 'auto';
+  try {
+    let run: Run;
+    try {
+      run = client.start(
+        { statement, mode },
+        {
+          header: (columns) => add(columns.map(quoted)),
+          rows: (rows) => {
+            for (const row of rows) add(row.map(shown));
+          },
+        },
+      );
+    } catch {
+      outcome.textContent = 'not sent';
+      return;
+    }
+    const end = await run.done;
+    for (const line of linesOf(end)) add(line);
+    outcome.textContent = words(end);
+  } finally {
+    button.disabled = false;
+  }
+});
 // Tells the size stage that the first load is over.
 document.documentElement.dataset.ready = '';

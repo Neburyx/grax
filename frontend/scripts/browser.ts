@@ -23,7 +23,12 @@ function reportUnusable(): void {
 }
 
 /** Records what a fresh context asks for and what goes wrong in it, and lets no other origin in. */
-export async function watch(context: BrowserContext, origin: string) {
+export async function watch(
+  context: BrowserContext,
+  origin: string,
+  /** What is let through instead of all of the origin, judged by method and address. */
+  allows?: (method: string, url: URL) => boolean,
+) {
   const load: PageLoad = { requests: [], errors: [] };
   const requests = settling(QUIET, PATIENCE);
   context.on('requestfinished', (request) => requests.ended(request));
@@ -40,8 +45,11 @@ export async function watch(context: BrowserContext, origin: string) {
   });
   context.on('weberror', (error) => load.errors.push(error.error().message));
   await context.route(
-    (url) => url.origin !== origin,
-    (route) => route.abort(),
+    (url) => allows !== undefined || url.origin !== origin,
+    (route) => {
+      const request = route.request();
+      return allows?.(request.method(), new URL(request.url())) ? route.continue() : route.abort();
+    },
   );
   await context.routeWebSocket(/./, (socket) => {
     load.requests.push({ method: 'WEBSOCKET', url: socket.url() });

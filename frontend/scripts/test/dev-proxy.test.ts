@@ -46,6 +46,12 @@ async function ask(method: string, path: string, headers: Record<string, string>
   return { status: response.statusCode, headers: response.headers, body: await text(response) };
 }
 
+it('lets no page frame it', async () => {
+  for (const path of ['/', '/elsewhere']) {
+    expect((await ask('GET', path)).headers['x-frame-options']).toBe('DENY');
+  }
+});
+
 async function upgrade(
   host: string,
   protocol: string,

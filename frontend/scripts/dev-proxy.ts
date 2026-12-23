@@ -28,6 +28,11 @@ export function devProxy(upstream: string): Plugin {
       }
     },
     configureServer({ middlewares, httpServer }) {
+      // The page runs statements, so no other page may hold it in a frame.
+      middlewares.use((_, response, next) => {
+        response.setHeader('X-Frame-Options', 'DENY');
+        next();
+      });
       middlewares.use(judged);
       httpServer?.prependListener('upgrade', (request, socket) => {
         if (!allowsUpgrade(request, reloadPath)) socket.destroy();

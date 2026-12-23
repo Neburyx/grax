@@ -51,13 +51,22 @@ export async function loadPage(page: Page, site: Site) {
   const answer = await open(page, site.origin, watched.load.errors);
   expect(answer?.headers()['content-security-policy']).toBe(POLICY);
   const entry = entryScript(readFileSync(join(OUTPUT, 'dist/index.html'), 'utf8'));
-  const asked = async (...paths: string[]) => {
+  const worker = [...site.files.keys()].find((path) => /^\/assets\/worker-/.test(path));
+  /** A path alone is a `GET`; another is `METHOD path`, with its status unless that is 200. */
+  const asked = async (...more: string[]) => {
     const { requests, errors } = await watched.settled();
-    const all = ['/', `/${entry}`, ...paths];
+    const all = ['/', `/${entry}`, `${worker}`, ...more].map((each) => {
+      const [method = '', path = '', status = '200'] = each.startsWith('/')
+        ? ['GET', each]
+        : each.split(' ');
+      return { method, path, status: Number(status) };
+    });
     expect(errors).toEqual([]);
     expect(site.violations).toEqual([]);
-    expect(requests).toEqual(all.map((path) => ({ method: 'GET', url: `${site.origin}${path}` })));
-    expect(site.log).toEqual(all.map((path) => ({ method: 'GET', path, status: 200 })));
+    expect(requests).toEqual(
+      all.map(({ method, path }) => ({ method, url: `${site.origin}${path}` })),
+    );
+    expect(site.log.map(({ method, path, status }) => ({ method, path, status }))).toEqual(all);
   };
   return asked;
 }

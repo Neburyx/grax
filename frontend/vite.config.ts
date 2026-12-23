@@ -14,7 +14,7 @@ export default defineConfig({
   publicDir: false,
   // The database server's own default address.
   plugins: [record.main, devProxy('http://127.0.0.1:8080')],
-  worker: { plugins: record.worker },
+  worker: { format: 'es', plugins: record.worker },
   build: {
     outDir: at('../target/frontend/dist'),
     emptyOutDir: false,

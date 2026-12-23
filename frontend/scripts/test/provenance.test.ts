@@ -145,6 +145,8 @@ describe('the record', () => {
     'scripts/guard.ts',
     'scripts/dev-proxy.ts',
     'e2e/server.ts',
+    'test-page/test/show.test.ts',
+    'packages/wire/test/corpus.ts',
     'vite.config.ts',
     '../crates/a.js',
   ])('refuses %s', (module) => {

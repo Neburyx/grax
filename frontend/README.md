@@ -5,7 +5,10 @@ A pnpm workspace with two packages:
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
-`test-page/` is a minimal page that uses the client.
+`test-page/` is a minimal page that runs a statement through the client. The client has no result
+limits, stop or outcome rules yet: it is for this page only. Neither server lets the page be framed.
+It runs one statement at a time and writes values in its own spelling: only strings and names are in
+quotes, and bytes are in hex.
 
 ## Setup
 

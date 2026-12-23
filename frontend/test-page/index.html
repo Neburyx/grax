@@ -5,7 +5,17 @@
     <title>Client test page</title>
   </head>
   <body>
-    <p id="handle"></p>
+    <form id="form">
+      <textarea id="statement" aria-label="Statement" required></textarea>
+      <select id="mode" aria-label="Mode">
+        <option>read</option>
+        <option>write</option>
+        <option>auto</option>
+      </select>
+      <button id="run" type="submit">Run</button>
+    </form>
+    <p id="outcome"></p>
+    <table id="result"></table>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

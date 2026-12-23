@@ -142,6 +142,9 @@ function types(): number {
   return sources.length;
 }
 
+/** The test projects the gate runs, each as a stage of its own. */
+const TEST_PROJECTS = ['unit', 'fixtures'] as const;
+
 /** Runs one test project; every test it lists must run and pass. */
 async function testProject(project: string): Promise<number> {
   const tests = workspaceFiles().filter((path) => /(^|\/)test\/.*\.ts$|\.test\.ts$/.test(path));
@@ -155,6 +158,17 @@ async function testProject(project: string): Promise<number> {
     name: string;
     file: string;
   }[];
+  // A test file that no project includes would otherwise be left out without a word.
+  const gated = TEST_PROJECTS.flatMap((name) => ['--project', name]);
+  const included = JSON.parse(tool('vitest', ['list', '--filesOnly', '--json', ...gated])) as {
+    file: string;
+  }[];
+  const run = new Set(included.map(({ file }) => relative(WORKSPACE, file)));
+  refuse(
+    tests
+      .filter((path) => path.endsWith('.test.ts') && !run.has(path))
+      .map((path) => `in no test project: ${path}`),
+  );
   const reporters = ['--reporter=default', '--reporter=json', `--outputFile.json=${report}`];
   tool('vitest', ['run', '--project', project, ...reporters]);
   const { testResults } = JSON.parse(readFileSync(report, 'utf8')) as {
@@ -283,8 +297,7 @@ export const STAGES: [string, () => number | Promise<number>][] = [
   ['format', format],
   ['lint', lint],
   ['types', types],
-  ['unit', () => testProject('unit')],
-  ['fixtures', () => testProject('fixtures')],
+  ...TEST_PROJECTS.map((name): [string, () => Promise<number>] => [name, () => testProject(name)]),
   ['build', build],
   ['size', size],
   ['licences', licences],

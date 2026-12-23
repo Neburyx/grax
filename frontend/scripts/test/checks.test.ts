@@ -82,10 +82,13 @@ describe('browser report', () => {
   });
 });
 
-it('asks for every spec file to be listed, and for the two that must be there', () => {
-  const both = ['health.spec.ts', 'load.spec.ts'];
+it('asks for every spec file to be listed, and for those that must be there', () => {
+  const both = ['frame.spec.ts', 'health.spec.ts', 'load.spec.ts', 'run.spec.ts'];
   expect(specProblems(both, both)).toEqual([]);
-  expect(specProblems(['load.spec.ts'], ['load.spec.ts'])).toHaveLength(1);
+  for (const gone of both) {
+    const rest = both.filter((name) => name !== gone);
+    expect(specProblems(rest, rest)).toHaveLength(1);
+  }
   expect(specProblems([...both, 'x.spec.ts'], both)).toEqual(['spec not run: x.spec.ts']);
   expect(specProblems(both, [...both, 'y.spec.ts'])).toEqual(['unknown spec: y.spec.ts']);
 });

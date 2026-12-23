@@ -4962,6 +4962,7 @@ impl<'db> WriteTxn<'db> {
             generation.get(),
             order_key,
             node.get(),
+            ValueCheck::Whole,
         )?;
         self.charge(cost)?;
         Ok(())
@@ -5573,7 +5574,7 @@ fn batch_apply_prop_index_insert(
     order_key_bytes: &[u8],
     node: u64,
 ) -> Result<WriteCost, StorageError> {
-    let is_new_value = !batch_prop_index_any(tables, index_id, generation, order_key_bytes)?;
+    let is_new_value = !batch_prop_index_any(tables, index_id, generation, order_key_bytes, None)?;
 
     let mut cost = WriteCost::default();
     let key = k_prop_index(index_id, generation, order_key_bytes, node);
@@ -5605,12 +5606,25 @@ fn batch_apply_prop_index_insert(
     Ok(cost)
 }
 
+/// How a removal finds out whether it took the last entry of its value.
+#[derive(Debug, Clone, Copy)]
+enum ValueCheck {
+    /// Look for any entry of the value.
+    Whole,
+    /// The caller knows the value has another entry: the one it removes next.
+    Held,
+    /// Look only above the removed key. Right only while no live entry of the generation sorts
+    /// below that key.
+    After,
+}
+
 fn batch_apply_prop_index_remove(
     tables: &mut impl MutationBatch,
     index_id: u32,
     generation: u32,
     order_key_bytes: &[u8],
     node: u64,
+    check: ValueCheck,
 ) -> Result<WriteCost, StorageError> {
     let mut cost = WriteCost::default();
     let key = k_prop_index(index_id, generation, order_key_bytes, node);
@@ -5627,7 +5641,15 @@ fn batch_apply_prop_index_remove(
         k_gen(index_id, generation),
     )?;
     cost.add(1, 8);
-    let now_empty = !batch_prop_index_any(tables, index_id, generation, order_key_bytes)?;
+    let now_empty = match check {
+        ValueCheck::Held => false,
+        ValueCheck::Whole => {
+            !batch_prop_index_any(tables, index_id, generation, order_key_bytes, None)?
+        }
+        ValueCheck::After => {
+            !batch_prop_index_any(tables, index_id, generation, order_key_bytes, Some(node))?
+        }
+    };
     if now_empty {
         batch_stat_dec_gen(
             tables,
@@ -5639,18 +5661,24 @@ fn batch_apply_prop_index_remove(
     Ok(cost)
 }
 
+/// Whether the value has a live entry: any at all, or with `after`, one above that node's key.
 fn batch_prop_index_any(
     tables: &impl MutationBatch,
     index_id: u32,
     generation: u32,
     order_key_bytes: &[u8],
+    after: Option<u64>,
 ) -> Result<bool, StorageError> {
-    let lo = k_prop_index(index_id, generation, order_key_bytes, 0);
+    let from = k_prop_index(index_id, generation, order_key_bytes, after.unwrap_or(0));
     let hi = k_prop_index(index_id, generation, order_key_bytes, u64::MAX);
+    let start = match after {
+        Some(_) => TraversalBound::Excluded(LogicalValue::Bytes(&from)),
+        None => TraversalBound::Included(LogicalValue::Bytes(&from)),
+    };
     let mut cursor = tables.traverse(
         CfId::PropIndex,
         TraversalBounds {
-            start: TraversalBound::Included(LogicalValue::Bytes(&lo)),
+            start,
             end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
         },
     )?;
@@ -5792,7 +5820,12 @@ fn batch_maintain_prop_index_entry(
     if let Some(old_v) = old {
         if let Ok(enc) = order_key::encode(old_v) {
             cost.merge(batch_apply_prop_index_remove(
-                tables, index_id, generation, &enc, node,
+                tables,
+                index_id,
+                generation,
+                &enc,
+                node,
+                ValueCheck::Whole,
             )?);
         }
     }
@@ -7510,14 +7543,25 @@ fn run_drop_segment(
         }
     }
     let mut removed = row.watermark.unwrap_or(0);
-    for key in &keys {
+    // `keys` is every live entry from the generation's prefix up to the last one listed, and they
+    // are removed in order, so nothing live sorts below the key just removed.
+    for (at, key) in keys.iter().enumerate() {
         let (order_key_bytes, node) = checked_prop_index_parts(key)?;
+        let held = match keys.get(at + 1) {
+            Some(next) => checked_prop_index_parts(next)?.0 == order_key_bytes,
+            None => false,
+        };
         budget.charge(batch_apply_prop_index_remove(
             tables,
             index_id,
             generation,
             order_key_bytes,
             node,
+            if held {
+                ValueCheck::Held
+            } else {
+                ValueCheck::After
+            },
         )?)?;
         removed += 1;
     }

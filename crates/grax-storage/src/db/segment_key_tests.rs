@@ -14,6 +14,8 @@ use crate::kv::{
 };
 use crate::IndexReadProduct as _;
 
+mod same_value;
+
 const LABEL: LabelId = LabelId(1);
 const PROP: PropKeyId = PropKeyId(1);
 
@@ -28,6 +30,39 @@ struct Probe<'a, B: MutationBatch> {
     fail_at: Cell<Option<usize>>,
     mutations: Cell<usize>,
     live_at_mutation: RefCell<Vec<usize>>,
+    events: RefCell<Events>,
+}
+
+/// The most events one probe keeps; reading a log that lost one fails the test.
+const EVENT_CAPACITY: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Event {
+    /// A traversal of a family, from the given start.
+    Opened(CfId, Start),
+    /// A mutation of a family's key, and whether it removes the row.
+    Wrote(CfId, Vec<u8>, bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Start {
+    Included(Vec<u8>),
+    Excluded(Vec<u8>),
+    Unbounded,
+}
+
+#[derive(Default)]
+struct Events {
+    seen: Vec<Event>,
+    overflowed: bool,
+}
+
+fn key_bytes(key: LogicalValue<'_>) -> Vec<u8> {
+    match key {
+        LogicalValue::Bytes(bytes) => bytes.to_vec(),
+        LogicalValue::U32(id) => id.to_be_bytes().to_vec(),
+        other => panic!("unexpected key kind {other:?}"),
+    }
 }
 
 struct ProbeCursor<'b, C> {
@@ -77,6 +112,14 @@ impl<B: MutationBatch> BorrowingTraversal for Probe<'_, B> {
         family: CfId,
         bounds: TraversalBounds<'_>,
     ) -> Result<Self::Cursor<'batch>, StorageError> {
+        self.event(Event::Opened(
+            family,
+            match bounds.start {
+                TraversalBound::Included(key) => Start::Included(key_bytes(key)),
+                TraversalBound::Excluded(key) => Start::Excluded(key_bytes(key)),
+                TraversalBound::Unbounded => Start::Unbounded,
+            },
+        ));
         let inner = (*self.inner).traverse(family, bounds)?;
         self.live.set(self.live.get() + 1);
         self.opened.set(self.opened.get() + 1);
@@ -93,6 +136,26 @@ impl<B: MutationBatch> BorrowingTraversal for Probe<'_, B> {
 }
 
 impl<B: MutationBatch> Probe<'_, B> {
+    fn event(&self, event: Event) {
+        let mut events = self.events.borrow_mut();
+        if events.seen.len() < EVENT_CAPACITY {
+            events.seen.push(event);
+        } else {
+            events.overflowed = true;
+        }
+    }
+
+    fn wrote(&self, family: CfId, key: LogicalValue<'_>, removes: bool) {
+        self.event(Event::Wrote(family, key_bytes(key), removes));
+    }
+
+    /// Every traversal and mutation so far, in order.
+    fn events(&self) -> Vec<Event> {
+        let events = self.events.borrow();
+        assert!(!events.overflowed, "the probe lost events");
+        events.seen.clone()
+    }
+
     fn note(&self) {
         if self.mutations.get() == 0 {
             self.scans_before_writes.set(self.scans.get());
@@ -110,11 +173,13 @@ impl<B: MutationBatch> MutationBatch for Probe<'_, B> {
         value: LogicalValue<'_>,
     ) -> Result<(), StorageError> {
         self.note();
+        self.wrote(family, key, false);
         self.inner.blind_put(family, key, value)
     }
 
     fn blind_delete(&mut self, family: CfId, key: LogicalValue<'_>) -> Result<(), StorageError> {
         self.note();
+        self.wrote(family, key, true);
         self.inner.blind_delete(family, key)
     }
 
@@ -125,6 +190,7 @@ impl<B: MutationBatch> MutationBatch for Probe<'_, B> {
         value: LogicalValue<'_>,
     ) -> Result<Option<Self::Guard>, StorageError> {
         self.note();
+        self.wrote(family, key, false);
         self.inner.put_with_prior(family, key, value)
     }
 
@@ -134,7 +200,26 @@ impl<B: MutationBatch> MutationBatch for Probe<'_, B> {
         key: LogicalValue<'_>,
     ) -> Result<Option<Self::Guard>, StorageError> {
         self.note();
+        self.wrote(family, key, true);
         self.inner.delete_with_prior(family, key)
+    }
+}
+
+impl<'a, B: MutationBatch> Probe<'a, B> {
+    /// A probe that counts `scanned`'s traversals and fails nothing.
+    fn over(inner: &'a mut B, scanned: CfId) -> Self {
+        Self {
+            inner,
+            live: Cell::new(0),
+            opened: Cell::new(0),
+            scanned,
+            scans: Cell::new(0),
+            scans_before_writes: Cell::new(0),
+            fail_at: Cell::new(None),
+            mutations: Cell::new(0),
+            live_at_mutation: RefCell::new(Vec::new()),
+            events: RefCell::default(),
+        }
     }
 }
 
@@ -188,6 +273,7 @@ fn probed(
         fail_at: Cell::new(fail_at),
         mutations: Cell::new(0),
         live_at_mutation: RefCell::new(Vec::new()),
+        events: RefCell::default(),
     };
     let mut budget = SegmentBudget::new(w.limits);
     let result = if cleanup {
@@ -437,6 +523,7 @@ fn the_probe_records_the_cursors_live_at_a_write() {
         fail_at: Cell::new(None),
         mutations: Cell::new(0),
         live_at_mutation: RefCell::new(Vec::new()),
+        events: RefCell::default(),
     };
     let cursor = probe
         .traverse(CfId::PropIndex, TraversalBounds::UNBOUNDED)
@@ -474,8 +561,9 @@ fn entry_costs_stay_inside_the_constants_segment_sizing_relies_on() {
     );
     assert_eq!(cost(repeat), (2, key + 8));
 
-    let gone = batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, 2).unwrap();
-    let last = batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, 1).unwrap();
+    let whole = ValueCheck::Whole;
+    let gone = batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, 2, whole).unwrap();
+    let last = batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, 1, whole).unwrap();
     assert_eq!(cost(gone), (2, key + 8));
     assert_eq!(
         cost(last),

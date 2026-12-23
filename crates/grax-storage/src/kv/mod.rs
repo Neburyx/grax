@@ -19,7 +19,9 @@ pub(crate) mod traversal;
 pub(crate) mod write;
 
 #[cfg(test)]
-pub(crate) use rocks_impl::{damage_nodes_tables_for_test, plant_rows_for_test};
+pub(crate) use rocks_impl::{
+    damage_nodes_tables_for_test, deleted_entries_skipped, plant_rows_for_test,
+};
 #[cfg(any(test, feature = "fault-injection"))]
 pub(crate) use rocks_impl::{
     plant_malformed_index_definition_for_test, plant_malformed_node_key_for_test,

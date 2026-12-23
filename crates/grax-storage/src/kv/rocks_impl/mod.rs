@@ -80,6 +80,24 @@ pub(crate) struct RocksDatabaseOwner {
     faults: Option<crate::kv::fault::FaultPlan>,
 }
 
+/// Runs `run` on this thread and also returns how many deleted entries the engine's iterators
+/// stepped over during it. Committed deletions count; a transaction's own pending ones do not.
+#[cfg(test)]
+pub(crate) fn deleted_entries_skipped<T>(run: impl FnOnce() -> T) -> (T, u64) {
+    use rocksdb::{
+        perf::{set_perf_stats, PerfStatsLevel},
+        PerfContext, PerfMetric,
+    };
+
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    let mut context = PerfContext::default();
+    context.reset();
+    let out = run();
+    let skipped = context.metric(PerfMetric::InternalDeleteSkippedCount);
+    set_perf_stats(PerfStatsLevel::Disable);
+    (out, skipped)
+}
+
 /// Writes rows straight into the families of a closed store, bypassing the neutral writers that
 /// reject malformed keys. The store must not be open elsewhere.
 #[cfg(test)]

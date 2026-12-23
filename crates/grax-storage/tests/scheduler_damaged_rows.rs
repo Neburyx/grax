@@ -1,5 +1,5 @@
-//! A job that fails on its own rows, or a catalog row that cannot be read, is passed over: the rest
-//! of the work still runs, the damaged rows stay as they were, and the scheduler reports them.
+//! A job that fails on its own rows, or a row or record that cannot be read, is passed over: the
+//! rest of the work still runs, the damaged rows stay as they were, and the scheduler reports them.
 #![cfg(unix)]
 
 mod bounded_support;
@@ -409,8 +409,6 @@ fn an_unreadable_entry_count_is_one_jobs_error_when_entries_are_removed() {
     );
 }
 
-/// History pruning still reads every record strictly, so this tick also ends in that error: the
-/// job behind has had its turn by then.
 #[test]
 fn an_unreadable_job_record_does_not_stop_the_jobs_behind_it() {
     // No history kept, so that pruning reads the records.
@@ -426,8 +424,18 @@ fn an_unreadable_job_record_does_not_stop_the_jobs_behind_it() {
     let report = scheduler.failures();
     scheduler.stop();
 
-    assert_eq!(report.entries, [job_failure(job, ErrorCode::CodecError, 1)]);
-    assert_eq!(report.ended_by, Some(ErrorCode::CodecError));
+    // Met once as the job's own record and once as a record pruning leaves alone.
+    assert_eq!(report.entries.len(), 2, "{report:?}");
+    assert_eq!(
+        report.entries[0],
+        job_failure(job, ErrorCode::CodecError, 1)
+    );
+    let record = job_record_row(job);
+    assert_eq!(
+        reported_record(&report.entries[1]),
+        (record, 4, ErrorCode::CodecError, 1)
+    );
+    assert_eq!(report.ended_by, None);
     assert_eq!(state(db, &healthy), IndexState::Online);
 }
 
@@ -650,7 +658,7 @@ fn the_public_calls_still_read_a_row_under_a_damaged_key_as_they_did() {
 }
 
 /// With no history to keep, pruning has to read every catalog row for the records it must not
-/// delete, so it fails on the unreadable one and deletes none.
+/// delete, so the unreadable one keeps it from deleting any.
 #[test]
 fn an_unreadable_catalog_row_keeps_every_finished_job_record() {
     let seed = |db: &Database| {
@@ -672,7 +680,7 @@ fn an_unreadable_catalog_row_keeps_every_finished_job_record() {
     let report = scheduler.failures();
     scheduler.stop();
 
-    assert_eq!(report.ended_by, Some(ErrorCode::CodecError));
+    assert_eq!(report.ended_by, None);
     assert_eq!(reported_rows(&report), [(key, 8, ErrorCode::CodecError, 1)]);
     assert_eq!(state(db, &healthy), IndexState::Online);
     assert_eq!(status(db, finished), Some(JobStatus::Online));
@@ -784,10 +792,15 @@ fn a_failed_generation_with_an_unreadable_record_is_left_while_the_others_are_re
             code: ErrorCode::CodecError,
             consecutive: 1,
         };
-        assert_eq!(report.entries, [expected], "{what:?}");
-        // History pruning decodes every job record, so the damaged one still ends the tick there.
-        let ended_by = (what == Unreadable::JobRecord).then_some(ErrorCode::CodecError);
-        assert_eq!(report.ended_by, ended_by, "{what:?}");
+        assert_eq!(report.entries.first(), Some(&expected), "{what:?}");
+        // Pruning reads every record, so it reports the damaged one too.
+        let rest: Vec<_> = report.entries[1..].iter().map(reported_record).collect();
+        let records: &[_] = match what {
+            Unreadable::JobRecord => &[(job_record_row(damaged.job), 4, ErrorCode::CodecError, 1)],
+            Unreadable::Definition => &[],
+        };
+        assert_eq!(rest, records, "{what:?}");
+        assert_eq!(report.ended_by, None, "{what:?}");
         let after = db.store_rows_for_test().unwrap();
         let definition = [2u32.to_be_bytes(), PROP.0.to_be_bytes()].concat();
         let stored = |rows: &StoreRows| value_of(rows, "index_by_definition", &definition);
@@ -837,4 +850,235 @@ fn a_damaged_job_id_counter_ends_reclamation_with_nothing_retired() {
     for target in &targets {
         assert_eq!(state(db, target), IndexState::Failed);
     }
+}
+
+/// Removes `key` of `family` from the closed store.
+fn remove(path: &Path, family: &str, key: &[u8]) {
+    let options = rocksdb::Options::default();
+    let families = rocksdb::DB::list_cf(&options, path).unwrap();
+    let db = rocksdb::DB::open_cf(&options, path, &families).unwrap();
+    let handle = db.cf_handle(family).unwrap();
+    db.delete_cf(&handle, key).unwrap();
+}
+
+/// The prefix a report gives the record of `job`.
+fn job_record_row(job: IndexJobId) -> [u8; 8] {
+    let mut prefix = [0; 8];
+    prefix[..4].copy_from_slice(&job.get().to_be_bytes());
+    prefix
+}
+
+/// A reported job record as `(prefix, length, code, count)`.
+fn reported_record(failure: &SchedulerFailure) -> ([u8; 8], usize, ErrorCode, u32) {
+    match failure.subject {
+        FailureSubject::JobRecordRow(row) => {
+            (row.prefix, row.len, failure.code, failure.consecutive)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The keys of the job records left.
+fn record_keys(db: &Database) -> Vec<Vec<u8>> {
+    let rows = db.store_rows_for_test().unwrap();
+    let records = family(&rows, "index_jobs");
+    records.iter().map(|(key, _)| key.clone()).collect()
+}
+
+fn keys_of(jobs: &[IndexJobId]) -> Vec<Vec<u8>> {
+    let mut keys: Vec<_> = jobs
+        .iter()
+        .map(|job| job.get().to_be_bytes().to_vec())
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn a_failed_generation_with_an_unreadable_row_keeps_every_record_until_it_is_repaired() {
+    // The record the unreadable row names may carry the generation's identity or any other: nothing
+    // but the row says which record it is.
+    for own_identity in [true, false] {
+        let seed = |db: &Database| {
+            let damaged = failed_target(db, 1);
+            if !own_identity {
+                let read = db.snapshot_read().unwrap();
+                let mut record = read.index_job(damaged.job.get()).unwrap().unwrap();
+                drop(read);
+                record.index_id = IndexId(999);
+                record.generation = Generation(999);
+                let w = db.begin_write().unwrap();
+                w.set_index_job(damaged.job, &record).unwrap();
+                w.commit().unwrap();
+            }
+            let read = db.snapshot_read().unwrap();
+            let row = read
+                .index_catalog(damaged.index.get(), damaged.generation.get())
+                .unwrap()
+                .unwrap();
+            drop(read);
+            assert_eq!(row.state, IndexState::Failed);
+            assert_eq!(row.job_id, Some(damaged.job));
+            let built = build_target(db, 2);
+            run_within(db, built.job, 100, 2);
+            (damaged, row, built, build_target(db, 3))
+        };
+        let tag = format!("dr-held-{own_identity}");
+        let (owned, (damaged, row, built, healthy)) =
+            damaged_store(&tag, history(0), seed, |path, (damaged, ..)| {
+                plant(path, "index_catalog", &damaged.catalog_key(), &[0xff]);
+            });
+        let db = owned.handle();
+        let finished = built.job;
+        let key: [u8; 8] = damaged.catalog_key().try_into().unwrap();
+        let before = db.store_rows_for_test().unwrap();
+        let records = |rows: &StoreRows| {
+            [damaged.job, finished]
+                .map(|job| value_of(rows, "index_jobs", &job.get().to_be_bytes()))
+        };
+
+        let mut scheduler = first_tick(db);
+        let report = scheduler.failures();
+        scheduler.stop();
+
+        assert_eq!(report.ended_by, None, "{tag}");
+        assert_eq!(
+            reported_rows(&report),
+            [(key, 8, ErrorCode::CodecError, 1)],
+            "{tag}"
+        );
+        let all = keys_of(&[damaged.job, finished, healthy.job]);
+        assert_eq!(record_keys(db), all, "{tag}");
+        let after = db.store_rows_for_test().unwrap();
+        assert_eq!(records(&after), records(&before), "{tag}");
+        assert_eq!(value_of(&after, "index_catalog", &key), [0xff], "{tag}");
+        assert_eq!(state(db, &healthy), IndexState::Online, "{tag}");
+
+        let w = db.begin_write().unwrap();
+        w.set_index_catalog(damaged.index, damaged.generation, &row)
+            .unwrap();
+        w.commit().unwrap();
+        let mut scheduler = Scheduler::spawn(db, parked());
+        assert!(
+            wait_until_within(STOP, || record_keys(db).is_empty()),
+            "{tag}: {:?}",
+            scheduler.failures()
+        );
+        scheduler.stop();
+
+        assert_eq!(scheduler.failures().entries, [], "{tag}");
+        let rows = db.store_rows_for_test().unwrap();
+        let catalog: Vec<_> = family(&rows, "index_catalog")
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert_eq!(
+            catalog,
+            [built.catalog_key(), healthy.catalog_key()],
+            "{tag}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_row_under_a_damaged_key_still_keeps_its_record() {
+    let seed = |db: &Database| {
+        let damaged = failed_target(db, 1);
+        let (finished, _) = build(db, 2);
+        run_within(db, finished, 100, 2);
+        (damaged, finished, build_target(db, 3))
+    };
+    let (owned, (damaged, finished, healthy)) =
+        damaged_store("dr-held-key", history(0), seed, |path, (damaged, _, _)| {
+            let key = damaged.catalog_key();
+            let row = raw_row(path, "index_catalog", &key);
+            remove(path, "index_catalog", &key);
+            plant(path, "index_catalog", &key[..4], &row);
+        });
+    let db = owned.handle();
+    let before = db.store_rows_for_test().unwrap();
+    let record = damaged.job.get().to_be_bytes();
+    assert!(status(db, finished).is_some());
+
+    let mut scheduler = first_tick(db);
+    let report = scheduler.failures();
+    scheduler.stop();
+
+    assert_eq!(report.ended_by, None);
+    assert_eq!(state(db, &healthy), IndexState::Online);
+    assert_eq!(record_keys(db), keys_of(&[damaged.job]));
+    let after = db.store_rows_for_test().unwrap();
+    assert_eq!(
+        value_of(&after, "index_jobs", &record),
+        value_of(&before, "index_jobs", &record)
+    );
+}
+
+#[test]
+fn records_pruning_cannot_use_are_left_and_not_counted() {
+    const UNREADABLE: u32 = 100;
+    const SHORT: [u8; 3] = [0, 0, 1];
+    let seed = |db: &Database| {
+        [1, 2, 3].map(|label| {
+            let (job, _) = build(db, label);
+            run_within(db, job, 100, 2);
+            job
+        })
+    };
+    let (owned, [first, second, last]) =
+        damaged_store("dr-prune-records", history(1), seed, |path, jobs| {
+            let finished = raw_row(path, "index_jobs", &jobs[0].get().to_be_bytes());
+            plant(path, "index_jobs", &SHORT, &finished);
+            plant(path, "index_jobs", &UNREADABLE.to_be_bytes(), &[0xff]);
+        });
+    let db = owned.handle();
+    let before = db.store_rows_for_test().unwrap();
+    assert!(db.prune_index_job_history().is_err());
+    assert_eq!(db.store_rows_for_test().unwrap(), before);
+    for job in [first, second, last] {
+        assert!(status(db, job).is_some(), "{job:?}");
+    }
+
+    let mut scheduler = first_tick(db);
+    let report = scheduler.failures();
+    scheduler.stop();
+
+    assert_eq!(report.ended_by, None);
+    let mut reported: Vec<_> = report.entries.iter().map(reported_record).collect();
+    reported.sort_by_key(|record| record.1);
+    assert_eq!(
+        reported,
+        [
+            ([0, 0, 1, 0, 0, 0, 0, 0], 3, ErrorCode::Corruption, 1),
+            (
+                job_record_row(IndexJobId(UNREADABLE)),
+                4,
+                ErrorCode::CodecError,
+                1
+            ),
+        ]
+    );
+    let mut left = keys_of(&[last, IndexJobId(UNREADABLE)]);
+    left.push(SHORT.to_vec());
+    left.sort();
+    assert_eq!(record_keys(db), left);
+}
+
+#[test]
+fn the_public_pruning_within_the_cap_still_ignores_a_damaged_key() {
+    let seed = |db: &Database| {
+        let (job, _) = build(db, 1);
+        run_within(db, job, 100, 2);
+        job
+    };
+    let (owned, _) = damaged_store("dr-prune-within", history(10), seed, |path, job| {
+        let finished = raw_row(path, "index_jobs", &job.get().to_be_bytes());
+        plant(path, "index_jobs", &[0, 0, 1], &finished);
+    });
+    let db = owned.handle();
+    let before = db.store_rows_for_test().unwrap();
+
+    assert_eq!(db.prune_index_job_history().unwrap(), 0);
+
+    assert_eq!(db.store_rows_for_test().unwrap(), before);
 }

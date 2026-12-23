@@ -236,16 +236,20 @@ reported open and refuses nothing; only backup's space preflight enforces.
 - **Unreadable catalog rows.** A catalog row whose value cannot be decoded, or whose key is not
   eight bytes, is left as it is. The scheduler reports it, passes over it when it looks for due jobs
   and lists failed generations, and counts the tick like a refused one. The other readers treat the
-  two cases differently. With an undecodable value, the public due-job and reclamation calls fail,
-  and history pruning, the scheduler's included, fails before it deletes anything once it has more
-  finished job records than its bound, because it checks every row for the records to keep; a tick
-  that gets that far ends in the error after the jobs have run. With a key of the wrong width and a
-  readable value, the public due-job listing ignores the width, public reclamation fails only if the
+  two cases differently. With an undecodable value, the public due-job and reclamation calls fail.
+  History pruning checks every row for the records to keep once it has more finished job records
+  than its bound, and deletes nothing while it cannot read one, since that row may name any record:
+  the public call fails, and the scheduler holds its pruning without ending the tick, checking again
+  in each chunk. With a key of the wrong width and a readable value, the public due-job listing ignores the width, public reclamation fails only if the
   row is `Failed`, and pruning runs as usual and keeps the record a `Failed` row names.
 - **A failed generation whose records cannot be read.** When the job record a `Failed` row names, the
   row itself or the definition of its target cannot be decoded, the scheduler leaves that generation
   as it is, reports it and retires the others. The public reclamation call fails instead. A damaged
   job-id counter is shared by every generation and still ends the call and the tick.
+- **Unreadable job records.** The scheduler's pruning leaves a job record that cannot be decoded, or
+  a finished one whose key is not four bytes, as it is: it reports it, does not count it toward the
+  history bound and prunes the rest. The public pruning call fails on an undecodable record, and on a
+  damaged key once it has to list what to delete.
 - **User statements stay atomic.** An oversized supernode `DETACH DELETE` is **preflighted** and
   returns **`WriteTooLarge`** *before* it mutates the transaction (its self-loop counts once,
   ADR-052); atomic segmentation of one statement is intentionally **not** implied.

@@ -466,9 +466,10 @@ impl IndexScheduler {
 
     /// The work that is failing or being refused, as of the ticks run so far.
     ///
-    /// A complete tick drops what it no longer meets; one that was cut short, or had a whole
-    /// operation refused, only adds and updates, so an entry can outlive its cause until then. The
-    /// list holds sixteen subjects. An evicted subject restarts its count if it returns.
+    /// A complete tick drops what it no longer meets; one that was cut short, had a whole operation
+    /// refused, or found pruning held by a catalog row it cannot read, only adds and updates, so an
+    /// entry can outlive its cause until then. The list holds sixteen subjects. An evicted subject
+    /// restarts its count if it returns.
     pub fn failures(&self) -> SchedulerFailures {
         self.shared.failure_log().report()
     }
@@ -565,6 +566,8 @@ pub enum FailureSubject {
     Job(IndexJobId),
     /// A catalog row that cannot be read.
     CatalogRow(RowKey),
+    /// A job record that pruning cannot read, or a finished one under a damaged key.
+    JobRecordRow(RowKey),
     /// A failed generation that cannot be retired: one of its own records cannot be read.
     Generation {
         index: IndexId,
@@ -714,7 +717,8 @@ impl FailureLog {
 struct TickReport {
     progressed: bool,
     unfinished: bool,
-    /// Reclamation ran, the sweep went round, pruning ran and no whole operation was refused.
+    /// Reclamation ran, the sweep went round, pruning ran and was not held, and no whole operation
+    /// was refused.
     complete: bool,
     /// Every catalog row was visited: the sweep went from where it began round to where it began.
     swept: bool,
@@ -738,8 +742,9 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// history pruning) commits, rolls back or fails, and a read outside the lane, such as the scan that
 /// lists what reclamation will retire or pruning will delete, runs to its end.
 /// A resource refusal of any step is noted and the sweep carries on with the rest, as it does past a
-/// segment that failed on its own job's data ([`is_job_error`]), a catalog row that cannot be read and
-/// a generation whose own records cannot be, which are left as they are; any other error ends it.
+/// segment that failed on its own job's data ([`is_job_error`]), a catalog row or job record that
+/// cannot be read and a generation whose own records cannot be, which are left as they are; any
+/// other error ends it.
 /// `position` is where the next sweep must begin: the start
 /// of the batch being consumed, then the key after the last one examined; a sweep that ends early
 /// leaves it at the first job it did not finish, and a complete one resets it.
@@ -760,6 +765,7 @@ fn run_tick(
 ) -> Result<TickReport, StorageError> {
     shared.failure_log().begin();
     let skipped = Cell::new(false);
+    let history_held = Cell::new(false);
     let pass_over = |what: Skipped<'_>, error: &StorageError| {
         skipped.set(true);
         let subject = match what {
@@ -769,12 +775,18 @@ fn run_tick(
                 generation: Generation(generation),
             },
             Skipped::OversizedGeneration => FailureSubject::Reclamation,
+            Skipped::JobRecord(key) => FailureSubject::JobRecordRow(RowKey::of(key)),
+            Skipped::HistoryHeld(key) => {
+                history_held.set(true);
+                FailureSubject::CatalogRow(RowKey::of(key))
+            }
         };
         shared.failure_log().record(subject, error.code());
     };
     let mut result = sweep(db, shared, batch_size, position, &pass_over);
     if let Ok(report) = &mut result {
         report.unfinished |= skipped.get();
+        report.complete &= !history_held.get();
     }
     let complete = matches!(&result, Ok(report) if report.complete);
     // Only the shutdown token cancels a tick's waits, and that is no failure of the tick. A failure
@@ -912,7 +924,7 @@ fn sweep(
     // Terminal `index_jobs` history pruning rides along on the same tick (its own cheap read-only
     // pre-check makes it free when the bound already holds). Not counted toward `progressed`.
     if !shared.stop.load(Ordering::Acquire) {
-        match db.prune_index_job_history_controlled(cancel) {
+        match db.prune_index_job_history_controlled(cancel, Some(skip)) {
             Ok(_) => report.complete = report.swept && !operation_refused,
             Err(e) if is_resource_refusal(&e) => {
                 shared.left_undone(FailureSubject::Pruning, &e, &mut report);
@@ -1558,6 +1570,49 @@ mod phase5_tests {
             Database::open_with_limits(path, limits).map(Arc::new)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_tick_that_holds_pruning_drops_no_earlier_entry() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-prune-held").unwrap(),
+        );
+        let shared = SchedulerShared::new();
+        let mut earlier = None;
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let db = Database::create(path)?;
+            let job = pending(&db, 1, 1);
+            let record = break_job(&db, job);
+            run_tick(&db, &shared, 4, &mut None)?;
+            earlier = Some(job_failure(job, ErrorCode::Corruption, 1));
+            assert_eq!(report_of(&shared).entries, [earlier.unwrap()]);
+            // Repaired and finished outside the scheduler, so that pruning has a record to delete.
+            set_record(&db, job, &record);
+            run_to_end(&db, job);
+            drop(db);
+            {
+                let options = rocksdb::Options::default();
+                let families = rocksdb::DB::list_cf(&options, path).unwrap();
+                let raw = rocksdb::DB::open_cf(&options, path, &families).unwrap();
+                let catalog = raw.cf_handle("index_catalog").unwrap();
+                raw.put_cf(&catalog, [0, 0, 0, 9, 0, 0, 0, 9], [0xff])
+                    .unwrap();
+            }
+            let limits = crate::WriteLimits {
+                max_index_job_history: 0,
+                ..Default::default()
+            };
+            Database::open_with_limits(path, limits).map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+
+        let report = run_tick(db, &shared, 4, &mut None).unwrap();
+
+        assert!(report.unfinished && !report.complete);
+        let row = FailureSubject::CatalogRow(RowKey::of(&[0, 0, 0, 9, 0, 0, 0, 9]));
+        let held = failure(row, ErrorCode::CodecError, 1);
+        assert_eq!(report_of(&shared).entries, [earlier.unwrap(), held]);
     }
 
     #[test]

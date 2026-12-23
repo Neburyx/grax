@@ -628,7 +628,7 @@ fn observe(db: &Database, product: &SnapshotRead, f: &Fixture) -> Observed {
     put(
         &mut out,
         "terminal jobs",
-        terminal_index_job_count(lease).unwrap(),
+        terminal_index_job_count(lease, None).unwrap(),
     );
     put(
         &mut out,

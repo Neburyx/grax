@@ -83,7 +83,7 @@ describe('browser report', () => {
 });
 
 it('asks for every spec file to be listed, and for those that must be there', () => {
-  const both = ['frame.spec.ts', 'health.spec.ts', 'load.spec.ts', 'run.spec.ts'];
+  const both = ['frame.spec.ts', 'health.spec.ts', 'load.spec.ts', 'run.spec.ts', 'shapes.spec.ts'];
   expect(specProblems(both, both)).toEqual([]);
   for (const gone of both) {
     const rest = both.filter((name) => name !== gone);

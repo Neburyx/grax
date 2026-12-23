@@ -1,10 +1,22 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { freePort, type Options, startServer } from '../../e2e/server.ts';
 import { REPOSITORY, WORKSPACE } from '../repository.ts';
+
+const spawned = vi.hoisted((): ChildProcess[] => []);
+// Only so that a test can reach the pipes of a child.
+vi.mock('node:child_process', async (original) => {
+  const real = await original<typeof import('node:child_process')>();
+  const spawn = (...args: Parameters<typeof real.spawn>) => {
+    spawned.push(real.spawn(...args));
+    return spawned.at(-1) as ChildProcess;
+  };
+  return { ...real, spawn };
+});
 
 // Stands in for the database server: its way of running is the argument before the usual two.
 const FAKE = `
@@ -12,11 +24,13 @@ const { mkdirSync } = require('node:fs');
 const [mode, database, address] = process.argv.slice(2);
 const [host, port] = address.split(':');
 mkdirSync(database);
-if (mode === 'fail') { console.error('Error: no good'); process.exit(1); }
+if (mode === 'fail') { console.error('Error: no good ' + database, require('node:os').homedir()); process.exit(1); }
 const server = require('node:http').createServer((_, answer) => {
   if (mode === 'slow') return setTimeout(() => answer.end('{}'), 8000);
   // Gives up its port once it has answered, and stays alive.
   if (mode === 'leaves') return answer.end('{}', () => server.close(() => setInterval(() => {}, 1000)));
+  if (mode === 'drops') return answer.destroy();
+  answer.statusCode = mode === 'unwell' ? 500 : 200;
   answer.end('{}');
 });
 server.on('error', (error) => { console.error('Error: AddrInUse ' + error.code); process.exit(1); });
@@ -118,7 +132,14 @@ describe('server harness', { timeout: 60_000 }, () => {
       tries += 1;
       return freePort();
     };
-    await expect(start('fail', { port })).rejects.toThrow('no good');
+    const { message } = await start('fail', { port }).then(
+      () => new Error('started'),
+      (error: Error) => error,
+    );
+    // What the server said is quoted, without the folders it names.
+    expect(message).toContain('no good <folder>/db ~');
+    expect(message).toContain('child ended with 1');
+    expect(message).not.toContain(homedir());
     expect([tries, databases()]).toEqual([1, []]);
   });
 
@@ -131,6 +152,20 @@ describe('server harness', { timeout: 60_000 }, () => {
     ['loses its port by the time of the answer', 'leaves', { limits: SHORT }, 'not ready'],
   ])('leaves no folder when it %s', async (_, mode, options, said) => {
     await expect(start(mode, options)).rejects.toThrow(said);
+    expect(databases()).toEqual([]);
+  });
+
+  it.each([
+    ['silent', 'not listening'],
+    ['unwell', '/health answered 500'],
+    ['drops', '/health failed'],
+    ['slow', '/health gave no answer in time'],
+  ])('says of a %s server how long it looked and what it saw last', async (mode, seen) => {
+    const said = new RegExp(
+      `not ready in time: waited \\d+\\.\\d s, [1-9]\\d* probes, last: ${seen}; ` +
+        'child running \\(state \\S+, CPU [\\d:.]+\\), stopped in \\d+\\.\\d s\n',
+    );
+    await expect(start(mode, { limits: SHORT })).rejects.toThrow(said);
     expect(databases()).toEqual([]);
   });
 
@@ -153,6 +188,38 @@ describe('server harness', { timeout: 60_000 }, () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  const wait = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  it.each<[string, 'lsof' | 'health', number[], string]>([
+    ['no /health', 'lsof', [1, 0], 'no look finished'],
+    ['no second lsof', 'health', [1, 1], 'no look finished'],
+  ])('asks %s with the time all but up', async (_, slow, asked, last) => {
+    let looks = 0;
+    const owns = () => {
+      looks += 1;
+      if (slow === 'lsof') wait(SHORT.ready - 50);
+      return true;
+    };
+    const fetched = vi.fn(async () => {
+      if (slow === 'health') wait(SHORT.ready - 50);
+      return { ok: true };
+    });
+    vi.stubGlobal('fetch', fetched);
+    try {
+      await expect(start('ok', { owns, limits: SHORT })).rejects.toThrow(`last: ${last};`);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect([looks, fetched.mock.calls.length]).toEqual(asked);
+  });
+
+  it('outlives an error of a pipe to the server', async () => {
+    const server = await start('ok');
+    const { stdout, stderr } = spawned.at(-1) as ChildProcess;
+    for (const pipe of [stdout, stderr]) pipe?.emit('error', new Error('broken'));
+    await server.stop();
+    expect(databases()).toEqual([]);
   });
 
   const noLook = () => {
@@ -179,7 +246,7 @@ describe('server harness', { timeout: 60_000 }, () => {
 
   it.each([
     ['is not there', () => '', 'lsof is needed'],
-    ['does not answer', () => folder, 'not ready'],
+    ['does not answer', () => folder, '1 probes, last: lsof gave no answer'],
   ])('stops and deletes when lsof %s', async (_, path, said) => {
     const { PATH } = process.env;
     process.env.PATH = path();

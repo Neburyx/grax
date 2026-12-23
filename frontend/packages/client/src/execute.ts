@@ -123,6 +123,8 @@ async function read(
     const last = split.end();
     if (last) take(last);
   } finally {
+    // What is not read any more is left to the caller, which cancels the request.
+    reader.releaseLock();
     // Rows that came before a failure are passed on, however the bytes were cut.
     flush();
   }

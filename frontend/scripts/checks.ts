@@ -140,7 +140,13 @@ export function browserResults(suites: BrowserSuite[], path: string[] = []): Tes
 }
 
 /** Spec files that must run whatever else there is. */
-const REQUIRED_SPECS = ['frame.spec.ts', 'health.spec.ts', 'load.spec.ts', 'run.spec.ts'];
+const REQUIRED_SPECS = [
+  'frame.spec.ts',
+  'health.spec.ts',
+  'load.spec.ts',
+  'run.spec.ts',
+  'shapes.spec.ts',
+];
 
 /** The spec files of the workspace and those Playwright lists must be the same, by name. */
 export function specProblems(present: string[], listed: string[]): string[] {

@@ -36,6 +36,8 @@ export interface Served {
   method: string;
   path: string;
   status: number;
+  /** The connection ended before the answer did. */
+  cut?: true;
   /** What a request let through to `/query` asked for. Its statement is never kept. */
   sent?: Sent;
 }
@@ -135,6 +137,11 @@ export async function staticServer(folder: string, upstream?: string, port = 0) 
     // What the guard answers or forwards gets its status when the answer has gone.
     answer.on('finish', () => {
       entry.status = answer.statusCode;
+    });
+    answer.on('close', () => {
+      if (answer.writableFinished) return;
+      entry.cut = true;
+      if (answer.headersSent) entry.status = answer.statusCode;
     });
     const port = incoming.socket.localPort ?? 0;
     if (judged && url === '/query' && judge(method, url, incoming.rawHeaders, port) === 'forward') {

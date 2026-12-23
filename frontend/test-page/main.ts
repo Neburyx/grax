@@ -6,6 +6,10 @@ const element = <T extends HTMLElement>(id: string) => document.getElementById(i
 const table = element<HTMLTableElement>('result');
 const outcome = element('outcome');
 const button = element<HTMLButtonElement>('run');
+const stop = element<HTMLButtonElement>('stop');
+/** The run that Stop would end. */
+let current: Run | undefined;
+stop.addEventListener('click', () => current?.close());
 // Spaces within a value are part of it.
 table.style.whiteSpace = 'pre-wrap';
 
@@ -22,6 +26,8 @@ element('form').addEventListener('submit', async (event) => {
   button.disabled = true;
   table.replaceChildren();
   outcome.textContent = 'running';
+  delete outcome.dataset.kind;
+  delete outcome.dataset.status;
   const statement = element<HTMLTextAreaElement>('statement').value;
   const mode = element<HTMLSelectElement>('mode').value as 'read' | 'write' | 'auto';
   try {
@@ -40,10 +46,18 @@ element('form').addEventListener('submit', async (event) => {
       outcome.textContent = 'not sent';
       return;
     }
+    current = run;
+    stop.disabled = false;
     const end = await run.done;
     for (const line of linesOf(end)) add(line);
     outcome.textContent = words(end);
+    // For the browser tests: how the client told it.
+    outcome.dataset.kind = end.kind;
+    outcome.dataset.status = String(end.status);
   } finally {
+    // Not kept: a run holds what the server answered.
+    current = undefined;
+    stop.disabled = true;
     button.disabled = false;
   }
 });

@@ -6,11 +6,14 @@ import { type ChildProcess, type ChildProcessByStdio, spawn, spawnSync } from 'n
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { type AddressInfo, createServer } from 'node:net';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 
 const BUILD = ['build', '--locked', '-p', 'grax-server', '--example', 'serve'];
 const ATTEMPTS = 3;
+/** No look is begun with less than this left: it could not be answered, and would hide the last. */
+const LEAST = 100;
 
 /** Builds the server and returns the program cargo says it made. */
 export function buildServer(repository: string, target: string): string {
@@ -39,24 +42,49 @@ export async function freePort(): Promise<number> {
   return port;
 }
 
-/** Whether this process, and not some other, is the one listening. No answer in time is a no. */
-function listens(port: number, pid: number, limit: number): boolean {
+/** Whether this process, and not some other, is the one listening; nothing if lsof did not say. */
+function listens(port: number, pid: number, limit: number): boolean | undefined {
   const done = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], {
     encoding: 'utf8',
     timeout: Math.max(1, limit),
     killSignal: 'SIGKILL',
   });
-  if ((done.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return false;
+  if ((done.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return undefined;
   if (done.error) throw new Error(`lsof is needed to find the server: ${done.error.message}`);
   return done.stdout.split('\n').includes(String(pid));
 }
+
+/** Nothing if the server says it is well, else what came of asking. */
+const health = (origin: string, limit: number): Promise<string> =>
+  fetch(`${origin}/health`, { signal: AbortSignal.timeout(limit) }).then(
+    (answer) => (answer.ok ? '' : `/health answered ${answer.status}`),
+    (error: Error) =>
+      error.name === 'TimeoutError' ? '/health gave no answer in time' : '/health failed',
+  );
+
+/** What the child is doing, by its own account or else by that of `ps`. */
+function childState(child: ChildProcess): string {
+  const { exitCode, signalCode, pid } = child;
+  if (exitCode !== null || signalCode !== null) return `ended with ${signalCode ?? exitCode}`;
+  const done = spawnSync('ps', ['-o', 'state=,time=', '-p', String(pid)], {
+    encoding: 'utf8',
+    timeout: 2_000,
+    killSignal: 'SIGKILL',
+  });
+  const [state, time] = done.stdout?.trim().split(/\s+/) ?? [];
+  return time ? `running (state ${state}, CPU ${time})` : 'not seen by ps';
+}
+
+/** Why a look did not find the child listening. */
+const unheld = (held: false | undefined) =>
+  held === false ? 'not listening' : 'lsof gave no answer';
 
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 export interface Options {
   /** The server program and any arguments before the database path and the address. */
   command: string[];
-  /** Where the database folder is made. */
+  /** Where the folder for the database is made. */
   parent: string;
   port?: () => Promise<number>;
   /** Lets a test put something into the folder made for the database. */
@@ -75,7 +103,7 @@ export async function startServer(options: Options) {
   for (let attempt = 1; ; attempt++) {
     // Before the folder is made: a failure here leaves nothing behind.
     const port = await pick();
-    const directory = mkdtempSync(join(parent, 'db-'));
+    const directory = mkdtempSync(join(parent, 'grax-browser-test-db-'));
     let child: ChildProcessByStdio<null, Readable, Readable>;
     try {
       options.prepare?.(directory);
@@ -92,12 +120,15 @@ export async function startServer(options: Options) {
       throw error;
     }
     let output = '';
+    // What an error quotes names no folder of the user's.
+    const quoted = () => output.replaceAll(directory, '<folder>').replaceAll(homedir(), '~');
     const keep = (part: Buffer) => {
       output = `${output}${part}`.slice(-4_000);
     };
-    child.stdout.on('data', keep);
-    child.stderr.on('data', keep);
-    child.on('error', (error) => keep(Buffer.from(error.message)));
+    // An error of the child or of a pipe to it is quoted with what it said, and ends nothing.
+    const failed = (error: NodeJS.ErrnoException) => keep(Buffer.from(`${error.code}`));
+    child.on('error', failed);
+    for (const pipe of [child.stdout, child.stderr]) pipe.on('data', keep).on('error', failed);
     const end = ended(child, stop);
     const { close, begun } = guardAgainstInterrupt(child, directory, remove, end);
     const over = () => child.exitCode !== null || child.signalCode !== null;
@@ -113,23 +144,34 @@ export async function startServer(options: Options) {
       } finally {
         await close();
       }
-      if (lost) throw new Error(`the server ${lost}\n${output}`);
+      if (lost) throw new Error(`the server ${lost}\n${quoted()}`);
     };
 
     const origin = `http://127.0.0.1:${port}`;
-    const deadline = Date.now() + ready;
+    const began = Date.now();
+    const deadline = began + ready;
+    let probes = 0;
+    let last = 'no look finished';
+    const timeLeft = () => deadline - Date.now() > LEAST;
     const holds = (pid: number) => owns(port, pid, deadline - Date.now());
     try {
-      while (!over() && Date.now() < deadline) {
-        if (child.pid && holds(child.pid)) {
-          const left = Math.max(1, Math.min(request, deadline - Date.now()));
-          const answer = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(left) })
-            .then((response) => response.ok)
-            .catch(() => false);
-          // Whoever answered: by the child only if it holds the port still, which also says
-          // that it lives. The time is looked at last, after all that can take some.
-          if (answer && holds(child.pid) && Date.now() < deadline) {
-            return { origin, directory, pid: child.pid, stop: stopServer };
+      // The time is looked at before every question; without it, what was last seen stays.
+      while (!over() && timeLeft()) {
+        probes += 1;
+        const { pid = 0 } = child;
+        const held = pid ? holds(pid) : false;
+        if (!held) last = unheld(held);
+        else if (timeLeft()) {
+          const unwell = await health(origin, Math.min(request, deadline - Date.now()));
+          if (unwell) last = unwell;
+          else if (timeLeft()) {
+            // Whoever answered: by the child only if it holds the port still, which also says
+            // that it lives. The time is looked at last, after all that can take some.
+            const still = holds(pid);
+            if (still && Date.now() < deadline) {
+              return { origin, directory, pid, stop: stopServer };
+            }
+            last = still ? 'confirmed only after the time was up' : unheld(still);
           }
         }
         await pause(50);
@@ -139,10 +181,19 @@ export async function startServer(options: Options) {
       throw error;
     }
     const exited = over();
+    // Seen before it is stopped.
+    const waited = ((Date.now() - began) / 1_000).toFixed(1);
+    const state = childState(child);
+    const stopping = Date.now();
     await close();
+    const stopped = ((Date.now() - stopping) / 1_000).toFixed(1);
     // Only a port taken between the probe and the start is worth another try.
     if (!exited || !output.includes('AddrInUse') || attempt === ATTEMPTS) {
-      throw new Error(`the server ${exited ? 'ended' : 'was not ready in time'}\n${output}`);
+      const how = exited ? 'ended' : 'was not ready in time';
+      throw new Error(
+        `the server ${how}: waited ${waited} s, ${probes} probes, last: ${last}; ` +
+          `child ${state}, stopped in ${stopped} s\n${quoted()}`,
+      );
     }
   }
 }

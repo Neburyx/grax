@@ -37,12 +37,39 @@ async function run(pieces: (string | Uint8Array)[], status = 200, signal?: Abort
     (message) => posted.push(message),
   );
   const last = posted.at(-1);
-  return { asked, posted, end: last?.type === 'end' ? last.end : undefined };
+  return { asked, body, posted, end: last?.type === 'end' ? last.end : undefined };
 }
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('a run in the worker', () => {
+  it('has posted the rows before the connection breaks', async () => {
+    const pieces = [new TextEncoder().encode(`${header}${row}`)];
+    const posted: FromWorker[] = [];
+    let atBreak: string[] = [];
+    const reading = {
+      // Asked only when a read waits, so that the piece before has been dealt with.
+      pull(stream: ReadableStreamDefaultController<Uint8Array>) {
+        const piece = pieces.shift();
+        if (piece) return stream.enqueue(piece);
+        atBreak = posted.map((message) => message.type);
+        stream.error(new TypeError('network'));
+      },
+    };
+    const body = new ReadableStream<Uint8Array>(reading, { highWaterMark: 0 });
+    vi.stubGlobal('fetch', async () => new Response(body));
+    await execute(
+      { type: 'start', runId: 7, queryHandle: HANDLE, body: 'the body' },
+      new AbortController().signal,
+      (message) => posted.push(message),
+    );
+    expect(atBreak).toEqual(['response', 'header', 'rows']);
+    expect(posted.map((message) => message.type)).toEqual([...atBreak, 'end']);
+    expect(posted.at(-1)).toMatchObject({
+      end: { kind: 'failure', failure: 'network', status: 200 },
+    });
+  });
+
   it('asks for NDJSON', async () => {
     const { asked } = await run([response]);
     expect(asked).toHaveBeenCalledWith('/query', expect.objectContaining({ body: 'the body' }));
@@ -106,6 +133,16 @@ describe('a run in the worker', () => {
       failure: 'malformed',
       status: 200,
     });
+  });
+
+  it.each<[string, string, boolean]>([
+    ['cancels the request when the answer is refused', `${header}nonsense\n`, true],
+    ['cancels nothing when the answer is whole', response, false],
+  ])('lets go of the body and %s', async (_, text, cancelled) => {
+    const { asked, body } = await run([text]);
+    const [[, init]] = asked.mock.calls as unknown as [[string, RequestInit]];
+    expect(init.signal?.aborted).toBe(cancelled);
+    expect(body.locked).toBe(false);
   });
 
   it('tells a lost connection and an abort apart, and says nothing else', async () => {

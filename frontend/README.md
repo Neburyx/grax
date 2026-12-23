@@ -45,8 +45,9 @@ count and time. It starts and ends only with every change outside `frontend/` co
 aside.
 
 `browser` builds the database server from this checkout (minutes and gigabytes the first time, in
-`target/frontend/cargo/`), starts it on a database made for the run and deletes that afterwards (a run that is killed or ends abruptly can leave the
-folder in `target/frontend/test-db/`). It
+`target/frontend/cargo/`), starts it on a database made for the run and deletes that afterwards. The database is in a
+`grax-browser-test-db-*` folder under the system's temporary folder, which a run that is killed or
+ends abruptly can leave there. It
 needs `cargo` and `lsof`, and refuses uncommitted changes to the Rust files: if you change those and
 `frontend/` together, commit the Rust part before running it.
 
@@ -63,4 +64,5 @@ also refuses inline code, `eval`, telemetry calls and external references in wha
 loads the built page from a server on 127.0.0.1 that sends the database server's page headers, allows
 requests for built files only (the page must set `data-ready` on its root element when its first
 work is done), fails on any policy violation (in workers too), and limits what was loaded to 1,048,576 bytes gzipped. Built and test output goes to
-`target/frontend/` in the repository root; a file written anywhere else fails the gate.
+`target/frontend/` in the repository root; a file written anywhere else fails the gate, except the
+browser tests' database.

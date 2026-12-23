@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use grax::log::{BoundedLogController, BoundedLogJoinError, BoundedLogStartError, LogConfig};
 use grax::Database;
@@ -685,6 +686,7 @@ impl ExecutionService {
         service_guard: ActiveServiceGuardCell,
         read_guard: ActiveServiceGuardCell,
         write_record: Option<Arc<WriteRecord>>,
+        reader_drain: Option<Duration>,
     ) -> ShutdownCoordinator {
         let close_admission_lifecycle = lifecycle.clone();
         let close_admission_record = write_record.clone();
@@ -726,9 +728,20 @@ impl ExecutionService {
                     .join()
                     .map_err(|error| ShutdownActionError::new(error.to_string()))
             }), // StopScheduler
+            // A hosted service gives up on a reader at its deadline; the reader keeps its own shares
+            // of the database. Commits, above, are never given up on.
             Box::new(move || {
-                drain_readers_lifecycle.wait_for_class_drained(WorkClass::Reader);
-                Ok(())
+                let Some(limit) = reader_drain else {
+                    drain_readers_lifecycle.wait_for_class_drained(WorkClass::Reader);
+                    return Ok(());
+                };
+                let deadline = Instant::now() + limit;
+                if drain_readers_lifecycle.wait_for_class_drained_until(WorkClass::Reader, deadline)
+                {
+                    Ok(())
+                } else {
+                    Err(ShutdownActionError::timed_out())
+                }
             }), // DrainReaders
             // JoinWriter (Phase 5 Slice 20.2-S3p): explicitly close the dedicated writer-lane clone's
             // submission sender and join its real `grax-writer` OS thread. `writer_lane` is a cheap
@@ -762,9 +775,11 @@ impl ExecutionService {
             // ReleaseBackend (Q27): release both db clones first, then both guard shares. That order
             // is required: `DatabaseCell::acquire` takes a guard share while it holds a database
             // cell, and relies on that database cell being emptied before any guard cell is.
-            // Db releases first: by slot-9 entry, admission is sealed and every reader/writer is
-            // drained; clone_db() can never be called again. Guard releases last: db.is_serving()
-            // stays true during the db-clone teardown, clearing only when the last Arc<Guard> drops.
+            // Db releases first: by slot-9 entry, admission is sealed and every writer is drained, so
+            // no new database clone can be taken. A hosted drain that timed out leaves readers
+            // registered, each holding its own database and guard shares. Guard releases last:
+            // db.is_serving() stays true during the db-clone teardown, clearing only when the last
+            // Arc<Guard> drops.
             Box::new(move || {
                 read_db_cell.release();
                 service_db_cell.release();
@@ -863,6 +878,7 @@ impl ExecutionService {
             service_guard.clone(),
             read_guard,
             write_record,
+            hosted.map(|options| options.deadlines.reader_drain),
         );
         Self::finish_start(
             service_db_cell,
@@ -1135,7 +1151,7 @@ impl ExecutionService {
     }
 
     #[cfg(test)]
-    fn start_hooked(
+    pub(crate) fn start_hooked(
         db: Database,
         config: ServerConfig,
         read_hook: TestHook,

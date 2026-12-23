@@ -101,11 +101,260 @@ pub(crate) fn bounded(scenario: impl FnOnce() + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lifecycle::ShutdownResult;
+    use crate::lifecycle::{
+        Lifecycle, ShutdownReport, ShutdownResult, ShutdownStatus, ShutdownStep, StepOutcome,
+        TestEvent, WorkClass,
+    };
+    use crate::read_executor::TestHook;
+    use crate::writer::WriterHook;
     use crate::{ExecutionService, ServerConfig};
     use grax::Database;
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+    use std::collections::HashMap;
+    use std::future::Future;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::pin::Pin;
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Instant;
+
+    const BOUND: Duration = Duration::from_secs(10);
+    /// Short, for a drain that is meant to give up.
+    const DEADLINE: Duration = Duration::from_millis(200);
+
+    /// Removes the database on drop, so it is declared before whatever still uses it.
+    struct Scratch(TemporaryCleanupAuthority);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let removed = self.0.checked_cleanup();
+            if !std::thread::panicking() {
+                removed.expect("clean up temporary database");
+            }
+        }
+    }
+
+    fn reader_drain(limit: Duration) -> HostedOptions {
+        with(|d| d.reader_drain = limit)
+    }
+
+    /// A hosted service with test hooks, over a new database.
+    fn hooked(
+        tag: &str,
+        read_hook: TestHook,
+        lifecycle: Lifecycle,
+        limit: Duration,
+    ) -> (Scratch, Arc<ExecutionService>) {
+        let cleanup = temporary(tag);
+        let db = Database::create(cleanup.path().expect("reserved path")).expect("create database");
+        let service = ExecutionService::start_hooked(
+            db,
+            ServerConfig::default(),
+            read_hook,
+            WriterHook::default(),
+            lifecycle,
+            Some(reader_drain(limit)),
+        )
+        .expect("hosted start");
+        (Scratch(cleanup), service)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+    }
+
+    fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Shut down on another thread, so that a failing test still drops what holds the drain.
+    fn shut_down(service: &Arc<ExecutionService>) -> Receiver<ShutdownReport> {
+        let service = Arc::clone(service);
+        let (report_tx, report) = mpsc::channel();
+        std::thread::spawn(move || {
+            service.shutdown();
+            report_tx.send(service.shutdown_coordinator().project_shutdown_report())
+        });
+        report
+    }
+
+    fn wait_until_parked(events: &Receiver<TestEvent>, class: WorkClass) {
+        while events.recv_timeout(BOUND).expect("the drain parks")
+            != TestEvent::ClassWaitParked(class)
+        {}
+    }
+
+    /// All nine steps completed, but for the reader drain ending as `drain`.
+    fn outcomes(drain: StepOutcome) -> Vec<(ShutdownStep, StepOutcome)> {
+        ShutdownStep::ALL
+            .iter()
+            .map(|&step| match step {
+                ShutdownStep::DrainReaders => (step, drain),
+                _ => (step, StepOutcome::Completed),
+            })
+            .collect()
+    }
+
+    fn assert_drain_timed_out(report: &ShutdownReport) {
+        assert_eq!(report.status(), ShutdownStatus::Failed);
+        assert_eq!(report.failed_step(), Some(ShutdownStep::DrainReaders));
+        assert_eq!(report.step_outcomes(), outcomes(StepOutcome::TimedOut));
+    }
+
+    #[test]
+    fn a_parked_read_times_out_the_drain_and_later_steps_run() {
+        bounded(|| {
+            let cleanup = temporary("parked-read");
+            let db =
+                Database::create(cleanup.path().expect("reserved path")).expect("create database");
+            let _scratch = Scratch(cleanup);
+            let service =
+                ExecutionService::start_hosted(db, ServerConfig::default(), reader_drain(DEADLINE))
+                    .expect("hosted start");
+            let runtime = runtime();
+            let hold = service.hold_reads_until_dropped();
+            let _context = runtime.enter();
+            let mut read = Box::pin(service.execute_read("RETURN 1".to_owned(), HashMap::new()));
+            assert!(poll_once(&mut read).is_pending());
+            while hold.parked() != 1 {
+                std::thread::yield_now();
+            }
+
+            let started = Instant::now();
+            let report = shut_down(&service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns over a parked read");
+
+            assert!(started.elapsed() >= DEADLINE);
+            assert_drain_timed_out(&report);
+            assert_eq!(hold.parked(), 1, "the read was not interrupted");
+            drop(hold);
+            drop(runtime.block_on(read));
+        });
+    }
+
+    #[test]
+    fn a_retained_stream_times_out_the_drain_and_keeps_its_rows() {
+        bounded(|| {
+            let (done_tx, done) = mpsc::channel();
+            let mut read_hook = TestHook::default();
+            read_hook.completed = Some(done_tx);
+            let (_scratch, service) =
+                hooked("retained-stream", read_hook, Lifecycle::new(), DEADLINE);
+            let runtime = runtime();
+            runtime
+                .block_on(service.execute_write("CREATE (:L)".to_owned(), HashMap::new()))
+                .expect("write");
+            let mut handle = runtime
+                .block_on(service.execute_read("MATCH (n) RETURN n".to_owned(), HashMap::new()))
+                .expect("read");
+            done.recv_timeout(BOUND).expect("the producer exits");
+
+            let report = shut_down(&service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns over a retained stream");
+
+            assert_drain_timed_out(&report);
+            let lifecycle = service.shutdown_coordinator().lifecycle();
+            assert_eq!(lifecycle.registered_work_count(WorkClass::Reader), 1);
+            let batch = runtime
+                .block_on(handle.next_batch())
+                .expect("the buffered batch is readable")
+                .expect("one batch was buffered");
+            assert_eq!(batch.rows().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_held_commit_is_waited_for_past_the_reader_deadline() {
+        bounded(|| {
+            struct Release(grax_storage::FaultPlan);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.release_blocked_commit();
+                }
+            }
+
+            let cleanup = temporary("held-commit");
+            let plan = grax_storage::FaultPlan::new();
+            let storage = grax_storage::Database::create_with_fault_plan_for_test(
+                cleanup.path().expect("reserved path"),
+                plan.clone(),
+            )
+            .expect("create gated storage");
+            let db = Database::from_storage_for_test(storage).expect("wrap gated database");
+            let _scratch = Scratch(cleanup);
+            let (events_tx, events) = mpsc::channel();
+            let service = ExecutionService::start_hooked(
+                db,
+                ServerConfig::default(),
+                TestHook::default(),
+                WriterHook::default(),
+                Lifecycle::new_with_test_event_sender(events_tx),
+                Some(reader_drain(DEADLINE)),
+            )
+            .expect("hosted start");
+            let _release = Release(plan.clone());
+
+            plan.arm_blocked_commit();
+            let mut write =
+                Box::pin(service.execute_write("CREATE (:L)".to_owned(), HashMap::new()));
+            assert!(poll_once(&mut write).is_pending());
+            plan.wait_until_blocked_commit_arrived();
+            let shutdown = shut_down(&service);
+            wait_until_parked(&events, WorkClass::Writer);
+
+            assert!(
+                shutdown.recv_timeout(DEADLINE * 3).is_err(),
+                "shutdown gave up on a commit"
+            );
+            assert_eq!(service.shutdown_coordinator().barriers().len(), 3);
+            plan.release_blocked_commit();
+            runtime().block_on(write).expect("the commit's own outcome");
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+            assert_eq!(report.status(), ShutdownStatus::Stopped);
+            assert_eq!(report.step_outcomes(), outcomes(StepOutcome::Completed));
+        });
+    }
+
+    #[test]
+    fn a_read_that_ends_in_time_completes_the_drain() {
+        bounded(|| {
+            let (events_tx, events) = mpsc::channel();
+            let lifecycle = Lifecycle::new_with_test_event_sender(events_tx);
+            // The longest deadline: a wait that sleeps it out cannot pass.
+            let (_scratch, service) = hooked(
+                "read-in-time",
+                TestHook::default(),
+                lifecycle,
+                Duration::from_secs(3600),
+            );
+            let runtime = runtime();
+            let hold = service.hold_reads_until_dropped();
+            let _context = runtime.enter();
+            let mut read = Box::pin(service.execute_read("RETURN 1".to_owned(), HashMap::new()));
+            assert!(poll_once(&mut read).is_pending());
+            while hold.parked() != 1 {
+                std::thread::yield_now();
+            }
+
+            let shutdown = shut_down(&service);
+            wait_until_parked(&events, WorkClass::Reader);
+            drop(hold);
+            // The read lets go once its result has been taken and dropped.
+            drop(runtime.block_on(read));
+            let report = shutdown.recv_timeout(BOUND).expect("the drain wakes");
+
+            assert_eq!(report.status(), ShutdownStatus::Stopped);
+            assert_eq!(report.step_outcomes(), outcomes(StepOutcome::Completed));
+        });
+    }
 
     fn temporary(tag: &str) -> TemporaryCleanupAuthority {
         TemporaryCleanupAuthority::new(

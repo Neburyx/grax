@@ -34,6 +34,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
 
@@ -591,12 +592,36 @@ impl Lifecycle {
     /// that takes; a leaked registration must surface as a shutdown that never completes, never a
     /// falsely completed barrier.
     pub(crate) fn wait_for_class_drained(&self, class: WorkClass) {
+        self.wait_for_class(class, None);
+    }
+
+    /// The bounded form, for work a hosted shutdown may give up on. False if `class` still has a
+    /// registration at `deadline`.
+    pub(crate) fn wait_for_class_drained_until(&self, class: WorkClass, deadline: Instant) -> bool {
+        self.wait_for_class(class, Some(deadline))
+    }
+
+    fn wait_for_class(&self, class: WorkClass, deadline: Option<Instant>) -> bool {
         let mut data = lock_state(&self.inner);
         while class_count(&data, class) != 0 {
+            let remaining = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+            if remaining == Some(Duration::ZERO) {
+                return false;
+            }
             #[cfg(test)]
             self.emit_event(TestEvent::ClassWaitParked(class));
-            data = wait_state(&self.inner.work_changed, data);
+            data = match remaining {
+                None => wait_state(&self.inner.work_changed, data),
+                Some(remaining) => {
+                    self.inner
+                        .work_changed
+                        .wait_timeout(data, remaining)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
         }
+        true
     }
 
     #[cfg(test)]
@@ -661,12 +686,22 @@ impl ShutdownStep {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ShutdownActionError {
     message: Arc<str>,
+    timed_out: bool,
 }
 
 impl ShutdownActionError {
     pub(crate) fn new(message: impl Into<Arc<str>>) -> Self {
         ShutdownActionError {
             message: message.into(),
+            timed_out: false,
+        }
+    }
+
+    /// The step gave up waiting at its deadline.
+    pub(crate) fn timed_out() -> Self {
+        ShutdownActionError {
+            timed_out: true,
+            ..Self::new("shutdown step deadline reached")
         }
     }
 }
@@ -676,6 +711,7 @@ impl ShutdownActionError {
 pub(crate) enum ShutdownStepOutcome {
     Completed,
     Failed(ShutdownActionError),
+    TimedOut,
     Panicked,
     Invariant(&'static str),
 }
@@ -691,6 +727,7 @@ pub(crate) struct ShutdownBarrier {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ShutdownFailureCause {
     Action(ShutdownActionError),
+    TimedOut,
     Panicked,
     Invariant(&'static str),
 }
@@ -1515,6 +1552,7 @@ fn failure_cause(outcome: ShutdownStepOutcome) -> ShutdownFailureCause {
             unreachable!("failure_cause is only called for a non-Completed outcome")
         }
         ShutdownStepOutcome::Failed(error) => ShutdownFailureCause::Action(error),
+        ShutdownStepOutcome::TimedOut => ShutdownFailureCause::TimedOut,
         ShutdownStepOutcome::Panicked => ShutdownFailureCause::Panicked,
         ShutdownStepOutcome::Invariant(reason) => ShutdownFailureCause::Invariant(reason),
     }
@@ -1524,6 +1562,7 @@ fn public_outcome(barrier: &ShutdownBarrier) -> StepOutcome {
     match barrier.outcome {
         ShutdownStepOutcome::Completed => StepOutcome::Completed,
         ShutdownStepOutcome::Failed(_) => StepOutcome::Failed(action_failure_cause(barrier.step)),
+        ShutdownStepOutcome::TimedOut => StepOutcome::TimedOut,
         ShutdownStepOutcome::Panicked => StepOutcome::Failed(FailureCause::Panicked),
         ShutdownStepOutcome::Invariant(_) => StepOutcome::Failed(FailureCause::ActionFailed),
     }
@@ -1588,7 +1627,11 @@ fn run_action(slot: &mut Option<ShutdownAction>) -> ShutdownStepOutcome {
             if let Err(payload) = drop_result {
                 dispose_payload(payload);
             }
-            ShutdownStepOutcome::Failed(error)
+            if error.timed_out {
+                ShutdownStepOutcome::TimedOut
+            } else {
+                ShutdownStepOutcome::Failed(error)
+            }
         }
         Err(payload) => {
             dispose_payload(payload);

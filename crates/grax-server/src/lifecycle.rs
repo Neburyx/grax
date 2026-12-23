@@ -29,6 +29,7 @@
 //! `ShutdownCoordinator`/`Lifecycle`) a real, live, non-test caller. Any item still dead after that
 //! wiring carries its own narrow, individually justified `#[allow(dead_code)]`.
 
+use crate::hosted::DurableWork;
 use crate::writer::{WriteRecord, WritesAtShutdown};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -297,6 +298,26 @@ struct LifecycleInner {
     handoff_changed: Condvar,
     #[cfg(test)]
     hook: Option<TestHook>,
+    #[cfg(test)]
+    durable: Mutex<DurableTest>,
+}
+
+/// One of the operations a hosted shutdown must finish before anything is closed.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DurableOp {
+    Seal,
+    Cancel,
+    Commits,
+    Scheduler,
+    Writer,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct DurableTest {
+    faults: Vec<(DurableOp, Option<Arc<TestGate>>, bool)>,
+    ran: Vec<DurableOp>,
 }
 
 struct LifecycleData {
@@ -309,7 +330,7 @@ struct LifecycleData {
     /// observation compiled out of production; not consulted by any admission/drain/shutdown decision.
     #[cfg(test)]
     registration_kind_history: Vec<WorkKind>,
-    /// Monotonic: set once by `publish_draining` while still `Running`, never reset (Phase 5 Slice
+    /// Monotonic: set by `seal_admission`, never reset (Phase 5 Slice
     /// 20.3-Q02). Once true, every subsequent `begin_submission`/new registration is rejected without
     /// acquiring anything.
     handoffs_sealed: bool,
@@ -400,6 +421,8 @@ impl Lifecycle {
                 handoff_changed: Condvar::new(),
                 #[cfg(test)]
                 hook,
+                #[cfg(test)]
+                durable: Mutex::default(),
             }),
         }
     }
@@ -624,6 +647,127 @@ impl Lifecycle {
         true
     }
 
+    /// Seal admission, wait out the submissions already won, and publish `Running → Draining`.
+    /// Safe to repeat in any state.
+    ///
+    /// Phase 5 Slice 20.3-Q02: sealing and publication are no longer one instant. Once `Running` is
+    /// observed, `handoffs_sealed` is set FIRST (permanently — no later registration/handoff can ever
+    /// win again), then this waits for every currently WON `SubmissionGuard` to drop before writing
+    /// `Draining`. A winning guard therefore always completes its nonblocking submission strictly
+    /// before `Draining` becomes visible; a handoff that loses the seal race is rejected immediately
+    /// and never waits or retries. Pending (not-yet-activated) handoffs are deliberately excluded from
+    /// this predicate — see `LifecycleData::active_handoffs`'s own doc comment.
+    pub(crate) fn seal_admission(&self) {
+        #[cfg(test)]
+        self.durable_fault_point(DurableOp::Seal);
+        #[cfg(test)]
+        let gate = self.closure_gate();
+        #[cfg(test)]
+        self.emit_event(TestEvent::ClosureLockAttempted);
+        {
+            let mut data = lock_state(&self.inner);
+            #[cfg(test)]
+            if let Some(gate) = &gate {
+                gate.enter();
+            }
+            data.handoffs_sealed = true;
+            #[cfg(test)]
+            self.emit_event(TestEvent::HandoffsSealed);
+            while !data.active_handoffs.is_empty() {
+                #[cfg(test)]
+                self.emit_event(TestEvent::HandoffSealWaitParked(data.active_handoffs.len()));
+                data = wait_state(&self.inner.handoff_changed, data);
+            }
+            if data.state == LifecycleState::Running {
+                data.state = LifecycleState::Draining;
+            }
+        }
+        #[cfg(test)]
+        self.durable_ran(DurableOp::Seal);
+    }
+
+    /// True once no registration can succeed and no submission handoff is active.
+    pub(crate) fn admission_sealed(&self) -> bool {
+        self.sealed_writer_count().is_some()
+    }
+
+    /// Snapshot every registered token under the lock, release it, then cancel
+    /// each token outside the lock with a per-token panic boundary. Returns whether every cancellation
+    /// completed without unwinding. The barrier is recorded by the caller only after this returns, so
+    /// the record is causally later than the whole cancellation fan-out (D10).
+    pub(crate) fn cancel_registered_work(&self) -> bool {
+        let snapshot: Vec<CancellationToken> = {
+            let data = lock_state(&self.inner);
+            data.work
+                .values()
+                .map(|work| work.cancellation.clone())
+                .collect()
+        };
+        let mut ok = true;
+        for token in snapshot {
+            if !isolate(|| token.cancel()) {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// Make the next `op` wait at `hold`, then panic if `panic`, before it does anything.
+    #[cfg(test)]
+    pub(crate) fn arm_durable_fault(
+        &self,
+        op: DurableOp,
+        hold: Option<Arc<TestGate>>,
+        panic: bool,
+    ) {
+        let mut test = self
+            .inner
+            .durable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        test.faults.push((op, hold, panic));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn durable_fault_point(&self, op: DurableOp) {
+        let fault = {
+            let mut test = self
+                .inner
+                .durable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let armed = test.faults.iter().position(|fault| fault.0 == op);
+            armed.map(|index| test.faults.remove(index))
+        };
+        if let Some((_, hold, panic)) = fault {
+            if let Some(hold) = hold {
+                hold.enter();
+            }
+            assert!(!panic, "injected fault in {op:?}");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn durable_ran(&self, op: DurableOp) {
+        let mut test = self
+            .inner
+            .durable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        test.ran.push(op);
+    }
+
+    /// The operations that really ran, in order.
+    #[cfg(test)]
+    pub(crate) fn durable_runs(&self) -> Vec<DurableOp> {
+        let test = self
+            .inner
+            .durable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        test.ran.clone()
+    }
+
     #[cfg(test)]
     fn emit_event(&self, event: TestEvent) {
         emit_event(&self.inner, event);
@@ -789,9 +933,26 @@ pub struct ShutdownReport {
     barrier_steps: Vec<ShutdownStep>,
     step_outcomes: Vec<(ShutdownStep, StepOutcome)>,
     writes_at_shutdown: Option<WritesAtShutdown>,
+    durable_work_settled: Option<bool>,
+    steps_finished_late: Option<Vec<ShutdownStep>>,
 }
 
 impl ShutdownReport {
+    /// The steps whose work was still missing when they ended and was done by a later step, as of
+    /// when the report was made. A step that failed only after its work is not listed. `None` for a
+    /// service started with [`ExecutionService::start`](crate::ExecutionService::start).
+    pub fn steps_finished_late(&self) -> Option<&[ShutdownStep]> {
+        self.steps_finished_late.as_deref()
+    }
+
+    /// Whether, when the report was made, admission was sealed, commits were drained and the
+    /// scheduler and writer threads were joined. It can be true with a failed step, when a later
+    /// step finished the work. `None` for a service started with
+    /// [`ExecutionService::start`](crate::ExecutionService::start).
+    pub fn durable_work_settled(&self) -> Option<bool> {
+        self.durable_work_settled
+    }
+
     /// The writes a hosted shutdown waited for, and how each ended. `None` for a service started
     /// with [`ExecutionService::start`](crate::ExecutionService::start), and for a run in which
     /// admission was never confirmed sealed.
@@ -924,6 +1085,13 @@ struct ShutdownRun {
     write_record: Option<Arc<WriteRecord>>,
     /// Taken from the record as the result is published.
     writes_at_shutdown: Option<WritesAtShutdown>,
+    /// Set for a hosted service.
+    durable: Option<Arc<DurableWork>>,
+    /// Steps that ended with their own durable work not done.
+    missed: Vec<ShutdownStep>,
+    /// Read from it as the result is published, like `steps_finished_late`.
+    durable_work_settled: Option<bool>,
+    steps_finished_late: Option<Vec<ShutdownStep>>,
     #[cfg(test)]
     faults: Vec<FaultPoint>,
     /// Entered by the first fault to fire, before it panics.
@@ -1007,6 +1175,10 @@ impl ShutdownCoordinator {
                     current_step: ShutdownStep::StopListeners,
                     write_record: None,
                     writes_at_shutdown: None,
+                    durable: None,
+                    missed: Vec::new(),
+                    durable_work_settled: None,
+                    steps_finished_late: None,
                     #[cfg(test)]
                     faults: Vec::new(),
                     #[cfg(test)]
@@ -1022,6 +1194,24 @@ impl ShutdownCoordinator {
     /// Have the report carry what `record` holds when the result is published.
     pub(crate) fn report_writes_from(&self, record: Arc<WriteRecord>) {
         lock_run(&self.inner).write_record = Some(record);
+    }
+
+    /// Track the durable work of a hosted service.
+    pub(crate) fn track_durable_work(&self, durable: Arc<DurableWork>) {
+        lock_run(&self.inner).durable = Some(durable);
+    }
+
+    /// Finish what a completed run left unfinished. False before the result is published, so this
+    /// never starts or races a shutdown.
+    pub(crate) fn finish_durable_work(&self) -> bool {
+        let durable = {
+            let run = lock_run(&self.inner);
+            if !matches!(run.phase, ShutdownPhase::Complete(_)) {
+                return false;
+            }
+            run.durable.clone()
+        };
+        durable.is_some_and(|durable| durable.finish())
     }
 
     /// A clone of the one state/admission object owned by this coordinator.
@@ -1074,6 +1264,8 @@ impl ShutdownCoordinator {
             barrier_steps,
             step_outcomes,
             writes_at_shutdown: run.writes_at_shutdown.clone(),
+            durable_work_settled: run.durable_work_settled,
+            steps_finished_late: run.steps_finished_late.clone(),
         }
     }
 
@@ -1253,7 +1445,16 @@ impl ShutdownCoordinator {
             // Core atomically publishes `Draining`, closing admission.
             ShutdownStep::CloseAdmission => self.publish_draining(),
             // Core snapshots and cancels every registered token outside the lock.
-            ShutdownStep::CancelWork => self.cancel_registered_work(),
+            ShutdownStep::CancelWork => {
+                let durable = lock_run(&self.inner).durable.clone();
+                let Some(durable) = durable else {
+                    return self.inner.lifecycle.cancel_registered_work();
+                };
+                // A hosted service cancels nothing until the seal is confirmed and the write
+                // record is on.
+                let mut clean = false;
+                isolate(|| clean = durable.seal()) && clean
+            }
             _ => true,
         }
     }
@@ -1343,10 +1544,21 @@ impl ShutdownCoordinator {
             Some((writes, overflow)) => (Some(writes), overflow),
             None => (None, 0),
         };
+        let (durable, mut late) = {
+            let run = lock_run(&self.inner);
+            (run.durable.clone(), run.missed.clone())
+        };
+        let settled = durable.as_ref().map(|durable| durable.settled());
+        let late = durable.map(|durable| {
+            late.retain(|&step| durable.done(step) == Some(true));
+            late
+        });
         {
             let mut run = lock_run(&self.inner);
             let mut data = lock_state(&self.inner.lifecycle.inner);
             data.state = state;
+            run.durable_work_settled = settled;
+            run.steps_finished_late = late;
             run.writes_at_shutdown = writes;
             #[cfg(test)]
             if let Some(gate) = run.publish_hold.take() {
@@ -1378,67 +1590,16 @@ impl ShutdownCoordinator {
         }
     }
 
-    /// Step 2 core operation: atomically publish `Running → Draining` under the admission lock.
-    /// Returns whether the operation completed without unwinding.
-    ///
-    /// Phase 5 Slice 20.3-Q02: sealing and publication are no longer one instant. Once `Running` is
-    /// observed, `handoffs_sealed` is set FIRST (permanently — no later registration/handoff can ever
-    /// win again), then this waits for every currently WON `SubmissionGuard` to drop before writing
-    /// `Draining`. A winning guard therefore always completes its nonblocking submission strictly
-    /// before `Draining` becomes visible; a handoff that loses the seal race is rejected immediately
-    /// and never waits or retries. Pending (not-yet-activated) handoffs are deliberately excluded from
-    /// this predicate — see `LifecycleData::active_handoffs`'s own doc comment.
+    /// Step 2 core operation: seal admission and publish `Draining`. Returns whether it completed
+    /// without unwinding.
     fn publish_draining(&self) -> bool {
         isolate(|| {
-            let lifecycle = &self.inner.lifecycle;
+            self.inner.lifecycle.seal_admission();
             #[cfg(test)]
-            let gate = lifecycle.closure_gate();
-            #[cfg(test)]
-            lifecycle.emit_event(TestEvent::ClosureLockAttempted);
-            {
-                let mut data = lock_state(&lifecycle.inner);
-                #[cfg(test)]
-                if let Some(gate) = &gate {
-                    gate.enter();
-                }
-                if data.state == LifecycleState::Running {
-                    data.handoffs_sealed = true;
-                    #[cfg(test)]
-                    lifecycle.emit_event(TestEvent::HandoffsSealed);
-                    while !data.active_handoffs.is_empty() {
-                        #[cfg(test)]
-                        lifecycle.emit_event(TestEvent::HandoffSealWaitParked(
-                            data.active_handoffs.len(),
-                        ));
-                        data = wait_state(&lifecycle.inner.handoff_changed, data);
-                    }
-                    data.state = LifecycleState::Draining;
-                }
-            }
-            #[cfg(test)]
-            lifecycle.emit_event(TestEvent::StatePublished(LifecycleState::Draining));
+            self.inner
+                .lifecycle
+                .emit_event(TestEvent::StatePublished(LifecycleState::Draining));
         })
-    }
-
-    /// Step 3 core operation: snapshot every registered token under the lock, release it, then cancel
-    /// each token outside the lock with a per-token panic boundary. Returns whether every cancellation
-    /// completed without unwinding. The barrier is recorded by the caller only after this returns, so
-    /// the record is causally later than the whole cancellation fan-out (D10).
-    fn cancel_registered_work(&self) -> bool {
-        let snapshot: Vec<CancellationToken> = {
-            let data = lock_state(&self.inner.lifecycle.inner);
-            data.work
-                .values()
-                .map(|work| work.cancellation.clone())
-                .collect()
-        };
-        let mut ok = true;
-        for token in snapshot {
-            if !isolate(|| token.cancel()) {
-                ok = false;
-            }
-        }
-        ok
     }
 
     /// Step 6 core operation: publish `Draining → Stopping` after the reader-drain action.
@@ -1458,8 +1619,13 @@ impl ShutdownCoordinator {
 
     fn record_barrier(&self, step: ShutdownStep, outcome: ShutdownStepOutcome) {
         let barrier = ShutdownBarrier { step, outcome };
+        let durable = lock_run(&self.inner).durable.clone();
+        let missed = durable.is_some_and(|durable| durable.done(step) == Some(false));
         {
             let mut run = lock_run(&self.inner);
+            if missed {
+                run.missed.push(step);
+            }
             run.barriers.push(barrier.clone());
             run.progress = StepProgress::NotStarted;
         }
@@ -2969,6 +3135,8 @@ mod phase5_tests {
                     barrier_steps: ShutdownStep::ALL.to_vec(),
                     step_outcomes: outcomes,
                     writes_at_shutdown: None,
+                    durable_work_settled: None,
+                    steps_finished_late: None,
                 };
                 let expected = (result, report);
 
@@ -3162,6 +3330,8 @@ mod phase5_tests {
                 barrier_steps: ShutdownStep::ALL[..4].to_vec(),
                 step_outcomes: outcomes,
                 writes_at_shutdown: None,
+                durable_work_settled: None,
+                steps_finished_late: None,
             };
 
             assert!(leader.is_err(), "the second unwind reaches the leader");

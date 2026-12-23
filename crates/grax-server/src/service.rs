@@ -35,7 +35,7 @@ use grax_storage::{IndexState, JobKind, StorageError};
 
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
-use crate::hosted::HostedOptions;
+use crate::hosted::{DurableWork, HostedOptions};
 use crate::lifecycle::{
     AdmissionError, Lifecycle, LifecycleState, ShutdownActionError, ShutdownActions,
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
@@ -688,6 +688,20 @@ impl ExecutionService {
         write_record: Option<Arc<WriteRecord>>,
         reader_drain: Option<Duration>,
     ) -> ShutdownCoordinator {
+        // A hosted service keeps track of what must finish before anything is closed; its steps
+        // run whatever an earlier step left unfinished.
+        let durable = write_record.clone().map(|record| {
+            Arc::new(DurableWork::new(
+                lifecycle.clone(),
+                service_db_cell.clone(),
+                service_guard.clone(),
+                writer_lane.clone(),
+                record,
+            ))
+        });
+        let (commits, scheduler, readers) = (durable.clone(), durable.clone(), durable.clone());
+        let (writer, log, release) = (durable.clone(), durable.clone(), durable.clone());
+        let scheduler_db = durable.is_none().then_some(scheduler_db);
         let close_admission_lifecycle = lifecycle.clone();
         let close_admission_record = write_record.clone();
         let finish_commits_lifecycle = lifecycle.clone();
@@ -713,7 +727,10 @@ impl ExecutionService {
             // isolation. Do not add a second cancellation authority here.
             Box::new(|| Ok(())), // CancelWork
             Box::new(move || {
-                finish_commits_lifecycle.wait_for_class_drained(WorkClass::Writer);
+                match &commits {
+                    Some(durable) => durable.drain_commits(),
+                    None => finish_commits_lifecycle.wait_for_class_drained(WorkClass::Writer),
+                }
                 Ok(())
             }), // FinishCommits
             // StopScheduler (Phase 5 Slice 20.2-S3o): request shutdown, THEN block on the true `join`
@@ -723,14 +740,22 @@ impl ExecutionService {
             // the join result): `run_action` remains the sole panic boundary and `run_shutdown` remains
             // the sole failure/barrier authority.
             Box::new(move || {
-                scheduler_db.begin_shutdown();
-                scheduler_db
-                    .join()
+                if let Some(durable) = &scheduler {
+                    return durable.join_scheduler().map_err(ShutdownActionError::new);
+                }
+                let Some(db) = &scheduler_db else {
+                    return Ok(());
+                };
+                db.begin_shutdown();
+                db.join()
                     .map_err(|error| ShutdownActionError::new(error.to_string()))
             }), // StopScheduler
             // A hosted service gives up on a reader at its deadline; the reader keeps its own shares
             // of the database. Commits, above, are never given up on.
             Box::new(move || {
+                if let Some(durable) = &readers {
+                    let _ = durable.join_scheduler();
+                }
                 let Some(limit) = reader_drain else {
                     drain_readers_lifecycle.wait_for_class_drained(WorkClass::Reader);
                     return Ok(());
@@ -750,10 +775,11 @@ impl ExecutionService {
             // panic surfaces as the writer-local `WriterJoinError`, whose display text becomes this
             // barrier's typed `ShutdownActionError` (mirroring slot 5's adapter boundary) rather than
             // being silently swallowed.
-            Box::new(move || {
-                writer_lane
+            Box::new(move || match &writer {
+                Some(durable) => durable.join_writer().map_err(ShutdownActionError::new),
+                None => writer_lane
                     .close()
-                    .map_err(|error| ShutdownActionError::new(error.to_string()))
+                    .map_err(|error| ShutdownActionError::new(error.to_string())),
             }), // JoinWriter
             // JoinLog (Phase 5 Slice 20.3-Q23): seal the service-owned bounded log controller's
             // submission handoff, drain the channel, flush, and join the worker thread. Runs after slot
@@ -762,6 +788,12 @@ impl ExecutionService {
             // `BoundedLogJoinError` becomes a `ShutdownActionError` at this adapter boundary, mirroring
             // slot 7's writer adapter. Panic recovery remains the S2 coordinator's responsibility (Q24).
             Box::new(move || {
+                if let Some(durable) = &log {
+                    let _ = durable.join_writer();
+                    if !durable.settled() {
+                        return Err(ShutdownActionError::new("durable work is unfinished"));
+                    }
+                }
                 let mut guard = log_controller
                     .lock()
                     .map_err(|_| ShutdownActionError::new("log controller mutex poisoned"))?;
@@ -781,6 +813,9 @@ impl ExecutionService {
             // db.is_serving() stays true during the db-clone teardown, clearing only when the last
             // Arc<Guard> drops.
             Box::new(move || {
+                if release.as_ref().is_some_and(|durable| !durable.settled()) {
+                    return Err(ShutdownActionError::new("durable work is unfinished"));
+                }
                 read_db_cell.release();
                 service_db_cell.release();
                 read_guard.release();
@@ -791,6 +826,9 @@ impl ExecutionService {
         let coordinator = ShutdownCoordinator::new(lifecycle, shutdown_actions);
         if let Some(record) = write_record {
             coordinator.report_writes_from(record);
+        }
+        if let Some(durable) = durable {
+            coordinator.track_durable_work(durable);
         }
         coordinator
     }
@@ -1130,7 +1168,7 @@ impl ExecutionService {
         writer_hook: WriterHook,
         lifecycle: Lifecycle,
     ) -> grax::Result<Arc<ExecutionService>> {
-        Self::start_hooked(db, config, read_hook, writer_hook, lifecycle, None)
+        Self::start_hooked(db, config, read_hook, writer_hook, lifecycle, None, None)
     }
 
     /// A hosted service with a writer hook and the production action table.
@@ -1147,6 +1185,7 @@ impl ExecutionService {
             writer_hook,
             Lifecycle::new(),
             Some(HostedOptions::default()),
+            None,
         )
     }
 
@@ -1158,6 +1197,7 @@ impl ExecutionService {
         writer_hook: WriterHook,
         lifecycle: Lifecycle,
         hosted: Option<HostedOptions>,
+        controller: Option<BoundedLogController>,
     ) -> grax::Result<Arc<ExecutionService>> {
         let fingerprint = config.fingerprint();
         let guard = db.try_claim_service(fingerprint)?;
@@ -1175,7 +1215,7 @@ impl ExecutionService {
         let service_guard = ActiveServiceGuardCell::new(guard);
         let listener_control = StopListeners::new();
         Self::start_impl(
-            None,
+            controller,
             db,
             governor,
             service_guard,
@@ -1430,6 +1470,17 @@ impl ExecutionService {
     /// publish through (Phase 5 Slice 20.2-S3m).
     pub(crate) fn listener_control(&self) -> &StopListeners {
         &self.listener_control
+    }
+
+    /// Finish what a hosted shutdown could not: seal admission, drain commits, and join the
+    /// scheduler and writer threads, running only what is still missing. Returns whether all of it
+    /// is now done.
+    ///
+    /// It blocks, so call it off the async runtime. Before shutdown has published its result it
+    /// does nothing and returns false, as it always does for a service started with
+    /// [`ExecutionService::start`]. It changes no report, closes no log and releases nothing.
+    pub fn finish_durable_work(&self) -> bool {
+        self.shutdown_coordinator.finish_durable_work()
     }
 
     /// Run or join this service's one shutdown operation (Phase 5 Slice 20.2-S3b). This synchronous

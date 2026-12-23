@@ -4,7 +4,7 @@ import type { FromWorker, RunEnd, ToWorker } from '../src/protocol.ts';
 
 const statement = { statement: 'RETURN 1', mode: 'read' } as const;
 const response = { body: { kind: 'committed' } } as never;
-const done: RunEnd = { kind: 'response', status: 200, response };
+const done: RunEnd = { kind: 'response', status: 200, response, rowsDropped: 0 };
 
 function setup() {
   const sent: ToWorker[] = [];
@@ -405,7 +405,7 @@ describe('client', () => {
   const ends: [string, boolean, object][] = [
     ['stream', true, { kind: 'stream', end: clean }],
     ['terminal', false, { kind: 'terminal', end: reason }],
-    ['response', false, { kind: 'response', response }],
+    ['response', false, { kind: 'response', response, rowsDropped: 0 }],
     ['refused', false, { kind: 'refused', error: refusal }],
     ['answer mismatch', false, { kind: 'version-mismatch', source: 'answer' }],
     ['refusal mismatch', false, { kind: 'version-mismatch', source: 'refusal' }],

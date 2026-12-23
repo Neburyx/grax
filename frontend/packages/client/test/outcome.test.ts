@@ -147,6 +147,7 @@ describe('the outcome table', () => {
       'complete',
       'complete',
     ],
+    ['a cut', { kind: 'cut' }, 'cut', 'cut'],
     ['a broken connection', failure('network'), 'failed', 'unknown'],
     ['a bad answer', failure('malformed'), 'failed', 'unknown'],
     ['an answer too large', failure('too-large'), 'failed', 'unknown'],

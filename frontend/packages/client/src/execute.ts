@@ -10,10 +10,16 @@ import {
   WireError,
 } from '@grax/wire';
 import { createSplitter, type Line } from './lines.ts';
-import type { FromWorker, Outcome, ToWorker } from './protocol.ts';
+import {
+  type FromWorker,
+  MAX_BYTES,
+  MAX_RECORD,
+  MAX_ROWS,
+  type Outcome,
+  type ToWorker,
+} from './protocol.ts';
 
-/** The longest record of a stream, and the longest answer in one line; newlines count. */
-export const MAX_RECORD = 1 << 20;
+/** The longest answer in one line; its newline counts. */
 export const MAX_ANSWER = 10 << 20;
 /** Rows are posted once their lines reach this, and at the end of every piece. */
 export const BATCH = 1 << 19;
@@ -55,6 +61,10 @@ async function read(
   let rows: Cell[][] = [];
   let bytes: number[] = [];
   let batched = 0;
+  // Of the header and the rows that are kept.
+  let keptRows = 0;
+  let keptBytes = 0;
+  let cut: Outcome | undefined;
   const flush = () => {
     if (rows.length === 0) return;
     post({ type: 'rows', runId, rows, bytes });
@@ -86,7 +96,11 @@ async function read(
     } else if (shape === 'response') {
       const response = decodeResponse(text);
       echoed(response.handle);
-      whole = { kind: 'response', response };
+      let rowsDropped = 0;
+      if ('rows' in response.body) {
+        rowsDropped = response.body.rows.splice(MAX_ROWS).length;
+      }
+      whole = { kind: 'response', response, rowsDropped };
       done = true;
     } else {
       // A record without its newline is a body that was cut.
@@ -94,8 +108,18 @@ async function read(
       const record = decodeRecord(text);
       fold.push(record);
       if (record.kind === 'header') {
+        keptBytes = line.length;
         post({ type: 'header', runId, columns: record.columns, bytes: line.length });
       } else if (record.kind === 'row') {
+        // Judged only now, so that a bad row past a limit is a failure and not a cut.
+        const full = keptRows + 1 > MAX_ROWS;
+        if (full || keptBytes + line.length > MAX_BYTES) {
+          const limit = full ? 'rows' : 'bytes';
+          cut = { kind: 'cut', limit, rows: keptRows, bytes: keptBytes };
+          return;
+        }
+        keptRows++;
+        keptBytes += line.length;
         rows.push(record.values);
         bytes.push(line.length);
         batched += line.length;
@@ -113,6 +137,8 @@ async function read(
       if (piece.done) break;
       for (const line of split.push(piece.value)) {
         take(line);
+        // Nothing after the row that passed a limit is read.
+        if (cut) return cut;
         if (batched >= BATCH) {
           flush();
           await turn();
@@ -162,6 +188,8 @@ export async function execute(
     post({ type: 'response', runId, status });
     if (!response.body) throw new WireError('syntax');
     outcome = await read(response.body, runId, queryHandle, signal, post);
+    // The rest of the answer is not wanted.
+    if (outcome.kind === 'cut') stop.abort();
   } catch (error) {
     // Whatever was still coming is not wanted.
     stop.abort();

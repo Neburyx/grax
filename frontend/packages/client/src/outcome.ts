@@ -2,7 +2,8 @@
 import type { ErrorCode, StatementMode, TerminalBody, TerminalReason } from '@grax/wire';
 import type { RunEnd } from './protocol.ts';
 
-export type State = 'complete' | 'committed' | 'stopped' | 'deadline' | 'failed' | 'unknown';
+export type State =
+  'complete' | 'cut' | 'committed' | 'stopped' | 'deadline' | 'failed' | 'unknown';
 
 export interface Verdict {
   state: State;
@@ -111,7 +112,9 @@ export function classify(mode: StatementMode, end: RunEnd): Verdict {
   switch (end.kind) {
     case 'response':
       return { state: end.response.body.kind === 'committed' ? 'committed' : 'complete' };
-    // Only a read sends a header, whatever mode it was sent in.
+    // Only a read sends a header, whatever mode it was sent in. A cut comes after one.
+    case 'cut':
+      return { state: 'cut' };
     case 'stream':
       return ofBody(end.end.body, 0);
     case 'terminal':

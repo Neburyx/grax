@@ -5,9 +5,12 @@ A pnpm workspace with two packages:
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
-`test-page/` is a minimal page that runs a statement through the client. The client sets no limit on the
-rows of a result yet: it is for this page only. It says of each run whether the statement is complete,
-committed, stopped, past its deadline, failed, or *unknown*: it may or may not have taken effect.
+`test-page/` is a minimal page that runs a statement through the client. Of a streamed result the client
+keeps at most 10,000 rows and 50 MiB of header and row records, and says that it cut the result; of a
+result that came in one document it keeps at most 10,000 rows and says how many it dropped. For now a
+cut only breaks off the request. It says of each
+run whether the statement is complete, cut, committed, stopped, past its deadline, failed, or
+*unknown*: it may or may not have taken effect.
 The page's Stop button breaks off the request; it does not send the server's cancel request. Neither
 server lets the page be framed.
 It runs one statement at a time and writes values in its own spelling: only strings and names are in

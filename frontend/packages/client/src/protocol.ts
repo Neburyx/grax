@@ -1,13 +1,26 @@
 /** What passes between a page and its worker, and every way a run can end. */
 import type { Cell, ErrorResponse, StreamEnd, WireResponse } from '@grax/wire';
 
+/** The longest record of a stream; its newline counts. */
+export const MAX_RECORD = 1 << 20;
+/** The most rows kept of one answer. */
+export const MAX_ROWS = 10_000;
+/** The most bytes of the header and row records kept of one streamed answer. */
+export const MAX_BYTES = 50 * 1024 * 1024;
+
 export type Failure =
   'network' | 'malformed' | 'too-large' | 'aborted' | 'closed' | 'worker' | 'sink';
 
 export type Outcome =
   /** A header, rows and a terminal; or a terminal alone. Only its body says how it ended. */
   | { kind: 'stream' | 'terminal'; end: StreamEnd }
-  | { kind: 'response'; response: WireResponse }
+  /** `rowsDropped` counts the rows of a finished answer past `MAX_ROWS`. */
+  | { kind: 'response'; response: WireResponse; rowsDropped: number }
+  /**
+   * A streamed answer stopped by the client at a limit; `rows` and `bytes` are what was kept, the
+   * header's bytes included.
+   */
+  | { kind: 'cut'; limit: 'rows' | 'bytes'; rows: number; bytes: number }
   /** An error document: the statement did not run, or its answer could not be written. */
   | { kind: 'refused'; error: ErrorResponse }
   /**

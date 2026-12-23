@@ -7,10 +7,19 @@ import {
   type StreamEnd,
   TERMINAL_REASONS,
   WireError,
+  type WireResponse,
 } from '@grax/wire';
 import { newQueryHandle } from './handle.ts';
 import { classify, type Verdict } from './outcome.ts';
-import type { Failure, FromWorker, RunEnd, ToWorker } from './protocol.ts';
+import {
+  type Failure,
+  type FromWorker,
+  MAX_BYTES,
+  MAX_RECORD,
+  MAX_ROWS,
+  type RunEnd,
+  type ToWorker,
+} from './protocol.ts';
 
 /** The caller owns the rows: nothing here keeps them. */
 export interface Sink {
@@ -48,6 +57,8 @@ interface Live {
   /** Set by the header. */
   width?: number;
   delivered: number;
+  /** Of the header and the rows delivered. */
+  bytes: number;
   mode: StatementMode;
   settle(end: RunResult): void;
 }
@@ -68,6 +79,36 @@ function ends(run: Live, { body, delivered, lone }: StreamEnd): boolean {
   return known && body.rowsReturned === BigInt(delivered);
 }
 
+/** A record is never longer than this, so a header or a row that says so was not read. */
+const recordSize = (bytes: unknown) =>
+  Number.isSafeInteger(bytes) && (bytes as number) > 0 && (bytes as number) <= MAX_RECORD;
+
+const rowCut = (rows: number) => rows === MAX_ROWS;
+/** Rows are judged first; and short of this, no record could pass the limit. */
+const byteCut = (rows: number, bytes: number) => rows < MAX_ROWS && bytes + MAX_RECORD > MAX_BYTES;
+
+/** A table keeps no more than may be kept, and drops rows only when it keeps that many. */
+function tableFits(rows: unknown, dropped: number): boolean {
+  if (!Array.isArray(rows) || rows.length > MAX_ROWS) return false;
+  if (!Number.isSafeInteger(rows.length + dropped)) return false;
+  return dropped === 0 || rows.length === MAX_ROWS;
+}
+
+function responseFits({ body }: WireResponse, dropped: number): boolean {
+  if (!Number.isSafeInteger(dropped) || dropped < 0) return false;
+  switch (body.kind) {
+    case 'rows':
+    case 'write':
+      return tableFits(body.rows, dropped);
+    case 'ddl':
+    case 'plan':
+    case 'committed':
+      return dropped === 0 && !('rows' in body);
+    default:
+      return false;
+  }
+}
+
 /** Whether an end fits what this run has been sent. The answer itself was decoded in the worker. */
 function fits(run: Live, end: RunEnd): boolean {
   if (end.status !== run.status) return false;
@@ -80,9 +121,11 @@ function fits(run: Live, end: RunEnd): boolean {
     case 'terminal':
       return (end.kind === 'terminal') === end.end.lone && ends(run, end.end);
     case 'response':
-      return (
-        answered && ['rows', 'write', 'ddl', 'plan', 'committed'].includes(end.response.body.kind)
-      );
+      return answered && responseFits(end.response, end.rowsDropped);
+    case 'cut':
+      if (!headed || end.rows !== run.delivered || end.bytes !== run.bytes) return false;
+      if (end.limit === 'rows') return rowCut(end.rows);
+      return end.limit === 'bytes' && byteCut(end.rows, end.bytes);
     case 'refused':
       return answered && listed(ERROR_CODES, end.error.code);
     case 'version-mismatch':
@@ -105,7 +148,6 @@ function fits(run: Live, end: RunEnd): boolean {
 /** A real list, holes included, of which every item passes. */
 const listOf = (value: unknown, item: (each: unknown) => boolean) =>
   Array.isArray(value) && Array.from(value).every(item);
-const size = (bytes: unknown) => Number.isSafeInteger(bytes) && (bytes as number) > 0;
 
 /**
  * Whether a message may come now; it also moves the run on. Cells, and what the documents in an end
@@ -122,18 +164,21 @@ function accepts(run: Live, data: FromWorker): boolean {
       return true;
     }
     case 'header':
-      if (run.status === null || run.width !== undefined || !size(data.bytes)) return false;
+      if (run.status === null || run.width !== undefined || !recordSize(data.bytes)) return false;
       if (!listOf(data.columns, (name) => typeof name === 'string')) return false;
       run.width = data.columns.length;
+      run.bytes = data.bytes;
       return true;
     case 'rows': {
       if (run.width === undefined) return false;
       const fitting = (row: unknown) => Array.isArray(row) && row.length === run.width;
-      if (!listOf(data.rows, fitting) || !listOf(data.bytes, size)) return false;
+      if (!listOf(data.rows, fitting) || !listOf(data.bytes, recordSize)) return false;
       // The worker posts no empty batch.
       if (data.rows.length === 0 || data.rows.length !== data.bytes.length) return false;
       run.delivered += data.rows.length;
-      return true;
+      for (const bytes of data.bytes) run.bytes += bytes;
+      // Judged before the caller gets them.
+      return run.delivered <= MAX_ROWS && run.bytes <= MAX_BYTES;
     }
     case 'end':
       return fits(run, data.end);
@@ -231,7 +276,7 @@ export function createClient(spawn = startWorker) {
       const body = encodeRequest({ queryHandle, statement, mode, params });
       const id = ++runs;
       const done = new Promise<RunResult>((settle) => {
-        live.set(id, { sink, mode, status: null, delivered: 0, settle });
+        live.set(id, { sink, mode, status: null, delivered: 0, bytes: 0, settle });
       });
       if (dead) fail(id, dead, true);
       else send({ type: 'start', runId: id, queryHandle, body });

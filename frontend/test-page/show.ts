@@ -64,25 +64,32 @@ function detail(end: RunResult): string {
       return body.kind === 'error' ? body.code : end.kind;
     }
     case 'refused':
-      return end.error.code;
+      return `${end.error.code}${partialPlan(end.error)}`;
     case 'failure':
       return `${end.failure}, ${partial}`;
     case 'version-mismatch':
       return `version-mismatch (${end.source}), ${partial}`;
     case 'response':
+    case 'cut':
       return end.kind;
   }
 }
 
+const partialPlan = (error: { partialPlan?: unknown }) =>
+  error.partialPlan ? ', with a partial plan, which this page does not show' : '';
+
 function told(end: RunResult): string {
   switch (end.kind) {
+    case 'cut':
+      return `cut at the ${end.limit === 'rows' ? 'row' : 'byte'} limit, rows shown are not all: ${end.rows} rows in ${end.bytes} bytes`;
     case 'response': {
       const { body } = end.response;
+      const dropped = end.rowsDropped > 0 ? `, ${end.rowsDropped} more rows not shown` : '';
       if (body.kind === 'ddl') {
         return `complete: index job ${body.jobId}, index ${body.indexId}, generation ${body.generation}, ${body.state}`;
       }
       if (body.kind === 'plan') return 'complete: a plan, which this page does not show';
-      return body.kind === 'committed' ? 'complete: committed' : 'complete';
+      return body.kind === 'committed' ? 'complete: committed' : `complete${dropped}`;
     }
     case 'stream':
     case 'terminal': {
@@ -92,12 +99,8 @@ function told(end: RunResult): string {
       if (body.kind === 'reason') return `ended early, ${rows}: ${body.reason}`;
       return `failed, ${rows}: ${body.kind === 'error' ? body.code : end.kind}`;
     }
-    case 'refused': {
-      const plan = end.error.partialPlan
-        ? ', with a partial plan, which this page does not show'
-        : '';
-      return `refused: ${end.error.code}${plan}`;
-    }
+    case 'refused':
+      return `refused: ${end.error.code}${partialPlan(end.error)}`;
     case 'failure':
       return `failed, any rows shown may not be all: ${end.failure}`;
     case 'version-mismatch':

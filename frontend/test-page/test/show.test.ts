@@ -49,7 +49,12 @@ describe('a value', () => {
   });
 });
 
-const answer = (body: object) => ({ kind: 'response', response: { body }, state: 'complete' });
+const answer = (body: object, rowsDropped = 0) => ({
+  kind: 'response',
+  response: { body },
+  rowsDropped,
+  state: 'complete',
+});
 const stream = (kind: string, body: { kind: string; [name: string]: unknown }) => ({
   kind,
   end: { body },
@@ -66,6 +71,15 @@ describe('the end of a run', () => {
   it.each<[object, string]>([
     [answer({ kind: 'rows' }), 'complete'],
     [answer({ kind: 'write' }), 'complete'],
+    [answer({ kind: 'rows' }, 2), 'complete, 2 more rows not shown'],
+    [
+      { kind: 'cut', limit: 'rows', rows: 10000, bytes: 280054, state: 'cut' },
+      'cut at the row limit, rows shown are not all: 10000 rows in 280054 bytes',
+    ],
+    [
+      { kind: 'cut', limit: 'bytes', rows: 49, bytes: 51380278, state: 'cut' },
+      'cut at the byte limit, rows shown are not all: 49 rows in 51380278 bytes',
+    ],
     [
       answer({ kind: 'ddl', jobId: 1, indexId: 2, generation: 3, state: 'building' }),
       'complete: index job 1, index 2, generation 3, building',
@@ -96,7 +110,8 @@ describe('the end of a run', () => {
   it.each<[object, string]>([
     [stream('terminal', { kind: 'reason', reason: 'commit_critical' }), 'commit_critical'],
     [stream('terminal', error), 'INTERNAL'],
-    [refused({}), 'SYNTAX_ERROR'],
+    [refused(null), 'SYNTAX_ERROR'],
+    [refused({}), 'SYNTAX_ERROR, with a partial plan, which this page does not show'],
     [{ kind: 'failure', failure: 'network' }, 'network, any rows shown may not be all'],
     [
       { kind: 'version-mismatch', source: 'answer' },

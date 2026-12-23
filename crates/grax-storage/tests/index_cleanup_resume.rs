@@ -633,3 +633,178 @@ fn a_finishing_segment_of_unknown_outcome_drops_its_position() {
     let twin = unfailed("end-applied-twin", &entries, &[2, 10]);
     assert_eq!(s.saved(), twin.saved());
 }
+
+/// One of many generations being cleaned up in a shared database.
+struct One {
+    label: LabelId,
+    job: IndexJobId,
+    index: IndexId,
+    generation: Generation,
+    removed: usize,
+}
+
+impl One {
+    fn key(&self, (value, node): (i64, u64)) -> Vec<u8> {
+        tables::k_prop_index(self.index.get(), self.generation.get(), &order(value), node)
+    }
+
+    /// The catalog row, job row and counts after `removed` of `entries`.
+    fn assert_saved(&self, db: &Database, entries: &[(i64, u64)]) {
+        let live = &entries[self.removed..];
+        let done = live.is_empty();
+        let progress = (self.removed > 0).then_some(self.removed as u64);
+        let (index, generation) = (self.index.get(), self.generation.get());
+        let view = db.snapshot_read().unwrap();
+        let values: BTreeSet<_> = live.iter().map(|e| e.0).collect();
+        assert_eq!(
+            (
+                view.index_entry_count(index, generation).unwrap(),
+                view.index_distinct_count(index, generation).unwrap(),
+            ),
+            (live.len() as u64, values.len() as u64)
+        );
+        let catalog = CatalogRow {
+            state: IndexState::Dropping,
+            error: None,
+            watermark: progress,
+            job_id: Some(self.job),
+        };
+        assert_eq!(
+            view.index_catalog(index, generation).unwrap(),
+            (!done).then_some(catalog)
+        );
+        let status = if done {
+            JobStatus::Removed
+        } else {
+            JobStatus::Dropping
+        };
+        let job = JobRecord {
+            kind: JobKind::Drop,
+            index_id: self.index,
+            generation: self.generation,
+            label: self.label,
+            prop: PROP,
+            status,
+            error: None,
+            progress,
+        };
+        assert_eq!(view.index_job(self.job.get()).unwrap(), Some(job));
+    }
+}
+
+/// A database holding `count` dropped indexes of `entries` each.
+fn many(tag: &str, count: u32, entries: &[(i64, u64)]) -> (Owned, Vec<One>) {
+    let mut made = Vec::new();
+    let owned = new_database(tag, WriteLimits::default(), &FaultPlan::new(), |db| {
+        for label in (100..100 + count).map(LabelId) {
+            db.create_index(label, PROP).unwrap();
+            let view = db.snapshot_read().unwrap();
+            let (index, generation) = view
+                .index_definition(label.get(), PROP.get())
+                .unwrap()
+                .unwrap();
+            drop(view);
+            let job = db.drop_index(label, PROP).unwrap();
+            let w = db.begin_write().unwrap();
+            for &(value, node) in entries {
+                w.prop_index_insert(index, generation, &order(value), grax_core::NodeId(node))
+                    .unwrap();
+            }
+            w.commit().unwrap();
+            made.push(One {
+                label,
+                job,
+                index,
+                generation,
+                removed: 0,
+            });
+        }
+    });
+    (owned, made)
+}
+
+/// One segment of `all[at]`, then every generation's rows, and every position held: exactly those
+/// of `holding`, each on the last entry its generation had removed.
+fn clean_one(
+    db: &Database,
+    all: &mut [One],
+    entries: &[(i64, u64)],
+    (at, size): (usize, usize),
+    holding: &[usize],
+) {
+    let left = entries.len() - all[at].removed;
+    let outcome = db.run_index_job_segment(all[at].job, size as u64).unwrap();
+    let deadline = Deadline::after(Duration::from_secs(5));
+    db.begin_write_controlled(&CancellationToken::new(), Some(deadline))
+        .unwrap()
+        .rollback();
+    assert_eq!(outcome, if size < left { Progressed } else { Completed });
+    all[at].removed += size.min(left);
+
+    let live: BTreeSet<_> = all
+        .iter()
+        .flat_map(|one| entries[one.removed..].iter().map(|&e| one.key(e)))
+        .collect();
+    let rows = db.store_rows_for_test().unwrap();
+    let stored: Vec<_> = family(&rows, "prop_index")
+        .iter()
+        .map(|row| row.0.clone())
+        .collect();
+    assert_eq!(stored, live.into_iter().collect::<Vec<_>>());
+    for (ordinal, one) in all.iter().enumerate() {
+        one.assert_saved(db, entries);
+        let position = holding
+            .contains(&ordinal)
+            .then(|| one.key(entries[one.removed - 1]));
+        assert_eq!(
+            db.resume_position_for_test(one.index, one.generation),
+            position,
+            "generation {ordinal}"
+        );
+    }
+}
+
+#[test]
+fn only_the_sixty_four_most_recently_advanced_generations_keep_a_position() {
+    const GENERATIONS: usize = 65;
+    let entries = runs(&[(1, 2), (2, 2)]);
+    let (owned, mut all) = many("many", GENERATIONS as u32, &entries);
+    let db = owned.handle();
+
+    // The sixty-fifth pushes out the first.
+    for at in 0..GENERATIONS {
+        let holding: Vec<_> = (at.saturating_sub(63)..=at).collect();
+        clean_one(db, &mut all, &entries, (at, 2), &holding);
+    }
+    // The second, oldest now, advances again; the first then starts from its prefix and takes the
+    // place of the third.
+    let mut holding: Vec<_> = (1..GENERATIONS).collect();
+    clean_one(db, &mut all, &entries, (1, 1), &holding);
+    holding.retain(|&at| at != 2);
+    holding.push(0);
+    clean_one(db, &mut all, &entries, (0, 1), &holding);
+    // A finished generation leaves room, so the third gets a position again at no one's cost.
+    holding.retain(|&at| at != 0);
+    clean_one(db, &mut all, &entries, (0, 1), &holding);
+    holding.push(2);
+    clean_one(db, &mut all, &entries, (2, 1), &holding);
+    for at in 1..GENERATIONS {
+        holding.retain(|&held| held != at);
+        let size = entries.len() - all[at].removed;
+        clean_one(db, &mut all, &entries, (at, size), &holding);
+    }
+
+    // The same database cleaned one generation at a time, never holding more than none.
+    let (twin, mut whole) = many("many-twin", GENERATIONS as u32, &entries);
+    for at in 0..GENERATIONS {
+        clean_one(
+            twin.handle(),
+            &mut whole,
+            &entries,
+            (at, entries.len()),
+            &[],
+        );
+    }
+    let rows = |db: &Database| db.store_rows_for_test().unwrap();
+    assert_rows_match(&rows(db), &rows(twin.handle()), "after eviction");
+}

@@ -243,3 +243,125 @@ fn a_cut_list_looks_behind_the_position_only_once_it_reaches_the_end() {
     }
     c.assert_removed();
 }
+
+/// Closes the database under test and opens it again.
+fn reopen(c: &mut Cleaning) {
+    let path = c.f.owned.borrow().path().to_owned();
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("spare").unwrap());
+    let mut spare = OwnedTemporaryDatabase::create(&authority, |p| Database::create(p)).unwrap();
+    std::mem::swap(c.f.owned.handle_mut(), spare.handle_mut());
+    drop(spare);
+    *c.f.owned.handle_mut() = Database::open(&path).unwrap();
+}
+
+/// The first `removed` entries are gone, in commits ending at `seq`: the entries, counts, catalog
+/// row, job row and commit sequence say exactly that.
+fn assert_saved(c: &Cleaning, removed: usize, seq: u64) {
+    c.assert_left(removed);
+    let view = c.db().snapshot_read().unwrap();
+    assert_eq!(view.commit_seq().unwrap(), seq);
+    let catalog = CatalogRow {
+        state: IndexState::Dropping,
+        error: None,
+        watermark: Some(removed as u64),
+        job_id: Some(c.f.job),
+    };
+    let row = view.index_catalog(c.index.get(), c.generation.get());
+    assert_eq!(row.unwrap(), Some(catalog));
+    let job = JobRecord {
+        kind: JobKind::Drop,
+        index_id: c.index,
+        generation: c.generation,
+        label: LABEL,
+        prop: PROP,
+        status: JobStatus::Dropping,
+        error: None,
+        progress: Some(removed as u64),
+    };
+    assert_eq!(view.index_job(c.f.job.get()).unwrap(), Some(job));
+}
+
+type Saved = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
+
+/// Every saved row but the one naming the store itself.
+fn saved(c: &Cleaning) -> Saved {
+    let mut rows = c.db().store_rows_for_test().unwrap();
+    let mut identities = 0;
+    for (name, family) in &mut rows {
+        if *name == "meta" {
+            let before = family.len();
+            family.retain(|(key, _)| key.as_slice() != crate::tables::M_UUID.as_bytes());
+            identities += before - family.len();
+        }
+    }
+    assert_eq!(identities, 1);
+    rows
+}
+
+#[test]
+fn a_reopened_cleanup_starts_at_the_prefix_and_ends_where_an_uninterrupted_one_does() {
+    let rows = runs(&[(1, 4), (2, 4), (3, 4)]);
+    // Inside the second value's run, and at the first one's end.
+    for cut in [6, 4] {
+        let mut c = cleaning("lost", &rows);
+        let twin = cleaning("lost-twin", &rows);
+        assert_eq!(c.run(cut as u64), SegmentOutcome::Progressed);
+        assert_eq!(twin.run(cut as u64), SegmentOutcome::Progressed);
+        assert_eq!(c.position(), Some(c.entries[cut - 1].1.clone()));
+        let seq = c.db().commit_seq().unwrap();
+        reopen(&mut c);
+        assert_eq!(c.position(), None, "cut {cut}");
+        assert_saved(&c, cut, seq);
+
+        // Without a position both list walks start at the prefix, and with the one that segment
+        // leaves they start after it.
+        let mut from = Start::Included(c.prefix());
+        for (at, end) in [(cut, cut + 2), (cut + 2, cut + 4)] {
+            let segment = c.segment_from(&c.db().core.resume, 2, None);
+            assert_eq!(
+                segment.opened()[..2],
+                [(CfId::PropIndex, from.clone()), (CfId::PropIndex, from)],
+                "cut {cut}, from entry {at}"
+            );
+            assert_eq!(segment.removed(), c.keys(at..end));
+            assert_eq!(c.position(), Some(c.entries[end - 1].1.clone()));
+            assert_saved(&c, end, seq + (end - cut) as u64 / 2);
+            assert_eq!(twin.run(2), SegmentOutcome::Progressed);
+            assert_eq!(saved(&c), saved(&twin), "cut {cut}, from entry {at}");
+            from = Start::Excluded(c.entries[end - 1].1.clone());
+        }
+        assert_eq!(c.run(512), SegmentOutcome::Completed);
+        assert_eq!(twin.run(512), SegmentOutcome::Completed);
+        c.assert_removed();
+        twin.assert_removed();
+        assert_eq!(saved(&c), saved(&twin), "cut {cut}");
+    }
+}
+
+#[test]
+fn a_key_longer_than_an_encoded_value_gives_is_not_kept_as_the_position() {
+    // Order keys of the longest an encoded value can have, and of one byte more.
+    let longest = crate::order_key::MAX_INDEX_KEY_BYTES;
+    let orders = [
+        vec![0x10; 2],
+        vec![0x20; longest],
+        vec![0x30; longest + 1],
+        vec![0x40; 2],
+        vec![0x50; 2],
+    ];
+    let rows: Vec<_> = orders.into_iter().zip(1..).collect();
+    let c = cleaning("over-length", &rows);
+    // The entry each segment's position is left on.
+    for (at, held) in [0, 1, 1, 3].into_iter().enumerate() {
+        assert_eq!(c.run(1), SegmentOutcome::Progressed, "segment {at}");
+        c.assert_left(at + 1);
+        assert_eq!(
+            c.position(),
+            Some(c.entries[held].1.clone()),
+            "segment {at}"
+        );
+    }
+    assert_eq!(c.run(1), SegmentOutcome::Completed);
+    c.assert_removed();
+}

@@ -197,16 +197,24 @@ impl BootstrapShutdownLayer {
     pub fn log_join_ms(&self) -> Option<u64> {
         self.ms[3]
     }
+}
 
-    /// The same section with a selected database close limit in milliseconds.
-    pub fn with_close_ms(mut self, value: Option<u64>) -> Self {
-        self.ms[4] = value;
+/// Optional `storage` values selected from a schema-v1 file.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BootstrapStorageLayer {
+    close_time_limit_ms: Option<u64>,
+}
+
+impl BootstrapStorageLayer {
+    /// The same section with a selected database close time limit in milliseconds.
+    pub fn with_close_time_limit_ms(mut self, value: Option<u64>) -> Self {
+        self.close_time_limit_ms = value;
         self
     }
 
-    /// The selected database close limit in milliseconds, if supplied.
-    pub fn close_ms(&self) -> Option<u64> {
-        self.ms[4]
+    /// The selected database close time limit in milliseconds, if supplied.
+    pub fn close_time_limit_ms(&self) -> Option<u64> {
+        self.close_time_limit_ms
     }
 }
 
@@ -234,11 +242,6 @@ impl BootstrapShutdownLimits {
     pub fn log_join(&self) -> Duration {
         self.0[3]
     }
-
-    /// The database close limit.
-    pub fn close(&self) -> Duration {
-        self.0[4]
-    }
 }
 
 /// One successfully decoded schema-v1 file before defaulting or precedence resolution.
@@ -250,6 +253,7 @@ pub struct BootstrapFileLayer {
     logging: BootstrapLoggingLayer,
     query: BootstrapQueryLayer,
     shutdown: BootstrapShutdownLayer,
+    storage: BootstrapStorageLayer,
 }
 
 impl BootstrapFileLayer {
@@ -268,6 +272,7 @@ impl BootstrapFileLayer {
             logging,
             query,
             shutdown: BootstrapShutdownLayer::default(),
+            storage: BootstrapStorageLayer::default(),
         }
     }
 
@@ -280,6 +285,17 @@ impl BootstrapFileLayer {
     /// The selected shutdown section.
     pub fn shutdown(&self) -> &BootstrapShutdownLayer {
         &self.shutdown
+    }
+
+    /// The same file layer with a selected storage section.
+    pub fn with_storage(mut self, storage: BootstrapStorageLayer) -> Self {
+        self.storage = storage;
+        self
+    }
+
+    /// The selected storage section.
+    pub fn storage(&self) -> &BootstrapStorageLayer {
+        &self.storage
     }
 
     /// The explicitly selected schema version.
@@ -317,6 +333,7 @@ impl fmt::Debug for BootstrapFileLayer {
             .field("logging", &self.logging)
             .field("query", &self.query)
             .field("shutdown", &self.shutdown)
+            .field("storage", &self.storage)
             .finish()
     }
 }
@@ -328,6 +345,7 @@ pub(crate) struct BootstrapConfig {
     pub(super) database_path: PathBuf,
     pub(super) listen: SocketAddr,
     pub(super) grpc_listen: SocketAddr,
+    pub(super) close_time_limit: Duration,
     pub(super) logging: BootstrapLogging,
     pub(super) default_query_deadline: Duration,
     pub(super) max_query_deadline: Duration,
@@ -353,6 +371,7 @@ impl BootstrapConfig {
             default_query_deadline,
             max_query_deadline,
             shutdown: super::defaults::DEFAULT_SHUTDOWN_LIMITS,
+            close_time_limit: super::defaults::DEFAULT_CLOSE_TIME_LIMIT,
         }
     }
 

@@ -52,7 +52,7 @@ pub use bootstrap::{
     BootstrapLogging, BootstrapLoggingError, BootstrapLoggingLayer, BootstrapOverride,
     BootstrapOverrideError, BootstrapOverrideErrorKind, BootstrapOverrideSource,
     BootstrapQueryLayer, BootstrapResolutionContext, BootstrapSchemaVersion, BootstrapSensitivity,
-    BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits,
+    BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits, BootstrapStorageLayer,
     BootstrapValidationError, BootstrapValueSource, DatabasePathContext, DatabasePathError,
     EffectiveBootstrapConfig, EffectiveBootstrapEntry, EffectiveBootstrapSummary,
     ExtendedBootstrapEntry, ResolvedBootstrapCandidate, RestartRequiredDiff,

@@ -25,10 +25,20 @@ the directory the command was started in. Keys are the schema-v1 names, such as 
 The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`,
 `GRAX_DATABASE_PATH`, `GRAX_LOGGING_FILTER`, `GRAX_LOGGING_FORMAT`, `GRAX_LOGGING_DESTINATION`,
 `GRAX_QUERY_DEFAULT_DEADLINE_MS`, `GRAX_QUERY_MAX_DEADLINE_MS`, `GRAX_SHUTDOWN_READER_DRAIN_MS`,
-`GRAX_SHUTDOWN_TRANSPORT_JOIN_MS`, `GRAX_SHUTDOWN_RUNTIME_TEARDOWN_MS`,
-`GRAX_SHUTDOWN_LOG_JOIN_MS` and `GRAX_SHUTDOWN_CLOSE_MS`; any other name starting with
-`GRAX_SERVER_`, `GRAX_DATABASE_`, `GRAX_LOGGING_`, `GRAX_QUERY_` or `GRAX_SHUTDOWN_` is refused.
+`GRAX_SHUTDOWN_TRANSPORT_JOIN_MS`, `GRAX_SHUTDOWN_RUNTIME_TEARDOWN_MS` and
+`GRAX_SHUTDOWN_LOG_JOIN_MS`; any other name starting with `GRAX_SERVER_`, `GRAX_DATABASE_`,
+`GRAX_LOGGING_`, `GRAX_QUERY_`, `GRAX_SHUTDOWN_` or `GRAX_STORAGE_` is refused.
 The command line overrides the environment, which overrides the file.
+
+`storage.close_time_limit_ms`, how long a database close may take before it is refused, is set in
+the configuration file only: 30000 by default, from 1000 to 3600000.
+
+```toml
+config_version = 1
+
+[storage]
+close_time_limit_ms = 30000
+```
 
 It exits with `0` when the configuration is valid and `2` when it is refused. A database path that
 holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its

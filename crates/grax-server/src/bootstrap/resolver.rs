@@ -31,6 +31,7 @@ pub struct ResolvedBootstrapCandidate {
     sources: [BootstrapValueSource; 8],
     grpc_listen_source: BootstrapValueSource,
     shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
+    close_time_limit_source: BootstrapValueSource,
 }
 
 impl ResolvedBootstrapCandidate {
@@ -43,6 +44,7 @@ impl ResolvedBootstrapCandidate {
         match key.slot() {
             ExtendedSlot::GrpcListen => self.grpc_listen_source,
             ExtendedSlot::Shutdown(place) => self.shutdown_sources[place],
+            ExtendedSlot::CloseTimeLimit => self.close_time_limit_source,
         }
     }
 
@@ -58,6 +60,7 @@ impl fmt::Debug for ResolvedBootstrapCandidate {
             .field("sources", &self.sources)
             .field("grpc_listen_source", &self.grpc_listen_source)
             .field("shutdown_sources", &self.shutdown_sources)
+            .field("close_time_limit_source", &self.close_time_limit_source)
             .finish()
     }
 }
@@ -92,7 +95,9 @@ struct Working {
     grpc_listen: SocketAddr,
     grpc_listen_source: BootstrapValueSource,
     shutdown: [Duration; SHUTDOWN_KEY_COUNT],
+    close_time_limit: Duration,
     shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
+    close_time_limit_source: BootstrapValueSource,
 }
 
 impl Working {
@@ -112,6 +117,8 @@ impl Working {
             grpc_listen_source: BootstrapValueSource::CompiledDefault,
             shutdown: defaults.shutdown.0,
             shutdown_sources: [BootstrapValueSource::CompiledDefault; SHUTDOWN_KEY_COUNT],
+            close_time_limit: defaults.close_time_limit,
+            close_time_limit_source: BootstrapValueSource::CompiledDefault,
         }
     }
 
@@ -151,6 +158,10 @@ impl Working {
             self.sources[7] = BootstrapValueSource::SelectedFile;
         }
         self.apply_shutdown(file.shutdown().ms, BootstrapValueSource::SelectedFile);
+        if let Some(value) = file.storage().close_time_limit_ms() {
+            self.close_time_limit = Duration::from_millis(value);
+            self.close_time_limit_source = BootstrapValueSource::SelectedFile;
+        }
     }
 
     fn apply_shutdown(
@@ -206,11 +217,13 @@ impl Working {
         );
         config.grpc_listen = self.grpc_listen;
         config.shutdown = super::BootstrapShutdownLimits(self.shutdown);
+        config.close_time_limit = self.close_time_limit;
         ResolvedBootstrapCandidate {
             config,
             sources: self.sources,
             grpc_listen_source: self.grpc_listen_source,
             shutdown_sources: self.shutdown_sources,
+            close_time_limit_source: self.close_time_limit_source,
         }
     }
 }

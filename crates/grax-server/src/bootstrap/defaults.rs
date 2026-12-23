@@ -15,8 +15,9 @@ pub(super) const DEFAULT_SHUTDOWN_LIMITS: BootstrapShutdownLimits = BootstrapShu
     Duration::from_secs(30),
     Duration::from_secs(5),
     Duration::from_secs(5),
-    Duration::from_secs(30),
 ]);
+
+pub(super) const DEFAULT_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(30);
 
 impl Default for BootstrapConfig {
     fn default() -> Self {
@@ -57,10 +58,10 @@ mod tests {
                 shutdown.transport_join(),
                 shutdown.runtime_teardown(),
                 shutdown.log_join(),
-                shutdown.close(),
             ],
-            [30_000, 30_000, 5_000, 5_000, 30_000].map(Duration::from_millis)
+            [30_000, 30_000, 5_000, 5_000].map(Duration::from_millis)
         );
+        assert_eq!(first.close_time_limit, Duration::from_millis(30_000));
         assert_eq!(first.logging().filter(), "info");
         assert_eq!(first.logging().format(), BootstrapLogFormat::Compact);
         assert_eq!(

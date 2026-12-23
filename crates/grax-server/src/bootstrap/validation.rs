@@ -15,6 +15,8 @@ use super::{
 
 const MIN_SHUTDOWN_LIMIT: Duration = Duration::from_millis(1);
 const MAX_SHUTDOWN_LIMIT: Duration = Duration::from_secs(3600);
+const MIN_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(1);
+const MAX_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(3600);
 
 /// A bounded bootstrap listener preflight failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,7 +70,7 @@ pub enum BootstrapValidationError {
     /// The explicit logging policy was invalid.
     Logging(BootstrapLoggingError),
     /// The query deadline policy was zero, unrepresentable, fractional, or inverted, or a
-    /// shutdown limit was outside 1 ms to 1 h.
+    /// shutdown limit was outside 1 ms to 1 h, or the close time limit outside 1 s to 1 h.
     DeadlinePolicy,
 }
 
@@ -141,6 +143,11 @@ impl ValidatedBootstrapPlan {
     /// The validated time limits of an orderly shutdown.
     pub fn shutdown_limits(&self) -> BootstrapShutdownLimits {
         self.candidate.config().shutdown
+    }
+
+    /// The validated time limit of a database close.
+    pub fn close_time_limit(&self) -> Duration {
+        self.candidate.config().close_time_limit
     }
 
     /// Project the already-validated loopback gRPC listener configuration.
@@ -233,6 +240,9 @@ pub(crate) fn classify_bootstrap(
         .iter()
         .all(|limit| (MIN_SHUTDOWN_LIMIT..=MAX_SHUTDOWN_LIMIT).contains(limit))
     {
+        return Err(BootstrapValidationError::DeadlinePolicy.into());
+    }
+    if !(MIN_CLOSE_TIME_LIMIT..=MAX_CLOSE_TIME_LIMIT).contains(&config.close_time_limit) {
         return Err(BootstrapValidationError::DeadlinePolicy.into());
     }
 

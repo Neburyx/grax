@@ -187,6 +187,7 @@ pub(super) struct EffectiveIdentity {
     default_query_deadline: Duration,
     max_query_deadline: Duration,
     shutdown: BootstrapShutdownLimits,
+    close_time_limit: Duration,
 }
 
 impl EffectiveIdentity {
@@ -218,6 +219,7 @@ impl EffectiveIdentity {
         match key.slot() {
             ExtendedSlot::GrpcListen => self.grpc_listen != other.grpc_listen,
             ExtendedSlot::Shutdown(place) => self.shutdown.0[place] != other.shutdown.0[place],
+            ExtendedSlot::CloseTimeLimit => self.close_time_limit != other.close_time_limit,
         }
     }
 
@@ -265,6 +267,7 @@ impl EffectiveIdentity {
             match key.slot() {
                 ExtendedSlot::GrpcListen => digest.field(self.grpc_listen.to_string().as_bytes()),
                 ExtendedSlot::Shutdown(place) => digest.duration_field(self.shutdown.0[place]),
+                ExtendedSlot::CloseTimeLimit => digest.duration_field(self.close_time_limit),
             }
         }
         BootstrapConfigDigest(digest.finish())
@@ -286,6 +289,7 @@ impl ValidatedBootstrapPlan {
             default_query_deadline: config.default_query_deadline(),
             max_query_deadline: config.max_query_deadline(),
             shutdown: config.shutdown,
+            close_time_limit: config.close_time_limit,
         };
         let entries = SCHEMA_V1_VALUE_KEYS.map(|key| EffectiveBootstrapEntry {
             key,
@@ -511,8 +515,9 @@ mod tests {
             default_query_deadline: Duration::from_millis(30_000),
             max_query_deadline: Duration::from_millis(300_000),
             shutdown: BootstrapShutdownLimits(
-                [30_000, 30_000, 5_000, 5_000, 30_000].map(Duration::from_millis),
+                [30_000, 30_000, 5_000, 5_000].map(Duration::from_millis),
             ),
+            close_time_limit: Duration::from_millis(30_000),
         };
         assert_eq!(format!("{}", identity.digest()), "d3821a215430d333");
     }

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use super::{
     BootstrapDatabaseLayer, BootstrapFileLayer, BootstrapLogDestination, BootstrapLogFormat,
     BootstrapLogging, BootstrapLoggingLayer, BootstrapQueryLayer, BootstrapSchemaVersion,
-    BootstrapServerLayer, BootstrapShutdownLayer,
+    BootstrapServerLayer, BootstrapShutdownLayer, BootstrapStorageLayer,
 };
 
 /// The bounded origin classification for bootstrap configuration diagnostics.
@@ -83,8 +83,8 @@ pub enum BootstrapExtendedKey {
     ShutdownRuntimeTeardownMs,
     /// `shutdown.log_join_ms`.
     ShutdownLogJoinMs,
-    /// `shutdown.close_ms`.
-    ShutdownCloseMs,
+    /// `storage.close_time_limit_ms`. Set in the configuration file only.
+    StorageCloseTimeLimitMs,
 }
 
 impl BootstrapExtendedKey {
@@ -95,7 +95,7 @@ impl BootstrapExtendedKey {
             Self::ShutdownTransportJoinMs => "shutdown.transport_join_ms",
             Self::ShutdownRuntimeTeardownMs => "shutdown.runtime_teardown_ms",
             Self::ShutdownLogJoinMs => "shutdown.log_join_ms",
-            Self::ShutdownCloseMs => "shutdown.close_ms",
+            Self::StorageCloseTimeLimitMs => "storage.close_time_limit_ms",
         }
     }
 
@@ -107,7 +107,7 @@ impl BootstrapExtendedKey {
             Self::ShutdownTransportJoinMs => ExtendedSlot::Shutdown(1),
             Self::ShutdownRuntimeTeardownMs => ExtendedSlot::Shutdown(2),
             Self::ShutdownLogJoinMs => ExtendedSlot::Shutdown(3),
-            Self::ShutdownCloseMs => ExtendedSlot::Shutdown(4),
+            Self::StorageCloseTimeLimitMs => ExtendedSlot::CloseTimeLimit,
         }
     }
 }
@@ -117,10 +117,14 @@ impl BootstrapExtendedKey {
 pub(super) enum ExtendedSlot {
     GrpcListen,
     Shutdown(usize),
+    CloseTimeLimit,
 }
 
 /// The number of `shutdown.*` keys.
-pub(super) const SHUTDOWN_KEY_COUNT: usize = 5;
+pub(super) const SHUTDOWN_KEY_COUNT: usize = 4;
+
+/// The one key of the `storage` table.
+const CLOSE_TIME_LIMIT_LEAF: &str = "close_time_limit_ms";
 
 /// The `shutdown` table's keys, in slot order.
 const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
@@ -137,17 +141,16 @@ const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
         BootstrapExtendedKey::ShutdownRuntimeTeardownMs,
     ),
     ("log_join_ms", BootstrapExtendedKey::ShutdownLogJoinMs),
-    ("close_ms", BootstrapExtendedKey::ShutdownCloseMs),
 ];
 
 /// The one canonical order of the extended values.
-pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 1 + SHUTDOWN_KEY_COUNT] = [
+pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 2 + SHUTDOWN_KEY_COUNT] = [
     BootstrapExtendedKey::ServerGrpcListen,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
     BootstrapExtendedKey::ShutdownRuntimeTeardownMs,
     BootstrapExtendedKey::ShutdownLogJoinMs,
-    BootstrapExtendedKey::ShutdownCloseMs,
+    BootstrapExtendedKey::StorageCloseTimeLimitMs,
 ];
 
 /// A schema location: the nearest [`BootstrapConfigKey`], and the extended key when there is one.
@@ -613,6 +616,12 @@ fn bounded_location(path: &[String]) -> Location {
                 .map(|(_, key)| *key);
             return (BootstrapConfigKey::Root, extended);
         }
+        [root, leaf, ..] if root == "storage" && leaf == CLOSE_TIME_LIMIT_LEAF => {
+            return (
+                BootstrapConfigKey::Root,
+                Some(BootstrapExtendedKey::StorageCloseTimeLimitMs),
+            );
+        }
         [root, leaf, ..] if root == "database" && leaf == "path" => {
             BootstrapConfigKey::DatabasePath
         }
@@ -672,6 +681,7 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
             "logging",
             "query",
             "shutdown",
+            "storage",
         ],
         BootstrapConfigKey::Root,
     )?;
@@ -681,6 +691,7 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     let logging = optional_table(table, "logging", BootstrapConfigKey::Logging)?;
     let query = optional_table(table, "query", BootstrapConfigKey::Query)?;
     let shutdown = optional_table(table, "shutdown", BootstrapConfigKey::Root)?;
+    let storage = optional_table(table, "storage", BootstrapConfigKey::Root)?;
 
     if let Some(server) = server {
         validate_known_keys(
@@ -771,6 +782,18 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
         for (name, key) in SHUTDOWN_LEAVES {
             validate_optional_u64(shutdown, name, (BootstrapConfigKey::Root, Some(key)))?;
         }
+    }
+
+    if let Some(storage) = storage {
+        validate_known_keys(storage, &[CLOSE_TIME_LIMIT_LEAF], BootstrapConfigKey::Root)?;
+        validate_optional_u64(
+            storage,
+            CLOSE_TIME_LIMIT_LEAF,
+            (
+                BootstrapConfigKey::Root,
+                Some(BootstrapExtendedKey::StorageCloseTimeLimitMs),
+            ),
+        )?;
     }
 
     Ok(())
@@ -885,6 +908,7 @@ struct BootstrapIngress {
     logging: Option<LoggingIngress>,
     query: Option<QueryIngress>,
     shutdown: Option<ShutdownIngress>,
+    storage: Option<StorageIngress>,
 }
 
 impl BootstrapIngress {
@@ -914,6 +938,7 @@ impl BootstrapIngress {
         let logging = self.logging.unwrap_or_default();
         let query = self.query.unwrap_or_default();
         let shutdown = self.shutdown.unwrap_or_default();
+        let storage = self.storage.unwrap_or_default();
 
         Ok(BootstrapFileLayer::new(
             BootstrapSchemaVersion::V1,
@@ -931,8 +956,10 @@ impl BootstrapIngress {
                 .with_reader_drain_ms(shutdown.reader_drain_ms)
                 .with_transport_join_ms(shutdown.transport_join_ms)
                 .with_runtime_teardown_ms(shutdown.runtime_teardown_ms)
-                .with_log_join_ms(shutdown.log_join_ms)
-                .with_close_ms(shutdown.close_ms),
+                .with_log_join_ms(shutdown.log_join_ms),
+        )
+        .with_storage(
+            BootstrapStorageLayer::default().with_close_time_limit_ms(storage.close_time_limit_ms),
         ))
     }
 }
@@ -997,7 +1024,12 @@ struct ShutdownIngress {
     transport_join_ms: Option<u64>,
     runtime_teardown_ms: Option<u64>,
     log_join_ms: Option<u64>,
-    close_ms: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageIngress {
+    close_time_limit_ms: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]

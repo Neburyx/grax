@@ -30,7 +30,7 @@ const KEYS: [(&str, Option<&str>); 14] = [
     ("shutdown.transport_join_ms", Some("102")),
     ("shutdown.runtime_teardown_ms", Some("103")),
     ("shutdown.log_join_ms", Some("104")),
-    ("shutdown.close_ms", Some("105")),
+    ("storage.close_time_limit_ms", None),
 ];
 
 struct Fixture {
@@ -246,14 +246,14 @@ fn file_environment_and_command_line_each_win_their_key() {
     let fixture = Fixture::new();
     std::fs::write(
         fixture.root.join("grax.toml"),
-        "config_version = 1\n[server]\nlisten = \"127.0.0.1:8001\"\n[logging]\nformat = \"json\"\n[shutdown]\nclose_ms = 10\n",
+        "config_version = 1\n[server]\nlisten = \"127.0.0.1:8001\"\n[logging]\nformat = \"json\"\n[shutdown]\nlog_join_ms = 10\n[storage]\nclose_time_limit_ms = 1000\n",
     )
     .unwrap();
     let outcome = run(
         &fixture,
         &[
             "--set",
-            "shutdown.close_ms=12",
+            "shutdown.log_join_ms=12",
             "--config",
             "grax.toml",
             "--set",
@@ -261,13 +261,14 @@ fn file_environment_and_command_line_each_win_their_key() {
         ],
         &[
             ("GRAX_LOGGING_FORMAT", "compact"),
-            ("GRAX_SHUTDOWN_CLOSE_MS", "11"),
+            ("GRAX_SHUTDOWN_LOG_JOIN_MS", "11"),
         ],
     );
     assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
     assert_eq!(outcome.source_of("server.listen"), "file");
     assert_eq!(outcome.source_of("logging.format"), "environment");
-    assert_eq!(outcome.source_of("shutdown.close_ms"), "command_line");
+    assert_eq!(outcome.source_of("shutdown.log_join_ms"), "command_line");
+    assert_eq!(outcome.source_of("storage.close_time_limit_ms"), "file");
     assert_eq!(outcome.source_of("query.max_deadline_ms"), "command_line");
     assert_eq!(outcome.source_of("database.path"), "default");
 }
@@ -312,8 +313,16 @@ fn a_bad_command_line_is_refused_without_echoing_it() {
             "detail=override error=NonAllowlistedKey source=Cli",
         ),
         (
-            &["--set", "shutdown.close_ms=secret_marker"],
-            "detail=override error=InvalidType key=shutdown.close_ms source=Cli",
+            &["--set", "shutdown.log_join_ms=secret_marker"],
+            "detail=override error=InvalidType key=shutdown.log_join_ms source=Cli",
+        ),
+        (
+            &["--set", "storage.close_time_limit_ms=30000"],
+            "detail=override error=NonAllowlistedKey source=Cli",
+        ),
+        (
+            &["--set", "shutdown.close_ms=30000"],
+            "detail=override error=NonAllowlistedKey source=Cli",
         ),
         (
             &["--set", "logging.format=secret_marker"],
@@ -327,9 +336,16 @@ fn a_bad_command_line_is_refused_without_echoing_it() {
 #[test]
 fn a_bad_environment_is_refused_and_unrelated_variables_are_ignored() {
     let fixture = Fixture::new();
-    for prefix in ["SERVER", "DATABASE", "LOGGING", "QUERY", "SHUTDOWN"] {
+    for prefix in [
+        "SERVER", "DATABASE", "LOGGING", "QUERY", "SHUTDOWN", "STORAGE",
+    ] {
         let name = format!("GRAX_{prefix}_SECRET_MARKER");
         run(&fixture, &[], &[(&name, "secret_marker")])
+            .assert_refused("detail=environment error=UnknownName");
+    }
+    // The file-only key has no variable, and the one it replaced is gone.
+    for name in ["GRAX_STORAGE_CLOSE_TIME_LIMIT_MS", "GRAX_SHUTDOWN_CLOSE_MS"] {
+        run(&fixture, &[], &[(name, "30000")])
             .assert_refused("detail=environment error=UnknownName");
     }
     run(
@@ -395,8 +411,8 @@ fn a_bad_file_or_resolved_value_is_refused_by_name() {
 
     for (body, failure) in [
         (
-            "[shutdown]\nclose_ms = \"secret_marker\"",
-            "detail=configuration_file error=InvalidType key=shutdown.close_ms",
+            "[storage]\nclose_time_limit_ms = \"secret_marker\"",
+            "detail=configuration_file error=InvalidType key=storage.close_time_limit_ms",
         ),
         (
             "[server]\nlisten = \"secret_marker\"",
@@ -435,7 +451,7 @@ fn accepted_values_never_appear() {
     let fixture = Fixture::new();
     std::fs::write(
         fixture.root.join("selected_marker.toml"),
-        "config_version = 1\n[database]\npath = \"file_marker.db\"\n[server]\ngrpc_listen = \"127.0.0.1:61001\"\n",
+        "config_version = 1\n[database]\npath = \"file_marker.db\"\n[server]\ngrpc_listen = \"127.0.0.1:61001\"\n[storage]\nclose_time_limit_ms = 1618033\n",
     )
     .unwrap();
     let outcome = run(
@@ -444,7 +460,7 @@ fn accepted_values_never_appear() {
             "--config",
             "selected_marker.toml",
             "--set",
-            "shutdown.close_ms=2718281",
+            "shutdown.log_join_ms=2718281",
         ],
         &[
             ("GRAX_LOGGING_FILTER", "secret_marker=debug"),
@@ -453,6 +469,7 @@ fn accepted_values_never_appear() {
     );
     assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
     assert_eq!(outcome.source_of("database.path"), "file");
+    assert_eq!(outcome.source_of("storage.close_time_limit_ms"), "file");
 
     // The digest is hexadecimal and may hold any run of digits; nothing else is left out.
     let digest = outcome.error.rsplit_once("digest=").unwrap().1.trim_end();
@@ -464,6 +481,8 @@ fn accepted_values_never_appear() {
         "61001",
         "2718281",
         "2718.281",
+        "1618033",
+        "1618.033",
         fixture.root.to_str().unwrap(),
     ] {
         assert!(!shown.contains(supplied), "{supplied}: {shown}");
@@ -592,7 +611,7 @@ fn the_binary_passes_its_inputs_in_and_the_exit_number_out() {
         assert!(error.contains(line), "{error}");
     }
 
-    let (code, error) = binary(&fixture, &[], &[("GRAX_SHUTDOWN_CLOSE_MS", "0")]);
+    let (code, error) = binary(&fixture, &[], &[("GRAX_SHUTDOWN_LOG_JOIN_MS", "0")]);
     assert_eq!(code, 2, "{error}");
     assert!(error.ends_with(
         "event=failed exit=configuration_invalid detail=deadline_policy error=DeadlinePolicy\n"

@@ -120,7 +120,7 @@ pub(super) fn decode_overrides(
     inputs: &[BootstrapOverride<'_>],
 ) -> Result<DecodedOverrides, BootstrapOverrideError> {
     let mut decoded = DecodedOverrides::default();
-    let mut seen = [false; 13];
+    let mut seen = [false; 12];
     for input in inputs {
         let (key, index) = override_key(input.key).ok_or(BootstrapOverrideError {
             source,
@@ -152,6 +152,10 @@ pub(super) fn decode_overrides(
                     ExtendedSlot::Shutdown(place) => {
                         decoded.shutdown_ms[place] =
                             Some(input.value.parse().map_err(|_| invalid())?);
+                    }
+                    // Set in the file only, so no override name leads here.
+                    ExtendedSlot::CloseTimeLimit => {
+                        return Err(failure(BootstrapOverrideErrorKind::NonAllowlistedKey));
                     }
                 }
                 continue;
@@ -217,7 +221,6 @@ fn override_key(key: &str) -> Option<(OverrideKey, usize)> {
             return extended(BootstrapExtendedKey::ShutdownRuntimeTeardownMs, 10)
         }
         "shutdown.log_join_ms" => return extended(BootstrapExtendedKey::ShutdownLogJoinMs, 11),
-        "shutdown.close_ms" => return extended(BootstrapExtendedKey::ShutdownCloseMs, 12),
         _ => return None,
     };
     Some((OverrideKey::Schema(key), index))

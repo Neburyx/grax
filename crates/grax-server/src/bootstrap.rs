@@ -22,6 +22,7 @@ pub(crate) use model::BootstrapConfig;
 pub use model::{
     BootstrapDatabaseLayer, BootstrapFileLayer, BootstrapLoggingLayer, BootstrapQueryLayer,
     BootstrapSchemaVersion, BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits,
+    BootstrapStorageLayer,
 };
 pub use overrides::{
     BootstrapOverride, BootstrapOverrideError, BootstrapOverrideErrorKind, BootstrapOverrideSource,

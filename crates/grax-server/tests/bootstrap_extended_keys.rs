@@ -11,7 +11,7 @@ use grax_server::{
     BootstrapFileLayer, BootstrapListenerError, BootstrapLogDestination, BootstrapLogFormat,
     BootstrapLoggingLayer, BootstrapOverride, BootstrapOverrideErrorKind, BootstrapOverrideSource,
     BootstrapQueryLayer, BootstrapResolutionContext, BootstrapSchemaVersion, BootstrapSensitivity,
-    BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits,
+    BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits, BootstrapStorageLayer,
     BootstrapValidationError, BootstrapValueSource, EffectiveBootstrapEntry,
     ValidatedBootstrapPlan, SCHEMA_V1_VALUE_KEYS,
 };
@@ -75,25 +75,23 @@ const ORDER: [BootstrapExtendedKey; 6] = [
     BootstrapExtendedKey::ShutdownTransportJoinMs,
     BootstrapExtendedKey::ShutdownRuntimeTeardownMs,
     BootstrapExtendedKey::ShutdownLogJoinMs,
-    BootstrapExtendedKey::ShutdownCloseMs,
+    BootstrapExtendedKey::StorageCloseTimeLimitMs,
 ];
 
 /// The `shutdown` table's key names, their public keys and their default milliseconds.
-const LIMITS: [(&str, BootstrapExtendedKey, u64); 5] = [
+const LIMITS: [(&str, BootstrapExtendedKey, u64); 4] = [
     ("reader_drain_ms", ORDER[1], 30_000),
     ("transport_join_ms", ORDER[2], 30_000),
     ("runtime_teardown_ms", ORDER[3], 5_000),
     ("log_join_ms", ORDER[4], 5_000),
-    ("close_ms", ORDER[5], 30_000),
 ];
 
-fn millis(limits: BootstrapShutdownLimits) -> [u64; 5] {
+fn millis(limits: BootstrapShutdownLimits) -> [u64; 4] {
     [
         limits.reader_drain(),
         limits.transport_join(),
         limits.runtime_teardown(),
         limits.log_join(),
-        limits.close(),
     ]
     .map(|limit| {
         assert_eq!(limit.subsec_nanos() % 1_000_000, 0);
@@ -215,13 +213,12 @@ fn one_layer_accepts_every_overrideable_key_at_once() {
         ("shutdown.transport_join_ms", "102"),
         ("shutdown.runtime_teardown_ms", "103"),
         ("shutdown.log_join_ms", "104"),
-        ("shutdown.close_ms", "105"),
     ]
     .map(|(key, value)| BootstrapOverride::new(key, value));
     for (environment, cli) in [(&inputs[..], &[][..]), (&[][..], &inputs[..])] {
         let plan = fixture.resolve(None, environment, cli).unwrap();
         assert_eq!(plan.grpc_config().bind_addr, address(8002));
-        assert_eq!(millis(plan.shutdown_limits()), [101, 102, 103, 104, 105]);
+        assert_eq!(millis(plan.shutdown_limits()), [101, 102, 103, 104]);
     }
 }
 
@@ -609,23 +606,26 @@ fn the_original_surface_keeps_its_eight_values() {
         BootstrapFileLayer::with_shutdown;
     let limits: fn(&ValidatedBootstrapPlan) -> BootstrapShutdownLimits =
         ValidatedBootstrapPlan::shutdown_limits;
-    let close: fn(&BootstrapShutdownLimits) -> Duration = BootstrapShutdownLimits::close;
-    assert_eq!(close(&limits(&plan)), Duration::from_secs(30));
+    let close: fn(&ValidatedBootstrapPlan) -> Duration = ValidatedBootstrapPlan::close_time_limit;
+    assert_eq!(close(&plan), Duration::from_secs(30));
+    assert_eq!(millis(limits(&plan)), [30_000, 30_000, 5_000, 5_000]);
+    let storage = BootstrapStorageLayer::default().with_close_time_limit_ms(Some(5));
+    assert_eq!(storage.close_time_limit_ms(), Some(5));
+    let with_storage: fn(BootstrapFileLayer, BootstrapStorageLayer) -> BootstrapFileLayer =
+        BootstrapFileLayer::with_storage;
     let section = BootstrapShutdownLayer::default()
         .with_reader_drain_ms(Some(1))
         .with_transport_join_ms(Some(2))
         .with_runtime_teardown_ms(Some(3))
-        .with_log_join_ms(Some(4))
-        .with_close_ms(Some(5));
+        .with_log_join_ms(Some(4));
     assert_eq!(
         [
             section.reader_drain_ms(),
             section.transport_join_ms(),
             section.runtime_teardown_ms(),
             section.log_join_ms(),
-            section.close_ms(),
         ],
-        [1, 2, 3, 4, 5].map(Some)
+        [1, 2, 3, 4].map(Some)
     );
 
     let layer = server(Some(address(1)));
@@ -642,9 +642,206 @@ fn the_original_surface_keeps_its_eight_values() {
         with_shutdown(built.clone(), section.clone()).shutdown(),
         &section
     );
+    assert_eq!(built.storage(), &BootstrapStorageLayer::default());
+    assert_eq!(with_storage(built, storage.clone()).storage(), &storage);
     assert_eq!(layer.grpc_listen(), None);
     assert_eq!(
         layer.with_grpc_listen(Some(address(2))).grpc_listen(),
         Some(address(2))
     );
+}
+
+const CLOSE_KEY: &str = "storage.close_time_limit_ms";
+const CLOSE: BootstrapExtendedKey = BootstrapExtendedKey::StorageCloseTimeLimitMs;
+
+fn storage_file(body: &str) -> String {
+    format!("config_version = 1\n[storage]\n{body}\n")
+}
+
+#[test]
+fn the_close_time_limit_comes_from_the_file_or_its_default() {
+    let fixture = Fixture::new();
+    for (selected, milliseconds, source) in [
+        (None, 30_000, BootstrapValueSource::CompiledDefault),
+        (
+            Some(file("listen = \"127.0.0.1:7474\"")),
+            30_000,
+            BootstrapValueSource::CompiledDefault,
+        ),
+        (
+            Some(storage_file("")),
+            30_000,
+            BootstrapValueSource::CompiledDefault,
+        ),
+        (
+            Some(storage_file("close_time_limit_ms = 8001")),
+            8_001,
+            BootstrapValueSource::SelectedFile,
+        ),
+    ] {
+        let plan = fixture.resolve(selected.as_deref(), &[], &[]).unwrap();
+        assert_eq!(plan.close_time_limit(), Duration::from_millis(milliseconds));
+        assert_eq!(source_of(&plan, CLOSE), source);
+        assert_eq!(millis(plan.shutdown_limits()), LIMITS.map(|limit| limit.2));
+        for other in ORDER.into_iter().filter(|other| *other != CLOSE) {
+            assert_eq!(
+                source_of(&plan, other),
+                BootstrapValueSource::CompiledDefault,
+                "{other:?}"
+            );
+        }
+        assert_eq!(plan.grpc_config().bind_addr, address(7475));
+    }
+}
+
+#[test]
+fn the_close_time_limit_is_accepted_at_both_bounds_and_refused_outside() {
+    let fixture = Fixture::new();
+    for (value, accepted) in [
+        (0, false),
+        (999, false),
+        (1_000, true),
+        (3_600_000, true),
+        (3_600_001, false),
+    ] {
+        let selected = storage_file(&format!("close_time_limit_ms = {value}"));
+        match fixture.resolve(Some(&selected), &[], &[]) {
+            Ok(plan) => {
+                assert!(accepted, "{value} was accepted");
+                assert_eq!(plan.close_time_limit(), Duration::from_millis(value));
+            }
+            Err(error) => {
+                assert!(!accepted, "{value} was refused: {error:?}");
+                assert_eq!(error, BootstrapValidationError::DeadlinePolicy);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_close_time_limit_has_no_override_in_any_layer() {
+    let fixture = Fixture::new();
+    let layer = [BootstrapOverride::new(CLOSE_KEY, "8002")];
+    for (environment, cli, source) in [
+        (&layer[..], &[][..], BootstrapOverrideSource::Environment),
+        (&[][..], &layer[..], BootstrapOverrideSource::Cli),
+    ] {
+        let Err(BootstrapValidationError::Override(error)) =
+            fixture.resolve(None, environment, cli)
+        else {
+            panic!("an override of a file-only key was accepted");
+        };
+        assert_eq!(error.kind(), BootstrapOverrideErrorKind::NonAllowlistedKey);
+        assert_eq!(error.source_class(), source);
+        assert_eq!((error.key(), error.extended_key()), (None, None));
+    }
+}
+
+/// The key this one replaces is not an alias: every way of naming it is refused.
+#[test]
+fn the_shutdown_table_no_longer_holds_a_close_limit() {
+    let fixture = Fixture::new();
+    let error = parse_bootstrap_file_layer(&shutdown_file("close_ms = 8001")).unwrap_err();
+    assert_eq!(error.kind(), BootstrapConfigErrorKind::UnknownKey);
+    let layer = [BootstrapOverride::new("shutdown.close_ms", "8001")];
+    for (environment, cli, source) in [
+        (&layer[..], &[][..], BootstrapOverrideSource::Environment),
+        (&[][..], &layer[..], BootstrapOverrideSource::Cli),
+    ] {
+        let Err(BootstrapValidationError::Override(error)) =
+            fixture.resolve(None, environment, cli)
+        else {
+            panic!("the replaced key was accepted");
+        };
+        assert_eq!(error.kind(), BootstrapOverrideErrorKind::NonAllowlistedKey);
+        assert_eq!(error.source_class(), source);
+        assert_eq!((error.key(), error.extended_key()), (None, None));
+    }
+}
+
+#[test]
+fn a_bad_close_time_limit_names_its_key_and_shows_nothing_supplied() {
+    for (body, kind, supplied) in [
+        (
+            "close_time_limit_ms = \"secret_value\"",
+            BootstrapConfigErrorKind::InvalidType,
+            &["secret_value"][..],
+        ),
+        (
+            "close_time_limit_ms = -2718281",
+            BootstrapConfigErrorKind::InvalidValue,
+            &["2718281"],
+        ),
+        (
+            "close_time_limit_ms = 2718282\nclose_time_limit_ms = 2718283",
+            BootstrapConfigErrorKind::DuplicateKey,
+            &["2718282", "2718283"],
+        ),
+    ] {
+        let error = parse_bootstrap_file_layer(&storage_file(body)).unwrap_err();
+        assert_eq!(error.kind(), kind, "{body}");
+        assert_eq!(error.extended_key(), Some(CLOSE), "{body}");
+        assert_eq!(error.key(), BootstrapConfigKey::Root, "{body}");
+        assert!(error
+            .to_string()
+            .ends_with("at storage.close_time_limit_ms"));
+        let rendered = format!("{error} {error:?}");
+        for value in supplied {
+            assert!(!rendered.contains(value), "{rendered}");
+        }
+    }
+
+    for (document, kind) in [
+        (
+            storage_file("secret_name = 1"),
+            BootstrapConfigErrorKind::UnknownKey,
+        ),
+        (
+            "config_version = 1\nstorage = 2718281\n".to_owned(),
+            BootstrapConfigErrorKind::InvalidType,
+        ),
+    ] {
+        let error = parse_bootstrap_file_layer(&document).unwrap_err();
+        assert_eq!(error.kind(), kind, "{document}");
+        assert_eq!(error.key(), BootstrapConfigKey::Root);
+        assert_eq!(error.extended_key(), None);
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains("secret_name"), "{rendered}");
+        assert!(!rendered.contains("2718281"), "{rendered}");
+    }
+}
+
+#[test]
+fn a_changed_close_time_limit_changes_the_digest_and_needs_a_restart() {
+    let fixture = Fixture::new();
+    let effective = |milliseconds: u64| {
+        let selected = storage_file(&format!("close_time_limit_ms = {milliseconds}"));
+        fixture
+            .resolve(Some(&selected), &[], &[])
+            .unwrap()
+            .effective_config()
+    };
+    let (active, candidate) = (effective(30_000), effective(2_718_281));
+    // The value as supplied, and as a `Duration` would print it.
+    let changed = "2718281";
+    let as_duration = format!("{:?}", Duration::from_millis(2_718_281));
+    assert_eq!(as_duration, "2718.281s");
+
+    assert_ne!(active.digest(), candidate.digest());
+    let diff = compare_restart_required(&active, &candidate);
+    assert!(diff.is_required());
+    assert_eq!(diff.changed_keys(), &[]);
+    assert_eq!(diff.extended_changes(), &[CLOSE]);
+    for text in [format!("{diff}"), format!("{diff:?}")] {
+        assert!(text.contains("StorageCloseTimeLimitMs"), "{text}");
+        assert!(!text.contains(changed), "{text}");
+        assert!(!text.contains(&as_duration), "{text}");
+    }
+    // The digest is hexadecimal and may hold any run of digits, so it is taken out first.
+    let digest = candidate.digest().to_string();
+    let shown = format!("{candidate:?}");
+    assert!(shown.contains(&digest), "{shown}");
+    let shown = shown.replace(&digest, "");
+    assert!(!shown.contains(changed), "{shown}");
+    assert!(!shown.contains(&as_duration), "{shown}");
 }

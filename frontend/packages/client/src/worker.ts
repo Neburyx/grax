@@ -35,9 +35,10 @@ self.onmessage = async ({ data }: MessageEvent<ToWorker>) => {
       else runs.get(data.runId)?.stop?.(data.askedAt);
       return;
     }
-    const { type, runId, queryHandle, body } = data;
+    const { type, runId, queryHandle, body, deadlineMs } = data;
     const texts = typeof queryHandle === 'string' && typeof body === 'string';
-    if (type !== 'start' || !texts || !Number.isSafeInteger(runId) || runs.has(runId)) {
+    const timed = deadlineMs === undefined || Number.isSafeInteger(deadlineMs);
+    if (type !== 'start' || !texts || !timed || !Number.isSafeInteger(runId) || runs.has(runId)) {
       report();
       return;
     }

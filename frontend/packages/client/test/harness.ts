@@ -65,11 +65,12 @@ export const start = { type: 'start', runId: 1, queryHandle: HANDLE, body: '' } 
 export function run(
   signal = new AbortController().signal,
   also: (message: FromWorker) => void = () => {},
+  deadlineMs?: number,
 ) {
   const posted: FromWorker[] = [];
   let hand: ((askedAt: number) => void) | undefined;
   const ran = execute(
-    start,
+    { ...start, ...(deadlineMs !== undefined && { deadlineMs }) },
     signal,
     (message) => {
       posted.push(message);
@@ -85,7 +86,8 @@ export function run(
 
 export interface Page {
   statement?: string | Answer;
-  mode?: 'read' | 'write';
+  mode?: 'read' | 'write' | 'auto';
+  deadlineMs?: number;
   /** Run as the page takes the header, and each batch of rows. */
   header?: (run: Run) => void;
   rows?: (run: Run) => void;
@@ -98,7 +100,7 @@ export interface Page {
  * started. The timers must be fake already.
  */
 export async function connected(cancel: Answer, page: Page = {}) {
-  const { statement = overRows, mode = 'read' } = page;
+  const { statement = overRows, mode = 'read', deadlineMs } = page;
   let ended = false;
   let started: Run | undefined;
   const log: string[] = [];
@@ -136,7 +138,7 @@ export async function connected(cancel: Answer, page: Page = {}) {
   const client = createClient(() => port);
   let sentByHeader = 0;
   started = client.start(
-    { statement: 'RETURN 1', mode },
+    { statement: 'RETURN 1', mode, ...(deadlineMs !== undefined && { deadlineMs }) },
     {
       header: () => {
         sentByHeader = calls.length;

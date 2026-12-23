@@ -1,9 +1,15 @@
+import type { StatementMode } from '@grax/wire';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkerPort } from '../src/index.ts';
 import type { FromWorker, RunEnd, ToWorker } from '../src/protocol.ts';
 import { closeClients, createClient } from './clients.ts';
 
-afterEach(closeClients);
+afterEach(() => {
+  closeClients();
+  // Here, so that a case that fails leaves neither behind.
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 const statement = { statement: 'RETURN 1', mode: 'read' } as const;
 const response = { body: { kind: 'committed' } } as never;
@@ -176,6 +182,7 @@ describe('client', () => {
     ['a refusing terminal said to follow a header', [response200, refusing({}, 0, false)]],
     ['an end with another status', [{ ...response200, status: 201 }, ended]],
     ['a failure only the page declares', [{ type: 'end', end: posted('closed') }]],
+    ['an overdue end of a run with no deadline', [{ type: 'end', end: posted('overdue') }]],
   ])('takes %s for a broken worker', async (_, messages) => {
     const { client, worker, sink } = setup();
     const run = client.start(statement, sink);
@@ -317,10 +324,53 @@ describe('client', () => {
       statement: once('statement', 'RETURN 1'),
       mode: once('mode', 'write'),
       params: once('params', undefined),
+      deadlineMs: once('deadlineMs', 30_000),
     });
     expect(client.start(input, sink).mode).toBe('write');
     expect(sent).toMatchObject([{ body: expect.stringContaining('"mode":"write"') }]);
-    expect(reads).toEqual(['statement', 'mode', 'params']);
+    expect(reads).toEqual(['statement', 'mode', 'params', 'deadlineMs']);
+  });
+
+  it.each<[StatementMode, number | undefined, string]>([
+    ['read', undefined, 'null'],
+    ['write', undefined, '{"timeout_ms":20000}'],
+    ['auto', undefined, '{"timeout_ms":20000}'],
+    ['write', 20_000, '{"timeout_ms":20000}'],
+    ['auto', 300_000, '{"timeout_ms":300000}'],
+  ])('sends of a %s run with deadline %s: %s', (mode, deadlineMs, member) => {
+    vi.useFakeTimers();
+    const { client, sent, sink } = setup();
+    const run = client.start({ ...statement, mode, deadlineMs }, sink);
+    const ms = member === 'null' ? undefined : Number(/\d+/.exec(member));
+    expect(sent).toMatchObject([
+      { body: expect.stringContaining(`"requested_deadline":${member},`) },
+    ]);
+    expect([run.deadlineMs, (sent[0] as { deadlineMs?: number }).deadlineMs]).toEqual([ms, ms]);
+    // The page sets no timer: the wait is the worker's.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('refuses any other deadline, sends nothing and keeps no place', () => {
+    const { client, sent, sink } = setup();
+    const drawn = vi.spyOn(crypto, 'getRandomValues');
+    const refused: [StatementMode, unknown][] = [
+      ['read', 20_000],
+      ['read', null],
+      ['write', 19_999],
+      ['write', 300_001],
+      ['auto', 20_000.5],
+      ['write', Number.NaN],
+      ['write', Number.POSITIVE_INFINITY],
+      ['write', '30000'],
+      ['write', null],
+    ];
+    for (const [mode, deadlineMs] of refused) {
+      const input = { ...statement, mode, deadlineMs: deadlineMs as number };
+      expect(() => client.start(input, sink)).toThrow(/^wire: invalid-member$/);
+    }
+    expect([sent, drawn.mock.calls]).toEqual([[], []]);
+    for (let place = 0; place < 3; place++) client.start(statement, sink);
+    expect(sent).toHaveLength(3);
   });
 
   it('says only the kind of what reading its input throws, and sends nothing', () => {

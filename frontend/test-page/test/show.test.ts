@@ -112,6 +112,14 @@ describe('the end of a run', () => {
       { ...stream('terminal', { kind: 'error', code: 'CANCELLED' }), state: 'stopped' },
       'ended early, no rows came: CANCELLED',
     ],
+    [
+      { ...stream('stream', { kind: 'error', code: 'DEADLINE_EXCEEDED' }), state: 'deadline' },
+      'ended early, rows shown may not be all: DEADLINE_EXCEEDED',
+    ],
+    [
+      { ...stream('terminal', { kind: 'error', code: 'DEADLINE_EXCEEDED' }), state: 'deadline' },
+      'ended early, no rows came: DEADLINE_EXCEEDED',
+    ],
   ])('is told %#', (end, text) => {
     expect(words(end as RunResult)).toBe(text);
   });
@@ -126,6 +134,7 @@ describe('the end of a run', () => {
     [refused({}), 'SYNTAX_ERROR, with a partial plan, which this page does not show'],
     [{ kind: 'failure', failure: 'network' }, 'network, any rows shown may not be all'],
     [{ kind: 'failure', failure: 'stopped' }, 'stopped, any rows shown may not be all'],
+    [{ kind: 'failure', failure: 'overdue' }, 'overdue, any rows shown may not be all'],
     [
       { kind: 'version-mismatch', source: 'answer' },
       'version-mismatch (answer), any rows shown may not be all',

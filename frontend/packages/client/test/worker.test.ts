@@ -25,6 +25,7 @@ it.each<[string, object]>([
   ['without a run number', { ...start, runId: '2' }],
   ['without a handle', { ...start, runId: 2, queryHandle: 1 }],
   ['without a body', { ...start, runId: 2, body: undefined }],
+  ['with a deadline that is no whole number', { ...start, runId: 2, deadlineMs: '20000' }],
 ])('starts nothing for a message %s', async (_, data) => {
   vi.mocked(execute).mockClear();
   postMessage.mockClear();

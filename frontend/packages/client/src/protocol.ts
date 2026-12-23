@@ -9,7 +9,15 @@ export const MAX_ROWS = 10_000;
 export const MAX_BYTES = 50 * 1024 * 1024;
 
 export type Failure =
-  'network' | 'malformed' | 'too-large' | 'aborted' | 'stopped' | 'closed' | 'worker' | 'sink';
+  | 'network'
+  | 'malformed'
+  | 'too-large'
+  | 'aborted'
+  | 'stopped'
+  | 'overdue'
+  | 'closed'
+  | 'worker'
+  | 'sink';
 
 export type Outcome =
   /** A header, rows and a terminal; or a terminal alone. Only its body says how it ended. */
@@ -46,7 +54,8 @@ export interface Released {
 }
 
 export type ToWorker =
-  | { type: 'start'; runId: number; queryHandle: string; body: string }
+  /** With `deadlineMs`, the one in the body, the worker gives up 5 s after it. */
+  | { type: 'start'; runId: number; queryHandle: string; body: string; deadlineMs?: number }
   | { type: 'abort'; runId: number }
   /** `askedAt` is when Stop was asked, as `performance.timeOrigin + performance.now()`. */
   | { type: 'stop'; runId: number; askedAt: number };

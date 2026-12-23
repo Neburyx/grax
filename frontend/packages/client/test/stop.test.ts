@@ -47,7 +47,7 @@ afterEach(async () => {
 /** An answer fed by hand, which its request's abort breaks off as native fetch does. */
 function fed(first = '') {
   let stream!: ReadableStreamDefaultController<Uint8Array>;
-  let broken = false;
+  let over = false;
   const answer: Answer = async (signal) => {
     signal.throwIfAborted();
     return new Response(
@@ -56,7 +56,7 @@ function fed(first = '') {
           stream = made;
           if (first) made.enqueue(new TextEncoder().encode(first));
           signal.addEventListener('abort', () => {
-            broken = true;
+            over = true;
             made.error(new DOMException('', 'AbortError'));
           });
         },
@@ -66,9 +66,15 @@ function fed(first = '') {
   return {
     answer,
     send: (text: string) => stream.enqueue(new TextEncoder().encode(text)),
-    /** A body that was broken off has no end left to give. */
-    close: () => broken || stream.close(),
-    breakOff: () => stream.error(new TypeError('cut off')),
+    /** A body that is over already has no end left to give. */
+    close: () => {
+      if (!over) stream.close();
+      over = true;
+    },
+    breakOff: () => {
+      over = true;
+      stream.error(new TypeError('cut off'));
+    },
   };
 }
 
@@ -80,10 +86,11 @@ async function running(
   statement: string | Answer,
   cancel?: Answer,
   also?: (message: FromWorker) => void,
+  deadlineMs?: number,
 ) {
   const calls = serve(statement, cancel);
   const controller = new AbortController();
-  const made = run(controller.signal, also);
+  const made = run(controller.signal, also, deadlineMs);
   let over = false;
   abandoned.push({ controller, over: () => over });
   void made.ran.then(() => {
@@ -627,5 +634,188 @@ describe('Stop, through the page and the worker', () => {
     held.settle(new Response(OTHER));
     await made.delivered();
     expect(made.seen).toStrictEqual({ released: { cancel: 'version-mismatch' } });
+  });
+});
+
+/** A statement sent with a deadline of 20 s is given up on at 25 s. */
+describe('the drop', () => {
+  const overdue = { kind: 'failure', failure: 'overdue', status: 200 };
+  const dropped = (statement: string | Answer, cancel?: Answer, ms = 20_000) =>
+    running(statement, cancel, undefined, ms);
+
+  /** Its headers come 10 s after it was asked, which moves nothing. */
+  const late: Answer = (signal) =>
+    new Promise((done) => setTimeout(() => done(fed(header).answer(signal)), 10_000));
+
+  it.each<[string, number, Answer, number | null, number]>([
+    ['before any headers', 20_000, unanswered, null, 0],
+    ['mid-body, with a row kept', 20_000, fed(header + row).answer, 200, 1],
+    ['with headers that came late', 20_000, late, 200, 0],
+    ['at a raised deadline', 40_000, fed(header + row).answer, 200, 1],
+  ])('comes 5 s after the deadline, %s', async (_, ms, statement, status, batches) => {
+    const made = await dropped(statement, undefined, ms);
+    await pass(ms + 4_999);
+    expect([made.ends(), made.statementAborted()]).toEqual([[], false]);
+    await pass(1);
+    expect([made.ends(), made.statementAborted(), made.over()]).toStrictEqual([
+      [{ ...overdue, status }],
+      true,
+      true,
+    ]);
+    expect([made.of('rows').length, made.cancels(), vi.getTimerCount()]).toEqual([batches, [], 0]);
+    expect(made.posted.at(-1)).toStrictEqual({ type: 'released', runId: 1 });
+  });
+
+  it('never comes for a statement sent with no deadline', async () => {
+    const made = await running(fed(header).answer);
+    expect(vi.getTimerCount()).toBe(0);
+    await pass(400_000);
+    expect([made.ends(), made.statementAborted()]).toEqual([[], false]);
+  });
+
+  /** `late`: the clock is past before it comes. `decode`: it passes as that is decoded. */
+  type How = 'late' | 'decode';
+  const document = `{${meta},"body":{"kind":"committed"}}`;
+  it.each<[string, How, string, (body: ReturnType<typeof fed>) => void]>([
+    ['part of a record', 'late', header, (body) => body.send('{"kind":')],
+    ['the end of the body', 'late', header, (body) => body.close()],
+    ['an error', 'late', header, (body) => body.breakOff()],
+    ['a row', 'late', header, (body) => body.send(row)],
+    ['a whole answer', 'decode', '', (body) => body.send(document)],
+    ['a clean terminal', 'decode', header, (body) => body.send(clean)],
+    ['the row that would cut', 'decode', overRows.slice(0, -row.length), (b) => b.send(row)],
+    ['a row that does not parse', 'decode', header, (body) => body.send('nonsense\n')],
+  ])('is not beaten, though its timer is late, by %s (%s)', async (_, how, first, come) => {
+    const body = fed();
+    const made = await dropped(body.answer);
+    body.send(first);
+    await pass();
+    if (how === 'late') clock.jump(25_000);
+    else {
+      const { decode } = TextDecoder.prototype;
+      vi.spyOn(TextDecoder.prototype, 'decode').mockImplementationOnce(function (
+        this: TextDecoder,
+        ...given
+      ) {
+        clock.jump(25_000);
+        return decode.apply(this, given);
+      });
+    }
+    come(body);
+    // Where it was not broken off already, its end of input ends a document or a stream.
+    body.close();
+    await pass();
+    expect([made.ends(), made.cancels(), made.over()]).toStrictEqual([[overdue], [], true]);
+  });
+
+  it.each<[string, () => Response | Error]>([
+    ['headers', () => new Response(header + clean)],
+    ['the failure of the fetch', () => new TypeError('network')],
+  ])('is not beaten, though its timer is late, by %s', async (_, end) => {
+    const held = byHand();
+    const made = await dropped(held.answer);
+    clock.jump(25_000);
+    held.settle(end());
+    await pass();
+    expect(made.ends()).toStrictEqual([{ ...overdue, status: null }]);
+  });
+
+  const alone = `{"kind":"terminal",${meta},"body":`;
+  const answered: [string, string, object][] = [
+    ['a clean stream', header + clean, { kind: 'stream' }],
+    ['a committed write', committed, { kind: 'response' }],
+    [
+      "the server's own deadline",
+      `${alone}{"kind":"reason","reason":"deadline","stats":{"rows_returned":0}}}\n`,
+      { kind: 'terminal', end: { body: { reason: 'deadline' } } },
+    ],
+  ];
+
+  it.each(answered)('leaves an answer that ends before it: %s', async (_, text, end) => {
+    const body = fed();
+    const made = await dropped(body.answer);
+    body.send(text);
+    await pass(24_999);
+    body.close();
+    await pass();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(made.ends()).toMatchObject([end]);
+  });
+
+  it.each(answered)('comes for %s whose body does not end', async (_, text) => {
+    const made = await dropped(fed(text).answer);
+    await pass(25_000);
+    expect(made.ends()).toStrictEqual([overdue]);
+  });
+
+  /**
+   * When Stop was asked, by the page's clock, and when the worker heard of it, both from the
+   * statement's start; and until when the worker was then busy.
+   */
+  it.each<[string, number, number, 'stopped' | 'overdue', number, number?]>([
+    ['Stop first', 1_000, 1_000, 'stopped', 1],
+    ['the drop first', 24_000, 24_000, 'overdue', 1],
+    ['both at once', 23_000, 23_000, 'stopped', 1],
+    ['Stop first, both past when heard', 1_000, 26_000, 'stopped', 1],
+    ['both at once, both past when heard', 23_000, 27_000, 'stopped', 1],
+    ['the drop first, both past when heard', 24_000, 27_000, 'overdue', 0],
+    ['Stop asked after the drop is due', 25_500, 25_500, 'overdue', 0],
+    // Its clock is 10 s ahead: Stop counts from when it was heard, and is due at 24,000.
+    ['Stop first, its clock ahead, both past when seen', 32_000, 22_000, 'stopped', 1, 35_000],
+  ])('and the wait after Stop: %s', async (_, asked, heard, failure, cancels, busy) => {
+    const made = await dropped(unanswered, unanswered);
+    const sent = clock.now();
+    // Heard late, no timer has run: the clock alone says that the instants have passed.
+    if (heard > asked) clock.jump(heard);
+    else await pass(heard);
+    made.stop(sent + asked);
+    const end = Math.max(heard, Math.min(Math.min(asked, heard) + 2_000, 25_000));
+    if (busy) {
+      // No timer runs meanwhile; the first to run after it finds both past.
+      clock.jump(busy - heard);
+      await pass(2_000);
+    } else if (end > heard) {
+      await pass(end - heard - 1);
+      expect(made.ends()).toEqual([]);
+      await pass(1);
+    } else await pass();
+    expect(made.ends()).toStrictEqual([{ kind: 'failure', failure, status: null }]);
+    expect(made.cancels()).toHaveLength(cancels);
+    // A cancel that was sent is left to its own bound, whichever instant ended the statement.
+    const sentStill = () => [made.cancels()[0]?.[1].signal.aborted, made.over()];
+    if (cancels > 0) {
+      expect(sentStill()).toEqual([false, false]);
+      await pass(999);
+      expect(sentStill()).toEqual([false, false]);
+      await pass(1);
+      expect(sentStill()).toEqual([true, true]);
+    }
+    expect([made.over(), vi.getTimerCount()]).toEqual([true, 0]);
+  });
+
+  it('sends no cancel for a Stop that finds its verdict written', async () => {
+    let fail = (_: Error) => {};
+    // This fetch does not settle on its abort at once.
+    const made = await dropped(() => new Promise((_, reject) => (fail = reject)));
+    await pass(25_000);
+    expect([made.statementAborted(), made.ends()]).toEqual([true, []]);
+    made.stopNow();
+    fail(new DOMException('aborted', 'AbortError'));
+    await pass();
+    expect([made.ends(), made.cancels()]).toStrictEqual([[{ ...overdue, status: null }], []]);
+  });
+
+  it.each(['write', 'auto'] as const)('tells a %s run as unknown', async (mode) => {
+    const made = await connected(unanswered, { statement: unanswered, mode });
+    expect(made.run.deadlineMs).toBe(20_000);
+    await pass(25_000);
+    await made.delivered();
+    expect(await made.run.done).toStrictEqual({
+      kind: 'failure',
+      failure: 'overdue',
+      status: null,
+      state: 'unknown',
+    });
+    expect([made.calls.length, made.seen]).toStrictEqual([1, { released: {} }]);
   });
 });

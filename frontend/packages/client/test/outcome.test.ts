@@ -159,6 +159,7 @@ describe('the outcome table', () => {
     ['a closed run', failure('aborted'), 'failed', 'unknown'],
     ['a closed client', failure('closed'), 'failed', 'unknown'],
     ['a run given up on after Stop', failure('stopped'), 'stopped', 'unknown'],
+    ['a run past its deadline', failure('overdue'), 'failed', 'unknown'],
     ['a run never sent', { ...failure('closed'), neverSent: true }, 'failed', 'failed'],
     ['an answer of another version', mismatch('answer'), 'failed', 'unknown'],
     ['a refusal of our version', mismatch('refusal'), 'failed', 'failed'],

@@ -49,6 +49,9 @@ const CANCEL_BOUND = 1_000;
 /** How long after Stop was asked the statement may still end by itself. */
 const STOP_WAIT = 2_000;
 
+/** How long after its deadline a statement that has one is given up on. */
+const DROP_MARGIN = 5_000;
+
 /** A turn of the event loop, in which an abort can arrive. */
 const turn = () => new Promise((done) => setTimeout(done));
 
@@ -57,7 +60,7 @@ async function read(
   runId: number,
   queryHandle: string,
   signal: AbortSignal,
-  /** Throws once Stop has ended the statement. */
+  /** Throws once Stop or the drop has ended the statement. */
   check: () => void,
   /** Records how the run ends; what was recorded first is returned. */
   conclude: (found: Outcome) => Outcome,
@@ -189,10 +192,11 @@ async function read(
  * Posts what arrives, one `end` and then `released`. An end holds a decoded answer or the server's
  * error; the end of a failure holds nothing of the statement or of the answer. A cut, or `stop`,
  * asks the server once to cancel: `end` does not wait for that, `released` does. `hand` is given
- * the run's `stop` before anything is awaited.
+ * the run's `stop` before anything is awaited. A run with `deadlineMs` ends as `overdue` 5 s after
+ * it, counted from the `fetch`, and sends no cancel for that.
  */
 export async function execute(
-  { runId, queryHandle, body }: Extract<ToWorker, { type: 'start' }>,
+  { runId, queryHandle, body, deadlineMs }: Extract<ToWorker, { type: 'start' }>,
   signal: AbortSignal,
   post: (message: FromWorker) => void,
   hand?: (stop: (askedAt: number) => void) => void,
@@ -205,25 +209,40 @@ export async function execute(
   let cancelling: ReturnType<typeof cancel> | undefined;
   /** Whether the statement's request is not over. */
   let open = true;
-  /** When Stop's wait ends, on this worker's `performance.now()`; unset until Stop is asked. */
-  let expiry: number | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let fired = false;
+  // The two instants, on this worker's `performance.now()`, at which the statement is given up.
+  /** When Stop's wait ends; unset until Stop is asked. */
+  let stopAt: number | undefined;
+  /** When the drop is due; unset for a statement with no deadline. */
+  let dropAt: number | undefined;
+  /** The latest of the two whose timer has fired. */
+  let reached = 0;
+  let stopTimer: ReturnType<typeof setTimeout> | undefined;
+  let dropTimer: ReturnType<typeof setTimeout> | undefined;
   let verdict: Outcome | undefined;
   /** The one place a verdict is written: the first one stands. */
   const write = (found: Outcome) => (verdict ??= found);
-  /** Ends the statement as stopped, if Stop's wait is over and the run is not abandoned. */
+  /** Gives the statement up if an instant has passed and the run is not abandoned. */
   const expire = () => {
-    if (expiry === undefined || signal.aborted) return;
+    if (signal.aborted) return;
     // A timer that fired is believed: a host may fire one a little early, and nothing would arm
     // another.
-    if (!fired && performance.now() < expiry) return;
-    write({ kind: 'failure', failure: 'stopped' });
+    const now = Math.max(performance.now(), reached);
+    const stop = stopAt !== undefined && stopAt <= now ? stopAt : undefined;
+    const drop = dropAt !== undefined && dropAt <= now ? dropAt : undefined;
+    if (stop === undefined && drop === undefined) return;
+    // The earlier of the two, and Stop when they are one.
+    const stopped = stop !== undefined && (drop === undefined || stop <= drop);
+    write({ kind: 'failure', failure: stopped ? 'stopped' : 'overdue' });
     statement.abort();
   };
+  const arm = (at: number, wait: number) =>
+    setTimeout(() => {
+      reached = Math.max(reached, at);
+      expire();
+    }, wait);
   /** Before anything that has come is looked at. */
   const check = () => {
-    if (expiry === undefined) return;
+    if (stopAt === undefined && dropAt === undefined) return;
     expire();
     statement.signal.throwIfAborted();
   };
@@ -237,22 +256,25 @@ export async function execute(
     cancelling ??= cancel(queryHandle, AbortSignal.any([signal, bound.signal]));
   };
   hand?.((askedAt) => {
-    if (!open || signal.aborted || expiry !== undefined) return;
+    if (!open || signal.aborted || stopAt !== undefined) return;
     const now = performance.now();
-    // From when it was asked, and never longer than from here, whatever the page's clock says.
-    expiry = Math.min(askedAt - performance.timeOrigin, now) + STOP_WAIT;
+    // From when it was asked, and never longer than from here, whatever the page's clock says. It
+    // cannot have been asked after it was heard, so this is also what the drop is weighed against.
+    stopAt = Math.min(askedAt - performance.timeOrigin, now) + STOP_WAIT;
+    // Judged once the instant is recorded, so that a Stop heard late is weighed against the drop.
+    expire();
     // Rounded up: a timer must not end the statement ahead of the time. The sum and the
     // difference of fractions can come out just over the wait, hence the limit.
-    const wait = Math.min(Math.ceil(expiry - now), STOP_WAIT);
-    const fire = () => {
-      fired = true;
-      expire();
-    };
-    if (wait > 0) timer = setTimeout(fire, wait);
-    else expire();
+    if (!verdict) stopTimer = arm(stopAt, Math.min(Math.ceil(stopAt - now), STOP_WAIT));
+    // The drop sends no cancel, and neither does a Stop that comes after it.
+    else if (verdict.kind === 'failure' && verdict.failure === 'overdue') return;
     sendCancel();
   });
   try {
+    if (deadlineMs !== undefined) {
+      dropAt = performance.now() + deadlineMs + DROP_MARGIN;
+      dropTimer = arm(dropAt, deadlineMs + DROP_MARGIN);
+    }
     const response = await fetch('/query', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
@@ -278,7 +300,8 @@ export async function execute(
     statement.abort();
   } finally {
     open = false;
-    clearTimeout(timer);
+    clearTimeout(stopTimer);
+    clearTimeout(dropTimer);
   }
   // The statement's request is over: from here a cancel can change nothing.
   const bounded = cancelling && setTimeout(() => bound.abort(), CANCEL_BOUND);

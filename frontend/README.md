@@ -21,6 +21,12 @@ At most three runs of a tab are not released, over all its clients: `start` refu
 A run's `stop()` asks the server to cancel the statement and waits up to 2 s for its answer to say how
 it ended; after that the run is `stopped`, or *unknown* if it could write. The page's Stop button calls
 it. Neither server lets the page be framed.
+A run that is not in read mode sends the server a deadline: `deadlineMs`, a whole number of
+milliseconds from 20,000 to 300,000, or 20,000 if none is given; `start` refuses any other value. If
+no whole answer has come 5 s after that deadline, the run ends with the failure `overdue`: the page's
+side has given up and sends no cancel, so the statement may have run and the run is *unknown*. An end
+that came before stands, and a cancel that Stop had sent keeps its own second. A read is sent no
+deadline and has no such end; the server's own time limit still holds for it.
 Its Run button runs one statement at a time; `Start alongside` starts another beside it and says only
 how that one ended. It writes values in its own spelling: only strings and names are in quotes, and
 bytes are in hex.

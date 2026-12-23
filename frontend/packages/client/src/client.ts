@@ -36,13 +36,18 @@ export interface Run {
   id: number;
   queryHandle: string;
   mode: StatementMode;
+  /**
+   * The deadline sent, in whole milliseconds; a read is sent none. A run that has one and is still
+   * open 5 s after it, with no whole answer, ends with the failure `overdue`, of state `unknown`.
+   */
+  deadlineMs?: number;
   /** How the run ended. It may still have a request outstanding. */
   done: Promise<RunResult>;
   /** Nothing of the run is outstanding any more, or its worker is ended. */
   released: Promise<Released>;
   /**
-   * Asks the server to cancel the statement and gives its answer 2 s to say how it ended; after
-   * that `done` ends with the failure `stopped`, of state `stopped` for a read and `unknown`
+   * Asks the server to cancel the statement and gives its answer 2 s to say how it ended; a run
+   * still open after that ends with the failure `stopped`, of state `stopped` for a read and `unknown`
    * otherwise. Nothing is settled or dropped by the call, and rows still come. Once `done` has
    * settled it does nothing.
    */
@@ -99,6 +104,8 @@ interface Live {
   /** Whether that `end` was a cut. Only such a run, or one told to stop, sends a cancel. */
   cut: boolean;
   status: number | null;
+  /** The one sent, if one was. */
+  deadlineMs?: number;
   /** Set by the header. */
   width?: number;
   delivered: number;
@@ -184,6 +191,7 @@ function fits(run: Live, end: RunEnd): boolean {
       );
     case 'failure':
       if (end.failure === 'stopped') return run.stopping;
+      if (end.failure === 'overdue') return run.deadlineMs !== undefined;
       return ['network', 'malformed', 'too-large', 'aborted'].includes(end.failure);
     default:
       return false;
@@ -249,6 +257,22 @@ function accepts(run: Live, data: FromWorker): boolean {
     default:
       return false;
   }
+}
+
+/** The deadline sent where none is asked for, and the least that may be asked for. */
+const DEADLINE = 20_000;
+/** The server's own maximum. */
+const MAX_DEADLINE = 300_000;
+
+/** The deadline to send; a read takes none, and every other mode has one. */
+function deadlineOf(mode: StatementMode, asked: unknown): number | undefined {
+  if (mode === 'read') {
+    if (asked === undefined) return;
+  } else {
+    const sent = asked === undefined ? DEADLINE : (asked as number);
+    if (Number.isInteger(sent) && sent >= DEADLINE && sent <= MAX_DEADLINE) return sent;
+  }
+  throw new WireError('invalid-member');
 }
 
 export function createClient(spawn = startWorker) {
@@ -348,23 +372,31 @@ export function createClient(spawn = startWorker) {
     dead = 'worker';
   }
 
-  type Input = { statement: string; mode: StatementMode; params?: Map<string, Cell> };
+  type Input = {
+    statement: string;
+    mode: StatementMode;
+    params?: Map<string, Cell>;
+    /** For a mode other than read: 20,000 to 300,000, and 20,000 if absent. */
+    deadlineMs?: number;
+  };
   /** What is sent for this input. */
   const request = (input: Input) => {
     // Each is read once: what is sent is what the run says of itself. What reading it throws
     // goes no further, as with everything else the input holds.
     let taken: Input;
     try {
-      const { statement, mode, params } = input;
-      taken = { statement, mode, params };
+      const { statement, mode, params, deadlineMs } = input;
+      taken = { statement, mode, params, deadlineMs };
     } catch {
       throw new WireError('invalid-member');
     }
     const { statement, mode, params } = taken;
+    const deadlineMs = deadlineOf(mode, taken.deadlineMs);
     // Drawn here for every run and never taken from the caller, so none is used twice.
     const queryHandle = newQueryHandle();
-    const body = encodeRequest({ queryHandle, statement, mode, params });
-    return { queryHandle, mode, body };
+    const requestedDeadline = deadlineMs === undefined ? null : { timeoutMs: BigInt(deadlineMs) };
+    const body = encodeRequest({ queryHandle, statement, mode, params, requestedDeadline });
+    return { queryHandle, mode, body, deadlineMs };
   };
 
   return {
@@ -383,7 +415,8 @@ export function createClient(spawn = startWorker) {
         held--;
         throw error;
       }
-      const { queryHandle, mode, body } = made;
+      const { queryHandle, mode, body, deadlineMs } = made;
+      const timed = deadlineMs === undefined ? {} : { deadlineMs };
       const id = ++runs;
       // Neither is ever rejected. Both resolvers are set as the promises are made.
       let settle: Live['settle'];
@@ -399,6 +432,7 @@ export function createClient(spawn = startWorker) {
         settle,
         release,
         mode,
+        ...timed,
         ended: false,
         stopping: false,
         cut: false,
@@ -410,9 +444,9 @@ export function createClient(spawn = startWorker) {
       if (dead) {
         fail(run, dead, true);
         releaseRun(id);
-      } else send({ type: 'start', runId: id, queryHandle, body });
+      } else send({ type: 'start', runId: id, queryHandle, body, ...timed });
       const close = () => abort(id, 'aborted');
-      return { id, queryHandle, mode, done, released, stop: () => stop(id), close };
+      return { id, queryHandle, mode, ...timed, done, released, stop: () => stop(id), close };
     },
     close: () => shut('closed'),
   };

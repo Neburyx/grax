@@ -98,8 +98,9 @@ function told(end: RunResult): string {
       const rows = end.kind === 'stream' ? 'rows shown may not be all' : 'no rows came';
       if (body.kind === 'reason') return `ended early, ${rows}: ${body.reason}`;
       const what = body.kind === 'error' ? body.code : end.kind;
-      // A code can say that the statement was stopped, which is no failure.
-      return `${end.state === 'stopped' ? 'ended early' : 'failed'}, ${rows}: ${what}`;
+      // A code can say that the statement was stopped or out of time, which is no failure.
+      const early = end.state === 'stopped' || end.state === 'deadline';
+      return `${early ? 'ended early' : 'failed'}, ${rows}: ${what}`;
     }
     case 'refused':
       return `refused: ${end.error.code}${partialPlan(end.error)}`;

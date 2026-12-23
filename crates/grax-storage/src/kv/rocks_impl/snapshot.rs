@@ -163,6 +163,8 @@ impl<R> PointRead for RocksSnapshot<R> {
         family: CfId,
         key: LogicalValue<'_>,
     ) -> Result<Option<Self::Guard>, StorageError> {
+        #[cfg(test)]
+        crate::kv::read_fault::check(family)?;
         let key = family.descriptor().key.encode(key).map_err(codec_error)?;
         let value = self.handle().get(family, key.as_bytes())?;
         Ok(value.map(RocksValueGuard))
@@ -174,6 +176,8 @@ impl<R> PointRead for RocksSnapshot<R> {
         key: LogicalValue<'_>,
         inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
+        #[cfg(test)]
+        crate::kv::read_fault::check(family)?;
         let key = family.descriptor().key.encode(key).map_err(codec_error)?;
         self.handle().inspect(family, key.as_bytes(), inspect)
     }

@@ -143,6 +143,8 @@ enum Position {
 /// Where one forward scan is and where it stops. It enforces both endpoints itself rather than
 /// through engine read options, and is driven one entry at a time over any raw iterator.
 pub(super) struct Scan {
+    #[cfg(test)]
+    family: CfId,
     position: Position,
     end: Bound<Vec<u8>>,
     unit_values: bool,
@@ -151,6 +153,8 @@ pub(super) struct Scan {
 impl Scan {
     pub(super) fn new(family: CfId, bounds: TraversalBounds<'_>) -> Result<Self, StorageError> {
         Ok(Self {
+            #[cfg(test)]
+            family,
             position: Position::Start(encode_bound(family, bounds.start)?),
             end: encode_bound(family, bounds.end)?,
             unit_values: family.descriptor().value == Codec::Unit,
@@ -174,6 +178,11 @@ impl Scan {
         &mut self,
         iter: &mut DBRawIteratorWithThreadMode<'_, D>,
     ) -> Result<bool, StorageError> {
+        #[cfg(test)]
+        if let Err(error) = crate::kv::read_fault::check(self.family) {
+            self.position = Position::Done;
+            return Err(error);
+        }
         match std::mem::replace(&mut self.position, Position::Running) {
             Position::Done => {
                 self.position = Position::Done;

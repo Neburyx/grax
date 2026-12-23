@@ -221,6 +221,8 @@ impl PointRead for RocksMutationBatch<'_> {
         family: CfId,
         key: LogicalValue<'_>,
     ) -> Result<Option<Self::Guard>, StorageError> {
+        #[cfg(test)]
+        crate::kv::read_fault::check(family)?;
         let key = family.descriptor().key.encode(key).map_err(codec_error)?;
         read_guard(self.txn, self.handle(family)?, key.as_bytes())
     }

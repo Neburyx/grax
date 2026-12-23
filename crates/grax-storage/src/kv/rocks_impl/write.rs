@@ -182,6 +182,8 @@ impl PointRead for RocksWriteSession<'_> {
         family: CfId,
         key: LogicalValue<'_>,
     ) -> Result<Option<Self::Guard>, StorageError> {
+        #[cfg(test)]
+        crate::kv::read_fault::check(family)?;
         if family != CfId::Nodes {
             return Err(StorageError::Codec(format!(
                 "write session family {family:?} is outside the Nodes-only boundary"
@@ -198,6 +200,8 @@ impl PointRead for RocksWriteSession<'_> {
         key: LogicalValue<'_>,
         inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
+        #[cfg(test)]
+        crate::kv::read_fault::check(family)?;
         self.local_read().inspect_point(family, key, inspect)
     }
 }

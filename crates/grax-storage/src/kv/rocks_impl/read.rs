@@ -99,6 +99,8 @@ impl PointRead for RocksLocalRead<'_> {
         family: CfId,
         key: LogicalValue<'_>,
     ) -> Result<Option<Self::Guard>, StorageError> {
+        #[cfg(test)]
+        crate::kv::read_fault::check(family)?;
         self.inspect_point(family, key, |value| {
             Ok(value.map(|bytes| RocksValueGuard(bytes.to_vec())))
         })
@@ -110,6 +112,8 @@ impl PointRead for RocksLocalRead<'_> {
         key: LogicalValue<'_>,
         inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
+        #[cfg(test)]
+        crate::kv::read_fault::check(family)?;
         let key = family.descriptor().key.encode(key).map_err(codec_error)?;
         if !local_point_supported(family) {
             return Err(StorageError::Codec(format!(

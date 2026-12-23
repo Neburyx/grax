@@ -467,8 +467,9 @@ impl IndexScheduler {
     /// The work that is failing or being refused, as of the ticks run so far.
     ///
     /// A complete tick drops what it no longer meets; one that was cut short, had a whole operation
-    /// refused, or found pruning held by a catalog row it cannot read, only adds and updates, so an
-    /// entry can outlive its cause until then. The list holds sixteen subjects. An evicted subject
+    /// refused, or found pruning held by a catalog row it cannot read, does not, so an entry can
+    /// outlive its cause until then. The list holds sixteen subjects: when it is full, any tick,
+    /// complete or not, may evict an entry it has not met to take in a new one. An evicted subject
     /// restarts its count if it returns.
     pub fn failures(&self) -> SchedulerFailures {
         self.shared.failure_log().report()
@@ -612,8 +613,9 @@ pub struct SchedulerFailure {
     /// The code of its latest failure or refusal.
     pub code: ErrorCode,
     /// How many reported ticks have met it, counting a tick once however often it did. A tick that
-    /// was cut short or had a whole operation refused drops no entry, so a subject that succeeded
-    /// in one keeps its count, and its next failure adds to it.
+    /// was cut short or had a whole operation refused does not drop the entries it did not meet, so
+    /// a subject that succeeded in one keeps its count unless a full list evicts it, and its next
+    /// failure adds to it.
     pub consecutive: u32,
 }
 
@@ -1570,6 +1572,82 @@ mod phase5_tests {
             Database::open_with_limits(path, limits).map(Arc::new)
         })
         .unwrap()
+    }
+
+    /// A store with a failed generation to reclaim, a build to run and a finished job's record to
+    /// prune, keeping no history.
+    fn work_for_every_step(tag: &str) -> OwnedTemporaryDatabase<Arc<Database>> {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        let limits = crate::WriteLimits {
+            max_index_job_history: 0,
+            ..Default::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits).map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+        failed_backfill(db, 1);
+        run_to_end(db, pending(db, 2, 1));
+        pending(db, 3, 1);
+        owned
+    }
+
+    /// Every read the maintenance tick makes of the families it passes over damaged rows of is
+    /// failed in turn: the tick ends there with that error, commits nothing more and keeps what it
+    /// had reported.
+    #[test]
+    fn a_failed_engine_read_ends_the_sweep_wherever_it_happens() {
+        use crate::kv::family::CfId;
+        use crate::kv::read_fault;
+        let planted: [fn() -> StorageError; 2] = [
+            || StorageError::Corrupt("planted read failure".to_owned()),
+            || StorageError::Io("planted read failure".to_owned()),
+        ];
+        let families = [
+            CfId::IndexCatalog,
+            CfId::IndexJobs,
+            CfId::IndexByDefinition,
+            CfId::Meta,
+        ];
+        for (family, error) in families.into_iter().flat_map(|f| planted.map(|e| (f, e))) {
+            let mut failed = 0;
+            for skip in 0.. {
+                let owned = work_for_every_step("tick-read-failure");
+                let db = owned.handle();
+                let shared = SchedulerShared::new();
+                let earlier = job_failure(IndexJobId(999), ErrorCode::Corruption, 1);
+                {
+                    let mut log = shared.failure_log();
+                    log.begin();
+                    log.record(earlier.subject, earlier.code);
+                    log.end(false, None);
+                }
+                let committed = std::rc::Rc::new(Cell::new(None));
+                let (at_failure, theirs) = (committed.clone(), db.clone());
+                read_fault::arm(family, skip, error(), move || {
+                    at_failure.set(Some(theirs.commit_seq().unwrap()));
+                });
+
+                let result = run_tick(db, &shared, 4, &mut None);
+
+                read_fault::disarm();
+                let Some(at_failure) = committed.get() else {
+                    result.unwrap();
+                    break;
+                };
+                let at = format!("{family:?} read {skip}: {}", error());
+                let returned = result.err().map(|e| e.to_string());
+                assert_eq!(returned, Some(error().to_string()), "{at}");
+                assert_eq!(db.commit_seq().unwrap(), at_failure, "{at}");
+                let report = report_of(&shared);
+                assert_eq!(report.entries, [earlier], "{at}");
+                assert_eq!(report.ended_by, Some(error().code()), "{at}");
+                failed += 1;
+            }
+            assert!(failed > 0, "{family:?} was never read");
+        }
     }
 
     #[test]

@@ -922,15 +922,10 @@ fn site_scanner_keys_calls_by_enclosing_fn_and_ordinal() {
 // ---- 1d: the float-aware comparator ------------------------------------------------------------
 
 /// Copied from `tests/phase5_prop.rs:514-591` (`json_eq_read` is not
-/// needed here). A finite `f64` must equal a bare `serde_json` round trip of the expected value;
-/// every NaN equals every NaN (JSON canonicalizes NaN, U-16); the other exceptional values are exact.
+/// needed here). Bit equality, except that every NaN equals every NaN (JSON canonicalizes NaN, U-16).
 fn json_float_eq(expected: f64, actual: f64) -> bool {
     if expected.is_nan() {
         actual.is_nan()
-    } else if expected.is_finite() {
-        let text = serde_json::to_string(&expected).expect("finite floats encode");
-        let round_trip: f64 = serde_json::from_str(&text).expect("and decode");
-        actual.to_bits() == round_trip.to_bits()
     } else {
         actual.to_bits() == expected.to_bits()
     }

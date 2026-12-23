@@ -10,7 +10,9 @@ mod phase5_error {
         CoreError, EdgeId, ErrorCode, LabelId, MemoryOwner, NodeId, PropKeyId, ResourceLimit,
     };
     use grax_storage::order_key::OrderKeyError;
-    use grax_storage::{IndexJobId, SchedulerJoinError, StorageError};
+    use grax_storage::{
+        CommitOutcome, IndexJobId, MaintenanceProgress, SchedulerJoinError, StorageError,
+    };
 
     /// Exhaustively matches all 39 `ErrorCode` variants with no wildcard and returns a unique static
     /// tag — adding a variant breaks this until it is consciously handled.
@@ -277,6 +279,60 @@ mod phase5_error {
                 ErrorCode::CapacityError,
             ),
         ];
+
+        // A partial completion carries its cause's code, whatever the cause, and its Display keeps
+        // the cause while the client-facing text for that code carries none of it.
+        let causes = [
+            StorageError::Io(secret_io.to_string()),
+            StorageError::Corrupt(secret_corrupt.to_string()),
+            StorageError::Busy {
+                reason: secret_busy.to_string(),
+            },
+            StorageError::NoSpace,
+            StorageError::Resource(ResourceLimit {
+                owner: MemoryOwner::JobStaging,
+                requested: 8,
+                in_use: 1000,
+                cap: 1000,
+            }),
+        ];
+        let codes = [
+            ErrorCode::IoError,
+            ErrorCode::Corruption,
+            ErrorCode::Busy,
+            ErrorCode::IoError,
+            ErrorCode::ResourceLimit,
+        ];
+        for (cause, expected) in causes.into_iter().zip(codes) {
+            let text = cause.to_string();
+            let wrapped = StorageError::PartialCompletion {
+                done: MaintenanceProgress::Reclaimed(vec![IndexJobId(1), IndexJobId(2)]),
+                outcome: CommitOutcome::Unknown,
+                cause: Box::new(cause),
+            };
+            assert_eq!(wrapped.code(), expected, "{wrapped:?}");
+            assert_eq!(
+                wrapped.to_string(),
+                format!(
+                    "partial completion: 2 reclaimed generation(s) confirmed, \
+                     outcome of the last commit unknown: {text}"
+                )
+            );
+            assert!(!wrapped.code().public_message().contains("SECRET"));
+        }
+        let definite = StorageError::PartialCompletion {
+            done: MaintenanceProgress::Pruned(7),
+            outcome: CommitOutcome::Definite,
+            cause: Box::new(StorageError::Cancelled),
+        };
+        assert_eq!(definite.code(), ErrorCode::Cancelled);
+        assert_eq!(
+            definite.to_string(),
+            format!(
+                "partial completion: 7 pruned job record(s) confirmed, nothing further applied: {}",
+                StorageError::Cancelled
+            )
+        );
 
         for (err, expected) in &cases {
             assert_eq!(

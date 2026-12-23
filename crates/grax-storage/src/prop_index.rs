@@ -62,15 +62,15 @@ pub struct CatalogRow {
     /// Set when `state` is `Failed` — the stable error from the mutation/backfill batch that
     /// couldn't encode some node's value (ADR-030/060).
     pub error: Option<String>,
-    /// The segmented scheduler's resume point (ADR-060). While `Building`, the last `NodeId` a
+    /// The segmented scheduler's progress (ADR-060). While `Building`, the last `NodeId` a
     /// committed batch finished scanning (`label_index`-ordered, so backfill resumes at
     /// `watermark + 1`). While cleaning up a `Failed`/`Dropping` generation, the count of
-    /// `prop_index` entries a committed batch has removed so far -- `prop_index` orders by encoded
-    /// value first, not by node, so cleanup has no NodeId-shaped resume point; it always rescans the
-    /// generation's key prefix from its start, and deleting entries as it goes advances that scan
-    /// for free, so this count is progress observability only in that phase, not a positional
-    /// cursor. `None` means no batch has committed yet. A row is never `Building` and
-    /// cleanup-pending at once (`state` is a single enum), so one field safely serves both phases.
+    /// `prop_index` entries committed batches have removed so far: progress to observe, not a
+    /// position. `prop_index` orders by encoded value first, not by node, and the key cleanup
+    /// resumes after is held only in the open database's memory; without one a segment scans from
+    /// the generation's key prefix. `None` means no batch has committed yet. A row is never
+    /// `Building` and cleanup-pending at once (`state` is a single enum), so one field safely
+    /// serves both phases.
     pub watermark: Option<u64>,
     /// The job currently driving this generation: the `Create` job while `Building`, the `Drop`
     /// (cleanup) job while `Dropping`. Lets `DROP INDEX` synchronously cancel an in-flight
@@ -109,7 +109,8 @@ pub enum JobKind {
 /// A durable `index_jobs` row's lifecycle status (ADR-060). A `Create` job moves
 /// `Building -> Online | Failed | Cancelled`; a `Drop` job moves `Dropping -> Removed`. `Building`/
 /// `Dropping` are the only non-terminal statuses; `max_index_job_history` bounds terminal rows,
-/// never active ones.
+/// never active ones. A terminal row that a `Failed` generation's catalog row names counts toward
+/// the bound but is kept until that generation is reclaimed or dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobStatus {
     Building,
@@ -122,7 +123,8 @@ pub enum JobStatus {
 
 impl JobStatus {
     /// Terminal statuses are the only ones eligible for `max_index_job_history` pruning
-    /// (`Building`/`Dropping` — the two in-progress statuses — are never pruned).
+    /// (`Building`/`Dropping` — the two in-progress statuses — are never pruned), and a terminal
+    /// row is still kept while a `Failed` generation's catalog row names it.
     pub const fn is_terminal(self) -> bool {
         !matches!(self, JobStatus::Building | JobStatus::Dropping)
     }

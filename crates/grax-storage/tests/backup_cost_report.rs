@@ -15,6 +15,7 @@ mod contender;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use backup_support::{
     await_quiet, commit_batch, identity, names, quiet_source, settle_tables, table_files, walk,
@@ -61,6 +62,27 @@ fn backup(
     (report, held)
 }
 
+/// Releases a snapshot after the last commit and waits until none of the `old` tables is left.
+///
+/// Those tables are on the bottom level with entries that still carry sequence numbers, and the
+/// engine rewrites each such table once, to zero them, when a snapshot is released with a newer
+/// write behind it. Left to the backup's own read, the rewrites would replace linked files while
+/// they are being counted. A rewritten table carries no sequence numbers, and a level-0 table the
+/// checkpoint flushes lies above an older table of its family, so neither is rewritten in turn.
+fn await_rewrite(database: &Database, source: &Path, old: &BTreeSet<String>) {
+    assert!(!old.is_empty(), "no table to wait for");
+    database.commit_seq().unwrap();
+    let give_up = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left: Vec<_> = table_files(source).intersection(old).cloned().collect();
+        if left.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < give_up, "not rewritten: {left:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// One backup of a fresh dirty store, with the linked count read from the files just before
 /// inspection (the child, walked at the `Inspect` hook) and just after publication (the
 /// destination). Links only go away, so the count at inspection lies between the two. The
@@ -69,7 +91,9 @@ fn counted(tag: &str) -> (u64, u64, u64) {
     let work = Workspace::new(tag);
     let (source, backup_path) = (work.path("source"), work.path("backup"));
     let database = quiet_source(&source);
+    let old = table_files(&source);
     commit_batch(&database, "dirty", 3);
+    await_rewrite(&database, &source, &old);
 
     let before_inspection = Arc::new(Mutex::new(None));
     let hook_seen = Arc::clone(&before_inspection);
@@ -117,15 +141,9 @@ fn counted(tag: &str) -> (u64, u64, u64) {
 
 #[test]
 fn counts_and_bytes_match_an_independent_walk_of_the_files() {
-    // At least one attempt must have both observations agree, and then the report equals them.
-    for _ in 0..ATTEMPTS {
-        let (before, linked, after) = counted("cost-counts");
-        if before == after {
-            assert_eq!(linked, before);
-            return;
-        }
-    }
-    panic!("the link state never held still across an inspection");
+    // Nothing replaces a table during the backup, so both walks see what it linked.
+    let (before, linked, after) = counted("cost-counts");
+    assert_eq!((before, after), (linked, linked));
 }
 
 const ATTEMPTS: usize = 5;

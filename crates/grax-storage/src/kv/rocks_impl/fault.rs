@@ -5,22 +5,24 @@
 //! the store, and after the initialization commit is durable, the failure leaves what is on disk: an
 //! unfinished store in the first case, a complete one in the second. At the commit boundary, after
 //! every write of the commit is pending and before the engine commit, a refusal applies nothing and
-//! a panic unwinds through Grax's own frames only. A failure after the engine applied a commit, or a partial sync,
-//! is not modeled. A maintenance run parks at an armed hold once its lane is held, once reads are
+//! a panic unwinds through Grax's own frames only. One fault sits after the engine commit of a write
+//! session: the commit has applied and the call reports a failure. It models "applied, then reported
+//! as failed" and nothing else; a partial sync or a partly applied batch is not modeled. A maintenance run parks at an armed hold once its lane is held, once reads are
 //! closed, inside its run and just after its write lane is released, and the figures of its report
 //! answer from armed values where a test set them, and the result of a flush or compaction step is
 //! replaced by an armed failure, and a run's limit can be armed to run out right after a step
 //! passed its check. Every item is test or fault-injection surface.
 
 #[cfg(any(test, feature = "fault-injection"))]
-use rocksdb::ErrorKind;
+use rocksdb::{ErrorKind, FlushOptions};
 
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::{
     kv::{
+        family::CfId,
         fault::{
             CloseFaultPoint, CommitFailure, CreateAction, CreateStep, FaultPlan, FaultStatusKind,
-            MaintenancePoint, MaintenanceStep,
+            MaintenancePoint, MaintenanceStep, OpenRecordAction, OpenRecordStep,
         },
         lifecycle::DatabaseTarget,
         owner::{RunStage, WaitFailure},
@@ -108,6 +110,49 @@ impl RocksDatabaseOwner {
         }
     }
 
+    /// Hands an already opened owner `plan`, before the open writes its record.
+    pub(crate) fn attach_fault_plan_for_test(&mut self, plan: FaultPlan) {
+        self.faults = Some(plan);
+    }
+
+    /// Flushes every family that holds unflushed rows, as one atomic flush.
+    pub(crate) fn flush_families_for_test(&self) -> Result<(), StorageError> {
+        let handles = CfId::ALL
+            .into_iter()
+            .map(|family| self.family_handle(family))
+            .collect::<Result<Vec<_>, _>>()?;
+        let handles: Vec<_> = handles.iter().collect();
+        self.inner
+            .flush_cfs_opt(&handles, &FlushOptions::default())
+            .map_err(|error| classify(&error.kind(), error.as_ref(), Site::Flush))
+    }
+
+    /// Does what the plan armed for this step of the open's record.
+    pub(super) fn open_record_step(&self, step: OpenRecordStep) -> Result<(), StorageError> {
+        let armed = self
+            .faults
+            .as_ref()
+            .and_then(|plan| plan.take_open_record(step));
+        match armed {
+            None => Ok(()),
+            Some(OpenRecordAction::Fail) => {
+                let site = match step {
+                    OpenRecordStep::BeforeWrite => Site::Write,
+                    OpenRecordStep::BeforeFlush | OpenRecordStep::AfterFlush => Site::Flush,
+                };
+                Err(classify(
+                    &ErrorKind::IOError,
+                    "injected open record failure",
+                    site,
+                ))
+            }
+            Some(OpenRecordAction::Abort(marker)) => {
+                publish_marker(&marker, step)?;
+                std::process::abort()
+            }
+        }
+    }
+
     /// Runs what the owner's own plan armed for a create step that comes after the owner is built.
     pub(crate) fn create_step_for_test(&self, step: CreateStep) -> Result<(), StorageError> {
         match &self.faults {
@@ -139,7 +184,10 @@ fn perform_create_step(plan: &FaultPlan, step: CreateStep) -> Result<(), Storage
 /// into place, then the directory synced. A failure is an error, so a process that could not
 /// publish never aborts as if it had.
 #[cfg(any(test, feature = "fault-injection"))]
-fn publish_marker(marker: &std::path::Path, step: CreateStep) -> Result<(), StorageError> {
+fn publish_marker(
+    marker: &std::path::Path,
+    step: impl std::fmt::Debug,
+) -> Result<(), StorageError> {
     use std::io::Write;
     let fail =
         |error: std::io::Error| StorageError::Io(format!("marker {}: {error}", marker.display()));
@@ -175,6 +223,20 @@ fn engine_kind(kind: FaultStatusKind) -> ErrorKind {
 
 #[cfg(any(test, feature = "fault-injection"))]
 impl RocksDatabaseOwner {
+    /// The one fault past the engine's commit: it has applied, and the caller is told it failed.
+    pub(super) fn after_commit(&self) -> Result<(), StorageError> {
+        let armed = self
+            .faults
+            .as_ref()
+            .is_some_and(FaultPlan::take_after_commit_failure);
+        match armed {
+            true => Err(StorageError::Io(
+                "simulated failure after the commit applied (neutral fault plan)".to_owned(),
+            )),
+            false => Ok(()),
+        }
+    }
+
     /// Runs the plan's armed faults against one pending commit, in a fixed order.
     pub(super) fn before_commit(&self, txn: &NativeTxn<'_>) -> Result<(), StorageError> {
         let Some(plan) = &self.faults else {

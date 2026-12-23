@@ -14,8 +14,10 @@ use grax_core::{
     Direction, EdgeId, LabelId, MemoryGovernor, MemoryOwner, NodeId, PropKeyId, PropMap, RelTypeId,
     Value,
 };
+use grax_storage::{
+    CommitOutcome, IndexReadProduct, MaintenanceProgress, QueryReadProduct, StorageError,
+};
 use grax_storage::{Database, LocalRead};
-use grax_storage::{IndexReadProduct, QueryReadProduct, StorageError};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::{StoreProductTopology, Topology, TopologyError};
 use grax_traverse::{
@@ -217,4 +219,21 @@ fn explicit_snapshot_and_local_products() {
     drop((after, snap));
     assert_eq!(db.open_read_txn_count(), 0);
     owned.close().expect("checked close");
+}
+
+/// A partial completion is a storage failure like any other on the write path: wrapped whole, with
+/// its cause's code.
+#[test]
+fn a_partial_completion_is_wrapped_with_its_causes_code() {
+    let failure = StorageError::PartialCompletion {
+        done: MaintenanceProgress::Pruned(3),
+        outcome: CommitOutcome::Unknown,
+        cause: Box::new(StorageError::NoSpace),
+    };
+    let mapped = grax_traverse::map_write_error(failure);
+    assert_eq!(mapped.code(), grax_core::ErrorCode::IoError);
+    assert!(matches!(
+        mapped,
+        TraverseError::Storage(StorageError::PartialCompletion { .. })
+    ));
 }

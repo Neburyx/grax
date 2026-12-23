@@ -82,6 +82,10 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
   cache maximum** rather than pretending it can evict individual pages. The engine adapter accepts
   that size and applies it to the engine's block cache and write-buffer manager, but the engine's
   figures are not yet accounted by the governor, so HF-5 is **not established**.
+- **Index cleanup positions are outside the governor.** An open database remembers, for at most 64
+  partly cleaned index generations, the key a cleanup resumes after: one key each, no longer than an
+  encoded value's `prop_index` key (the index key bound plus 16 bytes). It is retained state, not
+  staging, and is not charged.
 - **Variable-length traversal is `O(depth)` on both storage backings.**
   `VarLengthExpand`'s resumable DFS holds one neighbor cursor per current-path node, so its resident
   state scales with **path depth, not the enumerated-path count** (DFS, never a BFS frontier). On the

@@ -1,8 +1,12 @@
 //! The write caps a maintenance segment is held to, shared with `WriteTxn::charge`.
 
 use super::{WriteCost, WriteLimits};
-use crate::StorageError;
+use crate::{CommitOutcome, MaintenanceProgress, StorageError};
+#[cfg(any(test, feature = "fault-injection"))]
+use grax_core::ResourceLimit;
 use grax_core::{MemoryGovernor, MemoryOwner, Reservation};
+#[cfg(any(test, feature = "fault-injection"))]
+use std::sync::{mpsc, Arc, Mutex};
 
 /// Adds `cost` to the running totals and checks both caps. `Err` carries the refusal reason;
 /// nothing is applied here.
@@ -24,6 +28,177 @@ pub(super) fn check_write_caps(
             limits.max_write_mutations, limits.max_write_bytes
         )),
         None => Err("cumulative write overflows the write counters".to_string()),
+    }
+}
+
+/// A maintenance list and the `JobStaging` bytes it was allocated under. `items` is declared first,
+/// so the buffer is freed before its bytes are released.
+pub(crate) struct StagedList<T> {
+    pub(crate) items: Vec<T>,
+    _reserved: Reservation,
+}
+
+/// Reserves the bytes of `capacity` items, then allocates exactly that many. A refusal is the
+/// governor's typed error and allocates nothing.
+pub(super) fn staged_list<T>(
+    governor: &MemoryGovernor,
+    list: &'static str,
+    capacity: usize,
+) -> Result<StagedList<T>, StorageError> {
+    let reserved = governor.try_reserve(
+        MemoryOwner::JobStaging,
+        capacity.saturating_mul(std::mem::size_of::<T>()),
+    )?;
+    observe_staging(list, governor);
+    Ok(StagedList {
+        items: Vec::with_capacity(capacity),
+        _reserved: reserved,
+    })
+}
+
+/// The box a public maintenance call reports its cause in when it returns a partial completion:
+/// for a failure after confirmed work, or a commit of unknown outcome with or without any. It is
+/// allocated and reserved before the call first asks for the write lane, so that the report itself
+/// needs no further allocation or reservation (the cause's own text may still be allocated).
+/// `cause` is declared first.
+pub(super) struct ReportSlot {
+    cause: Box<StorageError>,
+    _reserved: Reservation,
+}
+
+impl ReportSlot {
+    /// The partial completion for a call that stopped with `cause` after `done` was committed, or
+    /// with a commit that may have landed. The box goes to the caller, and its reservation ends
+    /// here.
+    pub(super) fn report(
+        mut self,
+        done: MaintenanceProgress,
+        outcome: CommitOutcome,
+        cause: StorageError,
+    ) -> StorageError {
+        *self.cause = cause;
+        StorageError::PartialCompletion {
+            done,
+            outcome,
+            cause: self.cause,
+        }
+    }
+}
+
+/// Reserves the bytes of one report slot and allocates it, holding a placeholder that owns no heap.
+pub(super) fn report_slot(governor: &MemoryGovernor) -> Result<ReportSlot, StorageError> {
+    let reserved = governor.try_reserve(MemoryOwner::JobStaging, size_of::<StorageError>())?;
+    observe_staging("report slot", governor);
+    Ok(ReportSlot {
+        cause: Box::new(StorageError::Cancelled),
+        _reserved: reserved,
+    })
+}
+
+/// A one-shot point a test makes a maintenance thread wait at.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Default)]
+pub(super) struct Park(Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>);
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl Park {
+    /// The next thread to reach the point reports on the receiver and goes on when the sender is
+    /// used or dropped, or after a minute.
+    pub(super) fn arm(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (arrived, arrivals) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *self.0.lock().unwrap() = Some((arrived, released));
+        (arrivals, release)
+    }
+
+    pub(super) fn wait(&self) {
+        let park = self.0.lock().unwrap().take();
+        if let Some((arrived, release)) = park {
+            let _ = arrived.send(());
+            let _ = release.recv_timeout(std::time::Duration::from_secs(60));
+        }
+    }
+}
+
+/// What a database lends each of its segments for tests to read it by.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Default)]
+pub(super) struct SegmentProbe {
+    /// Reached once a segment's lists are reserved.
+    pub(super) staged: Park,
+    /// Armed: holds the first list reservation refused since, and the `JobStaging` total then.
+    refusal: Mutex<Option<Option<(ResourceLimit, usize)>>>,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl SegmentProbe {
+    pub(super) fn arm_refusal(&self) {
+        *self.refusal.lock().unwrap() = Some(None);
+    }
+
+    fn note_refusal(&self, limit: &ResourceLimit, governor: &MemoryGovernor) {
+        if let Some(slot @ None) = self.refusal.lock().unwrap().as_mut() {
+            *slot = Some((limit.clone(), governor.in_use_by(MemoryOwner::JobStaging)));
+        }
+    }
+
+    pub(super) fn take_refusal(&self) -> Option<(ResourceLimit, usize)> {
+        self.refusal.lock().unwrap().take().flatten()
+    }
+}
+
+/// A write transaction as the record below tells it from every other: its database's registry and
+/// its registration there, since each database numbers from the start.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) type TxnIdentity = (usize, u64);
+
+/// One armed record of the `JobStaging` total at the end of one transaction of this thread.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Clone, Copy, Default)]
+enum WriteEnd {
+    #[default]
+    Unarmed,
+    Armed,
+    Claimed(TxnIdentity),
+    Noted(usize),
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static WRITE_END: std::cell::Cell<WriteEnd> = std::cell::Cell::default();
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn arm_write_end() {
+    WRITE_END.with(|end| end.set(WriteEnd::Armed));
+}
+
+/// Makes `txn` the witnessed transaction, if a record is armed and unclaimed.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn claim_write_end(txn: TxnIdentity) {
+    WRITE_END.with(|end| {
+        if matches!(end.get(), WriteEnd::Armed) {
+            end.set(WriteEnd::Claimed(txn));
+        }
+    });
+}
+
+/// Notes the total as transaction `txn` ends, its permit still held, if it was claimed.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn note_write_end(txn: TxnIdentity, governor: &MemoryGovernor) {
+    WRITE_END.with(|end| {
+        if matches!(end.get(), WriteEnd::Claimed(claimed) if claimed == txn) {
+            end.set(WriteEnd::Noted(governor.in_use_by(MemoryOwner::JobStaging)));
+        }
+    });
+}
+
+/// Consumes the record; `None` if nothing was noted.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn take_write_end() -> Option<usize> {
+    match WRITE_END.with(|end| end.take()) {
+        WriteEnd::Noted(held) => Some(held),
+        _ => None,
     }
 }
 
@@ -137,9 +312,11 @@ pub(super) fn take_staging_log() -> Option<Vec<(&'static str, usize)>> {
     })
 }
 
-/// Running total of one segment's logical writes. A segment has no governed pending-batch
-/// reservation, so the caps are its only bound; a refusal leaves the caller to drop the
-/// uncommitted transaction.
+/// Running total of the logical writes of one index segment, pruning chunk or reclamation chunk.
+/// None has a governed pending-batch reservation, so only the caps are checked. A refused charge
+/// adds nothing: a segment then drops its uncommitted transaction, a pruning chunk commits the
+/// deletions already charged, or fails if there are none, and a reclamation chunk commits what it
+/// has charged, or, with nothing charged, leaves that generation and goes on to the next.
 pub(super) struct SegmentBudget {
     limits: WriteLimits,
     mutations: u64,
@@ -150,6 +327,8 @@ pub(super) struct SegmentBudget {
     /// The segment's staged lists, reserved from the governor before they are allocated and
     /// released when the budget is dropped, whatever way the segment ends. Absent when ungoverned.
     staging: Option<(MemoryGovernor, Reservation)>,
+    #[cfg(any(test, feature = "fault-injection"))]
+    probe: Option<Arc<SegmentProbe>>,
 }
 
 impl SegmentBudget {
@@ -160,6 +339,22 @@ impl SegmentBudget {
             bytes: 0,
             fit: false,
             staging: None,
+            #[cfg(any(test, feature = "fault-injection"))]
+            probe: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) fn probed(mut self, probe: &Arc<SegmentProbe>) -> Self {
+        self.probe = Some(probe.clone());
+        self
+    }
+
+    /// The point at which a segment's lists are reserved (a no-op outside tests).
+    pub(super) fn lists_staged(&self) {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(probe) = &self.probe {
+            probe.staged.wait();
         }
     }
 
@@ -174,7 +369,12 @@ impl SegmentBudget {
     /// error and changing nothing. `list` names the list for the test observer.
     pub(super) fn stage(&mut self, list: &'static str, bytes: usize) -> Result<(), StorageError> {
         if let Some((governor, reservation)) = &mut self.staging {
-            reservation.try_grow(bytes)?;
+            let grown = reservation.try_grow(bytes);
+            #[cfg(any(test, feature = "fault-injection"))]
+            if let (Err(limit), Some(probe)) = (&grown, &self.probe) {
+                probe.note_refusal(limit, governor);
+            }
+            grown?;
             observe_staging(list, governor);
         }
         Ok(())

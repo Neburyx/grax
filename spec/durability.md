@@ -27,16 +27,21 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
 
 ## 2. Durability = synced commits (ADR-018)
 
-- `commit()` returns **only after the write-ahead log has been synced** — persisted-when-it-returns.
+- A successful return from `commit()` means **the write-ahead log has been synced** —
+  persisted-when-it-returns.
   Grax calls this `Immediate` durability.
-- **Failed commit** → a transaction is committed as one engine write batch, so a commit that is refused
-  before the engine applies it leaves **no partial state** and the database stays consistent. A failure
-  surfaces as an `Err(StorageError::Io)` for an I/O failure, as `Err(StorageError::NoSpace)` when the
-  device has no space left (a commit conflict is a different error, such as `Busy`). What is demonstrated
-  is that case: a simulated no-space condition, injected after the commit's writes are pending and before
-  the engine commit (test: `disk_full_mid_commit_leaves_consistent_db`). A failure after the engine
-  applied a commit, a partial sync, and how a handle behaves after a real device failure are **not
-  qualified**; a caller should be prepared to close and reopen the database.
+- **Failed commit** → a transaction is committed as one engine write batch, so a commit that is
+  refused before the engine applies it leaves **no partial state** and the database stays
+  consistent. A failure of an ordinary transaction's commit surfaces as an `Err(StorageError::Io)`
+  for an I/O failure, as `Err(StorageError::NoSpace)` when the device has no space left (a commit
+  conflict is a different error, such as `Busy`). What is demonstrated is that case: a simulated
+  no-space condition, injected after the commit's writes are pending and before the engine commit
+  (test: `disk_full_mid_commit_leaves_consistent_db`). A real failure after the engine applied a
+  commit, a partial sync, and how a handle behaves after a real device failure are **not
+  qualified**; a caller should be prepared to close and reopen the database. An error from the
+  engine's commit itself therefore does not say whether the transaction is durable. The two public
+  maintenance calls say so in the error they return (§5). A simulated failure, reported after a
+  commit that did apply, is used only to test how such an error is reported.
 - **Crash model precision** — the process-abort and `SIGKILL` tests exercise **process crashes**
   only. They are not a crash qualification, and **power-loss / device** durability is not verified: it
   rests on the engine's synced write-ahead log and on the operating system and device below it.
@@ -56,7 +61,8 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   record that the engine detects makes the open fail (as `StorageError::Corrupt`, without the
   engine's text) instead of being skipped. A process killed while a record was half-written can
   therefore leave a database that refuses to open. There is **no repair or lenient-open path** today:
-  the refusal is the whole behaviour. Nothing is claimed about damage the engine cannot detect.
+  the refusal is the whole behaviour. Nothing is claimed about damage the engine cannot detect. What
+  is detected of a damaged `MANIFEST`, and what is not, is in section 7.
   **Limit of the layout check:** when the engine reports corruption while the manifest is listed
   (a junk `CURRENT` file, or a damaged `CURRENT` or `MANIFEST` of an established store), the open is
   refused as `StorageError::Io` with fixed text, never `Corrupt`, because the engine returns the same
@@ -202,9 +208,25 @@ reported open and refuses nothing; only backup's space preflight enforces.
 ### Bounded atomic writes (ADR-052/065)
 - **`max_write_mutations`**, **`max_write_bytes`** (deterministic *logical* encoded key/value bytes —
   **not** a promise about the engine's physical write amplification), and **`max_detach_relationships`**
-  accumulate across an explicit multi-statement `WriteTxn`; an index maintenance segment is held to
-  `max_write_mutations` and `max_write_bytes` too, and is sized to stay within them. Crossing a cap makes
-  the txn **rollback-only** (commit cannot preserve an earlier prefix).
+  accumulate across an explicit multi-statement `WriteTxn`. An index maintenance segment, a chunk of
+  job-history pruning and a chunk of failed-generation reclaim are held to `max_write_mutations` and
+  `max_write_bytes` too, and are sized to stay within them; a pruned job record costs one mutation
+  and four bytes, and a reclaimed generation the writes that retire it (three, or four where its
+  definition is withdrawn, with the error text its catalog row keeps among the bytes). A generation
+  that exceeds a limit by itself is left `Failed`, with nothing written and no job id taken, and the
+  others are still retired. Once the whole list has been gone through, the call returns
+  `WriteTooLarge`, as it is if nothing committed and otherwise as the cause of a partial completion
+  that lists every cleanup job the call created, for generations before and after that one; a
+  failure that stops the call earlier (a refused or cancelled wait, a read or commit error) is
+  returned instead. The generation is retired by a call made after the store is reopened with limits
+  that admit it. While it can still be listed (`Failed`, its job record present), every scheduler
+  tick whose reclamation gets as far as it, and that no other failure or shutdown ends, is a refused
+  tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added to each
+  wait can make it a quarter longer), and neither the idle count nor the completed wake is
+  published. The rest of the tick's work still runs unless another failure or a shutdown stops it,
+  and a new wake cuts the wait short.
+  In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
+  an earlier prefix).
 - **User statements stay atomic.** An oversized supernode `DETACH DELETE` is **preflighted** and
   returns **`WriteTooLarge`** *before* it mutates the transaction (its self-loop counts once,
   ADR-052); atomic segmentation of one statement is intentionally **not** implied.
@@ -230,16 +252,55 @@ reported open and refuses nothing; only backup's space preflight enforces.
   the poisoned transaction's reservation is released when it ends, and a later write that is
   funded and admitted can commit normally (a governor that is still full continues to refuse it).
   Maintenance transactions (index backfill and cleanup segments, failed-generation reclaim and
-  job-history pruning) are not charged for a pending batch. Reclaim and pruning make progress with
-  no free memory when the write lane admits them immediately; an index segment also needs the free
-  governor bytes for the list it stages (the cleanup keys or backfill node ids, reserved before
-  they are allocated and released when the segment ends), and a scheduler-sized segment takes only
-  what those bytes can hold. A maintenance writer that must queue reserves its waiter charge, as
-  before, and can still be refused. The exemption is not a bound on the memory those writes use:
-  an index segment's pending bytes are bounded by the write limits and the scheduler batch size,
-  but reclaim and pruning still allocate collections the governor does not see, whose size scales
-  with the number of eligible failed generations (each retired generation performs several writes)
-  or the terminal job rows above the history cap, and their mutation costs remain discarded.
+  job-history pruning) are not charged for a pending batch. Each needs free governor bytes for the
+  lists it stages, reserved before they are allocated. An index segment stages the cleanup keys or
+  backfill node ids until it ends, and a scheduler-sized segment takes only what those bytes can
+  hold. Reclaim and pruning reserve theirs before they ask for the write lane, and a list that does
+  not fit is refused whole with the typed memory-limit error, changing nothing. A refusal may be
+  temporary: where other work holds the memory, a later call can succeed at the same ceiling.
+  Reclaim needs eight bytes for each failed generation it lists and four for that one's new job id;
+  where that does not fit even with the store otherwise idle, only a larger memory ceiling helps,
+  since no setting bounds how many failed generations there are, the history cap included. Reclaim
+  keeps both lists whole until its last chunk, between chunks too, and releases the write lane
+  between chunks; each chunk reads each of its generations again. Pruning
+  needs four bytes for each candidate for deletion it lists, a reservation it keeps whole until its
+  last chunk, between chunks too, plus, only while the list is built, four for every `Failed`
+  catalog row with a job id, rows naming the same or a missing job included. To get past a pruning
+  refused even with the store otherwise idle, raise the memory ceiling, or reopen with a history cap
+  high enough that only part of the backlog is above it and lower the cap in steps across reopens. A
+  step works only if both of its moments fit: first the references plus one id, four bytes each,
+  while the list is built; then, with the references freed, the four bytes of one id plus the report
+  of a public call (see partial completion below: the size of one `StorageError`, 48 bytes on a
+  64-bit build today). Pruning deletes in chunks, each its own transaction under the write limits,
+  with the write lane released between them; each chunk counts the history again and reads the
+  catalog again, so it never goes below the cap. A refusal of the list, before the first chunk,
+  deletes nothing; a refusal or failure after a chunk has committed leaves what the committed chunks
+  deleted. Under limits that admit not even one deletion (`max_write_mutations = 0`, or
+  `max_write_bytes` below 4), the first deletion a pruning attempts refuses it with `WriteTooLarge`;
+  a pruning that finds nothing to delete still returns zero. A maintenance writer that must queue
+  reserves its waiter charge, as before, and can still be refused. The exemption is not a bound on
+  the memory those writes use: an index segment's pending bytes are bounded by the write limits and
+  the scheduler batch size, and a pruning or reclaim chunk's by the write limits.
+- **Partial completion of maintenance.** `reclaim_failed_generations` and `prune_index_job_history`
+  return a failure that comes before anything of theirs committed as it is, with nothing changed,
+  as any transaction does, unless it is the engine's commit itself that failed. Either may have
+  committed earlier chunks: then a failure before a later chunk's engine commit, a refused or
+  cancelled wait for the lane included, is `StorageError::PartialCompletion` with the cleanup jobs
+  those chunks created, or the number of records they deleted, and the outcome `Definite`. So is a
+  reclaim that went through its whole list, committed something and left a generation too large for
+  a limit. A failure of the engine's commit itself (I/O, a full device, stopped writes, corruption,
+  a conflict), on any chunk, is returned as `StorageError::PartialCompletion`, with the work
+  confirmed durable, the outcome `Unknown` and the failure as its cause. Either way the error code
+  is the cause's, but `Io`, `NoSpace`, `BackgroundFailure` and `WriteStopped` share one code, so a
+  caller that needs the exact failure or the store's health must look at the typed cause inside
+  `PartialCompletion`. The work confirmed is that of earlier commits only: the `Reclaimed` list and
+  the `Pruned` count leave out the chunk that failed. On a store that is still usable, calling again
+  is safe whether or not the writes landed; a `Corrupt` cause means it is not usable.
+  So that the report itself needs no further allocation or reservation after the commit, a public
+  call that has something to do also reserves the size of one `StorageError` before it asks for the
+  write lane, beside its lists (for pruning, after the references are freed), and is refused like
+  them if it does not fit. The text of the cause may still be allocated after the commit. The
+  scheduler reserves no such bytes and classifies the failure by its cause.
 - **Maintenance jobs** (index build/drop) have a **separate bounded-batch contract** (ADR-060), one
   bounded transaction per `WriteGate` acquisition.
 
@@ -459,12 +520,71 @@ Grax additionally exposes
 **file-growth and oldest-snapshot-age** telemetry (a long-lived reader keeps old versions from being
 compacted away — the registry reports its age).
 
+**A cut or incomplete `MANIFEST`.** Without the protection below, a store whose `MANIFEST` was cut
+back can open with rows missing or old and no error, or open and then fail queries, and the engine
+can then delete table files the lost records named. Every create and open therefore has the engine
+record closed write-ahead logs in the `MANIFEST` and check them. Every open of an existing store
+also writes a record of its own, after admitting the store and before returning it: it rewrites the
+schema row unchanged in a synced commit and flushes that row's family. A failed record fails the
+open. Grax's rows, schema and commit sequence are unchanged by it; the engine's own sequence
+advances and its log and `MANIFEST` gain records. There is no Grax format change and no migration.
+
+**What it costs**, none of it measured:
+
+- one synced write, one flush and one small table file at each open of an existing store;
+- possibly extra `MANIFEST` syncs when a log is rotated, more than one for one rotation;
+- possibly a rewrite of a bottom-level `meta` table when a snapshot is next released.
+
+No sync is added to every commit.
+
+**What a cut `MANIFEST` then does.** In the cases tested, and outside the limits below, the store is
+either refused or opens with every confirmed commit. A refusal is reported as
+`StorageError::Corrupt` or, when whole families or the schema row were lost, as `MigrationRequired`; section 2 names
+the damage that is reported as `StorageError::Io` instead. A refused store is not promised to be
+unchanged: replaying a log can write files before a later problem is met, and the engine writes a
+missing `IDENTITY` file (a backup has none). Keep a copy of the directory as it is, restore from a
+backup, delete no file in it and run no repair tool.
+
+**A missing log.** An existing store with no write-ahead log at all is refused as
+`StorageError::Corrupt`, whether or not that log held anything not yet flushed, and whether the
+store was closed or its process killed. This rests on the engine option
+`track_and_verify_wals`, which every create and open here turns on, not on the record in the
+`MANIFEST`; an earlier build does not set it.
+
+**What is not protected:**
+
+- **A truncated or emptied live log** can lose confirmed commits with no error; an emptied log may
+  instead be refused. It takes damage to the file system or an incomplete copy, not a process crash.
+  The engine records closed logs only. The loss of one newer log among several has not been tested.
+- **A kill during an open, then damage.** From the engine's rewrite of the `MANIFEST` until the
+  open's own record is durable, the store is not yet covered: a process killed in that window,
+  followed by a cut of the `MANIFEST`, can open with rows missing. Every open of an existing store
+  has this window.
+- **Damage from before the first protected open.** A store already damaged then can open with no
+  error and is recorded as it is. A backup or a copy taken from it carries the loss.
+- **An older store in place of a newer one.** A store replaced by an older, consistent copy of itself
+  is not detected.
+
+**Earlier builds.** A healthy store written without this protection, of an engine and schema version
+this build accepts, opens as before and is covered from the end of that open. A healthy protected store can also be opened and written by a build
+without it, and is covered again from the end of the next open by a build that has it. That later
+open cannot detect or recover what was lost under the earlier build.
+
+**Copies.** Copying the files of an open store by hand is not a valid backup: use `Database::backup`.
+`copy_database` copies a closed store's files and **does not verify what they hold**. It refuses
+some damaged sources, such as one that does not list the complete set of families (section 6); one
+it admits is copied with its damage. The engine's information log is rotated as before and its
+retention is the engine's own, unchanged.
+
+None of this is a claim about power loss, a device that drops synced bytes, or damage to table files
+or `CURRENT`.
+
 ## 8. Provisional constants
 
 | Constant | Provisional default | Owner / notes |
 |----------|--------------------|---------------|
-| `max_write_mutations` | `1_000_000` | per explicit `WriteTxn` and per index maintenance segment, cumulative |
-| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative, per explicit `WriteTxn` and per index maintenance segment; also the write lane, which counts against the memory ceiling at create and open |
+| `max_write_mutations` | `1_000_000` | per explicit `WriteTxn`, index maintenance segment, job-history pruning chunk and reclaim chunk, cumulative; a reclaimed generation above it by itself is left `Failed` |
+| `max_write_bytes` | `268_435_456` (256 MiB) | logical encoded bytes, cumulative, per explicit `WriteTxn`, index maintenance segment, job-history pruning chunk and reclaim chunk (a reclaimed generation above it by itself is left `Failed`); also the write lane, which counts against the memory ceiling at create and open |
 | `max_detach_relationships` | `100_000` | preflighted; `WriteTooLarge` above |
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |

@@ -10972,3 +10972,51 @@ mod phase6_boundary {
         );
     }
 }
+
+/// Sets the length of every non-empty write-ahead log of the closed store to `length` of its old one.
+fn cut_logs(store: &std::path::Path, length: impl Fn(u64) -> u64) {
+    let mut cut = 0;
+    for entry in std::fs::read_dir(store).unwrap() {
+        let path = entry.unwrap().path();
+        let held = std::fs::metadata(&path).unwrap().len();
+        if path.extension().is_some_and(|extension| extension == "log") && held > 0 {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_len(length(held)).unwrap();
+            cut += 1;
+        }
+    }
+    assert!(cut > 0, "no log held anything");
+}
+
+fn assert_open_fails_saying(store: &std::path::Path, expected: &str) {
+    let output = run_grax_null_stdin(&["open", store.to_str().unwrap()]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("error: failed to open database"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(expected), "{stderr}");
+}
+
+#[test]
+fn a_corrupt_store_is_reported_with_what_to_do_about_it() {
+    let (_authority, path) = empty_database_fixture("open-corrupt");
+    cut_logs(&path, |held| held - 3);
+    assert_open_fails_saying(
+        &path,
+        "engine-reported corruption at open; keep a copy of the directory as it is, restore from a \
+         backup, do not delete files in it and do not run a repair tool",
+    );
+}
+
+#[test]
+fn a_store_that_lost_its_schema_says_damage_reads_the_same_way() {
+    let (_authority, path) = empty_database_fixture("open-no-schema");
+    cut_logs(&path, |_| 0);
+    assert_open_fails_saying(
+        &path,
+        "no on-disk schema found, expected 3; a damaged or incomplete copy of a store reads the \
+         same way",
+    );
+}

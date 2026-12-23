@@ -44,6 +44,8 @@ use rocksdb::{BoundColumnFamily, OptimisticTransactionOptions, WriteOptions};
 
 use crate::StorageError;
 
+#[cfg(any(test, feature = "fault-injection"))]
+use super::fault::OpenRecordStep;
 use super::{
     codec::{CodecError, LogicalValue},
     family::CfId,
@@ -78,6 +80,24 @@ pub(crate) struct RocksDatabaseOwner {
     figure_reads: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "fault-injection"))]
     faults: Option<crate::kv::fault::FaultPlan>,
+}
+
+/// Runs `run` on this thread and also returns how many deleted entries the engine's iterators
+/// stepped over during it. Committed deletions count; a transaction's own pending ones do not.
+#[cfg(test)]
+pub(crate) fn deleted_entries_skipped<T>(run: impl FnOnce() -> T) -> (T, u64) {
+    use rocksdb::{
+        perf::{set_perf_stats, PerfStatsLevel},
+        PerfContext, PerfMetric,
+    };
+
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    let mut context = PerfContext::default();
+    context.reset();
+    let out = run();
+    let skipped = context.metric(PerfMetric::InternalDeleteSkippedCount);
+    set_perf_stats(PerfStatsLevel::Disable);
+    (out, skipped)
 }
 
 /// Writes rows straight into the families of a closed store, bypassing the neutral writers that
@@ -235,6 +255,42 @@ impl RocksDatabaseOwner {
 
     fn family_handle(&self, family: CfId) -> Result<Arc<BoundColumnFamily<'_>>, StorageError> {
         bound_family(&self.inner, family)
+    }
+
+    /// Rewrites the schema row with the value it holds and flushes its family. An open that
+    /// replays a log makes the engine write a new manifest and delete that log, and nothing
+    /// written later would show a manifest cut back past those records; the flush adds records
+    /// after them. Not a write session, so `commit_seq` stays as it is.
+    fn write_open_record(&self) -> Result<(), StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if self.resources.untracked_logs || self.resources.no_open_record {
+            return Ok(());
+        }
+        let meta = self.family_handle(CfId::Meta)?;
+        let key = crate::tables::M_SCHEMA_VERSION.as_bytes();
+        let txn = self.native_txn();
+        let Some(value) = txn
+            .get_cf(&meta, key)
+            .map_err(|error| engine_status(&error, Site::Read))?
+        else {
+            return Ok(());
+        };
+        txn.put_cf(&meta, key, value)
+            .map_err(|error| engine_status(&error, Site::Write))?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.open_record_step(OpenRecordStep::BeforeWrite)?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.before_commit(&txn)?;
+        txn.commit()
+            .map_err(|error| engine_status(&error, Site::Commit))?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.open_record_step(OpenRecordStep::BeforeFlush)?;
+        self.inner
+            .flush_cf(&meta)
+            .map_err(|error| engine_status(&error, Site::Flush))?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.open_record_step(OpenRecordStep::AfterFlush)?;
+        Ok(())
     }
 
     /// One optimistic transaction with a synced commit and no snapshot: the transaction every

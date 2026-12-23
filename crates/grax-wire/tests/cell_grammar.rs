@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use grax_core::{DatabaseId, EdgeId, NodeId};
 use grax_wire::{from_json, to_json, WireCell, WireEdge, WireError, WireNode, WirePath};
+use proptest::num::f64::{NEGATIVE, NORMAL, POSITIVE, SUBNORMAL, ZERO};
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -721,11 +722,10 @@ fn to_json_maps_serializer_failures_to_codec() {
     );
 }
 
-/// Finite floats with short decimals, which serde_json's default parser reproduces exactly, plus
-/// the four exceptional values.
+/// Every finite float, plus canonical NaN, both infinities and `-0.0`.
 fn float_strategy() -> impl Strategy<Value = f64> {
     prop_oneof![
-        (-(1i32 << 20)..(1 << 20), 0u32..10).prop_map(|(m, k)| f64::from(m) / f64::from(1u32 << k)),
+        POSITIVE | NEGATIVE | NORMAL | SUBNORMAL | ZERO,
         Just(f64::NAN),
         Just(f64::INFINITY),
         Just(f64::NEG_INFINITY),

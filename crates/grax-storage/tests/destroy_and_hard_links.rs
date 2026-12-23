@@ -66,9 +66,10 @@ fn store_with_tables(path: &Path) -> Vec<String> {
     // Each cycle's first maintenance waits out whatever background work the open scheduled, and
     // must find nothing to change; the store counts as settled once the table set also stays the
     // same across two consecutive cycles (the strongest check the public maintenance outcome gives).
+    // These reopens write no open record, which would add a table at every cycle.
     let mut previous: Option<Vec<String>> = None;
     for _ in 0..5 {
-        let reopened = Database::open(path).unwrap();
+        let reopened = Database::open_untracked_for_test(path).unwrap();
         let quiet = reopened.maintain().unwrap() == MaintenanceOutcome::AlreadyAtFixedPoint;
         drop(reopened);
         let tables: Vec<String> = names_in(path)
@@ -77,11 +78,24 @@ fn store_with_tables(path: &Path) -> Vec<String> {
             .collect();
         assert!(!tables.is_empty(), "the store has no table files");
         if quiet && previous.as_ref() == Some(&tables) {
-            return tables;
+            return tables_after_an_ordinary_open(path);
         }
         previous = Some(tables);
     }
     panic!("the store's table files did not settle within five reopen cycles");
+}
+
+/// An open writes a record, after which the engine rewrites a bottom-level table once, when a
+/// snapshot is released. That happens here, so the tables returned are ones a later open keeps.
+fn tables_after_an_ordinary_open(path: &Path) -> Vec<String> {
+    let database = Database::open(path).unwrap();
+    database.lifecycle_measurements().unwrap();
+    database.settle_background_work_for_test().unwrap();
+    drop(database);
+    names_in(path)
+        .into_iter()
+        .filter(|name| name.ends_with(".sst"))
+        .collect()
 }
 
 #[test]

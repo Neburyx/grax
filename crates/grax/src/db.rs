@@ -68,10 +68,10 @@ use crate::{Error, Result};
 struct FacadeInner {
     scheduler: IndexScheduler,
     storage: StorageDatabase,
-    /// The database's single transport-neutral one-active-service claim (Phase 5 Slice 09a). One per
-    /// database, shared across every [`Database`] clone via `Arc<FacadeInner>`; the future
-    /// `ExecutionService` (Slice 09c) claims against it. It holds NO server type (no `Arc`/`Weak` into
-    /// `grax-server`), so the facade→claim graph never cycles.
+    /// The open database's one-active-service claim, a clone of
+    /// [`StorageDatabase::serving_claim`](grax_storage::Database::serving_claim), so every facade
+    /// over one open database shares it. It holds no server type, so the facade→claim graph never
+    /// cycles.
     service_claim: ActiveServiceClaim,
 }
 
@@ -185,14 +185,30 @@ impl Database {
     }
 
     fn assemble(storage: StorageDatabase, config: SchedulerConfig) -> Result<Self> {
+        let service_claim = storage.serving_claim().clone();
         let scheduler = IndexScheduler::spawn_with_config(Arc::new(storage.clone()), config)?;
+        #[cfg(test)]
+        tests::panic_after_scheduler_start_if_armed(&scheduler);
         Ok(Database {
             inner: Arc::new(FacadeInner {
                 scheduler,
                 storage,
-                service_claim: ActiveServiceClaim::new(),
+                service_claim,
             }),
         })
+    }
+
+    /// Build a facade over a storage database the caller has created or opened, and start its
+    /// index scheduler. For a caller that configures the handle itself or keeps its open report.
+    ///
+    /// Pass a clone to keep the handle. A construction that fails, or panics, releases its shares
+    /// and settles any scheduler it started, and the caller's handle stays usable; index
+    /// maintenance that scheduler had already committed may persist. While the caller keeps a clone after success, the
+    /// database stays open when the facade is dropped, and a storage close of the clone is refused
+    /// as shared while the facade lives. A second facade over the same database cannot start while
+    /// the first one's scheduler is registered, and shares its serving claim.
+    pub fn from_storage(storage: StorageDatabase, config: SchedulerConfig) -> Result<Database> {
+        Self::assemble(storage, config)
     }
 
     /// Build a facade [`Database`] over an already-constructed [`grax_storage::Database`] backend
@@ -1969,11 +1985,80 @@ fn run_in_write_txn_controlled(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
+
+    thread_local! {
+        /// Armed for one facade assembly on this thread.
+        static PANIC_AFTER_SCHEDULER_START: Cell<bool> = const { Cell::new(false) };
+    }
+
+    const AFTER_SCHEDULER_START: &str = "armed panic after the scheduler started";
+
+    pub(super) fn panic_after_scheduler_start_if_armed(scheduler: &IndexScheduler) {
+        if PANIC_AFTER_SCHEDULER_START.take() {
+            assert_eq!(scheduler.state(), SchedulerState::Running);
+            panic!("{AFTER_SCHEDULER_START}");
+        }
+    }
+
+    /// Start a facade over a clone of `handle`, panic once its scheduler runs, and check that the
+    /// handle is afterwards as if nothing had happened.
+    fn panic_while_starting_then_start_again(handle: &StorageDatabase) {
+        let committed = handle.create_node(Vec::new(), Default::default()).unwrap();
+        let reserved = handle.governor().in_use();
+        let clone = handle.clone();
+        PANIC_AFTER_SCHEDULER_START.set(true);
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Database::from_storage(clone, SchedulerConfig::default()).map(drop)
+        }))
+        .expect_err("the armed panic did not fire");
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some(AFTER_SCHEDULER_START)
+        );
+        assert_eq!(handle.governor().in_use(), reserved);
+        assert!(handle.node(committed).unwrap().is_some());
+
+        let database = Database::from_storage(handle.clone(), SchedulerConfig::default()).unwrap();
+        drop(database.try_claim_service(1).unwrap());
+    }
+
+    #[test]
+    fn a_panic_after_the_scheduler_starts_leaves_the_callers_handle_usable() {
+        let (done, finished) = mpsc::channel();
+        let scenario = std::thread::spawn(move || {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve("facade-start-panic").unwrap(),
+            );
+            let path = authority.path().unwrap();
+            for reopen in [false, true] {
+                let handle = if reopen {
+                    StorageDatabase::open(&path).unwrap()
+                } else {
+                    StorageDatabase::create(&path).unwrap()
+                };
+                panic_while_starting_then_start_again(&handle);
+                // Refused if the unwound or the dropped facade still held a share or a scheduler.
+                handle.close_with(Default::default()).unwrap();
+            }
+            authority.checked_cleanup().unwrap();
+            done.send(()).unwrap();
+        });
+        match finished.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => scenario.join().unwrap(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(scenario.join().unwrap_err())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the scenario did not finish"),
+        }
+    }
 
     /// AC3, pre-commit half: a token cancelled before the call even starts never reaches the write
     /// drive at all — [`grax_storage::Database::begin_write_controlled`] eagerly checks the token

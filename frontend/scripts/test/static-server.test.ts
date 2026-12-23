@@ -1,19 +1,24 @@
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { closing } from '../../e2e/closing.ts';
 import { staticServer } from '../../e2e/static-server.ts';
+import { REPOSITORY } from '../repository.ts';
 
 it('logs of a database request only what was let through, and never its statement', async () => {
   await closing(async ({ listen, later }) => {
-    const folder = mkdtempSync(join(tmpdir(), 'site-'));
+    const results = join(REPOSITORY, 'target/frontend/test-results');
+    mkdirSync(results, { recursive: true });
+    const folder = mkdtempSync(join(results, 'site-'));
     later(async () => rmSync(folder, { recursive: true }));
     writeFileSync(join(folder, 'index.html'), '');
     const upstream = await listen((incoming, answer) => {
-      incoming.resume().on('end', () => answer.end('{}'));
+      // Its own cache rule, which the test server replaces and does not add to.
+      incoming.resume().on('end', () => {
+        answer.writeHead(200, { 'Cache-Control': 'max-age=60' }).end('{}');
+      });
     });
     const site = await staticServer(folder, upstream);
     later(() => site.close());
@@ -41,6 +46,32 @@ it('logs of a database request only what was let through, and never its statemen
       framing: 'ndjson',
       format_version: 2,
     });
+    /** What every answer that is not a file says, whoever made it. */
+    const notAFile = (headers: Headers) => [
+      headers.get('cache-control'),
+      headers.get('x-content-type-options'),
+      headers.get('cross-origin-resource-policy'),
+    ];
+    const guarded = ['no-store', 'nosniff', 'same-origin'];
+    const asked = (path: string, site_: string) =>
+      fetch(`${site.origin}${path}`, { headers: { 'Sec-Fetch-Site': site_ } });
+    expect(notAFile((await asked('/health', 'same-origin')).headers)).toEqual(guarded);
+    const refused = await asked('/health', 'cross-site');
+    expect([refused.status, notAFile(refused.headers)]).toEqual([403, guarded]);
+    const gone = await asked('/gone', 'same-origin');
+    expect([gone.status, notAFile(gone.headers)]).toEqual([404, guarded]);
+    let reached = 0;
+    // A database server of the test's own that hangs up before it answers.
+    const broken = await listen((incoming) => {
+      reached += 1;
+      incoming.socket.destroy();
+    });
+    const nobody = await staticServer(folder, broken);
+    later(() => nobody.close());
+    const failed = await fetch(`${nobody.origin}/health`, {
+      headers: { 'Sec-Fetch-Site': 'same-origin' },
+    });
+    expect([reached, failed.status, notAFile(failed.headers)]).toEqual([1, 502, guarded]);
     expect(await post(body)).toEqual({
       ...headers,
       handle: 'AAAAAAAAAAAAAAAAAAAAAA',

@@ -45,6 +45,7 @@ export {
   type ResponseBody,
   type WireResponse,
 } from './response.ts';
+export { type AnswerShape, probeShape } from './shape.ts';
 export { createStreamFold, decodeRecord, type StreamEnd, type StreamRecord } from './stream.ts';
 export {
   decodeTerminal,

@@ -26,11 +26,34 @@ describe('the altering relay', () => {
     });
   });
 
+  it('ends no answer it holds, and gives it no length', async () => {
+    await closing(async ({ listen }) => {
+      const sent = '{"format_version":2}\n';
+      const database = await listen((_, answer) => {
+        answer.writeHead(200, { 'Content-Length': sent.length }).end(sent);
+      });
+      const relay = await listen(altering(database, ['answer-held']));
+      const asking = request(`${relay}/query`, { method: 'POST' });
+      asking.end('{}');
+      const [answer] = (await once(asking, 'response')) as [IncomingMessage];
+      let ended = false;
+      answer.on('end', () => (ended = true)).on('error', () => {});
+      const [first] = await once(answer, 'data');
+      expect(String(first)).toBe('{"format_version":3}\n');
+      expect(answer.headers['content-length']).toBeUndefined();
+      // Another round to the relay and back, after which an ending would have been here.
+      await (await fetch(`${relay}/other`)).text();
+      expect(ended).toBe(false);
+      asking.destroy();
+    });
+  });
+
   it('begins no request for one who has left', async () => {
     const incoming = Object.assign(new PassThrough(), { url: '/query', headers: {} });
     const send = vi.fn();
     altering(
-      'http://127.0.0.1:1',
+      // Never asked.
+      'http://database.invalid',
       [],
       send,
     )(incoming as unknown as IncomingMessage, { destroyed: true } as ServerResponse);

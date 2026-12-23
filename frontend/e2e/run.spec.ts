@@ -90,6 +90,9 @@ test('parameters of every kind come back as they were sent', async ({ page, site
     ['42', '42'],
     ['{"$grax":"int","v":"-9223372036854775808"}', '-9223372036854775808'],
     ['1.0', '1.0'],
+    ['0.0', '0.0'],
+    // The server writes its own spelling of the value.
+    ['1e3', '1000.0'],
     // One unit off by a reader that does not round floats correctly.
     ['985.6906946328695', '985.6906946328695'],
     ['{"$grax":"f64","v":"-0"}', '-0'],

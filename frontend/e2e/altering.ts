@@ -1,8 +1,12 @@
 /** A relay that changes the wire version of a statement, or of its answer. */
 import { type RequestListener, request } from 'node:http';
 
-/** What of one request and its answer is put into a version the other side does not read. */
-export type Change = 'none' | 'request' | 'answer' | 'terminal';
+/**
+ * What of one request and its answer is put into a version the other side does not read. An answer
+ * that is held is passed as far as it goes and never ended: whoever reads the version in it has an
+ * open answer to give up, however fast either side is.
+ */
+export type Change = 'none' | 'request' | 'answer' | 'answer-held' | 'terminal-held';
 
 /** The bytes with the version changed wherever it is written, or only where it is written last. */
 function newer(parts: Buffer[], only?: 'last'): Buffer {
@@ -38,9 +42,14 @@ export function altering(database: string, changes: Change[], send = request): R
         from.on('data', (part: Buffer) => got.push(part));
         from.on('end', () => {
           let body: Buffer = Buffer.concat(got);
-          if (change === 'answer') body = newer(got);
-          if (change === 'terminal') body = newer(got, 'last');
-          answer.writeHead(from.statusCode ?? 502, from.headers).end(body);
+          if (change === 'answer' || change === 'answer-held') body = newer(got);
+          if (change === 'terminal-held') body = newer(got, 'last');
+          const headers = { ...from.headers };
+          const held = change === 'answer-held' || change === 'terminal-held';
+          // In chunks, so that no length says where the answer ends.
+          if (held) delete headers['content-length'];
+          answer.writeHead(from.statusCode ?? 502, headers).write(body);
+          if (!held) answer.end();
         });
       });
       // Also while the database server has not answered.

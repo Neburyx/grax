@@ -51,9 +51,11 @@ describe('the splitter', () => {
     ['an unended line beyond it', ['ab', 'cde'], 4, false],
     ['a second line beyond it', ['a\nabcd\n'], 4, false],
   ])('judges %s', (_, pieces, max, passes) => {
-    expect(split(pieces.map(encode), max).refused).toBe(
-      passes ? undefined : 'WireError: wire: too-large',
-    );
+    const { lines, refused } = split(pieces.map(encode), max);
+    expect(refused).toBe(passes ? undefined : 'WireError: wire: too-large');
+    // What passes is given out whole.
+    const given = lines.reduce((sum, [, length]) => sum + length, 0);
+    if (passes) expect(given).toBe(pieces.join('').length);
   });
 
   it('takes nothing once nothing may follow, not even an empty line', () => {

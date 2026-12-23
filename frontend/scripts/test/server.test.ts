@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import type { RequestListener } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { closing } from '../../e2e/closing.ts';
 import {
   childState,
@@ -36,7 +36,7 @@ mkdirSync(database);
 if (mode === 'fail') { console.error('Error: no good ' + database, require('node:os').homedir()); process.exit(1); }
 const server = require('node:http').createServer((_, answer) => answer.end('{}'));
 server.on('error', (error) => { console.error('Error: AddrInUse ' + error.code); process.exit(1); });
-if (mode !== 'silent') server.listen(Number(port), host);
+if (mode !== 'silent') server.listen(Number(port), host, () => console.log(server.address().port));
 else setInterval(() => {}, 1000);
 if (mode === 'stubborn') process.on('SIGTERM', () => {});
 `;
@@ -60,13 +60,35 @@ const databases = () => readdirSync(join(folder, 'db'));
 /** Longer than any tool takes, also on a loaded machine: no test is about how fast one is. */
 const AMPLE = 60_000;
 const LIMITS = { ready: AMPLE, request: AMPLE, stop: 200 };
-const start = (mode: string, more: Partial<Options> = {}) =>
-  startServer({
+/** What the tests have started and may still run; a test that fails leaves it here. */
+const cleanups: (() => Promise<unknown>)[] = [];
+afterEach(async () => {
+  const ends = await Promise.allSettled(cleanups.splice(0).map(async (cleanup) => cleanup()));
+  // Every one has been tried; what could not be cleaned up is a failure of the test.
+  expect(ends.flatMap((end) => (end.status === 'rejected' ? [String(end.reason)] : []))).toEqual(
+    [],
+  );
+});
+/** A child of the test's own, killed and waited for when the test ends. */
+function own(...args: string[]) {
+  const child = spawn(process.execPath, args);
+  const gone = once(child, 'close');
+  cleanups.push(() => {
+    child.kill();
+    return gone;
+  });
+  return child;
+}
+const start = async (mode: string, more: Partial<Options> = {}) => {
+  const server = await startServer({
     command: [process.execPath, fake, mode],
     parent: join(folder, 'db'),
     limits: LIMITS,
     ...more,
   });
+  cleanups.push(() => server.stop());
+  return server;
+};
 /** Time that passes only when a test says so, or all at once when the harness pauses: one look. */
 function clock() {
   let at = 0;
@@ -97,45 +119,29 @@ describe('server harness', { timeout: 3 * AMPLE }, () => {
   );
 
   it('leaves alone what holds its port, and tries another', async () => {
-    const port = await freePort();
-    const other = spawn(process.execPath, [
+    const other = own(
       '-e',
-      `require('node:http').createServer((_, a) => a.end('{}')).listen(${port}, '127.0.0.1', () => console.log('up'))`,
-    ]);
-    try {
-      await once(other.stdout, 'data');
-      const ports = [port, await freePort()];
-      const server = await start('ok', { port: async () => ports.shift() ?? 0 });
-      expect(server.origin).not.toContain(`:${port}`);
-      await server.stop();
-      // Also when it never gets a port of its own.
-      await expect(start('ok', { port: async () => port })).rejects.toThrow('AddrInUse');
-      expect(alive(other.pid ?? 0)).toBe(true);
-      expect((await fetch(`http://127.0.0.1:${port}`)).ok).toBe(true);
-      expect(databases()).toEqual([]);
-    } finally {
-      other.kill();
-    }
+      `const s = require('node:http').createServer((_, a) => a.end('{}')); s.listen(0, '127.0.0.1', () => console.log(s.address().port))`,
+    );
+    const port = Number((await once(other.stdout, 'data'))[0]);
+    const ports = [port];
+    const server = await start('ok', { port: async () => ports.shift() ?? freePort() });
+    expect(server.origin).not.toContain(`:${port}`);
+    await server.stop();
+    // Also when it never gets a port of its own.
+    await expect(start('ok', { port: async () => port })).rejects.toThrow('AddrInUse');
+    expect(alive(other.pid ?? 0)).toBe(true);
+    expect((await fetch(`http://127.0.0.1:${port}`)).ok).toBe(true);
+    expect(databases()).toEqual([]);
   });
 
   it('does not take the answer of another for its own', async () => {
-    const port = await freePort();
-    const other = spawn(process.execPath, [fake, 'ok', join(folder, 'taken'), `127.0.0.1:${port}`]);
-    try {
-      await expect
-        .poll(() =>
-          fetch(`http://127.0.0.1:${port}`).then(
-            (a) => a.ok,
-            () => false,
-          ),
-        )
-        .toBe(true);
-      const one = { port: async () => port, clock: clock() };
-      await expect(start('silent', one)).rejects.toThrow('last: not listening;');
-      expect([alive(other.pid ?? 0), databases()]).toEqual([true, []]);
-    } finally {
-      other.kill();
-    }
+    const other = own(fake, 'ok', join(folder, 'taken'), '127.0.0.1:0');
+    const port = Number((await once(other.stdout, 'data'))[0]);
+    expect((await fetch(`http://127.0.0.1:${port}`)).ok).toBe(true);
+    const one = { port: async () => port, clock: clock() };
+    await expect(start('silent', one)).rejects.toThrow('last: not listening;');
+    expect([alive(other.pid ?? 0), databases()]).toEqual([true, []]);
   });
 
   it('tries once, and deletes, when the server fails for another reason', async () => {
@@ -295,6 +301,19 @@ describe('server harness', { timeout: 3 * AMPLE }, () => {
     expect(databases()).toEqual([]);
   });
 
+  it('quotes a character whole that two pieces of output share', async () => {
+    const bytes = Buffer.from('at the server: \u20ac');
+    const ask = async () => {
+      const { stderr } = spawned.at(-1) as ChildProcess;
+      stderr?.emit('data', bytes.subarray(0, -1));
+      stderr?.emit('data', bytes.subarray(-1));
+      return 'unwell';
+    };
+    await expect(start('silent', { ask, owns: () => true, clock: clock() })).rejects.toThrow(
+      'at the server: \u20ac',
+    );
+  });
+
   const noLook = () => {
     throw new Error('no look');
   };
@@ -350,7 +369,7 @@ describe('server harness', { timeout: 3 * AMPLE }, () => {
       console.log(server.pid);
       setTimeout(() => { ${last} }, 100);
     `;
-    const runner = spawn(process.execPath, ['--input-type=module-typescript', '-e', script]);
+    const runner = own('--input-type=module-typescript', '-e', script);
     const exit = once(runner, 'exit');
     const [line] = await once(runner.stdout, 'data');
     if (!last) runner.kill(way as NodeJS.Signals);
@@ -384,14 +403,11 @@ describe('looks', { timeout: 3 * AMPLE }, () => {
   });
 
   it('sees by ps a child that runs, and by itself one that has ended', async () => {
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+    const child = own('-e', 'setInterval(() => {}, 1000)');
     const gone = once(child, 'close');
-    try {
-      expect(childState(child, AMPLE)).toMatch(/^running \(state \S+, CPU [\d:.]+\)$/);
-    } finally {
-      child.kill('SIGKILL');
-      await gone;
-    }
+    expect(childState(child, AMPLE)).toMatch(/^running \(state \S+, CPU [\d:.]+\)$/);
+    child.kill('SIGKILL');
+    await gone;
     expect(childState(child)).toBe('ended with SIGKILL');
   });
 
@@ -401,6 +417,28 @@ describe('looks', { timeout: 3 * AMPLE }, () => {
     ['dropping', (_, answer) => answer.destroy(), AMPLE, '/health failed'],
     // Never answered, so that the limit is over however fast the machine is.
     ['silent', () => {}, 200, '/health gave no answer in time'],
+    [
+      'stalled',
+      (_, answer) => answer.writeHead(200).flushHeaders(),
+      500,
+      '/health gave no answer in time',
+    ],
+    [
+      'cut short',
+      (_, answer) =>
+        answer.writeHead(200, { 'Content-Length': 9 }).write('{', () => answer.destroy()),
+      AMPLE,
+      '/health failed',
+    ],
+    [
+      'redirecting',
+      (incoming, answer) =>
+        incoming.url === '/health'
+          ? answer.writeHead(302, { Location: '/well' }).end()
+          : answer.end('{}'),
+      AMPLE,
+      '/health answered 302',
+    ],
   ])('asks a %s server for its health', async (_, listener, limit, said) => {
     await closing(async ({ listen }) => {
       expect(await health(await listen(listener), limit)).toBe(said);

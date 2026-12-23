@@ -1,10 +1,12 @@
 /** One run, as the worker carries it out: the request, and the answer read by its shape. */
 import {
+  type AnswerShape,
   type Cell,
   createStreamFold,
   decodeErrorResponse,
   decodeRecord,
   decodeResponse,
+  probeShape,
   WireError,
 } from '@grax/wire';
 import { createSplitter, type Line } from './lines.ts';
@@ -26,22 +28,6 @@ function textOf(bytes: Uint8Array): string {
   }
 }
 
-/** What the first line says the body is. Each line is then decoded strictly. */
-function shapeOf(line: string): 'stream' | 'terminal' | 'error' | 'response' {
-  let top: unknown;
-  try {
-    top = JSON.parse(line);
-  } catch {
-    throw new WireError('syntax');
-  }
-  if (typeof top !== 'object' || top === null) throw new WireError('invalid-member');
-  const { kind } = top as { kind?: unknown };
-  if (kind === 'terminal') return 'terminal';
-  // Any other `kind` is read as a document, whose version is judged before all else about it.
-  if (kind === 'header' || kind === 'row') return 'stream';
-  return Object.hasOwn(top, 'code') ? 'error' : 'response';
-}
-
 /** How a run ends that could not be read to its end. */
 function failed(error: unknown, aborted: boolean): Outcome {
   if (aborted) return { kind: 'failure', failure: 'aborted' };
@@ -61,7 +47,7 @@ async function read(
   post: (message: FromWorker) => void,
 ): Promise<Outcome> {
   const fold = createStreamFold();
-  let shape: ReturnType<typeof shapeOf> | undefined;
+  let shape: AnswerShape | undefined;
   let whole: Outcome | undefined;
   let done = false;
   // The shape is not known before the first line ends, so that one gets the larger bound.
@@ -85,7 +71,8 @@ async function read(
   const take = (line: Line) => {
     const text = textOf(line.bytes);
     if (!shape) {
-      shape = shapeOf(text);
+      // One more reading of the first line, which for an answer in one line is all of it.
+      shape = probeShape(text);
       if (shape === 'stream' && line.length > MAX_RECORD) throw new WireError('too-large');
     }
     if (shape === 'error') {
@@ -150,7 +137,10 @@ async function read(
   return { kind: end.lone ? 'terminal' : 'stream', end };
 }
 
-/** Posts what arrives and then one `end`. Nothing of the statement or the answer is in an end. */
+/**
+ * Posts what arrives and then one `end`. An end holds a decoded answer or the server's error; the
+ * end of a failure holds nothing of the statement or of the answer.
+ */
 export async function execute(
   { runId, queryHandle, body }: Extract<ToWorker, { type: 'start' }>,
   signal: AbortSignal,

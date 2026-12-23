@@ -62,9 +62,12 @@ export function judge(method: string, target: string, rawHeaders: string[], port
  * Answers without a body. Node reads off what is still to come of the request and keeps the
  * connection until it is idle: closing on unread bytes would reset it and lose the answer.
  */
-function refuse(response: ServerResponse, status: number): void {
-  response.writeHead(status, { 'Content-Length': 0 }).end();
+function refuse(response: ServerResponse, status: number, added: Added): void {
+  response.writeHead(status, { ...added, 'Content-Length': 0 }).end();
 }
+
+/** Headers for every answer of the guard; named in lower case, each replaces the upstream's. */
+type Added = Record<string, string>;
 
 const pick = (from: IncomingMessage, names: string[]) =>
   Object.fromEntries(
@@ -75,7 +78,12 @@ const pick = (from: IncomingMessage, names: string[]) =>
   );
 
 /** Streams both ways. The request carries no `Origin`, nor anything else that is not listed. */
-function forward(request: IncomingMessage, response: ServerResponse, upstream: URL): void {
+function forward(
+  request: IncomingMessage,
+  response: ServerResponse,
+  upstream: URL,
+  added: Added,
+): void {
   const posted = request.method?.toUpperCase() === 'POST';
   const outgoing = send({
     host: upstream.hostname,
@@ -91,7 +99,7 @@ function forward(request: IncomingMessage, response: ServerResponse, upstream: U
   response.on('close', () => outgoing.destroy());
   outgoing.on('response', (answer) => {
     answered = true;
-    response.writeHead(answer.statusCode ?? 502, pick(answer, TO_BROWSER));
+    response.writeHead(answer.statusCode ?? 502, { ...pick(answer, TO_BROWSER), ...added });
     response.flushHeaders();
     // A cut answer breaks the response off: it is never ended as if it were whole.
     // What is left of the request after the answer is read and dropped, never cut off.
@@ -102,7 +110,7 @@ function forward(request: IncomingMessage, response: ServerResponse, upstream: U
     request.unpipe(outgoing).resume();
     // After an answer has begun, its own stream says how it ends.
     if (answered || response.destroyed) return;
-    refuse(response, 502);
+    refuse(response, 502, added);
   });
   // A GET has no body to pass on; unframed bytes would be read as another request.
   if (posted) {
@@ -113,13 +121,13 @@ function forward(request: IncomingMessage, response: ServerResponse, upstream: U
 }
 
 /** Judges one request; `local` serves what is not the database server's. */
-export function guard(upstream: URL) {
+export function guard(upstream: URL, added: Added = {}) {
   return (request: IncomingMessage, response: ServerResponse, local: () => void): void => {
     const { method = '', url = '', rawHeaders, socket } = request;
     const verdict = judge(method, url, rawHeaders, socket.localPort ?? 0);
     if (verdict === 'local') local();
-    else if (verdict === 'forward') forward(request, response, upstream);
-    else refuse(response, verdict);
+    else if (verdict === 'forward') forward(request, response, upstream, added);
+    else refuse(response, verdict, added);
   };
 }
 

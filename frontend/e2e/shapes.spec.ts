@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { type RequestListener, request } from 'node:http';
 import { join } from 'node:path';
 import { decodeHealth, encodeQueryHandle, encodeRequest } from '@grax/wire';
-import { expect, type Page } from '@playwright/test';
+import { expect, type Page, type Request } from '@playwright/test';
 import { REPOSITORY } from '../scripts/repository.ts';
 import { altering, type Change } from './altering.ts';
 import { closing } from './closing.ts';
@@ -263,12 +263,21 @@ test('another version, on either side, is told as a mismatch and nothing is sent
   site,
 }) => {
   await closing(async ({ listen, later }) => {
-    const changes: Change[] = ['request', 'none', 'answer', 'answer', 'terminal'];
+    const changes: Change[] = ['request', 'none', 'answer-held', 'answer', 'terminal-held'];
     const proxy = await listen(altering(site.database, changes));
     const served = await staticServer(join(REPOSITORY, 'target/frontend/dist'), proxy);
     later(() => served.close());
     const front = { ...served, database: site.database };
-    const asked = await loadPage(page, front);
+    // The client gives up an answer as soon as it knows the version. The relay holds that of the
+    // write and the one with the terminal open, so the browser says it of those two every time.
+    const aborted = /^request failed: .*\/query net::ERR_ABORTED$/;
+    const asked = await loadPage(page, front, [aborted, aborted]);
+    const statements: Request[] = [];
+    const givenUp: Request[] = [];
+    page.context().on('request', (request) => {
+      if (request.url() === `${front.origin}/query`) statements.push(request);
+    });
+    page.context().on('requestfailed', (request) => givenUp.push(request));
     const m = marker();
     const make = `CREATE (:Version {m: '${m}'})`;
     const count = `MATCH (n:Version {m: '${m}'}) RETURN count(n) AS c`;
@@ -298,10 +307,12 @@ test('another version, on either side, is told as a mismatch and nothing is sent
     await asked(
       'POST /query 400',
       'POST /query',
-      'POST /query',
+      'POST /query 200 cut',
       'POST /query 400',
-      'POST /query',
+      'POST /query 200 cut',
       'POST /query',
     );
+    // Which of the six statements were given up: the third and the fifth.
+    expect(givenUp.map((request) => statements.indexOf(request))).toEqual([2, 4]);
   });
 });

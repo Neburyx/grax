@@ -15,6 +15,17 @@ const TYPES: Record<string, string> = {
   ...Object.fromEntries(Object.entries(INERT).map(([kind, { type }]) => [kind, type])),
 };
 
+/** What every answer that is not a file of the build says, a forwarded one too. */
+const NOT_A_FILE = {
+  // In lower case, so that what a database server sent under the same name is replaced.
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'cross-origin-resource-policy': 'same-origin',
+};
+
+/** Of a policy report no more than this many bytes are kept. */
+const REPORT_LIMIT = 1 << 16;
+
 /** What the database server sends with every UI file. */
 const PROTECTED = {
   'X-Content-Type-Options': 'nosniff',
@@ -94,14 +105,23 @@ function record(incoming: IncomingMessage): Sent {
   return sent;
 }
 
+/** Every file of a build, relative to it. What is neither a file nor a folder refuses it. */
+export function filesUnder(folder: string): string[] {
+  const entries = readdirSync(folder, { recursive: true, withFileTypes: true });
+  return entries.flatMap((entry) => {
+    if (entry.isDirectory()) return [];
+    const path = relative(folder, join(entry.parentPath, entry.name));
+    if (!entry.isFile()) throw new Error(`neither a file nor a folder: ${path}`);
+    return [path];
+  });
+}
+
 /** The files of a folder by the request path that serves each. */
 function builtFiles(folder: string): Map<string, Buffer> {
   const files = new Map<string, Buffer>();
-  for (const entry of readdirSync(folder, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile()) continue;
-    const path = join(entry.parentPath, entry.name);
-    if (!TYPES[extname(path)]) throw new Error(`no content type for ${entry.name}`);
-    files.set(`/${relative(folder, path)}`, readFileSync(path));
+  for (const path of filesUnder(folder)) {
+    if (!TYPES[extname(path)]) throw new Error(`no content type for ${path}`);
+    files.set(`/${path}`, readFileSync(join(folder, path)));
   }
   const page = files.get('/index.html');
   if (!page) throw new Error('no index.html to serve');
@@ -116,19 +136,26 @@ export async function staticServer(folder: string, upstream?: string, port = 0) 
   const files = builtFiles(folder);
   const log: Served[] = [];
   const violations: string[] = [];
-  const judged = upstream === undefined ? undefined : guard(new URL(upstream));
+  const judged = upstream === undefined ? undefined : guard(new URL(upstream), NOT_A_FILE);
   const server = createServer((incoming, answer) => {
     const { method = '', url = '' } = incoming;
+    // Ahead of the guard: the framing proof has a page of another origin report here, so this one
+    // route asks nothing of the host or the origin. It keeps a bounded text and forwards nothing.
     if (method === 'POST' && url === REPORTS) {
       // Listed on arrival, so that a report still being read cannot be missed.
       const at = violations.push('policy violation') - 1;
-      let report = '';
-      incoming.on('data', (part) => {
-        report += part;
+      // Kept as bytes and read once, so that a character that two pieces share stays whole.
+      const report: Buffer[] = [];
+      let room = REPORT_LIMIT;
+      incoming.on('data', (part: Buffer) => {
+        if (room === 0) return;
+        const kept = part.subarray(0, room);
+        room -= kept.length;
+        report.push(kept);
       });
       incoming.on('end', () => {
-        violations[at] = `policy violation: ${report}`;
-        answer.writeHead(204, { ...PROTECTED, 'Cache-Control': 'no-store' }).end();
+        violations[at] = `policy violation: ${Buffer.concat(report)}`;
+        answer.writeHead(204, NOT_A_FILE).end();
       });
       return;
     }
@@ -156,7 +183,7 @@ export async function staticServer(folder: string, upstream?: string, port = 0) 
     const body = readable ? files.get(url) : undefined;
     entry.status = body ? 200 : 404;
     if (!body) {
-      answer.writeHead(404, { ...PROTECTED, 'Cache-Control': 'no-store' }).end();
+      answer.writeHead(404, NOT_A_FILE).end();
       return;
     }
     answer.writeHead(200, {

@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BATCH, execute, MAX_ANSWER, MAX_RECORD } from '../src/execute.ts';
+import { execute } from '../src/execute.ts';
 import type { FromWorker } from '../src/protocol.ts';
 
 const HANDLE = 'ABEiM0RVZneImaq7zN3u_w';
+// The limits the client is held to, written out here and not taken from it.
+const MAX_RECORD = 1_048_576;
+const MAX_ANSWER = 10_485_760;
+const BATCH = 524_288;
 const meta = `"format_version":2,"handle":"${HANDLE}"`;
 const header = '{"kind":"header","format_version":2,"columns":["é"]}\n';
 const row = '{"kind":"row","values":[1]}\n';
@@ -43,6 +47,29 @@ async function run(pieces: (string | Uint8Array)[], status = 200, signal?: Abort
 afterEach(() => vi.unstubAllGlobals());
 
 describe('a run in the worker', () => {
+  it.each<[string, string, object]>([
+    [
+      'a plan with a number past a double',
+      `{${meta},"body":{"kind":"plan","plan":{"segments":[{"id":9007199254740993,"name":"Unit","args":[],"children":[]}]}}}`,
+      { kind: 'response', response: { body: { plan: { segments: [{ id: 9007199254740993n }] } } } },
+    ],
+    [
+      'rows with a float',
+      `{${meta},"body":{"kind":"rows","columns":["a"],"rows":[[1.0]],"stats":{"rows_returned":1}}}`,
+      { kind: 'response', response: { body: { rows: [[{ type: 'float', text: '1.0' }]] } } },
+    ],
+  ])('reads %s without handing the document to JSON.parse', async (_, body, end) => {
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect((await run([body])).end).toMatchObject(end);
+      // At most single tokens of it, such as a string with escapes.
+      // The test runner parses its own files meanwhile: only the answer's are looked for.
+      expect(parse.mock.calls.filter(([text]) => text.startsWith('{"format_version"'))).toEqual([]);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   it('has posted the rows before the connection breaks', async () => {
     const pieces = [new TextEncoder().encode(`${header}${row}`)];
     const posted: FromWorker[] = [];
@@ -97,7 +124,11 @@ describe('a run in the worker', () => {
     ]);
     expect(posted[1]).toMatchObject({ columns: ['é'], bytes: header.length + 1 });
     expect(posted[2]).toMatchObject({ bytes: [row.length] });
-    expect(end).toMatchObject({ kind: 'stream', status: 200, end: { delivered: 2 } });
+    expect(end).toMatchObject({
+      kind: 'stream',
+      status: 200,
+      end: { delivered: 2, body: { kind: 'clean', rowsReturned: 2n } },
+    });
   });
 
   it.each<[string, string[], string]>([
@@ -283,12 +314,19 @@ describe('receiving', () => {
   const quoting = `{"kind":"row","values":["${text}"]}\n`;
   const broken = { kind: 'failure', failure: 'malformed', status: 200 };
 
+  /** A clean end that says of as many rows as have come. */
+  const stream = (rows: number) => ({
+    kind: 'stream',
+    status: 200,
+    end: { delivered: rows, body: { kind: 'clean', rowsReturned: BigInt(rows) } },
+  });
+
   it.each<[string, string | Uint8Array, object, number]>([
-    ['a stream', `${header}${quoting}${row}${clean(2)}`, { kind: 'stream' }, 2],
+    ['a stream', `${header}${quoting}${row}${clean(2)}`, stream(2), 2],
     [
       'lines that end in \\r\\n',
       `${header}${row}${clean(1)}`.replaceAll('\n', '\r\n'),
-      { kind: 'stream' },
+      stream(1),
       1,
     ],
     ['a blank line', `${header}${row}\n${clean(1)}`, broken, 1],
@@ -311,28 +349,52 @@ describe('receiving', () => {
   });
 
   const committed = response;
-  it.each<[string, string, string, number]>([
-    ['a row', header, row, MAX_RECORD],
-    ['a header', '', header, MAX_RECORD],
-    ['the terminal of a stream', header, clean(0), MAX_RECORD],
-    ['a response', '', committed, MAX_ANSWER],
-    ['a response and its newline', '', `${committed}\n`, MAX_ANSWER],
-    ['an error document', '', refused, MAX_ANSWER],
-    ['a lone terminal', '', failed, MAX_ANSWER],
-  ])('takes %s of its bound and not a byte more', async (name, before, document, bound) => {
-    const after = name === 'a row' ? clean(1) : name === 'a header' ? clean(0) : '';
-    const at = await run(pieces(before + sized(document, bound) + after));
-    expect(at.end).not.toMatchObject({ kind: 'failure' });
-    const over = await run(pieces(before + sized(document, bound + 1) + after));
-    expect(over.end).toEqual({ kind: 'failure', failure: 'too-large', status: 200 });
-  });
+  const syntax = { code: 'SYNTAX_ERROR', message: 'The statement is not valid.' };
+  const answered = { kind: 'response', status: 200, response: { body: { kind: 'committed' } } };
+  const refusal = { kind: 'refused', status: 200, error: syntax };
+  const alone = {
+    kind: 'terminal',
+    status: 200,
+    end: { lone: true, delivered: 0, body: { kind: 'error', ...syntax } },
+  };
+  /** The columns of each header that is posted, and the rows. */
+  type Given = [string[][], unknown[]];
+  const nothing: Given = [[], []];
+  const empty: Given = [[['é']], []];
+  const one: Given = [[['é']], [[{ type: 'int', value: 1 }]]];
+  it.each<[string, string, string, number, object, Given]>([
+    ['a row', header, row, MAX_RECORD, stream(1), one],
+    ['a header', '', header, MAX_RECORD, stream(0), empty],
+    ['the terminal of a stream', header, clean(0), MAX_RECORD, stream(0), empty],
+    ['a response', '', committed, MAX_ANSWER, answered, nothing],
+    ['a response and its newline', '', `${committed}\n`, MAX_ANSWER, answered, nothing],
+    ['an error document', '', refused, MAX_ANSWER, refusal, nothing],
+    ['a lone terminal', '', failed, MAX_ANSWER, alone, nothing],
+  ])(
+    'takes %s of its bound and not a byte more',
+    async (name, before, document, bound, end, given) => {
+      const after = name === 'a row' ? clean(1) : name === 'a header' ? clean(0) : '';
+      const at = await run(pieces(before + sized(document, bound) + after));
+      expect(at.end).toMatchObject(end);
+      const columns = at.posted.flatMap((message) =>
+        message.type === 'header' ? [message.columns] : [],
+      );
+      expect([columns, batches(at.posted).flatMap((batch) => batch.rows)]).toEqual(given);
+      const over = await run(pieces(before + sized(document, bound + 1) + after));
+      expect(over.end).toEqual({ kind: 'failure', failure: 'too-large', status: 200 });
+    },
+  );
 
   it('takes a write answer over the bound of a record', async () => {
     const value = `"${'x'.repeat(900 * 1024)}"`;
     const body = `{"kind":"write","columns":["a","b"],"rows":[[${value},${value}]],"stats":{"rows_returned":1}}`;
     const answer = `{${meta},"body":${body}}\n`;
     expect(answer.length).toBeGreaterThan(MAX_RECORD);
-    expect((await run(pieces(answer))).end).toMatchObject({ kind: 'response' });
+    const { end } = await run(pieces(answer));
+    // Both values, whole.
+    expect(end).toMatchObject({ kind: 'response', response: { body: { kind: 'write' } } });
+    const { rows } = (end as { response: { body: { rows: string[][] } } }).response.body;
+    expect(rows.map((each) => each.map((cell) => cell.length))).toEqual([[921_600, 921_600]]);
     // A cell has a bound of its own, the one of a record.
     const wide = answer.replace(value, `"${'x'.repeat(MAX_RECORD)}"`);
     expect((await run(pieces(wide))).end).toMatchObject({ failure: 'too-large' });

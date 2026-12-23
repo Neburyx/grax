@@ -54,13 +54,21 @@ export function listens(port: number, pid: number, limit: number): boolean | und
   return done.stdout.split('\n').includes(String(pid));
 }
 
-/** Nothing if the server says it is well, else what came of asking. */
-export const health = (origin: string, limit: number): Promise<string> =>
-  fetch(`${origin}/health`, { signal: AbortSignal.timeout(limit) }).then(
-    (answer) => (answer.ok ? '' : `/health answered ${answer.status}`),
-    (error: Error) =>
-      error.name === 'TimeoutError' ? '/health gave no answer in time' : '/health failed',
-  );
+/**
+ * Nothing if the server says it is well, else what came of asking. The answer is read to its end
+ * within the limit, and a redirect is not followed.
+ */
+export async function health(origin: string, limit: number): Promise<string> {
+  try {
+    const signal = AbortSignal.timeout(limit);
+    const answer = await fetch(`${origin}/health`, { redirect: 'manual', signal });
+    await answer.arrayBuffer();
+    return answer.ok ? '' : `/health answered ${answer.status}`;
+  } catch (error) {
+    const late = (error as Error).name === 'TimeoutError';
+    return late ? '/health gave no answer in time' : '/health failed';
+  }
+}
 
 /** What the child is doing, by its own account or else by that of `ps`. */
 export function childState(child: ChildProcess, limit = 2_000): string {
@@ -127,11 +135,12 @@ export async function startServer(options: Options) {
       remove(directory);
       throw error;
     }
-    let output = '';
+    // Bytes, read once: a character that two pieces share stays whole.
+    let output = Buffer.alloc(0);
     // What an error quotes names no folder of the user's.
-    const quoted = () => output.replaceAll(directory, '<folder>').replaceAll(homedir(), '~');
+    const quoted = () => `${output}`.replaceAll(directory, '<folder>').replaceAll(homedir(), '~');
     const keep = (part: Buffer) => {
-      output = `${output}${part}`.slice(-4_000);
+      output = Buffer.concat([output, part]).subarray(-4_000);
     };
     // An error of the child or of a pipe to it is quoted with what it said, and ends nothing.
     const failed = (error: NodeJS.ErrnoException) => keep(Buffer.from(`${error.code}`));

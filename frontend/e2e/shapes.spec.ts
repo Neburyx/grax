@@ -1,12 +1,13 @@
 /** Every shape of an answer that the real server can be made to give, and what the page makes of it. */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { type RequestListener, request } from 'node:http';
 import { join } from 'node:path';
 import { decodeHealth, encodeQueryHandle, encodeRequest } from '@grax/wire';
-import { expect, type Page, type Request } from '@playwright/test';
+import { expect, type Request } from '@playwright/test';
 import { REPOSITORY } from '../scripts/repository.ts';
 import { altering, type Change } from './altering.ts';
 import { closing } from './closing.ts';
+import { holding } from './holding.ts';
+import { ended, rows, submit } from './page.ts';
 import { loadPage, test } from './served.ts';
 import { staticServer } from './static-server.ts';
 
@@ -27,81 +28,6 @@ async function seed(site: Site, statement: string) {
     body: encodeRequest({ queryHandle, statement, mode: 'write' }),
   });
   expect(await answer.text()).toContain('"kind":"write"');
-}
-
-/** Puts a statement into the page and runs it; a long one is not typed. */
-function submit(page: Page, statement: string, mode: 'read' | 'write') {
-  return page.evaluate(
-    ([statement = '', mode = '']) => {
-      (document.querySelector('textarea') as HTMLTextAreaElement).value = statement;
-      (document.querySelector('select') as HTMLSelectElement).value = mode;
-      document.querySelector('form')?.requestSubmit();
-    },
-    [statement, mode],
-  );
-}
-
-const rows = (page: Page) =>
-  page.evaluate(() =>
-    Array.from(document.querySelectorAll<HTMLTableRowElement>('#result tr'), (row) =>
-      Array.from(row.cells, (cell) => cell.textContent ?? ''),
-    ),
-  );
-
-/**
- * Stands between the page's server and the database server: the first answer to a statement gets its
- * header and first row, and nothing more until the connection ends. Later ones pass whole. A
- * connection that fails on either side breaks the answer off.
- */
-function holding(database: string): RequestListener {
-  let armed = true;
-  return (incoming, answer) => {
-    const held = armed && incoming.url === '/query';
-    if (held) armed = false;
-    const drop = () => void answer.destroy();
-    const headers = { ...incoming.headers, host: new URL(database).host };
-    const options = { method: incoming.method, headers, agent: false };
-    const outgoing = request(`${database}${incoming.url}`, options, (from) => {
-      from.on('error', drop);
-      answer.writeHead(from.statusCode ?? 502, from.headers);
-      if (!held) return void from.pipe(answer);
-      let lines = 0;
-      from.on('data', (part: Buffer) => {
-        let end = 0;
-        for (let at = part.indexOf(10); at >= 0 && lines < 2; at = part.indexOf(10, at + 1)) {
-          lines += 1;
-          end = at + 1;
-        }
-        answer.write(lines < 2 ? part : part.subarray(0, end));
-        // Read no further: the database server is left with the rest.
-        if (lines === 2) from.removeAllListeners('data').pause();
-      });
-    });
-    outgoing.on('error', drop);
-    incoming.on('error', drop);
-    answer.on('close', () => outgoing.destroy());
-    incoming.pipe(outgoing);
-  };
-}
-
-/** How the client told it, in the page's words and by its own names. */
-async function ended(
-  page: Page,
-  kind: string,
-  status: number | RegExp,
-  words: string | RegExp,
-  state: string,
-) {
-  const outcome = page.locator('#outcome');
-  await expect(outcome).toHaveText(words, { timeout: 30_000 });
-  await expect(outcome).toHaveAttribute('data-state', state);
-  await expect(outcome).toHaveAttribute('data-kind', kind);
-  await expect(outcome).toHaveAttribute(
-    'data-status',
-    typeof status === 'number' ? `${status}` : status,
-  );
-  await expect(page.getByRole('button', { name: 'Run' })).toBeEnabled();
-  await expect(page.getByRole('button', { name: 'Stop' })).toBeDisabled();
 }
 
 test('a read is a stream that ends clean', async ({ page, site }) => {
@@ -242,7 +168,7 @@ test('a statement the server does not run is an error document', async ({ page, 
 
 test('Stop ends a long answer, and its connection', async ({ page, site }) => {
   await closing(async ({ listen, later }) => {
-    const held = await listen(holding(site.database));
+    const held = await listen(holding(site.database, { lines: 2 }).listener);
     const served = await staticServer(join(REPOSITORY, 'target/frontend/dist'), held);
     later(() => served.close());
     const front = { ...served, database: site.database };

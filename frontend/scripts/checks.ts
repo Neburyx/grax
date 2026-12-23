@@ -232,8 +232,10 @@ export function browserResults(suites: BrowserSuite[], path: string[] = []): Tes
 
 /** Spec files that must run whatever else there is. */
 const REQUIRED_SPECS = [
+  'admission.spec.ts',
   'frame.spec.ts',
   'health.spec.ts',
+  'limits.spec.ts',
   'load.spec.ts',
   'run.spec.ts',
   'shapes.spec.ts',

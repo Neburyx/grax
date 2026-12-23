@@ -20,8 +20,9 @@ At most three runs of a tab are not released, over all its clients: `start` refu
 `released` also says when that cancel request was answered in another wire version.
 The page's Stop button breaks off the request; it does not send the server's cancel request. Neither
 server lets the page be framed.
-It runs one statement at a time and writes values in its own spelling: only strings and names are in
-quotes, and bytes are in hex.
+Its Run button runs one statement at a time; `Start alongside` starts another beside it and says only
+how that one ended. It writes values in its own spelling: only strings and names are in quotes, and
+bytes are in hex.
 
 ## Setup
 
@@ -66,7 +67,8 @@ ends abruptly can leave there. It
 needs `cargo` and `lsof`, and refuses uncommitted changes to the Rust files: if you change those and
 `frontend/` together, commit the Rust part before running it.
 
-One browser test reads a 50 MiB answer and holds the page to limits of time, so it is a benchmark: run it
+Another browser test reads past the 50 MiB limit of the client; it times nothing and runs with the
+rest. One browser test reads a 50 MiB answer and holds the page to limits of time, so it is a benchmark: run it
 only when it has been allowed, on an idle machine. Nothing runs it unasked: a plain `pnpm gate` fails at
 once, the browser stage takes `--full-size` or `--without-full-size`, and the test itself fails unless
 `GRAX_FULL_SIZE_BENCHMARK=1` is set. It writes its figures to `target/frontend/test-results/stream-full.json`,

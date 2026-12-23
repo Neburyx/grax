@@ -249,9 +249,8 @@ it('refuses a whole run that does not say it takes the benchmark, and says why',
 });
 
 it('asks for every spec file to be listed, and for those that must be there', () => {
-  const both = ['frame', 'health', 'load', 'run', 'shapes', 'stream'].map(
-    (name) => `${name}.spec.ts`,
-  );
+  const names = ['admission', 'frame', 'health', 'limits', 'load', 'run', 'shapes', 'stream'];
+  const both = names.map((name) => `${name}.spec.ts`);
   expect(specProblems(both, both)).toEqual([]);
   for (const gone of both) {
     const rest = both.filter((name) => name !== gone);

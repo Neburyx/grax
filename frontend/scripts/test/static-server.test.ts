@@ -39,6 +39,31 @@ it('logs of a database request only what was let through, and never its statemen
       await once(answer.resume(), 'end');
       return site.log.at(-1)?.sent;
     };
+    const cancel = async (body: string) => {
+      const answer = await fetch(`${site.origin}/query/cancel`, {
+        method: 'POST',
+        headers: {
+          Origin: site.origin,
+          'Sec-Fetch-Site': 'same-origin',
+          'Content-Type': headers.contentType,
+        },
+        body,
+      });
+      await answer.arrayBuffer();
+      return site.log.at(-1)?.sent;
+    };
+    // Of a cancel: whose it is, by the name it has there, and nothing else it holds.
+    const whose = { format_version: 2, handle: 'AAAAAAAAAAAAAAAAAAAAAA', statement: 'secret' };
+    expect(await cancel(JSON.stringify(whose))).toEqual({
+      // What `fetch` asks for by itself: not a kind that the log knows.
+      accept: 'other',
+      contentType: 'application/json',
+      handle: 'AAAAAAAAAAAAAAAAAAAAAA',
+      version: 2,
+    });
+    expect(await cancel('{"handle":"RETURN secret","format_version":2}')).toMatchObject({
+      handle: 'other',
+    });
     const body = JSON.stringify({
       query_handle: 'AAAAAAAAAAAAAAAAAAAAAA',
       statement: 'RETURN secret',

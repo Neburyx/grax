@@ -180,21 +180,33 @@ test('Stop ends a long answer, and its connection', async ({ page, site }) => {
     // The header and one row: no more comes while the connection lasts.
     await expect(page.locator('#result tr')).toHaveCount(2, { timeout: 30_000 });
     await page.getByRole('button', { name: 'Stop' }).click();
-    await ended(page, 'failure', 200, `failed, any ${NOT_ALL}: aborted`, 'failed');
+    await ended(page, 'failure', 200, `stopped, any ${NOT_ALL}`, 'stopped');
     const shown = await rows(page);
     expect(shown.map(([value]) => [value?.length, value === `"${BIG}"`])).toEqual([
       [3, false],
       [BIG.length + 2, true],
     ]);
-    await expect.poll(() => served.log.at(-1)?.cut).toBe(true);
+    // By its path: the cancel is the last to arrive.
+    await expect.poll(() => served.log.find(({ path }) => path === '/query')?.cut).toBe(true);
     await expect
-      .poll(async () => decodeHealth(await (await fetch(`${site.database}/health`)).text()))
+      .poll(async () => {
+        const signal = AbortSignal.timeout(2_000);
+        return decodeHealth(await (await fetch(`${site.database}/health`, { signal })).text());
+      })
       .toMatchObject({ activeReads: 0n });
 
     await submit(page, 'RETURN 1 AS one', 'read');
     await ended(page, 'stream', 200, 'complete', 'complete');
     expect(await rows(page)).toEqual([['"one"'], ['1']]);
-    await asked('POST /query 200 cut', 'POST /query');
+    // All 64 rows are made at once. The server accepts the cancel if it comes before the statement is
+    // retired, and refuses it after: either can be.
+    const cancel = () => served.log.find(({ path }) => path === '/query/cancel');
+    await expect.poll(() => cancel()?.status).toBeTruthy();
+    const status = cancel()?.status;
+    expect([200, 400]).toContain(status);
+    await asked('POST /query 200 cut', `POST /query/cancel ${status}`, 'POST /query');
+    const [stopped, cancelled] = served.log.flatMap(({ sent }) => (sent ? [sent.handle] : []));
+    expect(cancelled).toBe(stopped);
   });
 });
 

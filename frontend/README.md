@@ -19,8 +19,8 @@ At most three runs of a tab are not released, over all its clients: `start` refu
 `released` does.
 `released` also says when that cancel request was answered in another wire version.
 A run's `stop()` asks the server to cancel the statement and waits up to 2 s for its answer to say how
-it ended; after that the run is `stopped`, or *unknown* if it could write. The page's Stop button does
-not use it yet: it breaks off the request and sends no cancel. Neither server lets the page be framed.
+it ended; after that the run is `stopped`, or *unknown* if it could write. The page's Stop button calls
+it. Neither server lets the page be framed.
 Its Run button runs one statement at a time; `Start alongside` starts another beside it and says only
 how that one ended. It writes values in its own spelling: only strings and names are in quotes, and
 bytes are in hex.

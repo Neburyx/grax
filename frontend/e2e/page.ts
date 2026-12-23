@@ -40,3 +40,31 @@ export async function ended(
   await expect(page.getByRole('button', { name: 'Run' })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Stop' })).toBeDisabled();
 }
+
+/**
+ * Presses Stop and says after how many milliseconds, by the page's own clock, the page told an end.
+ * `Infinity` if it told none within `bound`, which is at most 10 s.
+ *
+ * The exact wait is proven by the unit cases with a fake clock. Bounds on this only show a wait of
+ * that order end to end: a lower one can miss a fault on a machine that stalls, never fail wrongly.
+ */
+export const stopTimed = (page: Page, bound = 10_000) =>
+  page.evaluate(
+    (ms) =>
+      new Promise<number>((done) => {
+        const outcome = document.getElementById('outcome') as HTMLElement;
+        const asked = performance.now();
+        const finish = (took: number) => {
+          watch.disconnect();
+          clearTimeout(timer);
+          done(took);
+        };
+        const watch = new MutationObserver(() => {
+          if (outcome.dataset.state) finish(performance.now() - asked);
+        });
+        watch.observe(outcome, { attributes: true });
+        const timer = setTimeout(finish, ms, Number.POSITIVE_INFINITY);
+        (document.getElementById('stop') as HTMLButtonElement).click();
+      }),
+    Math.min(bound, 10_000),
+  );

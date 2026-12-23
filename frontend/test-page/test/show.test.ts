@@ -100,6 +100,18 @@ describe('the end of a run', () => {
       { kind: 'version-mismatch', source: 'refusal' },
       'failed, any rows shown may not be all: version-mismatch (refusal)',
     ],
+    [
+      { kind: 'failure', failure: 'stopped', state: 'stopped' },
+      'stopped, any rows shown may not be all',
+    ],
+    [
+      { ...stream('stream', { kind: 'error', code: 'CANCELLED' }), state: 'stopped' },
+      'ended early, rows shown may not be all: CANCELLED',
+    ],
+    [
+      { ...stream('terminal', { kind: 'error', code: 'CANCELLED' }), state: 'stopped' },
+      'ended early, no rows came: CANCELLED',
+    ],
   ])('is told %#', (end, text) => {
     expect(words(end as RunResult)).toBe(text);
   });
@@ -113,6 +125,7 @@ describe('the end of a run', () => {
     [refused(null), 'SYNTAX_ERROR'],
     [refused({}), 'SYNTAX_ERROR, with a partial plan, which this page does not show'],
     [{ kind: 'failure', failure: 'network' }, 'network, any rows shown may not be all'],
+    [{ kind: 'failure', failure: 'stopped' }, 'stopped, any rows shown may not be all'],
     [
       { kind: 'version-mismatch', source: 'answer' },
       'version-mismatch (answer), any rows shown may not be all',

@@ -97,11 +97,15 @@ function told(end: RunResult): string {
       const { body } = end.end;
       const rows = end.kind === 'stream' ? 'rows shown may not be all' : 'no rows came';
       if (body.kind === 'reason') return `ended early, ${rows}: ${body.reason}`;
-      return `failed, ${rows}: ${body.kind === 'error' ? body.code : end.kind}`;
+      const what = body.kind === 'error' ? body.code : end.kind;
+      // A code can say that the statement was stopped, which is no failure.
+      return `${end.state === 'stopped' ? 'ended early' : 'failed'}, ${rows}: ${what}`;
     }
     case 'refused':
       return `refused: ${end.error.code}${partialPlan(end.error)}`;
     case 'failure':
+      // Given up on by this side after Stop, which its state already tells of a read.
+      if (end.failure === 'stopped') return 'stopped, any rows shown may not be all';
       return `failed, any rows shown may not be all: ${end.failure}`;
     case 'version-mismatch':
       return `failed, any rows shown may not be all: version-mismatch (${end.source})`;

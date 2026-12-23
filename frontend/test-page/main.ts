@@ -13,7 +13,7 @@ const stop = element<HTMLButtonElement>('stop');
 let current: Run | undefined;
 /** The run whose release the outcome still speaks of. */
 let latest: Run | undefined;
-stop.addEventListener('click', () => current?.close());
+stop.addEventListener('click', () => current?.stop());
 // Spaces within a value are part of it.
 table.style.whiteSpace = 'pre-wrap';
 

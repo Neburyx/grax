@@ -36,6 +36,8 @@ async function between(
   answer: (response: ServerResponse) => void = () => {},
   /** What the relay's answers buffer before they say that they are full. */
   highWaterMark?: number,
+  /** Given each of the relay's answers before the relay is. */
+  seen: (response: ServerResponse) => void = () => {},
 ) {
   const end = performance.now() + DEADLINE;
   const signal = AbortSignal.timeout(DEADLINE);
@@ -61,6 +63,7 @@ async function between(
   own.later(async () => relay.close());
   const server = createServer({ highWaterMark }, (incoming, response) => {
     answers.push(response);
+    seen(response);
     relay.listener(incoming, response);
   }).listen(0, '127.0.0.1');
   own.later(async () => {
@@ -90,6 +93,31 @@ async function between(
   };
   return { relay, asked, answers, errors, post, reading, signal, until, stalled };
 }
+
+it('holds a whole body back when no line may pass', async () => {
+  await closing(async (own) => {
+    let calls: unknown[][] = [];
+    const { relay, errors, post, reading, until } = await between(
+      own,
+      { lines: 0 },
+      (response) => response.end('whole\n'),
+      undefined,
+      (response) => {
+        const spy = vi.spyOn(response, 'write');
+        calls = spy.mock.calls;
+        own.later(async () => spy.mockRestore());
+      },
+    );
+    // The headers come while the body is held, and nothing of the body is written.
+    const got = await reading(post());
+    await until(() => relay.held()).toEqual(['h']);
+    expect(calls.filter(([part]) => (part as Buffer).length > 0)).toEqual([]);
+    expect(got.text).toBe('');
+    relay.release('h');
+    await until(() => [got.text, got.ended]).toEqual(['whole\n', true]);
+    expect(errors).toEqual([]);
+  });
+});
 
 it('does not let the end pass what is held, when both came in one piece', async () => {
   await closing(async (own) => {

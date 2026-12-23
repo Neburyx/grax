@@ -12,22 +12,22 @@ use crate::kv::deleted_entries_skipped;
 const MAX_SEGMENTS: usize = 700;
 
 /// A generation being cleaned up, holding exactly the rows a test wrote.
-struct Cleaning {
-    f: Fixture,
-    index: IndexId,
-    generation: Generation,
+pub(super) struct Cleaning {
+    pub(super) f: Fixture,
+    pub(super) index: IndexId,
+    pub(super) generation: Generation,
     /// Each entry's order key and `prop_index` key, in key order.
-    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(super) entries: Vec<(Vec<u8>, Vec<u8>)>,
     /// The distinct count before any removal.
     distinct: u64,
 }
 
-fn int(value: i64) -> Vec<u8> {
+pub(super) fn int(value: i64) -> Vec<u8> {
     order_key::encode(&Value::Int(value)).unwrap()
 }
 
 /// Entries for `(value, how many nodes hold it)`, node ids ascending across the values.
-fn runs(counts: &[(i64, u64)]) -> Vec<(Vec<u8>, u64)> {
+pub(super) fn runs(counts: &[(i64, u64)]) -> Vec<(Vec<u8>, u64)> {
     let mut node = 0;
     let mut out = Vec::new();
     for &(value, count) in counts {
@@ -47,7 +47,7 @@ fn value_range(index: IndexId, generation: Generation, order: &[u8]) -> (Vec<u8>
 
 /// Inserts `rows` in the order given. The statistic counts a row as a new value when no earlier
 /// key lies in its value's range, which is the range a removal later looks in.
-fn cleaning(tag: &str, rows: &[(Vec<u8>, u64)]) -> Cleaning {
+pub(super) fn cleaning(tag: &str, rows: &[(Vec<u8>, u64)]) -> Cleaning {
     let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
     let mut made = None;
     let owned = OwnedTemporaryDatabase::create(&authority, |path| {
@@ -89,11 +89,11 @@ fn cleaning(tag: &str, rows: &[(Vec<u8>, u64)]) -> Cleaning {
 }
 
 impl Cleaning {
-    fn db(&self) -> &Database {
+    pub(super) fn db(&self) -> &Database {
         self.f.owned.handle()
     }
 
-    fn keys(&self, range: std::ops::Range<usize>) -> Vec<Vec<u8>> {
+    pub(super) fn keys(&self, range: std::ops::Range<usize>) -> Vec<Vec<u8>> {
         self.entries[range].iter().map(|e| e.1.clone()).collect()
     }
 
@@ -121,7 +121,7 @@ impl Cleaning {
     }
 
     /// The store holds exactly the entries past the first `removed`, with matching statistics.
-    fn assert_left(&self, removed: usize) {
+    pub(super) fn assert_left(&self, removed: usize) {
         let rows = self.db().store_rows_for_test().unwrap();
         let (_, stored) = rows
             .into_iter()
@@ -145,24 +145,45 @@ impl Cleaning {
         );
     }
 
-    /// Runs one segment over the probe and commits it; sized under `limits` if given.
+    /// Runs one segment from the generation's prefix; see [`Self::segment_from`].
     fn segment(&self, size: u64, limits: Option<WriteLimits>) -> Segment {
+        self.segment_from(&ResumePositions::default(), size, limits)
+    }
+
+    /// Runs one segment over the probe and commits it, resuming by `positions`; sized under
+    /// `limits` if given.
+    pub(super) fn segment_from(
+        &self,
+        positions: &ResumePositions,
+        size: u64,
+        limits: Option<WriteLimits>,
+    ) -> Segment {
         let db = self.db();
         let job = self.f.job;
         let w = db.begin_maintenance_write_maybe_controlled(None).unwrap();
         let session = w.session();
         let (record, row) = active(session, job, true);
         let mut budget = limits.map_or_else(|| SegmentBudget::new(w.limits), SegmentBudget::sized);
+        let mut resume = Resume::new(positions);
         let (outcome, events, skipped) = {
             let mut tables = session.mutation_batch().unwrap();
             let mut probe = Probe::over(&mut tables, CfId::PropIndex);
             let (outcome, skipped) = deleted_entries_skipped(|| {
-                run_drop_segment(&mut probe, &row, job.get(), &record, size, &mut budget)
+                run_drop_segment(
+                    &mut probe,
+                    &row,
+                    job.get(),
+                    &record,
+                    size,
+                    &mut budget,
+                    &mut resume,
+                )
             });
             (outcome.unwrap(), probe.events(), skipped)
         };
         let accounted = budget.totals();
         w.commit().unwrap();
+        resume.settle(Ok(()));
         // A lane left held would fail this bounded acquisition.
         db.begin_write_controlled(
             &CancellationToken::new(),
@@ -180,8 +201,8 @@ impl Cleaning {
     }
 }
 
-struct Segment {
-    outcome: SegmentOutcome,
+pub(super) struct Segment {
+    pub(super) outcome: SegmentOutcome,
     events: Vec<Event>,
     skipped: u64,
     accounted: (u64, u64),
@@ -190,7 +211,7 @@ struct Segment {
 }
 
 impl Segment {
-    fn removed(&self) -> Vec<Vec<u8>> {
+    pub(super) fn removed(&self) -> Vec<Vec<u8>> {
         self.events
             .iter()
             .filter_map(|event| match event {
@@ -200,7 +221,7 @@ impl Segment {
             .collect()
     }
 
-    fn opened(&self) -> Vec<(CfId, Start)> {
+    pub(super) fn opened(&self) -> Vec<(CfId, Start)> {
         self.events
             .iter()
             .filter_map(|event| match event {

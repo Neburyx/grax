@@ -65,6 +65,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
+mod resume;
+use resume::{Resume, ResumePositions};
 mod segment_budget;
 #[cfg(test)]
 mod segment_key_tests;
@@ -735,6 +737,8 @@ struct DatabaseInner {
     /// Test seams lent to every segment.
     #[cfg(any(test, feature = "fault-injection"))]
     segment_probe: Arc<segment_budget::SegmentProbe>,
+    /// Where each partly cleaned index generation's next cleanup segment starts.
+    resume: ResumePositions,
     /// Set while a backup of this database runs, so a second one is refused.
     backup_claim: AtomicBool,
     /// Test-only: the accounted mutations and bytes of every maintenance segment that committed, in
@@ -1556,6 +1560,7 @@ impl Database {
                 maintenance_park: segment_budget::Park::default(),
                 #[cfg(any(test, feature = "fault-injection"))]
                 segment_probe: Arc::default(),
+                resume: ResumePositions::default(),
                 backup_claim: AtomicBool::new(false),
                 #[cfg(any(test, feature = "fault-injection"))]
                 segment_log: Mutex::new(SegmentLog::default()),
@@ -2338,26 +2343,67 @@ impl Database {
         {
             budget = budget.probed(&self.core.segment_probe);
         }
-        let outcome =
-            run_index_job_segment_txn(w.session(), job_id.get(), batch_size, &mut budget)?;
+        // Declared after the budget, so that its pending key is dropped first on an early return.
+        let mut resume = Resume::new(&self.core.resume);
+        let outcome = run_index_job_segment_txn(
+            w.session(),
+            job_id.get(),
+            batch_size,
+            &mut budget,
+            &mut resume,
+        )?;
         // The staging reservation goes before the writer permit, on every path, so the next writer
         // to take the lane never sees it charged.
         if outcome == SegmentOutcome::NoOp {
             drop(budget);
             w.rollback();
         } else {
-            // Recorded before the writer permit is released, so the log keeps commit order.
-            w.commit_then(|| {
+            // One value, the key first: even a panicking commit frees it before its reservation.
+            let held = (resume, budget);
+            w.commit_reporting(move |committed| {
+                let held = held; // Captured whole, not field by field.
+                let (resume, budget) = held;
                 #[cfg(any(test, feature = "fault-injection"))]
-                self.core
-                    .segment_log
-                    .lock()
-                    .unwrap()
-                    .record(budget.totals());
+                let applied = committed.is_ok();
+                resume.settle(committed);
+                // Recorded before the writer permit is released, so the log keeps commit order.
+                #[cfg(any(test, feature = "fault-injection"))]
+                if applied {
+                    self.core
+                        .segment_log
+                        .lock()
+                        .unwrap()
+                        .record(budget.totals());
+                }
                 drop(budget);
             })?;
         }
         Ok(outcome)
+    }
+
+    /// The key the generation's next cleanup segment starts after, if one is held.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn resume_position_for_test(
+        &self,
+        index_id: IndexId,
+        generation: Generation,
+    ) -> Option<Vec<u8>> {
+        self.core.resume.get((index_id.get(), generation.get()))
+    }
+
+    /// Holds `key` as the generation's position, whether or not a segment removed it.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn plant_resume_position_for_test(
+        &self,
+        index_id: IndexId,
+        generation: Generation,
+        key: Vec<u8>,
+    ) {
+        self.core
+            .resume
+            .advance((index_id.get(), generation.get()), key);
     }
 
     /// Starts recording, on this thread, up to `capacity` list reservations as `(list, JobStaging
@@ -2696,7 +2742,9 @@ impl Database {
             }
             Ok(()) => {
                 let more = next < frontier.items.len();
-                match w.commit_reporting(move |committed| (committed && more).then_some(frontier)) {
+                match w.commit_reporting(move |committed| {
+                    (committed.is_ok() && more).then_some(frontier)
+                }) {
                     Ok(Some(frontier)) => {
                         return Ok(ReclaimStep::More(ReclaimScope {
                             frontier,
@@ -2907,8 +2955,9 @@ impl Database {
                 Ok((0, None))
             }
             Ok((deleted, more)) => {
-                let rest =
-                    w.commit_reporting(move |committed| (committed && more).then_some(scope))?;
+                let rest = w.commit_reporting(move |committed| {
+                    (committed.is_ok() && more).then_some(scope)
+                })?;
                 Ok((deleted, rest))
             }
         }
@@ -4802,6 +4851,9 @@ impl<'db> WriteTxn<'db> {
         row: &CatalogRow,
     ) -> Result<(), StorageError> {
         self.check_not_poisoned()?;
+        // The row may reopen the generation to writes, which would add entries a cleanup's
+        // position is already past.
+        self.core.resume.clear((index_id.get(), generation.get()));
         let session = self.session.as_ref().expect("write txn already finished");
         let cost = ddl_set_index_catalog(session, index_id.get(), generation.get(), row)?;
         self.charge(cost)?;
@@ -4842,8 +4894,12 @@ impl<'db> WriteTxn<'db> {
     ) -> Result<IndexJobId, StorageError> {
         self.check_not_poisoned()?;
         let session = self.session.as_ref().expect("write txn already finished");
-        let job_id =
-            self.charge_or_poison_val(apply_create_index(session, label.get(), prop.get()))?;
+        let job_id = self.charge_or_poison_val(apply_create_index(
+            session,
+            &self.core.resume,
+            label.get(),
+            prop.get(),
+        ))?;
         Ok(IndexJobId(job_id))
     }
 
@@ -4934,6 +4990,9 @@ impl<'db> WriteTxn<'db> {
         node: NodeId,
     ) -> Result<(), StorageError> {
         self.check_not_poisoned()?;
+        // Cleared before the write, which can fail after it: the entry may sort behind a
+        // cleanup's position.
+        self.core.resume.clear((index_id.get(), generation.get()));
         let mut tables = self.batch()?;
         let cost = batch_apply_prop_index_insert(
             &mut tables,
@@ -5147,22 +5206,23 @@ impl<'db> WriteTxn<'db> {
         (std::ptr::from_ref(self.registry) as usize, self.reg_id)
     }
 
-    /// [`WriteTxn::commit`], then `after` with whether it succeeded, run while this transaction
-    /// still holds its write permit. `after` owns what must be freed under that permit and returns
+    /// [`WriteTxn::commit`], then `after` with how it went, run while this transaction still holds
+    /// its write permit. `after` owns what must be freed under that permit and returns
     /// what must outlive it, which the caller gets if the commit succeeded. It is declared after
     /// `self`, so that if the commit panics it is dropped, with what it owns, before this
     /// transaction releases the permit.
-    fn commit_reporting<T>(mut self, after: impl FnOnce(bool) -> T) -> Result<T, CommitError> {
+    fn commit_reporting<T>(
+        mut self,
+        after: impl FnOnce(Result<(), CommitOutcome>) -> T,
+    ) -> Result<T, CommitError> {
         let result = self.commit_inner(|| Ok(()));
-        let kept = after(result.is_ok());
+        let kept = after(
+            result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|failure| failure.outcome),
+        );
         result.map(|_| kept)
-    }
-
-    /// [`WriteTxn::commit`], then `after`, run while this transaction still holds its write permit.
-    fn commit_then(mut self, after: impl FnOnce()) -> Result<u64, StorageError> {
-        let seq = self.commit_inner(|| Ok(()))?;
-        after();
-        Ok(seq)
     }
 
     /// Abort the transaction (no changes persist).
@@ -6086,6 +6146,7 @@ fn corrupt_catalog_missing(index_id: IndexId, generation: Generation) -> Storage
 /// `ddl_set_index_definition`/`ddl_set_index_job`/`ddl_set_index_catalog`.
 fn apply_create_index(
     session: &SelectedWriteSession<'_>,
+    positions: &ResumePositions,
     label: u32,
     prop: u32,
 ) -> Result<(u32, WriteCost), StorageError> {
@@ -6163,6 +6224,8 @@ fn apply_create_index(
             progress: None,
         },
     )?);
+    // The raw setters can have put a `Dropping` generation at this identity and cleaned part of it.
+    positions.clear((new_index_id, new_generation));
     cost.merge(ddl_set_index_catalog(
         session,
         new_index_id,
@@ -6884,10 +6947,9 @@ fn decode_label_frontier_node(entry: TraversalEntry<'_>) -> Result<u64, StorageE
 }
 
 /// Up to `limit` full `prop_index` keys under one `(IndexId, Generation)` prefix, plus whether at
-/// least one more matching key exists beyond them. Deliberately always scans from the prefix's
-/// start rather than a persisted cursor: cleanup deletes each returned key before the next segment
-/// runs, so the next segment's from-the-start scan lands exactly where this one left off for free —
-/// no positional resume state is needed (see `CatalogRow::watermark`'s doc comment). Neutral
+/// least one more matching key exists beyond them. The scan
+/// starts just after `after`, a key earlier segments removed everything up to, or else at the
+/// prefix. Neutral
 /// replacement for the former raw `scan_generation_prefix` (Phase R Slice 5 sub-slice 5d Story 5):
 /// reads through the existing `CfId::PropIndex` borrowing traversal arm, generic over `impl
 /// BorrowingTraversal` (mirroring `scan_label_from_neutral`'s own generalization). The upper bound
@@ -6901,13 +6963,18 @@ fn scan_generation_prefix_neutral(
     limit: u64,
     byte_room: u64,
     budget: &mut SegmentBudget,
-) -> Result<(Vec<Vec<u8>>, bool), StorageError> {
+    after: Option<&[u8]>,
+) -> Result<DropList, StorageError> {
     let prefix = k_gen(index_id, generation);
+    let start = match after {
+        Some(key) => TraversalBound::Excluded(LogicalValue::Bytes(key)),
+        None => TraversalBound::Included(LogicalValue::Bytes(&prefix)),
+    };
     let walk = |take: &mut dyn FnMut(&[u8]) -> bool| -> Result<bool, StorageError> {
         let mut cursor = local.traverse(
             CfId::PropIndex,
             TraversalBounds {
-                start: TraversalBound::Included(LogicalValue::Bytes(&prefix)),
+                start,
                 end: TraversalBound::Unbounded,
             },
         )?;
@@ -6952,7 +7019,79 @@ fn scan_generation_prefix_neutral(
         }
         more
     })?;
-    Ok((out, more))
+    Ok(DropList {
+        keys: out,
+        more,
+        staged,
+    })
+}
+
+/// A cleanup segment's list: the keys it removes, whether the generation has entries past them, and
+/// the `JobStaging` bytes reserved for the list.
+struct DropList {
+    keys: Vec<Vec<u8>>,
+    more: bool,
+    staged: usize,
+}
+
+/// The keys a cleanup segment removes, from just after `after` or from the generation's prefix:
+/// those a scan can stage, cut back to what the caps can pay for.
+fn list_drop_segment(
+    tables: &impl BorrowingTraversal,
+    row: &CatalogRow,
+    job: &JobRecord,
+    batch_size: u64,
+    budget: &mut SegmentBudget,
+    after: Option<&[u8]>,
+) -> Result<DropList, StorageError> {
+    // The scan looks as far as the least a removal can cost allows; the keys are then priced
+    // exactly and cut back to what fits. Every remaining key goes in one segment with the closing
+    // writes when that fits, otherwise as many as fit beside the progress rows.
+    let (recording, finishing) = drop_segment_routes(row, job)?;
+    let mut least = recording;
+    least.bytes = least.bytes.min(finishing.bytes);
+    let (scan_entries, scan_room) = budget.plan_for(batch_size, least, 2);
+    let mut list = scan_generation_prefix_neutral(
+        tables,
+        job.index_id.get(),
+        job.generation.get(),
+        scan_entries,
+        scan_room,
+        budget,
+        after,
+    )?;
+    let base = row.watermark.unwrap_or(0);
+    let all_then_finish = !list.more && !list.keys.is_empty() && {
+        let mut whole = for_each_prefix_cost(&list.keys, list.keys.len(), |_, _, _| true)?;
+        whole.merge(drop_terminal_cost(job, base + list.keys.len() as u64)?);
+        budget.finalization_fits(whole)
+    };
+    if !all_then_finish {
+        let keep = affordable_prefix(&list.keys, batch_size, recording, budget)?;
+        if keep < list.keys.len() {
+            list.keys.truncate(keep);
+            list.more = true;
+        }
+    }
+    Ok(list)
+}
+
+/// Whether the generation has a live entry from its prefix up to and including `position`.
+fn any_entry_through(
+    tables: &impl BorrowingTraversal,
+    index_id: u32,
+    generation: u32,
+    position: &[u8],
+) -> Result<bool, StorageError> {
+    let prefix = k_gen(index_id, generation);
+    let mut cursor = tables.traverse(
+        CfId::PropIndex,
+        TraversalBounds {
+            start: TraversalBound::Included(LogicalValue::Bytes(&prefix)),
+            end: TraversalBound::Included(LogicalValue::Bytes(position)),
+        },
+    )?;
+    Ok(cursor.next_entry()?.is_some())
 }
 
 /// Outcome of one bounded backfill/cleanup segment ([`Database::run_index_job_segment`], P3 scope
@@ -6990,6 +7129,7 @@ fn run_index_job_segment_txn(
     job_id: u32,
     batch_size: u64,
     budget: &mut SegmentBudget,
+    resume: &mut Resume<'_>,
 ) -> Result<SegmentOutcome, StorageError> {
     let view = IndexJobRead::new(session.local_read());
     let Some(job) = view.index_job(job_id)? else {
@@ -7016,7 +7156,7 @@ fn run_index_job_segment_txn(
             // after `drop_segment_active_row`'s own `index_catalog` read has already completed and
             // released its handle.
             let mut tables = session.mutation_batch()?;
-            run_drop_segment(&mut tables, &row, job_id, &job, batch_size, budget)
+            run_drop_segment(&mut tables, &row, job_id, &job, batch_size, budget, resume)
         }
     }
 }
@@ -7482,9 +7622,13 @@ fn create_rows_cost(
 }
 
 /// One cleanup segment: deletes up to `batch_size` more physical `prop_index` entries under this
-/// generation's prefix (see [`scan_generation_prefix_neutral`] for why no positional cursor is
-/// needed). Finding nothing left removes the (by-then-empty) `index_catalog`/stat rows outright and
-/// marks the drop job `Removed`.
+/// generation's prefix. Finding nothing left removes the (by-then-empty) `index_catalog`/stat rows
+/// outright and marks the drop job `Removed`.
+///
+/// The list starts after the generation's [`ResumePositions`] entry when there is one, so that the
+/// scan does not step over what earlier segments removed. A resumed list that reaches the end is
+/// followed by a look for anything live at or below the position, and the segment starts over from
+/// the prefix if there is any: it finishes a generation only when nothing is left behind it.
 ///
 /// Neutral over the selected mutation batch and the type-limited job/catalog read capability
 /// (Phase R Slice 5 sub-slice 5d Stories 5-6): the bounded generation-prefix scan and
@@ -7509,42 +7653,30 @@ fn run_drop_segment(
     job: &JobRecord,
     batch_size: u64,
     budget: &mut SegmentBudget,
+    resume: &mut Resume<'_>,
 ) -> Result<SegmentOutcome, StorageError> {
     let index_id = job.index_id.get();
     let generation = job.generation.get();
+    let id = (index_id, generation);
 
-    // The scan looks as far as the least a removal can cost allows; the keys are then priced
-    // exactly and cut back to what fits. Every remaining key goes in one segment with the closing
-    // writes when that fits, otherwise as many as fit beside the progress rows.
-    let (recording, finishing) = drop_segment_routes(row, job)?;
-    let mut least = recording;
-    least.bytes = least.bytes.min(finishing.bytes);
-    let (scan_entries, scan_room) = budget.plan_for(batch_size, least, 2);
-    let (mut keys, mut more) = scan_generation_prefix_neutral(
-        tables,
-        index_id,
-        generation,
-        scan_entries,
-        scan_room,
-        budget,
-    )?;
-    budget.lists_staged();
-    let base = row.watermark.unwrap_or(0);
-    let all_then_finish = !more && !keys.is_empty() && {
-        let mut whole = for_each_prefix_cost(&keys, keys.len(), |_, _, _| true)?;
-        whole.merge(drop_terminal_cost(job, base + keys.len() as u64)?);
-        budget.finalization_fits(whole)
-    };
-    if !all_then_finish {
-        let keep = affordable_prefix(&keys, batch_size, recording, budget)?;
-        if keep < keys.len() {
-            keys.truncate(keep);
-            more = true;
+    let from = resume.position(id);
+    let mut list = list_drop_segment(tables, row, job, batch_size, budget, from.as_deref())?;
+    if let Some(position) = &from {
+        if !list.more && any_entry_through(tables, index_id, generation, position)? {
+            resume.discard(id);
+            // Freed before its bytes are released, so only one list is ever held.
+            let staged = list.staged;
+            drop(list);
+            budget.unstage(staged);
+            list = list_drop_segment(tables, row, job, batch_size, budget, None)?;
         }
     }
+    budget.lists_staged();
+    let DropList { mut keys, more, .. } = list;
     let mut removed = row.watermark.unwrap_or(0);
-    // `keys` is every live entry from the generation's prefix up to the last one listed, and they
-    // are removed in order, so nothing live sorts below the key just removed.
+    // `keys` is every live entry after the position, or from the prefix, up to the last one listed;
+    // nothing live sorts at or below a position and the keys are removed in order, so nothing live
+    // sorts below the key just removed.
     for (at, key) in keys.iter().enumerate() {
         let (order_key_bytes, node) = checked_prop_index_parts(key)?;
         let held = match keys.get(at + 1) {
@@ -7571,6 +7703,10 @@ fn run_drop_segment(
     // next call, finding nothing left, finalizes on the terminal writes alone.
     let terminal = drop_terminal_cost(job, removed)?;
     if more || !(keys.is_empty() || budget.finalization_fits(terminal)) {
+        // Moved out of the list, which drops with the rest of its keys.
+        if let Some(last) = keys.pop() {
+            resume.removed_through(id, last);
+        }
         budget.charge(batch_apply_set_index_catalog(
             tables,
             index_id,
@@ -7587,6 +7723,7 @@ fn run_drop_segment(
         budget.charge(batch_apply_set_index_job(tables, job_id, &job)?)?;
         Ok(SegmentOutcome::Progressed)
     } else {
+        resume.finishes(id);
         budget.charge(batch_remove_index_catalog(tables, index_id, generation)?)?;
         budget.charge(batch_remove_index_stats(tables, index_id, generation)?)?;
         let mut job = job.clone();

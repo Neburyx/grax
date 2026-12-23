@@ -14,6 +14,7 @@ use crate::kv::{
 };
 use crate::IndexReadProduct as _;
 
+mod cleanup_resume;
 mod same_value;
 
 const LABEL: LabelId = LabelId(1);
@@ -277,7 +278,17 @@ fn probed(
     };
     let mut budget = SegmentBudget::new(w.limits);
     let result = if cleanup {
-        run_drop_segment(&mut probe, &row, job.get(), &record, size, &mut budget)
+        let positions = ResumePositions::default();
+        let mut resume = Resume::new(&positions);
+        run_drop_segment(
+            &mut probe,
+            &row,
+            job.get(),
+            &record,
+            size,
+            &mut budget,
+            &mut resume,
+        )
     } else {
         run_create_segment(&mut probe, &row, job.get(), &record, size, &mut budget)
     };
@@ -618,7 +629,17 @@ fn run_sized(
     let mut tables = session.mutation_batch().unwrap();
     let mut budget = SegmentBudget::sized(limits);
     let outcome = if cleanup {
-        run_drop_segment(&mut tables, &row, job.get(), &record, 512, &mut budget)
+        let positions = ResumePositions::default();
+        let mut resume = Resume::new(&positions);
+        run_drop_segment(
+            &mut tables,
+            &row,
+            job.get(),
+            &record,
+            512,
+            &mut budget,
+            &mut resume,
+        )
     } else {
         run_create_segment(&mut tables, &row, job.get(), &record, 512, &mut budget)
     }

@@ -53,9 +53,9 @@ use grax_query::{
     StatementModifier,
 };
 use grax_storage::{
-    Database as StorageDatabase, IndexJobId, IndexScheduler, QueryReadProduct, RefCatalog,
-    SchedulerConfig, SchedulerState, SnapshotRead, StorageError, StoreGraphStats, WriteGateTurns,
-    WriteGateWaiters, WriteLimits,
+    CloseError, CloseLimits, CloseReport, Database as StorageDatabase, IndexJobId, IndexScheduler,
+    QueryReadProduct, RefCatalog, SchedulerConfig, SchedulerState, SnapshotRead, StorageError,
+    StoreGraphStats, WriteGateTurns, WriteGateWaiters, WriteLimits,
 };
 use grax_topology::TopologyImpl;
 
@@ -207,6 +207,9 @@ impl Database {
     /// database stays open when the facade is dropped, and a storage close of the clone is refused
     /// as shared while the facade lives. A second facade over the same database cannot start while
     /// the first one's scheduler is registered, and shares its serving claim.
+    ///
+    /// Before closing the facade with [`Database::close_with`], drop any clone you kept. If storage
+    /// refuses that close, carry on with the storage handle the error gives back.
     pub fn from_storage(storage: StorageDatabase, config: SchedulerConfig) -> Result<Database> {
         Self::assemble(storage, config)
     }
@@ -554,6 +557,60 @@ impl Database {
         self.inner.scheduler.join().map_err(Error::from)
     }
 
+    /// Close this database, releasing its path for another open in this process. It needs the
+    /// only facade handle.
+    ///
+    /// While another exists (a clone or a [`ReadTxn`], including the one a stream owns) the close
+    /// is refused as [`DatabaseCloseError::Held`] and nothing is stopped. The counts it carries are
+    /// read after the refusal is decided: another thread may have dropped a handle or a read by
+    /// then, so either can be lower than what refused the close, down to zero.
+    ///
+    /// Otherwise the index scheduler is stopped and joined, and then the storage database closes
+    /// under `limits`, as
+    /// [`grax_storage::Database::close_with`](grax_storage::Database::close_with) describes. The
+    /// join waits for maintenance the scheduler has already started, which may still commit; it
+    /// has no time limit and `limits` does not cover it.
+    ///
+    /// A panic of the scheduler's worker is not reported here. To see it, call
+    /// [`Database::begin_shutdown`], then [`Database::join`], keep its result, and then close.
+    /// `join` alone waits without end for a healthy worker, which nothing has asked to stop. A
+    /// close that is then refused as `Held` leaves the scheduler stopped.
+    ///
+    /// The elapsed time of the [`CloseReport`], and of a storage refusal, measures the storage
+    /// phase only, not the join. Destroying the storage handle is part of that phase and may take
+    /// it past the limit.
+    ///
+    /// A storage refusal is [`DatabaseCloseError::Storage`] and gives the storage handle back.
+    /// The scheduler stays stopped. Close that handle again, or build a new facade over it with
+    /// [`Database::from_storage`], which shares the same serving claim.
+    pub fn close_with(
+        self,
+        limits: CloseLimits,
+    ) -> std::result::Result<CloseReport, DatabaseCloseError> {
+        match Arc::try_unwrap(self.inner) {
+            Ok(FacadeInner {
+                scheduler,
+                storage,
+                service_claim: _,
+            }) => {
+                // Dropping the scheduler joins it and releases its share of the storage database.
+                drop(scheduler);
+                storage
+                    .close_with(limits)
+                    .map_err(DatabaseCloseError::Storage)
+            }
+            Err(inner) => {
+                let facade_holders = Arc::strong_count(&inner).saturating_sub(1);
+                let open_reads = inner.storage.open_read_txn_count();
+                Err(DatabaseCloseError::Held {
+                    database: Database { inner },
+                    facade_holders,
+                    open_reads,
+                })
+            }
+        }
+    }
+
     /// Register a property index and publish the post-commit scheduler wake.
     pub fn create_index(&self, label: LabelId, prop: PropKeyId) -> Result<IndexJobId> {
         Ok(self.inner.storage.create_index(label, prop)?)
@@ -562,6 +619,47 @@ impl Database {
     /// Drop a property index and publish the post-commit scheduler wake.
     pub fn drop_index(&self, label: LabelId, prop: PropKeyId) -> Result<IndexJobId> {
         Ok(self.inner.storage.drop_index(label, prop)?)
+    }
+}
+
+/// Why [`Database::close_with`] did not close. Each variant gives a usable handle back.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum DatabaseCloseError {
+    /// Another facade handle exists: a clone or a [`ReadTxn`], including the one a stream owns.
+    /// Nothing was stopped.
+    #[error(
+        "close refused: the facade was shared ({facade_holders} other handles and {open_reads} open \
+         reads observed)"
+    )]
+    Held {
+        /// The facade, as it was before the call.
+        database: Database,
+        /// How many facade handles other than `database` were seen.
+        facade_holders: usize,
+        /// How many reads were seen open.
+        open_reads: u64,
+    },
+    /// The scheduler was stopped and storage then did not close. The error carries the storage
+    /// handle, and the path is still held.
+    #[error(transparent)]
+    Storage(CloseError),
+}
+
+impl std::fmt::Debug for DatabaseCloseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held {
+                facade_holders,
+                open_reads,
+                ..
+            } => f
+                .debug_struct("Held")
+                .field("facade_holders", facade_holders)
+                .field("open_reads", open_reads)
+                .finish_non_exhaustive(),
+            Self::Storage(error) => f.debug_tuple("Storage").field(error).finish(),
+        }
     }
 }
 

@@ -225,14 +225,23 @@ reported open and refuses nothing; only backup's space preflight enforces.
   wait can make it a quarter longer), and neither the idle count nor the completed wake is
   published. The rest of the tick's work still runs unless a failure that ends the tick or a
   shutdown stops it, and a new wake cuts the wait short.
+  In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
+  an earlier prefix).
 - **One job's own failure.** A segment of an index job that fails on that job's data (a row that
   cannot be decoded, a missing row, node or job record, a damaged key, an entry count at its
   maximum) commits nothing, and the scheduler goes on with the other jobs and with history pruning.
   The tick counts and backs off like a refused one. Any other failure ends the tick, a corruption
   reported by the engine included. `IndexScheduler::failures` lists at most sixteen failing or
   refused subjects, with their error codes and counts, and says when the list left one out.
-  In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
-  an earlier prefix).
+- **Unreadable catalog rows.** A catalog row whose value cannot be decoded, or whose key is not
+  eight bytes, is left as it is. The scheduler reports it, passes over it when it looks for due jobs
+  and lists failed generations, and counts the tick like a refused one. The other readers treat the
+  two cases differently. With an undecodable value, the public due-job and reclamation calls fail,
+  and history pruning, the scheduler's included, fails before it deletes anything once it has more
+  finished job records than its bound, because it checks every row for the records to keep; a tick
+  that gets that far ends in the error after the jobs have run. With a key of the wrong width and a
+  readable value, the public due-job listing ignores the width, public reclamation fails only if the
+  row is `Failed`, and pruning runs as usual and keeps the record a `Failed` row names.
 - **User statements stay atomic.** An oversized supernode `DETACH DELETE` is **preflighted** and
   returns **`WriteTooLarge`** *before* it mutates the transaction (its self-loop counts once,
   ADR-052); atomic segmentation of one statement is intentionally **not** implied.

@@ -633,7 +633,7 @@ fn observe(db: &Database, product: &SnapshotRead, f: &Fixture) -> Observed {
     put(
         &mut out,
         "building",
-        any_catalog_row_in_state(lease, IndexState::Building).unwrap(),
+        any_catalog_row_in_state(lease, IndexState::Building, None).unwrap(),
     );
     put(
         &mut out,

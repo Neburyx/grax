@@ -87,7 +87,7 @@ pub use read::{LocalRead, SnapshotRead};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
 pub use scheduler::{
-    FailureSubject, IndexScheduler, SchedulerConfig, SchedulerFailure, SchedulerFailures,
+    FailureSubject, IndexScheduler, RowKey, SchedulerConfig, SchedulerFailure, SchedulerFailures,
     SchedulerJoinError, SchedulerState,
 };
 pub use shutdown::{Alive, CloseCause, CloseError, CloseLimits, CloseReport, CloseStep};

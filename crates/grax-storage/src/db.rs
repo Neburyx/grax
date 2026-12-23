@@ -2773,20 +2773,28 @@ impl Database {
         until: Option<Start>,
         capacity: usize,
         resume: &mut Option<[u8; 8]>,
+        skip: SkipRow<'_>,
     ) -> Result<DueBatch, StorageError> {
         #[cfg(any(test, feature = "fault-injection"))]
         self.core.due_batches.fetch_add(1, Ordering::AcqRel);
         let snapshot = self.snapshot_read()?;
         let lease = snapshot.lease();
         let mut count = 0usize;
-        *resume = walk_due_jobs(lease, from, until, capacity, &mut |_| count += 1)?;
+        *resume = walk_due_jobs(lease, from, until, capacity, &mut |_| count += 1, skip)?;
         let staged = self
             .core
             .governor
             .try_reserve(MemoryOwner::JobStaging, count * size_of::<IndexJobId>())?;
         segment_budget::observe_staging("due batch", &self.core.governor);
         let mut jobs = Vec::with_capacity(count);
-        walk_due_jobs(lease, from, until, capacity, &mut |job| jobs.push(job))?;
+        walk_due_jobs(
+            lease,
+            from,
+            until,
+            capacity,
+            &mut |job| jobs.push(job),
+            skip,
+        )?;
         Ok(DueBatch {
             jobs,
             _staged: staged,
@@ -2839,7 +2847,8 @@ impl Database {
     /// call returns them.
     ///
     /// The listing reads and decodes every catalog row and each job record a `Failed` row names, so
-    /// such a row that cannot be read fails the call before the write lane is asked for.
+    /// such a row that cannot be read fails the call before the write lane is asked for. The
+    /// scheduler's own call leaves an unreadable catalog row alone, reports it and lists the rest.
     ///
     /// # Errors
     ///
@@ -2877,7 +2886,7 @@ impl Database {
         cancel: Option<&CancellationToken>,
     ) -> Result<Vec<IndexJobId>, StorageError> {
         let mut slot = None;
-        match self.reclaim_failed_generations_inner(cancel, Some(&mut slot)) {
+        match self.reclaim_failed_generations_inner(cancel, Some(&mut slot), None) {
             Ok(ids) => Ok(ids.map_or_else(Vec::new, |ids| ids.items)),
             Err(stop) => {
                 // The list stays whole, so its bytes are released only with or after its buffer.
@@ -2897,8 +2906,9 @@ impl Database {
     pub(crate) fn reclaim_failed_generations_controlled(
         &self,
         cancel: &CancellationToken,
+        skip: SkipRow<'_>,
     ) -> Result<Option<StagedList<IndexJobId>>, StorageError> {
-        self.reclaim_failed_generations_inner(Some(cancel), None)
+        self.reclaim_failed_generations_inner(Some(cancel), None, skip)
             .map_err(|stop| stop.failure.error)
     }
 
@@ -2908,12 +2918,13 @@ impl Database {
         &self,
         cancel: Option<&CancellationToken>,
         report: Option<&mut Option<ReportSlot>>,
+        skip: SkipRow<'_>,
     ) -> Result<Option<StagedList<IndexJobId>>, ReclaimStop> {
         let unstarted = |error: StorageError| ReclaimStop {
             ids: None,
             failure: error.into(),
         };
-        let Some(mut scope) = self.capture_reclaim_scope().map_err(unstarted)? else {
+        let Some(mut scope) = self.capture_reclaim_scope(skip).map_err(unstarted)? else {
             return Ok(None);
         };
         if let Some(slot) = report {
@@ -2947,19 +2958,24 @@ impl Database {
 
     /// The generations reclamation may retire, read from one snapshot, with room for the ids of
     /// their cleanup jobs. `None` if there is none.
-    fn capture_reclaim_scope(&self) -> Result<Option<ReclaimScope>, StorageError> {
+    fn capture_reclaim_scope(
+        &self,
+        skip: SkipRow<'_>,
+    ) -> Result<Option<ReclaimScope>, StorageError> {
         let snapshot = self.snapshot_read()?;
-        if !any_catalog_row_in_state(snapshot.lease(), IndexState::Failed)? {
+        if !any_catalog_row_in_state(snapshot.lease(), IndexState::Failed, skip)? {
             return Ok(None);
         }
         let mut count = 0usize;
-        for_each_reclaimable(&snapshot, |_| count += 1)?;
+        for_each_reclaimable(&snapshot, skip, |_| count += 1)?;
         if count == 0 {
             return Ok(None);
         }
         let mut frontier = staged_list(&self.core.governor, "reclaim frontier", count)?;
         let ids = staged_list(&self.core.governor, "reclaimed ids", count)?;
-        for_each_reclaimable(&snapshot, |generation| frontier.items.push(generation))?;
+        for_each_reclaimable(&snapshot, skip, |generation| {
+            frontier.items.push(generation)
+        })?;
         Ok(Some(ReclaimScope {
             frontier,
             next: 0,
@@ -6786,6 +6802,18 @@ pub(crate) enum Start {
     After([u8; 8]),
 }
 
+/// What a reader does with a catalog row it cannot read: with a sink it reports the row's key and
+/// the failure and passes over it, leaving it as it is; without one the failure is returned.
+pub(crate) type SkipRow<'a> = Option<&'a dyn Fn(&[u8], &StorageError)>;
+
+fn skip_row(skip: SkipRow<'_>, key: &[u8], error: StorageError) -> Result<(), StorageError> {
+    let Some(report) = skip else {
+        return Err(error);
+    };
+    report(key, &error);
+    Ok(())
+}
+
 /// Calls `visit` with each due job among up to `take` catalog rows at or after `from`, stopping short
 /// of the sweep origin `until`, and returns the last key examined if a further row in range follows,
 /// whether or not any examined row was due.
@@ -6795,6 +6823,7 @@ fn walk_due_jobs(
     until: Option<Start>,
     take: usize,
     visit: &mut dyn FnMut(IndexJobId),
+    skip: SkipRow<'_>,
 ) -> Result<Option<[u8; 8]>, StorageError> {
     let start = match &from {
         Some(Start::At(key)) => TraversalBound::Included(LogicalValue::Bytes(key)),
@@ -6812,12 +6841,21 @@ fn walk_due_jobs(
         if examined == take {
             return Ok(last);
         }
+        let Ok(key) = <[u8; 8]>::try_from(entry.key()) else {
+            // No resume position can name such a key, so it does not count toward the batch.
+            let error = StorageError::Corrupt("index_catalog key not 8 bytes".to_owned());
+            skip_row(skip, entry.key(), error)?;
+            continue;
+        };
         examined += 1;
-        last = Some(
-            <[u8; 8]>::try_from(entry.key())
-                .map_err(|_| StorageError::Corrupt("index_catalog key not 8 bytes".to_owned()))?,
-        );
-        let row: CatalogRow = decode(entry.value())?;
+        last = Some(key);
+        let row: CatalogRow = match decode(entry.value()) {
+            Ok(row) => row,
+            Err(error) => {
+                skip_row(skip, &key, error)?;
+                continue;
+            }
+        };
         if let (true, Some(job)) = (
             matches!(row.state, IndexState::Building | IndexState::Dropping),
             row.job_id,
@@ -6836,10 +6874,17 @@ fn walk_due_jobs(
 fn any_catalog_row_in_state(
     snapshot: &SnapshotLease,
     state: IndexState,
+    skip: SkipRow<'_>,
 ) -> Result<bool, StorageError> {
     let mut cursor = snapshot.traverse(CfId::IndexCatalog, TraversalBounds::UNBOUNDED)?;
     while let Some(entry) = cursor.next_entry()? {
-        let row: CatalogRow = decode(entry.value())?;
+        let row: CatalogRow = match decode(entry.value()) {
+            Ok(row) => row,
+            Err(error) => {
+                skip_row(skip, entry.key(), error)?;
+                continue;
+            }
+        };
         if row.state == state {
             return Ok(true);
         }
@@ -6948,20 +6993,28 @@ fn retire_listed_generations(
 /// Every `(IndexId, Generation)` whose `Failed` row names a job record that exists.
 fn for_each_reclaimable(
     snapshot: &SnapshotRead,
+    skip: SkipRow<'_>,
     mut visit: impl FnMut((u32, u32)),
 ) -> Result<(), StorageError> {
     let mut cursor = snapshot
         .lease()
         .traverse(CfId::IndexCatalog, TraversalBounds::UNBOUNDED)?;
     while let Some(entry) = cursor.next_entry()? {
-        let row: CatalogRow = decode(entry.value())?;
+        let row: CatalogRow = match decode(entry.value()) {
+            Ok(row) => row,
+            Err(error) => {
+                skip_row(skip, entry.key(), error)?;
+                continue;
+            }
+        };
         if row.state != IndexState::Failed {
             continue;
         }
-        let key: [u8; 8] = entry
-            .key()
-            .try_into()
-            .map_err(|_| StorageError::Corrupt("index_catalog key is not 8 bytes".to_owned()))?;
+        let Ok(key) = <[u8; 8]>::try_from(entry.key()) else {
+            let error = StorageError::Corrupt("index_catalog key is not 8 bytes".to_owned());
+            skip_row(skip, entry.key(), error)?;
+            continue;
+        };
         if let Some(job_id) = reclaim_reference(&row) {
             if snapshot.index_job(job_id.get())?.is_some() {
                 visit(split_gen(&key));
@@ -10083,14 +10136,18 @@ mod phase5_tests {
         // this test proves only exists if the precheck's own "any Failed row?" scan is true here,
         // before the interloper's commit lands.
         assert!(
-            any_catalog_row_in_state(db.snapshot_read().unwrap().lease(), IndexState::Failed)
-                .unwrap(),
+            any_catalog_row_in_state(
+                db.snapshot_read().unwrap().lease(),
+                IndexState::Failed,
+                None
+            )
+            .unwrap(),
             "the cheap precheck must observe the Failed row before the interloper races it away"
         );
 
         // The scope is captured while the generation is still `Failed`: the race this test proves
         // only exists if the capture, before the interloper's commit lands, lists it.
-        let scope = db.capture_reclaim_scope().unwrap();
+        let scope = db.capture_reclaim_scope(None).unwrap();
         let scope = scope.expect("the capture must list the Failed generation");
 
         // A serialized interloper already retires the Failed generation to Dropping with its own
@@ -10237,7 +10294,7 @@ mod phase5_tests {
         let owned = reclaimable("reclaim-scope-error", 2);
         let db = owned.handle();
         let held = db.governor().in_use();
-        let scope = db.capture_reclaim_scope().unwrap().unwrap();
+        let scope = db.capture_reclaim_scope(None).unwrap().unwrap();
         let second = scope.frontier.items[1];
         let w = db.begin_write().unwrap();
         w.batch()
@@ -10349,7 +10406,7 @@ mod phase5_tests {
     fn a_removed_row_or_job_record_in_the_reclaim_scope_is_left_alone() {
         let owned = reclaimable("reclaim-scope-gone", 3);
         let db = owned.handle();
-        let scope = db.capture_reclaim_scope().unwrap().unwrap();
+        let scope = db.capture_reclaim_scope(None).unwrap().unwrap();
         let (first, second, third) = (
             scope.frontier.items[0],
             scope.frontier.items[1],
@@ -10445,7 +10502,7 @@ mod phase5_tests {
     fn an_undecodable_named_job_refuses_the_reclaim_scope_before_admission() {
         let owned = reclaimable("reclaim-scope-job", 2);
         let db = owned.handle();
-        let scope = db.capture_reclaim_scope().unwrap().unwrap();
+        let scope = db.capture_reclaim_scope(None).unwrap().unwrap();
         let second = scope.frontier.items[1];
         drop(scope);
         let row = db
@@ -10463,7 +10520,7 @@ mod phase5_tests {
     fn an_undecodable_row_after_a_failed_one_refuses_the_reclaim_scope_before_admission() {
         let owned = reclaimable("reclaim-scope-row", 2);
         let db = owned.handle();
-        let scope = db.capture_reclaim_scope().unwrap().unwrap();
+        let scope = db.capture_reclaim_scope(None).unwrap().unwrap();
         let (first, second) = (scope.frontier.items[0], scope.frontier.items[1]);
         drop(scope);
         assert!(

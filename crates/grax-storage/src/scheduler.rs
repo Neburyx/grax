@@ -26,6 +26,9 @@
 use crate::db::{is_job_error, SegmentOutcome, Start};
 use crate::{Database, IndexJobId, StorageError};
 use grax_core::{CancellationToken, ErrorCode, MemoryOwner, Reservation};
+use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -560,12 +563,38 @@ impl Drop for IndexScheduler {
 pub enum FailureSubject {
     /// One index job.
     Job(IndexJobId),
+    /// A catalog row that cannot be read.
+    CatalogRow(RowKey),
     /// Retiring failed generations, where the failure names no job.
     Reclamation,
     /// Listing the jobs that are due.
     Discovery,
     /// Pruning finished job records.
     Pruning,
+}
+
+/// The key of a damaged row, which may be of any length: its first eight bytes, zero-filled if it is
+/// shorter, its length, and a hash of the whole that tells apart keys that agree in both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowKey {
+    pub prefix: [u8; 8],
+    pub len: usize,
+    pub hash: u64,
+}
+
+impl RowKey {
+    fn of(key: &[u8]) -> Self {
+        let mut prefix = [0; 8];
+        let kept = key.len().min(prefix.len());
+        prefix[..kept].copy_from_slice(&key[..kept]);
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        RowKey {
+            prefix,
+            len: key.len(),
+            hash: hasher.finish(),
+        }
+    }
 }
 
 /// One piece of background work the scheduler has had to leave undone.
@@ -704,7 +733,8 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// history pruning) commits, rolls back or fails, and a read outside the lane, such as the scan that
 /// lists what reclamation will retire or pruning will delete, runs to its end.
 /// A resource refusal of any step is noted and the sweep carries on with the rest, as it does past a
-/// segment that failed on its own job's data ([`is_job_error`]); any other error ends it.
+/// segment that failed on its own job's data ([`is_job_error`]) and a catalog row that cannot be read,
+/// which is left as it is; any other error ends it.
 /// `position` is where the next sweep must begin: the start
 /// of the batch being consumed, then the key after the last one examined; a sweep that ends early
 /// leaves it at the first job it did not finish, and a complete one resets it.
@@ -724,7 +754,16 @@ fn run_tick(
     position: &mut Option<Start>,
 ) -> Result<TickReport, StorageError> {
     shared.failure_log().begin();
-    let result = sweep(db, shared, batch_size, position);
+    let skipped = Cell::new(false);
+    let skip_row = |key: &[u8], error: &StorageError| {
+        skipped.set(true);
+        let subject = FailureSubject::CatalogRow(RowKey::of(key));
+        shared.failure_log().record(subject, error.code());
+    };
+    let mut result = sweep(db, shared, batch_size, position, &skip_row);
+    if let Ok(report) = &mut result {
+        report.unfinished |= skipped.get();
+    }
     let complete = matches!(&result, Ok(report) if report.complete);
     // Only the shutdown token cancels a tick's waits, and that is no failure of the tick. A failure
     // of work admitted before the request still is.
@@ -741,6 +780,7 @@ fn sweep(
     shared: &SchedulerShared,
     batch_size: u64,
     position: &mut Option<Start>,
+    skip: &dyn Fn(&[u8], &StorageError),
 ) -> Result<TickReport, StorageError> {
     // Every maintenance acquisition passes the shutdown token (Slice 03), so one still queued for the
     // write lane when shutdown is requested is cancelled promptly rather than blocking behind a
@@ -760,7 +800,7 @@ fn sweep(
     // reservation before the first batch is collected. Their list is not a batch, so a refusal
     // beside it is never met by resizing anything. They are `Dropping` rows too, so the walk reaches
     // them if this stops early.
-    let reclaimed = match db.reclaim_failed_generations_controlled(cancel) {
+    let reclaimed = match db.reclaim_failed_generations_controlled(cancel, Some(skip)) {
         Ok(ids) => ids,
         Err(e) if is_resource_refusal(&e) => {
             shared.left_undone(FailureSubject::Reclamation, &e, &mut report);
@@ -800,7 +840,7 @@ fn sweep(
                 return Ok(report);
             }
             let mut resume = None;
-            let batch = match db.due_job_batch(cursor, until, capacity, &mut resume) {
+            let batch = match db.due_job_batch(cursor, until, capacity, &mut resume, Some(skip)) {
                 Ok(batch) => batch,
                 Err(e) if is_resource_refusal(&e) => {
                     shared.left_undone(FailureSubject::Discovery, &e, &mut report);
@@ -1836,7 +1876,7 @@ mod phase5_tests {
                 .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - free)
                 .unwrap();
             let mut resume = None;
-            match db.due_job_batch(None, None, 1, &mut resume) {
+            match db.due_job_batch(None, None, 1, &mut resume, None) {
                 Ok(batch) => assert!(fits && batch.jobs.len() == 1 && resume.is_none()),
                 Err(StorageError::Resource(limit)) => {
                     assert!(!fits);
@@ -1869,7 +1909,7 @@ mod phase5_tests {
             Database::open(path).map(Arc::new)
         })
         .unwrap();
-        let result = owned.handle().due_job_batch(None, None, 4, &mut None);
+        let result = owned.handle().due_job_batch(None, None, 4, &mut None, None);
         assert!(matches!(result, Err(StorageError::Corrupt(_))));
         assert_eq!(
             owned.handle().governor().in_use_by(MemoryOwner::JobStaging),

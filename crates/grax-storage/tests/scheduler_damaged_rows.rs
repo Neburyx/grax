@@ -1,5 +1,5 @@
-//! A job that fails on its own rows is skipped: the others and history pruning still run, its rows
-//! stay as they were, and the scheduler reports it.
+//! A job that fails on its own rows, or a catalog row that cannot be read, is passed over: the rest
+//! of the work still runs, the damaged rows stay as they were, and the scheduler reports them.
 #![cfg(unix)]
 
 mod bounded_support;
@@ -10,10 +10,10 @@ use bounded_support::{lane_is_free, run_within, Scheduler};
 use grax_core::{ErrorCode, LabelId, NodeId, Value};
 use grax_storage::{
     Database, FailureSubject, Generation, IndexId, IndexJobId, IndexReadProduct, IndexState,
-    JobStatus, SchedulerFailure, WriteLimits,
+    JobStatus, SchedulerFailure, SchedulerFailures, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
-use segment_support::{limits, parked, wait_until_within, StoreRows, PROP};
+use segment_support::{family, limits, parked, wait_until_within, StoreRows, PROP};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,6 +29,15 @@ fn plant(path: &Path, family: &str, key: &[u8], value: &[u8]) {
     let db = rocksdb::DB::open_cf(&options, path, &families).unwrap();
     let handle = db.cf_handle(family).unwrap();
     db.put_cf(&handle, key, value).unwrap();
+}
+
+/// The value stored under `key` of `family` in the closed store.
+fn raw_row(path: &Path, family: &str, key: &[u8]) -> Vec<u8> {
+    let options = rocksdb::Options::default();
+    let families = rocksdb::DB::list_cf(&options, path).unwrap();
+    let db = rocksdb::DB::open_cf(&options, path, &families).unwrap();
+    let handle = db.cf_handle(family).unwrap();
+    db.get_cf(&handle, key).unwrap().unwrap()
 }
 
 /// One index build over `values`, a node each under `label`.
@@ -546,4 +555,181 @@ fn a_skipped_job_met_again_by_a_retried_batch_is_counted_once() {
     assert_eq!(scheduler.idle_waits(), 0);
     scheduler.stop();
     assert_eq!(status(db, big), Some(JobStatus::Building));
+}
+
+/// The catalog rows whose key `keep` accepts, as stored.
+fn catalog_rows(db: &Database, keep: impl Fn(&[u8]) -> bool) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let rows = db.store_rows_for_test().unwrap();
+    let catalog = family(&rows, "index_catalog").iter();
+    catalog.filter(|(key, _)| keep(key)).cloned().collect()
+}
+
+/// A build that fails, leaving a `Failed` generation for the scheduler to retire.
+fn failed_target(db: &Database, label: u32) -> Target {
+    let (job, nodes) = build_over(db, label, vec![Value::Map(Default::default())]);
+    run_within(db, job, 100, 2);
+    Target::new(db, label, job, nodes)
+}
+
+/// The reported catalog rows as `(prefix, length, code, count)`, by key.
+fn reported_rows(report: &SchedulerFailures) -> Vec<([u8; 8], usize, ErrorCode, u32)> {
+    let mut rows: Vec<_> = report
+        .entries
+        .iter()
+        .map(|failure| match failure.subject {
+            FailureSubject::CatalogRow(row) => {
+                (row.prefix, row.len, failure.code, failure.consecutive)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    rows.sort_by_key(|row| (row.0, row.1));
+    rows
+}
+
+#[test]
+fn an_unreadable_catalog_row_is_left_and_reported_while_the_rest_is_done() {
+    let seed = |db: &Database| {
+        // First in the catalog, so that every scan meets it before the rows that matter.
+        let damaged = build_target(db, 1);
+        (damaged, build_target(db, 2), failed_target(db, 3))
+    };
+    let (owned, (damaged, healthy, failed)) = damaged_store(
+        "dr-catalog-value",
+        WriteLimits::default(),
+        seed,
+        |path, (damaged, _, _)| plant(path, "index_catalog", &damaged.catalog_key(), &[0xff]),
+    );
+    let db = owned.handle();
+    let key: [u8; 8] = damaged.catalog_key().try_into().unwrap();
+    let before = catalog_rows(db, |k| k == key);
+    assert_eq!(before, [(key.to_vec(), vec![0xff])]);
+    assert!(db.reclaim_failed_generations().is_err());
+
+    let mut scheduler = first_tick(db);
+    let report = scheduler.failures();
+    assert_eq!(reported_rows(&report), [(key, 8, ErrorCode::CodecError, 1)]);
+    assert_eq!(report.ended_by, None);
+    scheduler.wake();
+    assert!(wait_until_within(STOP, || {
+        scheduler.consecutive_failures() == 2
+    }));
+    assert_eq!(
+        reported_rows(&scheduler.failures()),
+        [(key, 8, ErrorCode::CodecError, 2)]
+    );
+    scheduler.stop();
+
+    assert_eq!(state(db, &healthy), IndexState::Online);
+    // Retired and then cleaned up, which removes its row.
+    let retired = failed.catalog_key();
+    assert_eq!(catalog_rows(db, |k| k == retired), []);
+    assert_eq!(catalog_rows(db, |k| k == key), before);
+}
+
+#[test]
+fn the_public_calls_still_read_a_row_under_a_damaged_key_as_they_did() {
+    let seed = |db: &Database| {
+        let failed = failed_target(db, 1);
+        let (finished, _) = build(db, 2);
+        run_within(db, finished, 100, 2);
+        (failed, finished)
+    };
+    let (owned, (failed, finished)) =
+        damaged_store("dr-public-key", history(0), seed, |path, (failed, _)| {
+            let row = raw_row(path, "index_catalog", &failed.catalog_key());
+            plant(path, "index_catalog", &failed.catalog_key()[..4], &row);
+        });
+    let db = owned.handle();
+
+    assert!(db.due_index_jobs().is_ok());
+    assert!(db.reclaim_failed_generations().is_err());
+    assert_eq!(db.prune_index_job_history().unwrap(), 1);
+    assert_eq!(status(db, finished), None);
+    assert_eq!(status(db, failed.job), Some(JobStatus::Failed));
+}
+
+/// With no history to keep, pruning has to read every catalog row for the records it must not
+/// delete, so it fails on the unreadable one and deletes none.
+#[test]
+fn an_unreadable_catalog_row_keeps_every_finished_job_record() {
+    let seed = |db: &Database| {
+        let damaged = build_target(db, 1);
+        let (finished, _) = build(db, 2);
+        run_within(db, finished, 100, 2);
+        (damaged, finished, build_target(db, 3))
+    };
+    let (owned, (damaged, finished, healthy)) = damaged_store(
+        "dr-catalog-history",
+        history(0),
+        seed,
+        |path, (damaged, _, _)| plant(path, "index_catalog", &damaged.catalog_key(), &[0xff]),
+    );
+    let db = owned.handle();
+    let key: [u8; 8] = damaged.catalog_key().try_into().unwrap();
+
+    let mut scheduler = first_tick(db);
+    let report = scheduler.failures();
+    scheduler.stop();
+
+    assert_eq!(report.ended_by, Some(ErrorCode::CodecError));
+    assert_eq!(reported_rows(&report), [(key, 8, ErrorCode::CodecError, 1)]);
+    assert_eq!(state(db, &healthy), IndexState::Online);
+    assert_eq!(status(db, finished), Some(JobStatus::Online));
+    assert_eq!(status(db, healthy.job), Some(JobStatus::Online));
+}
+
+#[test]
+fn damaged_catalog_keys_neither_end_the_walk_nor_stop_the_listing() {
+    // The failed generation is retired and its row gone before discovery starts, so the walk fills
+    // its batch with the first healthy row and has the damaged keys between it and the second.
+    let seed = |db: &Database| {
+        (
+            failed_target(db, 1),
+            build_target(db, 2),
+            build_target(db, 3),
+        )
+    };
+    let (owned, (failed, first, second)) = damaged_store(
+        "dr-catalog-key",
+        WriteLimits::default(),
+        seed,
+        |path, (failed, first, second)| {
+            let row = raw_row(path, "index_catalog", &failed.catalog_key());
+            // Four bytes, sorting just before the second row, holding a readable `Failed` row.
+            plant(path, "index_catalog", &second.catalog_key()[..4], &row);
+            // Nine bytes, both just after the first row and alike but for the last.
+            for last in [0, 1] {
+                let key = [&first.catalog_key()[..], &[last]].concat();
+                plant(path, "index_catalog", &key, &[0xff]);
+            }
+        },
+    );
+    let db = owned.handle();
+    let damaged = |key: &[u8]| key.len() != 8;
+    let before = catalog_rows(db, damaged);
+    assert_eq!(before.len(), 3);
+    db.set_due_batch_capacity_for_test(1);
+    let batches = db.due_batches_for_test();
+
+    let mut scheduler = first_tick(db);
+    let report = scheduler.failures();
+    scheduler.stop();
+
+    let mut short = [0; 8];
+    short[..4].copy_from_slice(&second.catalog_key()[..4]);
+    let long: [u8; 8] = first.catalog_key().try_into().unwrap();
+    let mut expected = [
+        (short, 4, ErrorCode::Corruption, 1),
+        (long, 9, ErrorCode::Corruption, 1),
+        (long, 9, ErrorCode::Corruption, 1),
+    ];
+    expected.sort_by_key(|row| (row.0, row.1));
+    assert_eq!(reported_rows(&report), expected);
+    assert_eq!(db.due_batches_for_test() - batches, 2);
+    assert_eq!(state(db, &first), IndexState::Online);
+    assert_eq!(state(db, &second), IndexState::Online);
+    let retired = failed.catalog_key();
+    assert_eq!(catalog_rows(db, |k| k == retired), []);
+    assert_eq!(catalog_rows(db, damaged), before);
 }

@@ -23,11 +23,14 @@
 //! the scheduler's shared state (the post-commit wake target), so there is no `Arc` cycle: the
 //! scheduler strongly owns the storage handle and its worker; the core does not own the scheduler.
 
-use crate::db::{SegmentOutcome, Start};
-use crate::{Database, IndexJobId, StorageError};
-use grax_core::{CancellationToken, MemoryOwner, Reservation};
+use crate::db::{is_job_error, SegmentOutcome, Skipped, Start};
+use crate::{Database, Generation, IndexId, IndexJobId, StorageError};
+use grax_core::{CancellationToken, ErrorCode, MemoryOwner, Reservation};
+use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -195,6 +198,9 @@ pub(crate) struct SchedulerShared {
     completed_post_commit_wake: AtomicU64,
     /// Incremented just before each `run_index_job_segment` call — a progress/liveness counter.
     segments_started: AtomicU64,
+    /// What the ticks have left undone; see [`IndexScheduler::failures`]. Held for one record or
+    /// copy, never across a database call.
+    failures: Mutex<FailureLog>,
     /// Test-only fault hook (harmless in production; default `false`): when set, the worker panics at
     /// the start of its next tick. Set only via [`IndexScheduler::trigger_worker_panic_for_test`].
     panic_next_tick: AtomicBool,
@@ -212,8 +218,19 @@ impl SchedulerShared {
             notified_post_commit_wake: AtomicU64::new(0),
             completed_post_commit_wake: AtomicU64::new(0),
             segments_started: AtomicU64::new(0),
+            failures: Mutex::default(),
             panic_next_tick: AtomicBool::new(false),
         }
+    }
+
+    fn failure_log(&self) -> MutexGuard<'_, FailureLog> {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records that `subject` was refused or failed, which makes the tick a failed one.
+    fn left_undone(&self, subject: FailureSubject, error: &StorageError, report: &mut TickReport) {
+        report.unfinished = true;
+        self.failure_log().record(subject, error.code());
     }
 
     /// The post-commit wake entry point used by the core (upgraded from its `Weak`): nudge the
@@ -447,8 +464,20 @@ impl IndexScheduler {
         }
     }
 
+    /// The work that is failing or being refused, as of the ticks run so far.
+    ///
+    /// A complete tick drops what it no longer meets; one that was cut short, had a whole operation
+    /// refused, or found pruning held by a catalog row it cannot read, does not, so an entry can
+    /// outlive its cause until then. The list holds sixteen subjects: when it is full, any tick,
+    /// complete or not, may evict an entry it has not met to take in a new one. An evicted subject
+    /// restarts its count if it returns.
+    pub fn failures(&self) -> SchedulerFailures {
+        self.shared.failure_log().report()
+    }
+
     /// Consecutive tick-level failures since the last successful tick (ADR-060 observability). A tick
-    /// in which any step was refused for want of resources counts once, however much else it did.
+    /// in which any step was refused for want of resources, or a job failed on its own data, counts
+    /// once, however much else it did.
     pub fn consecutive_failures(&self) -> u64 {
         self.shared.consecutive_failures.load(Ordering::Acquire)
     }
@@ -530,11 +559,169 @@ impl Drop for IndexScheduler {
     }
 }
 
-/// What one tick did: whether it started any segment, and whether any step was refused for want of
-/// resources (a write limit or the governor) and left for a later tick.
+/// What a [`SchedulerFailure`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FailureSubject {
+    /// One index job.
+    Job(IndexJobId),
+    /// A catalog row that cannot be read.
+    CatalogRow(RowKey),
+    /// A job record that pruning cannot read, or a finished one under a damaged key.
+    JobRecordRow(RowKey),
+    /// A failed generation that cannot be retired: one of its own records cannot be read.
+    Generation {
+        index: IndexId,
+        generation: Generation,
+    },
+    /// Retiring failed generations, where the failure names no job.
+    Reclamation,
+    /// Listing the jobs that are due.
+    Discovery,
+    /// Pruning finished job records.
+    Pruning,
+}
+
+/// The key of a damaged row, which may be of any length: its first eight bytes, zero-filled if it is
+/// shorter, its length, and a hash of the whole that tells apart keys that agree in both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowKey {
+    pub prefix: [u8; 8],
+    pub len: usize,
+    pub hash: u64,
+}
+
+impl RowKey {
+    fn of(key: &[u8]) -> Self {
+        let mut prefix = [0; 8];
+        let kept = key.len().min(prefix.len());
+        prefix[..kept].copy_from_slice(&key[..kept]);
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        RowKey {
+            prefix,
+            len: key.len(),
+            hash: hasher.finish(),
+        }
+    }
+}
+
+/// One piece of background work the scheduler has had to leave undone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulerFailure {
+    pub subject: FailureSubject,
+    /// The code of its latest failure or refusal.
+    pub code: ErrorCode,
+    /// How many reported ticks have met it, counting a tick once however often it did. A tick that
+    /// was cut short or had a whole operation refused does not drop the entries it did not meet, so
+    /// a subject that succeeded in one keeps its count unless a full list evicts it, and its next
+    /// failure adds to it.
+    pub consecutive: u32,
+}
+
+/// What [`IndexScheduler::failures`] returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulerFailures {
+    /// At most [`FAILURE_CAPACITY`] subjects, in no particular order.
+    pub entries: Vec<SchedulerFailure>,
+    /// A subject has been left out or evicted, and no complete tick since has had room for all.
+    pub truncated: bool,
+    /// The code of the error that ended the last tick, if one did.
+    pub ended_by: Option<ErrorCode>,
+}
+
+const FAILURE_CAPACITY: usize = 16;
+
+/// The bounded memory behind [`SchedulerFailures`]: no heap and no error text.
+#[derive(Default)]
+struct FailureLog {
+    /// Each with the number of the last tick that met it.
+    entries: [Option<(SchedulerFailure, u64)>; FAILURE_CAPACITY],
+    tick: u64,
+    /// This tick left a subject out or evicted one.
+    lost: bool,
+    truncated: bool,
+    ended_by: Option<ErrorCode>,
+}
+
+// Part of what the scheduler's own reservation stands for.
+const _: () = assert!(std::mem::size_of::<Mutex<FailureLog>>() <= 1024);
+
+impl FailureLog {
+    fn begin(&mut self) {
+        self.tick += 1;
+        self.lost = false;
+    }
+
+    fn record(&mut self, subject: FailureSubject, code: ErrorCode) {
+        let tick = self.tick;
+        let mut held = self.entries.iter_mut().flatten();
+        if let Some((failure, seen)) = held.find(|(failure, _)| failure.subject == subject) {
+            failure.code = code;
+            if *seen != tick {
+                failure.consecutive = failure.consecutive.saturating_add(1);
+                *seen = tick;
+            }
+            return;
+        }
+        let new = SchedulerFailure {
+            subject,
+            code,
+            consecutive: 1,
+        };
+        if let Some(free) = self.entries.iter_mut().find(|entry| entry.is_none()) {
+            *free = Some((new, tick));
+            return;
+        }
+        // Only a subject this tick has not met gives way, the one met longest ago: entries that
+        // incomplete ticks cannot drop must not hide a new failure for good.
+        let stale = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .filter(|(_, seen)| *seen < tick)
+            .min_by_key(|(_, seen)| *seen);
+        if let Some(stale) = stale {
+            *stale = (new, tick);
+        }
+        self.lost = true;
+        self.truncated = true;
+    }
+
+    /// `complete` says the tick looked at everything, so what it did not meet is gone.
+    fn end(&mut self, complete: bool, ended_by: Option<ErrorCode>) {
+        self.ended_by = ended_by;
+        if !complete {
+            return;
+        }
+        for entry in &mut self.entries {
+            if matches!(entry, Some((_, seen)) if *seen != self.tick) {
+                *entry = None;
+            }
+        }
+        if !self.lost {
+            self.truncated = false;
+        }
+    }
+
+    fn report(&self) -> SchedulerFailures {
+        SchedulerFailures {
+            entries: self.entries.iter().flatten().map(|(f, _)| *f).collect(),
+            truncated: self.truncated,
+            ended_by: self.ended_by,
+        }
+    }
+}
+
+/// What one tick did: whether it started any segment, and whether any step was left undone for a
+/// later tick, refused for want of resources (a write limit or the governor) or failed on one job's
+/// own data.
 struct TickReport {
     progressed: bool,
-    refused: bool,
+    unfinished: bool,
+    /// Reclamation ran, the sweep went round, pruning ran and was not held, and no whole operation
+    /// was refused.
+    complete: bool,
     /// Every catalog row was visited: the sweep went from where it began round to where it began.
     swept: bool,
 }
@@ -556,8 +743,11 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// can still finish: an admitted transaction (an index segment, or one chunk of reclamation or of
 /// history pruning) commits, rolls back or fails, and a read outside the lane, such as the scan that
 /// lists what reclamation will retire or pruning will delete, runs to its end.
-/// A resource refusal of any step is noted and the sweep carries on with the rest; any other error
-/// ends it. `position` is where the next sweep must begin: the start
+/// A resource refusal of any step is noted and the sweep carries on with the rest, as it does past a
+/// segment that failed on its own job's data ([`is_job_error`]), a catalog row or job record that
+/// cannot be read and a generation whose own records cannot be, which are left as they are; any
+/// other error ends it.
+/// `position` is where the next sweep must begin: the start
 /// of the batch being consumed, then the key after the last one examined; a sweep that ends early
 /// leaves it at the first job it did not finish, and a complete one resets it.
 ///
@@ -565,13 +755,58 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// that gets as far as it, and that no other failure or shutdown ends, a refused one, for as long
 /// as it is `Failed` and its job record is present: the failure count grows, the base wait doubles
 /// up to its ceiling (the jitter added to each wait can make it a quarter longer), and neither the
-/// idle count nor the completed wake is published. The sweep still drives the other jobs unless
-/// another failure or a shutdown stops the tick, and a new wake still cuts the wait short.
+/// idle count nor the completed wake is published. The sweep still drives the other jobs unless a
+/// failure that ends the tick or a shutdown stops it, and a new wake still cuts the wait short.
+///
+/// What is left undone is recorded in `shared.failures`.
 fn run_tick(
     db: &Database,
     shared: &SchedulerShared,
     batch_size: u64,
     position: &mut Option<Start>,
+) -> Result<TickReport, StorageError> {
+    shared.failure_log().begin();
+    let skipped = Cell::new(false);
+    let history_held = Cell::new(false);
+    let pass_over = |what: Skipped<'_>, error: &StorageError| {
+        skipped.set(true);
+        let subject = match what {
+            Skipped::CatalogRow(key) => FailureSubject::CatalogRow(RowKey::of(key)),
+            Skipped::Generation(index, generation) => FailureSubject::Generation {
+                index: IndexId(index),
+                generation: Generation(generation),
+            },
+            Skipped::OversizedGeneration => FailureSubject::Reclamation,
+            Skipped::JobRecord(key) => FailureSubject::JobRecordRow(RowKey::of(key)),
+            Skipped::HistoryHeld(key) => {
+                history_held.set(true);
+                FailureSubject::CatalogRow(RowKey::of(key))
+            }
+        };
+        shared.failure_log().record(subject, error.code());
+    };
+    let mut result = sweep(db, shared, batch_size, position, &pass_over);
+    if let Ok(report) = &mut result {
+        report.unfinished |= skipped.get();
+        report.complete &= !history_held.get();
+    }
+    let complete = matches!(&result, Ok(report) if report.complete);
+    // Only the shutdown token cancels a tick's waits, and that is no failure of the tick. A failure
+    // of work admitted before the request still is.
+    let ended_by = match &result {
+        Err(StorageError::Cancelled) | Ok(_) => None,
+        Err(e) => Some(e.code()),
+    };
+    shared.failure_log().end(complete, ended_by);
+    result
+}
+
+fn sweep(
+    db: &Database,
+    shared: &SchedulerShared,
+    batch_size: u64,
+    position: &mut Option<Start>,
+    skip: &dyn Fn(Skipped<'_>, &StorageError),
 ) -> Result<TickReport, StorageError> {
     // Every maintenance acquisition passes the shutdown token (Slice 03), so one still queued for the
     // write lane when shutdown is requested is cancelled promptly rather than blocking behind a
@@ -581,17 +816,21 @@ fn run_tick(
     let cancel = &shared.shutdown;
     let mut report = TickReport {
         progressed: false,
-        refused: false,
+        unfinished: false,
+        complete: false,
         swept: false,
     };
+    // Set by a refusal that leaves a whole operation short, which no job's own entry stands for.
+    let mut operation_refused = false;
     // Reclaimed ids are consumed on their own, ahead of the catalog walk, and released with their
     // reservation before the first batch is collected. Their list is not a batch, so a refusal
     // beside it is never met by resizing anything. They are `Dropping` rows too, so the walk reaches
     // them if this stops early.
-    let reclaimed = match db.reclaim_failed_generations_controlled(cancel) {
+    let reclaimed = match db.reclaim_failed_generations_controlled(cancel, Some(skip)) {
         Ok(ids) => ids,
         Err(e) if is_resource_refusal(&e) => {
-            report.refused = true;
+            shared.left_undone(FailureSubject::Reclamation, &e, &mut report);
+            operation_refused = true;
             None
         }
         Err(e) => return Err(e),
@@ -627,10 +866,11 @@ fn run_tick(
                 return Ok(report);
             }
             let mut resume = None;
-            let batch = match db.due_job_batch(cursor, until, capacity, &mut resume) {
+            let batch = match db.due_job_batch(cursor, until, capacity, &mut resume, Some(skip)) {
                 Ok(batch) => batch,
                 Err(e) if is_resource_refusal(&e) => {
-                    report.refused = true;
+                    shared.left_undone(FailureSubject::Discovery, &e, &mut report);
+                    operation_refused = true;
                     if capacity > 1 {
                         capacity /= 2;
                         continue;
@@ -661,6 +901,8 @@ fn run_tick(
             // The list is freed, then its reservation is released, before the next batch is built.
             drop(batch);
             // Early exit (stop, or an error such as a cancelled wait): resume at the job in hand.
+            // Finding it is best effort: the sweep has already ended, so a lookup that fails keeps
+            // the batch's own start and leaves the first error to be returned.
             if !matches!(drove, Ok(Drove::Done | Drove::Squeezed)) {
                 if let Some(start) =
                     first_unattempted.and_then(|job| db.catalog_start_of_job(job).ok().flatten())
@@ -684,9 +926,11 @@ fn run_tick(
     // Terminal `index_jobs` history pruning rides along on the same tick (its own cheap read-only
     // pre-check makes it free when the bound already holds). Not counted toward `progressed`.
     if !shared.stop.load(Ordering::Acquire) {
-        match db.prune_index_job_history_controlled(cancel) {
-            Ok(_) => {}
-            Err(e) if is_resource_refusal(&e) => report.refused = true,
+        match db.prune_index_job_history_controlled(cancel, Some(skip)) {
+            Ok(_) => report.complete = report.swept && !operation_refused,
+            Err(e) if is_resource_refusal(&e) => {
+                shared.left_undone(FailureSubject::Pruning, &e, &mut report);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -696,7 +940,7 @@ fn run_tick(
 /// How `drive_jobs` ended.
 #[derive(PartialEq)]
 enum Drove {
-    /// Every job was run or left refused.
+    /// Every job was run, or left refused or failed.
     Done,
     /// `stop` was seen.
     Stopped,
@@ -705,8 +949,8 @@ enum Drove {
     Squeezed,
 }
 
-/// Runs each of `jobs` to completion, or to its first resource refusal, which leaves that job for a
-/// later tick and moves on to the next. With `held_batch`, a resource refusal while several jobs are
+/// Runs each of `jobs` to completion, or to its first resource refusal or failure of its own, either
+/// of which leaves that job for a later tick and moves on to the next. With `held_batch`, a resource refusal while several jobs are
 /// held (their staging, a write limit that smaller staging would have met, or writer admission) ends
 /// the run as `Squeezed` instead, since the held list may be what caused it.
 fn drive_jobs(
@@ -731,12 +975,12 @@ fn drive_jobs(
                 Ok(SegmentOutcome::Progressed) => continue,
                 Ok(SegmentOutcome::Completed | SegmentOutcome::NoOp) => break,
                 Err(e) if held_batch && jobs.len() > 1 && is_resource_refusal(&e) => {
-                    report.refused = true;
+                    shared.left_undone(FailureSubject::Job(job_id), &e, report);
                     return Ok(Drove::Squeezed);
                 }
                 // This job stays as it was for a later tick; the next one gets its turn.
-                Err(e) if is_resource_refusal(&e) => {
-                    report.refused = true;
+                Err(e) if is_resource_refusal(&e) || is_job_error(&e) => {
+                    shared.left_undone(FailureSubject::Job(job_id), &e, report);
                     break;
                 }
                 Err(e) => return Err(e),
@@ -761,10 +1005,12 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
         // remains pending and cannot be reported complete by this tick; a later tick observes it.
         let observed_post_commit_wake = shared.notified_post_commit_wake.load(Ordering::Acquire);
         match run_tick(db, shared, config.batch_size, &mut position) {
-            Ok(TickReport { refused: true, .. }) => {
-                // Some step was refused for want of resources: one failed tick, however many steps
-                // were refused and however much else succeeded, and it never counts as idle or
-                // completes the wake it observed.
+            Ok(TickReport {
+                unfinished: true, ..
+            }) => {
+                // Some step was refused or failed for one job: one failed tick, however many steps
+                // were and however much else succeeded, and it never counts as idle or completes
+                // the wake it observed.
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
@@ -831,6 +1077,7 @@ fn jittered(backoff: Duration) -> Duration {
 #[cfg(test)]
 mod phase5_tests {
     use super::*;
+    use crate::kv::family::CfId;
     use crate::{FaultPlan, IndexReadProduct, IndexState};
     use grax_core::{LabelId, PropKeyId, Value};
     use grax_testkit::{
@@ -1081,7 +1328,7 @@ mod phase5_tests {
         let report = tick_stopped_at_the_second_chunk("tick-chunk-refused", |db, _| {
             db.refuse_next_maintenance_admission_for_test();
         });
-        assert!(report.unwrap().refused);
+        assert!(report.unwrap().unfinished);
     }
 
     #[test]
@@ -1179,7 +1426,7 @@ mod phase5_tests {
 
         let report = run_tick(db, &SchedulerShared::new(), 4, &mut None).unwrap();
 
-        assert!(report.refused && report.progressed);
+        assert!(report.unfinished && report.progressed);
         assert_eq!(left_of(db, generations), [None, None, UNTOUCHED]);
         assert_eq!(cleanup_statuses(db), [crate::JobStatus::Removed; 2]);
         assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
@@ -1295,23 +1542,21 @@ mod phase5_tests {
         Worker::spawn(db, shared.clone(), config).joined();
 
         assert_eq!(shared.consecutive_failures.load(Ordering::Acquire), 0);
+        assert_eq!(shared.failure_log().report().ended_by, None);
         assert_eq!(left_of(db, generations), [RETIRED, RETIRED, UNTOUCHED]);
         assert_eq!(shared.segments_started.load(Ordering::Acquire), 0);
         assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
     }
 
-    /// The wait grows with each refused tick, up to its maximum, and work made between ticks is
-    /// still done.
-    #[test]
-    fn the_wait_of_refused_ticks_doubles_up_to_its_maximum() {
-        let authority = TemporaryCleanupAuthority::new(
-            TemporaryDatabaseTarget::reserve("tick-backoff").unwrap(),
-        );
+    /// A store with one failed generation whose retirement does not fit its write limits.
+    fn oversized_failed_generation(tag: &str) -> OwnedTemporaryDatabase<Arc<Database>> {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
         let limits = crate::WriteLimits {
             max_write_bytes: 4096,
             ..Default::default()
         };
-        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        OwnedTemporaryDatabase::create(&authority, |path| {
             let db = Database::create(path)?;
             let (index, generation) = failed_backfill(&db, 1);
             let mut row = db
@@ -1326,7 +1571,222 @@ mod phase5_tests {
             drop(db);
             Database::open_with_limits(path, limits).map(Arc::new)
         })
+        .unwrap()
+    }
+
+    /// A store with a failed generation to reclaim, a build to run and a finished job's record to
+    /// prune, keeping no history.
+    fn work_for_every_step(tag: &str) -> OwnedTemporaryDatabase<Arc<Database>> {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        let limits = crate::WriteLimits {
+            max_index_job_history: 0,
+            ..Default::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            Database::create_with_limits(path, limits).map(Arc::new)
+        })
         .unwrap();
+        let db = owned.handle();
+        failed_backfill(db, 1);
+        run_to_end(db, pending(db, 2, 1));
+        pending(db, 3, 1);
+        owned
+    }
+
+    /// Every read the maintenance tick makes of the families it passes over damaged rows of is
+    /// failed in turn: the tick ends there with that error, commits nothing more and keeps what it
+    /// had reported.
+    #[test]
+    fn a_failed_engine_read_ends_the_sweep_wherever_it_happens() {
+        use crate::kv::family::CfId;
+        use crate::kv::read_fault;
+        let planted: [fn() -> StorageError; 2] = [
+            || StorageError::Corrupt("planted read failure".to_owned()),
+            || StorageError::Io("planted read failure".to_owned()),
+        ];
+        let families = [
+            CfId::IndexCatalog,
+            CfId::IndexJobs,
+            CfId::IndexByDefinition,
+            CfId::Meta,
+        ];
+        for (family, error) in families.into_iter().flat_map(|f| planted.map(|e| (f, e))) {
+            let mut failed = 0;
+            for skip in 0.. {
+                let owned = work_for_every_step("tick-read-failure");
+                let db = owned.handle();
+                let shared = SchedulerShared::new();
+                let earlier = job_failure(IndexJobId(999), ErrorCode::Corruption, 1);
+                {
+                    let mut log = shared.failure_log();
+                    log.begin();
+                    log.record(earlier.subject, earlier.code);
+                    log.end(false, None);
+                }
+                let committed = std::rc::Rc::new(Cell::new(None));
+                let (at_failure, theirs) = (committed.clone(), db.clone());
+                read_fault::arm(family, skip, error(), move || {
+                    at_failure.set(Some(theirs.commit_seq().unwrap()));
+                });
+
+                let result = run_tick(db, &shared, 4, &mut None);
+
+                read_fault::disarm();
+                let Some(at_failure) = committed.get() else {
+                    result.unwrap();
+                    break;
+                };
+                let at = format!("{family:?} read {skip}: {}", error());
+                let returned = result.err().map(|e| e.to_string());
+                assert_eq!(returned, Some(error().to_string()), "{at}");
+                assert_eq!(db.commit_seq().unwrap(), at_failure, "{at}");
+                let report = report_of(&shared);
+                assert_eq!(report.entries, [earlier], "{at}");
+                assert_eq!(report.ended_by, Some(error().code()), "{at}");
+                failed += 1;
+            }
+            assert!(failed > 0, "{family:?} was never read");
+        }
+    }
+
+    #[test]
+    fn a_tick_that_holds_pruning_drops_no_earlier_entry() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-prune-held").unwrap(),
+        );
+        let shared = SchedulerShared::new();
+        let mut earlier = None;
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let db = Database::create(path)?;
+            let job = pending(&db, 1, 1);
+            let record = break_job(&db, job);
+            run_tick(&db, &shared, 4, &mut None)?;
+            earlier = Some(job_failure(job, ErrorCode::Corruption, 1));
+            assert_eq!(report_of(&shared).entries, [earlier.unwrap()]);
+            // Repaired and finished outside the scheduler, so that pruning has a record to delete.
+            set_record(&db, job, &record);
+            run_to_end(&db, job);
+            drop(db);
+            {
+                let options = rocksdb::Options::default();
+                let families = rocksdb::DB::list_cf(&options, path).unwrap();
+                let raw = rocksdb::DB::open_cf(&options, path, &families).unwrap();
+                let catalog = raw.cf_handle("index_catalog").unwrap();
+                raw.put_cf(&catalog, [0, 0, 0, 9, 0, 0, 0, 9], [0xff])
+                    .unwrap();
+            }
+            let limits = crate::WriteLimits {
+                max_index_job_history: 0,
+                ..Default::default()
+            };
+            Database::open_with_limits(path, limits).map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+
+        let report = run_tick(db, &shared, 4, &mut None).unwrap();
+
+        assert!(report.unfinished && !report.complete);
+        let row = FailureSubject::CatalogRow(RowKey::of(&[0, 0, 0, 9, 0, 0, 0, 9]));
+        let held = failure(row, ErrorCode::CodecError, 1);
+        assert_eq!(report_of(&shared).entries, [earlier.unwrap(), held]);
+    }
+
+    #[test]
+    fn a_reported_generation_stays_while_reclamation_is_refused() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-generation-kept").unwrap(),
+        );
+        let mut made = (0, 0);
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let db = Database::create(path)?;
+            made = failed_backfill(&db, 1);
+            drop(db);
+            let options = rocksdb::Options::default();
+            let families = rocksdb::DB::list_cf(&options, path).unwrap();
+            let raw = rocksdb::DB::open_cf(&options, path, &families).unwrap();
+            {
+                let definitions = raw.cf_handle("index_by_definition").unwrap();
+                let key = [1u32.to_be_bytes(), 1u32.to_be_bytes()].concat();
+                raw.put_cf(&definitions, key, [1, 2, 3]).unwrap();
+            }
+            drop(raw);
+            Database::open(path).map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let shared = SchedulerShared::new();
+        let kept = failure(
+            FailureSubject::Generation {
+                index: crate::IndexId(made.0),
+                generation: crate::Generation(made.1),
+            },
+            ErrorCode::CodecError,
+            1,
+        );
+        run_tick(db, &shared, 4, &mut None).unwrap();
+        assert_eq!(report_of(&shared).entries, [kept]);
+        db.refuse_next_maintenance_admission_for_test();
+
+        run_tick(db, &shared, 4, &mut None).unwrap();
+
+        let refused = failure(FailureSubject::Reclamation, ErrorCode::ResourceLimit, 1);
+        assert_eq!(report_of(&shared).entries, [kept, refused]);
+    }
+
+    #[test]
+    fn an_oversized_generation_is_reported_although_a_later_failure_ends_the_call() {
+        let plan = FaultPlan::new();
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-oversized-then-fault").unwrap(),
+        );
+        let limits = crate::WriteLimits {
+            max_write_bytes: 4096,
+            ..Default::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let memory = crate::MemoryConfig::default();
+            Database::create_with_fault_plan_and_config_for_test(path, plan.clone(), limits, memory)
+                .map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let (index, generation) = failed_backfill(db, 1);
+        failed_backfill(db, 2);
+        let mut row = db
+            .snapshot_read()
+            .unwrap()
+            .index_catalog(index, generation)
+            .unwrap()
+            .unwrap();
+        // The longest text the limit admits for the row alone: retiring the generation writes
+        // the row again along with other records, which is then over the limit.
+        let admitted = (0..4096).rev().any(|length| {
+            row.error = Some("x".repeat(length));
+            let w = db.begin_write().unwrap();
+            let (index, generation) = (crate::IndexId(index), crate::Generation(generation));
+            w.set_index_catalog(index, generation, &row).is_ok() && w.commit().is_ok()
+        });
+        assert!(admitted);
+        lane_is_free(db);
+        let shared = SchedulerShared::new();
+        plan.arm_next_commit_failure_with_payload("planted after the refusal");
+
+        let result = run_tick(db, &shared, 4, &mut None);
+
+        assert!(matches!(result, Err(StorageError::Io(_))));
+        let report = report_of(&shared);
+        let refused = failure(FailureSubject::Reclamation, ErrorCode::WriteTooLarge, 1);
+        assert_eq!(report.entries, [refused]);
+        assert_eq!(report.ended_by, Some(ErrorCode::IoError));
+    }
+
+    /// The wait grows with each refused tick, up to its maximum, and work made between ticks is
+    /// still done.
+    #[test]
+    fn the_wait_of_refused_ticks_doubles_up_to_its_maximum() {
+        let owned = oversized_failed_generation("tick-backoff");
         let db = owned.handle();
         let shared = Arc::new(SchedulerShared::new());
         let config = SchedulerConfig {
@@ -1515,7 +1975,7 @@ mod phase5_tests {
 
         let report = run_tick(db, &SchedulerShared::new(), 4, &mut None).unwrap();
 
-        assert!(report.refused && !report.progressed);
+        assert!(report.unfinished && !report.progressed);
         assert!(state() == before, "something was committed");
         assert_eq!(db.governor().in_use_by(MemoryOwner::JobStaging), 0);
     }
@@ -1597,9 +2057,12 @@ mod phase5_tests {
 
         // The tick itself: `Ok`, refusal flagged, nothing started, nothing changed.
         db.refuse_next_maintenance_admission_for_test();
-        let report = run_tick(db, &SchedulerShared::new(), 4, &mut None).unwrap();
-        assert!(report.refused && !report.progressed);
+        let shared = SchedulerShared::new();
+        let report = run_tick(db, &shared, 4, &mut None).unwrap();
+        assert!(report.unfinished && !report.progressed);
         assert_eq!(state(), before);
+        let refused = failure(FailureSubject::Pruning, ErrorCode::ResourceLimit, 1);
+        assert_eq!(report_of(&shared).entries, [refused]);
 
         // The loop: with nothing else due, the first tick's only step is the refused pruning.
         db.refuse_next_maintenance_admission_for_test();
@@ -1647,7 +2110,7 @@ mod phase5_tests {
                 .try_reserve(MemoryOwner::Query, gov.cap() - gov.in_use() - free)
                 .unwrap();
             let mut resume = None;
-            match db.due_job_batch(None, None, 1, &mut resume) {
+            match db.due_job_batch(None, None, 1, &mut resume, None) {
                 Ok(batch) => assert!(fits && batch.jobs.len() == 1 && resume.is_none()),
                 Err(StorageError::Resource(limit)) => {
                     assert!(!fits);
@@ -1680,7 +2143,7 @@ mod phase5_tests {
             Database::open(path).map(Arc::new)
         })
         .unwrap();
-        let result = owned.handle().due_job_batch(None, None, 4, &mut None);
+        let result = owned.handle().due_job_batch(None, None, 4, &mut None, None);
         assert!(matches!(result, Err(StorageError::Corrupt(_))));
         assert_eq!(
             owned.handle().governor().in_use_by(MemoryOwner::JobStaging),
@@ -1778,14 +2241,14 @@ mod phase5_tests {
             db.release_segment_gate_for_test();
             worker.join().unwrap().unwrap()
         });
-        assert!(first.progressed && first.refused && !first.swept);
+        assert!(first.progressed && first.unfinished && !first.swept);
         assert_eq!(position, Some(row_of(db, short)));
 
         // Rows added while the position is carried are found ahead of it.
         let added = extra(db);
         shared.stop.store(false, Ordering::Release);
         let second = run_tick(db, &shared, 1, &mut position).unwrap();
-        assert!(second.progressed && second.refused && second.swept);
+        assert!(second.progressed && second.unfinished && second.swept);
         assert_eq!(position, None);
         let status = |job: IndexJobId| {
             let record = db.snapshot_read().unwrap().index_job(job.get()).unwrap();
@@ -1907,7 +2370,7 @@ mod phase5_tests {
         assert_eq!(db.due_batches_for_test(), 2);
         shared.stop.store(false, Ordering::Release);
         let second = run_tick(db, &shared, 4, &mut position).unwrap();
-        assert!(second.progressed && second.swept && !second.refused);
+        assert!(second.progressed && second.swept && !second.unfinished);
         assert_eq!((online(db, &jobs).len(), position), (5, None));
     }
 
@@ -1930,11 +2393,13 @@ mod phase5_tests {
             _ => {}
         })
         .unwrap();
-        assert!(first.refused && first.progressed && !first.swept);
+        assert!(first.unfinished && first.progressed && !first.swept);
         assert_eq!(position, Some(origin));
         assert_eq!(online(db, &jobs), [0, 2]);
+        let refused = failure(FailureSubject::Discovery, ErrorCode::ResourceLimit, 1);
+        assert_eq!(report_of(&shared).entries, [refused]);
         let second = run_tick(db, &shared, 4, &mut position).unwrap();
-        assert!(second.swept && !second.refused);
+        assert!(second.swept && !second.unfinished);
         assert_eq!((online(db, &jobs).len(), position), (3, None));
     }
 
@@ -1960,7 +2425,7 @@ mod phase5_tests {
         assert_eq!(online(db, &jobs), [0]);
         let commits = db.commit_seq().unwrap();
         let second = run_tick(db, &shared, 4, &mut position).unwrap();
-        assert!(second.swept && !second.refused);
+        assert!(second.swept && !second.unfinished);
         assert_eq!((online(db, &jobs).len(), position), (3, None));
         // Two segments, one for each job still pending: the first was not run again.
         assert_eq!(db.commit_seq().unwrap(), commits + 2);
@@ -2007,7 +2472,7 @@ mod phase5_tests {
             };
             let report = gated_tick(db, &shared, &mut position, |_| note(db)).unwrap();
             note(db);
-            assert!(report.swept && report.progressed && !report.refused);
+            assert!(report.swept && report.progressed && !report.unfinished);
             assert_eq!((order, position), (expected.to_vec(), None), "case {case}");
         }
     }
@@ -2538,5 +3003,350 @@ mod phase5_tests {
 
             owned.close().unwrap();
         }
+    }
+
+    fn set_record(db: &Database, job: IndexJobId, record: &crate::JobRecord) {
+        let deadline = Some(grax_core::Deadline::after(Duration::from_secs(10)));
+        let w = db.begin_write_controlled(&CancellationToken::new(), deadline);
+        let w = w.expect("the lane is held");
+        w.set_index_job(job, record).unwrap();
+        w.commit().unwrap();
+    }
+
+    /// Points the job's record at a generation with no catalog row, so that every segment of it
+    /// fails on its own data and writes nothing. Returns the record as it was.
+    fn break_job(db: &Database, job: IndexJobId) -> crate::JobRecord {
+        let read = db.snapshot_read().unwrap();
+        let record = read.index_job(job.get()).unwrap().unwrap();
+        drop(read);
+        let mut broken = record.clone();
+        broken.index_id = crate::IndexId(999);
+        set_record(db, job, &broken);
+        record
+    }
+
+    fn job_status(db: &Database, job: IndexJobId) -> Option<crate::JobStatus> {
+        let read = db.snapshot_read().unwrap();
+        read.index_job(job.get())
+            .unwrap()
+            .map(|record| record.status)
+    }
+
+    fn failure(subject: FailureSubject, code: ErrorCode, consecutive: u32) -> SchedulerFailure {
+        SchedulerFailure {
+            subject,
+            code,
+            consecutive,
+        }
+    }
+
+    fn job_failure(job: IndexJobId, code: ErrorCode, consecutive: u32) -> SchedulerFailure {
+        failure(FailureSubject::Job(job), code, consecutive)
+    }
+
+    fn report_of(shared: &SchedulerShared) -> SchedulerFailures {
+        shared.failure_log().report()
+    }
+
+    /// A store with the faults of `plan` that keeps no terminal job once pruning runs.
+    fn faulted_without_history(
+        tag: &str,
+        plan: &FaultPlan,
+    ) -> OwnedTemporaryDatabase<Arc<Database>> {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        let limits = crate::WriteLimits {
+            max_index_job_history: 0,
+            ..Default::default()
+        };
+        OwnedTemporaryDatabase::create(&authority, |path| {
+            let memory = crate::MemoryConfig::default();
+            Database::create_with_fault_plan_and_config_for_test(path, plan.clone(), limits, memory)
+                .map(Arc::new)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn an_engine_failure_ends_the_sweep_and_keeps_what_was_reported() {
+        use crate::FaultStatusKind::{Corruption, Incomplete, Io};
+        let faults = [
+            (
+                Corruption,
+                "Corruption: block checksum mismatch",
+                ErrorCode::Corruption,
+            ),
+            (Io, "IO error: No space left on device", ErrorCode::IoError),
+            (
+                Incomplete,
+                "Result incomplete: IO error: No space left on device",
+                ErrorCode::IoError,
+            ),
+        ];
+        for (kind, message, code) in faults {
+            let plan = FaultPlan::new();
+            let owned = faulted_without_history("tick-engine-failure", &plan);
+            let db = owned.handle();
+            let shared = SchedulerShared::new();
+            let damaged = pending(db, 1, 1);
+            let record = break_job(db, damaged);
+            run_tick(db, &shared, 4, &mut None).unwrap();
+            let earlier = [job_failure(damaged, ErrorCode::Corruption, 1)];
+            assert_eq!(report_of(&shared).entries, earlier);
+            // Finished outside the scheduler: a record pruning would now delete.
+            set_record(db, damaged, &record);
+            run_to_end(db, damaged);
+            let (hit, behind) = (pending(db, 2, 1), pending(db, 3, 1));
+            let started = shared.segments_started.load(Ordering::Acquire);
+            plan.arm_next_commit_failure_with_status(kind, message);
+
+            let result = run_tick(db, &shared, 4, &mut None);
+
+            let error = result.err().expect("the tick did not end in the failure");
+            assert!(!is_job_error(&error), "{error:?}");
+            assert_eq!(error.code(), code, "{error:?}");
+            let report = report_of(&shared);
+            assert_eq!(report.entries, earlier, "{message}");
+            assert_eq!(report.ended_by, Some(code));
+            assert_eq!(shared.segments_started.load(Ordering::Acquire), started + 1);
+            assert_eq!(job_status(db, hit), Some(crate::JobStatus::Building));
+            assert_eq!(job_status(db, behind), Some(crate::JobStatus::Building));
+            assert_eq!(job_status(db, damaged), Some(crate::JobStatus::Online));
+        }
+    }
+
+    #[test]
+    fn a_store_failure_in_a_segment_admitted_before_shutdown_is_still_reported() {
+        let plan = FaultPlan::new();
+        let owned = faulted_without_history("tick-failure-at-shutdown", &plan);
+        let db = owned.handle();
+        let job = pending(db, 1, 1);
+        db.arm_segment_gate_for_test();
+        let shared = Arc::new(SchedulerShared::new());
+        let worker = Worker::spawn(db, shared.clone(), fast_config());
+        // Declared after the worker, so that a failing assertion opens the gate before the join.
+        let _open = OpenGate(db);
+        assert!(wait_until(|| db.segment_gate_arrivals_for_test() >= 1));
+        request_stop(&shared);
+        plan.arm_next_commit_failure_with_status(
+            crate::FaultStatusKind::Corruption,
+            "Corruption: planted",
+        );
+        db.release_segment_gate_for_test();
+        worker.joined();
+
+        let report = report_of(&shared);
+        assert_eq!(report.ended_by, Some(ErrorCode::Corruption));
+        assert_eq!(report.entries, []);
+        assert_eq!(shared.consecutive_failures.load(Ordering::Acquire), 0);
+        assert_eq!(job_status(db, job), Some(crate::JobStatus::Building));
+    }
+
+    /// A tick cut short drops nothing, so a full report of repaired subjects must still take a new
+    /// failure.
+    #[test]
+    fn a_new_failure_displaces_a_stale_entry_when_ticks_are_cut_short() {
+        let plan = FaultPlan::new();
+        let owned = faulted_without_history("tick-report-stale", &plan);
+        let db = owned.handle();
+        let shared = SchedulerShared::new();
+        let broken: Vec<_> = (1..=16)
+            .map(|label| {
+                let job = pending(db, label, 1);
+                (job, break_job(db, job))
+            })
+            .collect();
+        run_tick(db, &shared, 4, &mut None).unwrap();
+        let report = report_of(&shared);
+        assert_eq!(report.entries.len(), 16);
+        assert!(!report.truncated);
+        for (job, record) in &broken {
+            set_record(db, *job, record);
+            run_to_end(db, *job);
+        }
+        let new = pending(db, 17, 1);
+        break_job(db, new);
+        pending(db, 18, 1);
+        plan.arm_next_commit_failure_with_status(crate::FaultStatusKind::Io, "IO error: planted");
+
+        assert!(run_tick(db, &shared, 4, &mut None).is_err());
+
+        let report = report_of(&shared);
+        let expected = job_failure(new, ErrorCode::Corruption, 1);
+        assert!(report.entries.contains(&expected), "{report:?}");
+        assert_eq!(report.entries.len(), 16);
+        assert!(report.truncated);
+        assert_eq!(report.ended_by, Some(ErrorCode::IoError));
+    }
+
+    #[test]
+    fn the_report_drops_evicts_and_clears_only_as_far_as_a_tick_has_looked() {
+        let job = |id| FailureSubject::Job(IndexJobId(id));
+        let code = ErrorCode::CodecError;
+        let subjects = |log: &FailureLog| {
+            let mut ids: Vec<u32> = log
+                .report()
+                .entries
+                .iter()
+                .map(|f| match f.subject {
+                    FailureSubject::Job(id) => id.get(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let mut log = FailureLog::default();
+        log.begin();
+        (0..16).for_each(|id| log.record(job(id), code));
+        log.end(false, None);
+
+        // All but job 7 are met again, so job 7 is the one met longest ago.
+        log.begin();
+        (0..16)
+            .filter(|id| *id != 7)
+            .for_each(|id| log.record(job(id), code));
+        log.end(false, None);
+        assert!(!log.report().truncated);
+
+        // Jobs 0 to 2 are met; 100 takes the place of the oldest entry.
+        log.begin();
+        (0..3).for_each(|id| log.record(job(id), code));
+        log.record(job(100), code);
+        log.end(false, None);
+        let kept: Vec<u32> = (0..16).filter(|id| *id != 7).chain([100]).collect();
+        assert_eq!(subjects(&log), kept);
+        assert!(log.report().truncated);
+
+        // A complete tick drops what it did not meet, but it evicted none, so it clears the flag.
+        log.begin();
+        log.record(job(0), code);
+        log.record(job(0), ErrorCode::Corruption);
+        log.end(true, None);
+        assert_eq!(
+            log.report().entries,
+            [failure(job(0), ErrorCode::Corruption, 4)]
+        );
+        assert!(!log.report().truncated);
+
+        // Sixteen met this tick leave no place, and the complete tick that says so keeps the flag.
+        log.begin();
+        (0..17).for_each(|id| log.record(job(id), code));
+        log.end(true, None);
+        assert_eq!(subjects(&log), (0..16).collect::<Vec<_>>());
+        assert!(log.report().truncated);
+    }
+
+    /// While reclamation is refused no tick is complete, so a repaired job's entry stays.
+    #[test]
+    fn a_refused_operation_is_reported_and_keeps_the_entries_it_did_not_meet() {
+        let owned = oversized_failed_generation("tick-report-refused");
+        let db = owned.handle();
+        let shared = SchedulerShared::new();
+        let damaged = pending(db, 2, 1);
+        let record = break_job(db, damaged);
+        let reclamation = |n| failure(FailureSubject::Reclamation, ErrorCode::WriteTooLarge, n);
+
+        let first = run_tick(db, &shared, 4, &mut None).unwrap();
+        set_record(db, damaged, &record);
+        let second = run_tick(db, &shared, 4, &mut None).unwrap();
+
+        assert!(first.unfinished && !first.complete);
+        assert!(second.unfinished && !second.complete);
+        assert_eq!(
+            report_of(&shared).entries,
+            [
+                reclamation(2),
+                job_failure(damaged, ErrorCode::Corruption, 1)
+            ]
+        );
+    }
+
+    /// The catalog row is read again inside the segment, after the walk has listed its job.
+    #[test]
+    fn a_catalog_row_that_cannot_be_read_in_a_segment_is_one_jobs_error() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-revalidate").unwrap(),
+        );
+        let mut jobs = None;
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let db = Database::create(path)?;
+            let (damaged, healthy) = (pending(&db, 1, 1), pending(&db, 2, 1));
+            let record = db.snapshot_read()?.index_job(damaged.get())?.unwrap();
+            let key = crate::tables::k_gen(record.index_id.get(), record.generation.get());
+            jobs = Some([damaged, healthy]);
+            drop(db);
+            let row = (CfId::IndexCatalog, key.to_vec(), vec![0xff]);
+            crate::kv::plant_rows_for_test(path, &[row]);
+            Database::open(path).map(Arc::new)
+        })
+        .unwrap();
+        let [damaged, healthy] = jobs.unwrap();
+        let db = owned.handle();
+        let shared = SchedulerShared::new();
+        let mut report = TickReport {
+            progressed: false,
+            unfinished: false,
+            complete: false,
+            swept: false,
+        };
+
+        let jobs = [damaged, healthy];
+        let drove = drive_jobs(db, &shared, 4, &jobs, false, &mut 0, &mut report).unwrap();
+
+        assert!(drove == Drove::Done && report.unfinished);
+        assert_eq!(
+            report_of(&shared).entries,
+            [job_failure(damaged, ErrorCode::CodecError, 1)]
+        );
+        assert_eq!(job_status(db, healthy), Some(crate::JobStatus::Online));
+    }
+
+    #[test]
+    fn a_failing_job_backs_off_and_completes_once_repaired() {
+        let owned = open_store("tick-job-backoff");
+        let db = owned.handle();
+        let job = pending(db, 1, 3);
+        let record = break_job(db, job);
+        let shared = Arc::new(SchedulerShared::new());
+        shared.notified_post_commit_wake.store(7, Ordering::Release);
+        let config = SchedulerConfig {
+            batch_size: 4,
+            poll_interval: HOUR,
+            base_backoff: HOUR,
+            max_backoff: 4 * HOUR,
+        };
+        let worker = Worker::spawn(db, shared.clone(), config);
+        let parked_after = |failed: u64, idle: u64| {
+            assert!(wait_until(|| {
+                shared.consecutive_failures.load(Ordering::Acquire) == failed
+                    && shared.idle_waits.load(Ordering::Acquire) == idle
+                    && shared.wake.waiters.load(Ordering::Acquire) == 1
+            }));
+        };
+
+        for (failed, base) in [(1, HOUR), (2, 2 * HOUR), (3, 4 * HOUR), (4, 4 * HOUR)] {
+            parked_after(failed, 0);
+            let asked = *shared.wake.asked.lock().unwrap();
+            assert!(
+                base <= asked && asked <= base + base / 4,
+                "wait {failed} was {asked:?}"
+            );
+            assert_eq!(shared.completed_post_commit_wake.load(Ordering::Acquire), 0);
+            let expected = job_failure(job, ErrorCode::Corruption, failed as u32);
+            assert_eq!(report_of(&shared).entries, [expected]);
+            if failed < 4 {
+                shared.wake.notify();
+            }
+        }
+        set_record(db, job, &record);
+        shared.wake.notify();
+
+        parked_after(0, 1);
+        assert_eq!(shared.completed_post_commit_wake.load(Ordering::Acquire), 7);
+        assert_eq!(report_of(&shared).entries, []);
+        assert_eq!(job_status(db, job), Some(crate::JobStatus::Online));
+        request_stop(&shared);
+        worker.joined();
     }
 }

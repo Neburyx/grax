@@ -14,6 +14,8 @@ pub(crate) mod lifecycle;
 mod ordering_cases;
 pub(crate) mod owner;
 pub(crate) mod point;
+#[cfg(test)]
+pub(crate) mod read_fault;
 mod rocks_impl;
 pub(crate) mod traversal;
 pub(crate) mod write;

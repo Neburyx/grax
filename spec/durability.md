@@ -223,10 +223,34 @@ reported open and refuses nothing; only backup's space preflight enforces.
   tick whose reclamation gets as far as it, and that no other failure or shutdown ends, is a refused
   tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added to each
   wait can make it a quarter longer), and neither the idle count nor the completed wake is
-  published. The rest of the tick's work still runs unless another failure or a shutdown stops it,
-  and a new wake cuts the wait short.
+  published. The rest of the tick's work still runs unless a failure that ends the tick or a
+  shutdown stops it, and a new wake cuts the wait short.
   In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
   an earlier prefix).
+- **One job's own failure.** A segment of an index job that fails on that job's data (a row that
+  cannot be decoded, a missing row, node or job record, a damaged key, an entry count at its
+  maximum) commits nothing, and the scheduler goes on with the other jobs and with history pruning.
+  The tick counts and backs off like a refused one. A resource refusal is noted and the rest of the
+  work goes on; any other failure ends the tick, a corruption reported by the engine included.
+  `IndexScheduler::failures` lists at most sixteen failing or
+  refused subjects, with their error codes and counts, and says when the list left one out.
+- **Unreadable catalog rows.** A catalog row whose value cannot be decoded, or whose key is not
+  eight bytes, is left as it is. The scheduler reports it, passes over it when it looks for due jobs
+  and lists failed generations, and counts the tick like a refused one. The other readers treat the
+  two cases differently. With an undecodable value, the public due-job and reclamation calls fail.
+  History pruning checks every row for the records to keep once it has more finished job records
+  than its bound, and deletes nothing while it cannot read one, since that row may name any record:
+  the public call fails, and the scheduler holds its pruning without ending the tick, checking again
+  in each chunk. With a key of the wrong width and a readable value, the public due-job listing ignores the width, public reclamation fails only if the
+  row is `Failed`, and pruning runs as usual and keeps the record a `Failed` row names.
+- **A failed generation whose records cannot be read.** When the job record a `Failed` row names, the
+  row itself or the definition of its target cannot be decoded, the scheduler leaves that generation
+  as it is, reports it and retires the others. The public reclamation call fails instead. A damaged
+  job-id counter is shared by every generation and still ends the call and the tick.
+- **Unreadable job records.** The scheduler's pruning leaves a job record that cannot be decoded, or
+  a finished one whose key is not four bytes, as it is: it reports it, does not count it toward the
+  history bound and prunes the rest. The public pruning call fails on an undecodable record, and on a
+  damaged key once it has to list what to delete.
 - **User statements stay atomic.** An oversized supernode `DETACH DELETE` is **preflighted** and
   returns **`WriteTooLarge`** *before* it mutates the transaction (its self-loop counts once,
   ADR-052); atomic segmentation of one statement is intentionally **not** implied.
@@ -307,7 +331,8 @@ reported open and refuses nothing; only backup's space preflight enforces.
   caller that needs the exact failure or the store's health must look at the typed cause inside
   `PartialCompletion`. The work confirmed is that of earlier commits only: the `Reclaimed` list and
   the `Pruned` count leave out the chunk that failed. On a store that is still usable, calling again
-  is safe whether or not the writes landed; a `Corrupt` cause means it is not usable.
+  is safe whether or not the writes landed. A `Corrupt` cause that the engine reported means the
+  store cannot be relied on; one from a check Grax makes on its own rows may concern one record.
   So that the report itself needs no further allocation or reservation after the commit, a public
   call that has something to do also reserves the size of one `StorageError` before it asks for the
   write lane, beside its lists (for pruning, after the references are freed), and is refused like

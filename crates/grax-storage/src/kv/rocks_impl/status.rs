@@ -302,6 +302,27 @@ mod tests {
         (name, error.code())
     }
 
+    /// Nothing the engine reports is taken for one job's error, even where its text repeats the
+    /// text of one of Grax's own row checks.
+    #[test]
+    fn no_engine_status_is_one_jobs_error() {
+        let texts = [
+            "",
+            "block checksum mismatch",
+            "label_index key not 12 bytes",
+            "property-index key shorter than its fixed parts",
+            "index_catalog missing a row for ",
+        ];
+        for (kind, prefix, ..) in rows("Io", ("Corrupt", ErrorCode::Corruption)) {
+            for text in texts {
+                for site in every_site() {
+                    let error = classify(&kind, &format!("{prefix}{text}"), site);
+                    assert!(!crate::db::is_job_error(&error), "{error:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_kind_at_both_contexts() {
         use ErrorCode::{Busy, Corruption, IoError};

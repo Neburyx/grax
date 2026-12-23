@@ -1,9 +1,12 @@
 import { ERROR_CODES, type ErrorCode, TERMINAL_REASONS, type TerminalReason } from '@grax/wire';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execute } from '../src/execute.ts';
-import { createClient, type WorkerPort } from '../src/index.ts';
+import type { WorkerPort } from '../src/index.ts';
 import { classify } from '../src/outcome.ts';
 import type { RunEnd } from '../src/protocol.ts';
+import { closeClients, createClient } from './clients.ts';
+
+afterEach(closeClients);
 
 // Everything expected is written out here and not read from the table.
 const FAILED: ErrorCode[] = [

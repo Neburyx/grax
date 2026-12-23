@@ -44,6 +44,15 @@ export interface Run {
   close(): void;
 }
 
+/** `start` took nothing of its input and sent nothing: too many runs are not released. */
+export class RunRefused extends Error {
+  override readonly name = 'RunRefused';
+  readonly reason = 'too-many-runs';
+  constructor() {
+    super('run refused: too-many-runs');
+  }
+}
+
 /** How a run ended, and what that means for the statement. */
 export type RunResult = RunEnd & Verdict;
 
@@ -64,6 +73,11 @@ export interface WorkerPort {
 
 const startWorker = (): WorkerPort =>
   new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' }) as unknown as WorkerPort;
+
+/** The most runs of one tab that are not released, over every client of it. */
+const MAX_RUNS = 3;
+/** The runs that are not released, and those that `start` is still making. */
+let held = 0;
 
 /** A run that is not released. */
 interface Live {
@@ -242,11 +256,13 @@ export function createClient(spawn = startWorker) {
     const { status } = run;
     finish(run, { kind: 'failure', failure, status, ...(neverSent && { neverSent }) });
   };
-  /** Once for each run: its entry is gone with it. */
+  /** Once for each run: its entry is gone with it, and only here is its place given up. */
   const releaseRun = (id: number, released: Released = {}) => {
     const run = live.get(id);
+    if (!run) return;
     live.delete(id);
-    run?.release(released);
+    held--;
+    run.release(released);
   };
   /** The end of the client: once, and with what ended it first. */
   const shut = (failure: Failure) => {
@@ -314,25 +330,42 @@ export function createClient(spawn = startWorker) {
     dead = 'worker';
   }
 
+  type Input = { statement: string; mode: StatementMode; params?: Map<string, Cell> };
+  /** What is sent for this input. */
+  const request = (input: Input) => {
+    // Each is read once: what is sent is what the run says of itself. What reading it throws
+    // goes no further, as with everything else the input holds.
+    let taken: Input;
+    try {
+      const { statement, mode, params } = input;
+      taken = { statement, mode, params };
+    } catch {
+      throw new WireError('invalid-member');
+    }
+    const { statement, mode, params } = taken;
+    // Drawn here for every run and never taken from the caller, so none is used twice.
+    const queryHandle = newQueryHandle();
+    const body = encodeRequest({ queryHandle, statement, mode, params });
+    return { queryHandle, mode, body };
+  };
+
   return {
-    /** Throws before anything is sent for input that makes no request. */
-    start(
-      input: { statement: string; mode: StatementMode; params?: Map<string, Cell> },
-      sink: Sink,
-    ): Run {
-      // Drawn here for every run and never taken from the caller, so none is used twice.
-      const queryHandle = newQueryHandle();
-      // Each is read once: what is sent is what the run says of itself. What reading it throws
-      // goes no further, as with everything else the input holds.
-      let taken: typeof input;
+    /**
+     * Throws `RunRefused` while three runs of the tab are not released, and `WireError` for input
+     * that makes no request. Either way nothing is sent.
+     */
+    start(input: Input, sink: Sink): Run {
+      if (held >= MAX_RUNS) throw new RunRefused();
+      // Taken before the input is read: reading it can call `start` again.
+      held++;
+      let made: ReturnType<typeof request>;
       try {
-        const { statement, mode, params } = input;
-        taken = { statement, mode, params };
-      } catch {
-        throw new WireError('invalid-member');
+        made = request(input);
+      } catch (error) {
+        held--;
+        throw error;
       }
-      const { statement, mode, params } = taken;
-      const body = encodeRequest({ queryHandle, statement, mode, params });
+      const { queryHandle, mode, body } = made;
       const id = ++runs;
       // Neither is ever rejected. Both resolvers are set as the promises are made.
       let settle: Live['settle'];

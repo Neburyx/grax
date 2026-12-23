@@ -1,6 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
-import { createClient, type Run, type WorkerPort } from '../src/index.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Run, WorkerPort } from '../src/index.ts';
 import type { FromWorker, RunEnd, ToWorker } from '../src/protocol.ts';
+import { closeClients, createClient } from './clients.ts';
+
+afterEach(closeClients);
 
 const statement = { statement: 'RETURN 1', mode: 'read' } as const;
 const response = { type: 'response', status: 200 };
@@ -451,31 +454,33 @@ describe('the end of the worker', () => {
     expect(await other.released).toStrictEqual({});
   });
 
-  it('by a start that cannot be posted leaves that run alone unsent', async () => {
-    const { worker, start, say, happened } = setup();
-    const open = start();
-    const done = start();
-    say(done, response, header, complete(0));
-    const left = start();
-    left.close();
-    expect(await happened()).toEqual(['done 2 complete', 'done 3 aborted']);
-    worker.postMessage = () => {
-      throw new Error('gone');
-    };
-    const unsent = start();
-    // Run 4 was settled before it could be watched, so what it says is heard last.
-    expect(await happened()).toEqual([
-      'terminate',
-      'done 1 worker',
-      'released 1',
-      'released 2',
-      'released 3',
-      'done 4 worker unsent',
-      'released 4',
-    ]);
-    expect(await open.done).not.toHaveProperty('neverSent');
-    expect(await unsent.done).toMatchObject({ neverSent: true, state: 'failed' });
-  });
+  it.each<[string, (run: Run, say: Under['say']) => void]>([
+    ['done', (run, say) => say(run, response, header, complete(0))],
+    ['aborted', (run) => run.close()],
+  ])(
+    'by a start that cannot be posted, with one run %s, leaves it alone unsent',
+    async (how, end) => {
+      const { worker, start, say, happened } = setup();
+      const open = start();
+      end(start(), say);
+      expect(await happened()).toEqual([how === 'done' ? 'done 2 complete' : 'done 2 aborted']);
+      worker.postMessage = () => {
+        throw new Error('gone');
+      };
+      const unsent = start();
+      // Run 3 was settled before it could be watched, so what it says is heard last.
+      expect(await happened()).toEqual([
+        'terminate',
+        'done 1 worker',
+        'released 1',
+        'released 2',
+        'done 3 worker unsent',
+        'released 3',
+      ]);
+      expect(await open.done).not.toHaveProperty('neverSent');
+      expect(await unsent.done).toMatchObject({ neverSent: true, state: 'failed' });
+    },
+  );
 
   it.each<
     [string, () => { run: Run; watch: Under['watch']; happened: Under['happened'] }, string[]]

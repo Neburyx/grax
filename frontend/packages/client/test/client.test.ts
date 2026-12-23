@@ -1,6 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
-import { createClient, type WorkerPort } from '../src/index.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { WorkerPort } from '../src/index.ts';
 import type { FromWorker, RunEnd, ToWorker } from '../src/protocol.ts';
+import { closeClients, createClient } from './clients.ts';
+
+afterEach(closeClients);
 
 const statement = { statement: 'RETURN 1', mode: 'read' } as const;
 const response = { body: { kind: 'committed' } } as never;

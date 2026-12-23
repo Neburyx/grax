@@ -14,6 +14,9 @@ run whether the statement is complete, cut, committed, stopped, past its deadlin
 A run has two promises: `done` says how it ended, and `released` that nothing of it is outstanding
 any more. `close()` settles `done` at once; `released` waits until the request is gone, or the client
 is closed.
+At most three runs of a tab are not released, over all its clients: `start` refuses a fourth with
+`RunRefused` (reason `too-many-runs`) and sends nothing. `close()` alone does not make room;
+`released` does.
 `released` also says when that cancel request was answered in another wire version.
 The page's Stop button breaks off the request; it does not send the server's cancel request. Neither
 server lets the page be framed.

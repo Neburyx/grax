@@ -19,10 +19,9 @@ export interface Verdict {
 type Row = readonly [read: State, other: State];
 
 /**
- * Some rows hold only if a write that fails after its first staged change is rolled back as a
- * whole. A transaction that several writes share can otherwise commit what the failed one staged,
- * after its caller was told that it did not run. If that is not so, make these three `'unknown'`;
- * every such row, and no other, takes its value from here.
+ * Some rows hold only because a storage write that fails or unwinds after its first staged change
+ * makes its transaction rollback-only: one that several writes share then commits nothing that the
+ * failed one staged. Every such row, and no other, takes its value from here.
  */
 const ROLLED_BACK = { stopped: 'stopped', deadline: 'deadline', refused: 'failed' } as const;
 
@@ -46,19 +45,20 @@ const CODES: Record<ErrorCode, Row> = {
   UNKNOWN_PARAMETER: FAILED, // crates/grax-query/src/execute.rs:2023
   TYPE_ERROR: FAILED, // crates/grax-traverse/src/create.rs:316, mapped error.rs:62
   DDL_REQUIRES_AUTO_COMMIT: FAILED, // crates/grax-query/src/execute.rs:2009
-  WRITE_TOO_LARGE: FAILED, // crates/grax-storage/src/db.rs:4690, :6287
+  WRITE_TOO_LARGE: FAILED, // crates/grax-storage/src/db.rs:4730, :6325
   ARITHMETIC_OVERFLOW: FAILED, // crates/grax-traverse/src/aggregate.rs:144
-  NODE_NOT_FOUND: FAILED, // crates/grax-storage/src/db.rs:6314, :8001
-  MISSING_ENDPOINT: FAILED, // crates/grax-storage/src/db.rs:5627
-  INDEX_ENCODING_ERROR: FAILED, // crates/grax-storage/src/db.rs:5875, :6155
-  INDEX_ALREADY_EXISTS: FAILED, // crates/grax-storage/src/db.rs:6416
-  INDEX_NOT_FOUND: FAILED, // crates/grax-storage/src/db.rs:6516
+  NODE_NOT_FOUND: FAILED, // crates/grax-storage/src/db.rs:6352, :8039
+  MISSING_ENDPOINT: FAILED, // crates/grax-storage/src/db.rs:5680
+  INDEX_ENCODING_ERROR: FAILED, // crates/grax-storage/src/db.rs:5913, :6193
+  INDEX_ALREADY_EXISTS: FAILED, // crates/grax-storage/src/db.rs:6454
+  INDEX_NOT_FOUND: FAILED, // crates/grax-storage/src/db.rs:6554
   // These can follow changes that the same statement has staged.
-  EDGE_NOT_FOUND: ['failed', ROLLED_BACK.refused], // crates/grax-storage/src/db.rs:5732, :8057
-  NODE_HAS_EDGES: ['failed', ROLLED_BACK.refused], // crates/grax-storage/src/db.rs:5793
-  // Stopped before the commit, unless a write that failed partway hides behind the stop.
-  CANCELLED: ['stopped', ROLLED_BACK.stopped], // crates/grax-storage/src/db.rs:5351
-  DEADLINE_EXCEEDED: ['deadline', ROLLED_BACK.deadline], // crates/grax-storage/src/db.rs:5354
+  EDGE_NOT_FOUND: ['failed', ROLLED_BACK.refused], // crates/grax-storage/src/db.rs:5770, :8095
+  NODE_HAS_EDGES: ['failed', ROLLED_BACK.refused], // crates/grax-storage/src/db.rs:5831
+  // Nothing was committed: the stop is checked before the commit, and a write that failed partway
+  // has already made its transaction rollback-only.
+  CANCELLED: ['stopped', ROLLED_BACK.stopped], // crates/grax-storage/src/db.rs:5408
+  DEADLINE_EXCEEDED: ['deadline', ROLLED_BACK.deadline], // crates/grax-storage/src/db.rs:5411
   // A resent copy of a statement can get these two, and a commit can report `BUSY`.
   INVALID_ARGUMENT: UNKNOWN, // crates/grax-server/src/query_registry.rs:247, :581
   BUSY: UNKNOWN, // crates/grax-server/src/query_registry.rs:246, writer.rs:208

@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execute } from '../src/execute.ts';
-import { createClient, type Run, type WorkerPort } from '../src/index.ts';
+import type { Run, WorkerPort } from '../src/index.ts';
 import type { FromWorker, ToWorker } from '../src/protocol.ts';
+import { closeClients, createClient } from './clients.ts';
+
+afterEach(closeClients);
 
 const HANDLE = 'ABEiM0RVZneImaq7zN3u_w';
 const header = '{"kind":"header","format_version":2,"columns":["n"]}\n';
@@ -139,6 +142,7 @@ describe('the cancel request', () => {
       {
         pull(stream) {
           controller.abort();
+          // Native fetch would reject this read; delivering anyway is what reaches the check.
           stream.enqueue(new TextEncoder().encode(overRows));
         },
       },
@@ -295,7 +299,9 @@ describe('a cut run whose cancel is pending, through the page and the worker', (
       terminate: () => {
         ended = true;
         // A real worker's requests and timers end with it; this one is told to end its own.
-        void scope.onmessage?.({ data: { type: 'abort', runId: 1 } });
+        for (let runId = 1; runId <= 4; runId++) {
+          void scope.onmessage?.({ data: { type: 'abort', runId } });
+        }
         // Comes before the word of any release that was not made before this call.
         queueMicrotask(() => log.push('terminate'));
       },
@@ -369,6 +375,32 @@ describe('a cut run whose cancel is pending, through the page and the worker', (
     expect(log).toEqual(['terminate', 'released']);
     expect(calls[1]?.[1].signal.aborted).toBe(true);
     expect(seen).toStrictEqual({ released: {} });
+  });
+
+  it('keeps the place of each run whose cancel is pending', async () => {
+    const { client, run: first, calls } = await connected(unanswered);
+    const input = { statement: 'RETURN 1', mode: 'read' } as const;
+    const next = () => client.start(input, { header: () => {}, rows: () => {} });
+    const runs = [first, next(), next()];
+    const released: number[] = [];
+    for (const run of runs) void run.released.then(() => released.push(run.id));
+    await delivered();
+    for (const run of runs) expect(await run.done).toMatchObject({ kind: 'cut' });
+    const cancels = () =>
+      calls
+        .filter(([url]) => url === '/query/cancel')
+        .map(([, init]) => [JSON.parse(init.body as string).handle, init.signal.aborted]);
+    expect(cancels()).toEqual(runs.map((run) => [run.queryHandle, false]));
+    expect(next).toThrow('too-many-runs');
+    first.close();
+    // Closed is not released.
+    expect(next).toThrow('too-many-runs');
+    await delivered();
+    expect(released).toEqual([first.id]);
+    next();
+    expect(next).toThrow('too-many-runs');
+    client.close();
+    await delivered();
   });
 
   it('says of another version only at its release', async () => {

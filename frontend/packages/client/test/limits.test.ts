@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execute } from '../src/execute.ts';
-import { createClient, type WorkerPort } from '../src/index.ts';
+import type { WorkerPort } from '../src/index.ts';
 import type { FromWorker, RunEnd } from '../src/protocol.ts';
+import { closeClients, createClient } from './clients.ts';
+
+afterEach(closeClients);
 
 const HANDLE = 'ABEiM0RVZneImaq7zN3u_w';
 // The limits and every length here are written out, not taken from the client.

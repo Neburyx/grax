@@ -7,9 +7,9 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
-import { type AddressInfo, connect, createServer as createTcp } from 'node:net';
+import { type AddressInfo, connect, createServer as createTcp, type Socket } from 'node:net';
 import { text } from 'node:stream/consumers';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import { guard } from '../guard.ts';
 
 const servers: Server[] = [];
@@ -212,33 +212,35 @@ describe('forwarder', { timeout: 30_000 }, () => {
     const closed = new Promise<void>((done) => {
       ended = done;
     });
+    const taken: Socket[] = [];
     const upstream = createTcp((socket) => {
+      taken.push(socket);
       socket.on('data', (part) => {
         got += part;
         socket.end('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
       });
       socket.on('close', ended);
     }).listen(0, '127.0.0.1');
-    try {
-      await once(upstream, 'listening');
-      const judged = guard(new URL(`http://127.0.0.1:${(upstream.address() as AddressInfo).port}`));
-      const port = await listen((incoming, response) => judged(incoming, response, () => {}));
-      await raw(
-        port,
-        'GET /health HTTP/1.1',
-        `Host: 127.0.0.1:${port}`,
-        'Sec-Fetch-Site: same-origin',
-        'Connection: close',
-        framing,
-        '',
-        ...body,
-      );
-      await closed;
-      expect(got).toMatch(/^GET \/health [\s\S]*\r\n\r\n$/);
-      expect(got).not.toMatch(/POST|content-length|transfer-encoding/i);
-    } finally {
-      upstream.close();
-    }
+    onTestFinished(async () => {
+      for (const socket of taken) socket.destroy();
+      await new Promise((done) => upstream.close(done));
+    });
+    await once(upstream, 'listening');
+    const judged = guard(new URL(`http://127.0.0.1:${(upstream.address() as AddressInfo).port}`));
+    const port = await listen((incoming, response) => judged(incoming, response, () => {}));
+    await raw(
+      port,
+      'GET /health HTTP/1.1',
+      `Host: 127.0.0.1:${port}`,
+      'Sec-Fetch-Site: same-origin',
+      'Connection: close',
+      framing,
+      '',
+      ...body,
+    );
+    await closed;
+    expect(got).toMatch(/^GET \/health [\s\S]*\r\n\r\n$/);
+    expect(got).not.toMatch(/POST|content-length|transfer-encoding/i);
   });
 
   it('streams both ways', async () => {

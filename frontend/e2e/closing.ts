@@ -4,46 +4,78 @@ import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 export interface Own {
-  /** A server on a free loopback port; its origin. */
+  /** A server on a free loopback port; its origin. Refused once the clean-up has begun. */
   listen(listener: RequestListener): Promise<string>;
-  /** Something else to close. */
+  /** Something else to close: at once, if the clean-up has begun. */
   later(close: () => Promise<unknown>): void;
 }
 
-export async function closing<T>(body: (own: Own) => Promise<T>): Promise<T> {
+const OVER = 'the test is over: nothing more is listened on';
+
+/**
+ * `ended` is given the clean-up, for a runner to call when a test is over: one that is given up on
+ * leaves `body` waiting, and nothing else would then close what it started.
+ */
+export async function closing<T>(
+  body: (own: Own) => Promise<T>,
+  ended?: (close: () => Promise<void>) => void,
+): Promise<T> {
   const closers: (() => Promise<unknown>)[] = [];
+  /** Every closer that has been started, and what went wrong in those that failed. */
+  const started: Promise<unknown>[] = [];
+  const errors: unknown[] = [];
+  let begun = false;
+  let reported = false;
+  const start = (closer: () => Promise<unknown>) => {
+    started.push((async () => closer())().catch((error: unknown) => errors.push(error)));
+  };
+  const later = (closer: () => Promise<unknown>) => {
+    if (begun) start(closer);
+    else closers.push(closer);
+  };
+  /** Each call waits for all that has been started, by it or before it. */
+  const close = async () => {
+    begun = true;
+    for (const closer of closers.splice(0)) start(closer);
+    // More may be started while these are waited for.
+    for (let at = 0; at < started.length; at++) await started[at];
+  };
   const own: Own = {
     async listen(listener) {
+      if (begun) throw new Error(OVER);
       const server = createServer(listener);
-      // Before the start, so that no server can be left without one.
-      closers.push(
-        () =>
-          new Promise((done) => {
-            server.close(done);
-            server.closeAllConnections();
-          }),
-      );
       server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
+      const listening = once(server, 'listening');
+      later(async () => {
+        // Closed before it listens, a server would go on to listen.
+        await listening.catch(() => {});
+        await new Promise((done) => {
+          server.close(done);
+          server.closeAllConnections();
+        });
+      });
+      await listening;
+      if (begun) throw new Error(OVER);
       return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     },
-    later: (close) => void closers.push(close),
+    later,
   };
-  /** Every closer is started and waited for; the answer is what went wrong. */
-  const close = async () => {
-    const ends = await Promise.allSettled(closers.map(async (closer) => closer()));
-    return ends.flatMap((end) => (end.status === 'rejected' ? [end.reason] : []));
-  };
+  ended?.(async () => {
+    await close();
+    if (!reported && errors.length > 0) throw failures(errors);
+  });
   let made: T;
   try {
     made = await body(own);
   } catch (error) {
-    const more = await close();
+    await close();
+    reported = true;
     // The body's own error stays as it is, unless there is more to say; then it leads.
-    throw more.length === 0 ? error : failures([error, ...more], { cause: error });
+    throw errors.length === 0 ? error : failures([error, ...errors], { cause: error });
   }
-  const failed = await close();
-  if (failed.length > 0) throw failures(failed);
+  await close();
+  reported = true;
+  if (errors.length > 0) throw failures(errors);
   return made;
 }
 

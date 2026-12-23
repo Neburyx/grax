@@ -32,6 +32,14 @@ test.beforeAll(() => {
   program = buildServer(REPOSITORY, join(REPOSITORY, 'target/frontend/cargo'));
 });
 
+/** Closes what the case has left open: one that runs out of time may never come to do it itself. */
+let leftOpen = async () => {};
+test.afterEach(() => leftOpen());
+const cased = (body: Parameters<typeof closing>[0]) =>
+  closing(body, (close) => {
+    leftOpen = close;
+  });
+
 /**
  * One time limit for a group of steps, and no longer than one that it lies within: what is left, or
  * that it has passed.
@@ -137,7 +145,7 @@ function answered(rig: Awaited<ReturnType<typeof queued>>, status: number) {
 
 test('a queued read that Stop cancels is stopped, in the words of the server', async ({ page }) => {
   test.setTimeout(120_000);
-  await closing(async (own) => {
+  await cased(async (own) => {
     const rig = await queued(own, page, 'read');
     const end = group(15_000, 'the statement ends', rig.whole);
     await page.getByRole('button', { name: 'Stop' }).click({ timeout: end() });
@@ -166,7 +174,7 @@ test('a queued read that Stop cancels is stopped, in the words of the server', a
 
 test('a queued statement past its deadline on the server says so', async ({ page }) => {
   test.setTimeout(120_000);
-  await closing(async (own) => {
+  await cased(async (own) => {
     // Sooner than the page can ask: only a run that may write sends a deadline, of 20 s at least.
     const rig = await queued(own, page, 'auto', ['"timeout_ms":20000', '"timeout_ms":8000']);
     expect(rig.between.replaced()).toBe(1);
@@ -191,7 +199,7 @@ test('a queued statement past its deadline on the server says so', async ({ page
 });
 
 test('a write whose answer breaks off is unknown, and was stored', async ({ page, site }) => {
-  await closing(async (own) => {
+  await cased(async (own) => {
     const between = forwarder(site.database, { breakAt: 20 });
     own.later(async () => between.close());
     const served = await staticServer(DIST, await own.listen(between.listener));

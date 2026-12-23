@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { type IncomingMessage, request } from 'node:http';
-import { expect, it } from 'vitest';
+import { expect, it, onTestFinished } from 'vitest';
 import { closing } from '../../e2e/closing.ts';
 import { type Forwarding, forwarder } from '../../e2e/occupy.ts';
 
@@ -48,7 +48,7 @@ async function through(how: Forwarding, finished = true) {
     const first = await ask();
     const second = await ask();
     return { first, second, got, replaced: between.replaced(), kept: between.answer('h') };
-  });
+  }, onTestFinished);
 }
 
 const WHOLE = { status: 200, length: '10', text: '0123456789', complete: true };

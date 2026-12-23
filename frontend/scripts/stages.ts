@@ -6,6 +6,7 @@ import { pageLoad } from './browser.ts';
 import {
   type BrowserSuite,
   browserResults,
+  caseProblems,
   corpusProblems,
   entryScript,
   FULL_SIZE,
@@ -18,6 +19,7 @@ import {
   testFileProblems,
   testReportProblems,
   uncommittedServer,
+  unlistedTestFiles,
   unsupportedSources,
 } from './checks.ts';
 import { contentProblems } from './content.ts';
@@ -146,7 +148,7 @@ function types(): number {
 const TEST_PROJECTS = ['unit', 'fixtures'] as const;
 
 /** Runs one test project; every test it lists must run and pass. */
-async function testProject(project: string): Promise<number> {
+async function testProject(project: (typeof TEST_PROJECTS)[number]): Promise<number> {
   const tests = scannedTestSources(workspaceFiles());
   refuse((await Promise.all(tests.map((path) => testDisablers(path, read(path))))).flat());
 
@@ -164,6 +166,7 @@ async function testProject(project: string): Promise<number> {
     const files = JSON.parse(tool('vitest', args)) as { file: string }[];
     return files.map(({ file }) => relative(WORKSPACE, file));
   };
+  refuse(unlistedTestFiles(workspaceFiles()));
   refuse(testFileProblems(workspaceFiles(), { unit: taken('unit'), fixtures: taken('fixtures') }));
   const reporters = ['--reporter=default', '--reporter=json', `--outputFile.json=${report}`];
   tool('vitest', ['run', '--project', project, ...reporters]);
@@ -181,6 +184,13 @@ async function testProject(project: string): Promise<number> {
   );
   const names = listed.map((test) => `${test.file}: ${test.name}`);
   refuse(testReportProblems(names, results));
+  const passed = testResults.flatMap((file) =>
+    file.assertionResults
+      .filter(({ status }) => status === 'passed')
+      .map(() => relative(WORKSPACE, file.name)),
+  );
+  const files = listed.map(({ file }) => relative(WORKSPACE, file));
+  refuse(caseProblems(project, files, passed));
   if (project === 'fixtures') {
     const manifest = join(REPOSITORY, 'crates/grax-wire/fixtures/v2/manifest.json');
     const entries = JSON.parse(readFileSync(manifest, 'utf8')) as {
@@ -299,6 +309,10 @@ async function browser(fullSize = false): Promise<number> {
       results,
     ),
   );
+  // A report names each case by its spec first.
+  const fileOf = ({ name }: TestResult) => `e2e/${name.split(' > ')[0]}`;
+  const passed = results.filter(({ status }) => status === 'passed');
+  refuse(caseProblems('browser', listed.map(fileOf), passed.map(fileOf), fullSize));
   if (fullSize) {
     const record = join(OUTPUT, 'test-results/stream-full.json');
     refuse(

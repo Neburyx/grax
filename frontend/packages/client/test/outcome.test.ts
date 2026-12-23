@@ -1,10 +1,9 @@
 import { ERROR_CODES, type ErrorCode, TERMINAL_REASONS, type TerminalReason } from '@grax/wire';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { execute } from '../src/execute.ts';
-import type { WorkerPort } from '../src/index.ts';
 import { classify } from '../src/outcome.ts';
 import type { RunEnd } from '../src/protocol.ts';
-import { closeClients, createClient } from './clients.ts';
+import { closeClients } from './clients.ts';
+import { type Answer, ack, answers, connected } from './harness.ts';
 
 afterEach(closeClients);
 
@@ -170,7 +169,10 @@ describe('the outcome table', () => {
 });
 
 describe('the outcome of a run, from the bytes of its answer', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   const header = '{"kind":"header","format_version":2,"columns":["n"]}\n';
   const row = '{"kind":"row","values":[1]}\n';
@@ -183,23 +185,12 @@ describe('the outcome of a run, from the bytes of its answer', () => {
     `{"kind":"reason","reason":"cancelled","stats":{"rows_returned":${rows}}}`;
   const internal = error('INTERNAL_ERROR', 'An internal error occurred.');
 
-  /** The page's side and the worker's own run, joined as the messages between them would. */
   async function answered(mode: 'read' | 'write', answer: (handle: string) => string) {
-    let handle = '';
-    const port: WorkerPort = {
-      postMessage(message) {
-        if (message.type !== 'start') return;
-        handle = message.queryHandle;
-        void execute(message, new AbortController().signal, (data) => port.onmessage?.({ data }));
-      },
-      terminate() {},
-      onmessage: null,
-      onerror: null,
-      onmessageerror: null,
-    };
-    vi.stubGlobal('fetch', async () => new Response(answer(handle)));
-    const sink = { header() {}, rows() {} };
-    return createClient(() => port).start({ statement: 'RETURN 1', mode }, sink).done;
+    vi.useFakeTimers();
+    const statement: Answer = async (_, body = '') =>
+      new Response(answer(JSON.parse(body).query_handle));
+    const { run } = await connected(answers(ack), { mode, statement });
+    return run.done;
   }
 
   it.each<[string, (handle: string) => string, object, object]>([

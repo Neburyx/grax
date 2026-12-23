@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import type { RequestListener } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { closing } from '../../e2e/closing.ts';
 import {
   childState,
@@ -131,14 +131,18 @@ describe('server harness', { timeout: 3 * AMPLE }, () => {
     // Also when it never gets a port of its own.
     await expect(start('ok', { port: async () => port })).rejects.toThrow('AddrInUse');
     expect(alive(other.pid ?? 0)).toBe(true);
-    expect((await fetch(`http://127.0.0.1:${port}`)).ok).toBe(true);
+    expect(
+      (await fetch(`http://127.0.0.1:${port}`, { signal: AbortSignal.timeout(AMPLE) })).ok,
+    ).toBe(true);
     expect(databases()).toEqual([]);
   });
 
   it('does not take the answer of another for its own', async () => {
     const other = own(fake, 'ok', join(folder, 'taken'), '127.0.0.1:0');
     const port = Number((await once(other.stdout, 'data'))[0]);
-    expect((await fetch(`http://127.0.0.1:${port}`)).ok).toBe(true);
+    expect(
+      (await fetch(`http://127.0.0.1:${port}`, { signal: AbortSignal.timeout(AMPLE) })).ok,
+    ).toBe(true);
     const one = { port: async () => port, clock: clock() };
     await expect(start('silent', one)).rejects.toThrow('last: not listening;');
     expect([alive(other.pid ?? 0), databases()]).toEqual([true, []]);
@@ -388,7 +392,7 @@ describe('looks', { timeout: 3 * AMPLE }, () => {
       const port = Number(new URL(await listen((_, answer) => answer.end())).port);
       expect(listens(port, process.pid, AMPLE)).toBe(true);
       expect(listens(port, process.ppid, AMPLE)).toBe(false);
-    });
+    }, onTestFinished);
   });
 
   it('says nothing of an lsof that does not answer in its time', () => {
@@ -442,6 +446,6 @@ describe('looks', { timeout: 3 * AMPLE }, () => {
   ])('asks a %s server for its health', async (_, listener, limit, said) => {
     await closing(async ({ listen }) => {
       expect(await health(await listen(listener), limit)).toBe(said);
-    });
+    }, onTestFinished);
   });
 });

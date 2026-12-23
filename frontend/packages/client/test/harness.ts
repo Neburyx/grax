@@ -18,7 +18,8 @@ export const INVALID = 'The operation received an invalid argument.';
 export const error = (code: string, message: string, version = 2) =>
   `{"format_version":${version},"code":"${code}","message":"${message}"}`;
 
-export type Answer = (signal: AbortSignal) => Promise<Response>;
+/** `body` is that of the request answered. */
+export type Answer = (signal: AbortSignal, body?: string) => Promise<Response>;
 export const answers =
   (body: ConstructorParameters<typeof Response>[0], status = 200): Answer =>
   async () =>
@@ -53,7 +54,7 @@ export function serve(statement: string | Answer, cancel: Answer = answers(ack))
       statementAborted.push(calls[0]?.[1].signal.aborted);
       return cancel(init.signal);
     }
-    if (typeof statement !== 'string') return statement(init.signal);
+    if (typeof statement !== 'string') return statement(init.signal, String(init.body));
     return Promise.resolve(new Response(statement));
   });
   return Object.assign(calls, { statementAborted });

@@ -4,7 +4,7 @@ import { type AddressInfo, connect } from 'node:net';
 import { join } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { createServer, resolveConfig, type ViteDevServer } from 'vite';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { devProxy } from '../dev-proxy.ts';
 import { WORKSPACE } from '../repository.ts';
 
@@ -37,7 +37,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await server?.close();
   upstream.closeAllConnections();
-  upstream.close();
+  await new Promise((done) => upstream.close(done));
 });
 
 async function ask(method: string, path: string, headers: Record<string, string> = {}) {
@@ -60,6 +60,7 @@ async function upgrade(
   origin: string | undefined = `http://127.0.0.1:${to}`,
 ): Promise<string> {
   const socket = connect(to, '127.0.0.1');
+  onTestFinished(() => void socket.destroy());
   socket.write(
     [
       `GET ${path} HTTP/1.1`,
@@ -151,15 +152,12 @@ describe('development server', { timeout: 60_000 }, () => {
 
   it('takes the reload path from the resolved configuration', async () => {
     const moved = await createServer({ ...settings(), server: { port: 0, ws: { path: 'hot' } } });
-    try {
-      await moved.listen();
-      const at = (moved.httpServer?.address() as AddressInfo | undefined)?.port ?? 0;
-      const ping = (path: string) => upgrade(`127.0.0.1:${at}`, 'vite-ping', path, at);
-      expect(await ping('/hot')).toMatch(/^HTTP\/1\.1 101 /);
-      expect(await ping('/')).toBe('');
-    } finally {
-      await moved.close();
-    }
+    onTestFinished(() => moved.close());
+    await moved.listen();
+    const at = (moved.httpServer?.address() as AddressInfo | undefined)?.port ?? 0;
+    const ping = (path: string) => upgrade(`127.0.0.1:${at}`, 'vite-ping', path, at);
+    expect(await ping('/hot')).toMatch(/^HTTP\/1\.1 101 /);
+    expect(await ping('/')).toBe('');
   });
 
   it('refuses to listen anywhere else', async () => {

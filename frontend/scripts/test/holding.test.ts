@@ -2,7 +2,7 @@
 import { once } from 'node:events';
 import { createServer, type IncomingMessage, request, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { closing, type Own } from '../../e2e/closing.ts';
 import { type Holding, holding } from '../../e2e/holding.ts';
 
@@ -116,7 +116,7 @@ it('holds a whole body back when no line may pass', async () => {
     relay.release('h');
     await until(() => [got.text, got.ended]).toEqual(['whole\n', true]);
     expect(errors).toEqual([]);
-  });
+  }, onTestFinished);
 });
 
 it('does not let the end pass what is held, when both came in one piece', async () => {
@@ -136,7 +136,7 @@ it('does not let the end pass what is held, when both came in one piece', async 
     // A connection that ended with its answer has not left it.
     await until(() => answers[0]?.destroyed).toBe(true);
     expect([relay.left('h'), errors]).toEqual([false, []]);
-  });
+  }, onTestFinished);
 });
 
 it('passes on so many bytes of an answer that it reads whole, and never ends it', async () => {
@@ -165,7 +165,7 @@ it('passes on so many bytes of an answer that it reads whole, and never ends it'
     outgoing.destroy();
     await until(() => [relay.left('h'), relay.held()]).toEqual([true, []]);
     expect(errors).toEqual([]);
-  });
+  }, onTestFinished);
 });
 
 it('gives a silent answer nothing, not even its headers', async () => {
@@ -187,7 +187,7 @@ it('gives a silent answer nothing, not even its headers', async () => {
     outgoing.destroy();
     // The relay sees the connection close, and this side its own error: neither waits for the other.
     await until(() => [relay.left('h'), relay.held(), errors]).toEqual([true, [], ['ECONNRESET']]);
-  });
+  }, onTestFinished);
 });
 
 it.each<[string, Holding, string, string]>([
@@ -216,7 +216,7 @@ it.each<[string, Holding, string, string]>([
       false,
       [],
     ]);
-  });
+  }, onTestFinished);
 });
 
 it('reads no faster than the browser takes, and passes on the rest when released', async () => {
@@ -248,7 +248,7 @@ it('reads no faster than the browser takes, and passes on the rest when released
     relay.release('h');
     await once(response, 'end', { signal });
     expect([size, tail.endsWith('\n4\n'), errors]).toEqual([4 + TOTAL + 3, true, []]);
-  });
+  }, onTestFinished);
 });
 
 it('lets a buffer that has emptied lift no hold', async () => {
@@ -268,7 +268,7 @@ it('lets a buffer that has emptied lift no hold', async () => {
     relay.release('h');
     await until(() => [got.text, got.ended]).toEqual(['1\n2\n3\n4\n', true]);
     expect(errors).toEqual([]);
-  });
+  }, onTestFinished);
 });
 
 it.each([true, false].flatMap((keep) => [true, false].map((released) => ({ released, keep }))))(
@@ -306,7 +306,7 @@ it.each([true, false].flatMap((keep) => [true, false].map((released) => ({ relea
       await until(() => upstream.destroyed).toBe(true);
       // Only a request with no answer yet fails when the browser gives it up.
       expect(errors).toEqual(released ? [] : ['ECONNRESET']);
-    });
+    }, onTestFinished);
   },
 );
 
@@ -322,7 +322,7 @@ it('closes a request that has no answer yet, though the browser left it', async 
     expect(asked[0]?.destroyed).toBe(false);
     relay.close();
     await until(() => asked.map((response) => response.destroyed)).toEqual([true, true]);
-  });
+  }, onTestFinished);
 });
 
 it('ends a request whose body is no statement, and goes on', async () => {
@@ -338,5 +338,5 @@ it('ends a request whose body is no statement, and goes on', async () => {
     const got = await reading(post());
     await until(() => [got.text, relay.held()]).toEqual(['a\nb\n', ['h']]);
     expect(errors).toEqual(['ECONNRESET']);
-  });
+  }, onTestFinished);
 });

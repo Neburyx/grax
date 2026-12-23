@@ -23,8 +23,8 @@
 //! the scheduler's shared state (the post-commit wake target), so there is no `Arc` cycle: the
 //! scheduler strongly owns the storage handle and its worker; the core does not own the scheduler.
 
-use crate::db::{is_job_error, SegmentOutcome, Start};
-use crate::{Database, IndexJobId, StorageError};
+use crate::db::{is_job_error, SegmentOutcome, Skipped, Start};
+use crate::{Database, Generation, IndexId, IndexJobId, StorageError};
 use grax_core::{CancellationToken, ErrorCode, MemoryOwner, Reservation};
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
@@ -565,6 +565,11 @@ pub enum FailureSubject {
     Job(IndexJobId),
     /// A catalog row that cannot be read.
     CatalogRow(RowKey),
+    /// A failed generation that cannot be retired: one of its own records cannot be read.
+    Generation {
+        index: IndexId,
+        generation: Generation,
+    },
     /// Retiring failed generations, where the failure names no job.
     Reclamation,
     /// Listing the jobs that are due.
@@ -733,8 +738,8 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// history pruning) commits, rolls back or fails, and a read outside the lane, such as the scan that
 /// lists what reclamation will retire or pruning will delete, runs to its end.
 /// A resource refusal of any step is noted and the sweep carries on with the rest, as it does past a
-/// segment that failed on its own job's data ([`is_job_error`]) and a catalog row that cannot be read,
-/// which is left as it is; any other error ends it.
+/// segment that failed on its own job's data ([`is_job_error`]), a catalog row that cannot be read and
+/// a generation whose own records cannot be, which are left as they are; any other error ends it.
 /// `position` is where the next sweep must begin: the start
 /// of the batch being consumed, then the key after the last one examined; a sweep that ends early
 /// leaves it at the first job it did not finish, and a complete one resets it.
@@ -755,12 +760,19 @@ fn run_tick(
 ) -> Result<TickReport, StorageError> {
     shared.failure_log().begin();
     let skipped = Cell::new(false);
-    let skip_row = |key: &[u8], error: &StorageError| {
+    let pass_over = |what: Skipped<'_>, error: &StorageError| {
         skipped.set(true);
-        let subject = FailureSubject::CatalogRow(RowKey::of(key));
+        let subject = match what {
+            Skipped::CatalogRow(key) => FailureSubject::CatalogRow(RowKey::of(key)),
+            Skipped::Generation(index, generation) => FailureSubject::Generation {
+                index: IndexId(index),
+                generation: Generation(generation),
+            },
+            Skipped::OversizedGeneration => FailureSubject::Reclamation,
+        };
         shared.failure_log().record(subject, error.code());
     };
-    let mut result = sweep(db, shared, batch_size, position, &skip_row);
+    let mut result = sweep(db, shared, batch_size, position, &pass_over);
     if let Ok(report) = &mut result {
         report.unfinished |= skipped.get();
     }
@@ -780,7 +792,7 @@ fn sweep(
     shared: &SchedulerShared,
     batch_size: u64,
     position: &mut Option<Start>,
-    skip: &dyn Fn(&[u8], &StorageError),
+    skip: &dyn Fn(Skipped<'_>, &StorageError),
 ) -> Result<TickReport, StorageError> {
     // Every maintenance acquisition passes the shutdown token (Slice 03), so one still queued for the
     // write lane when shutdown is requested is cancelled promptly rather than blocking behind a
@@ -1546,6 +1558,95 @@ mod phase5_tests {
             Database::open_with_limits(path, limits).map(Arc::new)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_reported_generation_stays_while_reclamation_is_refused() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-generation-kept").unwrap(),
+        );
+        let mut made = (0, 0);
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let db = Database::create(path)?;
+            made = failed_backfill(&db, 1);
+            drop(db);
+            let options = rocksdb::Options::default();
+            let families = rocksdb::DB::list_cf(&options, path).unwrap();
+            let raw = rocksdb::DB::open_cf(&options, path, &families).unwrap();
+            {
+                let definitions = raw.cf_handle("index_by_definition").unwrap();
+                let key = [1u32.to_be_bytes(), 1u32.to_be_bytes()].concat();
+                raw.put_cf(&definitions, key, [1, 2, 3]).unwrap();
+            }
+            drop(raw);
+            Database::open(path).map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let shared = SchedulerShared::new();
+        let kept = failure(
+            FailureSubject::Generation {
+                index: crate::IndexId(made.0),
+                generation: crate::Generation(made.1),
+            },
+            ErrorCode::CodecError,
+            1,
+        );
+        run_tick(db, &shared, 4, &mut None).unwrap();
+        assert_eq!(report_of(&shared).entries, [kept]);
+        db.refuse_next_maintenance_admission_for_test();
+
+        run_tick(db, &shared, 4, &mut None).unwrap();
+
+        let refused = failure(FailureSubject::Reclamation, ErrorCode::ResourceLimit, 1);
+        assert_eq!(report_of(&shared).entries, [kept, refused]);
+    }
+
+    #[test]
+    fn an_oversized_generation_is_reported_although_a_later_failure_ends_the_call() {
+        let plan = FaultPlan::new();
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("tick-oversized-then-fault").unwrap(),
+        );
+        let limits = crate::WriteLimits {
+            max_write_bytes: 4096,
+            ..Default::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let memory = crate::MemoryConfig::default();
+            Database::create_with_fault_plan_and_config_for_test(path, plan.clone(), limits, memory)
+                .map(Arc::new)
+        })
+        .unwrap();
+        let db = owned.handle();
+        let (index, generation) = failed_backfill(db, 1);
+        failed_backfill(db, 2);
+        let mut row = db
+            .snapshot_read()
+            .unwrap()
+            .index_catalog(index, generation)
+            .unwrap()
+            .unwrap();
+        // The longest text the limit admits for the row alone: retiring the generation writes
+        // the row again along with other records, which is then over the limit.
+        let admitted = (0..4096).rev().any(|length| {
+            row.error = Some("x".repeat(length));
+            let w = db.begin_write().unwrap();
+            let (index, generation) = (crate::IndexId(index), crate::Generation(generation));
+            w.set_index_catalog(index, generation, &row).is_ok() && w.commit().is_ok()
+        });
+        assert!(admitted);
+        lane_is_free(db);
+        let shared = SchedulerShared::new();
+        plan.arm_next_commit_failure_with_payload("planted after the refusal");
+
+        let result = run_tick(db, &shared, 4, &mut None);
+
+        assert!(matches!(result, Err(StorageError::Io(_))));
+        let report = report_of(&shared);
+        let refused = failure(FailureSubject::Reclamation, ErrorCode::WriteTooLarge, 1);
+        assert_eq!(report.entries, [refused]);
+        assert_eq!(report.ended_by, Some(ErrorCode::IoError));
     }
 
     /// The wait grows with each refused tick, up to its maximum, and work made between ticks is

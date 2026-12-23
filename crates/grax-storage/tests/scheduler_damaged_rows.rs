@@ -733,3 +733,108 @@ fn damaged_catalog_keys_neither_end_the_walk_nor_stop_the_listing() {
     assert_eq!(catalog_rows(db, |k| k == retired), []);
     assert_eq!(catalog_rows(db, damaged), before);
 }
+
+fn value_of(rows: &StoreRows, name: &str, key: &[u8]) -> Vec<u8> {
+    let row = family(rows, name).iter().find(|(k, _)| k == key);
+    row.unwrap_or_else(|| panic!("no row in {name}")).1.clone()
+}
+
+/// The record of a failed generation that reclamation cannot read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unreadable {
+    JobRecord,
+    Definition,
+}
+
+#[test]
+fn a_failed_generation_with_an_unreadable_record_is_left_while_the_others_are_retired() {
+    for what in [Unreadable::JobRecord, Unreadable::Definition] {
+        let seed = |db: &Database| [1, 2, 3].map(|label| failed_target(db, label));
+        let tag = format!("dr-reclaim-{what:?}").to_lowercase();
+        let (owned, [_, damaged, _]) = damaged_store(
+            &tag,
+            WriteLimits::default(),
+            seed,
+            |path, targets| match what {
+                Unreadable::JobRecord => {
+                    let key = targets[1].job.get().to_be_bytes();
+                    plant(path, "index_jobs", &key, &[0xff]);
+                }
+                Unreadable::Definition => {
+                    // The definition of label 2's property, three bytes long instead of eight.
+                    let key = [2u32.to_be_bytes(), PROP.0.to_be_bytes()].concat();
+                    plant(path, "index_by_definition", &key, &[1, 2, 3]);
+                }
+            },
+        );
+        let db = owned.handle();
+        let before = db.store_rows_for_test().unwrap();
+        assert!(db.reclaim_failed_generations().is_err(), "{what:?}");
+        assert_eq!(db.store_rows_for_test().unwrap(), before, "{what:?}");
+
+        let mut scheduler = first_tick(db);
+        let report = scheduler.failures();
+        scheduler.stop();
+
+        let expected = SchedulerFailure {
+            subject: FailureSubject::Generation {
+                index: damaged.index,
+                generation: damaged.generation,
+            },
+            code: ErrorCode::CodecError,
+            consecutive: 1,
+        };
+        assert_eq!(report.entries, [expected], "{what:?}");
+        // History pruning decodes every job record, so the damaged one still ends the tick there.
+        let ended_by = (what == Unreadable::JobRecord).then_some(ErrorCode::CodecError);
+        assert_eq!(report.ended_by, ended_by, "{what:?}");
+        let after = db.store_rows_for_test().unwrap();
+        let definition = [2u32.to_be_bytes(), PROP.0.to_be_bytes()].concat();
+        let stored = |rows: &StoreRows| value_of(rows, "index_by_definition", &definition);
+        assert_eq!(stored(&after), stored(&before), "{what:?}");
+        // One cleanup job for each generation retired, and none for the one left.
+        let next_job = |rows: &StoreRows| {
+            let value = value_of(rows, "meta", b"next_index_job_id");
+            u64::from_be_bytes(value.try_into().unwrap())
+        };
+        assert_eq!(next_job(&after), next_job(&before) + 2, "{what:?}");
+        // The catalog rows left are the damaged generation's alone, and it is as it was.
+        let kept = [(damaged.catalog_key(), ())];
+        let catalog: Vec<_> = family(&after, "index_catalog")
+            .iter()
+            .map(|(key, _)| (key.clone(), ()))
+            .collect();
+        assert_eq!(catalog, kept, "{what:?}");
+        assert_eq!(
+            generation_rows(&after, &damaged),
+            generation_rows(&before, &damaged),
+            "{what:?}"
+        );
+    }
+}
+
+#[test]
+fn a_damaged_job_id_counter_ends_reclamation_with_nothing_retired() {
+    let seed = |db: &Database| [1, 2].map(|label| failed_target(db, label));
+    let (owned, targets) = damaged_store(
+        "dr-reclaim-counter",
+        WriteLimits::default(),
+        seed,
+        |path, _| {
+            plant(path, "meta", b"next_index_job_id", &[1]);
+        },
+    );
+    let db = owned.handle();
+    let before = db.store_rows_for_test().unwrap();
+
+    let mut scheduler = first_tick(db);
+    let report = scheduler.failures();
+    scheduler.stop();
+
+    assert_eq!(report.ended_by, Some(ErrorCode::Corruption));
+    assert_eq!(report.entries, []);
+    assert_eq!(db.store_rows_for_test().unwrap(), before);
+    for target in &targets {
+        assert_eq!(state(db, target), IndexState::Failed);
+    }
+}

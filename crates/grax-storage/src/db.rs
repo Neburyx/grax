@@ -2773,7 +2773,7 @@ impl Database {
         until: Option<Start>,
         capacity: usize,
         resume: &mut Option<[u8; 8]>,
-        skip: SkipRow<'_>,
+        skip: SkipSink<'_>,
     ) -> Result<DueBatch, StorageError> {
         #[cfg(any(test, feature = "fault-injection"))]
         self.core.due_batches.fetch_add(1, Ordering::AcqRel);
@@ -2847,8 +2847,10 @@ impl Database {
     /// call returns them.
     ///
     /// The listing reads and decodes every catalog row and each job record a `Failed` row names, so
-    /// such a row that cannot be read fails the call before the write lane is asked for. The
-    /// scheduler's own call leaves an unreadable catalog row alone, reports it and lists the rest.
+    /// such a row that cannot be read fails the call before the write lane is asked for. A
+    /// generation's definition is read as it is retired, so one that cannot be read fails the call
+    /// there. The scheduler's own call leaves an unreadable catalog row, or a generation whose row,
+    /// job record or definition cannot be decoded, alone, reports it and goes on with the rest.
     ///
     /// # Errors
     ///
@@ -2906,7 +2908,7 @@ impl Database {
     pub(crate) fn reclaim_failed_generations_controlled(
         &self,
         cancel: &CancellationToken,
-        skip: SkipRow<'_>,
+        skip: SkipSink<'_>,
     ) -> Result<Option<StagedList<IndexJobId>>, StorageError> {
         self.reclaim_failed_generations_inner(Some(cancel), None, skip)
             .map_err(|stop| stop.failure.error)
@@ -2918,7 +2920,7 @@ impl Database {
         &self,
         cancel: Option<&CancellationToken>,
         report: Option<&mut Option<ReportSlot>>,
-        skip: SkipRow<'_>,
+        skip: SkipSink<'_>,
     ) -> Result<Option<StagedList<IndexJobId>>, ReclaimStop> {
         let unstarted = |error: StorageError| ReclaimStop {
             ids: None,
@@ -2945,7 +2947,7 @@ impl Database {
                     })
                 }
             };
-            match Self::run_reclaim_admitted_phase(w, scope)? {
+            match Self::run_reclaim_admitted_phase(w, scope, skip)? {
                 ReclaimStep::More(rest) => scope = rest,
                 ReclaimStep::Done(ids) => return Ok(Some(ids)),
             }
@@ -2960,7 +2962,7 @@ impl Database {
     /// their cleanup jobs. `None` if there is none.
     fn capture_reclaim_scope(
         &self,
-        skip: SkipRow<'_>,
+        skip: SkipSink<'_>,
     ) -> Result<Option<ReclaimScope>, StorageError> {
         let snapshot = self.snapshot_read()?;
         if !any_catalog_row_in_state(snapshot.lease(), IndexState::Failed, skip)? {
@@ -2992,6 +2994,7 @@ impl Database {
     fn run_reclaim_admitted_phase(
         w: WriteTxn<'_>,
         scope: ReclaimScope,
+        skip: SkipSink<'_>,
     ) -> Result<ReclaimStep, ReclaimStop> {
         let ReclaimScope {
             frontier,
@@ -3002,8 +3005,14 @@ impl Database {
         let confirmed = ids.items.len();
         #[cfg(any(test, feature = "fault-injection"))]
         segment_budget::claim_write_end(w.identity());
-        let chunk =
-            retire_listed_generations(&w, &frontier.items, &mut next, &mut ids.items, &mut skipped);
+        let chunk = retire_listed_generations(
+            &w,
+            &frontier.items,
+            &mut next,
+            &mut ids.items,
+            &mut skipped,
+            skip,
+        );
         #[cfg(any(test, feature = "fault-injection"))]
         w.core.park_maintenance_commit();
         let failure = match chunk {
@@ -6802,15 +6811,28 @@ pub(crate) enum Start {
     After([u8; 8]),
 }
 
-/// What a reader does with a catalog row it cannot read: with a sink it reports the row's key and
-/// the failure and passes over it, leaving it as it is; without one the failure is returned.
-pub(crate) type SkipRow<'a> = Option<&'a dyn Fn(&[u8], &StorageError)>;
+/// What a maintenance reader left as it is, to go on with the rest.
+pub(crate) enum Skipped<'a> {
+    /// A catalog row that cannot be read, by its key.
+    CatalogRow(&'a [u8]),
+    /// A `Failed` generation one of whose own records cannot be decoded.
+    Generation(u32, u32),
+    /// A generation whose retirement alone is over the write limits.
+    OversizedGeneration,
+}
 
-fn skip_row(skip: SkipRow<'_>, key: &[u8], error: StorageError) -> Result<(), StorageError> {
+/// Where a reader reports what it passes over. Without one, a failure to read is returned.
+pub(crate) type SkipSink<'a> = Option<&'a dyn Fn(Skipped<'_>, &StorageError)>;
+
+fn pass_over(
+    skip: SkipSink<'_>,
+    what: Skipped<'_>,
+    error: StorageError,
+) -> Result<(), StorageError> {
     let Some(report) = skip else {
         return Err(error);
     };
-    report(key, &error);
+    report(what, &error);
     Ok(())
 }
 
@@ -6823,7 +6845,7 @@ fn walk_due_jobs(
     until: Option<Start>,
     take: usize,
     visit: &mut dyn FnMut(IndexJobId),
-    skip: SkipRow<'_>,
+    skip: SkipSink<'_>,
 ) -> Result<Option<[u8; 8]>, StorageError> {
     let start = match &from {
         Some(Start::At(key)) => TraversalBound::Included(LogicalValue::Bytes(key)),
@@ -6844,7 +6866,7 @@ fn walk_due_jobs(
         let Ok(key) = <[u8; 8]>::try_from(entry.key()) else {
             // No resume position can name such a key, so it does not count toward the batch.
             let error = StorageError::Corrupt("index_catalog key not 8 bytes".to_owned());
-            skip_row(skip, entry.key(), error)?;
+            pass_over(skip, Skipped::CatalogRow(entry.key()), error)?;
             continue;
         };
         examined += 1;
@@ -6852,7 +6874,7 @@ fn walk_due_jobs(
         let row: CatalogRow = match decode(entry.value()) {
             Ok(row) => row,
             Err(error) => {
-                skip_row(skip, &key, error)?;
+                pass_over(skip, Skipped::CatalogRow(&key), error)?;
                 continue;
             }
         };
@@ -6874,14 +6896,14 @@ fn walk_due_jobs(
 fn any_catalog_row_in_state(
     snapshot: &SnapshotLease,
     state: IndexState,
-    skip: SkipRow<'_>,
+    skip: SkipSink<'_>,
 ) -> Result<bool, StorageError> {
     let mut cursor = snapshot.traverse(CfId::IndexCatalog, TraversalBounds::UNBOUNDED)?;
     while let Some(entry) = cursor.next_entry()? {
         let row: CatalogRow = match decode(entry.value()) {
             Ok(row) => row,
             Err(error) => {
-                skip_row(skip, entry.key(), error)?;
+                pass_over(skip, Skipped::CatalogRow(entry.key()), error)?;
                 continue;
             }
         };
@@ -6964,18 +6986,33 @@ fn retire_listed_generations(
     next: &mut usize,
     ids: &mut Vec<IndexJobId>,
     skipped: &mut Option<StorageError>,
+    skip: SkipSink<'_>,
 ) -> Result<(), StorageError> {
     let mut budget = SegmentBudget::new(w.core.limits);
     let confirmed = ids.len();
     while let Some(&(index_id, generation)) = frontier.get(*next) {
-        let Some(plan) = plan_reclaim_failed_generation(w.session(), index_id, generation)? else {
-            *next += 1;
-            continue;
+        let target = match read_reclaim_target(w.session(), index_id, generation) {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                *next += 1;
+                continue;
+            }
+            Err(error @ StorageError::Codec(_)) => {
+                pass_over(skip, Skipped::Generation(index_id, generation), error)?;
+                *next += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
         };
+        let plan = plan_reclaim_failed_generation(w.session(), index_id, generation, target)?;
         match budget.charge(plan.cost) {
             Ok(()) => {}
             // Nothing is charged yet, so the refusal is of this generation's own writes.
             Err(refused) if ids.len() == confirmed => {
+                // Told now: a later failure takes this refusal's place in the call's result.
+                if let Some(report) = skip {
+                    report(Skipped::OversizedGeneration, &refused);
+                }
                 skipped.get_or_insert(refused);
                 *next += 1;
                 continue;
@@ -6993,7 +7030,7 @@ fn retire_listed_generations(
 /// Every `(IndexId, Generation)` whose `Failed` row names a job record that exists.
 fn for_each_reclaimable(
     snapshot: &SnapshotRead,
-    skip: SkipRow<'_>,
+    skip: SkipSink<'_>,
     mut visit: impl FnMut((u32, u32)),
 ) -> Result<(), StorageError> {
     let mut cursor = snapshot
@@ -7003,7 +7040,7 @@ fn for_each_reclaimable(
         let row: CatalogRow = match decode(entry.value()) {
             Ok(row) => row,
             Err(error) => {
-                skip_row(skip, entry.key(), error)?;
+                pass_over(skip, Skipped::CatalogRow(entry.key()), error)?;
                 continue;
             }
         };
@@ -7012,12 +7049,18 @@ fn for_each_reclaimable(
         }
         let Ok(key) = <[u8; 8]>::try_from(entry.key()) else {
             let error = StorageError::Corrupt("index_catalog key is not 8 bytes".to_owned());
-            skip_row(skip, entry.key(), error)?;
+            pass_over(skip, Skipped::CatalogRow(entry.key()), error)?;
             continue;
         };
         if let Some(job_id) = reclaim_reference(&row) {
-            if snapshot.index_job(job_id.get())?.is_some() {
-                visit(split_gen(&key));
+            match snapshot.index_job(job_id.get()) {
+                Ok(Some(_)) => visit(split_gen(&key)),
+                Ok(None) => {}
+                Err(error @ StorageError::Codec(_)) => {
+                    let (index_id, generation) = split_gen(&key);
+                    pass_over(skip, Skipped::Generation(index_id, generation), error)?;
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -7061,12 +7104,20 @@ struct ReclaimPlan {
     cost: WriteCost,
 }
 
-/// Reads what [`apply_reclaim_failed_generation`] would write, or `None` if it writes nothing.
-fn plan_reclaim_failed_generation(
+/// The records of one generation that retiring it reads.
+struct ReclaimTarget {
+    row: CatalogRow,
+    old_job: JobRecord,
+    /// The definition of its target still points at it.
+    still_mapped: bool,
+}
+
+/// Reads the generation's own records, or `None` if it is not to be retired.
+fn read_reclaim_target(
     session: &SelectedWriteSession<'_>,
     index_id: u32,
     generation: u32,
-) -> Result<Option<ReclaimPlan>, StorageError> {
+) -> Result<Option<ReclaimTarget>, StorageError> {
     let Some(row) = crate::read::index_catalog(session, index_id, generation)? else {
         return Ok(None);
     };
@@ -7079,6 +7130,26 @@ fn plan_reclaim_failed_generation(
     let (label, prop) = (old_job.label.get(), old_job.prop.get());
     let still_mapped = crate::read::index_definition(session, label, prop)?
         == Some((IndexId(index_id), Generation(generation)));
+    Ok(Some(ReclaimTarget {
+        row,
+        old_job,
+        still_mapped,
+    }))
+}
+
+/// Prices and builds what [`apply_reclaim_failed_generation`] would write.
+fn plan_reclaim_failed_generation(
+    session: &SelectedWriteSession<'_>,
+    index_id: u32,
+    generation: u32,
+    target: ReclaimTarget,
+) -> Result<ReclaimPlan, StorageError> {
+    let ReclaimTarget {
+        row,
+        old_job,
+        still_mapped,
+    } = target;
+    let (label, prop) = (old_job.label.get(), old_job.prop.get());
     let cleanup_job_id = u32::try_from(crate::read::meta_u64(session, M_NEXT_INDEX_JOB)?)
         .map_err(|_| StorageError::CounterOverflow(M_NEXT_INDEX_JOB))?;
     let job = JobRecord {
@@ -7108,13 +7179,13 @@ fn plan_reclaim_failed_generation(
     cost.add(1, 4 + encode(&job)?.len() as u64);
     cost.add(1, 8 + encode(&row)?.len() as u64);
 
-    Ok(Some(ReclaimPlan {
+    Ok(ReclaimPlan {
         withdraw: still_mapped.then_some((label, prop)),
         cleanup_job_id,
         job,
         row,
         cost,
-    }))
+    })
 }
 
 /// Retire one bare `Failed` generation to `Dropping` with a fresh cleanup job (see
@@ -7124,9 +7195,10 @@ fn plan_reclaim_failed_generation(
 /// original create job's own record (`index_by_definition` may already point somewhere else, or
 /// nowhere, by the time this runs — the job record is the one place that target reliably survives,
 /// same reasoning as `DROP INDEX`'s withdrawal, see [`JobRecord`]'s doc comment). `plan` must come
-/// from [`plan_reclaim_failed_generation`] over this same transaction, which re-reads the row and
-/// plans nothing if it is no longer `Failed` or has no attributable driving job. Returns the
-/// cleanup job's id. Neutral over the selected write session: the plan reads through
+/// from [`plan_reclaim_failed_generation`] over this same transaction, for a target that
+/// [`read_reclaim_target`] read there: it re-reads the row and gives none if it is no longer
+/// `Failed` or has no attributable driving job. Returns the cleanup job's id. Neutral over the
+/// selected write session: the two read through
 /// `crate::read::index_catalog`/`index_definition` and `ddl_read_registered_job`, and the writes
 /// here go through `ddl_remove_index_definition`/`ddl_alloc_u32`/`ddl_set_index_job`/
 /// `ddl_set_index_catalog` — the same neutral helpers `apply_create_index`/`apply_drop_index`
@@ -10225,7 +10297,7 @@ mod phase5_tests {
         w: WriteTxn<'_>,
         scope: ReclaimScope,
     ) -> Result<StagedList<IndexJobId>, StorageError> {
-        match Database::run_reclaim_admitted_phase(w, scope) {
+        match Database::run_reclaim_admitted_phase(w, scope, None) {
             Ok(ReclaimStep::Done(ids)) => Ok(ids),
             Ok(ReclaimStep::More(_)) => panic!("more than one chunk"),
             Err(stop) => Err(stop.failure.error),
@@ -10399,6 +10471,66 @@ mod phase5_tests {
             [IndexState::Failed; 2]
         );
         drop(read);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn a_row_damaged_after_the_listing_is_left_while_the_rest_of_the_scope_is_retired() {
+        let owned = reclaimable("reclaim-scope-damaged", 3);
+        let db = owned.handle();
+        let scope = db.capture_reclaim_scope(None).unwrap().unwrap();
+        let listed = scope.frontier.items.clone();
+        let damaged = listed[1];
+        let w = db.begin_write().unwrap();
+        w.batch()
+            .unwrap()
+            .blind_put(
+                CfId::IndexCatalog,
+                LogicalValue::Bytes(&catalog_key(damaged)),
+                LogicalValue::Bytes(&[0xff]),
+            )
+            .unwrap();
+        w.commit().unwrap();
+        let damaged_row = || {
+            let rows = db.store_rows_for_test().unwrap();
+            let (_, catalog) = rows.iter().find(|(f, _)| *f == "index_catalog").unwrap();
+            let key = catalog_key(damaged);
+            catalog.iter().find(|(k, _)| k == &key).unwrap().1.clone()
+        };
+        let left = damaged_row();
+        let reported = std::cell::RefCell::new(Vec::new());
+        let report = |what: Skipped<'_>, error: &StorageError| match what {
+            Skipped::Generation(index, generation) => {
+                reported
+                    .borrow_mut()
+                    .push((index, generation, error.code()))
+            }
+            _ => panic!("{error:?}"),
+        };
+
+        let w = db.begin_write().unwrap();
+        let step = Database::run_reclaim_admitted_phase(w, scope, Some(&report));
+
+        let Ok(ReclaimStep::Done(ids)) = step else {
+            panic!("the chunk did not finish the scope");
+        };
+        assert_eq!(
+            reported.into_inner(),
+            [(damaged.0, damaged.1, grax_core::ErrorCode::CodecError)]
+        );
+        assert_eq!(damaged_row(), left);
+        let read = db.snapshot_read().unwrap();
+        let retired = [listed[0], listed[2]].map(|(index, generation)| {
+            let row = read.index_catalog(index, generation).unwrap().unwrap();
+            assert_eq!(row.state, IndexState::Dropping);
+            row.job_id
+        });
+        assert_eq!(
+            ids.items.iter().map(|id| Some(*id)).collect::<Vec<_>>(),
+            retired
+        );
+        drop(read);
+        drop(ids);
         owned.close().unwrap();
     }
 

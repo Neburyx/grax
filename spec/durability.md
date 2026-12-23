@@ -242,6 +242,10 @@ reported open and refuses nothing; only backup's space preflight enforces.
   that gets that far ends in the error after the jobs have run. With a key of the wrong width and a
   readable value, the public due-job listing ignores the width, public reclamation fails only if the
   row is `Failed`, and pruning runs as usual and keeps the record a `Failed` row names.
+- **A failed generation whose records cannot be read.** When the job record a `Failed` row names, the
+  row itself or the definition of its target cannot be decoded, the scheduler leaves that generation
+  as it is, reports it and retires the others. The public reclamation call fails instead. A damaged
+  job-id counter is shared by every generation and still ends the call and the tick.
 - **User statements stay atomic.** An oversized supernode `DETACH DELETE` is **preflighted** and
   returns **`WriteTooLarge`** *before* it mutates the transaction (its self-loop counts once,
   ADR-052); atomic segmentation of one statement is intentionally **not** implied.

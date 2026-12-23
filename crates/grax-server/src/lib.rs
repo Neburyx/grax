@@ -59,7 +59,7 @@ pub use bootstrap::{
 pub use config::ServerConfig;
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
 pub use grax_storage::CloseLimits;
-pub use hosted::{HostedOptions, ShutdownDeadlines};
+pub use hosted::{HostedOptions, ReleaseStatus, ShutdownDeadlines};
 // The minimal public shutdown facade: the step names, their
 // outcomes and causes, the closed terminal status, an immutable post-hoc report, and one
 // listener-free async trigger. Deliberately narrower than the internal `lifecycle`/

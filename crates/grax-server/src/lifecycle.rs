@@ -29,7 +29,7 @@
 //! `ShutdownCoordinator`/`Lifecycle`) a real, live, non-test caller. Any item still dead after that
 //! wiring carries its own narrow, individually justified `#[allow(dead_code)]`.
 
-use crate::hosted::DurableWork;
+use crate::hosted::{DurableWork, Release, ReleaseStatus};
 use crate::writer::{WriteRecord, WritesAtShutdown};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -311,6 +311,8 @@ pub(crate) enum DurableOp {
     Commits,
     Scheduler,
     Writer,
+    /// After the release step's close, before the serving claim's shares go.
+    Close,
 }
 
 #[cfg(test)]
@@ -769,7 +771,7 @@ impl Lifecycle {
     }
 
     #[cfg(test)]
-    fn emit_event(&self, event: TestEvent) {
+    pub(crate) fn emit_event(&self, event: TestEvent) {
         emit_event(&self.inner, event);
     }
 
@@ -935,9 +937,17 @@ pub struct ShutdownReport {
     writes_at_shutdown: Option<WritesAtShutdown>,
     durable_work_settled: Option<bool>,
     steps_finished_late: Option<Vec<ShutdownStep>>,
+    release_status: Option<ReleaseStatus>,
 }
 
 impl ShutdownReport {
+    /// What became of the database. It records what the close did, whatever the steps and
+    /// [`status`](Self::status) say. `None` for a service started with
+    /// [`ExecutionService::start`](crate::ExecutionService::start).
+    pub fn release_status(&self) -> Option<ReleaseStatus> {
+        self.release_status
+    }
+
     /// The steps whose work was still missing when they ended and was done by a later step, as of
     /// when the report was made. A step that failed only after its work is not listed. `None` for a
     /// service started with [`ExecutionService::start`](crate::ExecutionService::start).
@@ -1087,6 +1097,10 @@ struct ShutdownRun {
     writes_at_shutdown: Option<WritesAtShutdown>,
     /// Set for a hosted service.
     durable: Option<Arc<DurableWork>>,
+    /// Set for a hosted service. It keeps what its close could not give up.
+    release: Option<Arc<Release>>,
+    /// Read from it as the result is published.
+    release_status: Option<ReleaseStatus>,
     /// Steps that ended with their own durable work not done.
     missed: Vec<ShutdownStep>,
     /// Read from it as the result is published, like `steps_finished_late`.
@@ -1176,6 +1190,8 @@ impl ShutdownCoordinator {
                     write_record: None,
                     writes_at_shutdown: None,
                     durable: None,
+                    release: None,
+                    release_status: None,
                     missed: Vec::new(),
                     durable_work_settled: None,
                     steps_finished_late: None,
@@ -1199,6 +1215,11 @@ impl ShutdownCoordinator {
     /// Track the durable work of a hosted service.
     pub(crate) fn track_durable_work(&self, durable: Arc<DurableWork>) {
         lock_run(&self.inner).durable = Some(durable);
+    }
+
+    /// Report the release status of a hosted service.
+    pub(crate) fn track_release(&self, release: Arc<Release>) {
+        lock_run(&self.inner).release = Some(release);
     }
 
     /// Finish what a completed run left unfinished. False before the result is published, so this
@@ -1266,6 +1287,7 @@ impl ShutdownCoordinator {
             writes_at_shutdown: run.writes_at_shutdown.clone(),
             durable_work_settled: run.durable_work_settled,
             steps_finished_late: run.steps_finished_late.clone(),
+            release_status: run.release_status,
         }
     }
 
@@ -1549,6 +1571,8 @@ impl ShutdownCoordinator {
             (run.durable.clone(), run.missed.clone())
         };
         let settled = durable.as_ref().map(|durable| durable.settled());
+        let release = lock_run(&self.inner).release.clone();
+        let release_status = release.map(|release| release.status());
         let late = durable.map(|durable| {
             late.retain(|&step| durable.done(step) == Some(true));
             late
@@ -1559,6 +1583,7 @@ impl ShutdownCoordinator {
             data.state = state;
             run.durable_work_settled = settled;
             run.steps_finished_late = late;
+            run.release_status = release_status;
             run.writes_at_shutdown = writes;
             #[cfg(test)]
             if let Some(gate) = run.publish_hold.take() {
@@ -1861,6 +1886,8 @@ pub(crate) enum TestEvent {
     /// the state mutex has next been acquired and released by some other operation (e.g. a
     /// `WorkLease::drop`), giving a race-free ordering anchor with no timeout/poll.
     ClassWaitParked(WorkClass),
+    /// The reader drain of the default actions is about to wait with a deadline.
+    ReaderDrainBounded(Duration),
     /// Emitted from [`WorkHandoff::begin_submission`] (Phase 5 Slice 20.3-Q02) under the lifecycle
     /// mutex, immediately after the winning `WorkId` is inserted into the active-handoff set.
     HandoffActivated(WorkId),
@@ -3137,6 +3164,7 @@ mod phase5_tests {
                     writes_at_shutdown: None,
                     durable_work_settled: None,
                     steps_finished_late: None,
+                    release_status: None,
                 };
                 let expected = (result, report);
 
@@ -3332,6 +3360,7 @@ mod phase5_tests {
                 writes_at_shutdown: None,
                 durable_work_settled: None,
                 steps_finished_late: None,
+                release_status: None,
             };
 
             assert!(leader.is_err(), "the second unwind reaches the leader");

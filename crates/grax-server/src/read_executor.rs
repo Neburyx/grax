@@ -684,6 +684,14 @@ impl DatabaseCell {
         )
     }
 
+    /// Empty the cell and count the readers still holding a clone. The count is taken under the
+    /// mutex [`DatabaseCell::acquire`] uses, so it can only fall afterwards.
+    pub(crate) fn take(&self) -> (Option<Database>, usize) {
+        let mut cell = self.inner.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = cell.take();
+        (db, Arc::strong_count(&self.inner.readers) - 1)
+    }
+
     /// Explicitly release the wrapped `Database` clone. Idempotent. Takes under lock, drops outside.
     /// Called by D7 slot 9 (Q27); wired here now, used in production from Q27 onward.
     pub(crate) fn release(&self) {

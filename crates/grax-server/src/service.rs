@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use grax::log::{BoundedLogController, BoundedLogJoinError, BoundedLogStartError, LogConfig};
 use grax::Database;
@@ -35,7 +35,7 @@ use grax_storage::{IndexState, JobKind, StorageError};
 
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
-use crate::hosted::{DurableWork, HostedOptions};
+use crate::hosted::{DurableWork, HostedOptions, Release};
 use crate::lifecycle::{
     AdmissionError, Lifecycle, LifecycleState, ShutdownActionError, ShutdownActions,
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
@@ -686,8 +686,9 @@ impl ExecutionService {
         service_guard: ActiveServiceGuardCell,
         read_guard: ActiveServiceGuardCell,
         write_record: Option<Arc<WriteRecord>>,
-        reader_drain: Option<Duration>,
+        hosted: Option<HostedOptions>,
     ) -> ShutdownCoordinator {
+        let reader_drain = hosted.map(|options| options.deadlines.reader_drain);
         // A hosted service keeps track of what must finish before anything is closed; its steps
         // run whatever an earlier step left unfinished.
         let durable = write_record.clone().map(|record| {
@@ -700,12 +701,24 @@ impl ExecutionService {
             ))
         });
         let (commits, scheduler, readers) = (durable.clone(), durable.clone(), durable.clone());
-        let (writer, log, release) = (durable.clone(), durable.clone(), durable.clone());
+        let (writer, log) = (durable.clone(), durable.clone());
+        // A hosted service closes the database; an embedded one only lets go of its own shares.
+        let release = durable.clone().zip(hosted).map(|(durable, options)| {
+            Arc::new(Release::new(
+                durable,
+                read_db_cell.clone(),
+                read_guard.clone(),
+                options.close_limits,
+            ))
+        });
+        let close = release.clone();
         let scheduler_db = durable.is_none().then_some(scheduler_db);
         let close_admission_lifecycle = lifecycle.clone();
         let close_admission_record = write_record.clone();
         let finish_commits_lifecycle = lifecycle.clone();
         let drain_readers_lifecycle = lifecycle.clone();
+        #[cfg(test)]
+        let deadline_lifecycle = lifecycle.clone();
         let shutdown_actions = ShutdownActions::new(
             Box::new(move || match listener_control.signal_stop() {
                 Ok(SignalStopOutcome::Signalled | SignalStopOutcome::AlreadyStopped) => Ok(()),
@@ -760,6 +773,9 @@ impl ExecutionService {
                     drain_readers_lifecycle.wait_for_class_drained(WorkClass::Reader);
                     return Ok(());
                 };
+                #[cfg(test)]
+                deadline_lifecycle
+                    .emit_event(crate::lifecycle::TestEvent::ReaderDrainBounded(limit));
                 let deadline = Instant::now() + limit;
                 if drain_readers_lifecycle.wait_for_class_drained_until(WorkClass::Reader, deadline)
                 {
@@ -811,10 +827,10 @@ impl ExecutionService {
             // no new database clone can be taken. A hosted drain that timed out leaves readers
             // registered, each holding its own database and guard shares. Guard releases last:
             // db.is_serving() stays true during the db-clone teardown, clearing only when the last
-            // Arc<Guard> drops.
+            // Arc<Guard> drops. A hosted service closes the database between the two (`Release`).
             Box::new(move || {
-                if release.as_ref().is_some_and(|durable| !durable.settled()) {
-                    return Err(ShutdownActionError::new("durable work is unfinished"));
+                if let Some(release) = &close {
+                    return release.run().map_err(ShutdownActionError::new);
                 }
                 read_db_cell.release();
                 service_db_cell.release();
@@ -829,6 +845,9 @@ impl ExecutionService {
         }
         if let Some(durable) = durable {
             coordinator.track_durable_work(durable);
+        }
+        if let Some(release) = release {
+            coordinator.track_release(release);
         }
         coordinator
     }
@@ -916,7 +935,7 @@ impl ExecutionService {
             service_guard.clone(),
             read_guard,
             write_record,
-            hosted.map(|options| options.deadlines.reader_drain),
+            hosted,
         );
         Self::finish_start(
             service_db_cell,
@@ -1031,6 +1050,10 @@ impl ExecutionService {
     }
 
     /// [`ExecutionService::start`] for a host process that needs a bounded, reported shutdown.
+    ///
+    /// Its shutdown also closes the database, within `options.close_limits`, and reports what became
+    /// of it in [`ShutdownReport::release_status`](crate::ShutdownReport::release_status). Drop every
+    /// clone of `db` before shutting down: the close needs the only one.
     ///
     /// # Errors
     /// Those of [`ExecutionService::start`], and `Error::InvalidServerConfig(_)` if a deadline in

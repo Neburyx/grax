@@ -734,6 +734,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn only_a_resolved_and_contained_target_is_carried_for_probing() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("carried-target");
+        let base = fixture.mkdir("base");
+        let outside = fixture.file("outside.db");
+        let wrong = fixture.wrong_kind("base/wrong.db");
+        symlink("../outside.db", base.join("out")).unwrap();
+        symlink("absent", base.join("dangling")).unwrap();
+        symlink("loop", base.join("loop")).unwrap();
+        let context = DatabasePathContext::invocation_directory(&base);
+        let refusal = |path: &str| classify_database_path(Path::new(path), &context).unwrap_err();
+
+        use DatabasePathError::{InvalidExistingTarget, InvalidParent, RelativeEscape};
+        let long = "n".repeat(300);
+        for (path, error) in [
+            ("absent/db", InvalidParent),
+            ("wrong.db/db", InvalidParent),
+            ("../outside.db", RelativeEscape),
+            ("out", RelativeEscape),
+            ("dangling", InvalidExistingTarget),
+            ("loop", InvalidExistingTarget),
+            (long.as_str(), InvalidExistingTarget),
+        ] {
+            let refused = refusal(path);
+            assert_eq!(refused.error, error, "{path}");
+            assert!(refused.target.is_none(), "{path}: {:?}", refused.target);
+        }
+        assert!(outside.is_file(), "the escaped target exists");
+        // The control: a target that was resolved is carried.
+        assert_eq!(
+            refusal("wrong.db").target,
+            Some(fs::canonicalize(wrong).unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn selected_engine_kind_probe_rejects_fifo_as_other() {
         use std::os::unix::fs::FileTypeExt;
         use std::process::Command;

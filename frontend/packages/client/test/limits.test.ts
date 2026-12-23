@@ -81,8 +81,12 @@ async function received(lines: [string, number][]) {
       for (const bytes of message.bytes) got.bytes += bytes;
     }
   });
-  // One end, and nothing after it: every batch that is kept is posted before it.
-  expect(order.indexOf('end')).toBe(order.length - 1);
+  // One end, with every batch that is kept posted before it, and only the release after it.
+  expect(order.filter((type) => type === 'end' || type === 'released')).toEqual([
+    'end',
+    'released',
+  ]);
+  expect(order.slice(-2)).toEqual(['end', 'released']);
   return { ...got, read, abortedAtEnd };
 }
 
@@ -211,8 +215,9 @@ describe('the limits of a streamed answer', () => {
     const read = answer(pieces);
     const waiting: FromWorker[] = [];
     void execute(start, new AbortController().signal, (message) => waiting.push(message));
-    await vi.waitFor(() => expect(waiting.at(-1)?.type).toBe('end'), { timeout: 30_000 });
-    expect(waiting.at(-1)).toMatchObject({ end: { kind: 'cut', rows: MOST_ROWS } });
+    await vi.waitFor(() => expect(waiting.at(-1)?.type).toBe('released'), { timeout: 30_000 });
+    expect(waiting.filter(({ type }) => type === 'end' || type === 'released')).toHaveLength(2);
+    expect(waiting.at(-2)).toMatchObject({ type: 'end', end: { kind: 'cut', rows: MOST_ROWS } });
     // The row past the limit ends at byte 54 + 28 * 10,001 = 280,082, in the 69th piece of 4,096.
     expect(read.pulled).toBe(69);
   });
@@ -227,14 +232,15 @@ describe('the limits of a streamed answer', () => {
     const read = answer(piecesOf(lines, 6 * (MAX_RECORD / 4) + 54));
     const waiting: FromWorker[] = [];
     void execute(start, new AbortController().signal, (message) => waiting.push(message));
-    await vi.waitFor(() => expect(waiting.at(-1)?.type).toBe('end'), { timeout: 30_000 });
+    await vi.waitFor(() => expect(waiting.at(-1)?.type).toBe('released'), { timeout: 30_000 });
     expect(waiting.map((message) => message.type)).toEqual([
       'response',
       'header',
       ...Array(6).fill('rows'),
       'end',
+      'released',
     ]);
-    expect(waiting.at(-1)).toMatchObject({ end: complete(12) });
+    expect(waiting.at(-2)).toMatchObject({ end: complete(12) });
     // All of it: 3,145,728 bytes of rows and a terminal, in pieces of 1,572,918.
     expect(read.pulled).toBe(3);
   });
@@ -301,14 +307,16 @@ describe('what the page takes', () => {
   function setup() {
     const port: WorkerPort = {
       postMessage() {},
-      terminate() {},
+      terminate: vi.fn(),
       onmessage: null,
       onerror: null,
       onmessageerror: null,
     };
     const sink = { header: vi.fn(), rows: vi.fn() };
     const run = createClient(() => port).start({ statement: 'RETURN 1', mode: 'write' }, sink);
+    // As with a `Worker`, nothing comes once it is ended.
     const say = (message: object) =>
+      vi.mocked(port.terminate).mock.calls.length ||
       port.onmessage?.({ data: { runId: run.id, ...message } as FromWorker });
     say({ type: 'response', status: 200 });
     return { run, sink, say };

@@ -164,8 +164,8 @@ async function read(
 }
 
 /**
- * Posts what arrives and then one `end`. An end holds a decoded answer or the server's error; the
- * end of a failure holds nothing of the statement or of the answer.
+ * Posts what arrives, one `end` and then `released`. An end holds a decoded answer or the server's
+ * error; the end of a failure holds nothing of the statement or of the answer.
  */
 export async function execute(
   { runId, queryHandle, body }: Extract<ToWorker, { type: 'start' }>,
@@ -196,4 +196,7 @@ export async function execute(
     outcome = failed(error, signal.aborted);
   }
   post({ type: 'end', runId, end: { ...outcome, status } });
+  // The fetch and every read that was asked for have settled by here. A cancel request, once one
+  // is sent, is waited for before this too.
+  post({ type: 'released', runId });
 }

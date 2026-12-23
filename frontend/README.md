@@ -11,6 +11,9 @@ result that came in one document it keeps at most 10,000 rows and says how many 
 cut only breaks off the request. It says of each
 run whether the statement is complete, cut, committed, stopped, past its deadline, failed, or
 *unknown*: it may or may not have taken effect.
+A run has two promises: `done` says how it ended, and `released` that nothing of it is outstanding
+any more. `close()` settles `done` at once; `released` waits until the request is gone, or the client
+is closed.
 The page's Stop button breaks off the request; it does not send the server's cancel request. Neither
 server lets the page be framed.
 It runs one statement at a time and writes values in its own spelling: only strings and names are in

@@ -17,7 +17,9 @@ function setup() {
   };
   const client = createClient(() => worker);
   const sink = { header: vi.fn(), rows: vi.fn() };
-  const say = (data: FromWorker) => worker.onmessage?.({ data });
+  // As with a `Worker`, nothing comes once it is ended.
+  const say = (data: FromWorker) =>
+    vi.mocked(worker.terminate).mock.calls.length || worker.onmessage?.({ data });
   return { client, worker, sent, sink, say };
 }
 /** The end of a failure as a worker posts it, and as a read run that was sent is then told. */
@@ -53,6 +55,7 @@ describe('client', () => {
     say({ type: 'header', runId: id, columns: ['n'], bytes: 3 });
     say({ type: 'rows', runId: id, rows: [[1 as never]], bytes: [4] });
     say({ type: 'end', runId: id, end });
+    say({ type: 'released', runId: id });
     say({ type: 'rows', runId: id, rows: [[2 as never]], bytes: [4] });
     expect(await ended).toStrictEqual({ ...(end as object), state: 'complete' });
     expect(sink.header.mock.calls).toEqual([[['n'], 3]]);
@@ -121,6 +124,8 @@ describe('client', () => {
   }
   it.each<[string, (object | null)[]]>([
     ['nothing at all', [null]],
+    ['a release before anything', [{ type: 'released' }]],
+    ['a release before the end', [response200, header, row, { type: 'released' }]],
     ['an unknown type', [{ type: 'more' }]],
     ['a header before the response', [header]],
     ['a second response', [response200, response200]],

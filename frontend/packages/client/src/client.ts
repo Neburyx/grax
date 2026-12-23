@@ -17,11 +17,16 @@ import {
   MAX_BYTES,
   MAX_RECORD,
   MAX_ROWS,
+  type Released,
   type RunEnd,
   type ToWorker,
 } from './protocol.ts';
 
-/** The caller owns the rows: nothing here keeps them. */
+/**
+ * The caller owns the rows: nothing here keeps them. Both functions must have finished their work
+ * when they return: a promise one returns is not waited for, and what it rejects with is not caught.
+ * So neither may be `async`, though the type cannot say so.
+ */
 export interface Sink {
   header(columns: string[], bytes: number): void;
   rows(rows: Cell[][], bytesPerRow: number[]): void;
@@ -31,14 +36,23 @@ export interface Run {
   id: number;
   queryHandle: string;
   mode: StatementMode;
+  /** How the run ended. It may still have a request outstanding. */
   done: Promise<RunResult>;
+  /** Nothing of the run is outstanding any more, or its worker is ended. */
+  released: Promise<Released>;
+  /** Settles `done` at once. `released` follows when the request is gone. */
   close(): void;
 }
 
 /** How a run ended, and what that means for the statement. */
 export type RunResult = RunEnd & Verdict;
 
-/** What is needed of a `Worker`. */
+/**
+ * What is needed of a `Worker`, and one has to behave as a `Worker` does:
+ * - `terminate()` ends it at once and does not throw, and nothing is delivered after that;
+ * - messages are delivered later, on their own turn, never from inside `postMessage` or `terminate`;
+ * - its members are plain and never call back into the client, and so is the data of its messages.
+ */
 export interface WorkerPort {
   /** If it throws, the message must not have been queued: the run is then told as never sent. */
   postMessage(message: ToWorker): void;
@@ -51,8 +65,14 @@ export interface WorkerPort {
 const startWorker = (): WorkerPort =>
   new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' }) as unknown as WorkerPort;
 
+/** A run that is not released. */
 interface Live {
-  sink: Sink;
+  /** Both are let go when `done` settles: nothing more is given to the caller. */
+  sink: Sink | undefined;
+  settle: ((end: RunResult) => void) | undefined;
+  release(released: Released): void;
+  /** Whether the worker's `end` has come. Only `released` follows it. */
+  ended: boolean;
   status: number | null;
   /** Set by the header. */
   width?: number;
@@ -60,7 +80,6 @@ interface Live {
   /** Of the header and the rows delivered. */
   bytes: number;
   mode: StatementMode;
-  settle(end: RunResult): void;
 }
 
 /** A code or a reason that the outcome table has a row for. */
@@ -149,11 +168,25 @@ function fits(run: Live, end: RunEnd): boolean {
 const listOf = (value: unknown, item: (each: unknown) => boolean) =>
   Array.isArray(value) && Array.from(value).every(item);
 
+/** Gives the sink its header or rows, if it is still the run's. What it throws is the caller's. */
+function deliver(run: Live, data: FromWorker) {
+  const { sink } = run;
+  if (!sink || (data.type !== 'header' && data.type !== 'rows')) return;
+  const take = data.type === 'header' ? sink.header : sink.rows;
+  // Reading it may have run code that closed the run.
+  if (!run.sink) return;
+  const given = data.type === 'header' ? [data.columns, data.bytes] : [data.rows, data.bytes];
+  Reflect.apply(take, sink, given);
+}
+
 /**
  * Whether a message may come now; it also moves the run on. Cells, and what the documents in an end
  * hold, were decoded strictly in the worker and are not decoded again.
  */
 function accepts(run: Live, data: FromWorker): boolean {
+  // No cancel request is sent yet, so there is nothing to say of one.
+  if (data.type === 'released') return run.ended && !('cancel' in data);
+  if (run.ended) return false;
   switch (data.type) {
     case 'response': {
       const { status } = data;
@@ -181,7 +214,8 @@ function accepts(run: Live, data: FromWorker): boolean {
       return run.delivered <= MAX_ROWS && run.bytes <= MAX_BYTES;
     }
     case 'end':
-      return fits(run, data.end);
+      run.ended = fits(run, data.end);
+      return run.ended;
     default:
       return false;
   }
@@ -193,32 +227,47 @@ export function createClient(spawn = startWorker) {
   let dead: Failure | undefined;
   let worker: WorkerPort | undefined;
 
-  const finish = (id: number, end: RunEnd) => {
+  /** Settles `done`, if it is pending. */
+  const finish = (run: Live, end: RunEnd) => {
+    run.settle?.({ ...end, ...classify(run.mode, end) });
+    run.settle = run.sink = undefined;
+  };
+  const fail = (run: Live, failure: Failure, neverSent?: true) => {
+    const { status } = run;
+    finish(run, { kind: 'failure', failure, status, ...(neverSent && { neverSent }) });
+  };
+  /** Once for each run: its entry is gone with it. */
+  const releaseRun = (id: number) => {
     const run = live.get(id);
-    run?.settle({ ...end, ...classify(run.mode, end) });
     live.delete(id);
+    run?.release({});
   };
-  const fail = (id: number, failure: Failure, neverSent?: true) => {
-    const status = live.get(id)?.status ?? null;
-    finish(id, { kind: 'failure', failure, status, ...(neverSent && { neverSent }) });
-  };
+  /** The end of the client: once, and with what ended it first. */
   const shut = (failure: Failure) => {
-    dead ??= failure;
-    for (const id of [...live.keys()]) fail(id, failure);
+    if (dead) return;
+    dead = failure;
+    // Ended before any release: a run is not released while its worker may still hold a request.
     worker?.terminate();
+    for (const [id, run] of [...live]) {
+      fail(run, failure);
+      releaseRun(id);
+    }
   };
   const send = (message: ToWorker) => {
     try {
       worker?.postMessage(message);
     } catch {
-      if (message.type === 'start') fail(message.runId, 'worker', true);
+      const run = live.get(message.runId);
+      if (run && message.type === 'start') fail(run, 'worker', true);
       shut('worker');
     }
   };
   const abort = (id: number, failure: Failure) => {
-    if (!live.has(id)) return;
+    const run = live.get(id);
+    if (!run) return;
     // Settled first: the run is over whether or not the worker can be told.
-    fail(id, failure);
+    fail(run, failure);
+    // Also when `done` has settled already: a request may still be outstanding.
     send({ type: 'abort', runId: id });
   };
   const broken = (event?: { preventDefault?(): void }) => {
@@ -242,13 +291,14 @@ export function createClient(spawn = startWorker) {
       } catch {
         return broken();
       }
-      if (data.type === 'end') return finish(data.runId, data.end);
+      if (data.type === 'released') return releaseRun(data.runId);
+      if (data.type === 'end') return finish(run, data.end);
       try {
-        if (data.type === 'header') run.sink.header(data.columns, data.bytes);
-        else if (data.type === 'rows') run.sink.rows(data.rows, data.bytes);
+        deliver(run, data);
       } catch {
-        // Rows that the caller could not take must not end in a complete result.
-        abort(data.runId, 'sink');
+        // Rows that the caller could not take must not end in a complete result. A sink that
+        // closed the run before it threw has nothing left to end.
+        if (run.settle) abort(data.runId, 'sink');
       }
     };
   } catch {
@@ -275,12 +325,31 @@ export function createClient(spawn = startWorker) {
       const { statement, mode, params } = taken;
       const body = encodeRequest({ queryHandle, statement, mode, params });
       const id = ++runs;
-      const done = new Promise<RunResult>((settle) => {
-        live.set(id, { sink, mode, status: null, delivered: 0, bytes: 0, settle });
+      // Neither is ever rejected. Both resolvers are set as the promises are made.
+      let settle: Live['settle'];
+      let release!: Live['release'];
+      const done = new Promise<RunResult>((resolve) => {
+        settle = resolve;
       });
-      if (dead) fail(id, dead, true);
-      else send({ type: 'start', runId: id, queryHandle, body });
-      return { id, queryHandle, mode, done, close: () => abort(id, 'aborted') };
+      const released = new Promise<Released>((resolve) => {
+        release = resolve;
+      });
+      const run = {
+        sink,
+        settle,
+        release,
+        mode,
+        ended: false,
+        status: null,
+        delivered: 0,
+        bytes: 0,
+      };
+      live.set(id, run);
+      if (dead) {
+        fail(run, dead, true);
+        releaseRun(id);
+      } else send({ type: 'start', runId: id, queryHandle, body });
+      return { id, queryHandle, mode, done, released, close: () => abort(id, 'aborted') };
     },
     close: () => shut('closed'),
   };

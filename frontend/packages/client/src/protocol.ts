@@ -39,14 +39,24 @@ export type Outcome =
 /** The status is `null` when no answer came. */
 export type RunEnd = Outcome & { status: number | null };
 
+/** What is known once nothing of a run is outstanding. */
+export interface Released {
+  /** For the answer to a cancel request. None is sent yet, so nothing sets it. */
+  cancel?: 'version-mismatch';
+}
+
 export type ToWorker =
   | { type: 'start'; runId: number; queryHandle: string; body: string }
   | { type: 'abort'; runId: number };
 
-/** Nothing follows `end`. Byte lengths are those of the lines, newline included. */
+/**
+ * Of each run: what arrives, one `end`, and then `released`, always the last. It says that the
+ * run's requests have settled. Byte lengths are those of the lines, newline included.
+ */
 export type FromWorker = { runId: number } & (
   | { type: 'response'; status: number }
   | { type: 'header'; columns: string[]; bytes: number }
   | { type: 'rows'; rows: Cell[][]; bytes: number[] }
   | { type: 'end'; end: RunEnd }
+  | { type: 'released' }
 );

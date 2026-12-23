@@ -90,8 +90,9 @@ async function queued(own: Own, page: Page, mode: 'read' | 'auto', replace?: [st
 }
 
 /**
- * The server no longer knows the handle of a statement that it has answered, asked of it directly
- * and not through the page. It forgets one only when the statement holds no place.
+ * The handle of a statement that has been answered can no longer be cancelled, though the server may
+ * keep it; asked of the database directly, not through the page. A handle is retired only when its
+ * statement holds no place.
  */
 async function retired(database: string, handle: string, left: () => number) {
   const answer = await fetch(`${database}/query/cancel`, {

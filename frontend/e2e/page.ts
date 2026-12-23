@@ -47,7 +47,7 @@ export async function ended(
     within(),
   );
   await expect(page.getByRole('button', { name: 'Run' })).toBeEnabled(within());
-  await expect(page.getByRole('button', { name: 'Stop' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Stop' })).toBeDisabled(within());
 }
 
 /**

@@ -108,4 +108,4 @@ pub use service::{ExecutionService, QueryMode, QueryOutcome, ServerQueryError, S
 // `StatementOutcome::Write`, re-exported here so the write outcome is nameable at the server surface
 // without reaching for `grax_core` directly (Slice 11b).
 pub use grax_core::StatementOutcome;
-pub use writer::ServerWriteError;
+pub use writer::{AwaitedWrite, ServerWriteError, WriteStatus, WritesAtShutdown};

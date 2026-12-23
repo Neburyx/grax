@@ -29,6 +29,7 @@
 //! `ShutdownCoordinator`/`Lifecycle`) a real, live, non-test caller. Any item still dead after that
 //! wiring carries its own narrow, individually justified `#[allow(dead_code)]`.
 
+use crate::writer::{WriteRecord, WritesAtShutdown};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -559,6 +560,19 @@ impl Lifecycle {
         class_count(&lock_state(&self.inner), class)
     }
 
+    /// The number of registered writers, or `None` while admission is not sealed: a registration
+    /// could still succeed, or a submission handoff is still active.
+    pub(crate) fn sealed_writer_count(&self) -> Option<usize> {
+        let data = lock_state(&self.inner);
+        let sealed = data.handoffs_sealed && data.active_handoffs.is_empty();
+        sealed.then(|| {
+            data.work
+                .values()
+                .filter(|work| work.kind.class() == WorkClass::Writer)
+                .count()
+        })
+    }
+
     /// Block until the lifecycle's `class` registry is empty (Phase 5 Slice 20.2-S3n4): the production
     /// D7 slot-4 (`FinishCommits`) drain primitive. Standard condvar predicate loop: the predicate
     /// check and the transition into [`Condvar::wait`] share one guard, so a registration removal can
@@ -737,9 +751,17 @@ pub struct ShutdownReport {
     failed_step: Option<ShutdownStep>,
     barrier_steps: Vec<ShutdownStep>,
     step_outcomes: Vec<(ShutdownStep, StepOutcome)>,
+    writes_at_shutdown: Option<WritesAtShutdown>,
 }
 
 impl ShutdownReport {
+    /// The writes a hosted shutdown waited for, and how each ended. `None` for a service started
+    /// with [`ExecutionService::start`](crate::ExecutionService::start), and for a run in which
+    /// admission was never confirmed sealed.
+    pub fn writes_at_shutdown(&self) -> Option<&WritesAtShutdown> {
+        self.writes_at_shutdown.as_ref()
+    }
+
     /// The completed run's terminal classification.
     pub fn status(&self) -> ShutdownStatus {
         self.status
@@ -861,6 +883,10 @@ struct ShutdownRun {
     progress: StepProgress,
     /// The last step entered, which is where a coordinator panic is attributed.
     current_step: ShutdownStep,
+    /// Set for a hosted service.
+    write_record: Option<Arc<WriteRecord>>,
+    /// Taken from the record as the result is published.
+    writes_at_shutdown: Option<WritesAtShutdown>,
     #[cfg(test)]
     faults: Vec<FaultPoint>,
     /// Entered by the first fault to fire, before it panics.
@@ -942,6 +968,8 @@ impl ShutdownCoordinator {
                     barriers: Vec::with_capacity(ShutdownStep::ALL.len()),
                     progress: StepProgress::NotStarted,
                     current_step: ShutdownStep::StopListeners,
+                    write_record: None,
+                    writes_at_shutdown: None,
                     #[cfg(test)]
                     faults: Vec::new(),
                     #[cfg(test)]
@@ -952,6 +980,11 @@ impl ShutdownCoordinator {
                 complete: Condvar::new(),
             }),
         }
+    }
+
+    /// Have the report carry what `record` holds when the result is published.
+    pub(crate) fn report_writes_from(&self, record: Arc<WriteRecord>) {
+        lock_run(&self.inner).write_record = Some(record);
     }
 
     /// A clone of the one state/admission object owned by this coordinator.
@@ -1003,6 +1036,7 @@ impl ShutdownCoordinator {
             failed_step,
             barrier_steps,
             step_outcomes,
+            writes_at_shutdown: run.writes_at_shutdown.clone(),
         }
     }
 
@@ -1266,10 +1300,17 @@ impl ShutdownCoordinator {
             ShutdownResult::Stopped => LifecycleState::Stopped,
             ShutdownResult::Failed(_) => LifecycleState::Failed,
         };
+        // Read before the state lock is taken: the record's lock comes first.
+        let record = lock_run(&self.inner).write_record.clone();
+        let (writes, overflow) = match record.and_then(|record| record.snapshot()) {
+            Some((writes, overflow)) => (Some(writes), overflow),
+            None => (None, 0),
+        };
         {
             let mut run = lock_run(&self.inner);
             let mut data = lock_state(&self.inner.lifecycle.inner);
             data.state = state;
+            run.writes_at_shutdown = writes;
             #[cfg(test)]
             if let Some(gate) = run.publish_hold.take() {
                 gate.enter();
@@ -1285,6 +1326,18 @@ impl ShutdownCoordinator {
             self.inner
                 .lifecycle
                 .emit_event(TestEvent::TerminalStored(result));
+        }
+        // Last: a subscriber may call back into shutdown, or panic.
+        if overflow > 0 {
+            let report = || {
+                tracing::error!(
+                    overflow,
+                    "the record of writes awaited at shutdown was too small"
+                )
+            };
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(report)) {
+                dispose_payload(payload);
+            }
         }
     }
 
@@ -2681,6 +2734,20 @@ mod phase5_tests {
         outcomes
     }
 
+    #[test]
+    fn the_seal_is_confirmed_before_draining_is_published() {
+        let lifecycle = Lifecycle::new();
+        let (_writer, handoff) = lifecycle
+            .register_work_with_handoff(WorkKind::PlainWrite, CancellationToken::new())
+            .expect("registered");
+        let submission = handoff.begin_submission().expect("not sealed yet");
+        lock_state(&lifecycle.inner).handoffs_sealed = true;
+        assert_eq!(lifecycle.sealed_writer_count(), None, "handoff active");
+        drop(submission);
+        assert_eq!(lifecycle.sealed_writer_count(), Some(1));
+        assert_eq!(lifecycle.state(), LifecycleState::Running);
+    }
+
     /// Run `scenario` on its own thread so a deadlock fails the test instead of hanging it.
     fn bounded(scenario: impl FnOnce() + Send + 'static) {
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -2858,6 +2925,7 @@ mod phase5_tests {
                     failed_step: Some(failed_step),
                     barrier_steps: ShutdownStep::ALL.to_vec(),
                     step_outcomes: outcomes,
+                    writes_at_shutdown: None,
                 };
                 let expected = (result, report);
 
@@ -3050,6 +3118,7 @@ mod phase5_tests {
                 failed_step: Some(FinishCommits),
                 barrier_steps: ShutdownStep::ALL[..4].to_vec(),
                 step_outcomes: outcomes,
+                writes_at_shutdown: None,
             };
 
             assert!(leader.is_err(), "the second unwind reaches the leader");

@@ -54,7 +54,7 @@ use crate::resolver::ResolvedStatementOutcome;
 use crate::writer::WriterHook;
 #[cfg(test)]
 use crate::writer::WriterJoinError;
-use crate::writer::WriterLane;
+use crate::writer::{WriteRecord, WriterLane};
 use crate::{ServerConfig, ServerReadError, ServerReadHandle, ServerWriteError};
 
 /// The transport-neutral public view of the service's one shared lifecycle (Phase 5 Slice 20.2-S3g).
@@ -684,7 +684,10 @@ impl ExecutionService {
         service_db_cell: DatabaseCell,
         service_guard: ActiveServiceGuardCell,
         read_guard: ActiveServiceGuardCell,
+        write_record: Option<Arc<WriteRecord>>,
     ) -> ShutdownCoordinator {
+        let close_admission_lifecycle = lifecycle.clone();
+        let close_admission_record = write_record.clone();
         let finish_commits_lifecycle = lifecycle.clone();
         let drain_readers_lifecycle = lifecycle.clone();
         let shutdown_actions = ShutdownActions::new(
@@ -692,10 +695,16 @@ impl ExecutionService {
                 Ok(SignalStopOutcome::Signalled | SignalStopOutcome::AlreadyStopped) => Ok(()),
                 Err(error) => Err(ShutdownActionError::new(error.to_string())),
             }), // StopListeners
-            // CloseAdmission is deliberately a permanent no-op: `run_shutdown` publishes `Draining`
-            // under the lifecycle admission lock before invoking this action, and `register_work` uses
-            // that same state/lock as the sole D5 fence. Do not add a second admission authority here.
-            Box::new(|| Ok(())), // CloseAdmission
+            // CloseAdmission closes nothing itself: `run_shutdown` publishes `Draining` under the
+            // lifecycle admission lock before invoking this action, and `register_work` uses that
+            // same state/lock as the sole D5 fence. Do not add a second admission authority here. A
+            // hosted service turns its write record on, which needs the seal.
+            Box::new(move || {
+                if let Some(record) = &close_admission_record {
+                    record.turn_on_if_sealed(&close_admission_lifecycle);
+                }
+                Ok(())
+            }), // CloseAdmission
             // CancelWork is deliberately a permanent no-op: `run_shutdown` calls `cancel_registered_work`
             // before invoking this action; it snapshots every registered work entry's `CancellationToken`
             // under the lifecycle state lock, then cancels each outside the lock with per-token panic
@@ -764,7 +773,11 @@ impl ExecutionService {
                 Ok(())
             }), // ReleaseBackend
         );
-        ShutdownCoordinator::new(lifecycle, shutdown_actions)
+        let coordinator = ShutdownCoordinator::new(lifecycle, shutdown_actions);
+        if let Some(record) = write_record {
+            coordinator.report_writes_from(record);
+        }
+        coordinator
     }
 
     /// Shared post-claim precondition for every `start*` entry point (Phase 5 Slice 20.2): refuse with
@@ -838,6 +851,7 @@ impl ExecutionService {
         let scheduler_db = db.clone();
         let service_db_cell = DatabaseCell::new(db);
         let service_db_for_slot9 = service_db_cell.clone();
+        let write_record = hosted.is_some().then(|| writer.write_record());
         let shutdown_coordinator = Self::default_shutdown_coordinator(
             lifecycle,
             listener_control.clone(),
@@ -848,6 +862,7 @@ impl ExecutionService {
             service_db_for_slot9,
             service_guard.clone(),
             read_guard,
+            write_record,
         );
         Self::finish_start(
             service_db_cell,
@@ -1099,6 +1114,35 @@ impl ExecutionService {
         writer_hook: WriterHook,
         lifecycle: Lifecycle,
     ) -> grax::Result<Arc<ExecutionService>> {
+        Self::start_hooked(db, config, read_hook, writer_hook, lifecycle, None)
+    }
+
+    /// A hosted service with a writer hook and the production action table.
+    #[cfg(test)]
+    pub(crate) fn start_hosted_with_writer_hook(
+        db: Database,
+        config: ServerConfig,
+        writer_hook: WriterHook,
+    ) -> grax::Result<Arc<ExecutionService>> {
+        Self::start_hooked(
+            db,
+            config,
+            TestHook::default(),
+            writer_hook,
+            Lifecycle::new(),
+            Some(HostedOptions::default()),
+        )
+    }
+
+    #[cfg(test)]
+    fn start_hooked(
+        db: Database,
+        config: ServerConfig,
+        read_hook: TestHook,
+        writer_hook: WriterHook,
+        lifecycle: Lifecycle,
+        hosted: Option<HostedOptions>,
+    ) -> grax::Result<Arc<ExecutionService>> {
         let fingerprint = config.fingerprint();
         let guard = db.try_claim_service(fingerprint)?;
         Self::check_scheduler_live(&db)?;
@@ -1125,7 +1169,7 @@ impl ExecutionService {
             writer,
             lifecycle,
             listener_control,
-            None,
+            hosted,
         )
     }
 
@@ -1394,6 +1438,11 @@ impl ExecutionService {
     /// clones); the service creates no scheduler of its own.
     pub fn scheduler_id(&self) -> u64 {
         self.cached_scheduler_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_record_for_test(&self) -> Arc<WriteRecord> {
+        self.writer.write_record()
     }
 
     #[cfg(test)]

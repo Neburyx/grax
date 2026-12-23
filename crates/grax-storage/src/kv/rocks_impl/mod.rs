@@ -263,7 +263,7 @@ impl RocksDatabaseOwner {
     /// after them. Not a write session, so `commit_seq` stays as it is.
     fn write_open_record(&self) -> Result<(), StorageError> {
         #[cfg(any(test, feature = "fault-injection"))]
-        if self.resources.untracked_logs {
+        if self.resources.untracked_logs || self.resources.no_open_record {
             return Ok(());
         }
         let meta = self.family_handle(CfId::Meta)?;

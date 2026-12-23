@@ -55,6 +55,9 @@ pub(super) struct StoreResources {
     /// Set by a test that must keep every table file it recorded.
     #[cfg(any(test, feature = "fault-injection"))]
     no_automatic_compaction: bool,
+    /// Set by a test that opens a tracked store without the record an open leaves.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) no_open_record: bool,
 }
 
 impl StoreResources {
@@ -83,6 +86,8 @@ impl StoreResources {
             untracked_logs: options.untracked_logs,
             #[cfg(any(test, feature = "fault-injection"))]
             no_automatic_compaction: options.no_automatic_compaction,
+            #[cfg(any(test, feature = "fault-injection"))]
+            no_open_record: options.no_open_record,
         }
     }
 

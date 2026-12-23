@@ -61,7 +61,8 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   record that the engine detects makes the open fail (as `StorageError::Corrupt`, without the
   engine's text) instead of being skipped. A process killed while a record was half-written can
   therefore leave a database that refuses to open. There is **no repair or lenient-open path** today:
-  the refusal is the whole behaviour. Nothing is claimed about damage the engine cannot detect.
+  the refusal is the whole behaviour. Nothing is claimed about damage the engine cannot detect. What
+  is detected of a damaged `MANIFEST`, and what is not, is in section 7.
   **Limit of the layout check:** when the engine reports corruption while the manifest is listed
   (a junk `CURRENT` file, or a damaged `CURRENT` or `MANIFEST` of an established store), the open is
   refused as `StorageError::Io` with fixed text, never `Corrupt`, because the engine returns the same
@@ -518,6 +519,64 @@ write-ahead log the strict recovery mode of §2, under which a detected damaged 
 Grax additionally exposes
 **file-growth and oldest-snapshot-age** telemetry (a long-lived reader keeps old versions from being
 compacted away — the registry reports its age).
+
+**A cut or incomplete `MANIFEST`.** Without the protection below, a store whose `MANIFEST` was cut
+back can open with rows missing or old and no error, or open and then fail queries, and the engine
+can then delete table files the lost records named. Every create and open therefore has the engine
+record closed write-ahead logs in the `MANIFEST` and check them. Every open of an existing store
+also writes a record of its own, after admitting the store and before returning it: it rewrites the
+schema row unchanged in a synced commit and flushes that row's family. A failed record fails the
+open. Grax's rows, schema and commit sequence are unchanged by it; the engine's own sequence
+advances and its log and `MANIFEST` gain records. There is no Grax format change and no migration.
+
+**What it costs**, none of it measured:
+
+- one synced write, one flush and one small table file at each open of an existing store;
+- possibly extra `MANIFEST` syncs when a log is rotated, more than one for one rotation;
+- possibly a rewrite of a bottom-level `meta` table when a snapshot is next released.
+
+No sync is added to every commit.
+
+**What a cut `MANIFEST` then does.** In the cases tested, and outside the limits below, the store is
+either refused or opens with every confirmed commit. A refusal is reported as
+`StorageError::Corrupt` or, when whole families or the schema row were lost, as `MigrationRequired`; section 2 names
+the damage that is reported as `StorageError::Io` instead. A refused store is not promised to be
+unchanged: replaying a log can write files before a later problem is met, and the engine writes a
+missing `IDENTITY` file (a backup has none). Keep a copy of the directory as it is, restore from a
+backup, delete no file in it and run no repair tool.
+
+**A missing log.** An existing store with no write-ahead log at all is refused as
+`StorageError::Corrupt`, whether or not that log held anything not yet flushed, and whether the
+store was closed or its process killed. This rests on the check of logs at open that every create
+and open here turns on, not on the record in the `MANIFEST`; an earlier build does not make it.
+
+**What is not protected:**
+
+- **A truncated or emptied live log** can lose confirmed commits with no error; an emptied log may
+  instead be refused. It takes damage to the file system or an incomplete copy, not a process crash.
+  The engine records closed logs only. The loss of one newer log among several has not been tested.
+- **A kill during an open, then damage.** From the engine's rewrite of the `MANIFEST` until the
+  open's own record is durable, the store is not yet covered: a process killed in that window,
+  followed by a cut of the `MANIFEST`, can open with rows missing. Every open of an existing store
+  has this window.
+- **Damage from before the first protected open.** A store already damaged then can open with no
+  error and is recorded as it is. A backup or a copy taken from it carries the loss.
+- **An older store in place of a newer one.** A store replaced by an older, consistent copy of itself
+  is not detected.
+
+**Earlier builds.** A healthy store written without this protection, of an engine and schema version
+this build accepts, opens as before and is covered from the end of that open. A healthy protected store can also be opened and written by a build
+without it, and is covered again from the end of the next open by a build that has it. That later
+open cannot detect or recover what was lost under the earlier build.
+
+**Copies.** Copying the files of an open store by hand is not a valid backup: use `Database::backup`.
+`copy_database` copies a closed store's files and **does not verify what they hold**. It refuses
+some damaged sources, such as one that does not list the complete set of families (section 6); one
+it admits is copied with its damage. The engine's information log is rotated as before and its
+retention is the engine's own, unchanged.
+
+None of this is a claim about power loss, a device that drops synced bytes, or damage to table files
+or `CURRENT`.
 
 ## 8. Provisional constants
 

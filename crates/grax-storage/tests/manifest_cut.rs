@@ -1,5 +1,8 @@
 //! A store whose manifest was cut back is refused, leaving its files as they were, or opens with
 //! every acknowledged row. Each cut is opened in a child process under a time limit.
+//!
+//! One file may appear in a refused store: a backup carries no `IDENTITY`, and the engine writes a
+//! missing one even in an open it then refuses.
 #![cfg(unix)]
 
 mod record_support;
@@ -30,7 +33,10 @@ fn manifest_cut_child_entrypoint() {
         "build-untracked" => build(&dir, true),
         "open" => report_open(&dir, Database::open(&dir)),
         "open-untracked" => report_open(&dir, Database::open_untracked_for_test(&dir)),
-        other => panic!("unknown scenario {other}"),
+        other => {
+            let index = other.strip_prefix("tail-").expect("a known scenario");
+            killed_tail(&dir, PROTECTIONS[index.parse::<usize>().unwrap()]);
+        }
     }
 }
 
@@ -165,12 +171,12 @@ fn build(dir: &Path, untracked: bool) {
     std::process::abort();
 }
 
-/// One record of a manifest: where it starts and ends, whether it adds a table file, and how many
-/// records of its atomic group follow it.
+/// One record of a manifest: where it starts and ends, the table files it adds, and how many records
+/// of its atomic group follow it.
 struct Record {
     start: usize,
     end: usize,
-    adds: bool,
+    adds: Vec<u64>,
     remaining: u64,
 }
 
@@ -194,8 +200,8 @@ fn skip_bytes(data: &[u8], at: &mut usize) {
 
 /// The manifest's edit encoding: the tags the pinned engine writes, and any it marks as safe to
 /// ignore, which carry their own length.
-fn parse_edit(data: &[u8]) -> (bool, u64) {
-    let (mut at, mut adds, mut remaining) = (0, false, 0);
+fn parse_edit(data: &[u8]) -> (Vec<u64>, u64) {
+    let (mut at, mut adds, mut remaining) = (0, Vec::new(), 0);
     while at < data.len() {
         let tag = varint(data, &mut at);
         match tag {
@@ -214,9 +220,10 @@ fn parse_edit(data: &[u8]) -> (bool, u64) {
                 varint(data, &mut at);
             }
             7 | 100 | 102 | 103 => {
-                adds = true;
                 // Level, file number, the path id of one form, and the size.
-                for _ in 0..if tag == 102 { 4 } else { 3 } {
+                varint(data, &mut at);
+                adds.push(varint(data, &mut at));
+                for _ in 0..if tag == 102 { 2 } else { 1 } {
                     varint(data, &mut at);
                 }
                 skip_bytes(data, &mut at);
@@ -290,21 +297,28 @@ fn contents(store: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// Writes the store's files into the new directory `copy`, with an empty `LOCK` and the manifest
+/// cut to `length`.
+fn cut_copy(store: &Path, copy: &Path, length: usize) {
+    std::fs::create_dir(copy).unwrap();
+    for (name, bytes) in contents(store) {
+        std::fs::write(copy.join(name), bytes).unwrap();
+    }
+    std::fs::write(copy.join("LOCK"), []).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(manifest(copy))
+        .unwrap()
+        .set_len(length as u64)
+        .unwrap();
+}
+
 /// Opens a copy of `store` with its manifest cut to `length`: `None` for a refusal, which must
 /// have changed no file, or the rows the open found.
 fn open_cut(store: &Path, length: usize, scenario: &str) -> Option<String> {
     let scratch = Scratch::new();
     let copy = scratch.join("cut");
-    std::fs::create_dir(&copy).unwrap();
-    for (name, bytes) in contents(store) {
-        std::fs::write(copy.join(name), bytes).unwrap();
-    }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(manifest(&copy))
-        .unwrap()
-        .set_len(length as u64)
-        .unwrap();
+    cut_copy(store, &copy, length);
     let before = contents(&copy);
     let status = run_child(ENTRY, scenario, &copy);
     assert!(status.success(), "the open at {length}: {status:?}");
@@ -313,7 +327,13 @@ fn open_cut(store: &Path, length: usize, scenario: &str) -> Option<String> {
         Some(found) => Some(found.to_owned()),
         None => {
             assert_eq!(outcome, "refused");
-            assert_eq!(contents(&copy), before, "the refusal at {length}");
+            let mut after = contents(&copy);
+            // A backup carries no `IDENTITY`, and the engine writes a missing one even in an open
+            // it then refuses. That is the one file such a refusal adds; it changes and removes none.
+            if !before.contains_key("IDENTITY") {
+                after.remove("IDENTITY");
+            }
+            assert_eq!(after, before, "the refusal at {length}");
             None
         }
     }
@@ -327,7 +347,7 @@ fn cuts_of_the_last_flush(records: &[Record]) -> Vec<usize> {
             first_of_group = index;
         }
         group = record.remaining > 0;
-        if record.adds {
+        if !record.adds.is_empty() {
             last = Some(first_of_group);
         }
     }
@@ -358,50 +378,74 @@ fn a_cut_manifest_of_a_store_never_reopened_is_refused_or_complete() {
     // older rows. Without this the fixture would prove nothing.
     let (control, older, complete) = built("build-untracked");
     let store = control.join("store");
-    let records_of = |store: &Path| records(&std::fs::read(manifest(store)).unwrap());
-    let found = records_of(&store);
-    let uncut = found.last().unwrap().end;
     assert_eq!(
-        open_cut(&store, uncut, "open-untracked"),
+        open_cut(&store, uncut(&store), "open-untracked"),
         Some(complete.clone())
     );
-    let cut = cuts_of_the_last_flush(&found)[0];
+    let cut = cuts_of_the_last_flush(&manifest_records(&store))[0];
     assert_eq!(open_cut(&store, cut, "open-untracked"), Some(older));
 
     let (tracked, _, complete) = built("build");
     let store = tracked.join("store");
-    let found = records_of(&store);
-    let uncut = found.last().unwrap().end;
-    assert_eq!(open_cut(&store, uncut, "open"), Some(complete.clone()));
-    for cut in cuts_of_the_last_flush(&found) {
-        if let Some(rows) = open_cut(&store, cut, "open") {
-            assert_eq!(rows, complete, "the cut at {cut} opened");
-        }
-    }
+    let cuts = cuts_of_the_last_flush(&manifest_records(&store));
+    assert_refused_or_complete(&store, &cuts, &complete);
 }
 
-/// Cuts before the last three table-adding records and at the two record ends before the last. All
-/// are refused, but with `lossless` a cut of trailing records only may open, with exactly that.
-fn assert_cuts(store: &Path, lossless: Option<&str>) {
-    let found = records(&std::fs::read(manifest(store)).unwrap());
+/// Before the last three table-adding records and at the two record ends before the last: the
+/// starts of the former, then all the cuts.
+fn tail_cuts(found: &[Record]) -> (BTreeSet<usize>, Vec<usize>) {
     let adding: BTreeSet<_> = found
         .iter()
         .rev()
-        .filter(|record| record.adds)
+        .filter(|record| !record.adds.is_empty())
         .take(3)
         .map(|record| record.start)
         .collect();
     let before_end = found.iter().rev().skip(1).take(2).map(|record| record.end);
     assert!(!adding.is_empty());
-    for cut in adding.iter().copied().chain(before_end) {
+    let all: BTreeSet<_> = adding.iter().copied().chain(before_end).collect();
+    (adding, all.into_iter().collect())
+}
+
+/// Every one of [`tail_cuts`] is refused, except that with `lossless` given, a cut of trailing
+/// records only may open, with exactly that.
+fn assert_cuts(store: &Path, lossless: Option<&str>) {
+    let found = manifest_records(store);
+    for cut in tail_cuts(&found).1 {
+        let adds_beyond = found.iter().any(|r| !r.adds.is_empty() && r.end > cut);
         match (open_cut(store, cut, "open"), lossless) {
             (None, _) => {}
-            (Some(seen), Some(complete)) if !found.iter().any(|r| r.adds && r.end > cut) => {
+            (Some(seen), Some(complete)) if !adds_beyond => {
                 assert_eq!(seen, complete, "the cut at {cut} opened");
             }
             (Some(_), _) => panic!("the cut at {cut} opened"),
         }
     }
+}
+
+fn manifest_records(store: &Path) -> Vec<Record> {
+    records(&std::fs::read(manifest(store)).unwrap())
+}
+
+fn uncut(store: &Path) -> usize {
+    manifest_records(store).last().unwrap().end
+}
+
+/// Each cut is refused or opens with exactly `complete`, and so does the whole manifest. Returns how
+/// many were refused.
+fn assert_refused_or_complete(store: &Path, cuts: &[usize], complete: &str) -> usize {
+    assert_eq!(
+        open_cut(store, uncut(store), "open").as_deref(),
+        Some(complete)
+    );
+    let mut refused = 0;
+    for &cut in cuts {
+        match open_cut(store, cut, "open") {
+            None => refused += 1,
+            Some(seen) => assert_eq!(seen, complete, "the cut at {cut} opened"),
+        }
+    }
+    refused
 }
 
 #[test]
@@ -454,4 +498,317 @@ fn a_tracked_store_written_without_log_tracking_refuses_its_cuts_once_reopened()
     drop(db);
     assert_tables_survive(&store, &tables);
     assert_cuts(&store, None);
+}
+
+/// What a fixture is built and opened with.
+#[derive(Clone, Copy, Debug)]
+enum Protection {
+    Full,
+    NoRecord,
+    Untracked,
+}
+
+const PROTECTIONS: [Protection; 3] = [
+    Protection::Full,
+    Protection::NoRecord,
+    Protection::Untracked,
+];
+
+impl Protection {
+    fn create(self, store: &Path) -> Database {
+        let tracked = !matches!(self, Protection::Untracked);
+        Database::create_uncompacted_for_test(store, tracked).unwrap()
+    }
+
+    fn open(self, store: &Path) -> Database {
+        match self {
+            Protection::Full => Database::open_uncompacted_for_test(store, true),
+            Protection::NoRecord => Database::open_uncompacted_without_record_for_test(store),
+            Protection::Untracked => Database::open_uncompacted_for_test(store, false),
+        }
+        .unwrap()
+    }
+}
+
+/// How the baseline and the tail of a recovered store came to be.
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    /// Both sessions closed.
+    Closed,
+    /// The tail's process killed.
+    KilledTail,
+    /// The baseline built over one earlier reopen.
+    ReopenedBaseline,
+}
+
+/// The tail's process: it writes the second batch and ends without a close.
+fn killed_tail(dir: &Path, protection: Protection) {
+    let db = protection.open(&dir.join("store"));
+    second_batch(&db);
+    let mut held = BTreeSet::new();
+    record_tables(&db, &mut held);
+    let held: Vec<_> = held.into_iter().collect();
+    std::fs::write(dir.join("tail.tables"), held.join("\n")).unwrap();
+    std::process::abort();
+}
+
+struct Recovered {
+    scratch: Scratch,
+    /// The numbers of the table files the recovering open added.
+    added: BTreeSet<u64>,
+    older: String,
+    complete: String,
+}
+
+/// A store with a flushed and compacted baseline and a tail left in one log, closed or killed. A
+/// reference store gives what the baseline and the whole must read as.
+struct Tailed {
+    scratch: Scratch,
+    /// Every table file the store has had.
+    held: BTreeSet<String>,
+    older: String,
+    complete: String,
+}
+
+fn tailed(shape: Shape, protection: Protection) -> Tailed {
+    let scratch = Scratch::new();
+    let reference = Database::create(scratch.join("reference")).unwrap();
+    first_batch(&reference);
+    let older = observe(&reference);
+    second_batch(&reference);
+    let complete = observe(&reference);
+    assert_ne!(older, complete);
+    drop(reference);
+
+    let store = scratch.join("store");
+    let mut db = protection.create(&store);
+    first_batch(&db);
+    if shape == Shape::ReopenedBaseline {
+        drop(db);
+        db = protection.open(&store);
+    }
+    db.flush_for_test().unwrap();
+    db.compact_for_test().unwrap();
+    let mut held = BTreeSet::new();
+    record_tables(&db, &mut held);
+    drop(db);
+
+    if shape == Shape::KilledTail {
+        let index = protection as usize;
+        assert_aborted(run_child(ENTRY, &format!("tail-{index}"), &scratch.0));
+        let names = std::fs::read_to_string(scratch.join("tail.tables")).unwrap();
+        held.extend(names.lines().map(str::to_owned));
+    } else {
+        let db = protection.open(&store);
+        second_batch(&db);
+        record_tables(&db, &mut held);
+    }
+    Tailed {
+        scratch,
+        held,
+        older,
+        complete,
+    }
+}
+
+/// A [`tailed`] store, then the open that turns the tail's log into tables, and a close.
+fn recovered(shape: Shape, protection: Protection) -> Recovered {
+    let Tailed {
+        scratch,
+        mut held,
+        older,
+        complete,
+    } = tailed(shape, protection);
+    let store = scratch.join("store");
+    let logs = files_ending(&store, ".log");
+    let held_something = |name: &&String| std::fs::metadata(store.join(name)).unwrap().len() > 0;
+    let tail: Vec<_> = logs.iter().filter(held_something).collect();
+    assert_eq!(tail.len(), 1, "the tail is in one log: {logs:?}");
+
+    let db = protection.open(&store);
+    db.settle_background_work_for_test().unwrap();
+    let new: Vec<_> = table_files(&db)
+        .into_iter()
+        .filter(|(_, name)| !held.contains(name))
+        .collect();
+    record_tables(&db, &mut held);
+    drop(db);
+
+    let families: BTreeSet<_> = new.iter().map(|(family, _)| family).collect();
+    assert!(families.len() >= 3, "{families:?}");
+    assert!(files_ending(&store, ".log").is_disjoint(&logs));
+    assert_tables_survive(&store, &held);
+    let number = |name: &str| name.strip_suffix(".sst").unwrap().parse().unwrap();
+    Recovered {
+        added: new.iter().map(|(_, name)| number(name)).collect(),
+        scratch,
+        older,
+        complete,
+    }
+}
+
+/// Of the manifest the recovering open wrote: the cut before its first addition, and that with each
+/// record end up to its last addition, the middle of the first, and the two ends before the file's.
+fn recovery_cuts(store: &Path, added: &BTreeSet<u64>) -> (usize, Vec<usize>) {
+    let found = manifest_records(store);
+    let adds = |record: &Record| record.adds.iter().any(|number| added.contains(number));
+    let first = found.iter().position(adds).expect("the recovery's edits");
+    let last = found.iter().rposition(adds).unwrap();
+    let mut group = first;
+    while group > 0 && found[group - 1].remaining > 0 {
+        group -= 1;
+    }
+    let before = found[group].start;
+    let mut cuts = BTreeSet::from([before, (found[first].start + found[first].end) / 2]);
+    cuts.extend(found[group..=last].iter().map(|record| record.end));
+    cuts.extend(found.iter().rev().skip(1).take(2).map(|record| record.end));
+    (before, cuts.into_iter().collect())
+}
+
+/// Protected, every cut is refused or complete. With either protection left out, the cut before the
+/// recovery's edits opens with the baseline and no error, which is what shows the fixture can fail.
+fn assert_recovered_store_cuts(shape: Shape) {
+    for protection in PROTECTIONS {
+        let built = recovered(shape, protection);
+        let store = built.scratch.join("store");
+        let (before, cuts) = recovery_cuts(&store, &built.added);
+        let scenario = match protection {
+            Protection::Full => {
+                let refused = assert_refused_or_complete(&store, &cuts, &built.complete);
+                assert!(refused > 0, "no cut was refused");
+                continue;
+            }
+            Protection::NoRecord => "open",
+            Protection::Untracked => "open-untracked",
+        };
+        let whole = open_cut(&store, uncut(&store), scenario);
+        assert_eq!(whole.as_ref(), Some(&built.complete), "{protection:?}");
+        let seen = open_cut(&store, before, scenario);
+        assert_eq!(seen.as_ref(), Some(&built.older), "{protection:?}");
+    }
+}
+
+#[test]
+fn a_cut_manifest_of_a_recovered_store_is_refused_or_complete() {
+    assert_recovered_store_cuts(Shape::Closed);
+}
+
+#[test]
+fn a_cut_manifest_after_a_killed_session_is_refused_or_complete() {
+    assert_recovered_store_cuts(Shape::KilledTail);
+}
+
+#[test]
+fn a_cut_manifest_over_a_reopened_baseline_is_refused_or_complete() {
+    assert_recovered_store_cuts(Shape::ReopenedBaseline);
+}
+
+/// Opens a copy of the closed or killed `store` with its one log deleted.
+fn open_without_its_log(scratch: &Scratch, store: &Path, scenario: &str) -> Option<String> {
+    let logs = files_ending(store, ".log");
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    let gone = scratch.join("gone");
+    cut_copy(store, &gone, uncut(store));
+    std::fs::remove_file(gone.join(logs.first().unwrap())).unwrap();
+    let seen = open_cut(&gone, uncut(&gone), scenario);
+    if seen.is_none() {
+        let error = Database::open(&gone).err();
+        assert!(matches!(error, Some(StorageError::Corrupt(_))), "{error:?}");
+    }
+    seen
+}
+
+#[test]
+fn a_store_whose_only_log_is_missing_is_refused() {
+    for shape in [Shape::Closed, Shape::KilledTail] {
+        // The control: without log tracking the store opens, and the tail is gone without an error.
+        let control = tailed(shape, Protection::Untracked);
+        let store = control.scratch.join("store");
+        let seen = open_without_its_log(&control.scratch, &store, "open-untracked");
+        assert_eq!(seen, Some(control.older));
+
+        let built = tailed(shape, Protection::Full);
+        let store = built.scratch.join("store");
+        assert_eq!(open_without_its_log(&built.scratch, &store, "open"), None);
+    }
+
+    // Nor does the refusal depend on the log holding rows: with everything flushed, the store
+    // without log tracking loses nothing with it, and the protected one is refused all the same.
+    for (protection, scenario) in [
+        (Protection::Untracked, "open-untracked"),
+        (Protection::Full, "open"),
+    ] {
+        let scratch = Scratch::new();
+        let store = scratch.join("store");
+        let db = protection.create(&store);
+        first_batch(&db);
+        db.flush_for_test().unwrap();
+        db.settle_background_work_for_test().unwrap();
+        let whole = observe(&db);
+        drop(db);
+        let expected = matches!(protection, Protection::Untracked).then_some(whole);
+        let seen = open_without_its_log(&scratch, &store, scenario);
+        assert_eq!(seen, expected, "{protection:?}");
+    }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[test]
+fn the_backup_of_an_open_store_opens_complete_and_its_cuts_lose_nothing() {
+    let scratch = Scratch::new();
+    let db = Protection::Full.create(&scratch.join("store"));
+    first_batch(&db);
+    db.flush_for_test().unwrap();
+    second_batch(&db);
+    let complete = observe(&db);
+    let backup = scratch.join("backup");
+    db.backup(&backup).unwrap();
+
+    let cuts = tail_cuts(&manifest_records(&backup)).1;
+    assert!(assert_refused_or_complete(&backup, &cuts, &complete) > 0);
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[test]
+fn a_copy_of_a_closed_store_answers_every_cut_as_its_source_does() {
+    let built = recovered(Shape::Closed, Protection::Full);
+    let (store, copy) = (built.scratch.join("store"), built.scratch.join("copy"));
+    grax_storage::copy_database(&store, &copy).unwrap();
+    assert_eq!(contents(&copy), contents(&store));
+    let (_, cuts) = recovery_cuts(&store, &built.added);
+    assert!(assert_refused_or_complete(&copy, &cuts, &built.complete) > 0);
+    for cut in cuts.into_iter().chain([uncut(&store)]) {
+        let of_copy = open_cut(&copy, cut, "open");
+        assert_eq!(of_copy, open_cut(&store, cut, "open"), "the cut at {cut}");
+    }
+}
+
+/// The source is damaged before it is copied: the copy holds the same bytes, so a protected one is
+/// refused as its source is, and an unprotected one loses the same rows without an error.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[test]
+fn a_copy_of_a_cut_store_carries_the_cut_with_it() {
+    for (protection, scenario) in [
+        (Protection::Full, "open"),
+        (Protection::Untracked, "open-untracked"),
+    ] {
+        let built = recovered(Shape::Closed, protection);
+        let store = built.scratch.join("store");
+        let (before, _) = recovery_cuts(&store, &built.added);
+        let (damaged, copy) = (built.scratch.join("damaged"), built.scratch.join("copy"));
+        cut_copy(&store, &damaged, before);
+        let payload = contents(&damaged);
+        grax_storage::copy_database(&damaged, &copy).unwrap();
+        assert_eq!(contents(&copy), payload, "{protection:?}");
+        assert_eq!(contents(&damaged), payload, "{protection:?}");
+
+        let expected = match protection {
+            Protection::Untracked => Some(&built.older),
+            _ => None,
+        };
+        for source in [&damaged, &copy] {
+            let seen = open_cut(source, uncut(source), scenario);
+            assert_eq!(seen.as_ref(), expected, "{protection:?} {source:?}");
+        }
+    }
 }

@@ -93,7 +93,10 @@ impl<'a> Site<'a> {
             Site::LogSync => "engine-reported corruption at log sync",
             Site::Flush => "engine-reported corruption at flush",
             Site::Compact => "engine-reported corruption at compaction",
-            Site::OpenReplay(_) => "engine-reported corruption at open",
+            Site::OpenReplay(_) => {
+                "engine-reported corruption at open; keep a copy of the directory as it is, \
+                 restore from a backup, do not delete files in it and do not run a repair tool"
+            }
             Site::Create(_) => "engine-reported corruption at create",
             Site::Destroy(_) => "engine-reported corruption at destroy",
             Site::ReservedFamilies => "engine-reported corruption in the reserved layout",

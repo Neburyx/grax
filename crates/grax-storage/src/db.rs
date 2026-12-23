@@ -1030,6 +1030,19 @@ impl Database {
         Self::open_adjusted_for_test(path.as_ref(), |options| options.untracked_logs = true)
     }
 
+    /// **Test seam**: [`Database::open`] with log tracking on, automatic compaction off and no open
+    /// record.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn open_uncompacted_without_record_for_test(
+        path: impl AsRef<Path>,
+    ) -> Result<Self, StorageError> {
+        Self::open_adjusted_for_test(path.as_ref(), |options| {
+            options.no_automatic_compaction = true;
+            options.no_open_record = true;
+        })
+    }
+
     #[cfg(any(test, feature = "fault-injection"))]
     fn open_adjusted_for_test(
         path: &Path,

@@ -121,6 +121,9 @@ pub(crate) struct StoreOptions {
     /// Turns the engine's automatic compaction off, so a test's recorded table files stay.
     #[cfg(any(test, feature = "fault-injection"))]
     pub(crate) no_automatic_compaction: bool,
+    /// Leaves out the record an open writes, with log tracking on.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) no_open_record: bool,
 }
 
 impl StoreOptions {
@@ -141,6 +144,8 @@ impl StoreOptions {
             untracked_logs: false,
             #[cfg(any(test, feature = "fault-injection"))]
             no_automatic_compaction: false,
+            #[cfg(any(test, feature = "fault-injection"))]
+            no_open_record: false,
         })
     }
 }

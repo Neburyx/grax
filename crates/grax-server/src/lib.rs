@@ -56,12 +56,13 @@ pub use bootstrap::{
     SCHEMA_V1_VALUE_KEYS,
 };
 pub use config::ServerConfig;
-// The minimal public shutdown facade (Phase 5 Slices 20.2-S4a1/S4a2/S4d): the D7 step names, the
-// closed terminal status, an immutable post-hoc report, and one listener-free async trigger.
-// Deliberately narrower than the internal `lifecycle`/`runtime_bridge` modules: no coordinator,
+// The minimal public shutdown facade: the step names, their
+// outcomes and causes, the closed terminal status, an immutable post-hoc report, and one
+// listener-free async trigger. Deliberately narrower than the internal `lifecycle`/
+// `runtime_bridge` modules: no coordinator,
 // internal result/failure/barrier-outcome type, listener spawn/join wrapper, or the listener-owning
 // `shutdown_and_join` bridge is exported here — only this crate-root vocabulary and entry point.
-pub use lifecycle::{ShutdownReport, ShutdownStatus, ShutdownStep};
+pub use lifecycle::{FailureCause, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome};
 pub use runtime_bridge::shutdown;
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
 // HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, and the Slice 18 admin

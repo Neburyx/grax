@@ -1,7 +1,7 @@
 /** Stop, against the real server, behind a relay that holds the answer back. */
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { decodeHealth, decodeResponse, encodeQueryHandle, encodeRequest } from '@grax/wire';
+import { decodeHealth } from '@grax/wire';
 import { expect, type Page } from '@playwright/test';
 import { REPOSITORY } from '../scripts/repository.ts';
 import { closing, type Own } from './closing.ts';
@@ -9,6 +9,7 @@ import { type Holding, holding } from './holding.ts';
 import { ended, rows, stopTimed, submit } from './page.ts';
 import { loadPage, test } from './served.ts';
 import { staticServer } from './static-server.ts';
+import { storedOnce } from './stored.ts';
 
 type Site = Parameters<typeof loadPage>[1];
 /** The worker breaks off its request when the wait after Stop is over. */
@@ -95,25 +96,6 @@ test('a write that Stop gives up on is unknown, and was stored', async ({ page, 
     const kept = await held(own, page, site, { lines: 0 }, [ABORTED]);
     const { relay, asked, named, origin } = kept;
     const m = `m${randomUUID().replaceAll('-', '')}`;
-    /** What the database holds, asked past the page and its relay. */
-    const stored = async () => {
-      const statement = `MATCH (n:Stopped {m: '${m}'}) RETURN count(n) AS c`;
-      const queryHandle = encodeQueryHandle(randomBytes(16));
-      const answer = await fetch(`${site.database}/query`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: encodeRequest({ queryHandle, statement, mode: 'read', framing: 'json' }),
-        signal: AbortSignal.timeout(5_000),
-      });
-      expect(answer.status).toBe(200);
-      const { handle, body } = decodeResponse(await answer.text());
-      expect(handle).toBe(queryHandle);
-      expect(body).toStrictEqual({
-        kind: 'rows',
-        columns: ['c'],
-        rows: [[{ type: 'int', value: 1 }]],
-      });
-    };
     // Together, so that a failed submit leaves no wait behind it.
     const [response] = await Promise.all([
       page.waitForResponse(`${origin}/query`, { timeout: 10_000 }),
@@ -124,7 +106,7 @@ test('a write that Stop gives up on is unknown, and was stored', async ({ page, 
     // The browser has the answer's headers, so the worker has the whole wait to take them.
     expect(response.status()).toBe(200);
     // Before Stop, while the page has been told nothing.
-    await stored();
+    await storedOnce(site.database, 'Stopped', m);
     await expect(page.locator('#outcome')).toHaveText('running');
 
     waited(await stopTimed(page));
@@ -138,6 +120,6 @@ test('a write that Stop gives up on is unknown, and was stored', async ({ page, 
       ['/query', handle],
       ['/query/cancel', handle],
     ]);
-    await stored();
+    await storedOnce(site.database, 'Stopped', m);
   });
 });

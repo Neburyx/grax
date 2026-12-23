@@ -26,10 +26,13 @@ function add(cells: string[]) {
 /** What a run is asked with: what the fields hold. */
 function fields() {
   const written = element<HTMLTextAreaElement>('params').value;
+  const deadline = element<HTMLInputElement>('deadline').value;
   return {
     statement: element<HTMLTextAreaElement>('statement').value,
     mode: element<HTMLSelectElement>('mode').value as 'read' | 'write' | 'auto',
     params: written ? decodeParams(written) : undefined,
+    // A word gives `NaN`, which the client refuses like any other bad deadline.
+    deadlineMs: deadline ? Number(deadline) : undefined,
   };
 }
 

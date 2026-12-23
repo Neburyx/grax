@@ -107,6 +107,7 @@ const BROWSER_SPEC = /^e2e\/[^/]+\.spec\.ts$/;
 export const REQUIRED_FIXTURES = [
   'packages/wire/test/fixtures/cells.test.ts',
   'packages/wire/test/fixtures/lists.test.ts',
+  'scripts/test/fixtures/client-states.test.ts',
   'scripts/test/fixtures/client-versions.test.ts',
   'scripts/test/fixtures/splitting.test.ts',
 ];
@@ -233,6 +234,7 @@ export function browserResults(suites: BrowserSuite[], path: string[] = []): Tes
 /** Spec files that must run whatever else there is. */
 const REQUIRED_SPECS = [
   'admission.spec.ts',
+  'deadline.spec.ts',
   'frame.spec.ts',
   'health.spec.ts',
   'limits.spec.ts',

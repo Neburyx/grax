@@ -27,6 +27,7 @@ no whole answer has come 5 s after that deadline, the run ends with the failure 
 side has given up and sends no cancel, so the statement may have run and the run is *unknown*. An end
 that came before stands, and a cancel that Stop had sent keeps its own second. A read is sent no
 deadline and has no such end; the server's own time limit still holds for it.
+The page's `Deadline (ms)` field sets `deadlineMs`; left empty, none is given.
 Its Run button runs one statement at a time; `Start alongside` starts another beside it and says only
 how that one ended. It writes values in its own spelling: only strings and names are in quotes, and
 bytes are in hex.

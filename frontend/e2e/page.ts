@@ -68,3 +68,29 @@ export const stopTimed = (page: Page, bound = 10_000) =>
       }),
     Math.min(bound, 10_000),
   );
+
+/**
+ * Presses a button and says after how many milliseconds, by the page's own clock, an element told an
+ * end. `Infinity` if it told none within 40 s. The element need not be there yet.
+ */
+export const endTimed = (page: Page, button: string, outcome: string) =>
+  page.evaluate(
+    ([pressed, told]) =>
+      new Promise<number>((done) => {
+        const asked = performance.now();
+        const finish = (took: number) => {
+          watch.disconnect();
+          clearTimeout(timer);
+          done(took);
+        };
+        const watch = new MutationObserver(() => {
+          if (document.querySelector(told)?.getAttribute('data-state')) {
+            finish(performance.now() - asked);
+          }
+        });
+        watch.observe(document.body, { attributes: true, childList: true, subtree: true });
+        const timer = setTimeout(finish, 40_000, Number.POSITIVE_INFINITY);
+        document.querySelector<HTMLButtonElement>(pressed)?.click();
+      }),
+    [button, outcome] as const,
+  );

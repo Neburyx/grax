@@ -60,6 +60,8 @@ interface Sent {
   mode?: unknown;
   framing?: unknown;
   version?: unknown;
+  /** The requested deadline; not set where the request has no such member. */
+  timeoutMs?: unknown;
 }
 
 /** The server's cap on a request body; more is not read for the log. */
@@ -77,6 +79,14 @@ const u32: Check = (value) =>
   Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 0xffffffff;
 /** The log keeps only what it knows: anything else is `other`, never its text. */
 const known = (value: unknown, is: Check) => (value === undefined || is(value) ? value : 'other');
+
+/** Of a requested deadline only a number, `null` or the fixed word is kept. */
+function timeoutOf(deadline: unknown) {
+  if (deadline === null) return null;
+  const members = Object(deadline) as { timeout_ms?: unknown };
+  const alone = Object.keys(members).join() === 'timeout_ms';
+  return alone && Number.isSafeInteger(members.timeout_ms) ? members.timeout_ms : 'other';
+}
 
 /** Reads beside the forwarder's own reading of the body, which starts in this same turn. */
 function record(incoming: IncomingMessage, named: 'query_handle' | 'handle'): Sent {
@@ -98,6 +108,7 @@ function record(incoming: IncomingMessage, named: 'query_handle' | 'handle'): Se
       sent.mode = known(body.mode, oneOf('auto', 'read', 'write'));
       sent.framing = known(body.framing, oneOf('json', 'ndjson'));
       sent.version = known(body.format_version, u32);
+      if ('requested_deadline' in body) sent.timeoutMs = timeoutOf(body.requested_deadline);
     } catch {
       // What is no JSON leaves the headers alone.
     }

@@ -121,7 +121,7 @@ it('holds a whole body back when no line may pass', async () => {
 
 it('does not let the end pass what is held, when both came in one piece', async () => {
   await closing(async (own) => {
-    const { relay, errors, post, reading, signal, until } = await between(
+    const { relay, answers, errors, post, reading, signal, until } = await between(
       own,
       { lines: 2 },
       (response) => response.end('header\nrow\nterminal\n'),
@@ -133,7 +133,89 @@ it('does not let the end pass what is held, when both came in one piece', async 
     expect([got.text, got.ended]).toEqual(['header\nrow\n', false]);
     relay.release('h');
     await until(() => [got.text, got.ended]).toEqual(['header\nrow\nterminal\n', true]);
+    // A connection that ended with its answer has not left it.
+    await until(() => answers[0]?.destroyed).toBe(true);
+    expect([relay.left('h'), errors]).toEqual([false, []]);
+  });
+});
+
+it('passes on so many bytes of an answer that it reads whole, and never ends it', async () => {
+  await closing(async (own) => {
+    const { relay, asked, errors, post, reading, signal, until } = await between(
+      own,
+      { lines: 9 },
+      (response) => (asked.length === 1 ? response.write('01') : response.end()),
+    );
+    // What the next answers get is what was said last.
+    relay.arm(1, { bytes: 4 });
+    const outgoing = post();
+    const got = await reading(outgoing);
+    await until(() => [got.text, relay.held()]).toEqual(['01', ['h']]);
+    expect(relay.upstream('h')).toBeUndefined();
+    asked[0]?.end('23456\n');
+    await until(() => relay.upstream('h')).toEqual({ status: 200, body: '0123456\n' });
+    // Another request and its answer: whatever the first one had to send has been sent.
+    await (await reading(post())).response.toArray({ signal });
+    expect([got.text, got.ended, relay.left('h'), relay.held()]).toEqual([
+      '0123',
+      false,
+      false,
+      ['h'],
+    ]);
+    outgoing.destroy();
+    await until(() => [relay.left('h'), relay.held()]).toEqual([true, []]);
     expect(errors).toEqual([]);
+  });
+});
+
+it('gives a silent answer nothing, not even its headers', async () => {
+  await closing(async (own) => {
+    const { relay, errors, post, reading, signal, until } = await between(
+      own,
+      { silent: true },
+      (response) => response.end('whole\n'),
+    );
+    const outgoing = post();
+    let answered = false;
+    outgoing.on('response', () => {
+      answered = true;
+    });
+    await until(() => relay.upstream('h')).toEqual({ status: 200, body: 'whole\n' });
+    // Another request and its answer: whatever the first one had to send has been sent.
+    await (await reading(post())).response.toArray({ signal });
+    expect([answered, relay.left('h'), relay.held()]).toEqual([false, false, ['h']]);
+    outgoing.destroy();
+    // The relay sees the connection close, and this side its own error: neither waits for the other.
+    await until(() => [relay.left('h'), relay.held(), errors]).toEqual([true, [], ['ECONNRESET']]);
+  });
+});
+
+it.each<[string, Holding, string, string]>([
+  ['as many bytes as it has', { bytes: 4 }, '0123', '0123'],
+  ['no byte', { bytes: 0 }, '0123', ''],
+  ['as many lines as it has', { lines: 1 }, '012\n', '012\n'],
+])('keeps an answer of announced length unfinished, cut after %s', async (_, how, body, passed) => {
+  await closing(async (own) => {
+    // Ended in one piece and with no headers of its own: its length is announced.
+    const { relay, errors, post, reading, signal, until } = await between(own, how, (response) =>
+      response.end(body),
+    );
+    // The headers come, whatever of the body does.
+    const got = await reading(post());
+    await until(() => [got.text, relay.held()]).toEqual([passed, ['h']]);
+    // Another request and its answer: whatever the first one had to send has been sent.
+    const other = (await reading(post())).response;
+    await other.toArray({ signal });
+    expect(other.headers['content-length']).toBe(`${body.length}`);
+    expect(got.response.headers['content-length']).toBeUndefined();
+    // Unfinished because it is held: an answer that was broken off would be unfinished too.
+    expect([relay.held(), relay.left('h')]).toEqual([['h'], false]);
+    expect([got.text, got.ended, got.response.complete, errors]).toEqual([
+      passed,
+      false,
+      false,
+      [],
+    ]);
   });
 });
 

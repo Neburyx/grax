@@ -129,6 +129,7 @@ it('asks for every case of the corpus to be decoded or refused once, and for 134
 const fixtures = [
   'packages/wire/test/fixtures/cells.test.ts',
   'packages/wire/test/fixtures/lists.test.ts',
+  'scripts/test/fixtures/client-states.test.ts',
   'scripts/test/fixtures/client-versions.test.ts',
   'scripts/test/fixtures/splitting.test.ts',
 ];
@@ -251,6 +252,7 @@ it('refuses a whole run that does not say it takes the benchmark, and says why',
 it('asks for every spec file to be listed, and for those that must be there', () => {
   const names = [
     'admission',
+    'deadline',
     'frame',
     'health',
     'limits',

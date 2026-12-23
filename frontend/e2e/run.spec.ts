@@ -74,6 +74,7 @@ test('a statement run by the page reaches the database and its values are shown'
       mode,
       framing: 'ndjson',
       version: 2,
+      timeoutMs: mode === 'write' ? 20_000 : null,
     })),
   );
   expect(new Set(sent.map(({ handle }) => handle)).size).toBe(4);

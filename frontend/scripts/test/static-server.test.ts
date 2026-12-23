@@ -104,6 +104,18 @@ it('logs of a database request only what was let through, and never its statemen
       framing: 'ndjson',
       version: 2,
     });
+    const asking = async (deadline: unknown) =>
+      (await post(JSON.stringify({ requested_deadline: deadline })))?.timeoutMs;
+    expect(await asking(null)).toBeNull();
+    expect(await asking({ timeout_ms: 40_000 })).toBe(40_000);
+    for (const unknown of [
+      'secret',
+      ['secret'],
+      { timeout_ms: 'secret' },
+      { timeout_ms: 1, statement: 'secret' },
+    ]) {
+      expect(await asking(unknown)).toBe('other');
+    }
     expect(JSON.stringify(site.log)).not.toContain('secret');
     const health = await fetch(`${site.origin}/health`, {
       headers: { 'Sec-Fetch-Site': 'same-origin' },

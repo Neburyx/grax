@@ -2,13 +2,13 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use crate::{HttpConfig, ListenerError, ServerConfig};
+use crate::{GrpcConfig, HttpConfig, ListenerError, ServerConfig};
 
 use super::{
     parse_bootstrap_file_layer, resolve_bootstrap_layers, validate_database_path,
-    BootstrapConfigError, BootstrapConfigKey, BootstrapLoggingError, BootstrapOverride,
-    BootstrapOverrideError, BootstrapValueSource, DatabasePathContext, DatabasePathError,
-    ResolvedBootstrapCandidate, ValidatedDatabasePath,
+    BootstrapConfigError, BootstrapConfigKey, BootstrapExtendedKey, BootstrapLoggingError,
+    BootstrapOverride, BootstrapOverrideError, BootstrapValueSource, DatabasePathContext,
+    DatabasePathError, ResolvedBootstrapCandidate, ValidatedDatabasePath,
 };
 
 /// A bounded bootstrap listener preflight failure.
@@ -127,6 +127,16 @@ impl ValidatedBootstrapPlan {
         self.candidate.config().http_config()
     }
 
+    /// Return bounded provenance for one extended value.
+    pub fn extended_source_for(&self, key: BootstrapExtendedKey) -> BootstrapValueSource {
+        self.candidate.extended_source_for(key)
+    }
+
+    /// Project the already-validated loopback gRPC listener configuration.
+    pub fn grpc_config(&self) -> GrpcConfig {
+        self.candidate.config().grpc_config()
+    }
+
     /// Project the server configuration whose bootstrap deadline policy was validated.
     pub fn server_config(&self) -> ServerConfig {
         self.candidate.config().server_config()
@@ -169,6 +179,7 @@ pub fn resolve_and_validate_bootstrap(
     let database_path = validate_database_path(config.database_path(), &path_context)
         .map_err(BootstrapValidationError::DatabasePath)?;
     validate_bootstrap_listener(config.listen()).map_err(BootstrapValidationError::Listener)?;
+    validate_bootstrap_listener(config.grpc_listen).map_err(BootstrapValidationError::Listener)?;
     let tracing_config = config
         .tracing_config()
         .map_err(BootstrapValidationError::Logging)?;

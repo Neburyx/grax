@@ -1,22 +1,32 @@
 use std::fmt;
 
-use super::{BootstrapConfigKey, EffectiveBootstrapConfig, SCHEMA_V1_VALUE_KEYS};
+use super::parser::EXTENDED_VALUE_KEYS;
+use super::{
+    BootstrapConfigKey, BootstrapExtendedKey, EffectiveBootstrapConfig, SCHEMA_V1_VALUE_KEYS,
+};
 
 /// A deterministic, entirely redacted restart-only comparison result.
 #[derive(Clone, Eq, PartialEq)]
 pub struct RestartRequiredDiff {
     changed_keys: Vec<BootstrapConfigKey>,
+    extended_changes: Vec<BootstrapExtendedKey>,
 }
 
 impl RestartRequiredDiff {
     /// Whether at least one effective schema-v1 value changed.
     pub fn is_required(&self) -> bool {
-        !self.changed_keys.is_empty()
+        !self.changed_keys.is_empty() || !self.extended_changes.is_empty()
     }
 
-    /// Changed restart-only keys in canonical schema order.
+    /// Changed original restart-only keys in canonical schema order. A change of an extended key
+    /// is not listed here, so this can be empty while [`Self::is_required`] is true.
     pub fn changed_keys(&self) -> &[BootstrapConfigKey] {
         &self.changed_keys
+    }
+
+    /// Changed restart-only extended keys, in canonical order.
+    pub fn extended_changes(&self) -> &[BootstrapExtendedKey] {
+        &self.extended_changes
     }
 }
 
@@ -24,13 +34,18 @@ impl fmt::Debug for RestartRequiredDiff {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RestartRequiredDiff")
             .field("changed_keys", &self.changed_keys)
+            .field("extended_changes", &self.extended_changes)
             .finish()
     }
 }
 
 impl fmt::Display for RestartRequiredDiff {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "restart_required={:?}", self.changed_keys)
+        write!(f, "restart_required={:?}", self.changed_keys)?;
+        if !self.extended_changes.is_empty() {
+            write!(f, " extended={:?}", self.extended_changes)?;
+        }
+        Ok(())
     }
 }
 
@@ -43,7 +58,18 @@ pub fn compare_restart_required(
         .into_iter()
         .filter(|key| active.identity.differs_at(&candidate.identity, *key))
         .collect();
-    RestartRequiredDiff { changed_keys }
+    let extended_changes = EXTENDED_VALUE_KEYS
+        .into_iter()
+        .filter(|key| {
+            active
+                .identity
+                .differs_at_extended(&candidate.identity, *key)
+        })
+        .collect();
+    RestartRequiredDiff {
+        changed_keys,
+        extended_changes,
+    }
 }
 
 #[cfg(test)]

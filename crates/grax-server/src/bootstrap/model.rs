@@ -16,12 +16,27 @@ pub enum BootstrapSchemaVersion {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BootstrapServerLayer {
     listen: Option<SocketAddr>,
+    grpc_listen: Option<SocketAddr>,
 }
 
 impl BootstrapServerLayer {
     /// Construct a selected-file server section.
     pub fn new(listen: Option<SocketAddr>) -> Self {
-        Self { listen }
+        Self {
+            listen,
+            grpc_listen: None,
+        }
+    }
+
+    /// The same section with a selected gRPC listener address.
+    pub fn with_grpc_listen(mut self, grpc_listen: Option<SocketAddr>) -> Self {
+        self.grpc_listen = grpc_listen;
+        self
+    }
+
+    /// The selected gRPC listener address, if supplied.
+    pub fn grpc_listen(&self) -> Option<SocketAddr> {
+        self.grpc_listen
     }
 
     /// The selected Browser HTTP listener address, if supplied.
@@ -203,6 +218,7 @@ pub(crate) struct BootstrapConfig {
     pub(super) config_version: BootstrapSchemaVersion,
     pub(super) database_path: PathBuf,
     pub(super) listen: SocketAddr,
+    pub(super) grpc_listen: SocketAddr,
     pub(super) logging: BootstrapLogging,
     pub(super) default_query_deadline: Duration,
     pub(super) max_query_deadline: Duration,
@@ -222,6 +238,7 @@ impl BootstrapConfig {
             config_version,
             database_path,
             listen,
+            grpc_listen: super::defaults::DEFAULT_GRPC_LISTEN,
             logging,
             default_query_deadline,
             max_query_deadline,

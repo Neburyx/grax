@@ -15,7 +15,8 @@ mod validation;
 
 pub use effective::{
     bootstrap_sensitivity, BootstrapConfigDigest, BootstrapSensitivity, EffectiveBootstrapConfig,
-    EffectiveBootstrapEntry, EffectiveBootstrapSummary, SCHEMA_V1_VALUE_KEYS,
+    EffectiveBootstrapEntry, EffectiveBootstrapSummary, ExtendedBootstrapEntry,
+    SCHEMA_V1_VALUE_KEYS,
 };
 pub(crate) use model::BootstrapConfig;
 pub use model::{
@@ -27,7 +28,7 @@ pub use overrides::{
 };
 pub use parser::{
     parse_bootstrap_file_layer, BootstrapConfigError, BootstrapConfigErrorKind, BootstrapConfigKey,
-    BootstrapConfigSource,
+    BootstrapConfigSource, BootstrapExtendedKey,
 };
 pub use path::{
     validate_database_path, DatabasePathContext, DatabasePathError, ValidatedDatabasePath,

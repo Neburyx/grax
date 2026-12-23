@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use super::overrides::{decode_overrides, DecodedOverrides};
 use super::{
-    BootstrapConfig, BootstrapConfigKey, BootstrapFileLayer, BootstrapLogDestination,
-    BootstrapLogFormat, BootstrapLogging, BootstrapOverride, BootstrapOverrideError,
-    BootstrapOverrideSource,
+    BootstrapConfig, BootstrapConfigKey, BootstrapExtendedKey, BootstrapFileLayer,
+    BootstrapLogDestination, BootstrapLogFormat, BootstrapLogging, BootstrapOverride,
+    BootstrapOverrideError, BootstrapOverrideSource,
 };
 
 /// The bounded winning layer for one schema-v1 value.
@@ -28,12 +28,19 @@ pub enum BootstrapValueSource {
 pub struct ResolvedBootstrapCandidate {
     config: BootstrapConfig,
     sources: [BootstrapValueSource; 8],
+    grpc_listen_source: BootstrapValueSource,
 }
 
 impl ResolvedBootstrapCandidate {
     /// Return bounded provenance for a value key; sections and the root have none.
     pub fn source_for(&self, key: BootstrapConfigKey) -> Option<BootstrapValueSource> {
         source_index(key).map(|index| self.sources[index])
+    }
+
+    pub(super) fn extended_source_for(&self, key: BootstrapExtendedKey) -> BootstrapValueSource {
+        match key {
+            BootstrapExtendedKey::ServerGrpcListen => self.grpc_listen_source,
+        }
     }
 
     pub(super) fn config(&self) -> &BootstrapConfig {
@@ -46,6 +53,7 @@ impl fmt::Debug for ResolvedBootstrapCandidate {
         f.debug_struct("ResolvedBootstrapCandidate")
             .field("config", &self.config)
             .field("sources", &self.sources)
+            .field("grpc_listen_source", &self.grpc_listen_source)
             .finish()
     }
 }
@@ -77,6 +85,8 @@ struct Working {
     default_deadline: Duration,
     max_deadline: Duration,
     sources: [BootstrapValueSource; 8],
+    grpc_listen: SocketAddr,
+    grpc_listen_source: BootstrapValueSource,
 }
 
 impl Working {
@@ -92,6 +102,8 @@ impl Working {
             default_deadline: defaults.default_query_deadline(),
             max_deadline: defaults.max_query_deadline(),
             sources: [BootstrapValueSource::CompiledDefault; 8],
+            grpc_listen: defaults.grpc_listen,
+            grpc_listen_source: BootstrapValueSource::CompiledDefault,
         }
     }
 
@@ -101,6 +113,10 @@ impl Working {
         if let Some(value) = file.server().listen() {
             self.listen = value;
             self.sources[1] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.server().grpc_listen() {
+            self.grpc_listen = value;
+            self.grpc_listen_source = BootstrapValueSource::SelectedFile;
         }
         if let Some(value) = file.database().path() {
             self.database_path = value.to_path_buf();
@@ -138,6 +154,10 @@ impl Working {
             };
         }
         apply!(layer.listen, listen, 1);
+        if let Some(value) = layer.grpc_listen {
+            self.grpc_listen = value;
+            self.grpc_listen_source = source;
+        }
         apply!(layer.database_path, database_path, 2);
         apply!(layer.log_filter, log_filter, 3);
         apply!(layer.log_format, log_format, 4);
@@ -153,16 +173,19 @@ impl Working {
     }
 
     fn finish(self) -> ResolvedBootstrapCandidate {
+        let mut config = BootstrapConfig::new(
+            self.version,
+            self.database_path,
+            self.listen,
+            BootstrapLogging::new(self.log_filter, self.log_format, self.log_destination),
+            self.default_deadline,
+            self.max_deadline,
+        );
+        config.grpc_listen = self.grpc_listen;
         ResolvedBootstrapCandidate {
-            config: BootstrapConfig::new(
-                self.version,
-                self.database_path,
-                self.listen,
-                BootstrapLogging::new(self.log_filter, self.log_format, self.log_destination),
-                self.default_deadline,
-                self.max_deadline,
-            ),
+            config,
             sources: self.sources,
+            grpc_listen_source: self.grpc_listen_source,
         }
     }
 }

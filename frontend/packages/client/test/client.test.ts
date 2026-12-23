@@ -1,0 +1,196 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createClient, isComplete, type RunEnd, type WorkerPort } from '../src/index.ts';
+import type { FromWorker, ToWorker } from '../src/protocol.ts';
+
+const statement = { statement: 'RETURN 1', mode: 'read' } as const;
+const response = { body: { kind: 'committed' } } as never;
+const done: RunEnd = { kind: 'response', status: 200, response };
+
+function setup() {
+  const sent: ToWorker[] = [];
+  const worker: WorkerPort = {
+    postMessage: (message) => sent.push(message),
+    terminate: vi.fn(),
+    onmessage: null,
+    onerror: null,
+    onmessageerror: null,
+  };
+  const client = createClient(() => worker);
+  const sink = { header: vi.fn(), rows: vi.fn() };
+  const say = (data: FromWorker) => worker.onmessage?.({ data });
+  return { client, worker, sent, sink, say };
+}
+const failure = (name: string, status: number | null = null) => ({
+  kind: 'failure',
+  failure: name,
+  status,
+});
+
+describe('client', () => {
+  it('gives each run a handle of its own, also after a failure', async () => {
+    const { client, sent, sink, say } = setup();
+    const first = client.start(statement, sink);
+    say({ type: 'end', runId: first.id, end: { ...failure('network'), status: null } as RunEnd });
+    await first.done;
+    const second = client.start(statement, sink);
+    expect(second.queryHandle).not.toBe(first.queryHandle);
+    expect(sent).toMatchObject([
+      { type: 'start', runId: first.id, queryHandle: first.queryHandle },
+      { type: 'start', runId: second.id, queryHandle: second.queryHandle },
+    ]);
+  });
+
+  it('hands over what arrives and settles once, with the end it was told', async () => {
+    const { client, sink, say } = setup();
+    const { id, done: ended } = client.start(statement, sink);
+    const body = { kind: 'clean', rowsReturned: 1n };
+    const end = { kind: 'stream', status: 200, end: { body, delivered: 1, lone: false } } as never;
+    say({ type: 'response', runId: id, status: 200 });
+    say({ type: 'header', runId: id, columns: ['n'], bytes: 3 });
+    say({ type: 'rows', runId: id, rows: [[1 as never]], bytes: [4] });
+    say({ type: 'end', runId: id, end });
+    say({ type: 'rows', runId: id, rows: [[2 as never]], bytes: [4] });
+    expect(await ended).toBe(end);
+    expect(sink.header.mock.calls).toEqual([[['n'], 3]]);
+    expect(sink.rows.mock.calls).toEqual([[[[1]], [4]]]);
+  });
+
+  type Under = ReturnType<typeof setup> & { id: number };
+  it.each<[string, (under: Under) => void, string]>([
+    ['the run is closed', () => {}, 'aborted'],
+    ['the client is closed', ({ client }) => client.close(), 'closed'],
+    ['the worker throws', ({ worker }) => worker.onerror?.(), 'worker'],
+    ['a message cannot be read', ({ worker }) => worker.onmessageerror?.(), 'worker'],
+    [
+      'the caller cannot take a row',
+      ({ sink, say, id }) => {
+        sink.header.mockImplementation(() => {
+          throw new Error('no room');
+        });
+        say({ type: 'header', runId: id, columns: [], bytes: 1 });
+      },
+      'sink',
+    ],
+  ])('ends when %s', async (_, happen, name) => {
+    const all = setup();
+    const run = all.client.start(statement, all.sink);
+    all.say({ type: 'response', runId: run.id, status: 200 });
+    happen({ ...all, id: run.id });
+    run.close();
+    all.say({ type: 'end', runId: run.id, end: done });
+    expect(await run.done).toEqual(failure(name, 200));
+  });
+
+  it('tells the worker to stop a run it closes, and stays ended after its worker', async () => {
+    const { client, worker, sent, sink } = setup();
+    client.start(statement, sink).close();
+    expect(sent[1]).toEqual({ type: 'abort', runId: 1 });
+    worker.onerror?.();
+    expect(await client.start(statement, sink).done).toEqual(failure('worker'));
+    expect(sent).toHaveLength(2);
+  });
+
+  const stream = (kind: string, delivered: number, rows = delivered, lone = false) => ({
+    type: 'end',
+    end: {
+      kind: lone ? 'terminal' : 'stream',
+      status: 200,
+      end: { body: { kind, rowsReturned: BigInt(rows) }, delivered, lone },
+    },
+  });
+  const response200 = { type: 'response', status: 200 };
+  const header = { type: 'header', columns: ['n'], bytes: 1 };
+  const row = { type: 'rows', rows: [[1]], bytes: [1] };
+  const ended = { type: 'end', end: done };
+  const empty = { type: 'rows', rows: [], bytes: [] };
+  it.each<[string, (object | null)[]]>([
+    ['nothing at all', [null]],
+    ['an unknown type', [{ type: 'more' }]],
+    ['a header before the response', [header]],
+    ['a second response', [response200, response200]],
+    ['a second header', [response200, header, header]],
+    ['rows without a header', [response200, row]],
+    ['an empty batch before the response', [empty]],
+    ['an empty batch before the header', [response200, empty]],
+    ['an empty batch after the header', [response200, header, empty]],
+    ['a row of another width', [response200, header, { ...row, rows: [[1, 2]] }]],
+    ['columns that are no list', [response200, { ...header, columns: 'n' }]],
+    ['a header without its length', [response200, { ...header, bytes: '1' }]],
+    ['a row that is no list', [response200, header, { ...row, rows: ['n'] }]],
+    ['a row length that is no number', [response200, header, { ...row, bytes: ['1'] }]],
+    ['a row length below one', [response200, header, { ...row, bytes: [-1] }]],
+    ['a row length missing', [response200, header, { ...row, bytes: new Array(1) }]],
+    ['row lengths that are no list', [response200, header, { ...row, bytes: new Uint8Array([1]) }]],
+    ['rows that are no list', [response200, header, { ...row, rows: { length: 1 } }]],
+    ['a column name that is no text', [response200, { ...header, columns: [1] }]],
+    ['a header length of nothing', [response200, { ...header, bytes: 0 }]],
+    ['a status that is none', [{ ...response200, status: 99 }]],
+    ['a status beyond the last', [{ ...response200, status: 600 }]],
+    ['a run not yet started', [{ ...response200, runId: 2 }]],
+    ['a run number of nothing', [{ ...response200, runId: 0 }]],
+    ['a run number that is no number', [{ ...response200, runId: '1' }]],
+    ['a byte length too few', [response200, header, { ...row, bytes: [] }]],
+    ['a count that was not delivered', [response200, header, row, stream('clean', 2)]],
+    ['a terminal that declares other rows', [response200, header, row, stream('reason', 1, 2)]],
+    ['a stream without a header', [response200, stream('clean', 0)]],
+    ['a clean terminal alone', [response200, stream('clean', 0, 0, true)]],
+    ['a response after a header', [response200, header, ended]],
+    ['an end with another status', [{ ...response200, status: 201 }, ended]],
+    ['a failure only the page declares', [{ type: 'end', end: failure('closed') }]],
+  ])('takes %s for a broken worker', async (_, messages) => {
+    const { client, worker, sink } = setup();
+    const run = client.start(statement, sink);
+    for (const message of messages) {
+      worker.onmessage?.({ data: (message && { runId: run.id, ...message }) as never });
+    }
+    expect(await run.done).toMatchObject({ kind: 'failure', failure: 'worker' });
+  });
+
+  it('settles every run when its worker cannot start or be told, and silences its error', async () => {
+    const { sink } = setup();
+    const fails = () => {
+      throw new Error('RETURN secret');
+    };
+    const none = createClient(fails);
+    expect(await none.start(statement, sink).done).toEqual(failure('worker'));
+    for (const after of [0, 1]) {
+      const { client, worker } = setup();
+      let calls = 0;
+      worker.postMessage = () => calls++ === after && fails();
+      const run = client.start(statement, sink);
+      run.close();
+      expect(await run.done).toEqual(failure(after ? 'aborted' : 'worker'));
+      expect(await client.start(statement, sink).done).toEqual(failure('worker'));
+    }
+    const { worker } = setup();
+    const preventDefault = vi.fn();
+    worker.onerror?.({ preventDefault });
+    expect(preventDefault).toHaveBeenCalled();
+  });
+
+  it('ignores what still comes for a run that has ended', async () => {
+    const { client, sink, say } = setup();
+    client.start(statement, sink).close();
+    const next = client.start(statement, sink);
+    say({ type: 'response', runId: 1, status: 200 });
+    say({ type: 'end', runId: next.id, end: { ...failure('network'), status: null } as RunEnd });
+    expect(await next.done).toEqual(failure('network'));
+  });
+
+  it('sends nothing for input that makes no request', () => {
+    const { client, sent, sink } = setup();
+    expect(() => client.start({ ...statement, mode: 'all' as 'read' }, sink)).toThrow('wire:');
+    expect(sent).toEqual([]);
+  });
+
+  it.each<[string, object, boolean]>([
+    ['a response', { kind: 'response' }, true],
+    ['a clean stream', { kind: 'stream', end: { body: { kind: 'clean' } } }, true],
+    ['a stream ended for a reason', { kind: 'stream', end: { body: { kind: 'reason' } } }, false],
+    ['a failed stream', { kind: 'stream', end: { body: { kind: 'error' } } }, false],
+    ['a lone terminal', { kind: 'terminal', end: { body: { kind: 'reason' } } }, false],
+    ['a refusal', { kind: 'refused' }, false],
+  ])('takes %s for complete only if it is', (_, end, complete) => {
+    expect(isComplete(end as RunEnd)).toBe(complete);
+  });
+});

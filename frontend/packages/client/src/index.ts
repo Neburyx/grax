@@ -1,5 +1,3 @@
-import { encodeQueryHandle } from '@grax/wire';
-
-export function newQueryHandle(): string {
-  return encodeQueryHandle(crypto.getRandomValues(new Uint8Array(16)));
-}
+export { createClient, isComplete, type Run, type Sink, type WorkerPort } from './client.ts';
+export { newQueryHandle } from './handle.ts';
+export type { Failure, RunEnd } from './protocol.ts';

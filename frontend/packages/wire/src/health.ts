@@ -38,7 +38,7 @@ export type Health = {
 
 const refuse = () => new WireError('invalid-metadata');
 
-function utf8Length(text: string): number {
+export function utf8Length(text: string): number {
   let bytes = 0;
   for (const char of text) {
     const point = char.codePointAt(0) ?? 0;

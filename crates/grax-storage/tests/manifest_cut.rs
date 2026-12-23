@@ -47,9 +47,8 @@ fn report_open(store: &Path, opened: Result<Database, StorageError>) {
             db.verify_consistency_for_test().unwrap();
             format!("opened\n{}", observe(&db))
         }
-        Err(StorageError::Corrupt(_) | StorageError::MigrationRequired { .. }) => {
-            "refused".to_owned()
-        }
+        Err(StorageError::Corrupt(_)) => "refused Corrupt".to_owned(),
+        Err(StorageError::MigrationRequired { .. }) => "refused MigrationRequired".to_owned(),
         Err(other) => panic!("neither a typed refusal nor an open: {other:?}"),
     };
     std::fs::write(store.with_extension("outcome"), text).unwrap();
@@ -132,7 +131,7 @@ fn files_ending(store: &Path, extension: &str) -> BTreeSet<String> {
 }
 
 /// A store created, written and flushed twice, then ended without a close and never reopened. A
-/// reference store runs the same operations and is closed.
+/// reference store gets the same writes, without the flushes, and is closed.
 fn build(dir: &Path, untracked: bool) {
     let create = |name: &str| {
         let path = dir.join(name);
@@ -316,6 +315,11 @@ fn cut_copy(store: &Path, copy: &Path, length: usize) {
 /// Opens a copy of `store` with its manifest cut to `length`: `None` for a refusal, which must
 /// have changed no file, or the rows the open found.
 fn open_cut(store: &Path, length: usize, scenario: &str) -> Option<String> {
+    open_cut_outcome(store, length, scenario).ok()
+}
+
+/// [`open_cut`], naming the error of a refusal.
+fn open_cut_outcome(store: &Path, length: usize, scenario: &str) -> Result<String, String> {
     let scratch = Scratch::new();
     let copy = scratch.join("cut");
     cut_copy(store, &copy, length);
@@ -324,9 +328,11 @@ fn open_cut(store: &Path, length: usize, scenario: &str) -> Option<String> {
     assert!(status.success(), "the open at {length}: {status:?}");
     let outcome = std::fs::read_to_string(copy.with_extension("outcome")).unwrap();
     match outcome.strip_prefix("opened\n") {
-        Some(found) => Some(found.to_owned()),
+        Some(found) => Ok(found.to_owned()),
         None => {
-            assert_eq!(outcome, "refused");
+            let error = outcome
+                .strip_prefix("refused ")
+                .expect("an open or a refusal");
             let mut after = contents(&copy);
             // A backup carries no `IDENTITY`, and the engine writes a missing one even in an open
             // it then refuses. That is the one file such a refusal adds; it changes and removes none.
@@ -334,7 +340,7 @@ fn open_cut(store: &Path, length: usize, scenario: &str) -> Option<String> {
                 after.remove("IDENTITY");
             }
             assert_eq!(after, before, "the refusal at {length}");
-            None
+            Err(error.to_owned())
         }
     }
 }
@@ -561,7 +567,7 @@ struct Recovered {
 }
 
 /// A store with a flushed and compacted baseline and a tail left in one log, closed or killed. A
-/// reference store gives what the baseline and the whole must read as.
+/// reference store, given the same writes only, gives what the baseline and the whole must read as.
 struct Tailed {
     scratch: Scratch,
     /// Every table file the store has had.
@@ -704,18 +710,21 @@ fn a_cut_manifest_over_a_reopened_baseline_is_refused_or_complete() {
 }
 
 /// Opens a copy of the closed or killed `store` with its one log deleted.
-fn open_without_its_log(scratch: &Scratch, store: &Path, scenario: &str) -> Option<String> {
+fn open_without_its_log(scratch: &Scratch, store: &Path, scenario: &str) -> Result<String, String> {
     let logs = files_ending(store, ".log");
     assert_eq!(logs.len(), 1, "{logs:?}");
     let gone = scratch.join("gone");
     cut_copy(store, &gone, uncut(store));
     std::fs::remove_file(gone.join(logs.first().unwrap())).unwrap();
-    let seen = open_cut(&gone, uncut(&gone), scenario);
-    if seen.is_none() {
-        let error = Database::open(&gone).err();
-        assert!(matches!(error, Some(StorageError::Corrupt(_))), "{error:?}");
-    }
-    seen
+    open_cut_outcome(&gone, uncut(&gone), scenario)
+}
+
+/// The unflushed tail is in the store's one log.
+fn assert_the_log_holds_the_tail(store: &Path) {
+    let logs = files_ending(store, ".log");
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    let log = store.join(logs.first().unwrap());
+    assert!(std::fs::metadata(log).unwrap().len() > 0);
 }
 
 #[test]
@@ -724,12 +733,18 @@ fn a_store_whose_only_log_is_missing_is_refused() {
         // The control: without log tracking the store opens, and the tail is gone without an error.
         let control = tailed(shape, Protection::Untracked);
         let store = control.scratch.join("store");
+        assert_the_log_holds_the_tail(&store);
         let seen = open_without_its_log(&control.scratch, &store, "open-untracked");
-        assert_eq!(seen, Some(control.older));
+        assert_eq!(seen, Ok(control.older));
 
         let built = tailed(shape, Protection::Full);
         let store = built.scratch.join("store");
-        assert_eq!(open_without_its_log(&built.scratch, &store, "open"), None);
+        assert_the_log_holds_the_tail(&store);
+        // Intact, the same store opens complete.
+        let intact = open_cut(&store, uncut(&store), "open");
+        assert_eq!(intact, Some(built.complete));
+        let seen = open_without_its_log(&built.scratch, &store, "open");
+        assert_eq!(seen, Err("Corrupt".to_owned()));
     }
 
     // Nor does the refusal depend on the log holding rows: with everything flushed, the store
@@ -746,7 +761,14 @@ fn a_store_whose_only_log_is_missing_is_refused() {
         db.settle_background_work_for_test().unwrap();
         let whole = observe(&db);
         drop(db);
-        let expected = matches!(protection, Protection::Untracked).then_some(whole);
+        let expected = match protection {
+            Protection::Untracked => Ok(whole),
+            _ => {
+                let intact = open_cut(&store, uncut(&store), scenario);
+                assert_eq!(intact, Some(whole));
+                Err("Corrupt".to_owned())
+            }
+        };
         let seen = open_without_its_log(&scratch, &store, scenario);
         assert_eq!(seen, expected, "{protection:?}");
     }

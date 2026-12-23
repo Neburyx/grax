@@ -547,8 +547,9 @@ backup, delete no file in it and run no repair tool.
 
 **A missing log.** An existing store with no write-ahead log at all is refused as
 `StorageError::Corrupt`, whether or not that log held anything not yet flushed, and whether the
-store was closed or its process killed. This rests on the check of logs at open that every create
-and open here turns on, not on the record in the `MANIFEST`; an earlier build does not make it.
+store was closed or its process killed. This rests on the engine option
+`track_and_verify_wals`, which every create and open here turns on, not on the record in the
+`MANIFEST`; an earlier build does not set it.
 
 **What is not protected:**
 

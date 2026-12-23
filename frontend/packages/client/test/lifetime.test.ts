@@ -313,6 +313,46 @@ describe('a run that is abandoned', () => {
   });
 });
 
+describe('what a release says of a cancel', () => {
+  /** A header and rows that leave no room for one more record, and the cut that counts them. */
+  const cutRun = [
+    response,
+    header,
+    { type: 'rows', rows: Array(49).fill([cell(1)]), bytes: Array(49).fill(1_048_576) },
+    {
+      type: 'end',
+      end: { kind: 'cut', status: 200, limit: 'bytes', rows: 49, bytes: 51_380_277 },
+    },
+  ];
+  const mismatch = { ...released, cancel: 'version-mismatch' };
+
+  it.each<[string, object, object]>([
+    ['another version', mismatch, { cancel: 'version-mismatch' }],
+    ['nothing', released, {}],
+  ])('is passed on after a cut: %s', async (_, message, value) => {
+    const { start, say, happened } = setup();
+    const run = start();
+    say(run, ...cutRun, message);
+    expect(await happened()).toEqual(['done 1 cut', 'released 1']);
+    expect(await run.released).toStrictEqual(value);
+  });
+
+  it.each<[string, object[]]>([
+    ['an empty one after a cut', [...cutRun, { ...released, cancel: undefined }]],
+    ['another word after a cut', [...cutRun, { ...released, cancel: 'refused' }]],
+    ['one of a run that was not cut', [response, header, complete(0), mismatch]],
+    ['one of a run that was aborted', [response, header, aborted, mismatch]],
+  ])('takes %s for a broken worker', async (_, messages) => {
+    const { start, say, happened } = setup();
+    const run = start();
+    say(run, ...messages.slice(0, -1));
+    await happened();
+    say(run, ...messages.slice(-1));
+    expect(await happened()).toEqual(['terminate', 'released 1']);
+    expect(await run.released).toStrictEqual({});
+  });
+});
+
 describe('the end of the worker', () => {
   /** Three runs: 1 open, 2 done and not released, 3 closed and not released. */
   function three() {

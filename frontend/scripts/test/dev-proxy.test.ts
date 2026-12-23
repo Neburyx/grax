@@ -93,6 +93,8 @@ describe('development server', { timeout: 60_000 }, () => {
     const own = { Origin: `http://127.0.0.1:${port}`, 'Sec-Fetch-Site': 'same-origin' };
     const json = { ...own, 'Content-Type': 'application/json' };
     expect((await ask('POST', '/query', json)).body).toBe('upstream');
+    expect((await ask('POST', '/query/cancel', json)).body).toBe('upstream');
+    expect((await ask('OPTIONS', '/query/cancel', own)).status).toBe(405);
     expect((await ask('POST', '/query', { ...json, 'Content-Type': 'text/plain' })).status).toBe(
       415,
     );
@@ -108,7 +110,10 @@ describe('development server', { timeout: 60_000 }, () => {
       405,
       undefined,
     ]);
-    expect(seen).toEqual([['POST', '/query', undefined]]);
+    expect(seen).toEqual([
+      ['POST', '/query', undefined],
+      ['POST', '/query/cancel', undefined],
+    ]);
   });
 
   // Without a `file`, the route answers 500 and opens nothing.

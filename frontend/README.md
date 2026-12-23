@@ -7,13 +7,14 @@ A pnpm workspace with two packages:
 
 `test-page/` is a minimal page that runs a statement through the client. Of a streamed result the client
 keeps at most 10,000 rows and 50 MiB of header and row records, and says that it cut the result; of a
-result that came in one document it keeps at most 10,000 rows and says how many it dropped. For now a
-cut only breaks off the request. It says of each
+result that came in one document it keeps at most 10,000 rows and says how many it dropped. A cut
+breaks off the request and asks the server, once, to cancel the statement; the server need not. It says of each
 run whether the statement is complete, cut, committed, stopped, past its deadline, failed, or
 *unknown*: it may or may not have taken effect.
 A run has two promises: `done` says how it ended, and `released` that nothing of it is outstanding
 any more. `close()` settles `done` at once; `released` waits until the request is gone, or the client
 is closed.
+`released` also says when that cancel request was answered in another wire version.
 The page's Stop button breaks off the request; it does not send the server's cancel request. Neither
 server lets the page be framed.
 It runs one statement at a time and writes values in its own spelling: only strings and names are in
@@ -34,13 +35,14 @@ pnpm install --frozen-lockfile --ignore-scripts
 pnpm exec vite
 ```
 
-It serves the test page on `http://127.0.0.1:5173` and forwards `GET /health` and `POST /query` to a
+It serves the test page on `http://127.0.0.1:5173` and forwards `GET /health`, `POST /query` and
+`POST /query/cancel` to a
 database server on `127.0.0.1:8080`, for requests of its own page only. That check is development and
 test tooling: a local program can forge the headers it reads, and it does not protect the database
 server's own port.
 
-The example database server accepts a `text/plain` POST from any web page, without a preflight. Until
-it checks this itself, do not run it with data you value while untrusted pages are open.
+The example database server accepts a `text/plain` POST from any web page, without a preflight, on
+both routes. Until it checks this itself, do not run it with data you value while untrusted pages are open.
 
 ## Gate
 

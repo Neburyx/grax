@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream';
 const API = new Map([
   ['/health', 'GET'],
   ['/query', 'POST'],
+  ['/query/cancel', 'POST'],
 ]);
 const TO_UPSTREAM = ['content-type', 'accept', 'content-length'];
 const TO_BROWSER = ['content-type', 'content-length', 'cache-control', 'x-request-id'];

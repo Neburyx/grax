@@ -73,6 +73,8 @@ interface Live {
   release(released: Released): void;
   /** Whether the worker's `end` has come. Only `released` follows it. */
   ended: boolean;
+  /** Whether that `end` was a cut: only such a run has sent a cancel request. */
+  cut: boolean;
   status: number | null;
   /** Set by the header. */
   width?: number;
@@ -179,13 +181,16 @@ function deliver(run: Live, data: FromWorker) {
   Reflect.apply(take, sink, given);
 }
 
+/** A release says of a cancel only that it was answered in another version, and only if one went. */
+const releaseFits = (run: Live, data: object) =>
+  !('cancel' in data) || (run.cut && data.cancel === 'version-mismatch');
+
 /**
  * Whether a message may come now; it also moves the run on. Cells, and what the documents in an end
  * hold, were decoded strictly in the worker and are not decoded again.
  */
 function accepts(run: Live, data: FromWorker): boolean {
-  // No cancel request is sent yet, so there is nothing to say of one.
-  if (data.type === 'released') return run.ended && !('cancel' in data);
+  if (data.type === 'released') return run.ended && releaseFits(run, data);
   if (run.ended) return false;
   switch (data.type) {
     case 'response': {
@@ -215,6 +220,7 @@ function accepts(run: Live, data: FromWorker): boolean {
     }
     case 'end':
       run.ended = fits(run, data.end);
+      run.cut = run.ended && data.end.kind === 'cut';
       return run.ended;
     default:
       return false;
@@ -237,10 +243,10 @@ export function createClient(spawn = startWorker) {
     finish(run, { kind: 'failure', failure, status, ...(neverSent && { neverSent }) });
   };
   /** Once for each run: its entry is gone with it. */
-  const releaseRun = (id: number) => {
+  const releaseRun = (id: number, released: Released = {}) => {
     const run = live.get(id);
     live.delete(id);
-    run?.release({});
+    run?.release(released);
   };
   /** The end of the client: once, and with what ended it first. */
   const shut = (failure: Failure) => {
@@ -291,7 +297,10 @@ export function createClient(spawn = startWorker) {
       } catch {
         return broken();
       }
-      if (data.type === 'released') return releaseRun(data.runId);
+      if (data.type === 'released') {
+        const { cancel } = data;
+        return releaseRun(data.runId, cancel ? { cancel } : {});
+      }
       if (data.type === 'end') return finish(run, data.end);
       try {
         deliver(run, data);
@@ -340,6 +349,7 @@ export function createClient(spawn = startWorker) {
         release,
         mode,
         ended: false,
+        cut: false,
         status: null,
         delivered: 0,
         bytes: 0,

@@ -144,3 +144,68 @@ describe('guard', () => {
     }
   });
 });
+
+describe('the cancel route', () => {
+  const to = '/query/cancel';
+
+  it('forwards the POST of the page of this server', () => {
+    expect(verdict('POST', to, post)).toBe('forward');
+    const lower = post.map(([name, value]): [string, string] => [name.toLowerCase(), value]);
+    expect(verdict('post', to, lower)).toBe('forward');
+  });
+
+  it.each<[string, Verdict, Headers]>([
+    ...[
+      'null',
+      'https://127.0.0.1:5173',
+      'http://localhost:5173',
+      'http://127.0.0.1:5174',
+      'http://evil.example',
+    ].map((origin): [string, Verdict, Headers] => [origin, 403, set(post, 'Origin', origin)]),
+    ['two origins', 403, set(post, 'Origin', ORIGIN, ORIGIN)],
+    ['no origin', 403, without(post, 'Origin')],
+    ['no fetch site', 403, without(post, 'Sec-Fetch-Site')],
+    ...['cross-site', 'same-site', 'none'].map((site): [string, Verdict, Headers] => [
+      `fetched ${site}`,
+      403,
+      set(post, 'Sec-Fetch-Site', site),
+    ]),
+    ['two fetch sites', 403, set(post, 'Sec-Fetch-Site', 'same-origin', 'same-origin')],
+    ['another host', 403, set(post, 'Host', 'localhost:5173')],
+    ['no host', 403, without(post, 'Host')],
+    ['two hosts', 403, set(post, 'Host', OWN, OWN)],
+    ['no content type', 415, without(post, 'Content-Type')],
+    ...['text/plain', 'application/x-www-form-urlencoded', 'application/json; charset=utf-8'].map(
+      (type): [string, Verdict, Headers] => [type, 415, set(post, 'Content-Type', type)],
+    ),
+    ['two content types', 415, set(post, 'Content-Type', 'application/json', 'application/json')],
+    ['two lengths', 400, set(post, 'Content-Length', '1', '1')],
+    ['a length and chunks', 400, [...post, ['Content-Length', '1'], ['Transfer-Encoding', 'x']]],
+  ])('refuses a POST with %s', (_, expected, headers) => {
+    expect(verdict('POST', to, headers)).toBe(expected);
+  });
+
+  it.each(['GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS'])('refuses %s', (method) => {
+    expect(verdict(method, to, post)).toBe(405);
+  });
+
+  it.each([
+    '/query/cancel/',
+    '/query/cancel?x',
+    '/query//cancel',
+    '/Query/cancel',
+    '/query/%63ancel',
+    '/query/./cancel',
+    '/query/x/../cancel',
+    '/query/',
+    '/query/other',
+  ])('never forwards %s', (target) => {
+    expect(verdict('GET', target, page)).toBe('local');
+    expect(verdict('POST', target, post)).toBe(405);
+  });
+
+  it('takes a target that begins with two slashes for no route of its own', () => {
+    expect(verdict('GET', '//query/cancel', page)).toBe('local');
+    expect(verdict('POST', '//query/cancel', post)).toBe(405);
+  });
+});

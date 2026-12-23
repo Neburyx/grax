@@ -9,6 +9,7 @@ import {
   probeShape,
   WireError,
 } from '@grax/wire';
+import { cancel } from './cancel.ts';
 import { createSplitter, type Line } from './lines.ts';
 import {
   type FromWorker,
@@ -41,6 +42,9 @@ function failed(error: unknown, aborted: boolean): Outcome {
   if (error.kind === 'version-mismatch') return { kind: 'version-mismatch', source: 'answer' };
   return { kind: 'failure', failure: error.kind === 'too-large' ? 'too-large' : 'malformed' };
 }
+
+/** A cancel request is broken off this long after its statement's request is over. */
+const CANCEL_BOUND = 1_000;
 
 /** A turn of the event loop, in which an abort can arrive. */
 const turn = () => new Promise((done) => setTimeout(done));
@@ -165,7 +169,8 @@ async function read(
 
 /**
  * Posts what arrives, one `end` and then `released`. An end holds a decoded answer or the server's
- * error; the end of a failure holds nothing of the statement or of the answer.
+ * error; the end of a failure holds nothing of the statement or of the answer. A cut also asks the
+ * server to cancel: `end` does not wait for that, `released` does.
  */
 export async function execute(
   { runId, queryHandle, body }: Extract<ToWorker, { type: 'start' }>,
@@ -175,6 +180,8 @@ export async function execute(
   let status: number | null = null;
   let outcome: Outcome;
   const stop = new AbortController();
+  const bound = new AbortController();
+  let cancelling: ReturnType<typeof cancel> | undefined;
   try {
     const response = await fetch('/query', {
       method: 'POST',
@@ -188,15 +195,29 @@ export async function execute(
     post({ type: 'response', runId, status });
     if (!response.body) throw new WireError('syntax');
     outcome = await read(response.body, runId, queryHandle, signal, post);
-    // The rest of the answer is not wanted.
-    if (outcome.kind === 'cut') stop.abort();
+    if (outcome.kind === 'cut') {
+      // The rest of the answer is not wanted.
+      stop.abort();
+      // Not tied to that abort: it may go out on the connection the abort frees. An aborted run
+      // sends none.
+      if (!signal.aborted) {
+        cancelling = cancel(queryHandle, AbortSignal.any([signal, bound.signal]));
+      }
+    }
   } catch (error) {
     // Whatever was still coming is not wanted.
     stop.abort();
     outcome = failed(error, signal.aborted);
   }
+  // The statement's request is over: from here a cancel can change nothing.
+  const timer = cancelling && setTimeout(() => bound.abort(), CANCEL_BOUND);
   post({ type: 'end', runId, end: { ...outcome, status } });
-  // The fetch and every read that was asked for have settled by here. A cancel request, once one
-  // is sent, is waited for before this too.
-  post({ type: 'released', runId });
+  let told: Awaited<typeof cancelling>;
+  try {
+    told = await cancelling;
+  } finally {
+    clearTimeout(timer);
+  }
+  // The statement's fetch and reads, and the cancel's, have all settled.
+  post({ type: 'released', runId, ...(told && { cancel: told }) });
 }

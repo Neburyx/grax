@@ -39,7 +39,7 @@ function piecesOf(lines: [string, number][], size = 65_521) {
 
 /** An answer given out piece by piece, and only as it is asked for. */
 function answer(pieces: Uint8Array[]) {
-  const read = { pulled: 0, signal: undefined as AbortSignal | undefined };
+  const read = { pulled: 0, cancels: 0, signal: undefined as AbortSignal | undefined };
   const body = new ReadableStream<Uint8Array>(
     {
       pull(stream) {
@@ -52,7 +52,11 @@ function answer(pieces: Uint8Array[]) {
     // Nothing is taken ahead of the reader, so what was pulled is what was read.
     { highWaterMark: 0 },
   );
-  vi.stubGlobal('fetch', async (_: string, { signal }: { signal: AbortSignal }) => {
+  vi.stubGlobal('fetch', async (url: string, { signal }: { signal: AbortSignal }) => {
+    if (url === '/query/cancel') {
+      read.cancels++;
+      return new Response('{"format_version":2}');
+    }
     read.signal = signal;
     return new Response(body);
   });
@@ -171,6 +175,7 @@ describe('the limits of a streamed answer', () => {
     const { rows, bytes } = end as { rows: number; bytes: number };
     expect([got.rows, got.header + got.bytes]).toEqual([rows, bytes]);
     expect(got.abortedAtEnd).toBe(true);
+    expect(got.read.cancels).toBe(1);
     // The pieces of 65,521 bytes up to the one that ends the row past the limit, and no more: that
     // row ends at byte 280,082 in the first case and just past 52,428,800 in the others.
     expect(got.read.pulled).toBe(pulls);
@@ -218,6 +223,7 @@ describe('the limits of a streamed answer', () => {
     await vi.waitFor(() => expect(waiting.at(-1)?.type).toBe('released'), { timeout: 30_000 });
     expect(waiting.filter(({ type }) => type === 'end' || type === 'released')).toHaveLength(2);
     expect(waiting.at(-2)).toMatchObject({ type: 'end', end: { kind: 'cut', rows: MOST_ROWS } });
+    expect(read.cancels).toBe(1);
     // The row past the limit ends at byte 54 + 28 * 10,001 = 280,082, in the 69th piece of 4,096.
     expect(read.pulled).toBe(69);
   });

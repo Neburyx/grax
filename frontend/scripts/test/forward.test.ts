@@ -146,6 +146,33 @@ describe('forwarder', { timeout: 30_000 }, () => {
     expect(seen).toHaveLength(0);
   });
 
+  it('forwards a cancel with its body and listed headers, and neither a refused one', async () => {
+    let body = '';
+    const { port, seen } = await guarded(async (incoming, response) => {
+      body = await text(incoming);
+      response.end('{}');
+    });
+    const cancel = (method: string, headers: Record<string, string>) =>
+      request({ port, host: '127.0.0.1', method, path: '/query/cancel', headers, agent: false });
+    const outgoing = cancel('POST', { ...sent(port), Cookie: 'c=d' });
+    outgoing.end('{"handle":"h"}');
+    expect((await answerTo(outgoing)).statusCode).toBe(200);
+    expect(body).toBe('{"handle":"h"}');
+    expect([seen[0]?.url, seen[0]?.method]).toEqual(['/query/cancel', 'POST']);
+    expect(Object.keys(seen[0]?.headers ?? {}).sort()).toEqual(
+      ['connection', 'content-length', 'content-type', 'host'].sort(),
+    );
+    for (const [method, headers, status] of [
+      ['POST', { ...sent(port), Origin: 'http://evil.example' }, 403],
+      ['OPTIONS', sent(port), 405],
+    ] as const) {
+      const refused = cancel(method, headers);
+      refused.end();
+      expect((await answerTo(refused)).statusCode).toBe(status);
+    }
+    expect(seen).toHaveLength(1);
+  });
+
   it('answers an expected continue, and forwards no expectation', async () => {
     const { port, seen } = await guarded(ok);
     const expecting = ['Expect: 100-continue', 'Connection: close', 'Content-Length: 2', '', '{}'];

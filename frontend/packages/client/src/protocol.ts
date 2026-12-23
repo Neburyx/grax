@@ -41,7 +41,7 @@ export type RunEnd = Outcome & { status: number | null };
 
 /** What is known once nothing of a run is outstanding. */
 export interface Released {
-  /** For the answer to a cancel request. None is sent yet, so nothing sets it. */
+  /** The server answered the run's cancel request in another wire version. */
   cancel?: 'version-mismatch';
 }
 
@@ -58,5 +58,5 @@ export type FromWorker = { runId: number } & (
   | { type: 'header'; columns: string[]; bytes: number }
   | { type: 'rows'; rows: Cell[][]; bytes: number[] }
   | { type: 'end'; end: RunEnd }
-  | { type: 'released' }
+  | ({ type: 'released' } & Released)
 );

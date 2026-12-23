@@ -178,34 +178,56 @@ def _sentence_at(path, text, offset, regions=None, lines=None, starts=None):
     return "", offset, offset
 
 
+# Python 3.12 (PEP 701) tokenizes an f-string as START/MIDDLE/END rather than one STRING, and 3.14
+# does the same for template strings.
+_SPLIT_STRING_STARTS = {getattr(tokenize, name) for name in ("FSTRING_START", "TSTRING_START")
+                        if hasattr(tokenize, name)}
+_SPLIT_STRING_ENDS = {getattr(tokenize, name) for name in ("FSTRING_END", "TSTRING_END")
+                      if hasattr(tokenize, name)}
+
+
 def _python_regions(text):
-    if sys.version_info >= (3, 12):
-        # PEP 701 (Python 3.12) retokenizes an f-string as FSTRING_START/MIDDLE/END instead of one
-        # STRING token, so the STRING-only recognition below silently stops seeing f-string content
-        # under 3.12+ -- verified empirically to change standing_discovery's own review_required
-        # count (a real, version-dependent gap, not a hypothetical one). Fail loudly rather than
-        # silently miss occurrences: every claim-sweep/gate entry point must run under Python < 3.12
-        # until this scanner is taught PEP 701's own token shape.
-        raise SweepError(
-            "claim_sweep.py's Python source scanner requires Python < 3.12 (PEP 701 changed "
-            f"f-string tokenization); running under {sys.version.split()[0]}"
-        )
+    modern = sys.version_info >= (3, 12)
+    # 3.12+ ends a line at a lone carriage return; earlier tokenizers do not.
+    if modern and re.search(r"\r(?!\n)", text):
+        raise SweepError("Python source has a bare carriage return, which tokenizes differently "
+                         "before Python 3.12")
+    # 3.12+ reads any non-ASCII character as part of a name, so a BOM or similar swallows a
+    # following string prefix. "$" keeps offsets and is a stray character, as it is to 3.9.
+    source = re.sub(r"[^\x00-\x7f\w]", "$", text) if modern else text
     offsets = _offsets(text)
     regions = []
+    opening = None
+    depth = 0
     try:
-        for token in tokenize.generate_tokens(io.StringIO(text).readline):
-            if token.type not in (tokenize.COMMENT, tokenize.STRING):
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            first = token
+            if token.type in _SPLIT_STRING_STARTS:
+                if not depth:
+                    opening = token
+                depth += 1
                 continue
-            start = offsets[token.start[0] - 1] + token.start[1]
+            if token.type in _SPLIT_STRING_ENDS:
+                depth -= 1
+                if depth:
+                    continue
+                first = opening
+            elif depth or token.type not in (tokenize.COMMENT, tokenize.STRING):
+                continue
+            start = offsets[first.start[0] - 1] + first.start[1]
             end = offsets[token.end[0] - 1] + token.end[1]
-            if token.type == tokenize.COMMENT:
+            if first.type == tokenize.COMMENT:
                 kind = "comment"
             else:
-                triple = token.string.lstrip("RUBF").startswith(("'''", '"""'))
+                triple = first.string.lstrip("RUBF").startswith(("'''", '"""'))
                 kind = "docstring" if triple else "string"
             regions.append((start, end, kind))
-    except (IndentationError, tokenize.TokenError):
-        pass
+    except (SyntaxError, SystemError, tokenize.TokenError) as error:
+        # 3.12+ stops at errors that earlier tokenizers read past, so partial regions would differ.
+        if modern:
+            raise SweepError(f"Python source does not tokenize: {error}") from error
+        if not isinstance(error, (IndentationError, tokenize.TokenError)):
+            raise
     return regions
 
 
@@ -356,7 +378,10 @@ def _shell_regions(text):
 def _regions(path, text):
     suffix = Path(path).suffix
     if suffix == ".py":
-        return _python_regions(text)
+        try:
+            return _python_regions(text)
+        except SweepError as error:
+            raise SweepError(f"{path}: {error}") from error
     elif suffix == ".rs":
         return _rust_regions(text)
     elif suffix in (".js", ".ts", ".tsx", ".jsx", ".c", ".h"):

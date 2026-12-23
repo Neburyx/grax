@@ -1946,6 +1946,20 @@ fn standing_status_discovery_is_exhaustive_bounded_and_fail_closed() {
 }
 
 #[test]
+fn claim_sweep_python_regions_match_across_tokenizers() {
+    let output = Command::new("python3")
+        .arg("-B")
+        .arg(root().join("bench/py/test_claim_sweep.py"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn standing_status_semantics_are_exact_and_current_claims_are_normalized() {
     let synthetic = sweep("semantic_synthetic");
     assert!(

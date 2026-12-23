@@ -2393,6 +2393,9 @@ impl Database {
     }
 
     /// Holds `key` as the generation's position, whether or not a segment removed it.
+    ///
+    /// Panics if `key` is not under the generation's prefix: resuming from another generation's
+    /// key could finish this one with its entries still stored.
     #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn plant_resume_position_for_test(
@@ -2401,6 +2404,10 @@ impl Database {
         generation: Generation,
         key: Vec<u8>,
     ) {
+        assert!(
+            key.starts_with(&k_gen(index_id.get(), generation.get())),
+            "a planted position must be a key of its own generation"
+        );
         self.core
             .resume
             .advance((index_id.get(), generation.get()), key);
@@ -6947,11 +6954,9 @@ fn decode_label_frontier_node(entry: TraversalEntry<'_>) -> Result<u64, StorageE
 }
 
 /// Up to `limit` full `prop_index` keys under one `(IndexId, Generation)` prefix, plus whether at
-/// least one more matching key exists beyond them. The scan
-/// starts just after `after`, a key earlier segments removed everything up to, or else at the
-/// prefix. Neutral
-/// replacement for the former raw `scan_generation_prefix` (Phase R Slice 5 sub-slice 5d Story 5):
-/// reads through the existing `CfId::PropIndex` borrowing traversal arm, generic over `impl
+/// least one more matching key exists beyond them. The scan starts just after `after`, a key
+/// earlier segments removed everything up to, or else at the prefix. Neutral replacement for the
+/// former raw `scan_generation_prefix`: reads through the existing `CfId::PropIndex` borrowing traversal arm, generic over `impl
 /// BorrowingTraversal` (mirroring `scan_label_from_neutral`'s own generalization). The upper bound
 /// stays unbounded (a `prop_index` key's suffix bytes make a fixed upper bound impossible to
 /// construct directly), so the manual `starts_with` prefix check that stops the scan is preserved
@@ -7626,13 +7631,13 @@ fn create_rows_cost(
 /// outright and marks the drop job `Removed`.
 ///
 /// The list starts after the generation's [`ResumePositions`] entry when there is one, so that the
-/// scan does not step over what earlier segments removed. A resumed list that reaches the end is
-/// followed by a look for anything live at or below the position, and the segment starts over from
-/// the prefix if there is any: it finishes a generation only when nothing is left behind it.
+/// scan does not step over what earlier segments removed; [`ResumePositions`] says when it still
+/// does. A resumed list that reaches the end is followed by a look for anything live at or below
+/// the position, and the segment starts over from the prefix if there is any: it finishes a
+/// generation only when nothing is left behind it.
 ///
-/// Neutral over the selected mutation batch and the type-limited job/catalog read capability
-/// (Phase R Slice 5 sub-slice 5d Stories 5-6): the bounded generation-prefix scan and
-/// property-index removals go through `tables` (`CfId::PropIndex` borrowing traversal, the neutral
+/// Neutral over the selected mutation batch and the type-limited job/catalog read capability: the
+/// bounded generation-prefix scan and property-index removals go through `tables` (`CfId::PropIndex` borrowing traversal, the neutral
 /// `PointRead`/`MutationBatch` seam, and `batch_apply_prop_index_remove`); the fresh catalog
 /// revalidation already happened in the caller, through `view`'s narrow `index_catalog` surface,
 /// via `drop_segment_active_row` -- see that function's and `run_index_job_segment_txn`'s own doc

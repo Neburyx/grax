@@ -24,8 +24,12 @@ const MAX_KEY_BYTES: usize = 8 + MAX_INDEX_KEY_BYTES + 8;
 /// again over what it removed.
 ///
 /// No live entry may sort at or below a position. Every writer that can add one clears the
-/// position before it writes, and it stays cleared if that transaction rolls back. A clear, like a
-/// reopen or an eviction, only costs one rescan from the generation's prefix.
+/// position before it writes, and it stays cleared if that transaction rolls back. A reopen or an
+/// eviction costs one rescan from the generation's prefix. So does a clear, unless the raw write
+/// behind it put live entries back before a stretch already removed: every segment whose walk
+/// crosses that stretch then steps over it again, until the position is past it. The segment after
+/// the one that removes the last of those entries can still cross it. Nothing is lost or
+/// miscounted.
 #[derive(Default)]
 pub(super) struct ResumePositions(Mutex<VecDeque<(GenerationId, Vec<u8>)>>);
 

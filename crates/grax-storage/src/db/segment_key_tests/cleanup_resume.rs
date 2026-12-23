@@ -148,6 +148,14 @@ fn a_position_on_the_first_live_entry_does_not_leave_it_behind() {
 }
 
 #[test]
+#[should_panic(expected = "a key of its own generation")]
+fn a_position_from_another_generation_cannot_be_planted() {
+    let c = cleaning("foreign", &runs(&[(1, 2)]));
+    let other = c.generation.get() + 1;
+    c.plant(k_prop_index(c.index.get(), other, &int(1), 1));
+}
+
+#[test]
 fn a_position_past_every_entry_does_not_finish_the_generation_early() {
     let c = cleaning("behind-all", &runs(&[(1, 2), (2, 2), (3, 2)]));
     c.plant(k_prop_index(

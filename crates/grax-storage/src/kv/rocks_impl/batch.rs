@@ -72,8 +72,6 @@ fn unsupported(family: CfId) -> StorageError {
     ))
 }
 
-/// Column-family handles resolved once for one borrow of a write session. A family without a
-/// handle (never supported, or skipped by a core-only batch) fails closed on every operation.
 /// The puts and deletes one write transaction has accepted, through its batches or directly.
 #[derive(Default)]
 pub(crate) struct StagedRows {
@@ -118,6 +116,8 @@ impl StagedRows {
     }
 }
 
+/// Column-family handles resolved once for one borrow of a write session. A family without a
+/// handle (never supported, or skipped by a core-only batch) fails closed on every operation.
 pub(crate) struct RocksMutationBatch<'session> {
     staged: &'session StagedRows,
     txn: &'session NativeTxn<'session>,

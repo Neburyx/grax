@@ -9,7 +9,7 @@ export const MAX_ROWS = 10_000;
 export const MAX_BYTES = 50 * 1024 * 1024;
 
 export type Failure =
-  'network' | 'malformed' | 'too-large' | 'aborted' | 'closed' | 'worker' | 'sink';
+  'network' | 'malformed' | 'too-large' | 'aborted' | 'stopped' | 'closed' | 'worker' | 'sink';
 
 export type Outcome =
   /** A header, rows and a terminal; or a terminal alone. Only its body says how it ended. */
@@ -47,7 +47,9 @@ export interface Released {
 
 export type ToWorker =
   | { type: 'start'; runId: number; queryHandle: string; body: string }
-  | { type: 'abort'; runId: number };
+  | { type: 'abort'; runId: number }
+  /** `askedAt` is when Stop was asked, as `performance.timeOrigin + performance.now()`. */
+  | { type: 'stop'; runId: number; askedAt: number };
 
 /**
  * Of each run: what arrives, one `end`, and then `released`, always the last. It says that the

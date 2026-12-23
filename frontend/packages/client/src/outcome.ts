@@ -124,6 +124,9 @@ export function classify(mode: StatementMode, end: RunEnd): Verdict {
     case 'version-mismatch':
       return end.source === 'answer' ? unread : ofCode('UNSUPPORTED_VERSION', column);
     case 'failure':
-      return end.neverSent ? { state: 'failed' } : unread;
+      if (end.neverSent) return { state: 'failed' };
+      // Given up on after Stop: what a write did is not known.
+      if (end.failure === 'stopped' && column === 0) return { state: 'stopped' };
+      return unread;
   }
 }

@@ -340,14 +340,20 @@ describe('what a release says of a cancel', () => {
     expect(await run.released).toStrictEqual(value);
   });
 
-  it.each<[string, object[]]>([
+  /** What a run that was told to stop may end with, its cancel not yet spoken of. */
+  const stoppedRun = [response, { type: 'end', end: { ...aborted.end, failure: 'stopped' } }];
+
+  it.each<[string, object[], 'stop'?]>([
+    ['an empty one after a stop', [...stoppedRun, { ...released, cancel: undefined }], 'stop'],
+    ['another word after a stop', [...stoppedRun, { ...released, cancel: 'refused' }], 'stop'],
     ['an empty one after a cut', [...cutRun, { ...released, cancel: undefined }]],
     ['another word after a cut', [...cutRun, { ...released, cancel: 'refused' }]],
     ['one of a run that was not cut', [response, header, complete(0), mismatch]],
     ['one of a run that was aborted', [response, header, aborted, mismatch]],
-  ])('takes %s for a broken worker', async (_, messages) => {
+  ])('takes %s for a broken worker', async (_, messages, stop) => {
     const { start, say, happened } = setup();
     const run = start();
+    if (stop) run.stop();
     say(run, ...messages.slice(0, -1));
     await happened();
     say(run, ...messages.slice(-1));
@@ -517,5 +523,26 @@ describe('the end of the worker', () => {
     const { run, watch, happened } = make();
     watch(run);
     expect(await happened()).toEqual(log);
+  });
+});
+
+describe('a run told to stop, and what its worker may then say', () => {
+  const stopped = { type: 'end', end: { kind: 'failure', failure: 'stopped', status: 200 } };
+
+  it('takes a stopped end for a run that was not told for a broken worker', async () => {
+    const { start, say, happened } = setup();
+    const run = start();
+    say(run, response, stopped);
+    expect(await happened()).toEqual(['terminate', 'done 1 worker', 'released 1']);
+  });
+
+  it('is ended with its client when the stop cannot be posted', async () => {
+    const { worker, start, happened } = setup();
+    const run = start();
+    worker.postMessage = () => {
+      throw new Error('full');
+    };
+    run.stop();
+    expect(await happened()).toEqual(['terminate', 'done 1 worker', 'released 1']);
   });
 });

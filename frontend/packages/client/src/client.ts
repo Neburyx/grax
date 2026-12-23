@@ -40,6 +40,13 @@ export interface Run {
   done: Promise<RunResult>;
   /** Nothing of the run is outstanding any more, or its worker is ended. */
   released: Promise<Released>;
+  /**
+   * Asks the server to cancel the statement and gives its answer 2 s to say how it ended; after
+   * that `done` ends with the failure `stopped`, of state `stopped` for a read and `unknown`
+   * otherwise. Nothing is settled or dropped by the call, and rows still come. Once `done` has
+   * settled it does nothing.
+   */
+  stop(): void;
   /** Settles `done` at once. `released` follows when the request is gone. */
   close(): void;
 }
@@ -87,7 +94,9 @@ interface Live {
   release(released: Released): void;
   /** Whether the worker's `end` has come. Only `released` follows it. */
   ended: boolean;
-  /** Whether that `end` was a cut: only such a run has sent a cancel request. */
+  /** Whether the worker was told to stop the run. */
+  stopping: boolean;
+  /** Whether that `end` was a cut. Only such a run, or one told to stop, sends a cancel. */
   cut: boolean;
   status: number | null;
   /** Set by the header. */
@@ -174,6 +183,7 @@ function fits(run: Live, end: RunEnd): boolean {
         ends(run, end.end)
       );
     case 'failure':
+      if (end.failure === 'stopped') return run.stopping;
       return ['network', 'malformed', 'too-large', 'aborted'].includes(end.failure);
     default:
       return false;
@@ -197,7 +207,7 @@ function deliver(run: Live, data: FromWorker) {
 
 /** A release says of a cancel only that it was answered in another version, and only if one went. */
 const releaseFits = (run: Live, data: object) =>
-  !('cancel' in data) || (run.cut && data.cancel === 'version-mismatch');
+  !('cancel' in data) || ((run.cut || run.stopping) && data.cancel === 'version-mismatch');
 
 /**
  * Whether a message may come now; it also moves the run on. Cells, and what the documents in an end
@@ -292,6 +302,14 @@ export function createClient(spawn = startWorker) {
     // Also when `done` has settled already: a request may still be outstanding.
     send({ type: 'abort', runId: id });
   };
+  const stop = (id: number) => {
+    const run = live.get(id);
+    // Only while `done` is pending, and once.
+    if (!run?.settle || run.stopping) return;
+    run.stopping = true;
+    // The worker's clock starts elsewhere: the sum is the same moment to both.
+    send({ type: 'stop', runId: id, askedAt: performance.timeOrigin + performance.now() });
+  };
   const broken = (event?: { preventDefault?(): void }) => {
     // Unprevented, the browser writes the error's own text to the console.
     event?.preventDefault?.();
@@ -382,6 +400,7 @@ export function createClient(spawn = startWorker) {
         release,
         mode,
         ended: false,
+        stopping: false,
         cut: false,
         status: null,
         delivered: 0,
@@ -392,7 +411,8 @@ export function createClient(spawn = startWorker) {
         fail(run, dead, true);
         releaseRun(id);
       } else send({ type: 'start', runId: id, queryHandle, body });
-      return { id, queryHandle, mode, done, released, close: () => abort(id, 'aborted') };
+      const close = () => abort(id, 'aborted');
+      return { id, queryHandle, mode, done, released, stop: () => stop(id), close };
     },
     close: () => shut('closed'),
   };

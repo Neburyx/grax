@@ -5,9 +5,9 @@ import {
   type Answer,
   ack,
   answers,
+  byHand,
   clean,
   connected,
-  delivered,
   error,
   header,
   INVALID,
@@ -16,7 +16,6 @@ import {
   overRows,
   run,
   serve,
-  turn,
   unanswered,
 } from './harness.ts';
 
@@ -47,6 +46,8 @@ const held: [string, Answer][] = [
   ['before its answer', unanswered],
   ['with its body half read', halfRead],
 ];
+
+const turn = () => new Promise((done) => setTimeout(done));
 
 afterEach(() => {
   vi.useRealTimers();
@@ -123,15 +124,15 @@ describe('the cancel request', () => {
   });
 
   it('is sent after the abort of the statement, is not tied to it, and `end` does not wait', async () => {
-    let answer!: (response: Response) => void;
-    const calls = serve(overRows, () => new Promise((resolve) => (answer = resolve)));
+    const held = byHand();
+    const calls = serve(overRows, held.answer);
     const { posted, ran, of } = run();
     await vi.waitFor(() => expect(of('end')).toHaveLength(1), { timeout: 30_000 });
     await turn();
     expect(of('released')).toEqual([]);
     expect(calls.statementAborted).toEqual([true]);
     expect(calls[1]?.[1].signal.aborted).toBe(false);
-    answer(new Response(OTHER));
+    held.settle(new Response(OTHER));
     await ran;
     expect(posted.at(-1)).toStrictEqual({
       type: 'released',
@@ -245,8 +246,16 @@ describe('a cut run whose cancel is pending, through the page and the worker', (
   // Neither side keeps the cancel's bound or an undelivered message.
   afterEach(() => expect(vi.getTimerCount()).toBe(0));
 
+  /** A run that the worker has cut, with its cancel sent, by the time the page takes the header. */
+  async function cutRun(cancel: Answer, atHeader?: (run: Run) => void) {
+    vi.useFakeTimers();
+    const made = await connected(cancel, { header: atHeader });
+    expect(made.sentByHeader()).toBe(2);
+    return made;
+  }
+
   it.each(held)('ends the cancel when the run is closed, %s', async (_, cancel) => {
-    const { run: settled, calls, seen } = await connected(cancel);
+    const { run: settled, calls, seen, delivered } = await cutRun(cancel);
     expect(await settled.done).toMatchObject({ kind: 'cut', state: 'cut' });
     expect([calls[1]?.[1].signal.aborted, seen]).toEqual([false, {}]);
     settled.close();
@@ -265,7 +274,7 @@ describe('a cut run whose cancel is pending, through the page and the worker', (
     ],
     ['it is closed', 'aborted', (run) => run.close()],
   ])('ends the cancel when %s before the end has come', async (_, failure, atHeader) => {
-    const { run: settled, calls, seen } = await connected(unanswered, atHeader);
+    const { run: settled, calls, seen } = await cutRun(unanswered, atHeader);
     expect(await settled.done).toMatchObject({ kind: 'failure', failure });
     expect(calls[1]?.[1].signal.aborted).toBe(true);
     expect(seen).toStrictEqual({ released: {} });
@@ -273,13 +282,13 @@ describe('a cut run whose cancel is pending, through the page and the worker', (
 
   it('keeps an abandoned run as it was told, whatever its cancel says later', async () => {
     const atHeader = (run: Run) => run.close();
-    const { run: settled, seen } = await connected(answers(OTHER), atHeader);
+    const { run: settled, seen } = await cutRun(answers(OTHER), atHeader);
     expect(await settled.done).toMatchObject({ kind: 'failure', failure: 'aborted' });
     expect(seen).toStrictEqual({ released: { cancel: 'version-mismatch' } });
   });
 
   it('is terminated, and only then released, when the client is closed', async () => {
-    const { client, calls, seen, log } = await connected(unanswered);
+    const { client, calls, seen, log, delivered } = await cutRun(unanswered);
     client.close();
     await delivered();
     expect(log).toEqual(['terminate', 'released']);
@@ -288,7 +297,7 @@ describe('a cut run whose cancel is pending, through the page and the worker', (
   });
 
   it('keeps the place of each run whose cancel is pending', async () => {
-    const { client, run: first, calls } = await connected(unanswered);
+    const { client, run: first, calls, delivered } = await cutRun(unanswered);
     const input = { statement: 'RETURN 1', mode: 'read' } as const;
     const next = () => client.start(input, { header: () => {}, rows: () => {} });
     const runs = [first, next(), next()];
@@ -314,10 +323,10 @@ describe('a cut run whose cancel is pending, through the page and the worker', (
   });
 
   it('says of another version only at its release', async () => {
-    let answer!: (response: Response) => void;
-    const { run: settled, seen } = await connected(() => new Promise((done) => (answer = done)));
+    const held = byHand();
+    const { run: settled, seen, delivered } = await cutRun(held.answer);
     expect(seen).toEqual({});
-    answer(new Response(OTHER));
+    held.settle(new Response(OTHER));
     await delivered();
     expect(seen).toStrictEqual({ released: { cancel: 'version-mismatch' } });
     expect(await settled.done).toMatchObject({ state: 'cut' });

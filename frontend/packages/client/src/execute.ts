@@ -46,6 +46,9 @@ function failed(error: unknown, aborted: boolean): Outcome {
 /** A cancel request is broken off this long after its statement's request is over. */
 const CANCEL_BOUND = 1_000;
 
+/** How long after Stop was asked the statement may still end by itself. */
+const STOP_WAIT = 2_000;
+
 /** A turn of the event loop, in which an abort can arrive. */
 const turn = () => new Promise((done) => setTimeout(done));
 
@@ -54,6 +57,10 @@ async function read(
   runId: number,
   queryHandle: string,
   signal: AbortSignal,
+  /** Throws once Stop has ended the statement. */
+  check: () => void,
+  /** Records how the run ends; what was recorded first is returned. */
+  conclude: (found: Outcome) => Outcome,
   post: (message: FromWorker) => void,
 ): Promise<Outcome> {
   const fold = createStreamFold();
@@ -137,12 +144,16 @@ async function read(
   const reader = body.getReader();
   try {
     for (;;) {
+      // Passing on what the last piece held takes time, and a read may wait long.
+      check();
       const piece = await reader.read();
+      check();
       if (piece.done) break;
       for (const line of split.push(piece.value)) {
+        check();
         take(line);
         // Nothing after the row that passed a limit is read.
-        if (cut) return cut;
+        if (cut) return conclude(cut);
         if (batched >= BATCH) {
           flush();
           await turn();
@@ -152,36 +163,95 @@ async function read(
       flush();
     }
     const last = split.end();
-    if (last) take(last);
+    if (last) {
+      check();
+      take(last);
+    }
+    if (whole) return conclude(whole);
+    const end = fold.end();
+    if (end.body.kind === 'error' && end.body.code === 'UNSUPPORTED_VERSION') {
+      return conclude({ kind: 'version-mismatch', source: 'terminal', end });
+    }
+    return conclude({ kind: end.lone ? 'terminal' : 'stream', end });
+  } catch (error) {
+    conclude(failed(error, signal.aborted));
+    throw error;
   } finally {
+    // Whatever was found is recorded by now: passing on the last rows takes time.
     // What is not read any more is left to the caller, which cancels the request.
     reader.releaseLock();
     // Rows that came before a failure are passed on, however the bytes were cut.
     flush();
   }
-  if (whole) return whole;
-  const end = fold.end();
-  if (end.body.kind === 'error' && end.body.code === 'UNSUPPORTED_VERSION') {
-    return { kind: 'version-mismatch', source: 'terminal', end };
-  }
-  return { kind: end.lone ? 'terminal' : 'stream', end };
 }
 
 /**
  * Posts what arrives, one `end` and then `released`. An end holds a decoded answer or the server's
- * error; the end of a failure holds nothing of the statement or of the answer. A cut also asks the
- * server to cancel: `end` does not wait for that, `released` does.
+ * error; the end of a failure holds nothing of the statement or of the answer. A cut, or `stop`,
+ * asks the server once to cancel: `end` does not wait for that, `released` does. `hand` is given
+ * the run's `stop` before anything is awaited.
  */
 export async function execute(
   { runId, queryHandle, body }: Extract<ToWorker, { type: 'start' }>,
   signal: AbortSignal,
   post: (message: FromWorker) => void,
+  hand?: (stop: (askedAt: number) => void) => void,
 ): Promise<void> {
   let status: number | null = null;
   let outcome: Outcome;
-  const stop = new AbortController();
+  /** Ends the statement's request and nothing else: the cancel outlives it. */
+  const statement = new AbortController();
   const bound = new AbortController();
   let cancelling: ReturnType<typeof cancel> | undefined;
+  /** Whether the statement's request is not over. */
+  let open = true;
+  /** When Stop's wait ends, on this worker's `performance.now()`; unset until Stop is asked. */
+  let expiry: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let fired = false;
+  let verdict: Outcome | undefined;
+  /** The one place a verdict is written: the first one stands. */
+  const write = (found: Outcome) => (verdict ??= found);
+  /** Ends the statement as stopped, if Stop's wait is over and the run is not abandoned. */
+  const expire = () => {
+    if (expiry === undefined || signal.aborted) return;
+    // A timer that fired is believed: a host may fire one a little early, and nothing would arm
+    // another.
+    if (!fired && performance.now() < expiry) return;
+    write({ kind: 'failure', failure: 'stopped' });
+    statement.abort();
+  };
+  /** Before anything that has come is looked at. */
+  const check = () => {
+    if (expiry === undefined) return;
+    expire();
+    statement.signal.throwIfAborted();
+  };
+  /** An answer, a cut or a failure is accepted only if the wait is not over by then. */
+  const conclude = (found: Outcome) => {
+    expire();
+    return write(found);
+  };
+  /** One for each run. Not tied to the statement's abort, and it never rejects. */
+  const sendCancel = () => {
+    cancelling ??= cancel(queryHandle, AbortSignal.any([signal, bound.signal]));
+  };
+  hand?.((askedAt) => {
+    if (!open || signal.aborted || expiry !== undefined) return;
+    const now = performance.now();
+    // From when it was asked, and never longer than from here, whatever the page's clock says.
+    expiry = Math.min(askedAt - performance.timeOrigin, now) + STOP_WAIT;
+    // Rounded up: a timer must not end the statement ahead of the time. The sum and the
+    // difference of fractions can come out just over the wait, hence the limit.
+    const wait = Math.min(Math.ceil(expiry - now), STOP_WAIT);
+    const fire = () => {
+      fired = true;
+      expire();
+    };
+    if (wait > 0) timer = setTimeout(fire, wait);
+    else expire();
+    sendCancel();
+  });
   try {
     const response = await fetch('/query', {
       method: 'POST',
@@ -189,34 +259,35 @@ export async function execute(
       body,
       cache: 'no-store',
       redirect: 'error',
-      signal: AbortSignal.any([signal, stop.signal]),
+      signal: AbortSignal.any([signal, statement.signal]),
     });
+    check();
     status = response.status;
     post({ type: 'response', runId, status });
     if (!response.body) throw new WireError('syntax');
-    outcome = await read(response.body, runId, queryHandle, signal, post);
+    outcome = await read(response.body, runId, queryHandle, signal, check, conclude, post);
     if (outcome.kind === 'cut') {
       // The rest of the answer is not wanted.
-      stop.abort();
-      // Not tied to that abort: it may go out on the connection the abort frees. An aborted run
-      // sends none.
-      if (!signal.aborted) {
-        cancelling = cancel(queryHandle, AbortSignal.any([signal, bound.signal]));
-      }
+      statement.abort();
+      // The cancel may go out on the connection that abort frees. An aborted run sends none.
+      if (!signal.aborted) sendCancel();
     }
   } catch (error) {
+    outcome = conclude(failed(error, signal.aborted));
     // Whatever was still coming is not wanted.
-    stop.abort();
-    outcome = failed(error, signal.aborted);
+    statement.abort();
+  } finally {
+    open = false;
+    clearTimeout(timer);
   }
   // The statement's request is over: from here a cancel can change nothing.
-  const timer = cancelling && setTimeout(() => bound.abort(), CANCEL_BOUND);
+  const bounded = cancelling && setTimeout(() => bound.abort(), CANCEL_BOUND);
   post({ type: 'end', runId, end: { ...outcome, status } });
   let told: Awaited<typeof cancelling>;
   try {
     told = await cancelling;
   } finally {
-    clearTimeout(timer);
+    clearTimeout(bounded);
   }
   // The statement's fetch and reads, and the cancel's, have all settled.
   post({ type: 'released', runId, ...(told && { cancel: told }) });

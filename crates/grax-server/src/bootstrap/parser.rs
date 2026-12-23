@@ -49,7 +49,7 @@ pub enum BootstrapConfigKey {
 }
 
 impl BootstrapConfigKey {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Root => "root",
             Self::ConfigVersion => "config_version",
@@ -88,7 +88,7 @@ pub enum BootstrapExtendedKey {
 }
 
 impl BootstrapExtendedKey {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::ServerGrpcListen => "server.grpc_listen",
             Self::ShutdownReaderDrainMs => "shutdown.reader_drain_ms",

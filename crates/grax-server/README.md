@@ -11,6 +11,29 @@ See [the wire format specification](../../spec/wire-format.md) for the normative
 contract both transports speak, including the transport-neutral consumer seam and the logical
 JSON/protobuf parity guarantee.
 
+## The `grax-server` binary
+
+The binary reads its configuration, validates it, reports it on standard error and exits. It does
+**not** open a database or serve yet.
+
+```sh
+grax-server [--config <file>] [--set <key>=<value>]...
+```
+
+No configuration file is looked for unless `--config` names one; a relative file name is taken from
+the directory the command was started in. Keys are the schema-v1 names, such as `server.listen`.
+The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`,
+`GRAX_DATABASE_PATH`, `GRAX_LOGGING_FILTER`, `GRAX_LOGGING_FORMAT`, `GRAX_LOGGING_DESTINATION`,
+`GRAX_QUERY_DEFAULT_DEADLINE_MS`, `GRAX_QUERY_MAX_DEADLINE_MS`, `GRAX_SHUTDOWN_READER_DRAIN_MS`,
+`GRAX_SHUTDOWN_TRANSPORT_JOIN_MS`, `GRAX_SHUTDOWN_RUNTIME_TEARDOWN_MS`,
+`GRAX_SHUTDOWN_LOG_JOIN_MS` and `GRAX_SHUTDOWN_CLOSE_MS`; any other name starting with
+`GRAX_SERVER_`, `GRAX_DATABASE_`, `GRAX_LOGGING_`, `GRAX_QUERY_` or `GRAX_SHUTDOWN_` is refused.
+The command line overrides the environment, which overrides the file.
+
+It exits with `0` when the configuration is valid and `2` when it is refused. Diagnostics name keys
+and error kinds, never values or paths. The same entry point is available as
+`grax_server::run_host`.
+
 ## Constructing a service
 
 ```rust

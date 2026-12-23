@@ -1,4 +1,5 @@
 import { createClient, type Run } from '@grax/client';
+import { decodeParams } from '@grax/wire';
 import { linesOf, quoted, shown, words } from './show.ts';
 
 const client = createClient();
@@ -30,11 +31,12 @@ element('form').addEventListener('submit', async (event) => {
   delete outcome.dataset.status;
   const statement = element<HTMLTextAreaElement>('statement').value;
   const mode = element<HTMLSelectElement>('mode').value as 'read' | 'write' | 'auto';
+  const written = element<HTMLTextAreaElement>('params').value;
   try {
     let run: Run;
     try {
       run = client.start(
-        { statement, mode },
+        { statement, mode, params: written ? decodeParams(written) : undefined },
         {
           header: (columns) => add(columns.map(quoted)),
           rows: (rows) => {

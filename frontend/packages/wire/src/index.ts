@@ -28,7 +28,16 @@ export {
   type Health,
 } from './health.ts';
 export type { Plan, PlanNode, PlanProfile } from './plan.ts';
-export { encodeRequest, type StatementMode, type StatementRequest } from './request.ts';
+export {
+  encodeCancelRequest,
+  encodeCell,
+  encodeIndexDdlRequest,
+  encodeRequest,
+  encodeRequestedDeadline,
+  type StatementMode,
+  type StatementRequest,
+} from './request.ts';
+export { decodeParams, decodeRequest } from './request-decode.ts';
 export {
   decodeResponse,
   type EffectiveDeadline,

@@ -177,6 +177,49 @@ describe('client', () => {
     expect(await next.done).toEqual(failure('network'));
   });
 
+  it('sends the parameters it was given, and says nothing of one it refuses', () => {
+    const { client, sent, sink } = setup();
+    client.start({ ...statement, params: new Map([['p', 'secret']]) }, sink);
+    expect(sent).toMatchObject([{ body: expect.stringContaining('"params":{"p":"secret"}') }]);
+    const bad = new Map([['secret', 'secret\ud800']]);
+    expect(() => client.start({ ...statement, params: bad }, sink)).toThrow(
+      /^wire: invalid-member$/,
+    );
+    expect(sent).toHaveLength(1);
+  });
+
+  it('reads each thing it was given once, and says of the run what it sent', () => {
+    const { client, sent, sink } = setup();
+    const reads: string[] = [];
+    const once = <T>(name: string, value: T) => ({
+      enumerable: true,
+      get: () => {
+        if (reads.includes(name)) throw new Error('read again');
+        reads.push(name);
+        return value;
+      },
+    });
+    const input = Object.defineProperties({} as typeof statement, {
+      statement: once('statement', 'RETURN 1'),
+      mode: once('mode', 'write'),
+      params: once('params', undefined),
+    });
+    expect(client.start(input, sink).mode).toBe('write');
+    expect(sent).toMatchObject([{ body: expect.stringContaining('"mode":"write"') }]);
+    expect(reads).toEqual(['statement', 'mode', 'params']);
+  });
+
+  it('says only the kind of what reading its input throws, and sends nothing', () => {
+    const { client, sent, sink } = setup();
+    const input = Object.defineProperty({ ...statement }, 'mode', {
+      get: () => {
+        throw new Error('secret');
+      },
+    });
+    expect(() => client.start(input, sink)).toThrow(/^wire: invalid-member$/);
+    expect(sent).toEqual([]);
+  });
+
   it('sends nothing for input that makes no request', () => {
     const { client, sent, sink } = setup();
     expect(() => client.start({ ...statement, mode: 'all' as 'read' }, sink)).toThrow('wire:');

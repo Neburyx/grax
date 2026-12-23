@@ -4,8 +4,18 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   type Cell,
+  decodeCancelRequest,
   decodeCell,
+  decodeIndexDdlRequest,
+  decodeQueryHandle,
+  decodeRequest,
+  decodeRequestedDeadline,
   decodeResponse,
+  encodeCancelRequest,
+  encodeCell,
+  encodeIndexDdlRequest,
+  encodeRequest,
+  encodeRequestedDeadline,
   type PlanNode,
   WireError,
   type WireErrorKind,
@@ -114,12 +124,6 @@ const RESPONSES: Record<string, WireResponse> = {
   'response.write': table('write', 'created'),
 };
 
-/** Cases that wait for their decoder, by family. */
-const PENDING = Object.entries({
-  control: 'unsupported_version_request',
-  request: 'framing_ndjson mode_auto mode_read mode_write params requested_deadline',
-}).flatMap(([family, names]) => names.split(/\s+/).map((name) => `${family}.${name}`));
-
 /** Every decoder with the cases it owns. The tests and `HANDLED` both come from this list. */
 const DECODERS = [
   { decode: decodeCell, expected: CELLS, refused: REFUSED },
@@ -174,8 +178,33 @@ describe('fixture cells', () => {
   });
 
   it('lists every file, and every JSON case as handled or pending', () => {
-    expect(partitionProblems(entries, corpusFiles(), HANDLED, PENDING)).toEqual([]);
-    expect([HANDLED.length, PENDING.length]).toEqual([127, 7]);
+    expect(partitionProblems(entries, corpusFiles(), HANDLED, [])).toEqual([]);
+    expect(HANDLED).toHaveLength(134);
+  });
+
+  /** Each document that is sent, from what its own decoder reads out of it. */
+  const written = (id: string): string | undefined => {
+    const text = source(id);
+    if (id.startsWith('request.')) return encodeRequest(decodeRequest(text));
+    if (id === 'control.cancel_request')
+      return encodeCancelRequest(decodeCancelRequest(text).handle);
+    if (id === 'control.deadline_requested') {
+      return encodeRequestedDeadline(decodeRequestedDeadline(text));
+    }
+    if (id === 'control.query_handle') return JSON.stringify(decodeQueryHandle(text));
+    if (id === 'admin.index_ddl_request') return encodeIndexDdlRequest(decodeIndexDdlRequest(text));
+    if (!/^(cell|value)\./.test(id) || /node|edge|path|database_uuid/.test(id)) return undefined;
+    return encodeCell(decodeCell(text));
+  };
+  const SENT = HANDLED.filter((id) => !id.includes('unsupported') && written(id) !== undefined);
+
+  it.each(SENT)('writes %s byte for byte', (id) => {
+    expect(written(id)).toBe(source(id));
+  });
+
+  it('writes all that is sent', () => {
+    // Six requests, four other documents, and the cells and values that hold no entity.
+    expect(SENT).toHaveLength(6 + 4 + 21);
   });
 
   it.each(ACCEPTED)('decodes %s', (id, expected, decode) => {

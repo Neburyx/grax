@@ -1,5 +1,5 @@
 /** The page's side: it starts runs, hands their rows to the caller and settles each once. */
-import { type Cell, encodeRequest, type StatementMode } from '@grax/wire';
+import { type Cell, encodeRequest, type StatementMode, WireError } from '@grax/wire';
 import { newQueryHandle } from './handle.ts';
 import type { Failure, FromWorker, RunEnd, ToWorker } from './protocol.ts';
 
@@ -180,17 +180,30 @@ export function createClient(spawn = startWorker) {
 
   return {
     /** Throws before anything is sent for input that makes no request. */
-    start(input: { statement: string; mode: StatementMode }, sink: Sink): Run {
+    start(
+      input: { statement: string; mode: StatementMode; params?: Map<string, Cell> },
+      sink: Sink,
+    ): Run {
       // Drawn here for every run and never taken from the caller, so none is used twice.
       const queryHandle = newQueryHandle();
-      const body = encodeRequest({ ...input, queryHandle });
+      // Each is read once: what is sent is what the run says of itself. What reading it throws
+      // goes no further, as with everything else the input holds.
+      let taken: typeof input;
+      try {
+        const { statement, mode, params } = input;
+        taken = { statement, mode, params };
+      } catch {
+        throw new WireError('invalid-member');
+      }
+      const { statement, mode, params } = taken;
+      const body = encodeRequest({ queryHandle, statement, mode, params });
       const id = ++runs;
       const done = new Promise<RunEnd>((settle) => {
         live.set(id, { sink, status: null, delivered: 0, settle });
       });
       if (dead) fail(id, dead);
       else send({ type: 'start', runId: id, queryHandle, body });
-      return { id, queryHandle, mode: input.mode, done, close: () => abort(id, 'aborted') };
+      return { id, queryHandle, mode, done, close: () => abort(id, 'aborted') };
     },
     close: () => shut('closed'),
   };

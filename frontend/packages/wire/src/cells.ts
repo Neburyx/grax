@@ -26,13 +26,13 @@ export type Cell =
   | { type: 'path'; db: string; nodes: string[]; edges: string[] };
 
 /** The largest accepted encoding of one top-level cell, in UTF-8 bytes. */
-const MAX_BYTES = 1 << 20;
+export const MAX_BYTES = 1 << 20;
 /** The deepest accepted level; the top-level cell is depth 0. */
 const MAX_DEPTH = 64;
-const RESERVED = '$grax';
+export const RESERVED = '$grax';
 const I64 = 1n << 63n;
 const MAX_ID = (1n << 64n) - 1n;
-const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+export const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 export type Members = Map<string, Node>;
 

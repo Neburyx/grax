@@ -55,7 +55,7 @@ The `size` and `browser` stages need the headless browser, installed once with
 `pnpm exec playwright install --only-shell chromium` (a download).
 
 `fixtures` decodes the server's wire fixtures in `crates/grax-wire/fixtures/v2/`; every case
-must be handled or listed as pending.
+must be handled.
 
 Stages so far: install, format, lint, types, unit, fixtures, build, size, licences, browser. Install and licences ask the
 public npm registry about every locked package, so they need the network. The build holds the

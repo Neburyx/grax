@@ -10,6 +10,7 @@ import {
   decodeIndexJob,
   decodeIndexList,
   decodeQueryHandle,
+  decodeRequest,
   decodeRequestedDeadline,
   decodeSchema,
   ERROR_CODES,
@@ -51,8 +52,42 @@ const unsupported = (name: string) => ({
   [`control.unsupported_version_${name}`]: 'version-mismatch' as const,
 });
 
+const statement = (mode: string, more: object = {}) => ({
+  queryHandle: 'ABEiM0RVZneImaq7zN3u_w',
+  requestedDeadline: null,
+  statement: 'RETURN 1 AS n',
+  params: new Map(),
+  mode,
+  framing: 'json',
+  ...more,
+});
+const int = (value: number) => ({ type: 'int', value });
+const REQUESTS = {
+  'request.framing_ndjson': statement('read', { framing: 'ndjson' }),
+  'request.mode_auto': statement('auto'),
+  'request.mode_read': statement('read'),
+  'request.mode_write': statement('write', {
+    statement: 'CREATE (:Fixture {name: $name})',
+    params: new Map([['name', 'fixture']]),
+  }),
+  'request.params': statement('read', {
+    statement: 'RETURN $i AS i',
+    params: new Map<string, unknown>([
+      ['b', true],
+      ['f', { type: 'float', text: '1.5' }],
+      ['i', int(42)],
+      ['l', [int(1), 'two']],
+      ['m', { type: 'map', entries: new Map([['k', int(3)]]) }],
+      ['n', null],
+      ['s', 'text'],
+    ]),
+  }),
+  'request.requested_deadline': statement('read', { requestedDeadline: { timeoutMs: 5000n } }),
+};
+
 /** The decoders of whole documents other than results, with the cases each owns. */
 export const DOCUMENT_DECODERS = [
+  { decode: decodeRequest, expected: REQUESTS, refused: unsupported('request') },
   { decode: decodeErrorResponse, expected: errors, refused: unsupported('error_response') },
   {
     decode: decodeHealth,

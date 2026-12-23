@@ -8422,6 +8422,102 @@ async fn write_coalescing_a_storage_poison_with_zero_mutation_delta_is_not_miscl
     );
 }
 
+/// A member whose edge creation fails at the relationship-type count charges nothing, yet its edge, adjacency and
+/// degree rows are staged in the shared transaction, so the whole group must be rolled back.
+#[tokio::test]
+async fn write_coalescing_a_half_made_edge_aborts_the_whole_group() {
+    let path = tmp_path("coalesce-half-made-edge");
+    let _g = TempPath(path.clone());
+    let db =
+        TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create database");
+    let ty = {
+        let w = db.storage().begin_write().expect("seed");
+        let a = w.intern_label("A").expect("intern A");
+        let ty = w.intern_reltype("R").expect("intern R");
+        w.create_node(vec![a], Default::default()).expect("node A");
+        w.commit().expect("seed commit");
+        ty
+    };
+    // Only the failing member uses this type.
+    db.storage()
+        .plant_reltype_count_for_test(ty, u64::MAX)
+        .expect("plant a full relationship-type count");
+    let (entry_tx, entry_rx) = std::sync::mpsc::channel::<()>();
+    let entry = Arc::new(Latch::new(entry_tx));
+    let (between_tx, between_rx) = std::sync::mpsc::channel::<()>();
+    let between = Arc::new(Latch::new(between_tx));
+    let hook = WriterHook {
+        entry_latch: Some(Arc::clone(&entry)),
+        between_phase1_members_latch: Some(Arc::clone(&between)),
+        ..WriterHook::default()
+    };
+    let lane =
+        WriterLane::new_with_hook(db.clone(), &cfg(64), claim(&db), hook).expect("build lane");
+    // Declared after the lane, so a failing assertion opens both before the lane joins its writer.
+    let _open_entry = OpenLatchOnDrop(Arc::clone(&entry));
+    let _open_between = OpenLatchOnDrop(Arc::clone(&between));
+    let submit = |statement: &str| {
+        Box::pin(lane.execute_write(
+            statement.into(),
+            no_params(),
+            CancellationToken::new(),
+            None,
+        ))
+    };
+
+    let mut sentinel = submit("CREATE (:Sentinel)");
+    assert!(poll_once(&mut sentinel).is_pending());
+    entry_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("sentinel parked");
+    let mut earlier = submit("CREATE (:Earlier)");
+    assert!(poll_once(&mut earlier).is_pending());
+    // Creates the relationship only: nothing else is written or interned.
+    let mut half = submit("MATCH (a:A) CREATE (a)-[:R]->(a)");
+    assert!(poll_once(&mut half).is_pending());
+    let mut later = submit("CREATE (:Later)");
+    assert!(poll_once(&mut later).is_pending());
+
+    entry.open();
+    sentinel.await.expect("sentinel terminal");
+    // The group has run its first member and committed nothing.
+    between_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("paused after the first member");
+    let before = db.storage().store_rows_for_test().expect("rows before");
+    between.open();
+
+    let earlier = earlier.await;
+    let half = half.await;
+    let later = later.await;
+    drop(lane);
+    drop(db);
+    let reopened = TemporaryDatabase::create(&path, |path| Database::open(path)).expect("reopen");
+    let after = reopened
+        .storage()
+        .store_rows_for_test()
+        .expect("rows after");
+    let [edge_before, edge_after] = [&before, &after].map(|rows| {
+        rows.iter()
+            .filter(|(family, _)| {
+                ["edges", "out_adj", "in_adj", "out_pair", "degree"].contains(family)
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(edge_before.len(), 5);
+    assert_eq!(edge_after, edge_before, "rows of the failed edge");
+    assert_eq!(after, before, "no member of the group left a row");
+
+    let half = format!("{:?}", half.expect_err("the edge cannot be created"));
+    assert!(half.contains("CounterOverflow(\"stat_count\")"), "{half}");
+    for member in [earlier, later] {
+        assert!(
+            matches!(member, Err(ServerWriteError::BatchAborted)),
+            "{member:?}"
+        );
+    }
+}
+
 /// A panic genuinely AFTER every survivor has already won the arbiter's edge 4 (commit-entry) --
 /// raised from within the commit after the transaction has been taken, not from a synthetic hook
 /// inside the commit-entry callback -- must not strand them in `CommitEntered`. Every one of them

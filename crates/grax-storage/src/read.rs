@@ -125,9 +125,10 @@ pub struct LocalRead<'txn> {
     ingest_active: &'txn std::cell::Cell<bool>,
     /// A reference to the *same* `poisoned` cell `WriteTxn::check_not_poisoned`/`commit()` already
     /// consult -- not a separate, mirrored flag, so there is exactly one source of truth for
-    /// "which poison reason, if any." Only the two counter-related reasons
-    /// (`CounterFlushFailed`/`CounterResourceFailed`) block reads here; `WriteTooLarge`/
-    /// `IndexEncoding` poisoning is unrelated to counter integrity and does not.
+    /// "which poison reason, if any." Only the counter-related reasons
+    /// (`CounterFlushFailed`/`CounterResourceFailed`) and an edge creation that failed while
+    /// staging the edge (`CreationFailed`) block reads here; `WriteTooLarge`/`IndexEncoding` poisoning is unrelated
+    /// to counter integrity and does not.
     poisoned: &'txn std::cell::RefCell<Option<PoisonReason>>,
     _not_send_or_sync: PhantomData<Rc<()>>,
 }
@@ -135,7 +136,7 @@ pub struct LocalRead<'txn> {
 impl<'txn> LocalRead<'txn> {
     /// Every operation on the returned handle refuses with a typed error for the exact duration of
     /// the originating transaction's active bulk-ingest interval, and permanently once that
-    /// transaction is poisoned for a counter-related reason -- used only by
+    /// transaction is poisoned for a counter-related reason or a failed edge creation -- used only by
     /// [`WriteTxn::local_read`]. A handle built before either condition starts is covered exactly
     /// the same as one built during it, because the check runs at each operation's call time, not
     /// at construction.
@@ -153,8 +154,8 @@ impl<'txn> LocalRead<'txn> {
     }
 
     /// Refuse with a typed, documented error while the originating transaction is actively
-    /// bulk-ingesting, or once it is permanently poisoned for a counter-related reason
-    /// -- called by every operation below, at call time. This is an intentional strengthening over
+    /// bulk-ingesting, or once it is permanently poisoned for a counter-related reason or a failed
+    /// edge creation -- called by every operation below, at call time. This is an intentional strengthening over
     /// relying on whichever second table-open the active ingest batch happens to conflict with:
     /// every operation below returns the same typed error, not only the ones that would
     /// incidentally collide, and clearing the active interval never implies it is now safe to read a
@@ -164,7 +165,9 @@ impl<'txn> LocalRead<'txn> {
             return Err(StorageError::BulkIngestActive);
         }
         if let Some(
-            reason @ (PoisonReason::CounterFlushFailed(_) | PoisonReason::CounterResourceFailed(_)),
+            reason @ (PoisonReason::CounterFlushFailed(_)
+            | PoisonReason::CounterResourceFailed(_)
+            | PoisonReason::CreationFailed(_)),
         ) = self.poisoned.borrow().clone()
         {
             return Err(reason.into_error());

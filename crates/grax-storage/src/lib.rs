@@ -126,7 +126,7 @@ use grax_core::{
 /// `Io` is the fallback for a failure that carries no store-level signal, and never indicates a
 /// degraded store by itself. `Codec` is request-scoped even when the undecodable bytes are a stored
 /// record, so a store health signal must not be derived from it.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum StorageError {
     /// A maintenance call ([`Database::reclaim_failed_generations`],
     /// [`Database::prune_index_job_history`]) failed after it may have changed the store. `done`
@@ -180,7 +180,7 @@ pub enum StorageError {
     /// identifier and index counters, statistics counts, degree and self-loop arithmetic and
     /// aggregate sums; an incomplete deferred-counter flush (an ingest closure that unwound before
     /// its counters were written poisons the transaction with this variant although no arithmetic
-    /// overflowed). Exhaustion of the commit sequence counter is
+    /// overflowed), and an edge creation that unwound before it completed. Exhaustion of the commit sequence counter is
     /// [`StorageError::CommitSequenceExhausted`] instead.
     #[error("checked counter overflow: {0}")]
     CounterOverflow(&'static str),

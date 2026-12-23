@@ -593,6 +593,8 @@ impl Database {
                 storage,
                 service_claim: _,
             }) => {
+                #[cfg(test)]
+                tests::report_about_to_settle();
                 // Dropping the scheduler joins it and releases its share of the storage database.
                 drop(scheduler);
                 storage
@@ -2086,7 +2088,7 @@ mod tests {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
@@ -2103,6 +2105,142 @@ mod tests {
         if PANIC_AFTER_SCHEDULER_START.take() {
             assert_eq!(scheduler.state(), SchedulerState::Running);
             panic!("{AFTER_SCHEDULER_START}");
+        }
+    }
+
+    thread_local! {
+        /// Told once, by a close on this thread that is about to settle its scheduler.
+        static ABOUT_TO_SETTLE: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn report_about_to_settle() {
+        if let Some(about) = ABOUT_TO_SETTLE.take() {
+            about.send(()).unwrap();
+        }
+    }
+
+    fn wait_until(what: &str, mut reached: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !reached() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Releases the segment gate when dropped, also by a failed assertion.
+    struct ReleaseSegmentGate(StorageDatabase);
+
+    impl Drop for ReleaseSegmentGate {
+        fn drop(&mut self) {
+            self.0.release_segment_gate_for_test();
+        }
+    }
+
+    /// Releases the commit barrier when dropped, also by a failed assertion.
+    struct ReleaseCommit(grax_storage::FaultPlan);
+
+    impl Drop for ReleaseCommit {
+        fn drop(&mut self) {
+            self.0.release_blocked_commit();
+        }
+    }
+
+    fn job_progress(storage: &StorageDatabase, job: u32) -> Option<u64> {
+        let snapshot = storage.snapshot_read().unwrap();
+        snapshot.index_job(job).unwrap().unwrap().progress
+    }
+
+    /// Hold the commit of a backfill segment, close, and release the commit.
+    fn close_while_a_segment_commit_is_held(path: &std::path::Path) {
+        let plan = grax_storage::FaultPlan::new();
+        let handle = StorageDatabase::create_with_fault_plan_for_test(path, plan.clone()).unwrap();
+        let governor = handle.governor().clone();
+        let one_entry_segments = SchedulerConfig {
+            batch_size: 1,
+            ..SchedulerConfig::default()
+        };
+        let database = Database::from_storage(handle, one_entry_segments).unwrap();
+        for value in 0..2 {
+            database
+                .session()
+                .run(&format!("CREATE (:P {{v: {value}}})"), Default::default())
+                .unwrap();
+        }
+        // Each guard is declared after the database, so an unwind releases before it joins, and
+        // before what it releases is armed. The index job that gives the worker a segment to hold
+        // is registered last.
+        let gate = ReleaseSegmentGate(database.storage().clone());
+        gate.0.arm_segment_gate_for_test();
+        let job = gate.0.create_index_named("P", "v").unwrap().job_id.get();
+        wait_until("a segment at its gate", || {
+            gate.0.segment_gate_arrivals_for_test() > 0
+        });
+        let commit = ReleaseCommit(plan.clone());
+        plan.arm_blocked_commit();
+        drop(gate);
+        wait_until("the segment's commit at its barrier", || {
+            plan.blocked_commit_arrivals() > 0
+        });
+        assert_eq!(job_progress(database.storage(), job), None);
+
+        let (settling, about_to_settle) = mpsc::channel();
+        let (done, closed) = mpsc::channel();
+        // The closer gets the database only once it runs: a failed spawn destroys its closure,
+        // and destroying the database there would join the held worker before the release.
+        let (hand_over, handed) = mpsc::channel::<Database>();
+        let closer = std::thread::Builder::new()
+            .spawn(move || {
+                let database = handed.recv_timeout(Duration::from_secs(30)).unwrap();
+                ABOUT_TO_SETTLE.set(Some(settling));
+                let result = database.close_with(Default::default());
+                done.send(result.map(drop).map_err(|error| error.to_string()))
+                    .unwrap();
+            })
+            .unwrap();
+        if let Err(mpsc::SendError(database)) = hand_over.send(database) {
+            drop(commit);
+            drop(database);
+            panic!("the closer stopped before it was given the database");
+        }
+        about_to_settle
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the close never came to settle its scheduler");
+        assert_eq!(
+            closed.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "the close finished while a commit was held"
+        );
+        drop(commit);
+        closed
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the close did not finish")
+            .unwrap();
+        closer.join().unwrap();
+        assert_eq!(governor.in_use(), 0);
+
+        let reopened = StorageDatabase::open(path).unwrap();
+        assert!(job_progress(&reopened, job).is_some());
+        assert_eq!(reopened.node_count().unwrap(), 2);
+        reopened.close_with(Default::default()).unwrap();
+    }
+
+    #[test]
+    fn a_close_waits_for_a_commit_the_scheduler_has_begun() {
+        let (done, finished) = mpsc::channel();
+        let scenario = std::thread::spawn(move || {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve("facade-close-held-commit").unwrap(),
+            );
+            close_while_a_segment_commit_is_held(&authority.path().unwrap());
+            authority.checked_cleanup().unwrap();
+            done.send(()).unwrap();
+        });
+        match finished.recv_timeout(Duration::from_secs(90)) {
+            Ok(()) => scenario.join().unwrap(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(scenario.join().unwrap_err())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the scenario did not finish"),
         }
     }
 

@@ -629,13 +629,13 @@ pub(crate) const fn dict_reverse(kind: DictKind) -> CfId {
 
 pub(crate) fn max_degree_upper_bound(reader: &impl PointRead) -> Result<u64, StorageError> {
     let baseline = meta_u64(reader, tables::M_MAX_DEGREE_BASELINE)?;
-    let baseline_next_edge = meta_u64(reader, tables::M_MAX_DEGREE_BASELINE_EDGES)?;
-    let next_edge_now = meta_u64(reader, tables::M_NEXT_EDGE)?;
-    let Some(created_since) = next_edge_now.checked_sub(baseline_next_edge) else {
+    let baseline_created = meta_u64(reader, tables::M_MAX_DEGREE_BASELINE_CREATED)?;
+    let created_now = meta_u64(reader, tables::M_EDGES_CREATED)?;
+    let Some(created_since) = created_now.checked_sub(baseline_created) else {
         debug_assert!(
             false,
-            "M_NEXT_EDGE is below the published baseline anchor; the edge-id allocator is \
-             monotonic, so this is corrupt metadata"
+            "M_EDGES_CREATED is below the published baseline anchor; the count never goes down, \
+             so this is corrupt metadata"
         );
         return Ok(u64::MAX);
     };

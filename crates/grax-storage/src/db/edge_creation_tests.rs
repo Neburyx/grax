@@ -32,6 +32,26 @@ fn arm(injection: Injection) {
     INJECTION.with(|slot| *slot.borrow_mut() = Some(injection));
 }
 
+/// The number a `meta` row holds; a missing row is a failure, not zero.
+fn meta_row(db: &Database, key: &str) -> u64 {
+    let rows = db.store_rows_for_test().unwrap();
+    let (_, meta) = rows.iter().find(|(family, _)| *family == "meta").unwrap();
+    let (_, value) = meta
+        .iter()
+        .find(|(name, _)| name == key.as_bytes())
+        .unwrap_or_else(|| panic!("no meta row {key}"));
+    u64::from_be_bytes(value.as_slice().try_into().unwrap())
+}
+
+fn plant_meta(db: &Database, key: &'static str, value: u64) {
+    plant(
+        db,
+        CfId::Meta,
+        LogicalValue::Utf8(key),
+        LogicalValue::Bytes(&value.to_be_bytes()),
+    );
+}
+
 /// A store with two nodes and no edge.
 fn two_nodes(tag: &str) -> (OwnedTemporaryDatabase<Database>, NodeId, NodeId) {
     let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
@@ -241,4 +261,161 @@ fn ingest_returns_the_creation_error_when_the_flush_fails_too() {
     assert_eq!(format!("{error:?}"), expected);
     assert_rollback_only(db, w, &expected, &before);
     owned.close().unwrap();
+}
+
+#[test]
+fn the_degree_bound_counts_creations_not_edge_ids() {
+    let (owned, a, b) = two_nodes("created-bound");
+    let db = owned.handle();
+    db.create_edge(a, b, TY, PropMap::new()).unwrap();
+    plant_meta(db, M_MAX_DEGREE_BASELINE, 5);
+    plant_meta(db, M_MAX_DEGREE_BASELINE_CREATED, 1);
+    plant_meta(db, M_NEXT_EDGE, 1_000);
+    for _ in 0..3 {
+        db.create_edge(a, a, TY, PropMap::new()).unwrap();
+    }
+    assert_eq!(db.max_degree_upper_bound().unwrap(), 5 + 2 * 3);
+    owned.close().unwrap();
+}
+
+#[test]
+fn every_creation_path_counts_and_the_count_survives_a_reopen() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("created-paths").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle();
+    let a = db.create_node(vec![], PropMap::new()).unwrap();
+    // Ids far from the count, so one cannot stand in for the other.
+    plant_meta(db, M_NEXT_EDGE, 500);
+
+    db.create_edge(a, a, TY, PropMap::new()).unwrap();
+    assert_eq!(meta_row(db, M_EDGES_CREATED), 1);
+    let w = db.begin_write().unwrap();
+    create(&w, false, a, a).unwrap();
+    create(&w, false, a, a).unwrap();
+    w.commit().unwrap();
+    assert_eq!(meta_row(db, M_EDGES_CREATED), 3);
+    let w = db.begin_write().unwrap();
+    w.ingest(|batch| {
+        for _ in 0..3 {
+            batch.create_edge(a, a, TY, PropMap::new())?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    w.commit().unwrap();
+    assert_eq!(meta_row(db, M_EDGES_CREATED), 6);
+    // Not `close`, which would consume the cleanup authority the reopen needs.
+    drop(owned);
+
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+    let db = owned.handle();
+    assert_eq!(meta_row(db, M_EDGES_CREATED), 6);
+    db.create_edge(a, a, TY, PropMap::new()).unwrap();
+    assert_eq!(meta_row(db, M_EDGES_CREATED), 7);
+    owned.close().unwrap();
+}
+
+#[test]
+fn deleting_edges_never_lowers_the_created_count() {
+    let (owned, a, b) = two_nodes("created-delete");
+    let db = owned.handle();
+    let edges: Vec<EdgeId> = (0..3)
+        .map(|_| db.create_edge(a, b, TY, PropMap::new()).unwrap())
+        .collect();
+    db.delete_edge(edges[0]).unwrap();
+    db.delete_edge(edges[1]).unwrap();
+    assert_eq!(meta_row(db, M_EDGES_CREATED), 3);
+    db.create_edge(a, b, TY, PropMap::new()).unwrap();
+    assert_eq!(meta_row(db, M_EDGES_CREATED), 4);
+    assert_eq!(meta_row(db, M_EDGE_COUNT), 2);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_commit_reported_as_failed_after_applying_keeps_the_count_with_its_edge() {
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("created-after-commit").unwrap(),
+    );
+    let plan = crate::FaultPlan::new();
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        Database::create_with_fault_plan_for_test(path, plan.clone())
+    })
+    .unwrap();
+    let db = owned.handle();
+    let a = db.create_node(vec![], PropMap::new()).unwrap();
+    plan.arm_after_commit_failure();
+    assert!(db.create_edge(a, a, TY, PropMap::new()).is_err());
+    // Not `close`, which would consume the cleanup authority the reopen needs.
+    drop(owned);
+
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+    let db = owned.handle();
+    let record = EdgeRecord {
+        src: a,
+        dst: a,
+        ty: TY,
+        props: Default::default(),
+    };
+    let rows = db.store_rows_for_test().unwrap();
+    let (_, edges) = rows.iter().find(|(family, _)| *family == "edges").unwrap();
+    assert_eq!(
+        edges,
+        &[(0u64.to_be_bytes().to_vec(), encode(&record).unwrap())]
+    );
+    for key in [M_NEXT_EDGE, M_EDGE_COUNT, M_EDGES_CREATED] {
+        assert_eq!(meta_row(db, key), 1, "{key}");
+    }
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_created_count_that_cannot_be_raised_leaves_nothing_behind() {
+    let full = u64::MAX.to_be_bytes();
+    let short = [0; 7];
+    for stored in [&full[..], &short[..]] {
+        let (owned, a, b) = two_nodes("created-unraisable");
+        let db = owned.handle();
+        plant(
+            db,
+            CfId::Meta,
+            LogicalValue::Utf8(M_EDGES_CREATED),
+            LogicalValue::Bytes(stored),
+        );
+        let before = db.store_rows_for_test().unwrap();
+        let typed = |error: &StorageError| match error {
+            StorageError::CounterOverflow(name) => stored.len() == 8 && *name == M_EDGES_CREATED,
+            StorageError::Codec(_) => stored.len() == 7,
+            _ => false,
+        };
+
+        for bulk in [false, true] {
+            let w = db.begin_write().unwrap();
+            let error = create(&w, bulk, a, b).unwrap_err();
+            assert!(typed(&error), "{error:?}");
+            assert_rollback_only(db, w, &format!("{error:?}"), &before);
+        }
+        let seq = db.commit_seq().unwrap();
+        let error = db.create_edge(a, b, TY, PropMap::new()).unwrap_err();
+        assert!(typed(&error), "{error:?}");
+        assert_eq!(db.commit_seq().unwrap(), seq);
+        assert_eq!(db.store_rows_for_test().unwrap(), before);
+        owned.close().unwrap();
+    }
+}
+
+#[test]
+fn each_edge_charges_its_logical_bytes() {
+    for bulk in [false, true] {
+        let (owned, a, b) = two_nodes("created-charge");
+        let db = owned.handle();
+        // One edge with no property, then a self-loop, which also charges its own counter.
+        for (dst, charged) in [(b, (8, 174)), (a, (9, 194))] {
+            let w = db.begin_write().unwrap();
+            create(&w, bulk, a, dst).unwrap();
+            assert_eq!(w.mutation_progress(), charged);
+            w.commit().unwrap();
+        }
+        owned.close().unwrap();
+    }
 }

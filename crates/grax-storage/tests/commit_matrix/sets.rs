@@ -130,6 +130,7 @@ fn graph_change(seq: u64) -> Change {
         .alter("meta", b"stat_node_count", &be8(1), &be8(2))
         .alter("meta", b"next_edge_id", &be8(0), &be8(1))
         .alter("meta", b"stat_edge_count", &be8(0), &be8(1))
+        .alter("meta", b"stat_edges_created", &be8(0), &be8(1))
         .add("nodes", &be8(1), &record(8))
         .add("label_index", &k_label(1, 1), &[])
         .alter("stat_label_count", &be4(1), &be8(1), &be8(2))

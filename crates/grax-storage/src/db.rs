@@ -4054,13 +4054,9 @@ fn write_fresh_meta(
         LogicalValue::Utf8(M_EDGE_COUNT),
         LogicalValue::Bytes(&0u64.to_be_bytes()),
     )?;
-    // Written once at creation and never read or updated since `NODE_TOTAL_DEGREE`'s removal --
-    // `max_degree_upper_bound` is now derived from the explicit product. Retained so a
-    // database created by this version still carries every `meta` key an older build expects to
-    // find, rather than changing the on-disk key set as a side effect of a write-path change.
     session.logical_put(
         CfId::Meta,
-        LogicalValue::Utf8(M_MAX_DEGREE_UPPER_BOUND),
+        LogicalValue::Utf8(M_EDGES_CREATED),
         LogicalValue::Bytes(&0u64.to_be_bytes()),
     )
 }
@@ -4276,7 +4272,7 @@ const ACCUM_ENTRY_OVERHEAD_BYTES: usize = 64;
 /// sweep per batch, not a random one — with no separate sort step needed.
 ///
 /// Deliberately narrow in scope: does **not** defer `EDGES`/`OUT_ADJ`/`IN_ADJ`/`OUT_PAIR`/
-/// `M_NEXT_EDGE`/`M_EDGE_COUNT`/`SELF_LOOP_DEGREE` — those stay exactly as immediate as before. Only
+/// `M_NEXT_EDGE`/`M_EDGE_COUNT`/`M_EDGES_CREATED`/`SELF_LOOP_DEGREE` — those stay exactly as immediate as before. Only
 /// `DEGREE` and `STAT_RELTYPE_COUNT` are coalesced — the counter families with real same-key reuse within a
 /// realistic batch; the rest have no such reuse to exploit and coalescing them would only add risk.
 #[derive(Default)]
@@ -5611,7 +5607,7 @@ impl EdgeCounterMode<'_> {
 /// The one shared structural implementation for edge creation, consumed by both ordinary
 /// `WriteTxn::create_edge` (`counters: EdgeCounterMode::Immediate`) and bulk `Batch::create_edge`
 /// (`counters: EdgeCounterMode::Deferred`) (Phase R Slice 5 sub-slice 5b Story 2). `EDGES`/
-/// `OUT_ADJ`/`IN_ADJ`/`OUT_PAIR`/`SELF_LOOP_DEGREE`/`M_NEXT_EDGE`/`M_EDGE_COUNT` are immediate,
+/// `OUT_ADJ`/`IN_ADJ`/`OUT_PAIR`/`SELF_LOOP_DEGREE`/`M_NEXT_EDGE`/`M_EDGE_COUNT`/`M_EDGES_CREATED` are immediate,
 /// per-edge, in both modes; only `DEGREE`/`STAT_RELTYPE_COUNT` differ per `EdgeCounterMode` — see
 /// its own doc comment. `WriteCost` is charged identically either way: the same fixed per-op byte
 /// widths, at the same call sites, regardless of whether the underlying table write happens now or
@@ -5659,7 +5655,8 @@ fn stage_new_edge(
 ) -> Result<WriteCost, StorageError> {
     let mut cost = WriteCost::default();
     batch_counter_inc_meta(tables, M_EDGE_COUNT)?;
-    cost.add(1, 16);
+    // The id, the live-edge count and the created count, charged together.
+    cost.add(1, 24);
 
     let rec = EdgeRecord {
         src,
@@ -5711,6 +5708,7 @@ fn stage_new_edge(
     }
     #[cfg(test)]
     edge_creation_tests::at_end_of_creation()?;
+    batch_counter_inc_meta(tables, M_EDGES_CREATED)?;
     Ok(cost)
 }
 
@@ -9128,7 +9126,7 @@ mod phase5_tests {
     /// The bound must hold under a MIXED add/delete workload, where deletions of unrelated edges
     /// run concurrently with growth on one hot node. This is the scenario that decides whether the
     /// derived bound may be anchored to the live edge count (`M_EDGE_COUNT`) or must use the
-    /// monotonic created-edge counter (`M_NEXT_EDGE`) — see `QueryReadProduct::max_degree_upper_bound`.
+    /// monotonic created-edge counter (`M_EDGES_CREATED`) — see `QueryReadProduct::max_degree_upper_bound`.
     ///
     /// Deletions lower a live count but cannot lower an *unrelated* node's degree, so a live-count
     /// anchor lets the true max grow while the anchor stays flat. That failure is latent rather
@@ -9146,7 +9144,7 @@ mod phase5_tests {
         // One self-loop on `hub` (its total degree is 2: one out + one in contribution) ...
         db.create_edge(hub, hub, RelTypeId(0), PropMap::new())
             .unwrap();
-        // ... plus 10 unrelated live edges. M_NEXT_EDGE is now 11, M_EDGE_COUNT is now 11.
+        // ... plus 10 unrelated live edges. M_EDGES_CREATED is now 11, M_EDGE_COUNT is now 11.
         let mut churn = Vec::new();
         for _ in 0..10 {
             let a = db.create_node(vec![], PropMap::new()).unwrap();
@@ -9155,7 +9153,7 @@ mod phase5_tests {
         }
 
         // Seed the baseline a recompute WOULD publish here: exact max degree 2, anchored at this
-        // snapshot's M_NEXT_EDGE of 11. A seeded baseline is what makes the two candidate anchors
+        // snapshot's M_EDGES_CREATED of 11. A seeded baseline is what makes the two candidate anchors
         // distinguishable at all -- with the default (0, 0) baseline both the monotonic and the
         // live-count formula are independently sound, so a fixture without one cannot fail either
         // way and would prove nothing. (The real publisher is the recompute job, a separate story;
@@ -9163,7 +9161,7 @@ mod phase5_tests {
         {
             let w = db.begin_write().unwrap();
             assert_eq!(
-                crate::read::meta_u64(w.session(), M_NEXT_EDGE).unwrap(),
+                crate::read::meta_u64(w.session(), M_EDGES_CREATED).unwrap(),
                 11,
                 "fixture premise: 11 edges created so far"
             );
@@ -9177,7 +9175,7 @@ mod phase5_tests {
             w.session()
                 .blind_put(
                     CfId::Meta,
-                    LogicalValue::Utf8(M_MAX_DEGREE_BASELINE_EDGES),
+                    LogicalValue::Utf8(M_MAX_DEGREE_BASELINE_CREATED),
                     LogicalValue::Bytes(&11u64.to_be_bytes()),
                 )
                 .unwrap();
@@ -9195,7 +9193,7 @@ mod phase5_tests {
         }
 
         // hub: 11 self-loops x 2 = 22. Live edge count is back to 11 (1 self-loop + 10 more,
-        // minus the 10 deleted), while M_NEXT_EDGE has advanced to 21.
+        // minus the 10 deleted), while M_EDGES_CREATED has advanced to 21.
         //   monotonic anchor (implemented): 2 + 2*(21-11) = 22  >= 22  sound
         //   live-count anchor (rejected):   2 + 2*(11-11) =  2  <  22  UNSOUND
         // So this fixture genuinely separates the two; an earlier version of this test seeded no
@@ -11376,7 +11374,7 @@ mod identity_validator_tests {
         ];
 
         let mut rejected = 0;
-        for schema in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+        for schema in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)] {
             for (stored, recorded) in &engines {
                 for kind in kinds {
                     let meta = FakeMeta::with_schema(schema, *stored);
@@ -11399,7 +11397,7 @@ mod identity_validator_tests {
                 }
             }
         }
-        assert_eq!(rejected, (6 * 7 - 1) * 3);
+        assert_eq!(rejected, (7 * 7 - 1) * 3);
     }
 
     #[test]

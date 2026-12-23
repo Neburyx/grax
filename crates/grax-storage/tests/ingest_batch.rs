@@ -746,7 +746,7 @@ fn ingest_captured_read_view_during_batch_fails_with_typed_policy_not_silently_s
 /// computing the bound from a batch's delta alone rather than each node's `stored_total + delta`.
 /// That bug class is now structurally impossible — `NODE_TOTAL_DEGREE` and the accumulator's
 /// per-node delta map are both gone, and the bound is
-/// derived from the monotonic `M_NEXT_EDGE` instead. So this asserts the contract that actually
+/// derived from the monotonic `M_EDGES_CREATED` instead. So this asserts the contract that actually
 /// survives and is actually promised (`QueryReadProduct::max_degree_upper_bound`, `prop_oracle.rs`): the
 /// value is an upper BOUND on the true max total degree, never an exact figure, and it does reflect
 /// pre-batch edges. Exact-value equivalence between the batched and unbatched paths is separately

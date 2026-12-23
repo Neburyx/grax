@@ -495,10 +495,14 @@ Scheduler pause, cache builds and reset and effect-consumer quiescence remain th
   offline backup + free-space preflight**, then runs **registered, journaled,
   `(from,to,state,watermark,generation)`, bounded, crash-resumable** steps. Unknown/downgrade refuses
   clearly.
-  - **Current boundary:** schema version **3** keeps the version 2 layout (no `in_pair` or
-    `node_total_degree` table) and records which storage engine created the database in the
-    `storage_engine` metadata key (`rocksdb`, as plain UTF-8 text, written in the same commit that
-    initialises the database). A database of an older schema is never opened interchangeably: `open`
+  - **Current boundary:** schema version **4** keeps the version 2 layout (no `in_pair` or
+    `node_total_degree` table) and, as version 3 introduced, records which storage engine created
+    the database in the `storage_engine` metadata key (`rocksdb`, as plain UTF-8 text, written in
+    the same commit that initialises the database). Version 4 counts the edges ever created in the
+    `stat_edges_created` metadata key, which the degree bound reads in place of the edge-id
+    allocator, and drops the unused `stat_max_degree_upper_bound` key. **A store created before
+    schema version 4 cannot be opened and no migration exists: create a new store and load the data
+    again.** A database of an older schema is never opened interchangeably: `open`
     returns **`MigrationRequired`**, whose diagnostic names the engine and schema this build expects
     and the target kind, schema and recorded engine it found. A build that expects an older schema
     likewise rejects a newer database. `open` also rejects, with the same diagnostic, a database whose

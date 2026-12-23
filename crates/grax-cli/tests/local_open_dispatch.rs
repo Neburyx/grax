@@ -11016,7 +11016,7 @@ fn a_store_that_lost_its_schema_says_damage_reads_the_same_way() {
     cut_logs(&path, |_| 0);
     assert_open_fails_saying(
         &path,
-        "no on-disk schema found, expected 3; a damaged or incomplete copy of a store reads the \
+        "no on-disk schema found, expected 4; a damaged or incomplete copy of a store reads the \
          same way",
     );
 }

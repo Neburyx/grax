@@ -20,9 +20,9 @@ use commit_matrix::process::{assert_aborted, assert_killed, spawn_child, BOUND};
 use commit_matrix::{assert_inventory, be8, diff, Rows};
 use grax_core::{LabelId, PropKeyId, PropMap, Value};
 use grax_storage::tables::{
-    M_COMMIT_SEQ, M_EDGE_COUNT, M_MAX_DEGREE_UPPER_BOUND, M_NEXT_EDGE, M_NEXT_INDEX,
-    M_NEXT_INDEX_JOB, M_NEXT_LABEL, M_NEXT_NODE, M_NEXT_PROPKEY, M_NEXT_RELTYPE, M_NODE_COUNT,
-    M_SCHEMA_VERSION, M_STORAGE_ENGINE, M_UUID, SCHEMA_VERSION,
+    M_COMMIT_SEQ, M_EDGES_CREATED, M_EDGE_COUNT, M_NEXT_EDGE, M_NEXT_INDEX, M_NEXT_INDEX_JOB,
+    M_NEXT_LABEL, M_NEXT_NODE, M_NEXT_PROPKEY, M_NEXT_RELTYPE, M_NODE_COUNT, M_SCHEMA_VERSION,
+    M_STORAGE_ENGINE, M_UUID, SCHEMA_VERSION,
 };
 use grax_storage::{
     destroy_database, CompatibilityMismatch, CreateStep, Database, DatabaseTargetKind,
@@ -719,7 +719,7 @@ fn fresh_meta_without_uuid() -> BTreeMap<Vec<u8>, Vec<u8>> {
         M_NEXT_INDEX_JOB,
         M_NODE_COUNT,
         M_EDGE_COUNT,
-        M_MAX_DEGREE_UPPER_BOUND,
+        M_EDGES_CREATED,
     ] {
         expected.insert(key.as_bytes().to_vec(), be8(0).to_vec());
     }

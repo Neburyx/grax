@@ -165,8 +165,8 @@ fn schema_v1_requires_explicit_migration() {
             expected,
             compatibility,
         } => {
-            assert_eq!((found, expected), (1, 3));
-            assert_eq!(compatibility.intended.schema, 3);
+            assert_eq!((found, expected), (1, 4));
+            assert_eq!(compatibility.intended.schema, 4);
             assert_eq!(compatibility.detected.schema, Some(1));
             assert_eq!(compatibility.detected.layout, LayoutFinding::NotInspected);
         }

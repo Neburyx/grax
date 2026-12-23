@@ -18,19 +18,21 @@ pub const M_NEXT_INDEX: &str = "next_index_id";
 pub const M_NEXT_INDEX_JOB: &str = "next_index_job_id";
 pub const M_NODE_COUNT: &str = "stat_node_count";
 pub const M_EDGE_COUNT: &str = "stat_edge_count";
-pub const M_MAX_DEGREE_UPPER_BOUND: &str = "stat_max_degree_upper_bound";
-/// The exact max total degree observed by a full recompute, paired with the **`M_NEXT_EDGE` value
+/// Edges ever created: raised with each creation and never lowered by a deletion. Separate from
+/// [`M_NEXT_EDGE`], which allocates ids.
+pub const M_EDGES_CREATED: &str = "stat_edges_created";
+/// The exact max total degree observed by a full recompute, paired with the **`M_EDGES_CREATED` value
 /// of the snapshot that recompute SCANNED** — not the value at the instant it published.
 /// `QueryReadProduct::max_degree_upper_bound` derives its conservative bound from this pair plus the edges
-/// *created* since (see that method — anchoring to the monotonic `M_NEXT_EDGE` rather than the live
+/// *created* since (see that method — anchoring to the monotonic `M_EDGES_CREATED` rather than the live
 /// `M_EDGE_COUNT` is load-bearing for soundness under mixed add/delete workloads, and that method's
 /// doc gives the counterexample).
 ///
 /// **Scan-time, not publish-time — this distinction is load-bearing and easy to get backwards.**
 /// A recompute is not instantaneous: it scans a snapshot, then publishes. Edges committed in that
 /// gap are invisible to the scan, so `baseline` does not account for them; anchoring at the
-/// publish-time `M_NEXT_EDGE` would make the formula skip them too, under-reporting by exactly the
-/// gap. Concretely: scan observes `baseline = 2` at `M_NEXT_EDGE = 11`; 10 self-loops commit before
+/// publish-time `M_EDGES_CREATED` would make the formula skip them too, under-reporting by exactly the
+/// gap. Concretely: scan observes `baseline = 2` at `M_EDGES_CREATED = 11`; 10 self-loops commit before
 /// publication (true max is now 22); publishing `(2, 21)` yields `2 + 2*(21-21) = 2`, a violated
 /// bound. Publishing `(2, 11)` — the scan's own anchor — yields `2 + 2*(21-11) = 22`, correct. A
 /// recompute may alternatively anchor at publish time *if* it inflates `baseline` by the gap
@@ -41,7 +43,7 @@ pub const M_MAX_DEGREE_UPPER_BOUND: &str = "stat_max_degree_upper_bound";
 /// bound then degenerates to `2 * edges-ever-created`, valid because every edge contributes exactly
 /// two adjacency entries in total, so no single node can hold more than all of them.
 pub const M_MAX_DEGREE_BASELINE: &str = "stat_max_degree_baseline";
-pub const M_MAX_DEGREE_BASELINE_EDGES: &str = "stat_max_degree_baseline_next_edge";
+pub const M_MAX_DEGREE_BASELINE_CREATED: &str = "stat_max_degree_baseline_edges_created";
 
 /// The Grax on-disk schema/codec version (distinct from the selected backend's file format).
 ///
@@ -55,7 +57,10 @@ pub const M_MAX_DEGREE_BASELINE_EDGES: &str = "stat_max_degree_baseline_next_edg
 /// which storage engine created the database. A database of an older schema is not migrated:
 /// opening it returns `MigrationRequired`. So does opening a database whose recorded engine is
 /// missing, is another engine's, or is not recognised, whatever its schema.
-pub const SCHEMA_VERSION: u32 = 3;
+///
+/// Version 4 counts the edges ever created in their own `meta` key, anchors the degree baseline to
+/// that count instead of to the edge-id allocator, and drops the unused upper-bound key.
+pub const SCHEMA_VERSION: u32 = 4;
 
 // ---- key codecs (big-endian => byte order == numeric order) --------------------------------
 #[inline]

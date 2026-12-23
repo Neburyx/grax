@@ -69,6 +69,8 @@ mod resume;
 use resume::{Resume, ResumePositions};
 #[cfg(test)]
 mod edge_creation_tests;
+#[cfg(test)]
+mod partial_write_tests;
 mod segment_budget;
 #[cfg(test)]
 mod segment_key_tests;
@@ -194,7 +196,7 @@ impl Default for WriteLimits {
 /// Why a `WriteTxn` became rollback-only. Carries what [`WriteTxn::check_not_poisoned`]/`commit()`
 /// need to reconstruct the exact original [`StorageError`] on every subsequent call, rather than
 /// collapsing every poison cause into one hardcoded variant. `pub(crate)` (not merely private) so
-/// [`crate::read::LocalRead`] can recognize the counter-related reasons and a failed edge creation,
+/// [`crate::read::LocalRead`] can recognize the counter-related reasons and a partial write,
 /// and reproduce their exact error via [`Self::into_error`] — a partly written transaction must
 /// stay permanently unreadable, not only uncommittable.
 #[derive(Clone)]
@@ -206,21 +208,18 @@ pub(crate) enum PoisonReason {
         node: NodeId,
         reason: String,
     },
-    /// `Batch`'s deferred counter flush at the end of `ingest()` failed, or a bulk ingest's edge-id
-    /// allocator overflowed. `Batch`'s `Drop` impl also sets this reason if the flush never ran to
-    /// completion at all (the `ingest` closure unwound before reaching it). An edge creation that unwound before it completed is reported the same way.
-    /// Apart from the allocator case, some of the batch's edges may already be applied in the
-    /// uncommitted write transaction without their counters having landed — the same "poison,
-    /// don't roll back the call's own writes, let `commit()` refuse" contract every other poison
-    /// reason uses.
+    /// A bulk ingest's edge-id allocator overflowed, or a write unwound after staging a row. It
+    /// also names a counter flush skipped by an unwind of the `ingest` closure, which is then
+    /// recorded as [`Self::PartialWrite`] holding this error or an earlier one.
     CounterFlushFailed(&'static str),
-    /// A bulk `create_edge` returned a governed-memory refusal that no failed creation had already
+    /// A bulk `create_edge` returned a governed-memory refusal that no partial write had already
     /// recorded. A coalesced counter bump refused after the edge id is allocated is recorded as
-    /// [`Self::CreationFailed`] instead.
+    /// [`Self::PartialWrite`] instead.
     CounterResourceFailed(grax_core::ResourceLimit),
-    /// Edge creation failed after it had allocated the edge id, so part of the edge may be staged.
-    /// Holds a copy of that error.
-    CreationFailed(Box<StorageError>),
+    /// Part of a write is in the transaction: it failed after staging a row, or a bulk ingest's
+    /// edge counters are incomplete. Holds a copy of the first error that made the transaction
+    /// rollback-only.
+    PartialWrite(Box<StorageError>),
     /// Growing the transaction's governed memory reservation for its logical byte charge was
     /// refused. The refused operation's writes already landed in the uncommitted transaction, so it
     /// is rollback-only like `WriteTooLarge`; the counters stay complete, so reads stay available.
@@ -244,54 +243,67 @@ impl PoisonReason {
             },
             PoisonReason::CounterFlushFailed(name) => StorageError::CounterOverflow(name),
             PoisonReason::CounterResourceFailed(limit) => StorageError::Resource(limit),
-            PoisonReason::CreationFailed(error) => *error,
+            PoisonReason::PartialWrite(error) => *error,
             PoisonReason::WriteMemoryRefused(limit) => StorageError::Resource(limit),
         }
     }
 }
 
-/// Records `reason`, unless a failed edge creation already holds the original error.
-fn poison_unless_creation_failed(
+/// Records that a bulk ingest's edge counters are incomplete, which blocks reads as well as
+/// `commit`. Both give the error of the first reason recorded, `cause` if there was none.
+fn poison_incomplete_counters(
     poisoned: &std::cell::RefCell<Option<PoisonReason>>,
-    reason: PoisonReason,
+    cause: PoisonReason,
 ) {
     let mut held = poisoned.borrow_mut();
-    if !matches!(*held, Some(PoisonReason::CreationFailed(_))) {
-        *held = Some(reason);
-    }
+    let first = held.take().unwrap_or(cause).into_error();
+    *held = Some(PoisonReason::PartialWrite(Box::new(first)));
 }
 
-/// Makes the transaction rollback-only unless an edge creation that has allocated its id completes:
-/// an error is kept as the reason, and an unwind is recorded as an unfinished creation.
-struct CreationGuard<'a> {
+/// Makes the transaction rollback-only if the write it covers fails or unwinds after staging a row:
+/// an error is kept as the reason, and an unwind is recorded as an unfinished write. A write that
+/// ends with nothing staged stays retryable, and a reason already recorded is kept.
+struct WriteGuard<'a, 'db> {
     poisoned: &'a std::cell::RefCell<Option<PoisonReason>>,
+    session: &'a SelectedWriteSession<'db>,
+    before: u64,
     armed: bool,
 }
 
-impl<'a> CreationGuard<'a> {
-    fn arm(poisoned: &'a std::cell::RefCell<Option<PoisonReason>>) -> Self {
+impl<'a, 'db> WriteGuard<'a, 'db> {
+    fn arm(
+        poisoned: &'a std::cell::RefCell<Option<PoisonReason>>,
+        session: &'a SelectedWriteSession<'db>,
+    ) -> Self {
         Self {
             poisoned,
+            session,
+            before: session.staged_rows().count(),
             armed: true,
+        }
+    }
+
+    fn poison_if_staged(&self, reason: impl FnOnce() -> PoisonReason) {
+        if self.session.staged_rows().count() != self.before {
+            self.poisoned.borrow_mut().get_or_insert_with(reason);
         }
     }
 
     fn finish<T>(mut self, result: Result<T, StorageError>) -> Result<T, StorageError> {
         self.armed = false;
         if let Err(error) = &result {
-            *self.poisoned.borrow_mut() =
-                Some(PoisonReason::CreationFailed(Box::new(error.clone())));
+            self.poison_if_staged(|| PoisonReason::PartialWrite(Box::new(error.clone())));
         }
         result
     }
 }
 
-impl Drop for CreationGuard<'_> {
+impl Drop for WriteGuard<'_, '_> {
     fn drop(&mut self) {
         if self.armed {
-            *self.poisoned.borrow_mut() = Some(PoisonReason::CounterFlushFailed(
-                "edge creation unwound before it completed",
-            ));
+            self.poison_if_staged(|| {
+                PoisonReason::CounterFlushFailed("a write unwound before it completed")
+            });
         }
     }
 }
@@ -1409,6 +1421,30 @@ impl Database {
                 CfId::StatReltypeCount,
                 LogicalValue::U32(ty.get()),
                 count,
+            )?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// **Test seam**: stores an outgoing adjacency row for `node` that names `edge`, so that a test
+    /// can make a detach-delete of `node` fail after it has removed that relationship. Gated like
+    /// [`Database::plant_malformed_node_key_for_test`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn plant_stray_adjacency_for_test(
+        &self,
+        node: NodeId,
+        ty: RelTypeId,
+        edge: EdgeId,
+    ) -> Result<(), StorageError> {
+        let w = self.begin_write()?;
+        {
+            let mut tables = w.batch_core()?;
+            tables.blind_put(
+                CfId::OutAdj,
+                LogicalValue::Bytes(&k_out(node.get(), ty.get(), edge.get())),
+                LogicalValue::U64(node.get()),
             )?;
         }
         w.commit()?;
@@ -4296,7 +4332,7 @@ impl EdgeCounterAccumulator {
     /// either way: a refusal here happens before this key is ever inserted into the map, so nothing
     /// needs to be undone and the accumulator remains flushable. That said, a refusal here is
     /// **not** an ordinary, non-poisoning error for the enclosing operation: edge creation records
-    /// the resulting `StorageError::Resource` as `PoisonReason::CreationFailed`,
+    /// the resulting `StorageError::Resource` as `PoisonReason::PartialWrite`,
     /// because by the time this is called this edge's structural writes have already landed in the
     /// uncommitted write transaction (see [`Batch`]'s own doc comment).
     fn charge_new_key(&mut self, governor: &MemoryGovernor) -> Result<(), StorageError> {
@@ -4397,11 +4433,11 @@ impl EdgeCounterAccumulator {
 /// `EdgeCounterAccumulator::bump_degree`/`bump_reltype_count` check
 /// `in_memory_delta.checked_add(1)` immediately, per edge, inside this same `create_edge` call.
 /// Both come after the edge id is allocated, so both are recorded as
-/// `PoisonReason::CreationFailed`. (3) Separately,
+/// `PoisonReason::PartialWrite`. (3) Separately,
 /// [`EdgeCounterAccumulator::flush`] checks
 /// `current_txn_local_value.checked_add(accumulated_delta)` once, at the end of the whole
-/// `WriteTxn::ingest` call, classified `CounterFlushFailed` unless a failed creation already holds
-/// its own error -- only *this* third check is
+/// `WriteTxn::ingest` call, recorded as `PoisonReason::PartialWrite` with the flush's error, or
+/// with the earlier one if the transaction was already rollback-only -- only *this* third check is
 /// genuinely deferred, discovered after every edge's structural writes in the batch have already
 /// landed in the uncommitted write transaction (see `WriteTxn::ingest`'s own doc comment). `Batch`
 /// remains a purely additive path for callers doing many creates in one transaction
@@ -4422,7 +4458,7 @@ pub struct Batch<'b, 'db> {
 impl Drop for Batch<'_, '_> {
     fn drop(&mut self) {
         if !self.counters.flushed {
-            poison_unless_creation_failed(
+            poison_incomplete_counters(
                 &self.txn.poisoned,
                 PoisonReason::CounterFlushFailed(
                     "ingest closure unwound before its deferred counters were flushed",
@@ -4462,11 +4498,10 @@ impl Batch<'_, '_> {
         props: PropMap,
     ) -> Result<NodeId, StorageError> {
         self.txn.check_not_poisoned()?;
-        let id = self.txn.charge_or_poison_val(batch_apply_create_node(
-            &mut self.tables,
-            &labels,
-            props,
-        ))?;
+        let txn = self.txn;
+        let id = txn.all_or_nothing(|| {
+            txn.charge_or_poison_val(batch_apply_create_node(&mut self.tables, &labels, props))
+        })?;
         self.txn.touch_topology(id);
         for l in &labels {
             self.txn.touch_label(*l);
@@ -4483,33 +4518,28 @@ impl Batch<'_, '_> {
     ) -> Result<EdgeId, StorageError> {
         self.txn.check_not_poisoned()?;
         let mut mode = EdgeCounterMode::Deferred(&mut self.counters, self.txn.governor);
-        let (id, cost) = match batch_apply_create_edge(
-            &mut self.tables,
-            &mut mode,
-            &self.txn.poisoned,
-            src,
-            dst,
-            ty,
-            props,
-        ) {
+        let created = self.txn.all_or_nothing(|| {
+            batch_apply_create_edge(&mut self.tables, &mut mode, src, dst, ty, props)
+        });
+        let (id, cost) = match created {
             Ok(ok) => ok,
             // Refused before anything is staged for this edge: ordinary and retryable.
             Err(e @ StorageError::MissingEndpoint(_)) => return Err(e),
-            // A failure after the id allocation has already made the transaction rollback-only.
+            // A failure after a staged row has already made the transaction rollback-only.
             // These two arms also cover the allocator's own overflow, which a bulk ingest treats
             // as rollback-only too.
             Err(StorageError::CounterOverflow(name)) => {
-                poison_unless_creation_failed(
-                    &self.txn.poisoned,
-                    PoisonReason::CounterFlushFailed(name),
-                );
+                self.txn
+                    .poisoned
+                    .borrow_mut()
+                    .get_or_insert(PoisonReason::CounterFlushFailed(name));
                 return Err(StorageError::CounterOverflow(name));
             }
             Err(StorageError::Resource(limit)) => {
-                poison_unless_creation_failed(
-                    &self.txn.poisoned,
-                    PoisonReason::CounterResourceFailed(limit.clone()),
-                );
+                self.txn
+                    .poisoned
+                    .borrow_mut()
+                    .get_or_insert(PoisonReason::CounterResourceFailed(limit.clone()));
                 return Err(StorageError::Resource(limit));
             }
             Err(e) => return Err(e),
@@ -4544,7 +4574,7 @@ pub struct WriteTxn<'db> {
     mutation_count: std::cell::Cell<u64>,
     byte_count: std::cell::Cell<u64>,
     /// Set once a cap is crossed, a governed growth is refused, an `Online` index encoding fails,
-    /// a counter flush fails or an edge creation fails partway; the txn is rollback-only from then
+    /// a counter flush fails or a write fails partway; the txn is rollback-only from then
     /// on (durability.md §5, ADR-030).
     poisoned: std::cell::RefCell<Option<PoisonReason>>,
     /// Set by [`IngestGuard::acquire`] for the exact duration of one [`WriteTxn::ingest`] call
@@ -4608,6 +4638,16 @@ impl<'db> WriteTxn<'db> {
             .as_ref()
             .expect("write txn already finished")
             .mutation_batch_core_only()
+    }
+
+    /// Runs one write that stages more than one row, under a [`WriteGuard`].
+    fn all_or_nothing<T>(
+        &self,
+        write: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let guard = WriteGuard::arm(&self.poisoned, self.session());
+        let result = write();
+        guard.finish(result)
     }
 
     /// Fail fast if a prior mutation already poisoned the txn (rollback-only from then on).
@@ -4715,8 +4755,9 @@ impl<'db> WriteTxn<'db> {
     }
 
     /// Charge a mutation's cost on success; on an `Online`-generation encoding failure, poison the
-    /// txn (ADR-030) instead of just returning the plain error. Any other error propagates
-    /// unpoisoned — e.g. `MissingNode` is always safely retryable in the same txn, unlike this one.
+    /// txn (ADR-030) instead of just returning the plain error. Any other error propagates without
+    /// poisoning here; the [`WriteGuard`] around the write does that if a row was staged, so e.g.
+    /// `MissingNode` stays retryable in the same txn.
     fn charge_or_poison(
         &self,
         result: Result<WriteCost, StorageError>,
@@ -4767,10 +4808,10 @@ impl<'db> WriteTxn<'db> {
     /// `ingest` has returned, this has no caveat.
     ///
     /// Separately: once this transaction is poisoned by a failed counter flush, by `Batch`'s own
-    /// incomplete-flush backstop, or by an edge creation that failed after allocating its id, a
+    /// incomplete-flush backstop, or by a write that failed after staging a row, a
     /// refused or overflowing coalesced counter bump included
     /// ([`PoisonReason::CounterFlushFailed`] / [`PoisonReason::CounterResourceFailed`] /
-    /// [`PoisonReason::CreationFailed`]) — every
+    /// [`PoisonReason::PartialWrite`]) — every
     /// operation on the returned handle instead refuses with that exact poison error
     /// ([`PoisonReason::into_error`]), permanently, for the rest of this transaction's life. The
     /// cleared active interval must never be read as "safe to read this transaction's
@@ -4809,12 +4850,10 @@ impl<'db> WriteTxn<'db> {
     /// The batch charge and the accumulator's 64 bytes per new distinct key share one governed
     /// class (`MemoryOwner::WriteOverlay`) and one cap, so either can be the one the governor
     /// refuses. A refused growth of the batch charge leaves the stored refusal and readable state
-    /// of an ordinary poisoned transaction only when the deferred-counter flush succeeds; a failing
-    /// flush keeps its own error, its poison reason and its read restriction.
+    /// of an ordinary poisoned transaction only when the deferred-counter flush succeeds.
     ///
-    /// An edge creation that fails while staging the edge, after allocating its id, makes the
-    /// transaction rollback-only with that error, and then a failing flush returns it too, not the
-    /// flush error. A refused charge for a staged edge is the pending-charge case above.
+    /// The error that first makes the transaction rollback-only is kept: a flush that then fails
+    /// returns it, not its own, and blocks reads.
     pub fn ingest<F, T>(&self, f: F) -> Result<T, StorageError>
     where
         F: FnOnce(&mut Batch<'_, 'db>) -> Result<T, StorageError>,
@@ -4851,25 +4890,18 @@ impl<'db> WriteTxn<'db> {
         // safe here.
         let flush_result = batch.counters.flush(&mut batch.tables);
         if let Err(flush_err) = &flush_result {
-            // Preserve the pre-existing poison-write order: the explicit flush classification is
-            // recorded first, then `Batch::drop` below applies its authoritative incomplete-flush
-            // backstop just as the former implicit end-of-function drop did.
-            let name = match flush_err {
-                StorageError::CounterOverflow(name) => *name,
-                _ => "counter flush",
-            };
-            poison_unless_creation_failed(&self.poisoned, PoisonReason::CounterFlushFailed(name));
+            poison_incomplete_counters(
+                &self.poisoned,
+                PoisonReason::PartialWrite(Box::new(flush_err.clone())),
+            );
         }
         // End the complete selected table/cursor borrowing boundary before the caller can re-enter
         // this transaction for a read, commit, explicit rollback, or drop rollback.
         drop(batch);
         match flush_result {
             Ok(()) => result,
-            Err(flush_err) => match self.poisoned.borrow().clone() {
-                // The creation failed first; its error is the one `commit` will give.
-                Some(PoisonReason::CreationFailed(error)) => Err(*error),
-                _ => Err(flush_err),
-            },
+            // The reason recorded first, which `commit` will give too.
+            Err(_) => self.check_not_poisoned().and(result),
         }
     }
 
@@ -4896,8 +4928,9 @@ impl<'db> WriteTxn<'db> {
             return Ok(LabelId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
-        let (id, cost) =
-            intern_neutral(session, CfId::LabelFwd, CfId::LabelRev, M_NEXT_LABEL, name)?;
+        let (id, cost) = self.all_or_nothing(|| {
+            intern_neutral(session, CfId::LabelFwd, CfId::LabelRev, M_NEXT_LABEL, name)
+        })?;
         self.charge(cost)?;
         self.overlay
             .borrow_mut()
@@ -4912,13 +4945,15 @@ impl<'db> WriteTxn<'db> {
             return Ok(RelTypeId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
-        let (id, cost) = intern_neutral(
-            session,
-            CfId::ReltypeFwd,
-            CfId::ReltypeRev,
-            M_NEXT_RELTYPE,
-            name,
-        )?;
+        let (id, cost) = self.all_or_nothing(|| {
+            intern_neutral(
+                session,
+                CfId::ReltypeFwd,
+                CfId::ReltypeRev,
+                M_NEXT_RELTYPE,
+                name,
+            )
+        })?;
         self.charge(cost)?;
         self.overlay
             .borrow_mut()
@@ -4933,13 +4968,15 @@ impl<'db> WriteTxn<'db> {
             return Ok(PropKeyId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
-        let (id, cost) = intern_neutral(
-            session,
-            CfId::PropkeyFwd,
-            CfId::PropkeyRev,
-            M_NEXT_PROPKEY,
-            name,
-        )?;
+        let (id, cost) = self.all_or_nothing(|| {
+            intern_neutral(
+                session,
+                CfId::PropkeyFwd,
+                CfId::PropkeyRev,
+                M_NEXT_PROPKEY,
+                name,
+            )
+        })?;
         self.charge(cost)?;
         self.overlay
             .borrow_mut()
@@ -4954,7 +4991,9 @@ impl<'db> WriteTxn<'db> {
     ) -> Result<NodeId, StorageError> {
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
-        let id = self.charge_or_poison_val(batch_apply_create_node(&mut tables, &labels, props))?;
+        let id = self.all_or_nothing(|| {
+            self.charge_or_poison_val(batch_apply_create_node(&mut tables, &labels, props))
+        })?;
         self.touch_topology(id);
         for l in &labels {
             self.touch_label(*l);
@@ -4971,8 +5010,9 @@ impl<'db> WriteTxn<'db> {
         self.check_not_poisoned()?;
         let mut tables = self.batch_core()?;
         let mut mode = EdgeCounterMode::Immediate;
-        let (id, cost) =
-            batch_apply_create_edge(&mut tables, &mut mode, &self.poisoned, src, dst, ty, props)?;
+        let (id, cost) = self.all_or_nothing(|| {
+            batch_apply_create_edge(&mut tables, &mut mode, src, dst, ty, props)
+        })?;
         self.charge(cost)?;
         self.touch_topology(src);
         self.touch_topology(dst);
@@ -4982,7 +5022,7 @@ impl<'db> WriteTxn<'db> {
         self.check_not_poisoned()?;
         let mut tables = self.batch_core()?;
         let endpoints = batch_read_edge_rec(&tables, edge)?.map(|r| (r.src, r.dst));
-        let cost = batch_apply_delete_edge(&mut tables, edge)?;
+        let cost = self.all_or_nothing(|| batch_apply_delete_edge(&mut tables, edge))?;
         self.charge(cost)?;
         if let Some((src, dst)) = endpoints {
             self.touch_topology(src);
@@ -4994,7 +5034,7 @@ impl<'db> WriteTxn<'db> {
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
         let labels = read_node_rec_neutral(&tables, node)?.map(|r| r.labels);
-        let cost = batch_apply_delete_node(&mut tables, node)?;
+        let cost = self.all_or_nothing(|| batch_apply_delete_node(&mut tables, node))?;
         self.charge(cost)?;
         self.touch_topology(node);
         for l in labels.into_iter().flatten() {
@@ -5009,12 +5049,14 @@ impl<'db> WriteTxn<'db> {
     pub fn detach_delete(&self, node: NodeId) -> Result<(), StorageError> {
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
-        let cost = batch_apply_detach_delete(
-            &mut tables,
-            node,
-            self.governor,
-            self.limits.max_detach_relationships,
-        )?;
+        let cost = self.all_or_nothing(|| {
+            batch_apply_detach_delete(
+                &mut tables,
+                node,
+                self.governor,
+                self.limits.max_detach_relationships,
+            )
+        })?;
         self.charge(cost)?;
         // Coarse (stub) effects: the node itself, not every former neighbor — P7 designs the
         // precise contract against its real cache structure.
@@ -5024,14 +5066,18 @@ impl<'db> WriteTxn<'db> {
     pub fn add_label(&self, node: NodeId, label: LabelId) -> Result<(), StorageError> {
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
-        self.charge_or_poison(batch_apply_set_label(&mut tables, node, label, true))?;
+        self.all_or_nothing(|| {
+            self.charge_or_poison(batch_apply_set_label(&mut tables, node, label, true))
+        })?;
         self.touch_label(label);
         Ok(())
     }
     pub fn remove_label(&self, node: NodeId, label: LabelId) -> Result<(), StorageError> {
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
-        self.charge_or_poison(batch_apply_set_label(&mut tables, node, label, false))?;
+        self.all_or_nothing(|| {
+            self.charge_or_poison(batch_apply_set_label(&mut tables, node, label, false))
+        })?;
         self.touch_label(label);
         Ok(())
     }
@@ -5129,12 +5175,14 @@ impl<'db> WriteTxn<'db> {
     ) -> Result<IndexJobId, StorageError> {
         self.check_not_poisoned()?;
         let session = self.session.as_ref().expect("write txn already finished");
-        let job_id = self.charge_or_poison_val(apply_create_index(
-            session,
-            &self.core.resume,
-            label.get(),
-            prop.get(),
-        ))?;
+        let job_id = self.all_or_nothing(|| {
+            self.charge_or_poison_val(apply_create_index(
+                session,
+                &self.core.resume,
+                label.get(),
+                prop.get(),
+            ))
+        })?;
         Ok(IndexJobId(job_id))
     }
 
@@ -5183,7 +5231,8 @@ impl<'db> WriteTxn<'db> {
     fn drop_index_impl(&self, label: LabelId, prop: PropKeyId) -> Result<IndexJobId, StorageError> {
         self.check_not_poisoned()?;
         let session = self.session.as_ref().expect("write txn already finished");
-        let (job_id, cost) = apply_drop_index(session, label.get(), prop.get())?;
+        let (job_id, cost) =
+            self.all_or_nothing(|| apply_drop_index(session, label.get(), prop.get()))?;
         self.charge(cost)?;
         Ok(IndexJobId(job_id))
     }
@@ -5229,13 +5278,15 @@ impl<'db> WriteTxn<'db> {
         // cleanup's position.
         self.core.resume.clear((index_id.get(), generation.get()));
         let mut tables = self.batch()?;
-        let cost = batch_apply_prop_index_insert(
-            &mut tables,
-            index_id.get(),
-            generation.get(),
-            order_key,
-            node.get(),
-        )?;
+        let cost = self.all_or_nothing(|| {
+            batch_apply_prop_index_insert(
+                &mut tables,
+                index_id.get(),
+                generation.get(),
+                order_key,
+                node.get(),
+            )
+        })?;
         self.charge(cost)?;
         Ok(())
     }
@@ -5250,14 +5301,16 @@ impl<'db> WriteTxn<'db> {
     ) -> Result<(), StorageError> {
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
-        let cost = batch_apply_prop_index_remove(
-            &mut tables,
-            index_id.get(),
-            generation.get(),
-            order_key,
-            node.get(),
-            ValueCheck::Whole,
-        )?;
+        let cost = self.all_or_nothing(|| {
+            batch_apply_prop_index_remove(
+                &mut tables,
+                index_id.get(),
+                generation.get(),
+                order_key,
+                node.get(),
+                ValueCheck::Whole,
+            )
+        })?;
         self.charge(cost)?;
         Ok(())
     }
@@ -5270,12 +5323,16 @@ impl<'db> WriteTxn<'db> {
     ) -> Result<(), StorageError> {
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
-        self.charge_or_poison(batch_apply_node_prop(&mut tables, node, key, Some(value)))
+        self.all_or_nothing(|| {
+            self.charge_or_poison(batch_apply_node_prop(&mut tables, node, key, Some(value)))
+        })
     }
     pub fn remove_node_prop(&self, node: NodeId, key: PropKeyId) -> Result<(), StorageError> {
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
-        self.charge_or_poison(batch_apply_node_prop(&mut tables, node, key, None))
+        self.all_or_nothing(|| {
+            self.charge_or_poison(batch_apply_node_prop(&mut tables, node, key, None))
+        })
     }
     pub fn set_edge_prop(
         &self,
@@ -5393,8 +5450,8 @@ impl<'db> WriteTxn<'db> {
     /// Lets a caller detect "did the call I just made charge anything," without any static
     /// statement-shape classifier, by comparing two `mutation_progress()` reads taken immediately
     /// before and after one `execute_write` call. A changed reading means writes landed. An
-    /// unchanged one does **not** mean nothing was staged: a refused charge and an edge creation
-    /// that failed partway both leave the counters unmoved. A caller coalescing several independent
+    /// unchanged one does **not** mean nothing was staged: a refused charge and a write that
+    /// failed partway both leave the counters unmoved. A caller coalescing several independent
     /// statements into one shared transaction may therefore treat a failure as isolated only when
     /// the delta is zero **and** [`Self::is_poisoned`] is false, without `grax-storage` needing to
     /// know anything about multiple callers sharing one commit.
@@ -5414,7 +5471,7 @@ impl<'db> WriteTxn<'db> {
     /// when it is actually poisoning-grade (population c) — this accessor closes that gap. Check
     /// both: an ordinary failure is safe to isolate only when its mutation-progress delta is zero
     /// **and** the txn is not poisoned. A refused governed growth poisons the same way, and so does
-    /// an edge creation that failed partway, which charges nothing.
+    /// a write that failed partway, which charges nothing.
     #[doc(hidden)]
     pub fn is_poisoned(&self) -> bool {
         self.poisoned.borrow().is_some()
@@ -5424,7 +5481,7 @@ impl<'db> WriteTxn<'db> {
     /// before consuming the selected session if an earlier failure made the transaction
     /// rollback-only, so commit never preserves an earlier prefix (durability.md §5). The error is
     /// that failure's: `WriteTooLarge`, the typed resource error of a refused governed growth, an
-    /// index encoding or counter error, or the original error of a failed edge creation. The
+    /// index encoding or counter error, or the original error of a write that failed partway. The
     /// transaction's governed reservation is released when it ends, before the write lane is handed
     /// on. After a successful commit, and while the `WriteGate` permit is still held, interned
     /// names are published and accumulated [`CommitEffects`] are delivered. Both are
@@ -5608,13 +5665,9 @@ impl EdgeCounterMode<'_> {
 /// widths, at the same call sites, regardless of whether the underlying table write happens now or
 /// is deferred to `ingest()`'s flush, so `WriteLimits` refuse an explicit and a bulk creation at
 /// the same point.
-///
-/// An error or a panic after the edge id is allocated sets `poisoned`, because part of the edge may
-/// already be staged.
 fn batch_apply_create_edge(
     tables: &mut impl MutationBatch,
     counters: &mut EdgeCounterMode<'_>,
-    poisoned: &std::cell::RefCell<Option<PoisonReason>>,
     src: NodeId,
     dst: NodeId,
     ty: RelTypeId,
@@ -5633,21 +5686,6 @@ fn batch_apply_create_edge(
         return Err(StorageError::MissingEndpoint(dst));
     }
     let edge_id = batch_alloc_meta(tables, M_NEXT_EDGE)?;
-    let guard = CreationGuard::arm(poisoned);
-    let written = stage_new_edge(tables, counters, edge_id, src, dst, ty, props);
-    guard.finish(written).map(|cost| (EdgeId(edge_id), cost))
-}
-
-/// Everything [`batch_apply_create_edge`] stages after it has allocated `edge_id`.
-fn stage_new_edge(
-    tables: &mut impl MutationBatch,
-    counters: &mut EdgeCounterMode<'_>,
-    edge_id: u64,
-    src: NodeId,
-    dst: NodeId,
-    ty: RelTypeId,
-    props: PropMap,
-) -> Result<WriteCost, StorageError> {
     let mut cost = WriteCost::default();
     batch_counter_inc_meta(tables, M_EDGE_COUNT)?;
     // The id, the live-edge count and the created count, charged together.
@@ -5704,7 +5742,7 @@ fn stage_new_edge(
     #[cfg(test)]
     edge_creation_tests::at_end_of_creation()?;
     batch_counter_inc_meta(tables, M_EDGES_CREATED)?;
-    Ok(cost)
+    Ok((EdgeId(edge_id), cost))
 }
 
 /// Read one edge record through the neutral batch seam (Phase R Slice 5 sub-slice 5b Story 3),
@@ -8883,10 +8921,12 @@ mod phase5_tests {
             Err(StorageError::CounterOverflow("stat_count"))
         ));
         assert!(matches!(
+            w.local_read().edge_count(),
+            Err(StorageError::CounterOverflow("stat_count"))
+        ));
+        assert!(matches!(
             w.commit(),
-            Err(StorageError::CounterOverflow(
-                "ingest closure unwound before its deferred counters were flushed"
-            ))
+            Err(StorageError::CounterOverflow("stat_count"))
         ));
 
         assert_eq!(db.edge_count().unwrap(), 0);

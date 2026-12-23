@@ -247,8 +247,8 @@ reported open and refuses nothing; only backup's space preflight enforces.
   reads on the transaction available, as a crossed cap does. That guarantee is limited to the
   pending charge: reads during an active bulk `ingest` remain refused, and a counter-related
   poison (a failed counter flush, or a refused counter reservation, even when the flush succeeds)
-  keeps blocking reads and keeps its own error. Inside a bulk `ingest` a failing counter flush
-  also replaces the pending-charge error. A refused write changes no committed row or counter:
+  keeps blocking reads and keeps its own error. Inside a bulk `ingest` a counter flush that fails
+  after a refused pending charge keeps that error and blocks reads. A refused write changes no committed row or counter:
   the poisoned transaction's reservation is released when it ends, and a later write that is
   funded and admitted can commit normally (a governor that is still full continues to refuse it).
   Maintenance transactions (index backfill and cleanup segments, failed-generation reclaim and
@@ -281,15 +281,18 @@ reported open and refuses nothing; only backup's space preflight enforces.
   reserves its waiter charge, as before, and can still be refused. The exemption is not a bound on
   the memory those writes use: an index segment's pending bytes are bounded by the write limits and
   the scheduler batch size, and a pruning or reclaim chunk's by the write limits.
-- **A half-made edge.** Once edge creation has allocated the edge id, an error or a panic while
-  the edge's rows and counts are still being staged makes the transaction rollback-only: `commit`
-  and reads on the transaction refuse, so no row of that edge is stored. They give the original
-  error; a panic is reported as `CounterOverflow`. Inside a bulk `ingest`, if the counter flush
-  then fails too, `ingest` returns the creation error, not the flush error. A missing endpoint is
-  refused before that point and can be retried, as can edge-id overflow in an explicit `WriteTxn`;
-  in a bulk `ingest` the overflow is rollback-only. A refused pending charge comes after the edge
-  is staged and is not covered by this rule: it keeps the pending-charge behaviour above, reads
-  included.
+- **A half-done write.** A write to a `WriteTxn` or a bulk `ingest` batch (interning a name,
+  creating or deleting a node or relationship, detach-delete, changing a label or a property) that
+  fails or panics after it has staged its first row makes the transaction rollback-only: `commit`
+  and reads on the transaction refuse, so no row of that write is stored. They give the original
+  error; a panic is reported as `CounterOverflow`. An index encoding failure and a refused pending
+  charge keep their own behaviour above, reads included. A write refused before it stages anything
+  can be retried: a missing node, relationship or endpoint, a plain delete of a node that has
+  relationships, a detach-delete over its limit, and edge-id overflow in an explicit `WriteTxn`
+  (in a bulk `ingest` the overflow is rollback-only). The rule covers one write, not a series: a
+  caller that commits after a later write was refused keeps the earlier ones. The error that first
+  makes a transaction rollback-only is the one kept: a bulk `ingest` whose counter flush then
+  fails returns it, not the flush error.
 - **Partial completion of maintenance.** `reclaim_failed_generations` and `prune_index_job_history`
   return a failure that comes before anything of theirs committed as it is, with nothing changed,
   as any transaction does, unless it is the engine's commit itself that failed. Either may have

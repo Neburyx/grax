@@ -1440,8 +1440,8 @@ fn local_read_rejects_torn_edge_view_after_caught_unwind_leaves_counters_incompl
 }
 
 /// The same permanent read-rejection must also cover the *other* counter-poisoning
-/// path -- one that never touches `EdgeCounterAccumulator::flushed` at all. `Batch::create_edge`
-/// poisons directly (bypassing `Batch::drop`'s flush-based backstop entirely) when a coalesced
+/// path -- one that never touches `EdgeCounterAccumulator::flushed` at all. The failed edge
+/// creation poisons directly (bypassing `Batch::drop`'s flush-based backstop entirely) when a coalesced
 /// counter bump's governed-memory charge is refused *mid-call*, strictly after that edge's
 /// structural writes (record + adjacency) already landed in the uncommitted transaction. The
 /// resulting `ingest()` call returns an ordinary `Err` (no panic, no unwind) and its own flush

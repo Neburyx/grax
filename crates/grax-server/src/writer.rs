@@ -2472,10 +2472,11 @@ fn finish_batch_member_committed(
 ///
 /// **Phase 1** (this function's own loop, below): run each member's statement, in arrival order,
 /// against ONE shared, uncommitted `grax_storage::WriteTxn`, classifying each outcome via
-/// [`grax_storage::WriteTxn::mutation_progress`] deltas exactly as `Batch::create_edge`'s own
-/// `MissingEndpoint`-vs-everything-else precedent does (`grax-storage/src/db.rs`): a failure with
-/// zero delta is safely isolated (population (b), resolved immediately, independent of every other
-/// member); a failure with nonzero delta, or a caught panic, is population (c) — the whole shared
+/// [`grax_storage::WriteTxn::mutation_progress`] deltas together with
+/// [`grax_storage::WriteTxn::is_poisoned`]: a failure with zero delta on an unpoisoned transaction
+/// is safely isolated (population (b), resolved immediately, independent of every other member); a
+/// failure with nonzero delta or a poisoned transaction, or a caught panic, is population (c) — the
+/// whole shared
 /// transaction is unsafe to keep, so it is rolled back immediately and every OTHER member already in
 /// the batch (earlier successes and any not-yet-attempted later member alike) resolves as
 /// `BatchAborted`. Each member's own statement drive is wrapped in its OWN `catch_unwind` (not one

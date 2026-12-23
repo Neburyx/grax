@@ -206,21 +206,17 @@ pub(crate) enum PoisonReason {
         node: NodeId,
         reason: String,
     },
-    /// A single coalesced counter bump (`EdgeCounterAccumulator::bump_*`) hit a checked-add
-    /// overflow — either mid-`create_edge` (that edge's structural writes already landed) or during
-    /// `Batch`'s deferred flush at the end of `ingest()`. `Batch`'s `Drop` impl also sets this
-    /// reason if the flush never ran to completion at all (the `ingest` closure unwound before
-    /// reaching it). An edge creation that unwound before it completed is reported the same way.
-    /// Either way, some of the batch's edges may already be applied in the
+    /// `Batch`'s deferred counter flush at the end of `ingest()` failed, or a bulk ingest's edge-id
+    /// allocator overflowed. `Batch`'s `Drop` impl also sets this reason if the flush never ran to
+    /// completion at all (the `ingest` closure unwound before reaching it). An edge creation that unwound before it completed is reported the same way.
+    /// Apart from the allocator case, some of the batch's edges may already be applied in the
     /// uncommitted write transaction without their counters having landed — the same "poison,
     /// don't roll back the call's own writes, let `commit()` refuse" contract every other poison
     /// reason uses.
     CounterFlushFailed(&'static str),
-    /// A coalesced counter bump's governed-memory reservation was refused mid-`create_edge`, after
-    /// that edge's structural writes (record + adjacency) already landed in the uncommitted write
-    /// transaction. Unlike `MissingEndpoint` (refused before any structural write for that edge,
-    /// safely ordinary/retryable), there is no safe non-poisoning outcome here: the edge
-    /// structurally exists but its counter contribution may be partial.
+    /// A bulk `create_edge` returned a governed-memory refusal that no failed creation had already
+    /// recorded. A coalesced counter bump refused after the edge id is allocated is recorded as
+    /// [`Self::CreationFailed`] instead.
     CounterResourceFailed(grax_core::ResourceLimit),
     /// Edge creation failed after it had allocated the edge id, so part of the edge may be staged.
     /// Holds a copy of that error.
@@ -4299,8 +4295,8 @@ impl EdgeCounterAccumulator {
     /// creating it on the very first key. This accumulator's own local state stays consistent
     /// either way: a refusal here happens before this key is ever inserted into the map, so nothing
     /// needs to be undone and the accumulator remains flushable. That said, a refusal here is
-    /// **not** an ordinary, non-poisoning error for the enclosing operation: `Batch::create_edge`
-    /// classifies the resulting `StorageError::Resource` as `PoisonReason::CounterResourceFailed`,
+    /// **not** an ordinary, non-poisoning error for the enclosing operation: edge creation records
+    /// the resulting `StorageError::Resource` as `PoisonReason::CreationFailed`,
     /// because by the time this is called this edge's structural writes have already landed in the
     /// uncommitted write transaction (see [`Batch`]'s own doc comment).
     fn charge_new_key(&mut self, governor: &MemoryGovernor) -> Result<(), StorageError> {
@@ -4397,14 +4393,15 @@ impl EdgeCounterAccumulator {
 /// instead coalesces them into `counters` (an [`EdgeCounterAccumulator`]) with **three** distinct
 /// failure sites, not one, only the last of which is deferred: (1)
 /// [`EdgeCounterAccumulator::charge_new_key`]'s governor `try_grow`/`try_reserve` can refuse
-/// immediately, per edge, on the first touch of a new key -- classified
-/// `PoisonReason::CounterResourceFailed`, right here in `create_edge`; (2)
+/// immediately, per edge, on the first touch of a new key; (2)
 /// `EdgeCounterAccumulator::bump_degree`/`bump_reltype_count` check
-/// `in_memory_delta.checked_add(1)` immediately, per edge, inside this same `create_edge` call --
-/// classified `PoisonReason::CounterFlushFailed`, also right here, not deferred; (3) separately,
+/// `in_memory_delta.checked_add(1)` immediately, per edge, inside this same `create_edge` call.
+/// Both come after the edge id is allocated, so both are recorded as
+/// `PoisonReason::CreationFailed`. (3) Separately,
 /// [`EdgeCounterAccumulator::flush`] checks
 /// `current_txn_local_value.checked_add(accumulated_delta)` once, at the end of the whole
-/// `WriteTxn::ingest` call, also classified `CounterFlushFailed` -- only *this* third check is
+/// `WriteTxn::ingest` call, classified `CounterFlushFailed` unless a failed creation already holds
+/// its own error -- only *this* third check is
 /// genuinely deferred, discovered after every edge's structural writes in the batch have already
 /// landed in the uncommitted write transaction (see `WriteTxn::ingest`'s own doc comment). `Batch`
 /// remains a purely additive path for callers doing many creates in one transaction
@@ -4770,8 +4767,8 @@ impl<'db> WriteTxn<'db> {
     ///
     /// Separately: once this transaction is poisoned for a counter-related reason, or by an edge
     /// creation that failed while staging the edge —
-    /// `Batch`'s own incomplete-flush backstop, or a coalesced counter bump that failed
-    /// mid-`create_edge` after that edge's structural writes already landed
+    /// a failed counter flush or `Batch`'s own incomplete-flush backstop, or an edge creation that
+    /// failed after allocating its id, a refused or overflowing coalesced counter bump included
     /// ([`PoisonReason::CounterFlushFailed`] / [`PoisonReason::CounterResourceFailed`] /
     /// [`PoisonReason::CreationFailed`]) — every
     /// operation on the returned handle instead refuses with that exact poison error
@@ -5393,17 +5390,14 @@ impl<'db> WriteTxn<'db> {
     /// Snapshot of this txn's cumulative logical mutation/byte counters (`charge`'s running totals),
     /// as of right now.
     ///
-    /// Lets a caller detect "did the call I just made mutate anything," without any static
-    /// statement-shape classifier: comparing two `mutation_progress()` reads taken immediately
-    /// before and after one `execute_write` call is exactly as reliable a signal as
-    /// `Batch::create_edge`'s own precedent for `MissingEndpoint` (refused before any structural
-    /// write, so the delta is provably zero) versus every other mid-statement failure (refused only
-    /// after structural writes already landed, so the delta is provably nonzero) — see that
-    /// function's own doc comment for the original statement of this rule. A caller coalescing
-    /// several independent statements into one shared transaction uses this to tell an ordinary,
-    /// safely-isolated failure (zero delta) from a partial-mutation failure that must poison the
-    /// whole shared unit (nonzero delta), without `grax-storage` needing to know anything about
-    /// multiple callers sharing one commit.
+    /// Lets a caller detect "did the call I just made charge anything," without any static
+    /// statement-shape classifier, by comparing two `mutation_progress()` reads taken immediately
+    /// before and after one `execute_write` call. A changed reading means writes landed. An
+    /// unchanged one does **not** mean nothing was staged: a refused charge and an edge creation
+    /// that failed partway both leave the counters unmoved. A caller coalescing several independent
+    /// statements into one shared transaction may therefore treat a failure as isolated only when
+    /// the delta is zero **and** [`Self::is_poisoned`] is false, without `grax-storage` needing to
+    /// know anything about multiple callers sharing one commit.
     #[doc(hidden)]
     pub fn mutation_progress(&self) -> (u64, u64) {
         (self.mutation_count.get(), self.byte_count.get())
@@ -5609,10 +5603,10 @@ impl EdgeCounterMode<'_> {
 /// (`counters: EdgeCounterMode::Deferred`) (Phase R Slice 5 sub-slice 5b Story 2). `EDGES`/
 /// `OUT_ADJ`/`IN_ADJ`/`OUT_PAIR`/`SELF_LOOP_DEGREE`/`M_NEXT_EDGE`/`M_EDGE_COUNT`/`M_EDGES_CREATED` are immediate,
 /// per-edge, in both modes; only `DEGREE`/`STAT_RELTYPE_COUNT` differ per `EdgeCounterMode` — see
-/// its own doc comment. `WriteCost` is charged identically either way: the same fixed per-op byte
+/// its own doc comment. `WriteCost` is charged identically in both modes: the same fixed per-op byte
 /// widths, at the same call sites, regardless of whether the underlying table write happens now or
-/// is deferred to `ingest()`'s flush — a batch that would have been rejected by `WriteLimits` before
-/// this change must still be rejected identically after it.
+/// is deferred to `ingest()`'s flush, so `WriteLimits` refuse an explicit and a bulk creation at
+/// the same point.
 ///
 /// An error or a panic after the edge id is allocated sets `poisoned`, because part of the edge may
 /// already be staged.

@@ -21,7 +21,7 @@ pub use effective::{
 pub(crate) use model::BootstrapConfig;
 pub use model::{
     BootstrapDatabaseLayer, BootstrapFileLayer, BootstrapLoggingLayer, BootstrapQueryLayer,
-    BootstrapSchemaVersion, BootstrapServerLayer,
+    BootstrapSchemaVersion, BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits,
 };
 pub use overrides::{
     BootstrapOverride, BootstrapOverrideError, BootstrapOverrideErrorKind, BootstrapOverrideSource,

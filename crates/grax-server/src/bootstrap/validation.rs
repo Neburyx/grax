@@ -1,15 +1,19 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::{GrpcConfig, HttpConfig, ListenerError, ServerConfig};
 
 use super::{
     parse_bootstrap_file_layer, resolve_bootstrap_layers, validate_database_path,
     BootstrapConfigError, BootstrapConfigKey, BootstrapExtendedKey, BootstrapLoggingError,
-    BootstrapOverride, BootstrapOverrideError, BootstrapValueSource, DatabasePathContext,
-    DatabasePathError, ResolvedBootstrapCandidate, ValidatedDatabasePath,
+    BootstrapOverride, BootstrapOverrideError, BootstrapShutdownLimits, BootstrapValueSource,
+    DatabasePathContext, DatabasePathError, ResolvedBootstrapCandidate, ValidatedDatabasePath,
 };
+
+const MIN_SHUTDOWN_LIMIT: Duration = Duration::from_millis(1);
+const MAX_SHUTDOWN_LIMIT: Duration = Duration::from_secs(3600);
 
 /// A bounded bootstrap listener preflight failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,7 +66,8 @@ pub enum BootstrapValidationError {
     Listener(BootstrapListenerError),
     /// The explicit logging policy was invalid.
     Logging(BootstrapLoggingError),
-    /// The query deadline policy was zero, unrepresentable, fractional, or inverted.
+    /// The query deadline policy was zero, unrepresentable, fractional, or inverted, or a
+    /// shutdown limit was outside 1 ms to 1 h.
     DeadlinePolicy,
 }
 
@@ -132,6 +137,11 @@ impl ValidatedBootstrapPlan {
         self.candidate.extended_source_for(key)
     }
 
+    /// The validated time limits of an orderly shutdown.
+    pub fn shutdown_limits(&self) -> BootstrapShutdownLimits {
+        self.candidate.config().shutdown
+    }
+
     /// Project the already-validated loopback gRPC listener configuration.
     pub fn grpc_config(&self) -> GrpcConfig {
         self.candidate.config().grpc_config()
@@ -187,6 +197,14 @@ pub fn resolve_and_validate_bootstrap(
         .server_config()
         .validate_query_deadline_policy()
         .map_err(|_| BootstrapValidationError::DeadlinePolicy)?;
+    if !config
+        .shutdown
+        .0
+        .iter()
+        .all(|limit| (MIN_SHUTDOWN_LIMIT..=MAX_SHUTDOWN_LIMIT).contains(limit))
+    {
+        return Err(BootstrapValidationError::DeadlinePolicy);
+    }
 
     Ok(ValidatedBootstrapPlan {
         candidate,

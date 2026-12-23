@@ -4,11 +4,19 @@ use std::time::Duration;
 
 use super::{
     BootstrapConfig, BootstrapLogDestination, BootstrapLogFormat, BootstrapLogging,
-    BootstrapSchemaVersion,
+    BootstrapSchemaVersion, BootstrapShutdownLimits,
 };
 
 pub(super) const DEFAULT_GRPC_LISTEN: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7475);
+
+pub(super) const DEFAULT_SHUTDOWN_LIMITS: BootstrapShutdownLimits = BootstrapShutdownLimits([
+    Duration::from_secs(30),
+    Duration::from_secs(30),
+    Duration::from_secs(5),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+]);
 
 impl Default for BootstrapConfig {
     fn default() -> Self {
@@ -42,6 +50,17 @@ mod tests {
         assert_eq!(first.database_path(), Path::new("./grax.db"));
         assert_eq!(first.listen(), ([127, 0, 0, 1], 7474).into());
         assert_eq!(first.grpc_listen, ([127, 0, 0, 1], 7475).into());
+        let shutdown = first.shutdown;
+        assert_eq!(
+            [
+                shutdown.reader_drain(),
+                shutdown.transport_join(),
+                shutdown.runtime_teardown(),
+                shutdown.log_join(),
+                shutdown.close(),
+            ],
+            [30_000, 30_000, 5_000, 5_000, 30_000].map(Duration::from_millis)
+        );
         assert_eq!(first.logging().filter(), "info");
         assert_eq!(first.logging().format(), BootstrapLogFormat::Compact);
         assert_eq!(

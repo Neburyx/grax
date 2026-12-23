@@ -51,10 +51,11 @@ pub use bootstrap::{
     BootstrapLogging, BootstrapLoggingError, BootstrapLoggingLayer, BootstrapOverride,
     BootstrapOverrideError, BootstrapOverrideErrorKind, BootstrapOverrideSource,
     BootstrapQueryLayer, BootstrapResolutionContext, BootstrapSchemaVersion, BootstrapSensitivity,
-    BootstrapServerLayer, BootstrapValidationError, BootstrapValueSource, DatabasePathContext,
-    DatabasePathError, EffectiveBootstrapConfig, EffectiveBootstrapEntry,
-    EffectiveBootstrapSummary, ExtendedBootstrapEntry, ResolvedBootstrapCandidate,
-    RestartRequiredDiff, ValidatedBootstrapPlan, ValidatedDatabasePath, SCHEMA_V1_VALUE_KEYS,
+    BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits,
+    BootstrapValidationError, BootstrapValueSource, DatabasePathContext, DatabasePathError,
+    EffectiveBootstrapConfig, EffectiveBootstrapEntry, EffectiveBootstrapSummary,
+    ExtendedBootstrapEntry, ResolvedBootstrapCandidate, RestartRequiredDiff,
+    ValidatedBootstrapPlan, ValidatedDatabasePath, SCHEMA_V1_VALUE_KEYS,
 };
 pub use config::ServerConfig;
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.

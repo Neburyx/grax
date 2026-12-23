@@ -7,7 +7,7 @@ use serde::Deserialize;
 use super::{
     BootstrapDatabaseLayer, BootstrapFileLayer, BootstrapLogDestination, BootstrapLogFormat,
     BootstrapLogging, BootstrapLoggingLayer, BootstrapQueryLayer, BootstrapSchemaVersion,
-    BootstrapServerLayer,
+    BootstrapServerLayer, BootstrapShutdownLayer,
 };
 
 /// The bounded origin classification for bootstrap configuration diagnostics.
@@ -75,19 +75,80 @@ impl BootstrapConfigKey {
 pub enum BootstrapExtendedKey {
     /// `server.grpc_listen`.
     ServerGrpcListen,
+    /// `shutdown.reader_drain_ms`.
+    ShutdownReaderDrainMs,
+    /// `shutdown.transport_join_ms`.
+    ShutdownTransportJoinMs,
+    /// `shutdown.runtime_teardown_ms`.
+    ShutdownRuntimeTeardownMs,
+    /// `shutdown.log_join_ms`.
+    ShutdownLogJoinMs,
+    /// `shutdown.close_ms`.
+    ShutdownCloseMs,
 }
 
 impl BootstrapExtendedKey {
     fn label(self) -> &'static str {
         match self {
             Self::ServerGrpcListen => "server.grpc_listen",
+            Self::ShutdownReaderDrainMs => "shutdown.reader_drain_ms",
+            Self::ShutdownTransportJoinMs => "shutdown.transport_join_ms",
+            Self::ShutdownRuntimeTeardownMs => "shutdown.runtime_teardown_ms",
+            Self::ShutdownLogJoinMs => "shutdown.log_join_ms",
+            Self::ShutdownCloseMs => "shutdown.close_ms",
+        }
+    }
+
+    /// Where this key's value is kept: the one map from a shutdown key to its place.
+    pub(super) fn slot(self) -> ExtendedSlot {
+        match self {
+            Self::ServerGrpcListen => ExtendedSlot::GrpcListen,
+            Self::ShutdownReaderDrainMs => ExtendedSlot::Shutdown(0),
+            Self::ShutdownTransportJoinMs => ExtendedSlot::Shutdown(1),
+            Self::ShutdownRuntimeTeardownMs => ExtendedSlot::Shutdown(2),
+            Self::ShutdownLogJoinMs => ExtendedSlot::Shutdown(3),
+            Self::ShutdownCloseMs => ExtendedSlot::Shutdown(4),
         }
     }
 }
 
+/// The storage place of one extended value.
+#[derive(Clone, Copy)]
+pub(super) enum ExtendedSlot {
+    GrpcListen,
+    Shutdown(usize),
+}
+
+/// The number of `shutdown.*` keys.
+pub(super) const SHUTDOWN_KEY_COUNT: usize = 5;
+
+/// The `shutdown` table's keys, in slot order.
+const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
+    (
+        "reader_drain_ms",
+        BootstrapExtendedKey::ShutdownReaderDrainMs,
+    ),
+    (
+        "transport_join_ms",
+        BootstrapExtendedKey::ShutdownTransportJoinMs,
+    ),
+    (
+        "runtime_teardown_ms",
+        BootstrapExtendedKey::ShutdownRuntimeTeardownMs,
+    ),
+    ("log_join_ms", BootstrapExtendedKey::ShutdownLogJoinMs),
+    ("close_ms", BootstrapExtendedKey::ShutdownCloseMs),
+];
+
 /// The one canonical order of the extended values.
-pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 1] =
-    [BootstrapExtendedKey::ServerGrpcListen];
+pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 1 + SHUTDOWN_KEY_COUNT] = [
+    BootstrapExtendedKey::ServerGrpcListen,
+    BootstrapExtendedKey::ShutdownReaderDrainMs,
+    BootstrapExtendedKey::ShutdownTransportJoinMs,
+    BootstrapExtendedKey::ShutdownRuntimeTeardownMs,
+    BootstrapExtendedKey::ShutdownLogJoinMs,
+    BootstrapExtendedKey::ShutdownCloseMs,
+];
 
 /// A schema location: the nearest [`BootstrapConfigKey`], and the extended key when there is one.
 type Location = (BootstrapConfigKey, Option<BootstrapExtendedKey>);
@@ -545,6 +606,13 @@ fn bounded_location(path: &[String]) -> Location {
             BootstrapConfigKey::ServerListen
         }
         [root, leaf, ..] if root == "server" && leaf == "grpc_listen" => return GRPC_LISTEN,
+        [root, leaf, ..] if root == "shutdown" => {
+            let extended = SHUTDOWN_LEAVES
+                .iter()
+                .find(|(name, _)| name == leaf)
+                .map(|(_, key)| *key);
+            return (BootstrapConfigKey::Root, extended);
+        }
         [root, leaf, ..] if root == "database" && leaf == "path" => {
             BootstrapConfigKey::DatabasePath
         }
@@ -597,7 +665,14 @@ fn validate_version(table: &toml::Table) -> Result<(), BootstrapConfigError> {
 fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     validate_known_keys(
         table,
-        &["config_version", "server", "database", "logging", "query"],
+        &[
+            "config_version",
+            "server",
+            "database",
+            "logging",
+            "query",
+            "shutdown",
+        ],
         BootstrapConfigKey::Root,
     )?;
 
@@ -605,6 +680,7 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     let database = optional_table(table, "database", BootstrapConfigKey::Database)?;
     let logging = optional_table(table, "logging", BootstrapConfigKey::Logging)?;
     let query = optional_table(table, "query", BootstrapConfigKey::Query)?;
+    let shutdown = optional_table(table, "shutdown", BootstrapConfigKey::Root)?;
 
     if let Some(server) = server {
         validate_known_keys(
@@ -677,13 +753,24 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
         validate_optional_u64(
             query,
             "default_deadline_ms",
-            BootstrapConfigKey::QueryDefaultDeadlineMs,
+            (BootstrapConfigKey::QueryDefaultDeadlineMs, None),
         )?;
         validate_optional_u64(
             query,
             "max_deadline_ms",
-            BootstrapConfigKey::QueryMaxDeadlineMs,
+            (BootstrapConfigKey::QueryMaxDeadlineMs, None),
         )?;
+    }
+
+    if let Some(shutdown) = shutdown {
+        validate_known_keys(
+            shutdown,
+            &SHUTDOWN_LEAVES.map(|(name, _)| name),
+            BootstrapConfigKey::Root,
+        )?;
+        for (name, key) in SHUTDOWN_LEAVES {
+            validate_optional_u64(shutdown, name, (BootstrapConfigKey::Root, Some(key)))?;
+        }
     }
 
     Ok(())
@@ -759,19 +846,19 @@ fn validate_closed_string(
 fn validate_optional_u64(
     table: &toml::Table,
     name: &str,
-    key: BootstrapConfigKey,
+    location: Location,
 ) -> Result<(), BootstrapConfigError> {
     let Some(value) = table.get(name) else {
         return Ok(());
     };
     let Some(value) = value.as_integer() else {
-        return Err(BootstrapConfigError::selected(
-            key,
+        return Err(BootstrapConfigError::at(
+            location,
             BootstrapConfigErrorKind::InvalidType,
         ));
     };
     u64::try_from(value)
-        .map_err(|_| BootstrapConfigError::selected(key, BootstrapConfigErrorKind::InvalidValue))?;
+        .map_err(|_| BootstrapConfigError::at(location, BootstrapConfigErrorKind::InvalidValue))?;
     Ok(())
 }
 
@@ -797,6 +884,7 @@ struct BootstrapIngress {
     database: Option<DatabaseIngress>,
     logging: Option<LoggingIngress>,
     query: Option<QueryIngress>,
+    shutdown: Option<ShutdownIngress>,
 }
 
 impl BootstrapIngress {
@@ -825,6 +913,7 @@ impl BootstrapIngress {
             .map(PathBuf::from);
         let logging = self.logging.unwrap_or_default();
         let query = self.query.unwrap_or_default();
+        let shutdown = self.shutdown.unwrap_or_default();
 
         Ok(BootstrapFileLayer::new(
             BootstrapSchemaVersion::V1,
@@ -836,6 +925,14 @@ impl BootstrapIngress {
                 logging.destination.map(Into::into),
             ),
             BootstrapQueryLayer::new(query.default_deadline_ms, query.max_deadline_ms),
+        )
+        .with_shutdown(
+            BootstrapShutdownLayer::default()
+                .with_reader_drain_ms(shutdown.reader_drain_ms)
+                .with_transport_join_ms(shutdown.transport_join_ms)
+                .with_runtime_teardown_ms(shutdown.runtime_teardown_ms)
+                .with_log_join_ms(shutdown.log_join_ms)
+                .with_close_ms(shutdown.close_ms),
         ))
     }
 }
@@ -891,6 +988,16 @@ impl From<LogDestinationIngress> for BootstrapLogDestination {
             LogDestinationIngress::Stdout => Self::Stdout,
         }
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShutdownIngress {
+    reader_drain_ms: Option<u64>,
+    transport_join_ms: Option<u64>,
+    runtime_teardown_ms: Option<u64>,
+    log_join_ms: Option<u64>,
+    close_ms: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]

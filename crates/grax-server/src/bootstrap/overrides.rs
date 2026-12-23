@@ -2,6 +2,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use super::parser::{ExtendedSlot, SHUTDOWN_KEY_COUNT};
 use super::{
     BootstrapConfigKey, BootstrapExtendedKey, BootstrapLogDestination, BootstrapLogFormat,
 };
@@ -111,6 +112,7 @@ pub(super) struct DecodedOverrides {
     pub(super) log_destination: Option<BootstrapLogDestination>,
     pub(super) default_deadline_ms: Option<u64>,
     pub(super) max_deadline_ms: Option<u64>,
+    pub(super) shutdown_ms: [Option<u64>; SHUTDOWN_KEY_COUNT],
 }
 
 pub(super) fn decode_overrides(
@@ -118,7 +120,7 @@ pub(super) fn decode_overrides(
     inputs: &[BootstrapOverride<'_>],
 ) -> Result<DecodedOverrides, BootstrapOverrideError> {
     let mut decoded = DecodedOverrides::default();
-    let mut seen = [false; 8];
+    let mut seen = [false; 13];
     for input in inputs {
         let (key, index) = override_key(input.key).ok_or(BootstrapOverrideError {
             source,
@@ -142,8 +144,16 @@ pub(super) fn decode_overrides(
         let invalid = || failure(BootstrapOverrideErrorKind::InvalidType);
         let key = match key {
             OverrideKey::Schema(key) => key,
-            OverrideKey::Extended(BootstrapExtendedKey::ServerGrpcListen) => {
-                decoded.grpc_listen = Some(input.value.parse().map_err(|_| invalid())?);
+            OverrideKey::Extended(key) => {
+                match key.slot() {
+                    ExtendedSlot::GrpcListen => {
+                        decoded.grpc_listen = Some(input.value.parse().map_err(|_| invalid())?);
+                    }
+                    ExtendedSlot::Shutdown(place) => {
+                        decoded.shutdown_ms[place] =
+                            Some(input.value.parse().map_err(|_| invalid())?);
+                    }
+                }
                 continue;
             }
         };
@@ -196,15 +206,25 @@ fn override_key(key: &str) -> Option<(OverrideKey, usize)> {
         "logging.destination" => (BootstrapConfigKey::LoggingDestination, 4),
         "query.default_deadline_ms" => (BootstrapConfigKey::QueryDefaultDeadlineMs, 5),
         "query.max_deadline_ms" => (BootstrapConfigKey::QueryMaxDeadlineMs, 6),
-        "server.grpc_listen" => {
-            return Some((
-                OverrideKey::Extended(BootstrapExtendedKey::ServerGrpcListen),
-                7,
-            ))
+        "server.grpc_listen" => return extended(BootstrapExtendedKey::ServerGrpcListen, 7),
+        "shutdown.reader_drain_ms" => {
+            return extended(BootstrapExtendedKey::ShutdownReaderDrainMs, 8)
         }
+        "shutdown.transport_join_ms" => {
+            return extended(BootstrapExtendedKey::ShutdownTransportJoinMs, 9)
+        }
+        "shutdown.runtime_teardown_ms" => {
+            return extended(BootstrapExtendedKey::ShutdownRuntimeTeardownMs, 10)
+        }
+        "shutdown.log_join_ms" => return extended(BootstrapExtendedKey::ShutdownLogJoinMs, 11),
+        "shutdown.close_ms" => return extended(BootstrapExtendedKey::ShutdownCloseMs, 12),
         _ => return None,
     };
     Some((OverrideKey::Schema(key), index))
+}
+
+fn extended(key: BootstrapExtendedKey, index: usize) -> Option<(OverrideKey, usize)> {
+    Some((OverrideKey::Extended(key), index))
 }
 
 #[cfg(test)]

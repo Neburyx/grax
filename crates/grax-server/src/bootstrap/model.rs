@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::parser::SHUTDOWN_KEY_COUNT;
 use super::{BootstrapLogDestination, BootstrapLogFormat, BootstrapLogging};
 
 /// The supported bootstrap configuration schema.
@@ -146,6 +147,100 @@ impl BootstrapQueryLayer {
     }
 }
 
+/// Optional `shutdown` values selected from a schema-v1 file.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BootstrapShutdownLayer {
+    pub(super) ms: [Option<u64>; SHUTDOWN_KEY_COUNT],
+}
+
+impl BootstrapShutdownLayer {
+    /// The same section with a selected reader drain limit in milliseconds.
+    pub fn with_reader_drain_ms(mut self, value: Option<u64>) -> Self {
+        self.ms[0] = value;
+        self
+    }
+
+    /// The selected reader drain limit in milliseconds, if supplied.
+    pub fn reader_drain_ms(&self) -> Option<u64> {
+        self.ms[0]
+    }
+
+    /// The same section with a selected transport join limit in milliseconds.
+    pub fn with_transport_join_ms(mut self, value: Option<u64>) -> Self {
+        self.ms[1] = value;
+        self
+    }
+
+    /// The selected transport join limit in milliseconds, if supplied.
+    pub fn transport_join_ms(&self) -> Option<u64> {
+        self.ms[1]
+    }
+
+    /// The same section with a selected runtime teardown limit in milliseconds.
+    pub fn with_runtime_teardown_ms(mut self, value: Option<u64>) -> Self {
+        self.ms[2] = value;
+        self
+    }
+
+    /// The selected runtime teardown limit in milliseconds, if supplied.
+    pub fn runtime_teardown_ms(&self) -> Option<u64> {
+        self.ms[2]
+    }
+
+    /// The same section with a selected log join limit in milliseconds.
+    pub fn with_log_join_ms(mut self, value: Option<u64>) -> Self {
+        self.ms[3] = value;
+        self
+    }
+
+    /// The selected log join limit in milliseconds, if supplied.
+    pub fn log_join_ms(&self) -> Option<u64> {
+        self.ms[3]
+    }
+
+    /// The same section with a selected database close limit in milliseconds.
+    pub fn with_close_ms(mut self, value: Option<u64>) -> Self {
+        self.ms[4] = value;
+        self
+    }
+
+    /// The selected database close limit in milliseconds, if supplied.
+    pub fn close_ms(&self) -> Option<u64> {
+        self.ms[4]
+    }
+}
+
+/// The resolved time limits of an orderly shutdown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BootstrapShutdownLimits(pub(super) [Duration; SHUTDOWN_KEY_COUNT]);
+
+impl BootstrapShutdownLimits {
+    /// The reader drain limit.
+    pub fn reader_drain(&self) -> Duration {
+        self.0[0]
+    }
+
+    /// The transport join limit.
+    pub fn transport_join(&self) -> Duration {
+        self.0[1]
+    }
+
+    /// The runtime teardown limit.
+    pub fn runtime_teardown(&self) -> Duration {
+        self.0[2]
+    }
+
+    /// The log join limit.
+    pub fn log_join(&self) -> Duration {
+        self.0[3]
+    }
+
+    /// The database close limit.
+    pub fn close(&self) -> Duration {
+        self.0[4]
+    }
+}
+
 /// One successfully decoded schema-v1 file before defaulting or precedence resolution.
 #[derive(Clone, Eq, PartialEq)]
 pub struct BootstrapFileLayer {
@@ -154,6 +249,7 @@ pub struct BootstrapFileLayer {
     database: BootstrapDatabaseLayer,
     logging: BootstrapLoggingLayer,
     query: BootstrapQueryLayer,
+    shutdown: BootstrapShutdownLayer,
 }
 
 impl BootstrapFileLayer {
@@ -171,7 +267,19 @@ impl BootstrapFileLayer {
             database,
             logging,
             query,
+            shutdown: BootstrapShutdownLayer::default(),
         }
+    }
+
+    /// The same file layer with a selected shutdown section.
+    pub fn with_shutdown(mut self, shutdown: BootstrapShutdownLayer) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// The selected shutdown section.
+    pub fn shutdown(&self) -> &BootstrapShutdownLayer {
+        &self.shutdown
     }
 
     /// The explicitly selected schema version.
@@ -208,6 +316,7 @@ impl fmt::Debug for BootstrapFileLayer {
             .field("database", &self.database)
             .field("logging", &self.logging)
             .field("query", &self.query)
+            .field("shutdown", &self.shutdown)
             .finish()
     }
 }
@@ -222,6 +331,7 @@ pub(crate) struct BootstrapConfig {
     pub(super) logging: BootstrapLogging,
     pub(super) default_query_deadline: Duration,
     pub(super) max_query_deadline: Duration,
+    pub(super) shutdown: BootstrapShutdownLimits,
 }
 
 impl BootstrapConfig {
@@ -242,6 +352,7 @@ impl BootstrapConfig {
             logging,
             default_query_deadline,
             max_query_deadline,
+            shutdown: super::defaults::DEFAULT_SHUTDOWN_LIMITS,
         }
     }
 

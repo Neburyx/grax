@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use grax_server::{
     compare_restart_required, parse_bootstrap_file_layer, resolve_and_validate_bootstrap,
@@ -10,7 +11,8 @@ use grax_server::{
     BootstrapFileLayer, BootstrapListenerError, BootstrapLogDestination, BootstrapLogFormat,
     BootstrapLoggingLayer, BootstrapOverride, BootstrapOverrideErrorKind, BootstrapOverrideSource,
     BootstrapQueryLayer, BootstrapResolutionContext, BootstrapSchemaVersion, BootstrapSensitivity,
-    BootstrapServerLayer, BootstrapValidationError, BootstrapValueSource, EffectiveBootstrapEntry,
+    BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits,
+    BootstrapValidationError, BootstrapValueSource, EffectiveBootstrapEntry,
     ValidatedBootstrapPlan, SCHEMA_V1_VALUE_KEYS,
 };
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
@@ -64,6 +66,55 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.root);
         let _ = self.cleanup.checked_cleanup();
     }
+}
+
+/// Every extended key in the order it is reported.
+const ORDER: [BootstrapExtendedKey; 6] = [
+    EXTENDED,
+    BootstrapExtendedKey::ShutdownReaderDrainMs,
+    BootstrapExtendedKey::ShutdownTransportJoinMs,
+    BootstrapExtendedKey::ShutdownRuntimeTeardownMs,
+    BootstrapExtendedKey::ShutdownLogJoinMs,
+    BootstrapExtendedKey::ShutdownCloseMs,
+];
+
+/// The `shutdown` table's key names, their public keys and their default milliseconds.
+const LIMITS: [(&str, BootstrapExtendedKey, u64); 5] = [
+    ("reader_drain_ms", ORDER[1], 30_000),
+    ("transport_join_ms", ORDER[2], 30_000),
+    ("runtime_teardown_ms", ORDER[3], 5_000),
+    ("log_join_ms", ORDER[4], 5_000),
+    ("close_ms", ORDER[5], 30_000),
+];
+
+fn millis(limits: BootstrapShutdownLimits) -> [u64; 5] {
+    [
+        limits.reader_drain(),
+        limits.transport_join(),
+        limits.runtime_teardown(),
+        limits.log_join(),
+        limits.close(),
+    ]
+    .map(|limit| {
+        assert_eq!(limit.subsec_nanos() % 1_000_000, 0);
+        u64::try_from(limit.as_millis()).unwrap()
+    })
+}
+
+fn shutdown_file(body: &str) -> String {
+    format!("config_version = 1\n[shutdown]\n{body}\n")
+}
+
+fn source_of(plan: &ValidatedBootstrapPlan, key: BootstrapExtendedKey) -> BootstrapValueSource {
+    let effective = plan.effective_config();
+    let entry = *effective
+        .extended_entries()
+        .iter()
+        .find(|entry| entry.key() == key)
+        .expect("every extended key is reported");
+    assert_eq!(entry.sensitivity(), BootstrapSensitivity::Redacted);
+    assert_eq!(entry.source(), plan.extended_source_for(key));
+    entry.source()
 }
 
 /// A file, the two override layers, and the port and source that must win.
@@ -136,16 +187,14 @@ fn each_layer_supplies_the_grpc_address_and_the_higher_layer_wins() {
         assert_eq!(plan.extended_source_for(EXTENDED), source);
         assert_eq!(plan.http_config().bind_addr, address(7474));
 
+        assert_eq!(source_of(&plan, EXTENDED), source);
         let effective = plan.effective_config();
-        let [entry] = effective.extended_entries() else {
-            panic!("one extended entry");
-        };
-        assert_eq!((entry.key(), entry.source()), (EXTENDED, source));
-        assert_eq!(entry.sensitivity(), BootstrapSensitivity::Redacted);
+        let entries = effective.extended_entries();
         assert_eq!(
-            effective.summary().extended_entries(),
-            effective.extended_entries()
+            entries.iter().map(|entry| entry.key()).collect::<Vec<_>>(),
+            ORDER
         );
+        assert_eq!(effective.summary().extended_entries(), entries);
     }
 }
 
@@ -162,11 +211,201 @@ fn one_layer_accepts_every_overrideable_key_at_once() {
         ("logging.destination", "stdout"),
         ("query.default_deadline_ms", "33"),
         ("query.max_deadline_ms", "44"),
+        ("shutdown.reader_drain_ms", "101"),
+        ("shutdown.transport_join_ms", "102"),
+        ("shutdown.runtime_teardown_ms", "103"),
+        ("shutdown.log_join_ms", "104"),
+        ("shutdown.close_ms", "105"),
     ]
     .map(|(key, value)| BootstrapOverride::new(key, value));
     for (environment, cli) in [(&inputs[..], &[][..]), (&[][..], &inputs[..])] {
         let plan = fixture.resolve(None, environment, cli).unwrap();
         assert_eq!(plan.grpc_config().bind_addr, address(8002));
+        assert_eq!(millis(plan.shutdown_limits()), [101, 102, 103, 104, 105]);
+    }
+}
+
+#[test]
+fn each_layer_supplies_each_shutdown_limit_and_no_other() {
+    let fixture = Fixture::new();
+    let without_table = file("listen = \"127.0.0.1:7474\"");
+    let empty_table = shutdown_file("");
+    for (index, (leaf, key, default)) in LIMITS.into_iter().enumerate() {
+        let name = format!("shutdown.{leaf}");
+        let selected = shutdown_file(&format!("{leaf} = 8001"));
+        let environment = [BootstrapOverride::new(&name, "8002")];
+        let cli = [BootstrapOverride::new(&name, "8003")];
+        let cases: [(Option<&str>, &[_], &[_], u64, BootstrapValueSource); 8] = [
+            (
+                None,
+                &[],
+                &[],
+                default,
+                BootstrapValueSource::CompiledDefault,
+            ),
+            (
+                Some(&without_table),
+                &[],
+                &[],
+                default,
+                BootstrapValueSource::CompiledDefault,
+            ),
+            (
+                Some(&empty_table),
+                &[],
+                &[],
+                default,
+                BootstrapValueSource::CompiledDefault,
+            ),
+            (
+                Some(&selected),
+                &[],
+                &[],
+                8001,
+                BootstrapValueSource::SelectedFile,
+            ),
+            (
+                None,
+                &environment,
+                &[],
+                8002,
+                BootstrapValueSource::Environment,
+            ),
+            (None, &[], &cli, 8003, BootstrapValueSource::Cli),
+            (
+                Some(&selected),
+                &environment,
+                &[],
+                8002,
+                BootstrapValueSource::Environment,
+            ),
+            (
+                Some(&selected),
+                &environment,
+                &cli,
+                8003,
+                BootstrapValueSource::Cli,
+            ),
+        ];
+        for (selected, environment, cli, value, source) in cases {
+            let plan = fixture.resolve(selected, environment, cli).unwrap();
+            let mut expected = LIMITS.map(|limit| limit.2);
+            expected[index] = value;
+            assert_eq!(millis(plan.shutdown_limits()), expected, "{name}");
+            assert_eq!(source_of(&plan, key), source, "{name}");
+            for other in ORDER.into_iter().filter(|other| *other != key) {
+                assert_eq!(
+                    source_of(&plan, other),
+                    BootstrapValueSource::CompiledDefault,
+                    "{name} changed {other:?}"
+                );
+            }
+            assert_eq!(plan.grpc_config().bind_addr, address(7475));
+        }
+    }
+}
+
+#[test]
+fn each_shutdown_limit_is_accepted_at_both_bounds_and_refused_outside_in_every_layer() {
+    let fixture = Fixture::new();
+    for (index, (leaf, _, _)) in LIMITS.into_iter().enumerate() {
+        let name = format!("shutdown.{leaf}");
+        for (value, accepted) in [(0, false), (1, true), (3_600_000, true), (3_600_001, false)] {
+            let selected = shutdown_file(&format!("{leaf} = {value}"));
+            let text = value.to_string();
+            let layer = [BootstrapOverride::new(&name, &text)];
+            for (selected, environment, cli) in [
+                (Some(selected.as_str()), &[][..], &[][..]),
+                (None, &layer[..], &[][..]),
+                (None, &[][..], &layer[..]),
+            ] {
+                match fixture.resolve(selected, environment, cli) {
+                    Ok(plan) => {
+                        assert!(accepted, "{name} = {value} was accepted");
+                        assert_eq!(millis(plan.shutdown_limits())[index], value);
+                    }
+                    Err(error) => {
+                        assert!(!accepted, "{name} = {value} was refused: {error:?}");
+                        assert_eq!(error, BootstrapValidationError::DeadlinePolicy);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The range applies to the value that wins, not to a value a higher layer replaced.
+#[test]
+fn a_higher_layer_replaces_an_out_of_range_shutdown_limit() {
+    let fixture = Fixture::new();
+    for (index, (leaf, _, _)) in LIMITS.into_iter().enumerate() {
+        let name = format!("shutdown.{leaf}");
+        for outside in [0, 3_600_001] {
+            let selected = shutdown_file(&format!("{leaf} = {outside}"));
+            let text = outside.to_string();
+            let low = [BootstrapOverride::new(&name, &text)];
+            let high = [BootstrapOverride::new(&name, "7")];
+            for (selected, environment, cli) in [
+                (Some(selected.as_str()), &high[..], &[][..]),
+                (Some(selected.as_str()), &[][..], &high[..]),
+                (None, &low[..], &high[..]),
+            ] {
+                let plan = fixture.resolve(selected, environment, cli).unwrap();
+                assert_eq!(millis(plan.shutdown_limits())[index], 7, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bad_shutdown_file_value_names_its_key_and_shows_nothing_supplied() {
+    for (leaf, key, _) in LIMITS {
+        for (body, kind, supplied) in [
+            (
+                format!("{leaf} = \"secret_value\""),
+                BootstrapConfigErrorKind::InvalidType,
+                &["secret_value"][..],
+            ),
+            (
+                format!("{leaf} = -2718281"),
+                BootstrapConfigErrorKind::InvalidValue,
+                &["2718281"],
+            ),
+            (
+                format!("{leaf} = 2718282\n{leaf} = 2718283"),
+                BootstrapConfigErrorKind::DuplicateKey,
+                &["2718282", "2718283"],
+            ),
+        ] {
+            let error = parse_bootstrap_file_layer(&shutdown_file(&body)).unwrap_err();
+            assert_eq!(error.kind(), kind, "{body}");
+            assert_eq!(error.extended_key(), Some(key), "{body}");
+            assert_eq!(error.key(), BootstrapConfigKey::Root, "{body}");
+            assert!(error.to_string().ends_with(&format!("at shutdown.{leaf}")));
+            let rendered = format!("{error} {error:?}");
+            for value in supplied {
+                assert!(!rendered.contains(value), "{rendered}");
+            }
+        }
+    }
+
+    for (document, kind) in [
+        (
+            shutdown_file("secret_name = 1"),
+            BootstrapConfigErrorKind::UnknownKey,
+        ),
+        (
+            "config_version = 1\nshutdown = 2718281\n".to_owned(),
+            BootstrapConfigErrorKind::InvalidType,
+        ),
+    ] {
+        let error = parse_bootstrap_file_layer(&document).unwrap_err();
+        assert_eq!(error.kind(), kind, "{document}");
+        assert_eq!(error.key(), BootstrapConfigKey::Root);
+        assert_eq!(error.extended_key(), None);
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains("secret_name"), "{rendered}");
+        assert!(!rendered.contains("2718281"), "{rendered}");
     }
 }
 
@@ -221,37 +460,87 @@ fn a_bad_file_value_names_the_extended_key_and_the_server_table() {
 #[test]
 fn a_bad_override_names_the_extended_key_and_no_original_one() {
     let fixture = Fixture::new();
-    let valid = BootstrapOverride::new(KEY, "127.0.0.1:61003");
-    for (inputs, kind, supplied) in [
-        (
-            vec![valid, valid],
-            BootstrapOverrideErrorKind::DuplicateKey,
-            "127.0.0.1:61003",
-        ),
-        (
-            vec![BootstrapOverride::new(KEY, "secret_value")],
-            BootstrapOverrideErrorKind::InvalidType,
-            "secret_value",
-        ),
-    ] {
-        for (environment, cli, source) in [
+    let mut keys = vec![(KEY.to_owned(), EXTENDED, "127.0.0.1:61003")];
+    keys.extend(
+        LIMITS
+            .into_iter()
+            .map(|(leaf, key, _)| (format!("shutdown.{leaf}"), key, "2718281")),
+    );
+    for (name, extended, value) in &keys {
+        let valid = BootstrapOverride::new(name, value);
+        for (inputs, kind, supplied) in [
             (
-                inputs.as_slice(),
-                &[][..],
-                BootstrapOverrideSource::Environment,
+                vec![valid, valid],
+                BootstrapOverrideErrorKind::DuplicateKey,
+                *value,
             ),
-            (&[][..], inputs.as_slice(), BootstrapOverrideSource::Cli),
+            (
+                vec![BootstrapOverride::new(name, "secret_value")],
+                BootstrapOverrideErrorKind::InvalidType,
+                "secret_value",
+            ),
         ] {
-            let Err(BootstrapValidationError::Override(error)) =
-                fixture.resolve(None, environment, cli)
-            else {
-                panic!("an override refusal");
-            };
-            assert_eq!((error.kind(), error.source_class()), (kind, source));
-            assert_eq!(error.extended_key(), Some(EXTENDED));
-            assert_eq!(error.key(), None);
-            assert!(!format!("{error} {error:?}").contains(supplied));
+            for (environment, cli, source) in [
+                (
+                    inputs.as_slice(),
+                    &[][..],
+                    BootstrapOverrideSource::Environment,
+                ),
+                (&[][..], inputs.as_slice(), BootstrapOverrideSource::Cli),
+            ] {
+                let Err(BootstrapValidationError::Override(error)) =
+                    fixture.resolve(None, environment, cli)
+                else {
+                    panic!("an override refusal");
+                };
+                assert_eq!((error.kind(), error.source_class()), (kind, source));
+                assert_eq!(error.extended_key(), Some(*extended), "{name}");
+                assert_eq!(error.key(), None);
+                assert!(!format!("{error} {error:?}").contains(supplied));
+            }
         }
+    }
+
+    let unknown = [BootstrapOverride::new("shutdown.secret_name", "1")];
+    let Err(BootstrapValidationError::Override(error)) = fixture.resolve(None, &[], &unknown)
+    else {
+        panic!("an override refusal");
+    };
+    assert_eq!(error.kind(), BootstrapOverrideErrorKind::NonAllowlistedKey);
+    assert_eq!((error.key(), error.extended_key()), (None, None));
+    assert!(!format!("{error} {error:?}").contains("secret_name"));
+}
+
+#[test]
+fn each_changed_shutdown_limit_changes_the_digest_and_is_reported_by_the_restart_diff() {
+    let fixture = Fixture::new();
+    let active = fixture.resolve(None, &[], &[]).unwrap().effective_config();
+    // The value as supplied, and as a `Duration` would print it.
+    let changed = "2718281";
+    let as_duration = format!("{:?}", Duration::from_millis(2_718_281));
+    assert_eq!(as_duration, "2718.281s");
+    for (leaf, key, _) in LIMITS {
+        let name = format!("shutdown.{leaf}");
+        let cli = [BootstrapOverride::new(&name, changed)];
+        let candidate = fixture.resolve(None, &[], &cli).unwrap().effective_config();
+
+        assert_ne!(active.digest(), candidate.digest(), "{name}");
+        let diff = compare_restart_required(&active, &candidate);
+        assert!(diff.is_required(), "{name}");
+        assert_eq!(diff.changed_keys(), &[]);
+        assert_eq!(diff.extended_changes(), &[key]);
+        for text in [format!("{diff}"), format!("{diff:?}")] {
+            assert!(text.contains(&format!("{key:?}")), "{text}");
+            assert!(!text.contains(changed), "{text}");
+            assert!(!text.contains(&as_duration), "{text}");
+        }
+        // The digest is hexadecimal and may hold any run of digits, so it is taken out first.
+        let digest = candidate.digest().to_string();
+        let shown = format!("{candidate:?}");
+        assert!(shown.contains(&digest), "{shown}");
+        let shown = shown.replace(&digest, "");
+        assert!(!shown.contains(changed), "{shown}");
+        assert!(!shown.contains(&as_duration), "{shown}");
     }
 }
 
@@ -316,6 +605,29 @@ fn the_original_surface_keeps_its_eight_values() {
         BootstrapLoggingLayer,
         BootstrapQueryLayer,
     ) -> BootstrapFileLayer = BootstrapFileLayer::new;
+    let with_shutdown: fn(BootstrapFileLayer, BootstrapShutdownLayer) -> BootstrapFileLayer =
+        BootstrapFileLayer::with_shutdown;
+    let limits: fn(&ValidatedBootstrapPlan) -> BootstrapShutdownLimits =
+        ValidatedBootstrapPlan::shutdown_limits;
+    let close: fn(&BootstrapShutdownLimits) -> Duration = BootstrapShutdownLimits::close;
+    assert_eq!(close(&limits(&plan)), Duration::from_secs(30));
+    let section = BootstrapShutdownLayer::default()
+        .with_reader_drain_ms(Some(1))
+        .with_transport_join_ms(Some(2))
+        .with_runtime_teardown_ms(Some(3))
+        .with_log_join_ms(Some(4))
+        .with_close_ms(Some(5));
+    assert_eq!(
+        [
+            section.reader_drain_ms(),
+            section.transport_join_ms(),
+            section.runtime_teardown_ms(),
+            section.log_join_ms(),
+            section.close_ms(),
+        ],
+        [1, 2, 3, 4, 5].map(Some)
+    );
+
     let layer = server(Some(address(1)));
     let built = whole(
         BootstrapSchemaVersion::V1,
@@ -325,6 +637,11 @@ fn the_original_surface_keeps_its_eight_values() {
         query(None, None),
     );
     assert_eq!(built.server(), &layer);
+    assert_eq!(built.shutdown(), &BootstrapShutdownLayer::default());
+    assert_eq!(
+        with_shutdown(built.clone(), section.clone()).shutdown(),
+        &section
+    );
     assert_eq!(layer.grpc_listen(), None);
     assert_eq!(
         layer.with_grpc_listen(Some(address(2))).grpc_listen(),

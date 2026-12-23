@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::overrides::{decode_overrides, DecodedOverrides};
+use super::parser::{ExtendedSlot, SHUTDOWN_KEY_COUNT};
 use super::{
     BootstrapConfig, BootstrapConfigKey, BootstrapExtendedKey, BootstrapFileLayer,
     BootstrapLogDestination, BootstrapLogFormat, BootstrapLogging, BootstrapOverride,
@@ -29,6 +30,7 @@ pub struct ResolvedBootstrapCandidate {
     config: BootstrapConfig,
     sources: [BootstrapValueSource; 8],
     grpc_listen_source: BootstrapValueSource,
+    shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
 }
 
 impl ResolvedBootstrapCandidate {
@@ -38,8 +40,9 @@ impl ResolvedBootstrapCandidate {
     }
 
     pub(super) fn extended_source_for(&self, key: BootstrapExtendedKey) -> BootstrapValueSource {
-        match key {
-            BootstrapExtendedKey::ServerGrpcListen => self.grpc_listen_source,
+        match key.slot() {
+            ExtendedSlot::GrpcListen => self.grpc_listen_source,
+            ExtendedSlot::Shutdown(place) => self.shutdown_sources[place],
         }
     }
 
@@ -54,6 +57,7 @@ impl fmt::Debug for ResolvedBootstrapCandidate {
             .field("config", &self.config)
             .field("sources", &self.sources)
             .field("grpc_listen_source", &self.grpc_listen_source)
+            .field("shutdown_sources", &self.shutdown_sources)
             .finish()
     }
 }
@@ -87,6 +91,8 @@ struct Working {
     sources: [BootstrapValueSource; 8],
     grpc_listen: SocketAddr,
     grpc_listen_source: BootstrapValueSource,
+    shutdown: [Duration; SHUTDOWN_KEY_COUNT],
+    shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
 }
 
 impl Working {
@@ -104,6 +110,8 @@ impl Working {
             sources: [BootstrapValueSource::CompiledDefault; 8],
             grpc_listen: defaults.grpc_listen,
             grpc_listen_source: BootstrapValueSource::CompiledDefault,
+            shutdown: defaults.shutdown.0,
+            shutdown_sources: [BootstrapValueSource::CompiledDefault; SHUTDOWN_KEY_COUNT],
         }
     }
 
@@ -142,6 +150,20 @@ impl Working {
             self.max_deadline = Duration::from_millis(value);
             self.sources[7] = BootstrapValueSource::SelectedFile;
         }
+        self.apply_shutdown(file.shutdown().ms, BootstrapValueSource::SelectedFile);
+    }
+
+    fn apply_shutdown(
+        &mut self,
+        layer: [Option<u64>; SHUTDOWN_KEY_COUNT],
+        source: BootstrapValueSource,
+    ) {
+        for (place, value) in layer.into_iter().enumerate() {
+            if let Some(value) = value {
+                self.shutdown[place] = Duration::from_millis(value);
+                self.shutdown_sources[place] = source;
+            }
+        }
     }
 
     fn apply_decoded(&mut self, layer: DecodedOverrides, source: BootstrapValueSource) {
@@ -170,6 +192,7 @@ impl Working {
             self.max_deadline = Duration::from_millis(value);
             self.sources[7] = source;
         }
+        self.apply_shutdown(layer.shutdown_ms, source);
     }
 
     fn finish(self) -> ResolvedBootstrapCandidate {
@@ -182,10 +205,12 @@ impl Working {
             self.max_deadline,
         );
         config.grpc_listen = self.grpc_listen;
+        config.shutdown = super::BootstrapShutdownLimits(self.shutdown);
         ResolvedBootstrapCandidate {
             config,
             sources: self.sources,
             grpc_listen_source: self.grpc_listen_source,
+            shutdown_sources: self.shutdown_sources,
         }
     }
 }

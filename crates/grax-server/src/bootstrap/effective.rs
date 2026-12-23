@@ -4,10 +4,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::parser::EXTENDED_VALUE_KEYS;
+use super::parser::{ExtendedSlot, EXTENDED_VALUE_KEYS};
 use super::{
     BootstrapConfigKey, BootstrapExtendedKey, BootstrapLogDestination, BootstrapLogFormat,
-    BootstrapSchemaVersion, BootstrapValueSource, ValidatedBootstrapPlan,
+    BootstrapSchemaVersion, BootstrapShutdownLimits, BootstrapValueSource, ValidatedBootstrapPlan,
 };
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -186,6 +186,7 @@ pub(super) struct EffectiveIdentity {
     logging_destination: BootstrapLogDestination,
     default_query_deadline: Duration,
     max_query_deadline: Duration,
+    shutdown: BootstrapShutdownLimits,
 }
 
 impl EffectiveIdentity {
@@ -214,8 +215,9 @@ impl EffectiveIdentity {
     }
 
     pub(super) fn differs_at_extended(&self, other: &Self, key: BootstrapExtendedKey) -> bool {
-        match key {
-            BootstrapExtendedKey::ServerGrpcListen => self.grpc_listen != other.grpc_listen,
+        match key.slot() {
+            ExtendedSlot::GrpcListen => self.grpc_listen != other.grpc_listen,
+            ExtendedSlot::Shutdown(place) => self.shutdown.0[place] != other.shutdown.0[place],
         }
     }
 
@@ -260,10 +262,9 @@ impl EffectiveIdentity {
         }
         for (index, key) in EXTENDED_VALUE_KEYS.into_iter().enumerate() {
             digest.field(&[(SCHEMA_V1_VALUE_KEYS.len() + index) as u8]);
-            match key {
-                BootstrapExtendedKey::ServerGrpcListen => {
-                    digest.field(self.grpc_listen.to_string().as_bytes())
-                }
+            match key.slot() {
+                ExtendedSlot::GrpcListen => digest.field(self.grpc_listen.to_string().as_bytes()),
+                ExtendedSlot::Shutdown(place) => digest.duration_field(self.shutdown.0[place]),
             }
         }
         BootstrapConfigDigest(digest.finish())
@@ -284,6 +285,7 @@ impl ValidatedBootstrapPlan {
             logging_destination: config.logging().destination(),
             default_query_deadline: config.default_query_deadline(),
             max_query_deadline: config.max_query_deadline(),
+            shutdown: config.shutdown,
         };
         let entries = SCHEMA_V1_VALUE_KEYS.map(|key| EffectiveBootstrapEntry {
             key,
@@ -508,8 +510,11 @@ mod tests {
             logging_destination: BootstrapLogDestination::Stderr,
             default_query_deadline: Duration::from_millis(30_000),
             max_query_deadline: Duration::from_millis(300_000),
+            shutdown: BootstrapShutdownLimits(
+                [30_000, 30_000, 5_000, 5_000, 30_000].map(Duration::from_millis),
+            ),
         };
-        assert_eq!(format!("{}", identity.digest()), "ff8cfc841a4e1b3d");
+        assert_eq!(format!("{}", identity.digest()), "d3821a215430d333");
     }
 
     #[test]

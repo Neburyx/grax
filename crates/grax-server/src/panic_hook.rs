@@ -43,9 +43,10 @@ pub(crate) fn guarded() -> bool {
 
 /// Install the server-owned sanitizing panic hook once per process.
 ///
-/// A host that needs its own hook must install it before the first successful
-/// `ExecutionService::start`; replacing the process hook while server execution is active is
-/// unsupported. Guarded panics never call the prior hook or perform I/O here.
+/// The host entry installs it before its first step. A process that needs its own hook must install
+/// it before that and before the first successful `ExecutionService::start`; replacing the process
+/// hook while server execution is active is unsupported. Guarded panics never call the prior hook or
+/// perform I/O here.
 pub(crate) fn install_sanitizing_panic_hook() {
     INSTALL_HOOK.call_once(|| {
         let prev = std::panic::take_hook();

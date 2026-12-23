@@ -2,11 +2,14 @@
 //! diagnostic lines and an exit class out.
 
 mod args;
+#[cfg(test)]
+mod tests;
 
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use grax_storage::EngineIdentity;
@@ -14,6 +17,9 @@ use grax_storage::EngineIdentity;
 use crate::bootstrap::{
     resolve_and_validate_bootstrap, BootstrapOverride, BootstrapResolutionContext,
     BootstrapValidationError, BootstrapValueSource, ValidatedBootstrapPlan,
+};
+use crate::panic_hook::{
+    install_sanitizing_panic_hook, take_stashed_location, ExecutionUnitPanicGuard,
 };
 
 /// Everything the host takes from its process, captured by the caller.
@@ -23,6 +29,9 @@ pub struct HostInput {
     invocation_directory: Option<PathBuf>,
     output: Box<dyn Write + Send>,
     error: Box<dyn Write + Send>,
+    /// Runs inside the startup path, so a test can make it fail there.
+    #[cfg(test)]
+    startup_probe: Option<fn()>,
 }
 
 impl HostInput {
@@ -41,6 +50,8 @@ impl HostInput {
             invocation_directory,
             output,
             error,
+            #[cfg(test)]
+            startup_probe: None,
         }
     }
 }
@@ -113,37 +124,142 @@ impl HostRun {
 
 /// Read and validate the configuration and report it on the error stream. No database is opened and
 /// no listener is bound.
+///
+/// A line of the start that cannot be written ends the run as service refused, and a panic during
+/// the start, the writing of those lines included, ends it as task panicked. Once a failure has
+/// decided the class, an error or panic while it is reported, or a stream that panics when it is
+/// released, changes nothing. An interrupted write or flush is tried again, at most 16 times in a row
+/// without a byte written; no other returned error is retried.
+///
+/// The first call installs the process panic hook that keeps a contained panic's payload off
+/// standard error. A hook installed later replaces it, and later runs then lose that protection and
+/// report the panic's location as unknown.
 pub fn run_host(input: HostInput) -> HostRun {
+    install_sanitizing_panic_hook();
     let HostInput {
         arguments,
         environment,
         invocation_directory,
-        output: _output,
+        output,
         error,
+        #[cfg(test)]
+        startup_probe,
     } = input;
     let mut diagnostics = Diagnostics {
         stream: error,
         engine: EngineIdentity::of_this_build().persisted_name(),
     };
-    diagnostics.line(format_args!("event=starting"));
 
-    let exit_class = match configure(arguments, environment, invocation_directory.as_deref()) {
-        Ok(plan) => {
-            report(&mut diagnostics, &plan);
-            ExitClass::Clean
+    let started = contained(|| {
+        diagnostics.startup_line(format_args!("event=starting"))?;
+        #[cfg(test)]
+        if let Some(probe) = startup_probe {
+            probe();
         }
-        Err(refusal) => {
-            let class = ExitClass::ConfigurationInvalid;
-            diagnostics.line(format_args!(
+        let plan = configure(arguments, environment, invocation_directory.as_deref())?;
+        report(&mut diagnostics, &plan)
+    })
+    .unwrap_or_else(|location| Err(Failure::panicked(location)));
+
+    let exit_class = match started {
+        Ok(()) => ExitClass::Clean,
+        Err(failure) => {
+            // The class is decided. A report that cannot be written changes nothing.
+            let _ = diagnostics.write(format_args!(
                 "event=failed exit={} detail={} {}",
-                class.label(),
-                refusal.detail,
-                refusal.fields
+                failure.class.label(),
+                failure.detail,
+                failure.fields
             ));
-            class
+            failure.class
         }
     };
+    // Each stream is the caller's code, released on its own so that neither can unwind past the
+    // other. The result of the run is already decided.
+    let _ = contained(move || drop(diagnostics));
+    let _ = contained(move || drop(output));
     HostRun { exit_class }
+}
+
+/// Run `work` and contain a panic in it, returning where it happened and nothing else of it.
+fn contained<T>(work: impl FnOnce() -> T) -> Result<T, Option<String>> {
+    let _guard = ExecutionUnitPanicGuard::new();
+    // The hook leaves the location in a per-thread place. It is emptied on the way in and on the way
+    // out, so that a panic that bypasses the hook is never given an earlier one's location.
+    let _ = take_stashed_location();
+    let result = catch_unwind(AssertUnwindSafe(work));
+    let location = take_stashed_location();
+    result.map_err(|payload| {
+        // A payload may panic again when dropped; that second one is left where it is.
+        if let Err(doomed) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+            std::mem::forget(doomed);
+        }
+        let _ = take_stashed_location();
+        location
+    })
+}
+
+/// A panic location fit to print: the file's own name and the line. The directories of the build
+/// are left out, anything but letters, digits, `.`, `_` and `-` becomes `_`, and the name is cut at
+/// 64 characters.
+fn printable_location(location: &str) -> String {
+    let Some((path, line)) = location.rsplit_once(':') else {
+        return "unknown".to_owned();
+    };
+    let name: String = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(64)
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => c,
+            _ => '_',
+        })
+        .collect();
+    let line: String = line.chars().filter(char::is_ascii_digit).take(10).collect();
+    format!("{name}:{line}")
+}
+
+/// Why a line did not reach the stream.
+enum WriteFault {
+    Error(ErrorKind),
+    Panic(Option<String>),
+}
+
+/// The most interruptions in a row, with nothing written between them, that one line rides out.
+const MAX_INTERRUPTIONS: u32 = 16;
+
+/// Write all of `rest` and flush. A short write is continued and an interrupted call is tried again,
+/// a bounded number of times: `write_all` would repeat it for as long as the stream kept reporting
+/// one. Any other error ends the line.
+fn send(stream: &mut dyn Write, mut rest: &[u8]) -> Result<(), ErrorKind> {
+    let mut interruptions = 0;
+    while !rest.is_empty() {
+        match stream.write(rest) {
+            Ok(0) => return Err(ErrorKind::WriteZero),
+            Ok(written) => {
+                rest = rest.get(written..).ok_or(ErrorKind::InvalidData)?;
+                interruptions = 0;
+            }
+            Err(error) => ride_out(error.kind(), &mut interruptions)?,
+        }
+    }
+    loop {
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(error) => ride_out(error.kind(), &mut interruptions)?,
+        }
+    }
+}
+
+/// Count one failed call, and return its error unless it is an interruption within the bound.
+fn ride_out(kind: ErrorKind, interruptions: &mut u32) -> Result<(), ErrorKind> {
+    if kind != ErrorKind::Interrupted || *interruptions == MAX_INTERRUPTIONS {
+        return Err(kind);
+    }
+    *interruptions += 1;
+    Ok(())
 }
 
 /// The diagnostic writer used before logging exists.
@@ -153,28 +269,58 @@ struct Diagnostics {
 }
 
 impl Diagnostics {
-    fn line(&mut self, fields: fmt::Arguments<'_>) {
+    /// Write and flush one line. Every line of the host goes through here.
+    fn write(&mut self, fields: fmt::Arguments<'_>) -> Result<(), WriteFault> {
         let text = format!("engine_identity={} {fields}\n", self.engine);
-        // The result is not acted on: there is nowhere else to report it.
-        let _ = self
-            .stream
-            .write_all(text.as_bytes())
-            .and_then(|()| self.stream.flush());
+        let stream = &mut self.stream;
+        // The errors are the caller's values too, so they are dropped in here.
+        contained(|| send(stream.as_mut(), text.as_bytes()))
+            .map_err(WriteFault::Panic)?
+            .map_err(WriteFault::Error)
+    }
+
+    /// A line the start depends on: if it cannot be written, the start fails.
+    fn startup_line(&mut self, fields: fmt::Arguments<'_>) -> Result<(), Failure> {
+        self.write(fields).map_err(|fault| match fault {
+            WriteFault::Error(kind) => {
+                Failure::new("logging", kind).with_class(ExitClass::ServiceRefused)
+            }
+            WriteFault::Panic(location) => Failure::panicked(location),
+        })
     }
 }
 
-/// A refused configuration, in bounded names only: no value, path or error text.
-struct Refusal {
+/// Why the run ends, in bounded names only: no value, path, payload or error text.
+struct Failure {
+    class: ExitClass,
     detail: &'static str,
     fields: String,
 }
 
-impl Refusal {
+impl Failure {
+    /// A refused configuration, unless the class is changed.
     fn new(detail: &'static str, variant: impl fmt::Debug) -> Self {
         Self {
+            class: ExitClass::ConfigurationInvalid,
             detail,
             fields: format!("error={variant:?}"),
         }
+    }
+
+    fn panicked(location: Option<String>) -> Self {
+        Self {
+            class: ExitClass::TaskPanicked,
+            detail: "startup",
+            fields: format!(
+                "location={}",
+                printable_location(location.as_deref().unwrap_or_default())
+            ),
+        }
+    }
+
+    fn with_class(mut self, class: ExitClass) -> Self {
+        self.class = class;
+        self
     }
 
     fn with_key(mut self, key: Option<&'static str>) -> Self {
@@ -189,23 +335,23 @@ fn configure(
     arguments: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
     invocation_directory: Option<&Path>,
-) -> Result<ValidatedBootstrapPlan, Refusal> {
+) -> Result<ValidatedBootstrapPlan, Failure> {
     let invocation =
-        args::parse_arguments(arguments).map_err(|error| Refusal::new("arguments", error))?;
+        args::parse_arguments(arguments).map_err(|error| Failure::new("arguments", error))?;
     let environment = args::read_environment(environment)
-        .map_err(|error| Refusal::new("environment", error.kind).with_key(error.key))?;
+        .map_err(|error| Failure::new("environment", error.kind).with_key(error.key))?;
 
     let selected = match invocation.config {
         Some(path) => {
             let path = invocation_directory.map_or_else(|| path.clone(), |base| base.join(&path));
             if !path.is_absolute() {
-                return Err(Refusal::new(
+                return Err(Failure::new(
                     "invocation_directory",
                     std::io::ErrorKind::NotFound,
                 ));
             }
             let contents = fs::read_to_string(&path)
-                .map_err(|error| Refusal::new("configuration_file", error.kind()))?;
+                .map_err(|error| Failure::new("configuration_file", error.kind()))?;
             Some((path, contents))
         }
         None => None,
@@ -231,51 +377,55 @@ fn configure(
     resolve_and_validate_bootstrap(context, &environment, &command_line).map_err(refused)
 }
 
-fn refused(error: BootstrapValidationError) -> Refusal {
+fn refused(error: BootstrapValidationError) -> Failure {
     match error {
         BootstrapValidationError::SelectedFile(error) => {
             let key = error
                 .extended_key()
                 .map_or(error.key().label(), |key| key.label());
-            Refusal::new("configuration_file", error.kind()).with_key(Some(key))
+            Failure::new("configuration_file", error.kind()).with_key(Some(key))
         }
         BootstrapValidationError::Override(error) => {
             let key = error
                 .extended_key()
                 .map(|key| key.label())
                 .or_else(|| error.key().map(|key| key.label()));
-            let mut refusal = Refusal::new("override", error.kind()).with_key(key);
-            refusal.fields = format!("{} source={:?}", refusal.fields, error.source_class());
-            refusal
+            let mut failure = Failure::new("override", error.kind()).with_key(key);
+            failure.fields = format!("{} source={:?}", failure.fields, error.source_class());
+            failure
         }
-        BootstrapValidationError::DatabasePath(error) => Refusal::new("database_path", error),
-        BootstrapValidationError::Listener(error) => Refusal::new("listener", error),
-        BootstrapValidationError::Logging(error) => Refusal::new("logging", error),
-        error @ BootstrapValidationError::DeadlinePolicy => Refusal::new("deadline_policy", error),
+        BootstrapValidationError::DatabasePath(error) => Failure::new("database_path", error),
+        BootstrapValidationError::Listener(error) => Failure::new("listener", error),
+        BootstrapValidationError::Logging(error) => Failure::new("logging", error),
+        error @ BootstrapValidationError::DeadlinePolicy => Failure::new("deadline_policy", error),
     }
 }
 
 /// One line per effective key with the layer that won, then the digest.
-fn report(diagnostics: &mut Diagnostics, plan: &ValidatedBootstrapPlan) {
+fn report(diagnostics: &mut Diagnostics, plan: &ValidatedBootstrapPlan) -> Result<(), Failure> {
     let effective = plan.effective_config();
     for entry in effective.entries() {
-        setting(diagnostics, entry.key().label(), entry.source());
+        setting(diagnostics, entry.key().label(), entry.source())?;
     }
     for entry in effective.extended_entries() {
-        setting(diagnostics, entry.key().label(), entry.source());
+        setting(diagnostics, entry.key().label(), entry.source())?;
     }
-    diagnostics.line(format_args!(
+    diagnostics.startup_line(format_args!(
         "event=configuration schema=1 digest={}",
         effective.digest()
-    ));
+    ))
 }
 
-fn setting(diagnostics: &mut Diagnostics, key: &str, source: BootstrapValueSource) {
+fn setting(
+    diagnostics: &mut Diagnostics,
+    key: &str,
+    source: BootstrapValueSource,
+) -> Result<(), Failure> {
     let source = match source {
         BootstrapValueSource::CompiledDefault => "default",
         BootstrapValueSource::SelectedFile => "file",
         BootstrapValueSource::Environment => "environment",
         BootstrapValueSource::Cli => "command_line",
     };
-    diagnostics.line(format_args!("event=setting key={key} source={source}"));
+    diagnostics.startup_line(format_args!("event=setting key={key} source={source}"))
 }

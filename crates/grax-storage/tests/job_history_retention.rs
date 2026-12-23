@@ -3,15 +3,17 @@
 #![cfg(unix)]
 
 mod bounded_support;
+mod rows_support;
 
 use bounded_support::Scheduler;
 use grax_core::{LabelId, PropKeyId, Value};
 use grax_storage::tables::k_gen;
 use grax_storage::{
     CatalogRow, Database, Generation, IndexId, IndexJobId, IndexReadProduct, IndexState, JobStatus,
-    SchedulerConfig, SegmentOutcome, WriteLimits,
+    SchedulerConfig, SegmentOutcome, StorageError, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use rows_support::rows_and_uuid;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -56,6 +58,14 @@ fn run(db: &Database, job: IndexJobId) {
     let finished =
         (0..100).any(|_| db.run_index_job_segment(job, 1).unwrap() != SegmentOutcome::Progressed);
     assert!(finished, "job {job:?} did not finish");
+}
+
+/// [`run`] a cleanup, whose record must then say that it removed its generation.
+fn run_to_removed(db: &Database, job: IndexJobId) {
+    run(db, job);
+    let read = db.snapshot_read().unwrap();
+    let record = read.index_job(job.get()).unwrap().unwrap();
+    assert_eq!(record.status, JobStatus::Removed, "job {job:?}");
 }
 
 fn catalog_row(db: &Database, ids: Ids) -> Option<CatalogRow> {
@@ -345,5 +355,86 @@ fn a_failed_generation_without_its_record_is_recovered_only_by_drop_or_recreate(
     db.create_index(LabelId(3), PROP).unwrap();
     assert_eq!(catalog_row(db, unmapped).as_ref(), Some(&rows[2]));
     assert_eq!(entries(db, unmapped), 2);
+    owned.close().unwrap();
+}
+
+#[test]
+fn chunked_reclamation_of_failed_backfills_ends_like_one_commit() {
+    let mut chunked = owned("retention-chunks");
+    let mut single = owned("retention-one-commit");
+    let generations = [1, 2, 3].map(|label| failed(chunked.handle(), label).1);
+    assert_eq!(
+        [1, 2, 3].map(|label| failed(single.handle(), label).1),
+        generations
+    );
+    // Retiring one of these takes four writes, so seven admit one generation to a chunk.
+    let under = WriteLimits {
+        max_write_mutations: 7,
+        ..WriteLimits::default()
+    };
+    reopen(&mut chunked, under);
+    reopen(&mut single, WriteLimits::default());
+    let (db, twin) = (chunked.handle(), single.handle());
+    let ((before, uuid), (twin_before, twin_uuid)) = (rows_and_uuid(db), rows_and_uuid(twin));
+    assert!(before == twin_before, "the twins differ before the call");
+    let seq = db.commit_seq().unwrap();
+    assert_eq!(twin.commit_seq().unwrap(), seq);
+
+    for (store, commits) in [(db, 3), (twin, 1)] {
+        let before = store.commit_seq().unwrap();
+        let cleanups = store.reclaim_failed_generations().unwrap();
+        assert_eq!(store.commit_seq().unwrap() - before, commits);
+        assert_eq!(cleanups.len(), 3);
+        for job in cleanups {
+            run_to_removed(store, job);
+        }
+        for (label, ids) in (1..).zip(generations) {
+            assert_eq!(entries(store, ids), 0);
+            assert_eq!(catalog_row(store, ids), None);
+            assert_eq!(definition(store, label), None);
+        }
+    }
+
+    // All but each store's own id, unchanged, and its commit counter, two further for the two more
+    // chunks.
+    let ((after, kept), (twin_after, twin_kept)) = (rows_and_uuid(db), rows_and_uuid(twin));
+    assert!(after == twin_after, "the stores differ after the cleanups");
+    assert_eq!((kept, twin_kept), (uuid, twin_uuid));
+    assert_eq!(db.commit_seq().unwrap(), twin.commit_seq().unwrap() + 2);
+    chunked.close().unwrap();
+    single.close().unwrap();
+}
+
+#[test]
+fn a_generation_skipped_by_the_limits_keeps_its_record_through_pruning() {
+    let mut owned = owned("retention-skipped");
+    let db = owned.handle();
+    let (failed_job, ids) = failed(db, 1);
+    let cycled = cycle(db, 2);
+    // One write short of retiring the generation.
+    let under = WriteLimits {
+        max_write_mutations: 3,
+        max_index_job_history: 1,
+        ..WriteLimits::default()
+    };
+    reopen(&mut owned, under);
+    let db = owned.handle();
+
+    let skipped = db.reclaim_failed_generations();
+    assert!(
+        matches!(skipped, Err(StorageError::WriteTooLarge { .. })),
+        "{skipped:?}"
+    );
+    assert_eq!(db.prune_index_job_history().unwrap(), 2);
+    assert_eq!(cycled.map(|job| present(db, job)), [false, false]);
+    assert!(present(db, failed_job));
+
+    capped(&mut owned, 1);
+    let db = owned.handle();
+    let cleanups = db.reclaim_failed_generations().unwrap();
+    assert_eq!(cleanups.len(), 1);
+    run_to_removed(db, cleanups[0]);
+    assert_eq!(catalog_row(db, ids), None);
+    assert_eq!(entries(db, ids), 0);
     owned.close().unwrap();
 }

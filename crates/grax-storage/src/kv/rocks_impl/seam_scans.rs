@@ -589,9 +589,11 @@ fn check_an_ordinary_open_observes_nothing(sources: &Sources) {
         "{name}: the ordinary open is given an observation"
     );
     let shared = region(&sources.database, "fn open_inner(", "fn assemble(");
-    let forwarded = compact(&production(shared)).contains(
-        "SelectedDatabaseOwner::open_observed(admission.target(),store_options(&memory,&recovery)?,observe,)",
-    );
+    let shared = compact(&production(shared));
+    let forwarded = shared
+        .contains("Self::open_admitted(path,limits,memory,recovery,effects_sink,observe,governor,")
+        && shared
+            .contains("SelectedDatabaseOwner::open_observed(admission.target(),options,observe)");
     assert!(forwarded, "{name}: the shared open drops the observation");
     let owner = compact(&production(&sources.close_forward));
     let conditional = owner
@@ -608,7 +610,7 @@ fn check_an_ordinary_open_observes_nothing(sources: &Sources) {
 #[test]
 fn every_seam_scan_rejects_a_mutated_source() {
     type Case = (fn(&Sources), fn(&mut Sources), &'static str);
-    let cases: [Case; 22] = [
+    let cases: [Case; 23] = [
         (
             check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal,
             |s| s.batch_contract.push_str("\nfn f(_: rocksdb::Error) {}\n"),
@@ -720,9 +722,18 @@ struct RocksWriteSession;
         (
             check_an_ordinary_open_observes_nothing,
             |s| {
+                s.database = s
+                    .database
+                    .replacen("options, observe)?;", "options, None)?;", 1)
+            },
+            "db.rs: the shared open drops the observation",
+        ),
+        (
+            check_an_ordinary_open_observes_nothing,
+            |s| {
                 s.database = s.database.replacen(
-                    "            observe,\n        )?;",
-                    "            None,\n        )?;",
+                    "            observe,\n            governor,",
+                    "            None,\n            governor,",
                     1,
                 )
             },
@@ -1049,6 +1060,8 @@ const FORBIDDEN: [&str; 8] = [
     "WriteBatch",
 ];
 
+// The read-only and secondary opens are listed so that none is ever allowed: a crash (`SIGSEGV`) is
+// reported for them on a store whose logs the engine tracks, which every store here is.
 /// Every writing, opening and transaction-creating entry point of the pinned binding (rocksdb 0.25.0, database and
 /// transaction), named once so no spelling of a call evades it: a method, a qualified path, a
 /// function path, an explicit generic call, or the bare name.
@@ -1144,6 +1157,24 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         .unwrap_or_default();
     check! { findings, direct_commit(&planting_helper, "txn"),
     "the planting helper does not hold exactly one commit" }
+    // The record an open writes is the other commit on a local transaction: the schema row put back
+    // as read, synced by `native_txn`, then its family flushed.
+    let open_record = packed_body("mod.rs", "fn write_open_record(");
+    check! { findings, direct_commit(&open_record, "txn"),
+    "the open record does not hold exactly one commit" }
+    let mut from = 0;
+    for step in [
+        "letkey=crate::tables::M_SCHEMA_VERSION.as_bytes();",
+        "lettxn=self.native_txn();",
+        "txn.get_cf(&meta,key)",
+        "txn.put_cf(&meta,key,value)",
+        "txn.commit()",
+        "self.inner.flush_cf(&meta)",
+    ] {
+        let at = open_record[from..].find(step);
+        from += at.map_or(0, |at| at + step.len());
+        check! { findings, at.is_some(), "the open record does not follow its order at `{step}`" }
+    }
     let mut helper_commits = 0;
     for (file, source) in &prod {
         for (name, before) in native_calls(source) {
@@ -1176,12 +1207,21 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     "native_txn is not the one constructor, synced, passing its write options to the engine" }
     check! { findings,
     count("set_wal_recovery_mode(") == 1 && count("set_atomic_flush(") == 1 && count("set_max_total_wal_size(") == 1
-        && packed_body("definitions.rs", "fn recovery_options(") == "{letmutoptions=Options::default();options.set_write_buffer_manager(&resources.write_buffers);record_statistics(&mutoptions,resources);options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options.set_atomic_flush(true);options.set_max_total_wal_size(wal_flush_trigger_bytes);options}",
-    "recovery_options is not exactly the strict recovery mode, atomic flush and the given log trigger returned" }
-    for opener in ["fn create_native(", "fn open_native("] {
+        && count("get_options_from_string(") == 1 && count("set_track_and_verify_wals_in_manifest(") == 1
+        // `production` blanks string literals, so the option string is matched in the source itself.
+        && files.iter().any(|(n, s)| *n == "definitions.rs" && s.contains("format!(\"track_and_verify_wals={track}\")"))
+        && packed_body("definitions.rs", "fn recovery_options(") == "{lettrack=tracks_logs(resources);letmutoptions=Options::default().get_options_from_string(format!())?;options.set_track_and_verify_wals_in_manifest(track);options.set_write_buffer_manager(&resources.write_buffers);record_statistics(&mutoptions,resources);options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options.set_atomic_flush(true);options.set_max_total_wal_size(wal_flush_trigger_bytes);Ok(options)}"
+        // The first definition is the one a build without the test feature compiles.
+        && packed_body("definitions.rs", "fn tracks_logs(") == "{true}",
+    "recovery_options is not exactly log tracking, the strict recovery mode, atomic flush and the given log trigger returned" }
+    // Each opener's whole fallible assignment, so nothing can stand between the options and the open.
+    for (opener, assignment) in [
+        ("fn create_native(", "letmutoptions=recovery_options(wal_flush_trigger_bytes,resources)?;"),
+        ("fn open_native(", "letmutoptions=recovery_options(wal_flush_trigger_bytes,resources).map_err(|error|engine_status(&error,Site::OpenReplay(path)))?;"),
+    ] {
         let opened = packed_body("definitions.rs", opener);
         check! { findings,
-        opened.contains("letmutoptions=recovery_options(wal_flush_trigger_bytes,resources);") && opened.matches("options=").count() == 1
+        opened.contains(assignment) && opened.matches("options=").count() == 1
             && opened.contains("open_cf_descriptors(&options,") && !opened.contains("Options::default"),
         "`{opener}` does not open with recovery_options unchanged" }
     }
@@ -1283,7 +1323,9 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     packed_body("definitions.rs", "fn new(").contains("new_write_buffer_manager_with_cache(options.write_buffer_limit,false,cache.clone(),)"),
     "the write-buffer manager is not built without stalling, charged to the shared cache" }
     check! { findings,
-    packed_body("definitions.rs", "fn family_options(") == "{letmuttable=BlockBasedOptions::default();table.set_block_cache(&self.cache);table.set_cache_index_and_filter_blocks(true);table.set_cache_index_and_filter_blocks_with_high_priority(true);table.set_pin_l0_filter_and_index_blocks_in_cache(true);letmutoptions=Options::default();options.set_block_based_table_factory(&table);options.set_write_buffer_size(self.family_buffer);options.set_max_write_buffer_number(2);options.set_max_write_buffer_size_to_maintain(i64::try_from(self.family_buffer).unwrap_or(i64::MAX),);options}",
+    packed_body("definitions.rs", "fn family_options(") == "{letmuttable=BlockBasedOptions::default();table.set_block_cache(&self.cache);table.set_cache_index_and_filter_blocks(true);table.set_cache_index_and_filter_blocks_with_high_priority(true);table.set_pin_l0_filter_and_index_blocks_in_cache(true);letmutoptions=Options::default();options.set_block_based_table_factory(&table);options.set_write_buffer_size(self.family_buffer);options.set_max_write_buffer_number(2);options.set_max_write_buffer_size_to_maintain(i64::try_from(self.family_buffer).unwrap_or(i64::MAX),);limit_compaction(&mutoptions,self);options}"
+        // The first definition is the one a build without the test feature compiles.
+        && packed_body("definitions.rs", "fn limit_compaction(") == "{}",
     "a family's options are not the shared cache, pinned level-0 blocks and the sized, explicitly retained write buffers" }
     let write = text("write.rs");
     let session = write
@@ -1328,7 +1370,7 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
             .any(|word| matches!(word, "loop" | "while" | "for")),
         "{name} contains a looping construct" }
     }
-    check! { findings, commits == 2 && helper_commits == 1, "the adapter holds a native commit beyond the two boundaries and the planting helper" }
+    check! { findings, commits == 2 && helper_commits == 2, "the adapter holds a native commit beyond the two boundaries, the planting helper and the open record" }
     findings
 }
 
@@ -1349,8 +1391,8 @@ fn commit_path_guard_rejects_each_mutation() {
         ("mod.rs", "set_sync(true);", "set_sync(true);\n        write_options.disable_wal(true);", "disable_wal"),
         ("mod.rs", "self.inner\n            .transaction_opt(&write_options,", "NativeDb::transaction_opt(&self.inner, &write_options,", "native `transaction_opt`"),
         ("definitions.rs", "DBRecoveryMode::AbsoluteConsistency", "DBRecoveryMode::PointInTime", "strict recovery mode"),
-        ("definitions.rs", "    options\n}", "    options.set_manual_wal_flush(true);\n    options\n}", "set_manual_wal_flush"),
-        ("definitions.rs", "let mut options = recovery_options(wal_flush_trigger_bytes, resources);\n    options.create_if_missing(false);", "let mut options = Options::default();\n    options.create_if_missing(false);", "fn open_native("),
+        ("definitions.rs", "    Ok(options)\n}", "    options.set_manual_wal_flush(true);\n    Ok(options)\n}", "set_manual_wal_flush"),
+        ("definitions.rs", "let mut options = recovery_options(wal_flush_trigger_bytes, resources)\n        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))?;", "let mut options = Options::default();", "fn open_native("),
         ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "open_cf_descriptors(&Options::default(), path, column_family_descriptors(resources))\n        .map_err", "fn open_native("),
         ("write.rs", ".delete_cf(&handle", ".delete_range_cf(&handle", "delete_range"),
         ("maintenance.rs", "self.inner\n            .property_int_value_cf(&handle, engine.as_c_str())", "self.inner\n            .delete_cf(&handle, engine.as_c_str())", "maintenance.rs: native `delete_cf`"),
@@ -1365,7 +1407,16 @@ fn commit_path_guard_rejects_each_mutation() {
         ("write.rs", "self.txn\n            .delete_cf(&handle, key.as_bytes())", "Transaction::put_cf(&self.txn, &handle, key)", "native `put_cf`"),
         ("definitions.rs", "set_error_if_exists(true);\n    NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))", "set_error_if_exists(true);\n    NativeDb::open(&options, path)", "native `open`"),
         ("definitions.rs", "open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "open_default(path)\n        .map_err", "native `open_default`"),
-        ("definitions.rs", "    options\n}", "    return Options::default();\n}", "recovery_options is not exactly"),
+        ("definitions.rs", "    Ok(options)\n}", "    Ok(Options::default())\n}", "recovery_options is not exactly"),
+        ("definitions.rs", "resources)?;\n    options.create_if_missing(true);\n    options.create_missing_column_families(true);\n    options.set_error_if_exists(true);", "resources).map(|_| other)?;\n    options.create_if_missing(true);\n    options.create_missing_column_families(true);\n    options.set_error_if_exists(true);", "fn create_native("),
+        ("definitions.rs", "resources)\n        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))?;", "resources)\n        .map(|_| other)\n        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))?;", "fn open_native("),
+        ("definitions.rs", "fn limit_compaction(_options: &mut Options, _resources: &StoreResources) {}", "fn limit_compaction(options: &mut Options, _resources: &StoreResources) {\n    options.set_disable_auto_compactions(true);\n}", "a family's options are not"),
+        ("definitions.rs", "options.set_track_and_verify_wals_in_manifest(track);", "", "recovery_options is not exactly"),
+        ("definitions.rs", "\"track_and_verify_wals={track}\"", "\"track_and_verify_wals=false\"", "recovery_options is not exactly"),
+        ("definitions.rs", "fn tracks_logs(_resources: &StoreResources) -> bool {\n    true", "fn tracks_logs(_resources: &StoreResources) -> bool {\n    false", "recovery_options is not exactly"),
+        ("mod.rs", "txn.put_cf(&meta, key, value)", "txn.put_cf(&meta, tables::M_COMMIT_SEQ, value)", "the open record does not follow its order"),
+        ("mod.rs", ".flush_cf(&meta)", ".cf_handle(\"meta\")", "the open record does not follow its order"),
+        ("mod.rs", "txn.commit()\n            .map_err(|error| engine_status(&error, Site::Commit))?;", "let _ = txn.rollback();", "the open record does not hold exactly one commit"),
         ("definitions.rs", "options.set_atomic_flush(true);", "", "recovery_options is not exactly"),
         ("definitions.rs", "table.set_pin_l0_filter_and_index_blocks_in_cache(true);", "", "a family's options are not"),
         ("definitions.rs", "options.set_max_write_buffer_number(2);", "options.set_max_write_buffer_number(8);", "a family's options are not"),
@@ -1443,13 +1494,13 @@ fn commit_path_guard_rejects_each_mutation() {
             "mod.rs",
             "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
             "self.owner.before_commit(&self.txn)?;\n        let txn = &self.txn;\n        let _ = txn.commit();\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
-            "the adapter holds a native commit beyond the two boundaries and the planting helper",
+            "the adapter holds a native commit beyond the two boundaries, the planting helper and the open record",
         ),
         (
             "mod.rs",
             "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
             "self.owner.before_commit(&self.txn)?;\n        let txn = self.owner.native_txn();\n        txn.commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
-            "the adapter holds a native commit beyond the two boundaries and the planting helper",
+            "the adapter holds a native commit beyond the two boundaries, the planting helper and the open record",
         ),
         (
             "write.rs",

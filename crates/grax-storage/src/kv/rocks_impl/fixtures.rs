@@ -265,7 +265,7 @@ pub(super) fn owner_without(dir: &ScratchDir, family: CfId) -> RocksDatabaseOwne
         .filter(|descriptor| descriptor.name() != name)
         .collect();
     let inner = NativeDb::open_cf_descriptors(
-        &recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &resources),
+        &recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &resources).unwrap(),
         dir.store(),
         descriptors,
     )

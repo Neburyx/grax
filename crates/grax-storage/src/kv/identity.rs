@@ -142,8 +142,9 @@ pub struct CompatibilityMismatch {
 }
 
 impl fmt::Display for CompatibilityMismatch {
-    /// The schema clause, then, only when the target is known to belong to another engine, which
-    /// engine it is. Every other detail is in the structured fields.
+    /// The schema clause, then, when the target is known to belong to another engine, which engine
+    /// it is, and otherwise, when no schema was found, that damage reads the same way. Every other
+    /// detail is in the structured fields.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let expected = self.intended.schema;
         match self.detected.schema {
@@ -160,6 +161,9 @@ impl fmt::Display for CompatibilityMismatch {
                     other.persisted_name(),
                     self.intended.engine.persisted_name()
                 )
+            }
+            _ if self.detected.schema.is_none() => {
+                f.write_str("; a damaged or incomplete copy of a store reads the same way")
             }
             _ => Ok(()),
         }
@@ -1124,7 +1128,7 @@ mod tests {
         // No schema was read.
         assert_eq!(
             text(redb, RecordedEngine::NotRead, None, none),
-            "migration required: no on-disk schema found, expected 3"
+            "migration required: no on-disk schema found, expected 3; a damaged or incomplete copy of a store reads the same way"
         );
         // Another engine is named when it is known, from the metadata or from the shape.
         assert_eq!(

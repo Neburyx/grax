@@ -62,15 +62,15 @@ pub struct CatalogRow {
     /// Set when `state` is `Failed` — the stable error from the mutation/backfill batch that
     /// couldn't encode some node's value (ADR-030/060).
     pub error: Option<String>,
-    /// The segmented scheduler's resume point (ADR-060). While `Building`, the last `NodeId` a
+    /// The segmented scheduler's progress (ADR-060). While `Building`, the last `NodeId` a
     /// committed batch finished scanning (`label_index`-ordered, so backfill resumes at
     /// `watermark + 1`). While cleaning up a `Failed`/`Dropping` generation, the count of
-    /// `prop_index` entries a committed batch has removed so far -- `prop_index` orders by encoded
-    /// value first, not by node, so cleanup has no NodeId-shaped resume point; it always rescans the
-    /// generation's key prefix from its start, and deleting entries as it goes advances that scan
-    /// for free, so this count is progress observability only in that phase, not a positional
-    /// cursor. `None` means no batch has committed yet. A row is never `Building` and
-    /// cleanup-pending at once (`state` is a single enum), so one field safely serves both phases.
+    /// `prop_index` entries committed batches have removed so far: progress to observe, not a
+    /// position. `prop_index` orders by encoded value first, not by node, and the key cleanup
+    /// resumes after is held only in the open database's memory; without one a segment scans from
+    /// the generation's key prefix. `None` means no batch has committed yet. A row is never
+    /// `Building` and cleanup-pending at once (`state` is a single enum), so one field safely
+    /// serves both phases.
     pub watermark: Option<u64>,
     /// The job currently driving this generation: the `Create` job while `Building`, the `Drop`
     /// (cleanup) job while `Dropping`. Lets `DROP INDEX` synchronously cancel an in-flight

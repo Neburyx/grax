@@ -40,7 +40,7 @@ pub use db::{
 pub use gate::{WriteGateTurns, WriteGateWaiters};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
-pub use kv::fault::{CloseFaultPoint, CreateStep, FaultPlan, FaultStatusKind};
+pub use kv::fault::{CloseFaultPoint, CreateStep, FaultPlan, FaultStatusKind, OpenRecordStep};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::fault::{
@@ -278,8 +278,8 @@ pub enum StorageError {
 /// The work a failed maintenance call had confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaintenanceProgress {
-    /// The cleanup jobs created for retired generations. A reclamation is one commit, so this
-    /// list is empty when that commit fails.
+    /// The cleanup jobs the call's committed transactions created for retired generations. Those of
+    /// a transaction whose commit failed are not listed, even if its writes landed.
     Reclaimed(Vec<IndexJobId>),
     /// The number of job records the call's committed chunks deleted.
     Pruned(u64),

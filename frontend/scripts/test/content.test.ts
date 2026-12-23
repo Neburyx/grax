@@ -114,6 +114,15 @@ describe('scripts', () => {
     'gtag("event", "x")',
     'const u = "http://www.w3.org/2000/svg/x"',
     'const u = "https://react.dev/errors/?x"',
+    'Function.call(null, "return 1")()',
+    'Function.apply(null, ["return 1"])',
+    'Reflect.construct(Function, ["return 1"])',
+    'const F = Function; F("return 1")',
+    'window["Function"]("return 1")',
+    'Function.prototype.constructor("return 1")',
+    'x instanceof Function.call(null, "return 1")',
+    'location.assign("javascript:alert(1)")',
+    'const u = " JavaScript:go()"',
   ])('refuses %s', async (source) => {
     expect(await contentProblems('a.js', source)).not.toEqual([]);
   });
@@ -127,7 +136,7 @@ describe('scripts', () => {
       const label = "data: none"; setTimeout(go, 1); fn instanceof Function;
       Function.prototype.toString.call(fn); el.setAttribute("open", ""); el.onclick = go;
       new URL("/query", location.href); img.srcset = "/a.png 1x, /b.png 2x"; x = "// comment"; re = "\\\\w+"; path = "//a//b";
-      if (location.protocol === "file:") go(); x = "// more"; y = "javascript:throw 1";`;
+      if (location.protocol === "file:") go(); x = "// more"; y = "say javascript: no";`;
     expect(await contentProblems('a.js', source)).toEqual([]);
   });
 
@@ -148,6 +157,7 @@ describe('other files', () => {
   it('reads every string of a data file', async () => {
     const data = '{"a":[{"icon":"https://e.test/i.png"}]}';
     expect(await contentProblems('a.json', data)).toHaveLength(1);
+    expect(await contentProblems('a.json', '{"a":"javascript:go()"}')).toHaveLength(1);
     expect(await contentProblems('a.json', '{"a":["/i.png",1,null]}')).toEqual([]);
   });
 

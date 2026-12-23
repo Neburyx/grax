@@ -40,6 +40,12 @@ allowBuilds:
 const EXACT = /^\d+\.\d+\.\d+(-[\w.-]+)?(\+[\w.-]+)?$/;
 const KINDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
 
+/** What each package of the workspace may depend on, imported or not. */
+const EDGES: Record<string, string[]> = {
+  'packages/wire/package.json': [],
+  'packages/client/package.json': ['@grax/wire'],
+};
+
 export interface Manifest {
   path: string;
   json: Record<string, unknown>;
@@ -57,6 +63,9 @@ export function manifestProblems(manifests: Manifest[]): string[] {
     }
     for (const kind of KINDS) {
       for (const [name, range] of Object.entries((json[kind] ?? {}) as Record<string, string>)) {
+        if (path.startsWith('packages/') && !EDGES[path]?.includes(name)) {
+          problems.push(`${path}: may not depend on ${name}`);
+        }
         if (EXACT.test(range) || (range === 'workspace:*' && own.has(name))) continue;
         problems.push(`${path}: ${name} is not an exact version: ${range}`);
       }
@@ -71,8 +80,8 @@ export function settingsProblems(
   lockTracked: boolean,
 ): string[] {
   const problems = files
-    .filter((path) => /(^|\/)(\.npmrc|\.pnpmfile\.[cm]?js)$/.test(path))
-    .map((path) => `install settings file: ${path}`);
+    .filter((path) => /(^|\/)(\.npmrc|\.pnpmfile\.[cm]?js|binding\.gyp)$/.test(path))
+    .map((path) => `install settings or native build file: ${path}`);
   if (settings !== WORKSPACE_SETTINGS) {
     problems.push('pnpm-workspace.yaml is not the reviewed text');
   }

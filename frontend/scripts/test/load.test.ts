@@ -1,10 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { request } from 'node:http';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { type IncomingMessage, request } from 'node:http';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { staticServer } from '../../e2e/static-server.ts';
-import { loadedSize, loadProblems, SIZE_LIMIT, settling, sizeProblems } from '../load.ts';
+import { filesUnder, staticServer } from '../../e2e/static-server.ts';
+import { loadedSize, loadProblems, settling, sizeProblems } from '../load.ts';
 import { REPOSITORY } from '../repository.ts';
 
 const origin = 'http://127.0.0.1:4000';
@@ -39,6 +40,13 @@ describe('request log', () => {
   ])('refuses %s', (_, extra) => {
     const load = { ...good, requests: [...good.requests, extra] };
     expect(loadProblems({ origin, files, log, violations: [] }, load)).not.toEqual([]);
+  });
+
+  it('refuses an answer that was cut, whatever its status', () => {
+    const cut = [served('/'), { ...served('/assets/a.js'), cut: true as const }];
+    expect(loadProblems({ origin, files, log: cut, violations: [] }, good)).toEqual([
+      'failed load: /assets/a.js was cut',
+    ]);
   });
 
   it.each([
@@ -106,9 +114,9 @@ describe('size', () => {
     expect(() => loadedSize(files, ['/gone.js'])).toThrow();
   });
 
-  it('passes the limit and refuses one byte more', () => {
-    expect(sizeProblems(SIZE_LIMIT)).toEqual([]);
-    expect(sizeProblems(SIZE_LIMIT + 1)).toHaveLength(1);
+  it('passes a first load of 1 MiB and refuses one byte more', () => {
+    expect(sizeProblems(1_048_576)).toEqual([]);
+    expect(sizeProblems(1_048_577)).toHaveLength(1);
   });
 });
 
@@ -168,6 +176,47 @@ describe('static server', () => {
       expect(answer.headers['cache-control']).toBe('no-store');
     },
   );
+
+  it('refuses a build with a link in it', async () => {
+    const linked = mkdtempSync(join(folder, '..', 'linked-'));
+    try {
+      writeFileSync(join(linked, 'index.html'), 'page');
+      symlinkSync(join(linked, 'index.html'), join(linked, 'extra.js'));
+      expect(() => filesUnder(linked)).toThrow('neither a file nor a folder: extra.js');
+      await expect(staticServer(linked)).rejects.toThrow('neither a file nor a folder');
+    } finally {
+      rmSync(linked, { recursive: true });
+    }
+  });
+
+  it('keeps no more than a little of a report', async () => {
+    const before = server.violations.length;
+    await fetch(`${server.origin}/csp-report`, { method: 'POST', body: 'x'.repeat(100_000) });
+    const [kept = ''] = server.violations.splice(before);
+    expect(kept).toBe(`policy violation: ${'x'.repeat(65_536)}`);
+  });
+
+  it('counts what it keeps of a report in bytes', async () => {
+    const before = server.violations.length;
+    // Three bytes each: the last one that fits is cut after its first.
+    await fetch(`${server.origin}/csp-report`, { method: 'POST', body: '€'.repeat(65_536) });
+    const [kept = ''] = server.violations.splice(before);
+    expect(kept).toBe(`policy violation: ${'€'.repeat(21_845)}\ufffd`);
+  });
+
+  it('keeps whole a character of a report that two pieces share', async () => {
+    const before = server.violations.length;
+    const bytes = Buffer.from('€');
+    const sending = request(`${server.origin}/csp-report`, { method: 'POST' });
+    const answered = once(sending, 'response');
+    sending.write(bytes.subarray(0, 1));
+    // Another round to the server and back, so that the first piece is there alone.
+    await get('/');
+    sending.end(bytes.subarray(1));
+    const [answer] = await answered;
+    await once((answer as IncomingMessage).resume(), 'end');
+    expect(server.violations.splice(before)).toEqual(['policy violation: €']);
+  });
 
   it('asks for reports of the same policy and keeps them', async () => {
     const { headers } = await get('/');

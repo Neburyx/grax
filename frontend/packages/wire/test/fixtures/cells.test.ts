@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   type Cell,
@@ -161,7 +161,9 @@ describe('fixture cells', () => {
   });
 
   it.each(['cell/manifest.json', 'cell'])('refuses a link to %s', (target) => {
-    const root = mkdtempSync(join(tmpdir(), 'corpus-'));
+    const results = new URL('../../../../../target/frontend/test-results/', import.meta.url);
+    mkdirSync(results, { recursive: true });
+    const root = mkdtempSync(join(fileURLToPath(results), 'corpus-'));
     try {
       mkdirSync(join(root, 'cell/empty'), { recursive: true });
       writeFileSync(join(root, 'cell/manifest.json'), '1');
@@ -257,7 +259,7 @@ describe('partition', () => {
     ['misnamed', listed({ encoding: 'cbor' })],
     ['misnamed', listed({ encoding: 'protobuf' })],
     ['misnamed', [[entry, { ...twin, path: 'cell/b.json' }]]],
-  ])('reports %s', (problem, change) => {
+  ])('reports %s (case %#)', (problem, change) => {
     const [a, b, c, d] = good.map((kept, at) => change[at] ?? kept) as typeof good;
     expect(partitionProblems(a, b, c, d).join('\n')).toContain(problem);
   });

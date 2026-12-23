@@ -57,7 +57,7 @@ describe('entity payload', () => {
     }
   });
 
-  it.each(idPlaces)('holds every id of %s to a canonical u64 string', (tag, place) => {
+  it.each(idPlaces)('holds every id of %s to a canonical u64 string (%#)', (tag, place) => {
     for (const id of ['0', MAX_ID]) {
       const decoded = decodeCell(wire(tag, place(id)));
       expect(decoded).toMatchObject(place(id));

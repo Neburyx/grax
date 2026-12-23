@@ -7,6 +7,7 @@ import { FULL_SIZE_ALLOWED } from '../scripts/checks.ts';
 import { REPOSITORY } from '../scripts/repository.ts';
 import {
   bigStream,
+  CASES,
   covered,
   isBenchmark,
   mostWaiting,
@@ -14,7 +15,6 @@ import {
   overLimits,
   PLANTED_MS,
   refuseBenchmark,
-  SMALL_BYTES,
 } from './big-stream.ts';
 import { closing } from './closing.ts';
 import { loadPage } from './served.ts';
@@ -141,11 +141,6 @@ async function measure(planted: number) {
   }
 }
 
-const CASES = [
-  { size: 'small', rows: 399, bytes: SMALL_BYTES, tag: [] as string[] },
-  { size: 'full', rows: 9_999, bytes: 50 * 1024 * 1024, tag: ['@full-size'] },
-];
-
 for (const { size, rows, bytes, tag } of CASES) {
   /** The case's own report, from before its browser is started until after the case has ended. */
   const measured = test.extend<{ report: ReturnType<typeof openReport> }>({
@@ -153,7 +148,7 @@ for (const { size, rows, bytes, tag } of CASES) {
       // biome-ignore lint/correctness/noEmptyPattern: Playwright reads the pattern for the needs.
       async ({}, use) => {
         // By the size itself, before anything is made.
-        refuseBenchmark(bytes, process.env[FULL_SIZE_ALLOWED]);
+        refuseBenchmark(size, bytes, process.env[FULL_SIZE_ALLOWED]);
         const report = openReport(join(OUTPUT, `test-results/stream-${size}.json`));
         await use(report);
         report.close();
@@ -225,7 +220,7 @@ for (const { size, rows, bytes, tag } of CASES) {
         // Every message was stamped, and a header, rows and an end came among them.
         expect(messages.length).toBeGreaterThanOrEqual(4);
         expect(messages.filter(([posted]) => !(posted > 0))).toEqual([]);
-        if (isBenchmark(bytes)) expect(overLimits(figures)).toEqual([]);
+        if (isBenchmark(size, bytes)) expect(overLimits(figures)).toEqual([]);
         await asked('POST /query');
         report.asserted();
       });

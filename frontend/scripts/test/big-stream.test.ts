@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   bigStream,
+  CASES,
   covered,
   mostWaiting,
   openReport,
@@ -64,20 +65,37 @@ describe('the measured stream', () => {
     expect(covered(tasks, [100, 350])).toBe(is);
   });
 
-  it.each<[number, string | undefined, boolean]>([
-    [SMALL_BYTES, undefined, false],
-    [SMALL_BYTES + 1, undefined, true],
-    [SMALL_BYTES + 1, '0', true],
-    [SMALL_BYTES + 1, '1', false],
-    [Number.NaN, undefined, true],
-  ])('refuses %d bytes with the allowance %s: %s', (bytes, allowed, refused) => {
-    const run = () => refuseBenchmark(bytes, allowed);
-    if (refused) expect(run).toThrow('is a benchmark');
-    else expect(run).not.toThrow();
+  it('measures 9,999 rows in 50 MiB, and reads no more than 2 MiB unasked', () => {
+    expect(CASES.map(({ size, rows, bytes, tag }) => [size, rows, bytes, tag])).toEqual([
+      ['small', 399, 2_097_152, []],
+      ['full', 9_999, 52_428_800, ['@full-size']],
+    ]);
+    expect(SMALL_BYTES).toBe(2_097_152);
   });
 
+  it.each<[string, number, string | undefined, boolean]>([
+    ['small', 2_097_152, undefined, false],
+    ['small', 2_097_153, undefined, true],
+    ['small', 2_097_153, '0', true],
+    ['small', 2_097_153, '1', false],
+    ['small', Number.NaN, undefined, true],
+    ['full', 1, undefined, true],
+    ['full', 1, '1', false],
+  ])(
+    'refuses the %s case of %d bytes with the allowance %s: %s',
+    (size, bytes, allowed, refused) => {
+      const run = () => refuseBenchmark(size, bytes, allowed);
+      if (refused) expect(run).toThrow('is a benchmark');
+      else expect(run).not.toThrow();
+    },
+  );
+
   it('reports a run as incomplete until it has ended, and as asserted only after all', () => {
-    const folder = mkdtempSync(join(tmpdir(), 'grax-report-'));
+    const results = fileURLToPath(
+      new URL('../../../target/frontend/test-results/', import.meta.url),
+    );
+    mkdirSync(results, { recursive: true });
+    const folder = mkdtempSync(join(results, 'report-'));
     const path = join(folder, 'deeper/report.json');
     const read = () => JSON.parse(readFileSync(path, 'utf8'));
     try {

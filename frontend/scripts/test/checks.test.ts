@@ -3,16 +3,20 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   browserResults,
+  corpusProblems,
   entryScript,
+  fullRecordProblems,
   GATE,
   gateChoice,
   gateSummary,
   inventoryDifference,
   STREAM_FULL,
   STREAM_SMALL,
+  scannedTestSources,
   specProblems,
   streamProblems,
   testDisablers,
+  testFileProblems,
   testReportProblems,
   trackedBuildOutput,
   uncommittedServer,
@@ -97,6 +101,123 @@ it('runs both stream cases, or all but exactly the full one', () => {
   expect(streamProblems(all, left, true)).toEqual(['not the tests asked for would run']);
   expect(streamProblems(left, left, false)).toEqual([`not listed once: ${STREAM_FULL}`]);
   expect(streamProblems(['a'], ['a'], true)).toHaveLength(2);
+});
+
+const CELLS_TEST = '/w/packages/wire/test/fixtures/cells.test.ts';
+const ids = Array.from({ length: 134 }, (_, at) => `cell.c${at}`);
+const decoded = ids.map((id, at) => ({
+  name: `${CELLS_TEST}: fixture cells > ${at % 2 ? `refuses ${id} as syntax` : `decodes ${id}`}`,
+  status: 'passed',
+}));
+
+it('asks for every case of the corpus to be decoded or refused once, and for 134', () => {
+  expect(corpusProblems(ids, decoded)).toEqual([]);
+  const missed = ['not decoded or refused once: cell.c0'];
+  const [first = { name: '', status: '' }, ...rest] = decoded;
+  for (const results of [
+    rest,
+    [...decoded, first],
+    [{ ...first, status: 'skipped' }, ...rest],
+    [{ ...first, name: first.name.replace('cells.test', 'other.test') }, ...rest],
+    [{ ...first, name: first.name.replace('decodes', 'writes') }, ...rest],
+  ]) {
+    expect(corpusProblems(ids, results)).toEqual(missed);
+  }
+  expect(corpusProblems(ids.slice(1), decoded)).toEqual(['the corpus has 133 JSON cases, not 134']);
+});
+
+const fixtures = [
+  'packages/wire/test/fixtures/cells.test.ts',
+  'packages/wire/test/fixtures/lists.test.ts',
+  'scripts/test/fixtures/client-versions.test.ts',
+  'scripts/test/fixtures/splitting.test.ts',
+];
+const unit = 'packages/wire/test/a.test.ts';
+const listed = { unit: [unit], fixtures };
+
+it('asks for every test file to be run by the project meant for it', () => {
+  const others = ['e2e/run.spec.ts', 'e2e/served.ts', 'packages/wire/test/text.ts'];
+  expect(testFileProblems([...fixtures, unit, ...others], listed)).toEqual([]);
+  for (const file of [
+    'packages/wire/test/b.test.mts',
+    'packages/wire/test/b.test.ts',
+    'packages/wire/test/fixtures/b.test.ts',
+    'packages/wire/src/b.spec.ts',
+    'e2e/b.spec.js',
+    'e2e/b.test.ts',
+    'e2e/deeper/b.spec.ts',
+  ]) {
+    expect(testFileProblems([...fixtures, unit, file], listed)).toHaveLength(1);
+  }
+});
+
+it('refuses a test file that a project takes and is not meant for', () => {
+  const [fixture = ''] = fixtures;
+  const both = { ...listed, unit: [unit, fixture] };
+  expect(testFileProblems([...fixtures, unit], both)).toEqual([
+    `run by the unit tests, but not meant for them: ${fixture}`,
+  ]);
+});
+
+it('reads for switched-off tests every test file, however it is written, and the helpers', () => {
+  const read = [
+    'scripts/test/a.test.mts',
+    'packages/wire/src/a.spec.js',
+    'test-page/test/a.test.tsx',
+    'packages/wire/test/text.ts',
+    'packages/wire/test/fixtures/documents.ts',
+  ];
+  const others = [
+    'e2e/run.spec.ts',
+    'packages/wire/src/index.ts',
+    'packages/wire/test/tsconfig.json',
+    'test-page/src/main.ts',
+  ];
+  expect(scannedTestSources([...read, ...others])).toEqual(read);
+});
+
+it.each(fixtures)('asks for %s whether it is there or not', (gone) => {
+  const rest = fixtures.filter((file) => file !== gone);
+  expect(testFileProblems([...rest, unit], { ...listed, fixtures: rest })).toEqual([
+    `required, not listed: ${gone}`,
+  ]);
+});
+
+it('asks for each listed test once, with one result', () => {
+  const passed = { name: 'a', status: 'passed' };
+  expect(testReportProblems(['a'], [passed])).toEqual([]);
+  expect(testReportProblems(['a', 'a'], [passed, passed])).toEqual(['listed 2, ran 2: a']);
+});
+
+const record = {
+  startedAt: '2026-01-01T00:00:01.000Z',
+  state: 'asserted',
+  rows: 9_999,
+  bytes: 52_428_800,
+  settleMs: 4_999.9,
+  longestTaskMs: 200,
+};
+const started = Date.parse('2026-01-01T00:00:00.000Z');
+
+it('takes a full-size record of this run that is within both limits', () => {
+  expect(fullRecordProblems(record, started)).toEqual([]);
+});
+
+it.each<[string, object | undefined]>([
+  ['of an earlier run', { ...record, startedAt: '2025-12-31T23:59:59.999Z' }],
+  ['not asserted', { ...record, state: 'failed' }],
+  ['incomplete', { ...record, state: 'incomplete' }],
+  ['of other rows', { ...record, rows: 399 }],
+  ['of other bytes', { ...record, bytes: 2_097_152 }],
+  ['settled too late', { ...record, settleMs: 5_000 }],
+  ['with a task too long', { ...record, longestTaskMs: 200.1 }],
+  ['with no settled time', { ...record, settleMs: undefined }],
+])('refuses a record %s', (_, wrong) => {
+  expect(fullRecordProblems(wrong, started)).toHaveLength(1);
+});
+
+it('refuses a run that left no record', () => {
+  expect(fullRecordProblems(undefined, started)).toHaveLength(5);
 });
 
 const STAGE_NAMES = ['install', 'lint', 'browser'];

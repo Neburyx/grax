@@ -99,7 +99,98 @@ export interface TestResult {
   status: string;
 }
 
-/** Every listed test must appear once in the results, as passed, and nothing else may. */
+/** A file that calls itself a test, whatever it is written in. */
+const TEST_FILE = /\.(test|spec)\.[^/]*$/i;
+/** The specs of the browser stage, which itself asks that each of them is listed. */
+const BROWSER_SPEC = /^e2e\/[^/]+\.spec\.ts$/;
+/** The fixture tests that must run, whatever else there is. */
+export const REQUIRED_FIXTURES = [
+  'packages/wire/test/fixtures/cells.test.ts',
+  'packages/wire/test/fixtures/lists.test.ts',
+  'scripts/test/fixtures/client-versions.test.ts',
+  'scripts/test/fixtures/splitting.test.ts',
+];
+
+/** A file that the unit or the fixture tests are to run. */
+const isTestFile = (path: string) => TEST_FILE.test(path) && !BROWSER_SPEC.test(path);
+
+/** What the test stages read for a switched-off test: the test files and the helpers beside them. */
+export function scannedTestSources(files: string[]): string[] {
+  return files.filter(
+    (path) => /\.[cm]?[jt]sx?$/.test(path) && (isTestFile(path) || /(^|\/)test\//.test(path)),
+  );
+}
+
+/**
+ * Each test project takes the test files meant for it and nothing else, so that none runs in both;
+ * `listed` is what each one takes.
+ */
+export function testFileProblems(
+  files: string[],
+  listed: { unit: string[]; fixtures: string[] },
+): string[] {
+  const meant = (path: string) => (/(^|\/)test\/fixtures\//.test(path) ? 'fixtures' : 'unit');
+  const tests = files.filter(isTestFile);
+  return [
+    ...(['unit', 'fixtures'] as const).flatMap((project) => {
+      const own = tests.filter((path) => meant(path) === project);
+      return [
+        ...own
+          .filter((path) => !listed[project].includes(path))
+          .map((path) => `not run by the ${project} tests: ${path}`),
+        ...listed[project]
+          .filter((path) => !own.includes(path))
+          .map((path) => `run by the ${project} tests, but not meant for them: ${path}`),
+      ];
+    }),
+    ...REQUIRED_FIXTURES.filter((path) => !listed.fixtures.includes(path)).map(
+      (path) => `required, not listed: ${path}`,
+    ),
+  ];
+}
+
+/** The JSON cases of the server's wire corpus, each of which one test decodes or refuses. */
+export const CORPUS_CASES = 134;
+const CORPUS_TEST =
+  /\/test\/fixtures\/cells\.test\.ts: fixture cells > (?:decodes (\S+)|refuses (\S+) as \S+)$/;
+
+export function corpusProblems(ids: string[], results: TestResult[]): string[] {
+  const decoded = results
+    .filter(({ status }) => status === 'passed')
+    .map(({ name }) => CORPUS_TEST.exec(name))
+    .map((found) => found?.[1] ?? found?.[2]);
+  return [
+    ...(ids.length === CORPUS_CASES
+      ? []
+      : [`the corpus has ${ids.length} JSON cases, not ${CORPUS_CASES}`]),
+    ...ids
+      .filter((id) => decoded.filter((other) => other === id).length !== 1)
+      .map((id) => `not decoded or refused once: ${id}`),
+  ];
+}
+
+/**
+ * What the full-size case must have left behind for the run to have measured it. The figures are
+ * written out here, apart from the case that uses them.
+ */
+export function fullRecordProblems(record: unknown, startedMs: number): string[] {
+  const { startedAt, state, rows, bytes, settleMs, longestTaskMs } = (record ?? {}) as Record<
+    string,
+    unknown
+  >;
+  const within = (figure: unknown, limit: (ms: number) => boolean) =>
+    typeof figure === 'number' && figure >= 0 && limit(figure);
+  const wrong: [boolean, string][] = [
+    [Date.parse(String(startedAt)) >= startedMs, `not of this run: started ${startedAt}`],
+    [state === 'asserted', `state ${state}`],
+    [rows === 9_999 && bytes === 52_428_800, `${rows} rows in ${bytes} bytes`],
+    [within(settleMs, (ms) => ms < 5_000), `settled after ${settleMs} ms`],
+    [within(longestTaskMs, (ms) => ms <= 200), `a task of ${longestTaskMs} ms`],
+  ];
+  return wrong.filter(([right]) => !right).map(([, what]) => `full-size measurement: ${what}`);
+}
+
+/** Every listed test must be there once, with one result, passed; nothing else may run. */
 export function testReportProblems(listed: string[], results: TestResult[]): string[] {
   const problems = results
     .filter((result) => result.status !== 'passed')
@@ -107,7 +198,7 @@ export function testReportProblems(listed: string[], results: TestResult[]): str
   const count = (names: string[], name: string) => names.filter((other) => other === name).length;
   const ran = results.map((result) => result.name);
   for (const name of new Set([...listed, ...ran])) {
-    if (count(listed, name) !== count(ran, name)) {
+    if (count(listed, name) !== 1 || count(ran, name) !== 1) {
       problems.push(`listed ${count(listed, name)}, ran ${count(ran, name)}: ${name}`);
     }
   }

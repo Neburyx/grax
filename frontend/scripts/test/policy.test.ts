@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { lockEntries, registryPackages } from '../packages.ts';
+import { installProblems, lockEntries, registryPackages, storeEntry } from '../packages.ts';
 import {
   licenceProblems,
   managerProblems,
@@ -50,6 +50,7 @@ describe('install settings', () => {
     ['an .npmrc', ['.npmrc'], WORKSPACE_SETTINGS, true],
     ['a pnpmfile', ['packages/a/.pnpmfile.cjs'], WORKSPACE_SETTINGS, true],
     ['an untracked lock', [], WORKSPACE_SETTINGS, false],
+    ['a native build file', ['packages/wire/binding.gyp'], WORKSPACE_SETTINGS, true],
   ])('refuses %s', (_, files, settings, tracked) => {
     expect(settingsProblems(files, settings, tracked)).toHaveLength(1);
   });
@@ -57,7 +58,7 @@ describe('install settings', () => {
 
 const entry = (id: string) => `  '${id}':\n    resolution: {integrity: sha512-x==}\n`;
 const document = (...ids: string[]) =>
-  `\nlockfileVersion: '9.0'\n\npackages:\n\n${ids.map(entry).join('\n')}\nsnapshots:\n\n  z: {}\n`;
+  `\nlockfileVersion: '9.0'\n\npackages:\n\n${ids.map(entry).join('\n')}\nsnapshots:\n\n${ids.map((id) => `  '${id}': {}`).join('\n')}\n`;
 
 describe('lock file', () => {
   const lock = `---${document('pnpm@1.0.0', '@pnpm/exe.x@1.0.0')}---${document('@s/a@2.0.0')}`;
@@ -77,6 +78,143 @@ describe('lock file', () => {
     expect(managerProblems(lock, 'pnpm@^1.0.0')).toHaveLength(1);
     const other = `---${document('left-pad@1.0.0')}---${document('a@1.0.0')}`;
     expect(managerProblems(other, 'pnpm@1.0.0')).toHaveLength(1);
+  });
+});
+
+describe('the lock against the disk', () => {
+  const mac = { platform: 'darwin', arch: 'arm64' };
+  const lock = `
+lockfileVersion: '9.0'
+
+packages:
+
+  a@1.0.0:
+    resolution: {integrity: sha512-x==}
+    peerDependencies:
+      b: ^1 || ^2
+    peerDependenciesMeta:
+      b:
+        optional: true
+
+  b@1.0.0:
+    resolution: {integrity: sha512-x==}
+    os: [linux]
+
+  c@1.0.0:
+    resolution: {integrity: sha512-x==}
+    cpu: ['!arm64']
+
+snapshots:
+
+  a@1.0.0(b@1.0.0):
+    dependencies:
+      b: 1.0.0
+    transitivePeerDependencies:
+      - b
+
+  b@1.0.0:
+    optional: true
+
+  c@1.0.0: {}
+`;
+  /** A snapshot as it is found in the store. */
+  const installedAs = (snapshot: string) => {
+    const [id = ''] = snapshot.split('(');
+    const [name = '', version = ''] = id.split('@');
+    return { name, version, entry: storeEntry(snapshot, 120) };
+  };
+  const check = (installed: string[], skipped: string[], text = lock) =>
+    installProblems(text, installed.map(installedAs), skipped, mac, 120);
+  const a = 'a@1.0.0(b@1.0.0)';
+
+  it('accepts what is installed and what is skipped for another machine', () => {
+    expect(check([a], ['b@1.0.0', 'c@1.0.0'])).toEqual([]);
+  });
+
+  it.each<[string, string[], string[]]>([
+    ['the same count of other packages', ['d@1.0.0'], ['b@1.0.0', 'c@1.0.0']],
+    ['a locked package in neither', [], ['b@1.0.0', 'c@1.0.0']],
+    ['a package in both', [a, 'b@1.0.0'], ['b@1.0.0', 'c@1.0.0']],
+    ['a skipped package for this machine', [], [a, 'b@1.0.0', 'c@1.0.0']],
+    ['the package installed beside other ones', ['a@1.0.0(b@9.0.0)'], ['b@1.0.0', 'c@1.0.0']],
+  ])('refuses %s', (_, installed, skipped) => {
+    expect(check(installed, skipped)).not.toEqual([]);
+  });
+
+  it.each([
+    [
+      'a package in another form',
+      '  a@1.0.0:\n',
+      '  a@1.0.0: {resolution: {integrity: sha512-x==}}\n',
+    ],
+    ['a quoted section', 'snapshots:', '"snapshots":'],
+    ['another section', 'snapshots:', 'overrides:'],
+    ['an empty flow map', 'packages:\n', 'packages: {}\n'],
+    ['a line indented otherwise', '    os: [linux]', '   os: [linux]'],
+    ['windows line ends', '    os: [linux]', '    os: [linux]\r'],
+  ])('refuses %s', (_, written, other) => {
+    expect(() => lockEntries(lock.replace(written, other))).toThrow('unknown line');
+  });
+
+  it('refuses a snapshot without its package, and the other way round', () => {
+    expect(check([a], ['b@1.0.0'], lock.replace('  c@1.0.0: {}\n', ''))).toEqual([
+      'no snapshot: c@1.0.0',
+    ]);
+  });
+
+  it('asks for every snapshot of a package, not only for one of them', () => {
+    const keys = ['a@1.0.0(b@1.0.0)', 'a@1.0.0(b@2.0.0)', 'b@1.0.0', 'b@2.0.0'];
+    const [one, two] = keys as [string, string];
+    const of = (key: string) => `  ${key}:\n    resolution: {integrity: sha512-x==}\n`;
+    const twice = [
+      `lockfileVersion: '9.0'\n\npackages:\n\n`,
+      ['a@1.0.0', 'b@1.0.0', 'b@2.0.0'].map(of).join('\n'),
+      `\nsnapshots:\n\n`,
+      keys.map((key) => `  ${key}: {}\n`).join('\n'),
+    ].join('');
+    expect(check(keys, [], twice)).toEqual([]);
+    const without = keys.filter((key) => key !== two);
+    expect(check(without, [], twice)).toEqual([`not installed: ${two}`]);
+    expect(check(without, [two], twice)).toEqual([`skipped, though for this machine: ${two}`]);
+    expect(check(keys, [one], twice)).toEqual([
+      `installed and skipped: ${one}`,
+      `skipped, though for this machine: ${one}`,
+    ]);
+  });
+
+  // The names are the ones that the pinned pnpm gave such snapshots.
+  it.each<[string, string]>([
+    [
+      '@vitest/mocker@5.1.2(vite@8.4.5(@types/node@24.19.5))',
+      '@vitest+mocker@5.1.2_vite@8.4.5_@types+node@24.19.5_',
+    ],
+    ['b@file:Up.tgz', 'b@file+Up.tgz_d595e00224baf32d02e6dc83f4f68108'],
+    [`${'a'.repeat(130)}@file:long.tgz`, `${'a'.repeat(87)}_e50e791058cc95d6a43ca4a3c9ebc799`],
+  ])('finds %s in the store', (snapshot, entry) => {
+    expect(storeEntry(snapshot, 120)).toBe(entry);
+  });
+});
+
+describe('workspace edges', () => {
+  const of = (name: string, dependencies: Record<string, string>) => ({
+    path: `packages/${name}/package.json`,
+    json: { name: `@grax/${name}`, dependencies },
+  });
+
+  it('accepts the client on the wire and nothing else', () => {
+    const client = of('client', { '@grax/wire': 'workspace:*' });
+    expect(manifestProblems([of('wire', {}), client])).toEqual([]);
+  });
+
+  it.each([
+    ['wire', { '@grax/client': 'workspace:*' }],
+    ['wire', { a: '1.0.0' }],
+    ['client', { a: '1.0.0' }],
+    ['client', { '@grax/client': 'workspace:*' }],
+    ['other', { '@grax/wire': 'workspace:*' }],
+  ])('refuses a dependency of %s: %j', (name, dependencies) => {
+    const all = [of('wire', {}), of('client', {}), of(name, dependencies)];
+    expect(manifestProblems(all)).toEqual([expect.stringContaining('may not depend on')]);
   });
 });
 

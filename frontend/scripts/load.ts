@@ -60,8 +60,10 @@ export function loadProblems(
     if (method === 'GET' && own && server.files.has(pathname)) asked.add(pathname);
     else problems.push(`request not allowed: ${method} ${url}`);
   }
-  for (const { method, path, status } of server.log) {
-    if (status !== 200) problems.push(`failed load: ${status} ${path}`);
+  for (const { method, path, status, cut } of server.log) {
+    // The browser says nothing of some answers it did not get whole.
+    if (cut) problems.push(`failed load: ${path} was cut`);
+    else if (status !== 200) problems.push(`failed load: ${status} ${path}`);
     else if (method !== 'GET' || !asked.has(path)) {
       problems.push(`the browser did not report: ${method} ${path}`);
     }

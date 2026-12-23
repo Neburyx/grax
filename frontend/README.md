@@ -5,8 +5,10 @@ A pnpm workspace with two packages:
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
-`test-page/` is a minimal page that runs a statement through the client. The client has no result
-limits, stop or outcome rules yet: it is for this page only. Neither server lets the page be framed.
+`test-page/` is a minimal page that runs a statement through the client. The client sets no limit on the
+rows of a result and does not yet say whether a run that failed took effect: it is for this page only.
+The page's Stop button breaks off the request; it does not send the server's cancel request. Neither
+server lets the page be framed.
 It runs one statement at a time and writes values in its own spelling: only strings and names are in
 quotes, and bytes are in hex.
 
@@ -57,7 +59,8 @@ only when it has been allowed, on an idle machine. Nothing runs it unasked: a pl
 once, the browser stage takes `--full-size` or `--without-full-size`, and the test itself fails unless
 `GRAX_FULL_SIZE_BENCHMARK=1` is set. It writes its figures to `target/frontend/test-results/stream-full.json`,
 whose `state` is `asserted` when every assertion of the case held, else `failed` or `incomplete`; whether the
-test passed is the runner's verdict, not the file's.
+test passed is the runner's verdict, not the file's. After a run with `--full-size` the stage reads the
+file and fails unless it is of that run, is of the full case, and is within both limits.
 
 The `size` and `browser` stages need the headless browser, installed once with
 `pnpm exec playwright install --only-shell chromium` (a download).
@@ -66,11 +69,14 @@ The `size` and `browser` stages need the headless browser, installed once with
 must be handled.
 
 Stages so far: install, format, lint, types, unit, fixtures, build, size, licences, browser. Install and licences ask the
-public npm registry about every locked package, so they need the network. The build holds the
+public npm registry about every locked package, so they need the network. `install` takes a Linux
+machine to have glibc: on one with musl it fails. The build holds the
 notices of what it ships in `THIRD-PARTY-NOTICES.txt`; `size` and `licences` read the last build. `build`
 also refuses inline code, `eval`, telemetry calls and external references in what it emits. `size`
 loads the built page from a server on 127.0.0.1 that sends the database server's page headers, allows
 requests for built files only (the page must set `data-ready` on its root element when its first
-work is done), fails on any policy violation (in workers too), and limits what was loaded to 1,048,576 bytes gzipped. Built and test output goes to
-`target/frontend/` in the repository root; a file written anywhere else fails the gate, except the
-browser tests' database.
+work is done), fails on any policy violation (in workers too), and limits what was loaded to 1,048,576
+bytes gzipped. Built and test output goes to `target/frontend/` in the repository root. The gate compares
+the repository and the linked build folder before and after a run: a file that is new or changed there,
+outside `target/frontend/` and installed packages, fails it. It does not look elsewhere on the machine,
+such as the system's temporary folder, where the browser tests make their database.

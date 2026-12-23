@@ -170,7 +170,8 @@ describe('forwarder', { timeout: 30_000 }, () => {
     );
     // With no listener for upgrades Node judges it as any request: here, with no fetch site.
     expect(upgrade).toMatch(/^HTTP\/1\.1 403 /);
-    expect(await raw(port, 'CONNECT 127.0.0.1:1 HTTP/1.1', 'Host: a', '', '')).toBe('');
+    const itself = `CONNECT 127.0.0.1:${port} HTTP/1.1`;
+    expect(await raw(port, itself, 'Host: a', '', '')).toBe('');
     expect(seen).toHaveLength(0);
   });
 
@@ -235,22 +236,25 @@ describe('forwarder', { timeout: 30_000 }, () => {
   });
 
   // With the upstream silent, and with its headers sent and no body yet.
-  it.each([false, true])('closes the upstream request when the browser leaves', async (answers) => {
-    let arrived = (_: Promise<unknown>) => {};
-    const reached = new Promise<{ closed: Promise<unknown> }>((done) => {
-      arrived = (closed) => done({ closed });
-    });
-    const { port } = await guarded((_, response) => {
-      arrived(once(response, 'close'));
-      if (answers) response.flushHeaders();
-    });
-    const outgoing = query(port).on('error', () => {});
-    outgoing.end('{}');
-    const { closed } = await reached;
-    if (answers) await answerTo(outgoing);
-    outgoing.destroy();
-    await closed;
-  });
+  it.each([false, true])(
+    'closes the upstream request when the browser leaves (answered: %s)',
+    async (answers) => {
+      let arrived = (_: Promise<unknown>) => {};
+      const reached = new Promise<{ closed: Promise<unknown> }>((done) => {
+        arrived = (closed) => done({ closed });
+      });
+      const { port } = await guarded((_, response) => {
+        arrived(once(response, 'close'));
+        if (answers) response.flushHeaders();
+      });
+      const outgoing = query(port).on('error', () => {});
+      outgoing.end('{}');
+      const { closed } = await reached;
+      if (answers) await answerTo(outgoing);
+      outgoing.destroy();
+      await closed;
+    },
+  );
 
   it('breaks the response off when the upstream dies in the middle of it', async () => {
     let cut = () => {};

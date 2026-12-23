@@ -158,7 +158,20 @@ function sourceSet(node: Node): unknown {
   return named.test(literalText(attribute) ?? '') ? value : undefined;
 }
 
-function nodeProblems(node: Node): string[] {
+const executable = (value: string) => /^javascript:/i.test(asRead(value));
+
+/** The two ways `Function` may be named: neither can call it. */
+function inertFunction(node: Node): unknown[] {
+  if (node.type === 'BinaryExpression' && node.operator === 'instanceof') return [node.right];
+  if (node.type !== 'MemberExpression') return [];
+  const of = bare(node.object);
+  if (propertyName(node.property, node.computed) !== 'toString') return [];
+  return of?.type === 'MemberExpression' && propertyName(of.property, of.computed) === 'prototype'
+    ? [of.object]
+    : [];
+}
+
+function nodeProblems(node: Node, inert: Set<unknown>): string[] {
   // What is loaded gets the whole rule: nothing there is only a name.
   const single = loaded(node).map((value) => beginning(value) ?? '');
   const refused = [...single.filter(barred), ...barredSources(beginning(sourceSet(node)) ?? '')];
@@ -167,11 +180,13 @@ function nodeProblems(node: Node): string[] {
   const member =
     node.type === 'MemberExpression' ? propertyName(node.property, node.computed) : undefined;
   if (name === 'eval' || member === 'eval') return ['eval'];
+  // Anything that holds it can call it, so naming it is enough.
+  if (name === 'Function' && !inert.has(node)) return ['use of Function'];
+  if (member === 'Function' && node.computed) return ['use of Function'];
   if (TELEMETRY.has(name ?? member ?? '')) return [`telemetry call ${name ?? member}`];
   if (node.type === 'CallExpression' || node.type === 'NewExpression') {
     const callee = calledName(node.callee);
     const [first, second] = node.arguments as Node[];
-    if (callee === 'Function') return ['new Function'];
     if (/^set(Timeout|Interval)$/.test(callee ?? '') && literalText(first) !== undefined) {
       return ['eval of a timer string'];
     }
@@ -184,12 +199,14 @@ function nodeProblems(node: Node): string[] {
       : node.type === 'Literal'
         ? node.value
         : undefined;
-  if (typeof value !== 'string' || NAMES.has(value) || !external(value)) return [];
-  return [`external reference ${value}`];
+  if (typeof value !== 'string' || NAMES.has(value)) return [];
+  if (executable(value)) return [`executable address ${value}`];
+  return external(value) ? [`external reference ${value}`] : [];
 }
 
 function dataProblems(value: unknown): string[] {
   if (typeof value === 'string') {
+    if (executable(value)) return [`executable address ${value}`];
     return NAMES.has(value) || !external(value) ? [] : [`external reference ${value}`];
   }
   if (value === null || typeof value !== 'object') return [];
@@ -212,8 +229,11 @@ async function fileProblems(path: string, body: Buffer): Promise<string[]> {
       ];
     case '.css':
       return styleProblems(text);
-    case '.js':
-      return (await syntaxNodes(path, text)).flatMap(nodeProblems);
+    case '.js': {
+      const nodes = await syntaxNodes(path, text);
+      const inert = new Set(nodes.flatMap(inertFunction));
+      return nodes.flatMap((node) => nodeProblems(node, inert));
+    }
     case '.json':
       return dataProblems(JSON.parse(text));
     default:

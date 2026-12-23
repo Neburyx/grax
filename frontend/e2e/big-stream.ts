@@ -7,11 +7,18 @@ const TEXT = 'é€😀 "q" ';
 const LIST = 64;
 /** An answer of up to this many bytes is read in any run; reading a larger one is a benchmark. */
 export const SMALL_BYTES = 2 * 1024 * 1024;
-export const isBenchmark = (bytes: number) => !(bytes <= SMALL_BYTES);
+/** The full case by its name too, so that no change of the bound above lets it off. */
+export const isBenchmark = (size: string, bytes: number) =>
+  size === 'full' || !(bytes <= SMALL_BYTES);
+
+export const CASES = [
+  { size: 'small', rows: 399, bytes: SMALL_BYTES, tag: [] as string[] },
+  { size: 'full', rows: 9_999, bytes: 50 * 1024 * 1024, tag: ['@full-size'] },
+];
 
 /** Not to run by the way, and not to pass as left out. */
-export function refuseBenchmark(bytes: number, allowed: string | undefined) {
-  if (isBenchmark(bytes) && allowed !== '1') {
+export function refuseBenchmark(size: string, bytes: number, allowed: string | undefined) {
+  if (isBenchmark(size, bytes) && allowed !== '1') {
     throw new Error(
       `the full-size case is a benchmark: once it is allowed, set ${FULL_SIZE_ALLOWED}=1`,
     );

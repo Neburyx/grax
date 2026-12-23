@@ -1,24 +1,28 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
-import { staticServer } from '../e2e/static-server.ts';
+import { filesUnder, staticServer } from '../e2e/static-server.ts';
 import { boundaryBreaches } from './boundaries.ts';
 import { pageLoad } from './browser.ts';
 import {
   type BrowserSuite,
   browserResults,
+  corpusProblems,
   entryScript,
   FULL_SIZE,
+  fullRecordProblems,
+  scannedTestSources,
   specProblems,
   streamProblems,
   type TestResult,
   testDisablers,
+  testFileProblems,
   testReportProblems,
   uncommittedServer,
   unsupportedSources,
 } from './checks.ts';
 import { contentProblems } from './content.ts';
 import { loadedSize, loadProblems, sizeProblems } from './load.ts';
-import { installedPackages, lockEntries, registryPackages } from './packages.ts';
+import { installedPackages, installProblems, lockEntries, registryPackages } from './packages.ts';
 import {
   licenceProblems,
   managerProblems,
@@ -82,18 +86,12 @@ async function install(): Promise<number> {
       ...(await lockedPackages()),
     ]),
   );
-  // The first document of the lock file is pnpm's own; the project's is the last.
-  const project = read('pnpm-lock.yaml').split('\n---\n').at(-1) ?? '';
-  const snapshots = project.split('\nsnapshots:\n')[1] ?? '';
-  const locked = [...snapshots.matchAll(/^ {2}\S.*:( \{\})?$/gm)].length;
-  const { skipped } = JSON.parse(read('node_modules/.modules.yaml')) as { skipped: string[] };
-  const installed = readdirSync(join(WORKSPACE, 'node_modules/.pnpm'), {
-    withFileTypes: true,
-  }).filter((entry) => entry.isDirectory() && entry.name !== 'node_modules').length;
-  if (installed !== locked - skipped.length) {
-    refuse([`${installed} packages installed, the lock asks for ${locked - skipped.length}`]);
-  }
-  return installed;
+  const { skipped, virtualStoreDirMaxLength: longest } = JSON.parse(
+    read('node_modules/.modules.yaml'),
+  ) as { skipped: string[]; virtualStoreDirMaxLength: number };
+  const installed = installedPackages(WORKSPACE);
+  refuse(installProblems(read('pnpm-lock.yaml'), installed, skipped, process, longest));
+  return installed.length;
 }
 
 function sourceFiles(): string[] {
@@ -149,7 +147,7 @@ const TEST_PROJECTS = ['unit', 'fixtures'] as const;
 
 /** Runs one test project; every test it lists must run and pass. */
 async function testProject(project: string): Promise<number> {
-  const tests = workspaceFiles().filter((path) => /(^|\/)test\/.*\.ts$|\.test\.ts$/.test(path));
+  const tests = scannedTestSources(workspaceFiles());
   refuse((await Promise.all(tests.map((path) => testDisablers(path, read(path))))).flat());
 
   const report = join(REPOSITORY, `target/frontend/test-results/${project}.json`);
@@ -161,16 +159,12 @@ async function testProject(project: string): Promise<number> {
     file: string;
   }[];
   // A test file that no project includes would otherwise be left out without a word.
-  const gated = TEST_PROJECTS.flatMap((name) => ['--project', name]);
-  const included = JSON.parse(tool('vitest', ['list', '--filesOnly', '--json', ...gated])) as {
-    file: string;
-  }[];
-  const run = new Set(included.map(({ file }) => relative(WORKSPACE, file)));
-  refuse(
-    tests
-      .filter((path) => path.endsWith('.test.ts') && !run.has(path))
-      .map((path) => `in no test project: ${path}`),
-  );
+  const taken = (name: string) => {
+    const args = ['list', '--filesOnly', '--json', '--project', name];
+    const files = JSON.parse(tool('vitest', args)) as { file: string }[];
+    return files.map(({ file }) => relative(WORKSPACE, file));
+  };
+  refuse(testFileProblems(workspaceFiles(), { unit: taken('unit'), fixtures: taken('fixtures') }));
   const reporters = ['--reporter=default', '--reporter=json', `--outputFile.json=${report}`];
   tool('vitest', ['run', '--project', project, ...reporters]);
   const { testResults } = JSON.parse(readFileSync(report, 'utf8')) as {
@@ -187,6 +181,15 @@ async function testProject(project: string): Promise<number> {
   );
   const names = listed.map((test) => `${test.file}: ${test.name}`);
   refuse(testReportProblems(names, results));
+  if (project === 'fixtures') {
+    const manifest = join(REPOSITORY, 'crates/grax-wire/fixtures/v2/manifest.json');
+    const entries = JSON.parse(readFileSync(manifest, 'utf8')) as {
+      id: string;
+      encoding: string;
+    }[];
+    const cases = entries.filter(({ encoding }) => encoding !== 'protobuf').map(({ id }) => id);
+    refuse(corpusProblems(cases, results));
+  }
   return results.length;
 }
 
@@ -202,9 +205,7 @@ async function build(): Promise<number> {
   const entry = entryScript(readFileSync(join(dist, 'index.html'), 'utf8'));
   if (!entry || !existsSync(join(dist, entry)))
     refuse(['index.html names no emitted entry script']);
-  const emitted = readdirSync(dist, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => relative(dist, join(entry.parentPath, entry.name)));
+  const emitted = filesUnder(dist);
   refuse(recordProblems(WORKSPACE, buildRecord(), emitted));
   const content = emitted.map((path) => contentProblems(path, readFileSync(join(dist, path))));
   refuse((await Promise.all(content)).flat());
@@ -287,6 +288,7 @@ async function browser(fullSize = false): Promise<number> {
   // Before anything is run.
   refuse(streamProblems(names(all), names(listed), fullSize));
   if (!fullSize) console.log(`left out: ${all.length - listed.length} tagged ${FULL_SIZE}`);
+  const started = Date.now();
   const results = browserResults(playwright(['test', '--reporter=list,json', ...leftOut]).suites);
   const present = specs.filter((path) => path.endsWith('.spec.ts')).map((path) => path.slice(4));
   const titles = files.map(({ title }) => title);
@@ -297,6 +299,15 @@ async function browser(fullSize = false): Promise<number> {
       results,
     ),
   );
+  if (fullSize) {
+    const record = join(OUTPUT, 'test-results/stream-full.json');
+    refuse(
+      fullRecordProblems(
+        existsSync(record) ? JSON.parse(readFileSync(record, 'utf8')) : undefined,
+        started,
+      ),
+    );
+  }
   return results.length;
 }
 

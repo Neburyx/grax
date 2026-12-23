@@ -5,9 +5,13 @@ import {
   browserResults,
   entryScript,
   GATE,
+  gateChoice,
   gateSummary,
   inventoryDifference,
+  STREAM_FULL,
+  STREAM_SMALL,
   specProblems,
+  streamProblems,
   testDisablers,
   testReportProblems,
   trackedBuildOutput,
@@ -82,8 +86,51 @@ describe('browser report', () => {
   });
 });
 
+it('runs both stream cases, or all but exactly the full one', () => {
+  const all = ['a', STREAM_SMALL, STREAM_FULL];
+  const left = ['a', STREAM_SMALL];
+  expect(streamProblems(all, all, true)).toEqual([]);
+  expect(streamProblems(all, left, false)).toEqual([]);
+  for (const listed of [all, ['a', STREAM_FULL], [STREAM_SMALL], [...left, 'b']]) {
+    expect(streamProblems(all, listed, false)).toEqual(['not the tests asked for would run']);
+  }
+  expect(streamProblems(all, left, true)).toEqual(['not the tests asked for would run']);
+  expect(streamProblems(left, left, false)).toEqual([`not listed once: ${STREAM_FULL}`]);
+  expect(streamProblems(['a'], ['a'], true)).toHaveLength(2);
+});
+
+const STAGE_NAMES = ['install', 'lint', 'browser'];
+it.each<[string[], string | undefined, boolean]>([
+  [['--full-size'], undefined, true],
+  [['--only', 'lint'], 'lint', false],
+  [['--only', 'browser', '--full-size'], 'browser', true],
+  [['--only', 'browser', '--without-full-size'], 'browser', false],
+])('takes %j', (args, only, fullSize) => {
+  expect(gateChoice(args, STAGE_NAMES)).toEqual({ only, fullSize });
+});
+
+it.each([
+  [['--without-full-size']],
+  [['--only']],
+  [['--only', 'nothing']],
+  [['--only', 'browser']],
+  [['--only', 'browser', '--full-size', '--full-size']],
+  [['--only', 'browser', '--fullsize']],
+  [['--only', 'lint', '--full-size']],
+  [['--only', 'lint', '--without-full-size']],
+  [['--full-size', '--only', 'lint']],
+])('refuses %j', (args) => {
+  expect(() => gateChoice(args, STAGE_NAMES)).toThrow(/^usage: /);
+});
+
+it('refuses a whole run that does not say it takes the benchmark, and says why', () => {
+  expect(() => gateChoice([], STAGE_NAMES)).toThrow(/benchmark.*allowed first.*--full-size/s);
+});
+
 it('asks for every spec file to be listed, and for those that must be there', () => {
-  const both = ['frame.spec.ts', 'health.spec.ts', 'load.spec.ts', 'run.spec.ts', 'shapes.spec.ts'];
+  const both = ['frame', 'health', 'load', 'run', 'shapes', 'stream'].map(
+    (name) => `${name}.spec.ts`,
+  );
   expect(specProblems(both, both)).toEqual([]);
   for (const gone of both) {
     const rest = both.filter((name) => name !== gone);
@@ -117,7 +164,7 @@ describe('the record of a whole run', () => {
   };
 
   it('replaces the old one', () => {
-    expect(JSON.parse(run({}))).toEqual({ commit: 'c', stages });
+    expect(JSON.parse(run({}))).toEqual({ commit: 'c', fullSizeStream: 'included', stages });
   });
 
   it.each<[string, Partial<Now>, Partial<Now>, RegExp]>([

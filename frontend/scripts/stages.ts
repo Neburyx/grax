@@ -7,7 +7,9 @@ import {
   type BrowserSuite,
   browserResults,
   entryScript,
+  FULL_SIZE,
   specProblems,
+  streamProblems,
   type TestResult,
   testDisablers,
   testReportProblems,
@@ -261,7 +263,7 @@ async function size(): Promise<number> {
 }
 
 /** The browser tests, on the built page and a server built from this checkout. */
-async function browser(): Promise<number> {
+async function browser(fullSize = false): Promise<number> {
   refuse(uncommittedServer(uncommittedServerFiles()));
   const specs = workspaceFiles().filter((path) => path.startsWith('e2e/'));
   refuse((await Promise.all(specs.map((path) => testDisablers(path, read(path))))).flat());
@@ -276,9 +278,16 @@ async function browser(): Promise<number> {
     run(join(WORKSPACE, 'node_modules/.bin/playwright'), args, 1_800_000);
     return JSON.parse(readFileSync(report, 'utf8')) as { suites: BrowserSuite[] };
   };
-  const files = playwright(['test', '--list', '--reporter=list,json']).suites;
+  const list = ['test', '--list', '--reporter=list,json'];
+  const leftOut = fullSize ? [] : ['--grep-invert', FULL_SIZE];
+  const all = browserResults(playwright(list).suites);
+  const files = playwright([...list, ...leftOut]).suites;
   const listed = browserResults(files);
-  const results = browserResults(playwright(['test', '--reporter=list,json']).suites);
+  const names = (tests: TestResult[]) => tests.map(({ name }) => name);
+  // Before anything is run.
+  refuse(streamProblems(names(all), names(listed), fullSize));
+  if (!fullSize) console.log(`left out: ${all.length - listed.length} tagged ${FULL_SIZE}`);
+  const results = browserResults(playwright(['test', '--reporter=list,json', ...leftOut]).suites);
   const present = specs.filter((path) => path.endsWith('.spec.ts')).map((path) => path.slice(4));
   const titles = files.map(({ title }) => title);
   refuse(specProblems(present, titles));
@@ -292,7 +301,7 @@ async function browser(): Promise<number> {
 }
 
 /** In gate order. Each returns how much it checked. */
-export const STAGES: [string, () => number | Promise<number>][] = [
+export const STAGES: [string, (fullSize?: boolean) => number | Promise<number>][] = [
   ['install', install],
   ['format', format],
   ['lint', lint],

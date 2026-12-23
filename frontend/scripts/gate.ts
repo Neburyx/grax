@@ -1,6 +1,13 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { GATE, inventoryDifference, type StageResult, trackedBuildOutput } from './checks.ts';
+import {
+  FULL_SIZE_ALLOWED,
+  GATE,
+  gateChoice,
+  inventoryDifference,
+  type StageResult,
+  trackedBuildOutput,
+} from './checks.ts';
 import {
   changesOutsideWorkspace,
   head,
@@ -24,11 +31,14 @@ function checkOutputs(before: Map<string, string>): void {
 }
 
 async function gate(args: string[]): Promise<void> {
-  const only = args[0] === '--only' ? args[1] : undefined;
+  const { only, fullSize } = gateChoice(
+    args,
+    STAGES.map(([name]) => name),
+  );
+  // Set only by what was asked here, never taken from around.
+  if (fullSize) process.env[FULL_SIZE_ALLOWED] = '1';
+  else delete process.env[FULL_SIZE_ALLOWED];
   const selected = STAGES.filter(([name]) => only === undefined || name === only);
-  if ((args.length > 0 && (args.length !== 2 || only === undefined)) || selected.length === 0) {
-    throw new Error(`usage: pnpm gate [--only ${STAGES.map(([name]) => name).join('|')}]`);
-  }
   const checkout = { head, outside: changesOutsideWorkspace };
   const record = only === undefined ? wholeRun(SUMMARY, checkout) : undefined;
   const before = inventory();
@@ -40,7 +50,7 @@ async function gate(args: string[]): Promise<void> {
   for (const [name, stage] of selected) {
     const started = Date.now();
     try {
-      const count = await stage();
+      const count = await stage(fullSize);
       if (!(count > 0)) throw new Error('nothing to check');
       const seconds = Number(((Date.now() - started) / 1000).toFixed(1));
       results.push({ stage: name, count, seconds });

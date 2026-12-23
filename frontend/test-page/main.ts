@@ -1,6 +1,7 @@
 import { createClient, type Run } from '@grax/client';
 import { decodeParams } from '@grax/wire';
 import { linesOf, quoted, shown, words } from './show.ts';
+import { tally } from './tally.ts';
 
 const client = createClient();
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -29,6 +30,9 @@ element('form').addEventListener('submit', async (event) => {
   outcome.textContent = 'running';
   delete outcome.dataset.kind;
   delete outcome.dataset.status;
+  delete outcome.dataset.tally;
+  // In place of drawing, for measuring a large answer.
+  const counted = element<HTMLInputElement>('tally').checked ? tally() : undefined;
   const statement = element<HTMLTextAreaElement>('statement').value;
   const mode = element<HTMLSelectElement>('mode').value as 'read' | 'write' | 'auto';
   const written = element<HTMLTextAreaElement>('params').value;
@@ -37,7 +41,7 @@ element('form').addEventListener('submit', async (event) => {
     try {
       run = client.start(
         { statement, mode, params: written ? decodeParams(written) : undefined },
-        {
+        counted?.sink ?? {
           header: (columns) => add(columns.map(quoted)),
           rows: (rows) => {
             for (const row of rows) add(row.map(shown));
@@ -53,7 +57,8 @@ element('form').addEventListener('submit', async (event) => {
     const end = await run.done;
     for (const line of linesOf(end)) add(line);
     outcome.textContent = words(end);
-    // For the browser tests: how the client told it.
+    // For the browser tests: how the client told it, and what was counted.
+    if (counted) outcome.dataset.tally = JSON.stringify(counted.result());
     outcome.dataset.kind = end.kind;
     outcome.dataset.status = String(end.status);
   } finally {

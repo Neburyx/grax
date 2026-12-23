@@ -36,8 +36,9 @@ it checks this itself, do not run it with data you value while untrusted pages a
 ## Gate
 
 ```sh
-pnpm gate                  # every stage, in order
+pnpm gate --full-size      # every stage, in order; holds a benchmark, see below
 pnpm gate --only lint      # one stage; not a gate result
+pnpm gate --only browser --without-full-size
 ```
 
 A whole run that passes writes `target/frontend/gate-summary.json`: the commit and each stage's
@@ -50,6 +51,13 @@ aside.
 ends abruptly can leave there. It
 needs `cargo` and `lsof`, and refuses uncommitted changes to the Rust files: if you change those and
 `frontend/` together, commit the Rust part before running it.
+
+One browser test reads a 50 MiB answer and holds the page to limits of time, so it is a benchmark: run it
+only when it has been allowed, on an idle machine. Nothing runs it unasked: a plain `pnpm gate` fails at
+once, the browser stage takes `--full-size` or `--without-full-size`, and the test itself fails unless
+`GRAX_FULL_SIZE_BENCHMARK=1` is set. It writes its figures to `target/frontend/test-results/stream-full.json`,
+whose `state` is `asserted` when every assertion of the case held, else `failed` or `incomplete`; whether the
+test passed is the runner's verdict, not the file's.
 
 The `size` and `browser` stages need the headless browser, installed once with
 `pnpm exec playwright install --only-shell chromium` (a download).

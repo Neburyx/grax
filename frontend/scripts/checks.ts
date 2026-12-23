@@ -146,6 +146,7 @@ const REQUIRED_SPECS = [
   'load.spec.ts',
   'run.spec.ts',
   'shapes.spec.ts',
+  'stream.spec.ts',
 ];
 
 /** The spec files of the workspace and those Playwright lists must be the same, by name. */
@@ -155,6 +156,50 @@ export function specProblems(present: string[], listed: string[]): string[] {
     ...wanted.filter((file) => !listed.includes(file)).map((file) => `spec not run: ${file}`),
     ...listed.filter((file) => !present.includes(file)).map((file) => `unknown spec: ${file}`),
   ];
+}
+
+/** The tag of the browser case that is a benchmark, and may be left out of a partial run. */
+export const FULL_SIZE = '@full-size';
+
+/** What allows the full-size case to run; without it the case fails. */
+export const FULL_SIZE_ALLOWED = 'GRAX_FULL_SIZE_BENCHMARK';
+export const STREAM_SMALL = 'stream.spec.ts > the small stream is read right and measured';
+export const STREAM_FULL = 'stream.spec.ts > the full stream is read right and measured';
+
+/** Both stream cases must be there, and leaving out takes exactly the full one. */
+export function streamProblems(all: string[], listed: string[], fullSize: boolean): string[] {
+  const missing = [STREAM_SMALL, STREAM_FULL].filter(
+    (name) => all.filter((other) => other === name).length !== 1,
+  );
+  const wanted = fullSize ? all : all.filter((name) => name !== STREAM_FULL);
+  return [
+    ...missing.map((name) => `not listed once: ${name}`),
+    ...(listed.join('\n') === wanted.join('\n') ? [] : ['not the tests asked for would run']),
+  ];
+}
+
+/** What the gate was asked to do; anything else, and a whole run that does not say so, throws. */
+export function gateChoice(args: string[], stages: string[]) {
+  const only = args[0] === '--only' ? args[1] : undefined;
+  const more = args.slice(only === undefined ? 0 : 2);
+  const usage = `usage: pnpm gate --full-size, or pnpm gate --only <${stages.join('|')}>; browser takes --full-size or --without-full-size, the others nothing`;
+  if (args.length === 0) {
+    throw new Error(
+      `a whole run holds a benchmark, the full-size stream measurement, which must be allowed first: then \`pnpm gate --full-size\`\n${usage}`,
+    );
+  }
+  const taken =
+    only === undefined
+      ? ['--full-size']
+      : only === 'browser'
+        ? ['--full-size', '--without-full-size']
+        : [];
+  const fits =
+    taken.length === 0
+      ? more.length === 0 && stages.includes(only ?? '')
+      : more.length === 1 && taken.includes(more[0] ?? '');
+  if (!fits) throw new Error(usage);
+  return { only, fullSize: more[0] === '--full-size' };
 }
 
 /** The stages of a whole gate run, in order. */
@@ -183,7 +228,8 @@ export function gateSummary(commit: string, stages: StageResult[]) {
   if (ran !== GATE.join(' ')) throw new Error(`not every stage ran in order: ${ran}`);
   const idle = stages.filter(({ count }) => !(count > 0));
   if (idle.length > 0) throw new Error(`checked nothing: ${idle.map((s) => s.stage).join(' ')}`);
-  return { commit, stages };
+  // A whole run is made only with the benchmark in it.
+  return { commit, fullSizeStream: 'included', stages };
 }
 
 /** What has to be committed before the browser stage can name the server it built. */
@@ -192,7 +238,7 @@ export function uncommittedServer(changes: string[]): string[] {
   const why =
     'The browser stage builds the database server from this checkout and records its commit, so ' +
     'the Rust files may hold no uncommitted change. Commit or set aside these first, or run ' +
-    '`pnpm exec playwright test` for a run that does not count:';
+    '`pnpm exec playwright test --grep-invert @full-size` for a run that does not count:';
   return [why, ...changes];
 }
 

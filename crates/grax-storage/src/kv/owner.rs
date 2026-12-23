@@ -114,6 +114,13 @@ pub(crate) struct StoreOptions {
     /// Whether the engine records statistics for this open. Only a test build can ask for it.
     #[cfg(any(test, feature = "fault-injection"))]
     pub(crate) record_statistics: bool,
+    /// Opens or creates without the engine's log tracking and without the record an open leaves,
+    /// as an earlier build did. Only a test build can ask for it.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) untracked_logs: bool,
+    /// Turns the engine's automatic compaction off, so a test's recorded table files stay.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) no_automatic_compaction: bool,
 }
 
 impl StoreOptions {
@@ -130,6 +137,10 @@ impl StoreOptions {
             wal_flush_trigger_bytes,
             #[cfg(any(test, feature = "fault-injection"))]
             record_statistics: false,
+            #[cfg(any(test, feature = "fault-injection"))]
+            untracked_logs: false,
+            #[cfg(any(test, feature = "fault-injection"))]
+            no_automatic_compaction: false,
         })
     }
 }
@@ -237,6 +248,11 @@ pub(crate) trait DatabaseOwner: Sized {
         expect(dead_code, reason = "only the anchored backup calls it")
     )]
     fn live_table_files(&self) -> Result<Vec<TableFile>, StorageError>;
+    /// Writes what an open must leave durable before the store is handed out: one synced commit
+    /// that changes no row, then a flush, so that a later open can tell that the manifest still
+    /// holds what this open wrote to it. It does not advance `commit_seq`. Only for a store whose
+    /// identity and layout have been accepted.
+    fn record_open(&self) -> Result<(), StorageError>;
     /// Syncs the write-ahead log to disk, so that every commit acknowledged so far is durable.
     fn sync_log(&self) -> Result<(), StorageError>;
     /// Waits for the engine's outstanding flush and compaction jobs for at most `timeout_micros`,

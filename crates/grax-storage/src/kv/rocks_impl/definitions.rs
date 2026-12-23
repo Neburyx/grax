@@ -49,6 +49,12 @@ pub(super) struct StoreResources {
     /// Whether this open records statistics: off unless a test asks for it.
     #[cfg(any(test, feature = "fault-injection"))]
     record_statistics: bool,
+    /// Set by a test that opens or creates a store the way a build without log tracking did.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) untracked_logs: bool,
+    /// Set by a test that must keep every table file it recorded.
+    #[cfg(any(test, feature = "fault-injection"))]
+    no_automatic_compaction: bool,
 }
 
 impl StoreResources {
@@ -73,6 +79,10 @@ impl StoreResources {
             statistics: std::sync::Arc::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             record_statistics: options.record_statistics,
+            #[cfg(any(test, feature = "fault-injection"))]
+            untracked_logs: options.untracked_logs,
+            #[cfg(any(test, feature = "fault-injection"))]
+            no_automatic_compaction: options.no_automatic_compaction,
         }
     }
 
@@ -93,6 +103,7 @@ impl StoreResources {
         options.set_max_write_buffer_size_to_maintain(
             i64::try_from(self.family_buffer).unwrap_or(i64::MAX),
         );
+        limit_compaction(&mut options, self);
         options
     }
 }
@@ -186,17 +197,35 @@ pub(super) const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 =
 /// for one family names that family. The log trigger is soft: past it the engine flushes the
 /// families holding the oldest log and, under atomic flush, the other eligible dirty families with
 /// them, so old log files can be retired. It does not bound replay.
+///
+/// Both forms of log tracking are on, so that the engine refuses a store whose manifest or log
+/// files no longer match what it recorded of its logs. `track_and_verify_wals` has no setter, and
+/// reading it from a string returns a new `Options`, so it comes first and everything else is set
+/// on the result.
 pub(super) fn recovery_options(
     wal_flush_trigger_bytes: u64,
     resources: &StoreResources,
-) -> Options {
-    let mut options = Options::default();
+) -> Result<Options, rocksdb::Error> {
+    let track = tracks_logs(resources);
+    let mut options =
+        Options::default().get_options_from_string(format!("track_and_verify_wals={track}"))?;
+    options.set_track_and_verify_wals_in_manifest(track);
     options.set_write_buffer_manager(&resources.write_buffers);
     record_statistics(&mut options, resources);
     options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);
     options.set_atomic_flush(true);
     options.set_max_total_wal_size(wal_flush_trigger_bytes);
-    options
+    Ok(options)
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+fn tracks_logs(_resources: &StoreResources) -> bool {
+    true
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn tracks_logs(resources: &StoreResources) -> bool {
+    !resources.untracked_logs
 }
 
 /// A test build that asks for it records the engine's statistics and keeps the options that own them.
@@ -211,13 +240,24 @@ fn record_statistics(options: &mut Options, resources: &StoreResources) {
 #[cfg(not(any(test, feature = "fault-injection")))]
 fn record_statistics(_options: &mut Options, _resources: &StoreResources) {}
 
+#[cfg(not(any(test, feature = "fault-injection")))]
+fn limit_compaction(_options: &mut Options, _resources: &StoreResources) {}
+
+/// Keeps flushed tables in place for a test: a released snapshot can otherwise rewrite one.
+#[cfg(any(test, feature = "fault-injection"))]
+fn limit_compaction(options: &mut Options, resources: &StoreResources) {
+    if resources.no_automatic_compaction {
+        options.set_disable_auto_compactions(true);
+    }
+}
+
 /// Creating open for a path that must not hold a store: the engine itself refuses an existing one.
 pub(super) fn create_native(
     path: &Path,
     wal_flush_trigger_bytes: u64,
     resources: &StoreResources,
 ) -> Result<NativeDb, rocksdb::Error> {
-    let mut options = recovery_options(wal_flush_trigger_bytes, resources);
+    let mut options = recovery_options(wal_flush_trigger_bytes, resources)?;
     options.create_if_missing(true);
     options.create_missing_column_families(true);
     options.set_error_if_exists(true);
@@ -330,7 +370,8 @@ pub(super) fn open_native(
             path.display()
         )));
     }
-    let mut options = recovery_options(wal_flush_trigger_bytes, resources);
+    let mut options = recovery_options(wal_flush_trigger_bytes, resources)
+        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))?;
     options.create_if_missing(false);
     options.create_missing_column_families(false);
     NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))
@@ -353,7 +394,7 @@ pub(super) fn destroy_native(path: &Path) -> Result<(), rocksdb::Error> {
 #[cfg(test)]
 pub(super) fn open_or_create_native(path: &Path) -> Result<NativeDb, rocksdb::Error> {
     let resources = default_resources();
-    let mut options = recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &resources);
+    let mut options = recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &resources)?;
     options.create_if_missing(true);
     options.create_missing_column_families(true);
     NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(&resources))

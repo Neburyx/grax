@@ -56,6 +56,15 @@ pub enum CreateStep {
     AfterInitCommit,
 }
 
+/// A point inside the record an open writes before it returns the store: before its synced commit,
+/// between that commit and the flush, and once the flush is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenRecordStep {
+    BeforeWrite,
+    BeforeFlush,
+    AfterFlush,
+}
+
 /// Where a maintenance run can be held for a test, in the order a run reaches them: with the lane
 /// just won and reads still admitted, with reads just closed and the open reads counted but not yet
 /// judged, inside the run with the lane held and new reads refused, or just after the lane is
@@ -186,6 +195,14 @@ pub(crate) enum CreateAction {
     PlantUnusableLock(std::path::PathBuf),
 }
 
+/// What an armed open-record step does when the open reaches it.
+#[derive(Debug)]
+pub(crate) enum OpenRecordAction {
+    Fail,
+    /// Publishes the marker beside the target, then ends the process.
+    Abort(std::path::PathBuf),
+}
+
 /// The one-shot commit failure that is armed: a payload returned verbatim, or a status the backend
 /// classifies. The two forms share one slot, so arming either replaces whichever was armed.
 #[derive(Debug)]
@@ -208,6 +225,7 @@ struct FaultState {
     commit_failure: Mutex<Option<CommitFailure>>,
     after_commit_failure: std::sync::atomic::AtomicBool,
     create_step: Mutex<Option<(CreateStep, CreateAction)>>,
+    open_record: Mutex<Option<(OpenRecordStep, OpenRecordAction)>>,
     no_space_remaining_bytes: Mutex<Option<u64>>,
     intermittent_commit_failure_armed: std::sync::atomic::AtomicBool,
     blocked_commit: Mutex<BlockedCommitState>,
@@ -292,6 +310,35 @@ impl FaultPlan {
     ) {
         *self.state.create_step.lock().unwrap() =
             Some((step, CreateAction::PlantUnusableLock(store.into())));
+    }
+
+    /// Arm exactly one future open to fail at `step` of the record it writes. One-shot, and it
+    /// replaces any earlier open-record arm.
+    pub fn arm_open_record_failure(&self, step: OpenRecordStep) {
+        *self.state.open_record.lock().unwrap() = Some((step, OpenRecordAction::Fail));
+    }
+
+    /// Arm exactly one future open to end its process at `step` of the record it writes, after
+    /// publishing a marker file at `marker` (beside the target). For a child process only.
+    pub fn arm_open_record_abort(
+        &self,
+        step: OpenRecordStep,
+        marker: impl Into<std::path::PathBuf>,
+    ) {
+        *self.state.open_record.lock().unwrap() =
+            Some((step, OpenRecordAction::Abort(marker.into())));
+    }
+
+    /// Consumed at each open-record step: the armed action when it is for `step`.
+    pub(crate) fn take_open_record(&self, step: OpenRecordStep) -> Option<OpenRecordAction> {
+        let mut armed = self.state.open_record.lock().unwrap();
+        match armed.take() {
+            Some((at, action)) if at == step => Some(action),
+            other => {
+                *armed = other;
+                None
+            }
+        }
     }
 
     /// Consumed by the selected implementation at each create step: the armed action when it is for

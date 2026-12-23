@@ -68,7 +68,7 @@ pub(super) fn tree_contents(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 /// Create a store at `path` holding the expected families minus `skip` plus `extra`, then close it.
 pub(super) fn fabricate_store(path: &Path, skip: Option<&str>, extra: Option<&str>) {
     let resources = default_resources();
-    let mut options = recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &resources);
+    let mut options = recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &resources).unwrap();
     options.create_if_missing(true);
     options.create_missing_column_families(true);
     let descriptors: Vec<_> = family_names()

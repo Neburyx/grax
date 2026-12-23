@@ -959,6 +959,103 @@ impl Database {
         )
     }
 
+    /// **Test seam**: [`Database::open`] with `plan` attached to the store before the open writes
+    /// its record, so that record's write and flush can be failed or ended.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn open_with_fault_plan_for_test(
+        path: impl AsRef<Path>,
+        plan: FaultPlan,
+    ) -> Result<Self, StorageError> {
+        let memory = MemoryConfig::default();
+        Self::open_admitted(
+            path.as_ref(),
+            WriteLimits::default(),
+            memory,
+            RecoveryConfig::default(),
+            Box::new(NoopEffectsSink),
+            None,
+            MemoryGovernor::new(memory.total_ceiling),
+            |_| {},
+            |owner| owner.attach_fault_plan_for_test(plan),
+        )
+    }
+
+    /// **Test seam**: [`Database::create`] with the engine's automatic compaction off and, unless
+    /// `tracked`, without its log tracking, as an earlier build created a store.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn create_uncompacted_for_test(
+        path: impl AsRef<Path>,
+        tracked: bool,
+    ) -> Result<Self, StorageError> {
+        let memory = MemoryConfig::default();
+        Self::create_admitted(
+            path.as_ref(),
+            WriteLimits::default(),
+            Budget {
+                governor: MemoryGovernor::new(memory.total_ceiling),
+                memory,
+            },
+            RecoveryConfig::default(),
+            Box::new(NoopEffectsSink),
+            |target, mut options| {
+                options.untracked_logs = !tracked;
+                options.no_automatic_compaction = true;
+                SelectedDatabaseOwner::create(target, options)
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// **Test seam**: [`Database::open`] with the engine's automatic compaction off and, unless
+    /// `tracked`, as [`Database::open_untracked_for_test`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn open_uncompacted_for_test(
+        path: impl AsRef<Path>,
+        tracked: bool,
+    ) -> Result<Self, StorageError> {
+        Self::open_adjusted_for_test(path.as_ref(), |options| {
+            options.untracked_logs = !tracked;
+            options.no_automatic_compaction = true;
+        })
+    }
+
+    /// **Test seam**: [`Database::open`] as an earlier build opened a store: without the engine's
+    /// log tracking and without an open record.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn open_untracked_for_test(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_adjusted_for_test(path.as_ref(), |options| options.untracked_logs = true)
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn open_adjusted_for_test(
+        path: &Path,
+        adjust: impl FnOnce(&mut StoreOptions),
+    ) -> Result<Self, StorageError> {
+        let memory = MemoryConfig::default();
+        Self::open_admitted(
+            path,
+            WriteLimits::default(),
+            memory,
+            RecoveryConfig::default(),
+            Box::new(NoopEffectsSink),
+            None,
+            MemoryGovernor::new(memory.total_ceiling),
+            adjust,
+            |_| {},
+        )
+    }
+
+    /// **Test seam**: flushes every family that holds unflushed rows, as one atomic flush.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn flush_for_test(&self) -> Result<(), StorageError> {
+        self.core.owner.flush_families_for_test()
+    }
+
     /// **Test seam**: [`Database::create_with_fault_plan_for_test`] on a governor the caller
     /// supplies (its ceiling is the default ceiling), so a test keeps a clone and can read what a
     /// failed create left reserved. Gated like the other seams.
@@ -1477,6 +1574,33 @@ impl Database {
         observe: Option<&mut OpenObservation>,
         governor: MemoryGovernor,
     ) -> Result<Self, StorageError> {
+        Self::open_admitted(
+            path,
+            limits,
+            memory,
+            recovery,
+            effects_sink,
+            observe,
+            governor,
+            |_| {},
+            |_| {},
+        )
+    }
+
+    /// The open behind [`Database::open_inner`] and the test seams, which differ only in the store
+    /// options and in what the owner is given before it writes its open record.
+    #[allow(clippy::too_many_arguments)]
+    fn open_admitted(
+        path: &Path,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        recovery: RecoveryConfig,
+        effects_sink: Box<dyn EffectsSink>,
+        observe: Option<&mut OpenObservation>,
+        governor: MemoryGovernor,
+        adjust: impl FnOnce(&mut StoreOptions),
+        before_record: impl FnOnce(&mut SelectedDatabaseOwner),
+    ) -> Result<Self, StorageError> {
         memory.validate(&limits)?;
         recovery.validate()?;
         let path = path.to_path_buf();
@@ -1484,11 +1608,9 @@ impl Database {
         let admission = DatabaseAdmission::acquire(target)?;
         SelectedDatabaseLifecycle::validate_open(admission.target())?;
         let reservations = FixedReservations::take(governor, &memory)?;
-        let owner = SelectedDatabaseOwner::open_observed(
-            admission.target(),
-            store_options(&memory, &recovery)?,
-            observe,
-        )?;
+        let mut options = store_options(&memory, &recovery)?;
+        adjust(&mut options);
+        let mut owner = SelectedDatabaseOwner::open_observed(admission.target(), options, observe)?;
         let target_kind = admission.target().kind();
         let uuid = {
             let snapshot = owner.begin_read()?;
@@ -1502,6 +1624,10 @@ impl Database {
             }
             uuid
         };
+        // Admission has made its rejections, so a store it refuses gets no record. Writing the record
+        // can still fail the open, after it has written.
+        before_record(&mut owner);
+        owner.record_open()?;
         let path = admission.target().lock_identity().to_path_buf();
         let path_lock = admission.into_path_lock();
         Ok(Self::assemble(

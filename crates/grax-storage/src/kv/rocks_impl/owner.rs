@@ -219,6 +219,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.live_tables()
     }
 
+    fn record_open(&self) -> Result<(), StorageError> {
+        self.write_open_record()
+    }
+
     fn sync_log(&self) -> Result<(), StorageError> {
         #[cfg(any(test, feature = "fault-injection"))]
         self.close_sync_hook()?;
@@ -1301,6 +1305,33 @@ mod tests {
         native.delete(b"reserved-key").unwrap();
         drop(native);
         assert_reopens_with_id(&path, id);
+    }
+
+    #[test]
+    fn a_refused_default_family_or_engine_identity_leaves_no_open_record() {
+        let default_row = |path: &std::path::Path| {
+            let native =
+                open_native(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
+            raw_default_put(&native, b"reserved-key", b"reserved-value");
+        };
+        let identity = |path: &std::path::Path| set_meta(path, tables::M_STORAGE_ENGINE, None);
+        for damage in [&default_row as &dyn Fn(&std::path::Path), &identity] {
+            let dir = ScratchDir::new();
+            let path = dir.store();
+            drop(Database::create(&path).unwrap());
+            damage(&path);
+            // The first refusal has replayed the log into tables, so a later one adds a table
+            // only if it wrote a record.
+            let refused = || {
+                expect_err(Database::open(&path));
+                tree_contents(&path)
+                    .keys()
+                    .filter(|name| name.extension().is_some_and(|kind| kind == "sst"))
+                    .count()
+            };
+            let held = refused();
+            assert_eq!(refused(), held);
+        }
     }
 
     #[test]

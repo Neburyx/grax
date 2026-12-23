@@ -40,7 +40,7 @@ pub use db::{
 pub use gate::{WriteGateTurns, WriteGateWaiters};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
-pub use kv::fault::{CloseFaultPoint, CreateStep, FaultPlan, FaultStatusKind};
+pub use kv::fault::{CloseFaultPoint, CreateStep, FaultPlan, FaultStatusKind, OpenRecordStep};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::fault::{

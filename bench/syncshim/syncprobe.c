@@ -1,8 +1,10 @@
 /*
- * The probe for the filter.
+ * The probe for the filter and the tracer.
  *
  *   syncprobe run plain|filtered DIR   every route, with its expected outcome
  *   syncprobe threads plain|filtered   the filter state of every thread
+ *   syncprobe waits DIR                a known set of sync calls, then exit status 3
+ *   syncprobe entry int80|x32          one call through that entry
  *   syncprobe fd-closed N              exit 0 if descriptor N is closed, 1 if open
  *   syncprobe sync-stdin DIR PROGRAM [ARG...]
  *
@@ -415,6 +417,62 @@ static int run_threads(int filtered) {
     return !(seen == THREADS + 1 && matching == seen);
 }
 
+static void *two_fdatasyncs(void *argument) {
+    int fd = *(int *)argument;
+    if (fdatasync(fd) != 0 || fdatasync(fd) != 0)
+        die("fdatasync");
+    return NULL;
+}
+
+static void wait_child(pid_t pid) {
+    int status;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        die("a child failed");
+}
+
+/*
+ * fsync 4 (one failed), fdatasync 2, sync_file_range 1, syncfs 1, msync 1, sync 0: from the main
+ * thread, a later thread, a forked child and an exec'd child.
+ */
+static int run_waits(void) {
+    alarm(BOUND_SECONDS * 3);
+    int fd = plain_file();
+    for (int i = 0; i < 3; i++)
+        if (fsync(fd) != 0)
+            die("fsync");
+    if (fsync(-1) == 0)
+        return 2; /* under a filter, which this run must not be */
+
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, two_fdatasyncs, &fd) != 0 || pthread_join(thread, NULL) != 0)
+        die("thread");
+
+    pid_t forked = fork();
+    if (forked < 0)
+        die("fork");
+    if (forked == 0)
+        _exit(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE) != 0);
+    wait_child(forked);
+
+    pid_t execed = fork();
+    if (execed < 0)
+        die("fork");
+    if (execed == 0) {
+        execl("/proc/self/exe", "syncprobe", "map", scratch, (char *)NULL);
+        _exit(2);
+    }
+    wait_child(execed);
+    return 3;
+}
+
+static int run_map(void) {
+    int fd = plain_file();
+    void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (page == MAP_FAILED || msync(page, 4096, MS_SYNC) != 0 || syncfs(fd) != 0)
+        die("msync or syncfs");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *command = argc > 1 ? argv[1] : "";
 
@@ -434,6 +492,19 @@ int main(int argc, char **argv) {
     }
     if (argc == 3 && strcmp(command, "threads") == 0)
         return run_threads(strcmp(argv[2], "filtered") == 0);
+    if (argc == 3 && strcmp(command, "entry") == 0) {
+        no_dump();
+        strcmp(argv[2], "x32") == 0 ? entry_x32() : entry_int80();
+        return 0;
+    }
+    if (argc == 3 && strcmp(command, "waits") == 0) {
+        scratch = argv[2];
+        return run_waits();
+    }
+    if (argc == 3 && strcmp(command, "map") == 0) {
+        scratch = argv[2];
+        return run_map();
+    }
     if (argc == 3 && strcmp(command, "fd-closed") == 0)
         return !(fcntl(atoi(argv[2]), F_GETFD) < 0 && errno == EBADF);
     if (argc >= 4 && strcmp(command, "sync-stdin") == 0) {

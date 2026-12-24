@@ -1,18 +1,23 @@
 //! Backend-neutral fault-injection vocabulary. A `FaultPlan` is a live, `Clone`-able handle: a test
 //! arms it after construction, and the selected implementation consumes it at its own create steps
 //! (before the leaf is reserved, after it is reserved, after the engine has created the store, and
-//! after the initialization commit is durable), around its commit, and at four points of a
-//! maintenance run (once its write lane is held, once reads are closed, inside the run, and just
-//! after its write lane is released), where a maintenance report reads its figures, and at the result of each flush and compaction step.
+//! after the initialization commit is durable), around its commit, and at five points of a
+//! maintenance run (once its write lane is held, once reads are closed, inside the run, between a
+//! family's flush and its compaction, and just after its write lane is released), where a
+//! maintenance report reads its figures, and at the result of each flush and compaction step.
 //! Inactive by default. Its capabilities include a one-shot failure or process abort at a step of
 //! the create (an abort publishes a marker file beside the target first, and is for a child process
-//! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped status the
-//! backend classifies as it would a real one), a one-shot failure reported after the engine applied a
-//! write session's commit (not a partial sync, which is not modeled), a persistent semantic no-space byte budget, a
-//! persistent intermittent commit failure, a persistent blocked-commit barrier with both
-//! counter-poll and blocking-wait observation, a one-shot named-thread commit panic, and a one-shot
-//! durability-stage panic, a one-shot hold of a maintenance run at one of four points, and persistent answers for the
-//! figures of a maintenance report (a value, no value, or a failed reading), and a one-shot failure of the Nth maintenance step of a kind, and a one-shot run out of a run's limit right after the Nth step of a kind passed its check, and a one-shot failure of the Nth listing of the live table files. Each capability landed alongside its own first real caller -- no unused
+//! only), a one-shot commit failure (with a caller-supplied payload, or with an engine-shaped
+//! status the backend classifies as it would a real one), a one-shot failure reported after the
+//! engine applied a write session's commit (not a partial sync, which is not modeled), a persistent
+//! semantic no-space byte budget, a persistent intermittent commit failure, a persistent
+//! blocked-commit barrier with both counter-poll and blocking-wait observation, a one-shot
+//! named-thread commit panic, and a one-shot durability-stage panic, a one-shot hold of a
+//! maintenance run at one of five points, and persistent answers for the figures of a maintenance
+//! report (a value, no value, or a failed reading), and a one-shot failure of the Nth maintenance
+//! step of a kind, and a one-shot stop of a run right after the Nth step of a kind passed its check
+//! (by its token, or without one by its limit), and a one-shot failure of the Nth listing of the
+//! live table files. Each capability landed alongside its own first real caller -- no unused
 //! capability was ever added ahead of its consumer.
 
 use std::sync::Arc;
@@ -80,13 +85,14 @@ pub enum OpenRecordStep {
 
 /// Where a maintenance run can be held for a test, in the order a run reaches them: with the lane
 /// just won and reads still admitted, with reads just closed and the open reads counted but not yet
-/// judged, inside the run with the lane held and new reads refused, or just after the lane is
-/// released, before the maintenance claim ends.
+/// judged, inside the run with the lane held and new reads refused, between a family's flush and
+/// its compaction, or just after the lane is released, before the maintenance claim ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenancePoint {
     LaneHeld,
     ReadsClosed,
     InRun,
+    BetweenSteps,
     AfterLaneRelease,
 }
 
@@ -97,6 +103,7 @@ impl MaintenancePoint {
             Self::AfterLaneRelease => 1,
             Self::LaneHeld => 2,
             Self::ReadsClosed => 3,
+            Self::BetweenSteps => 4,
         }
     }
 }
@@ -248,7 +255,7 @@ struct FaultState {
     commit_panic_fired: std::sync::atomic::AtomicBool,
     durability_stage_panic_payload: Mutex<Option<String>>,
     durability_stage_panic_armed: std::sync::atomic::AtomicBool,
-    maintenance_pauses: Mutex<[Option<Arc<Rendezvous>>; 4]>,
+    maintenance_pauses: Mutex<[Option<Arc<Rendezvous>>; 5]>,
     figure_answers: Mutex<std::collections::HashMap<(FigureProperty, usize), FigureAnswer>>,
     headroom_answer: Mutex<Option<FigureAnswer>>,
     step_failure: Mutex<Option<StepFailure>>,
@@ -702,17 +709,17 @@ impl FaultPlan {
         });
     }
 
-    /// Arm the run limit to run out right after the `skip + 1`th step of kind `step`, counted from
-    /// now across every run sharing this plan, has passed its limit check: that step still runs,
-    /// the next check stops the run. No clock is involved. One-shot; a later call replaces one not
-    /// yet fired.
+    /// Arm a run to stop right after the `skip + 1`th step of kind `step`, counted from now across
+    /// every run sharing this plan, has passed its check: that step still runs, the next check
+    /// stops the run. A run with a cancellation token has its token cancelled; any other has its
+    /// limit run out. No clock is involved. One-shot; a later call replaces one not yet fired.
     pub fn arm_run_expiry_after_admission(&self, step: MaintenanceStep, skip: u64) {
         *self.state.run_expiry.lock().unwrap() = Some((step, skip));
     }
 
-    /// Consumed by the selected implementation once per step that passed its limit check: counts
-    /// the step against the armed expiry and returns whether the run's limit runs out now.
-    /// `pub(crate)`.
+    /// Consumed by the selected implementation once per step that passed its check: counts the
+    /// step against the armed expiry and returns whether the run is to stop now, by its token or,
+    /// without one, by its limit. `pub(crate)`.
     pub(crate) fn take_run_expiry(&self, step: MaintenanceStep) -> bool {
         let mut armed = self.state.run_expiry.lock().unwrap();
         match armed.as_mut().filter(|(armed_step, _)| *armed_step == step) {

@@ -1,5 +1,6 @@
-//! A cancellation token ends a compaction before its run begins and a backup before it is
-//! published, and a cancelled call holds nothing. Platforms with anchored copy only.
+//! A cancellation token ends a compaction before its run begins, or between its engine steps, and
+//! a backup before it is published, and a cancelled call holds nothing. Platforms with anchored
+//! copy only.
 #![cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #![forbid(unsafe_code)]
 
@@ -9,6 +10,8 @@ mod backup_support;
     reason = "these tests use only part of the contender helpers"
 )]
 mod contender;
+#[path = "operator_stop/step_stop.rs"]
+mod step_stop;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -19,7 +22,7 @@ use grax_core::{CancellationToken, Deadline, MemoryOwner};
 use grax_storage::{
     BackupLimits, BackupProbe, BackupStep, Database, FaultPlan, IndexScheduler, MaintenanceCause,
     MaintenanceEnd, MaintenanceError, MaintenanceLimits, MaintenancePoint, MaintenanceReport,
-    PublicationStep, SchedulerConfig, SchedulerState, StepHook, StorageError,
+    MaintenanceStage, PublicationStep, SchedulerConfig, SchedulerState, StepHook, StorageError,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -353,7 +356,7 @@ fn a_token_cancelled_after_the_drain_keeps_the_run_from_beginning() {
 }
 
 #[test]
-fn once_the_run_has_begun_the_token_is_not_read() {
+fn a_token_cancelled_as_the_run_begins_stops_it_before_its_first_step() {
     let (mut owned, plan) = create("stop-begun");
     let db: &Database = owned.handle_mut();
     let scheduler = attach_scheduler(db);
@@ -369,10 +372,11 @@ fn once_the_run_has_begun_the_token_is_not_read() {
         token.cancel();
         in_run.release();
         let report = outcome_rx.recv_timeout(WITHIN).unwrap().unwrap();
-        assert!(
-            matches!(report.end, MaintenanceEnd::Completed(_)),
-            "{report:?}"
-        );
+        let MaintenanceEnd::Stopped { at, files_changed } = report.end else {
+            panic!("expected a stopped run, got {report:?}");
+        };
+        assert_eq!((at.pass, at.stage), (1, MaintenanceStage::Flush));
+        assert_eq!(files_changed, Ok(false));
     });
     assert_released(db);
     assert_runs_again(db);

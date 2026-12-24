@@ -48,7 +48,8 @@ pub enum MaintenanceEnd {
     /// Every family was flushed and compacted until a pass left the table files as it found them,
     /// or the pass limit was reached.
     Completed(MaintenanceOutcome),
-    /// The run limit ran out before the run was over. It never claims a fixed point.
+    /// The run limit ran out, or the call's token was cancelled, before the run was over. It never
+    /// claims a fixed point.
     Stopped {
         /// The step that was not started.
         at: StoppedAt,
@@ -70,7 +71,8 @@ pub enum MaintenanceStage {
 /// The step a stopped run did not start. Passes are numbered from 1. A stop names the pass in
 /// which the failed check happened, so a stop between passes (the check before the next pass)
 /// names that next pass, with the first family and [`MaintenanceStage::Flush`]. A limit that has
-/// run out by the time the run begins stops at pass 1, the first family and `Flush`.
+/// run out, or a token cancelled, by the time the run begins stops at pass 1, the first family and
+/// `Flush`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoppedAt {
     pub pass: u32,
@@ -107,10 +109,10 @@ pub struct MaintenanceReport {
     /// began: the wait for the write lane and for open reads to end, never the run itself.
     pub waited: Duration,
     /// From the same instant until the figures were read, so the wait, the run and the figures. It
-    /// does not include handing the lane back. When the run was stopped by its limit this still
-    /// includes the table-file comparison that follows the stop and the reading of the figures,
-    /// whose cost the run limit does not bound, so it can exceed `waited` plus the limit by more
-    /// than one step.
+    /// does not include handing the lane back. When the run was stopped, by its limit or its
+    /// token, this still includes the table-file comparison that follows the stop and the reading
+    /// of the figures. The run limit does not bound their cost, so it can exceed `waited` plus the
+    /// limit by more than one step.
     pub duration: Duration,
     /// The bytes a compaction could still give back: the engine's table-file bytes summed over
     /// every family, minus its estimate of live data summed over every family, clamped at zero once

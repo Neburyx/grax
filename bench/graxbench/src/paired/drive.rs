@@ -2,7 +2,7 @@
 //! through either write path, and what the store must hold after each, computed from the input
 //! alone by a process that opens no store.
 
-use std::{ops::Range, path::Path};
+use std::{collections::BTreeSet, ops::Range, path::Path, time::Duration};
 
 use grax_core::{EdgeId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::Database;
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     gate::{Cell, Mode},
     identity::Host,
+    lookup::{check_sample, distinct_nodes, expected_answers, read_sample, Answers, Observation},
     observe::{open_observed, Sources},
     second::{
         Base, Edge, Grouping, Interval, Loaded, Payload, Property, State, StateBuilder, Stream,
@@ -78,6 +79,14 @@ pub enum Phase {
         edges_per_commit: u64,
         end: u64,
     },
+    /// The engine's full `maintain`.
+    Maintain {},
+    /// A fixed sample of one-hop adjacency lookups, which changes nothing.
+    Lookup {
+        observation: Observation,
+        seed: u64,
+        count: u64,
+    },
 }
 
 /// What the store must hold at one point, and the grouping of the commits that led there from the
@@ -96,7 +105,10 @@ pub struct Expected {
     input: Input,
     phases: Vec<Phase>,
     base: Base,
+    /// One per `apply` phase.
     after: Vec<Point>,
+    /// One per lookup phase.
+    answers: Vec<Answers>,
 }
 
 /// Adds one commit to a grouping digest: its number, the first edge it created and how many.
@@ -114,27 +126,61 @@ pub fn expect(input: &Input, phases: &[Phase]) -> Outcome<Expected> {
     let mut loaded = input.loaded(&stream)?;
     let base = Interval::new(&stream, loaded, 1, input.loaded)?.base;
     let mut after = Vec::new();
-    for &Phase::Apply {
-        edges_per_commit,
-        end,
-        ..
-    } in phases
-    {
-        let interval = Interval::new(&stream, loaded, edges_per_commit, end)?;
-        let grouping = interval.commits().fold(0, |digest, (commit, edges)| {
-            grouped(digest, commit, edges.start, edges.end - edges.start)
-        });
-        after.push(Point {
-            at: interval.end,
-            grouping,
-        });
-        loaded = interval.after();
+    let mut answers = Vec::new();
+    // What a lookup follows: whether the phase just before it wrote edges, and whether the last
+    // phase that was not a lookup was `maintain`.
+    let (mut burst, mut compacted) = (false, false);
+    let mut seeds = BTreeSet::new();
+    let mut held = input.loaded;
+    for &phase in phases {
+        match phase {
+            Phase::Apply {
+                edges_per_commit,
+                end,
+                ..
+            } => {
+                let interval = Interval::new(&stream, loaded, edges_per_commit, end)?;
+                let grouping = interval.commits().fold(0, |digest, (commit, edges)| {
+                    grouped(digest, commit, edges.start, edges.end - edges.start)
+                });
+                after.push(Point {
+                    at: interval.end,
+                    grouping,
+                });
+                loaded = interval.after();
+                // A phase that writes nothing is no burst.
+                burst = end > held;
+                compacted &= !burst;
+                held = end;
+            }
+            Phase::Maintain {} => (burst, compacted) = (false, true),
+            Phase::Lookup {
+                observation,
+                seed,
+                count,
+            } => {
+                let made = match observation {
+                    Observation::PostBurst => burst,
+                    Observation::AfterCompaction => compacted,
+                };
+                burst = false;
+                if !made {
+                    return Err("a lookup names an observation the phases do not make".into());
+                }
+                check_sample(seed, count)?;
+                if !seeds.insert(seed) {
+                    return Err("two lookup phases use one seed".into());
+                }
+                answers.push(expected_answers(&stream, held, seed, count));
+            }
+        }
     }
     Ok(Expected {
         input: input.clone(),
         phases: phases.to_vec(),
         base,
         after,
+        answers,
     })
 }
 
@@ -340,7 +386,11 @@ pub fn drive(
         return Err("the expectations were made for another input or phase list".into());
     }
     let stream = cell.input.stream()?;
-    let mut opened = open_observed(path, &cell.settings, mode, sources)?;
+    let opening = Sources {
+        clock: &mut *sources.clock,
+        read: sources.read,
+    };
+    let mut opened = open_observed(path, &cell.settings, mode, opening)?;
     // Only the count: reading the rows here would fill the caches the run is about to use.
     let commits = stream_commits(opened.commit_seq()?)?;
     if commits != expected.base.commits {
@@ -355,31 +405,72 @@ pub fn drive(
     }
 
     // The fresh-open value ends here, so nothing can warm the store after a write.
-    let database = opened.hand_over();
+    let mut database = opened.hand_over();
     let mut from = cell.input.loaded;
+    let mut commits = expected.base.commits;
     let mut groupings = Vec::new();
-    let mut written_by = Vec::new();
-    for &Phase::Apply {
-        write_path,
-        edges_per_commit,
-        end,
-    } in &cell.phases
-    {
-        if edges_per_commit == 0 || end < from || end > stream.edges() {
-            return Err("not a phase of this stream".into());
+    let mut answers = expected.answers.iter();
+    for &phase in &cell.phases {
+        match phase {
+            Phase::Apply {
+                write_path,
+                edges_per_commit,
+                end,
+            } => {
+                if edges_per_commit == 0 || end < from || end > stream.edges() {
+                    return Err("not a phase of this stream".into());
+                }
+                let mut grouping = 0;
+                for ids in runs(from..end, edges_per_commit) {
+                    let (sequence, first, count) = commit(&database, &stream, ids, write_path)?;
+                    commits = sequence - DRIVER_COMMITS;
+                    grouping = grouped(grouping, commits, first, count);
+                }
+                groupings.push(grouping);
+                from = end;
+                let path = match write_path {
+                    WritePath::Ordinary => "ordinary",
+                    WritePath::Ingest => "ingest",
+                };
+                report +=
+                    &format!("phase apply {path} commits {commits} grouping {grouping:016x}\n");
+            }
+            Phase::Maintain {} => {
+                arm::maintain(&mut database)?;
+                report += "phase maintain\n";
+            }
+            Phase::Lookup {
+                observation,
+                seed,
+                count,
+            } => {
+                let wanted = *answers.next().ok_or("a lookup with no expected answers")?;
+                let name = observation.name();
+                // A warm-up leaves no cache state a post-burst read could be compared by.
+                if cell.warm && observation == Observation::PostBurst {
+                    report += &format!("phase lookup {name} n/a warmed\n");
+                    continue;
+                }
+                let clock: Option<&mut dyn FnMut() -> Duration> = match mode {
+                    Mode::Check => None,
+                    Mode::Measure(_) => Some(&mut *sources.clock),
+                };
+                let (found, p99) = read_sample(&database, stream.nodes(), seed, count, clock)?;
+                if found != wanted {
+                    return Err("the lookups did not return the expected answers".into());
+                }
+                report += &format!(
+                    "phase lookup {name} seed {seed} count {count} distinct {} distribution \
+                     uniform-nodes edges {} digest {:016x}\n",
+                    distinct_nodes(seed, count, stream.nodes()),
+                    found.edges,
+                    found.digest
+                );
+                if let Some(p99) = p99 {
+                    report += &format!("lookup_p99_nanos {}\n", p99.as_nanos());
+                }
+            }
         }
-        let mut grouping = 0;
-        for ids in runs(from..end, edges_per_commit) {
-            let (sequence, first, count) = commit(&database, &stream, ids, write_path)?;
-            let number = sequence - DRIVER_COMMITS;
-            grouping = grouped(grouping, number, first, count);
-        }
-        groupings.push(grouping);
-        written_by.push(match write_path {
-            WritePath::Ordinary => "ordinary",
-            WritePath::Ingest => "ingest",
-        });
-        from = end;
     }
     drop(database);
 
@@ -395,12 +486,6 @@ pub fn drive(
         .eq(expected.after.iter().map(|point| &point.grouping))
     {
         return Err("the commits were not grouped as expected".into());
-    }
-    for ((path, grouping), point) in written_by.iter().zip(&groupings).zip(&expected.after) {
-        report += &format!(
-            "phase apply {path} commits {} grouping {grouping:016x}\n",
-            point.at.commits
-        );
     }
     let state = found.state;
     report += &format!(
@@ -596,6 +681,188 @@ pub(in crate::paired) mod tests {
         let mut other = cell.clone();
         other.input.payload = Payload::OneProperty;
         assert!(verify(&path, &cell.settings, &expected(&other)).is_err());
+    }
+
+    fn lookup(observation: Observation, seed: u64) -> Phase {
+        Phase::Lookup {
+            observation,
+            seed,
+            count: 12,
+        }
+    }
+
+    fn with_lookups(warm: bool) -> Cell {
+        let mut cell = cell(warm);
+        cell.phases = vec![
+            apply(WritePath::Ordinary, 4, 23),
+            lookup(Observation::PostBurst, 7),
+            apply(WritePath::Ingest, 6, 40),
+            lookup(Observation::PostBurst, 8),
+            Phase::Maintain {},
+            lookup(Observation::AfterCompaction, 9),
+            lookup(Observation::AfterCompaction, 10),
+        ];
+        cell
+    }
+
+    fn lines<'a>(report: &'a str, start: &str) -> Vec<&'a str> {
+        report
+            .lines()
+            .filter(|line| line.starts_with(start))
+            .collect()
+    }
+
+    #[test]
+    fn lookups_find_the_expected_answers_and_change_nothing() {
+        let scratch = Scratch::new("lookups");
+        let cell = with_lookups(false);
+        let expected = expected(&cell);
+        // The first sample is taken at 23 edges and the others at all 40.
+        let stream = cell.input.stream().unwrap();
+        let at = |edges, seed| expected_answers(&stream, edges, seed, 12);
+        assert_eq!(
+            expected.answers,
+            [at(23, 7), at(40, 8), at(40, 9), at(40, 10)]
+        );
+        assert_ne!(at(23, 7), at(40, 7));
+        let path = loaded(&scratch, &cell);
+        // The run ends by comparing the whole store, so the lookups and `maintain` changed nothing.
+        let report = run(&path, &cell, &expected).unwrap();
+        let line = |name: &str, seed: u64, answers: Answers| {
+            format!(
+                "phase lookup {name} seed {seed} count 12 distinct {} distribution uniform-nodes \
+                 edges {} digest {:016x}",
+                distinct_nodes(seed, 12, stream.nodes()),
+                answers.edges,
+                answers.digest
+            )
+        };
+        assert_eq!(
+            lines(&report, "phase lookup"),
+            [
+                line("post_burst", 7, expected.answers[0]),
+                line("post_burst", 8, expected.answers[1]),
+                line("after_compaction", 9, expected.answers[2]),
+                line("after_compaction", 10, expected.answers[3]),
+            ]
+        );
+        assert!(!report.contains("nanos"), "{report}");
+    }
+
+    #[test]
+    fn measuring_times_each_lookup_and_reports_the_p99() {
+        let scratch = Scratch::new("timed");
+        let mut cell = cell(false);
+        cell.phases = vec![
+            apply(WritePath::Ordinary, 4, 23),
+            lookup(Observation::PostBurst, 7),
+        ];
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        // The n-th reading is n later than the one before, so the k-th lookup takes 2k + 2: 4, 6
+        // and so on up to 26.
+        let (mut reading, mut calls) = (0, 0);
+        let sources = Sources {
+            clock: &mut || {
+                calls += 1;
+                reading += calls;
+                Duration::from_nanos(reading)
+            },
+            read: &|_| Err(io::ErrorKind::NotFound.into()),
+        };
+        let mode = measuring(&cell);
+        let report = drive(&path, &cell, &expected, &mode, None, sources).unwrap();
+        assert_eq!(calls, 2 + 2 * 12);
+        assert_eq!(lines(&report, "lookup_p99_nanos"), ["lookup_p99_nanos 26"]);
+    }
+
+    fn measuring(cell: &Cell) -> Mode {
+        let run = super::super::gate::Run {
+            scope: "test".into(),
+            cell: cell.clone(),
+            repetition: 0,
+            session: "s".into(),
+            binary_sha256: "0".repeat(64),
+        };
+        let go = serde_json::json!({
+            "scope": "test", "repetitions": 1,
+            "cells": [{"name": cell.name, "warm": cell.warm, "disk_waits": true,
+                "settings": {
+                    "store_cache_bytes": 33554432, "total_ceiling_bytes": 1073741824,
+                    "write_buffer_percent": 25, "log_flush_trigger_bytes": 536870912
+                },
+                "input": cell.input, "phases": cell.phases}],
+            "binary_sha256": {"arm": "0".repeat(64)},
+            "expected_minutes": 1, "disk_bytes": 1, "stop_conditions": ["any"]
+        });
+        let status = Ok("Seccomp: 0\n".into());
+        Mode::Measure(super::super::authorise(&go.to_string(), &run, "arm", status, None).unwrap())
+    }
+
+    #[test]
+    fn a_warmed_run_takes_no_post_burst_lookups() {
+        let scratch = Scratch::new("warmed");
+        let cell = with_lookups(true);
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        let mut calls = 0;
+        let sources = Sources {
+            clock: &mut || {
+                calls += 1;
+                Duration::from_nanos(calls)
+            },
+            read: &|_| Err(io::ErrorKind::NotFound.into()),
+        };
+        let mode = measuring(&cell);
+        let report = drive(&path, &cell, &expected, &mode, None, sources).unwrap();
+        let taken = lines(&report, "phase lookup");
+        assert_eq!(taken[..2], ["phase lookup post_burst n/a warmed"; 2]);
+        assert!(taken[2].starts_with("phase lookup after_compaction seed 9 "));
+        assert_eq!(taken.len(), 4);
+        // Two readings around the open and two for each lookup after compaction: none for the
+        // lookups that were not taken.
+        assert_eq!(calls, 2 + 2 * 2 * 12);
+        assert_eq!(lines(&report, "lookup_p99_nanos").len(), 2);
+    }
+
+    #[test]
+    fn a_wrong_answer_or_a_lookup_in_the_wrong_place_is_refused() {
+        let scratch = Scratch::new("answers");
+        let cell = with_lookups(false);
+        let path = loaded(&scratch, &cell);
+        let mut wrong = expected(&cell);
+        wrong.answers[2].digest ^= 1;
+        let refused = run(&path, &cell, &wrong).unwrap_err().to_string();
+        assert!(refused.contains("expected answers"), "{refused}");
+
+        let ingest = apply(WritePath::Ingest, 6, 40);
+        let post = |seed| lookup(Observation::PostBurst, seed);
+        let after = |seed| lookup(Observation::AfterCompaction, seed);
+        // The base already holds 11 edges: this writes nothing.
+        let empty = apply(WritePath::Ingest, 6, 11);
+        for phases in [
+            vec![post(1)],
+            vec![after(1)],
+            vec![empty, post(1)],
+            vec![ingest, after(1)],
+            vec![Phase::Maintain {}, post(1)],
+            vec![Phase::Maintain {}, ingest, after(1)],
+            // Not directly after the write: another lookup, or an empty phase, is between.
+            vec![ingest, post(1), post(2)],
+            vec![ingest, apply(WritePath::Ingest, 6, 40), post(1)],
+        ] {
+            let refused = expect(&cell.input, &phases).unwrap_err().to_string();
+            assert!(refused.contains("observation"), "{phases:?}: {refused}");
+        }
+        for phases in [
+            vec![ingest, post(1), Phase::Maintain {}, after(1)],
+            vec![Phase::Maintain {}, after(1), after(1)],
+        ] {
+            let refused = expect(&cell.input, &phases).unwrap_err().to_string();
+            assert!(refused.contains("one seed"), "{phases:?}: {refused}");
+        }
+        // What writes nothing leaves a compacted store compacted.
+        assert!(expect(&cell.input, &[Phase::Maintain {}, empty, after(1)]).is_ok());
     }
 
     #[test]

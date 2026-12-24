@@ -11,6 +11,7 @@ use crate::arm;
 mod drive;
 mod gate;
 mod identity;
+mod lookup;
 mod observe;
 mod second;
 pub mod settings;

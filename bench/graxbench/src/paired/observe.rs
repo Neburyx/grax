@@ -14,11 +14,11 @@ use super::{
 };
 use crate::arm;
 
-const WARM_UP_SEED: u64 = 0x5741_524D_5550_0003;
+pub(super) const WARM_UP_SEED: u64 = 0x5741_524D_5550_0003;
 const WARM_UP_READS: u64 = 10_000;
 
 /// The node each warm-up read starts from, the same in both builds. Node ids are dense.
-fn warm_up_nodes(nodes: u64) -> impl Iterator<Item = u64> {
+pub(super) fn warm_up_nodes(nodes: u64) -> impl Iterator<Item = u64> {
     (0..WARM_UP_READS).map(move |read| mix(WARM_UP_SEED.wrapping_add(read)) % nodes)
 }
 

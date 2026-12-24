@@ -40,7 +40,7 @@ use super::{
 use crate::arm;
 
 /// The commits a store holds beyond the stream's own: the one that interns the names.
-const DRIVER_COMMITS: u64 = 1;
+pub(super) const DRIVER_COMMITS: u64 = 1;
 /// Interned in this order, so that a key's id is its place here.
 const PROPERTY_KEYS: [&str; 4] = ["weight", "category", "ordering", "characters"];
 
@@ -60,7 +60,7 @@ pub struct Input {
 }
 
 impl Input {
-    fn stream(&self) -> Outcome<Stream> {
+    pub(super) fn stream(&self) -> Outcome<Stream> {
         let profile = [TUNING, HOLDOUT]
             .into_iter()
             .find(|profile| profile.name == self.profile)
@@ -121,9 +121,9 @@ pub struct Point {
 pub struct Expected {
     input: Input,
     phases: Vec<Phase>,
-    base: Base,
+    pub(super) base: Base,
     /// One per `apply` phase.
-    after: Vec<Point>,
+    pub(super) after: Vec<Point>,
     /// One per lookup phase.
     answers: Vec<Answers>,
 }
@@ -1067,6 +1067,15 @@ pub(in crate::paired) mod tests {
             .collect();
         assert_eq!(applied, [12, 17]);
         assert_eq!((record.end.state.nodes, record.end.state.edges), (5, 100));
+    }
+
+    /// The literal is from a separate implementation: after the base's 5 commits, numbers 6 and 7,
+    /// six edges each from edge 11.
+    #[test]
+    fn a_grouping_digest_of_two_commits_is_the_literal_one() {
+        let made = expect(&input(), &[apply(WritePath::Ordinary, 6, 23)]).unwrap();
+        assert_eq!(made.base.commits, 5);
+        assert_eq!(made.after[0].grouping, 0x196c_e833_1095_7d2d);
     }
 
     #[test]

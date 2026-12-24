@@ -17,6 +17,7 @@ mod latency;
 mod lookup;
 pub mod memory;
 mod observe;
+mod parity;
 pub mod record;
 mod second;
 pub mod settings;
@@ -27,6 +28,7 @@ use gate::Cell;
 pub use gate::{authorise, covered, filter_state, Mode, Run};
 pub use identity::{identify, pair};
 pub use observe::Sources;
+pub use parity::{parity, Files};
 pub use record::publish;
 #[cfg(test)]
 pub use record::{Reached, Record};

@@ -221,7 +221,9 @@ impl DurableWork {
 pub enum ReleaseStatus {
     /// The database closed. `overran` if that took longer than its time limit.
     Released { overran: bool },
-    /// Something else still held the database, so it was not closed.
+    /// Something else still held the database, so it was not closed. Nothing is invalidated:
+    /// reads opened from the database keep working, and the path stays claimed while anything
+    /// still holds it, the service included.
     Refused,
     /// The close was not attempted or did not complete.
     NotCompleted,
@@ -233,11 +235,17 @@ pub enum ReleaseStatus {
 pub enum CloseDetail {
     /// Another handle of the database facade, or a read opened through it, exists.
     FacadeHeld,
-    /// Storage found itself still in use. Each field says one way in which it was.
+    /// Storage found itself still in use. Each field says one way in which it was, and more than
+    /// one can be true.
     StorageRefused {
+        /// Something besides the handle being closed shared the storage: another handle, or a
+        /// read pin.
         shared_handle: bool,
+        /// A lease or an unfinished cursor retained a read pin.
         open_reads: bool,
+        /// A write transaction was registered.
         writer_active: bool,
+        /// An index scheduler was registered.
         scheduler_registered: bool,
     },
     /// Reads of the service had not let go of the database, so no close was tried.

@@ -18,6 +18,9 @@ use grax_storage::{
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
+#[path = "maintenance_scheduler_pause/seal.rs"]
+mod seal;
+
 /// Far above any wait these tests should take.
 const WITHIN: Duration = Duration::from_secs(10);
 /// A bound no run in these tests should be left to reach.

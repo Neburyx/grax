@@ -15,7 +15,7 @@ use crate::{
         CancellationBoundary, MaintenanceBusy, MaintenanceCause, MaintenanceEnd, MaintenanceError,
         MaintenanceLimits, MaintenanceReport, MaintenanceStage, Observed, StoppedAt,
     },
-    registry::{Drain, MaintenanceHold},
+    registry::{ClaimRefused, Drain, MaintenanceHold},
     scheduler::gate::PauseWait,
     Database, StorageError,
 };
@@ -57,10 +57,10 @@ impl Drop for SchedulerPause<'_> {
     }
 }
 
-/// What an admitted run holds. On every route out, reads are admitted again first, then the lane
-/// is released, the scheduler resumes, and the claim ends last: a writer woken by the release
-/// never meets a lingering refusal, and a second run cannot claim while this one still holds the
-/// lane.
+/// What an admitted run holds. On every route out, reads are admitted again first (unless the
+/// database is sealed and they were already refused), then the lane is released, the scheduler
+/// resumes, and the claim ends last: a writer woken by the release never meets a lingering refusal,
+/// and a second run cannot claim while this one still holds the lane.
 struct Admitted<'a> {
     permit: Option<WritePermit>,
     _pause: SchedulerPause<'a>,
@@ -101,6 +101,29 @@ impl Database {
         )
     }
 
+    /// Marks the database as shutting down. There is no way back before a new open, and clones
+    /// share the mark. The call waits for nothing and writes nothing, and by itself refuses no
+    /// read and no write.
+    ///
+    /// From then on no index-scheduler tick starts, whichever scheduler asks; a tick in progress
+    /// is not cancelled, and `begin_shutdown` still ends a scheduler. A new compaction or backup
+    /// is [`StorageError::Cancelled`], also while one is running.
+    ///
+    /// A compaction already past its claim ends with `Cancelled` when it reaches the point of
+    /// refusing reads, unless its own bound, a full queue or a resource refusal ends it first
+    /// with that error. The seal ends no wait; the caller's token does. A compaction that has
+    /// already refused reads keeps them closed after it ends, however it ends: they are
+    /// [`StorageError::Busy`] until a new open. It releases the write lane, so queued writers
+    /// proceed. A backup admitted before the seal that waits for the lane behind it then fails
+    /// with `Busy` and leaves nothing, unless its own limit or token ends it first. Nothing else
+    /// that was already admitted is stopped.
+    pub fn seal_for_shutdown(&self) {
+        // The gate first: a run that ends between the two still reopens its reads, and no tick
+        // starts against them. The other way round, reads could stay closed while one could.
+        self.core.scheduler_gate.seal();
+        self.core.txn_registry.seal();
+    }
+
     /// Flushes and compacts every family on the live database.
     ///
     /// Handles and clones may exist. The call claims the maintenance slot, then pauses the index
@@ -108,16 +131,19 @@ impl Database {
     /// lane are cancelled, and a segment or chunk it has already been admitted for finishes. The
     /// wait for that tick shares the deadline below and is refused with
     /// [`MaintenanceCause::SchedulerOutlivedBound`] when it runs out (a zero timeout refuses a
-    /// running tick at once). The scheduler resumes on every route out. Then the call waits for the
-    /// write lane, behind any queued writer, until `limits.drain_timeout` after the call began
-    /// (a zero timeout takes the lane only if it is free at once). Reads stay admitted during
-    /// that wait. Once the lane is held, new reads are refused until the run is over, and the
-    /// call waits, against the same deadline and not a fresh one, for the reads already open to
-    /// end; a zero timeout refuses an open read at once. A read that ends after the deadline does
-    /// not count as drained, even if it ended before the lane was held. On every route out,
-    /// including a panic, reads are admitted again first, then the lane is released, and the
-    /// maintenance claim ends last: a reader or writer woken by the release finds no refusal, and
-    /// a second run cannot claim before the lane is free. A refusal by the bounds above is
+    /// running tick at once). The scheduler resumes on every route out, unless the database is
+    /// sealed. Then the call waits for the write lane, behind any queued writer, until
+    /// `limits.drain_timeout` after the call began (a zero timeout takes the lane only if it is
+    /// free at once). Reads stay admitted during that wait. Once the lane is held, new reads are
+    /// refused until the run is over, and the call waits, against the same deadline and not a fresh
+    /// one, for the reads already open to end; a zero timeout refuses an open read at once. A read
+    /// that ends after the deadline does not count as drained, even if it ended before the lane was
+    /// held. On every route out, including a panic, reads are admitted again first (unless the
+    /// database is sealed), then the lane is released, and the maintenance claim ends last: a
+    /// reader or writer woken by the release finds no refusal, and a second run cannot claim before
+    /// the lane is free. On a database sealed for shutdown (see
+    /// [`seal_for_shutdown`](Self::seal_for_shutdown)) the call is [`StorageError::Cancelled`], and
+    /// reads it has already refused stay refused. A refusal by the bounds above is
     /// [`MaintenanceError::Busy`] and names the ages it saw; a governor that cannot take the waiter
     /// charge is refused with its typed resource error instead. A bound too large to represent as a
     /// deadline means neither wait has a limit.
@@ -202,13 +228,18 @@ impl Database {
     ) -> Result<T, MaintenanceError> {
         let started = Instant::now();
         check(stop)?;
-        let hold = self.core.txn_registry.begin_maintenance().map_err(|seen| {
-            refused(
-                MaintenanceCause::AlreadyRunning,
-                Observed::NotExamined,
-                seen.oldest_read_age,
-            )
-        })?;
+        let hold = self
+            .core
+            .txn_registry
+            .begin_maintenance()
+            .map_err(|refusal| match refusal {
+                ClaimRefused::Sealed => cancelled(),
+                ClaimRefused::Claimed(seen) => refused(
+                    MaintenanceCause::AlreadyRunning,
+                    Observed::NotExamined,
+                    seen.oldest_read_age,
+                ),
+            })?;
         let deadline = started.checked_add(limits.drain_timeout);
         // Before the lane, which a tick's segment may be queued for. Dropped before the claim.
         let pause = SchedulerPause::take(&self.core);
@@ -254,7 +285,9 @@ impl Database {
             .owner
             .pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::LaneHeld);
         check(stop)?;
-        let seen = admitted.hold.close_reads();
+        let Some(seen) = admitted.hold.close_reads() else {
+            return Err(cancelled());
+        };
         #[cfg(any(test, feature = "fault-injection"))]
         admitted
             .owner

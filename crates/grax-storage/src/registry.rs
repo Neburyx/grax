@@ -9,7 +9,7 @@
 use crate::StorageError;
 use grax_core::{CancelWaker, CancellationToken};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,9 @@ pub struct TxnRegistry {
     read_count: AtomicU64,
     /// Maintenance state; read and written only while `open` is locked.
     maintenance: AtomicU8,
+    /// Set once, when the database is sealed for shutdown; read and written only while `open` is
+    /// locked, so a claim, the closing of reads and a run's drop each see it or end before it.
+    sealed: AtomicBool,
     /// Woken, with `open` held, when the open-read count reaches zero. Only the holder of the one
     /// maintenance claim waits on it, so it has at most one waiter.
     drained: CancelWaker,
@@ -68,6 +71,7 @@ impl TxnRegistry {
             max_open_read_txns,
             read_count: AtomicU64::new(0),
             maintenance: AtomicU8::new(MAINTENANCE_IDLE),
+            sealed: AtomicBool::new(false),
             drained: CancelWaker::new(),
             created: Instant::now(),
             zero_since_nanos: AtomicU64::new(0),
@@ -203,11 +207,16 @@ impl TxnRegistry {
     }
 
     /// Claims the one maintenance slot. Reads stay admitted until
-    /// [`MaintenanceHold::close_reads`]. `Err` carries what the registry saw when it refused.
-    pub(crate) fn begin_maintenance(&self) -> Result<MaintenanceHold<'_>, ReadView> {
+    /// [`MaintenanceHold::close_reads`].
+    pub(crate) fn begin_maintenance(&self) -> Result<MaintenanceHold<'_>, ClaimRefused> {
         let open = self.open.lock().unwrap();
+        // Before the claim: a refusal for an occupied slot invites a retry, which a sealed
+        // database can never satisfy.
+        if self.sealed.load(Ordering::Relaxed) {
+            return Err(ClaimRefused::Sealed);
+        }
         if self.maintenance.load(Ordering::Relaxed) != MAINTENANCE_IDLE {
-            return Err(self.view_locked(&open));
+            return Err(ClaimRefused::Claimed(self.view_locked(&open)));
         }
         self.maintenance
             .store(MAINTENANCE_ADMITTING, Ordering::Relaxed);
@@ -253,10 +262,37 @@ impl TxnRegistry {
         }
     }
 
+    /// Marks the database as shutting down; there is no way back.
+    pub(crate) fn seal(&self) {
+        let _open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sealed.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn sealed(&self) -> bool {
+        let _open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sealed.load(Ordering::Relaxed)
+    }
+
     fn set_maintenance(&self, state: u8) {
         let _open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        // Reads closed under a seal stay closed and the claim stays held: neither a reopen nor the
+        // claim's drop changes the state.
+        if self.sealed.load(Ordering::Relaxed)
+            && self.maintenance.load(Ordering::Relaxed) == MAINTENANCE_READS_CLOSED
+        {
+            return;
+        }
         self.maintenance.store(state, Ordering::Relaxed);
     }
+}
+
+/// Why the maintenance slot was not claimed.
+#[derive(Debug)]
+pub(crate) enum ClaimRefused {
+    /// The database is sealed for shutdown, whether or not the slot is taken.
+    Sealed,
+    /// Another run holds the slot; what the registry saw when it refused.
+    Claimed(ReadView),
 }
 
 /// The open reads as one decision saw them.
@@ -287,13 +323,17 @@ pub(crate) struct MaintenanceHold<'a> {
 
 impl MaintenanceHold<'_> {
     /// Refuses new reads from now on and reports the reads still open, under the lock that admits
-    /// a read.
-    pub(crate) fn close_reads(&self) -> ReadView {
+    /// a read. `None`, with nothing changed, on a sealed database: a run that has not refused
+    /// reads by then never does.
+    pub(crate) fn close_reads(&self) -> Option<ReadView> {
         let open = self.registry.open.lock().unwrap();
+        if self.registry.sealed.load(Ordering::Relaxed) {
+            return None;
+        }
         self.registry
             .maintenance
             .store(MAINTENANCE_READS_CLOSED, Ordering::Relaxed);
-        self.registry.view_locked(&open)
+        Some(self.registry.view_locked(&open))
     }
 
     /// Waits until no read is open, until `deadline` (never, for `None`) or until `stop` is
@@ -415,7 +455,7 @@ mod phase5_tests {
         let hold = reg.begin_maintenance().unwrap();
         let reserved = reg.reserve_read().unwrap();
         let registered = reg.register(TxnKind::Read, 0).unwrap();
-        let view = hold.close_reads();
+        let view = hold.close_reads().unwrap();
         assert_eq!(view.open_reads, 2);
         assert!(view.oldest_read_age.is_some());
         assert!(matches!(reg.reserve_read(), Err(StorageError::Busy { .. })));
@@ -436,9 +476,11 @@ mod phase5_tests {
         let reg = TxnRegistry::new(8);
         let hold = reg.begin_maintenance().unwrap();
         let _read = reg.reserve_read().unwrap();
-        hold.close_reads();
+        hold.close_reads().unwrap();
         hold.reopen_reads();
-        let seen = reg.begin_maintenance().err().unwrap();
+        let Err(ClaimRefused::Claimed(seen)) = reg.begin_maintenance() else {
+            panic!("the slot was free");
+        };
         assert_eq!(seen.open_reads, 1);
         assert!(seen.oldest_read_age.is_some());
         drop(hold);
@@ -451,7 +493,7 @@ mod phase5_tests {
     fn closed_with_one_read(reg: &TxnRegistry) -> (MaintenanceHold<'_>, u64) {
         let hold = reg.begin_maintenance().unwrap();
         let read = reg.reserve_read().unwrap();
-        assert_eq!(hold.close_reads().open_reads, 1);
+        assert_eq!(hold.close_reads().unwrap().open_reads, 1);
         (hold, read)
     }
 

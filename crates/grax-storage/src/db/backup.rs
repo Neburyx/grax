@@ -76,6 +76,12 @@ impl Database {
     /// linked and how many written, whether a new level-0 table appeared in the source during
     /// the checkpoint, and how long the call and its hold of the write lane took.
     ///
+    /// On a database sealed for shutdown (see
+    /// [`seal_for_shutdown`](Self::seal_for_shutdown)) the call is [`StorageError::Cancelled`],
+    /// also while another backup runs. The seal does not stop a backup admitted before it, but one
+    /// that waits for the write lane behind a compaction that keeps reads closed fails with
+    /// [`StorageError::Busy`] and leaves nothing, unless its own limit or token ends it first.
+    ///
     /// A destination that exists, or is created independently while the call runs, is preserved
     /// and the call fails. A failure the call handles before publication otherwise leaves no
     /// destination, apart from the exceptions the copy operation documents for a failed
@@ -170,7 +176,12 @@ impl Database {
         let mut bounds =
             Bounds::new(started, limits.lane_wait, limits.time_limit, probe)?.stopped_by(stop);
         bounds.reach(BackupStep::Entry)?;
-        let _claim = BackupClaim::acquire(&self.core.backup_claim)?;
+        let claim = BackupClaim::acquire(&self.core.backup_claim);
+        // Ahead of the claim's own refusal, which invites a retry. A claim taken is released.
+        if self.core.txn_registry.sealed() {
+            return Err(StorageError::Cancelled);
+        }
+        let _claim = claim?;
         let outcome = backup_store(
             &self.core.owner,
             &self.core.path,

@@ -1,5 +1,6 @@
-//! The database's pause of its index scheduler. The gate belongs to the database, not to a
-//! scheduler, so one spawned or replaced while a pause is held waits as well.
+//! The database's pause of its index scheduler, and its seal for shutdown. The gate belongs to the
+//! database, not to a scheduler, so one spawned or replaced while a pause is held, or after the
+//! seal, waits as well.
 
 use grax_core::{CancelWaker, CancellationToken};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,8 @@ pub(crate) struct SchedulerGate {
 struct State {
     /// Pauses held now; no tick starts while there is one.
     holders: u32,
+    /// The database is shutting down; no tick starts again.
+    sealed: bool,
     /// A pause has cancelled a tick or turned the worker away, so the end of the last one wakes it.
     owed: bool,
     /// The tick in progress: its scheduler and its token.
@@ -32,7 +35,7 @@ struct State {
 pub(crate) enum Entry<'a> {
     /// The scheduler is stopping.
     Exit,
-    /// A pause is held.
+    /// A pause is held, or the database is sealed.
     Paused,
     Run(TickGuard<'a>),
 }
@@ -78,7 +81,7 @@ impl SchedulerGate {
         if stop.load(Ordering::Acquire) {
             return Entry::Exit;
         }
-        if state.holders > 0 {
+        if state.holders > 0 || state.sealed {
             // Under the lock of the decision, so the release that follows sees it.
             state.owed = true;
             return Entry::Paused;
@@ -109,6 +112,12 @@ impl SchedulerGate {
             token.cancel();
             state.owed = true;
         }
+    }
+
+    /// No tick starts from now on. A tick in progress is not cancelled and nobody is woken; a
+    /// stop still ends a parked worker, which [`Self::enter`] answers first.
+    pub(crate) fn seal(&self) {
+        self.lock().sealed = true;
     }
 
     /// Ends one pause; true when none is left and the worker is owed a wake.
@@ -172,6 +181,18 @@ mod tests {
     #[test]
     fn a_stopping_scheduler_enters_no_tick() {
         let gate = SchedulerGate::default();
+        assert!(matches!(gate.enter(1, &AtomicBool::new(true)), Entry::Exit));
+    }
+
+    #[test]
+    fn a_sealed_gate_enters_no_tick_and_still_lets_a_stopping_scheduler_leave() {
+        let gate = SchedulerGate::default();
+        gate.seal();
+        assert!(!gate.paused());
+        assert!(matches!(
+            gate.enter(1, &AtomicBool::new(false)),
+            Entry::Paused
+        ));
         assert!(matches!(gate.enter(1, &AtomicBool::new(true)), Entry::Exit));
     }
 

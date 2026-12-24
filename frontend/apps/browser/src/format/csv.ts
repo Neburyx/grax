@@ -3,9 +3,10 @@ import type { Cell } from '@grax/wire';
 import type { Table } from './json.ts';
 import { cellText } from './value.ts';
 
-/** A text that begins so is read as a formula. */
-const FORMULA = /^[=+\-@\t\r]/;
-const QUOTED = /[",\r\n]/;
+/** A text that begins so may be read as a formula; the last four are the full-width `=`, `+`, `-`, `@`. */
+const FORMULA = /^[=+\-@\t\r\n\uFF1D\uFF0B\uFF0D\uFF20]/;
+/** A `;` or a tab separates fields for some programs, as under some locales. */
+const QUOTED = /[",;\t\r\n]/;
 
 const quoted = (text: string) => `"${text.replaceAll('"', '""')}"`;
 const field = (text: string) => (QUOTED.test(text) ? quoted(text) : text);

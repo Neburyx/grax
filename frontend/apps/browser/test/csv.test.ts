@@ -54,7 +54,12 @@ describe('a result as CSV', () => {
     ['+1', "'+1"],
     ['-1', "'-1"],
     ['@SUM(A1)', "'@SUM(A1)"],
-    ['\tx', "'\tx"],
+    ['\tx', '"\'\tx"'],
+    ['\nx', '"\'\nx"'],
+    ['\uFF1D1+1', "'\uFF1D1+1"],
+    ['\uFF0B1', "'\uFF0B1"],
+    ['\uFF0D1', "'\uFF0D1"],
+    ['\uFF20SUM(A1)', "'\uFF20SUM(A1)"],
     ['\rx', '"\'\rx"'],
     ['=a,"b"', '"\'=a,""b"""'],
     ['-', "'-"],
@@ -71,6 +76,8 @@ describe('a result as CSV', () => {
 
   it.each<[string, string]>([
     ['a,b', '"a,b"'],
+    ['a;b', '"a;b"'],
+    ['a\tb', '"a\tb"'],
     ['say "hi"', '"say ""hi"""'],
     ['"', '""""'],
     ['a\rb', '"a\rb"'],
@@ -128,6 +135,13 @@ describe('a result as CSV', () => {
     const columns = ['=x', '-1', 'a,b', 'q"', '', 'n'];
     expect(await read(csvBlob({ columns, rows: [] }))).toBe(
       `${BOM}'=x,'-1,"a,b","q""",""` + ',n\r\n',
+    );
+  });
+
+  it('marks and quotes the names of the columns by the same characters', async () => {
+    const columns = ['\nx', '\uFF1Dx', '\uFF0Bx', '\uFF0Dx', '\uFF20x', 'a;b', 'a\tb'];
+    expect(await read(csvBlob({ columns, rows: [] }))).toBe(
+      `${BOM}"'\nx",'\uFF1Dx,'\uFF0Bx,'\uFF0Dx,'\uFF20x,"a;b","a\tb"\r\n`,
     );
   });
 

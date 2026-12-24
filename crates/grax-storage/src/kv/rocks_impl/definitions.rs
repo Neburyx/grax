@@ -5,9 +5,9 @@
 use std::path::Path;
 
 use rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBRecoveryMode, InfoLogger, LogLevel,
-    MultiThreaded, OptimisticTransactionDB, Options, Transaction, WriteBufferManager,
-    DEFAULT_COLUMN_FAMILY_NAME,
+    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, DBRecoveryMode,
+    InfoLogger, LogLevel, MultiThreaded, OptimisticTransactionDB, Options, Transaction,
+    WriteBufferManager, DEFAULT_COLUMN_FAMILY_NAME,
 };
 
 use crate::kv::{family::CfId, identity::LayoutFinding, owner::StoreOptions};
@@ -25,9 +25,95 @@ pub(super) const fn column_family_name(id: CfId) -> &'static str {
     id.descriptor().name
 }
 
-/// `default` first, then the 24 families in `CfId::ALL` order.
+/// `default` (`None`) first, then the 24 families in `CfId::ALL` order.
+fn families() -> impl Iterator<Item = Option<CfId>> {
+    std::iter::once(None).chain(CfId::ALL.map(Some))
+}
+
+const fn family_name(family: Option<CfId>) -> &'static str {
+    match family {
+        Some(id) => column_family_name(id),
+        None => DEFAULT_COLUMN_FAMILY_NAME,
+    }
+}
+
+/// The names of [`families`], in the same order.
 pub(super) fn family_names() -> impl Iterator<Item = &'static str> {
-    std::iter::once(DEFAULT_COLUMN_FAMILY_NAME).chain(CfId::ALL.map(column_family_name))
+    families().map(family_name)
+}
+
+/// The block size of the families read by whole key: larger blocks make a smaller index.
+const POINT_BLOCK_BYTES: usize = 16 * 1024;
+/// The block size of every other family: a short scan reads few entries.
+const SCAN_BLOCK_BYTES: usize = 4 * 1024;
+
+/// The table settings that differ between families.
+struct TableProfile {
+    /// The codec of the bottom level; the levels above it are always LZ4.
+    bottommost: DBCompressionType,
+    block_size: usize,
+    bloom_filter: bool,
+    /// For a family whose reads nearly always hit: no filter is built for a compaction output
+    /// whose key range nothing deeper can hold, at any level, so a lookup of an absent key there
+    /// can read a data block. A `get` also ignores a filter that does exist at the deepest
+    /// non-empty level (if that is level 0, in the last file searched).
+    skip_bottom_filters: bool,
+}
+
+/// The profile of one family, `None` being `default`. The families that are only scanned and
+/// blind-written carry no filter: without a prefix extractor an iterator never consults one.
+/// Adding a point read on one of them calls for a filter here.
+const fn table_profile(family: Option<CfId>) -> TableProfile {
+    match family {
+        Some(CfId::Nodes | CfId::Edges) => TableProfile {
+            bottommost: DBCompressionType::Zstd,
+            block_size: POINT_BLOCK_BYTES,
+            bloom_filter: true,
+            skip_bottom_filters: true,
+        },
+        Some(CfId::OutAdj | CfId::InAdj | CfId::OutPair | CfId::LabelIndex) => TableProfile {
+            bottommost: DBCompressionType::Zstd,
+            block_size: SCAN_BLOCK_BYTES,
+            bloom_filter: false,
+            skip_bottom_filters: false,
+        },
+        Some(CfId::PropIndex) => TableProfile {
+            bottommost: DBCompressionType::Zstd,
+            block_size: SCAN_BLOCK_BYTES,
+            bloom_filter: true,
+            skip_bottom_filters: false,
+        },
+        Some(
+            CfId::Meta
+            | CfId::LabelFwd
+            | CfId::LabelRev
+            | CfId::ReltypeFwd
+            | CfId::ReltypeRev
+            | CfId::PropkeyFwd
+            | CfId::PropkeyRev
+            | CfId::Degree
+            | CfId::StatLabelCount
+            | CfId::StatReltypeCount
+            | CfId::SelfLoopDegree
+            | CfId::IndexByDefinition
+            | CfId::IndexCatalog
+            | CfId::IndexNextGeneration
+            | CfId::StatIndexEntryCount
+            | CfId::StatIndexDistinctCount
+            | CfId::IndexJobs,
+        ) => TableProfile {
+            bottommost: DBCompressionType::Lz4,
+            block_size: SCAN_BLOCK_BYTES,
+            bloom_filter: true,
+            skip_bottom_filters: false,
+        },
+        None => TableProfile {
+            bottommost: DBCompressionType::Lz4,
+            block_size: SCAN_BLOCK_BYTES,
+            bloom_filter: false,
+            skip_bottom_filters: false,
+        },
+    }
 }
 
 /// The native memory objects one store is built on: one block cache of the combined store budget,
@@ -92,15 +178,26 @@ impl StoreResources {
     }
 
     /// The options of one family: the shared cache, index and filter blocks held in it at high
-    /// priority, level-0 index and filter blocks pinned, and a write buffer of the configured size.
-    pub(super) fn family_options(&self) -> Options {
+    /// priority, level-0 index and filter blocks pinned, a write buffer of the configured size,
+    /// and the codecs, block size and filter of its [`table_profile`]. The codecs are set rather
+    /// than left to the engine's defaults, which depend on its build and version.
+    pub(super) fn family_options(&self, family: Option<CfId>) -> Options {
+        let profile = table_profile(family);
         let mut table = BlockBasedOptions::default();
         table.set_block_cache(&self.cache);
         table.set_cache_index_and_filter_blocks(true);
         table.set_cache_index_and_filter_blocks_with_high_priority(true);
         table.set_pin_l0_filter_and_index_blocks_in_cache(true);
+        table.set_block_size(profile.block_size);
+        if profile.bloom_filter {
+            table.set_bloom_filter(10.0, false);
+        }
         let mut options = Options::default();
         options.set_block_based_table_factory(&table);
+        options.set_compression_type(DBCompressionType::Lz4);
+        options.set_bottommost_compression_type(profile.bottommost);
+        options.set_optimize_filters_for_hits(profile.skip_bottom_filters);
+        options.set_level_compaction_dynamic_level_bytes(true);
         options.set_write_buffer_size(self.family_buffer);
         options.set_max_write_buffer_number(2);
         // Explicit and positive: the transaction database otherwise retains
@@ -115,8 +212,10 @@ impl StoreResources {
 
 /// The engine requires `default` to be opened on every open; Grax never writes it.
 pub(super) fn column_family_descriptors(resources: &StoreResources) -> Vec<ColumnFamilyDescriptor> {
-    family_names()
-        .map(|name| ColumnFamilyDescriptor::new(name, resources.family_options()))
+    families()
+        .map(|family| {
+            ColumnFamilyDescriptor::new(family_name(family), resources.family_options(family))
+        })
         .collect()
 }
 

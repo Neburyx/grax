@@ -71,7 +71,7 @@ pub use hosted::{CloseDetail, HostedOptions, ReleaseStatus, RetainedDatabase, Sh
 // internal result/failure/barrier-outcome type, listener spawn/join wrapper, or the listener-owning
 // `shutdown_and_join` bridge is exported here — only this crate-root vocabulary and entry point.
 pub use lifecycle::{FailureCause, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome};
-pub use runtime_bridge::shutdown;
+pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdownError};
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
 // HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, and the Slice 18 admin
 // routes (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`); handlers, uniform

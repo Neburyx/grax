@@ -2073,7 +2073,7 @@ fn build_grpc_graceful(
 /// This directly `.await`s the shared graceful-run composition ([`build_grpc_graceful`]) on the
 /// CALLER's runtime; it does not spawn a task and does not coerce a `tokio::task::JoinError` into
 /// `GrpcListenerError` (a task panic must never be mislabeled as gRPC transport I/O). A caller that
-/// needs split start/join completion ownership uses the crate-private [`spawn_grpc_listener`] instead.
+/// needs split start/join completion ownership uses [`crate::Listener`] instead.
 ///
 /// **Deadline / commit-truthfulness (finding-1, verified against vendored `tonic-0.14.6`).** On this
 /// transport path tonic wraps our service with its `GrpcTimeout` middleware
@@ -2117,7 +2117,7 @@ pub(crate) async fn spawn_grpc_listener(
 ) -> Result<GrpcListenerJoin, GrpcListenerError> {
     let (listener, addr) = bind_grpc_listener(&cfg).await?;
     let graceful = build_grpc_graceful(listener, service, cfg); // subscribe + adapter build run HERE, synchronously
-    let handle = tokio::spawn(graceful);
+    let handle = tokio::spawn(crate::listener::logging_failure(graceful));
     Ok(GrpcListenerJoin { handle, addr })
 }
 
@@ -3700,7 +3700,11 @@ mod phase5_tests {
         }
         let last = batches.last().expect("at least one RowBatch record");
         assert!(
-            matches!(last.body, Some(proto::row_batch::Body::Terminal(_))),
+            matches!(
+                &last.body,
+                Some(proto::row_batch::Body::Terminal(terminal))
+                    if matches!(terminal.body, Some(proto::terminal_envelope::Body::Clean(_)))
+            ),
             "expected the drained sequence to end with a clean Terminal record, got {:?}",
             last.body
         );
@@ -4252,27 +4256,16 @@ mod phase5_tests {
         drop(service);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn both_listeners_holding_work_time_out_under_one_deadline() {
-        use crate::listener::{Listener, ListenerOutcome};
+    /// Bind both listeners and get one request held in each.
+    async fn one_request_held_on_each(
+        service: &Arc<ExecutionService>,
+        arrived: std::sync::mpsc::Receiver<()>,
+    ) -> HeldWork {
+        use crate::listener::Listener;
 
-        let db = TemporaryDatabase::create("two-listener-deadline");
-        let (arrived_tx, arrived) = std::sync::mpsc::channel::<()>();
-        let hold = Arc::new(CapLatch::new(arrived_tx));
-        let _release = OpenOnDrop(&hold);
-        let mut read_hook = TestHook::default();
-        read_hook.pre_columns_hold = Some(Arc::clone(&hold));
-        let service = ExecutionService::start_with_test_hooks(
-            db.clone(),
-            ServerConfig::default(),
-            read_hook,
-            WriterHook::default(),
-        )
-        .expect("service starts");
-
-        let http = Listener::bind_http(Arc::clone(&service), crate::HttpConfig::default()).await;
+        let http = Listener::bind_http(Arc::clone(service), crate::HttpConfig::default()).await;
         let http = http.expect("HTTP binds");
-        let grpc = Listener::bind_grpc(Arc::clone(&service), GrpcConfig::default()).await;
+        let grpc = Listener::bind_grpc(Arc::clone(service), GrpcConfig::default()).await;
         let grpc = grpc.expect("gRPC binds");
 
         let (http_addr, grpc_addr) = (http.bound_addr(), grpc.bound_addr());
@@ -4299,27 +4292,151 @@ mod phase5_tests {
         .await
         .expect("both arrive");
 
-        assert_eq!(
-            service.listener_control().signal_stop(),
-            Ok(SignalStopOutcome::Signalled)
-        );
-        let deadline = std::time::Instant::now() + Duration::from_millis(200);
-        assert_eq!(http.join_until(deadline).await, ListenerOutcome::TimedOut);
-        assert_eq!(grpc.join_until(deadline).await, ListenerOutcome::TimedOut);
+        HeldWork {
+            http,
+            grpc,
+            http_client,
+            grpc_client,
+        }
+    }
 
-        hold.open();
-        let response = http_client.await.expect("HTTP client");
-        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
-        assert_successful_run_sequence(&grpc_client.await.expect("gRPC client"), &["n"]);
+    struct HeldWork {
+        http: crate::Listener,
+        grpc: crate::Listener,
+        http_client: tokio::task::JoinHandle<Vec<u8>>,
+        grpc_client: tokio::task::JoinHandle<Vec<proto::RowBatch>>,
+    }
+
+    /// The listeners, no longer watched, end once their requests have.
+    async fn listeners_end(service: &Arc<ExecutionService>) {
         // The servers are no longer watched; each gives up its handle on the service as it ends.
         let give_up = std::time::Instant::now() + Duration::from_secs(30);
-        while Arc::strong_count(&service) > 1 {
+        while Arc::strong_count(service) > 1 {
             assert!(
                 std::time::Instant::now() < give_up,
                 "a listener never ended"
             );
             tokio::task::yield_now().await;
         }
+    }
+
+    #[test]
+    fn both_listeners_holding_work_time_out_under_one_deadline() {
+        crate::hosted::bounded(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async {
+                    use crate::listener::ListenerOutcome;
+
+                    let db = TemporaryDatabase::create("two-listener-deadline");
+                    let (arrived_tx, arrived) = std::sync::mpsc::channel::<()>();
+                    let hold = Arc::new(CapLatch::new(arrived_tx));
+                    let _release = OpenOnDrop(&hold);
+                    let mut read_hook = TestHook::default();
+                    read_hook.pre_columns_hold = Some(Arc::clone(&hold));
+                    let service = ExecutionService::start_with_test_hooks(
+                        db.clone(),
+                        ServerConfig::default(),
+                        read_hook,
+                        WriterHook::default(),
+                    )
+                    .expect("service starts");
+                    let held = one_request_held_on_each(&service, arrived).await;
+
+                    assert_eq!(
+                        service.listener_control().signal_stop(),
+                        Ok(SignalStopOutcome::Signalled)
+                    );
+                    let deadline = std::time::Instant::now() + Duration::from_millis(200);
+                    assert_eq!(
+                        held.http.join_until(deadline).await,
+                        ListenerOutcome::TimedOut
+                    );
+                    assert_eq!(
+                        held.grpc.join_until(deadline).await,
+                        ListenerOutcome::TimedOut
+                    );
+
+                    hold.open();
+                    let response = held.http_client.await.expect("HTTP client");
+                    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+                    let batches = held.grpc_client.await.expect("gRPC client");
+                    assert_successful_run_sequence(&batches, &["n"]);
+                    listeners_end(&service).await;
+                });
+        });
+    }
+
+    #[test]
+    fn a_hosted_shutdown_reports_both_holding_transports_as_timed_out() {
+        crate::hosted::bounded(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async {
+                    use crate::listener::ListenerOutcome;
+
+                    let db = TemporaryDatabase::create("two-listener-hosted");
+                    let (arrived_tx, arrived) = std::sync::mpsc::channel::<()>();
+                    let hold = Arc::new(CapLatch::new(arrived_tx));
+                    let _release = OpenOnDrop(&hold);
+                    let mut read_hook = TestHook::default();
+                    read_hook.pre_columns_hold = Some(Arc::clone(&hold));
+                    let mut options = crate::HostedOptions::default();
+                    options.deadlines.reader_drain = Duration::from_millis(200);
+                    options.deadlines.transport_join = Duration::from_millis(200);
+                    let service = ExecutionService::start_hooked(
+                        db.clone(),
+                        ServerConfig::default(),
+                        read_hook,
+                        WriterHook::default(),
+                        Lifecycle::new(),
+                        Some(options),
+                        None,
+                    )
+                    .expect("hosted start");
+                    let held = one_request_held_on_each(&service, arrived).await;
+
+                    let outcome =
+                        crate::shutdown_hosted(&service, Some(held.http), Some(held.grpc))
+                            .await
+                            .expect("report");
+                    assert_eq!(outcome.http, Some(ListenerOutcome::TimedOut));
+                    assert_eq!(outcome.grpc, Some(ListenerOutcome::TimedOut));
+                    assert_eq!(
+                        outcome.report.release_status(),
+                        Some(crate::ReleaseStatus::NotCompleted),
+                        "the held reads keep the database"
+                    );
+                    assert!(!outcome.clean());
+
+                    hold.open();
+                    // Shutdown cancelled both reads. HTTP had sent nothing, so it says so in its
+                    // status; gRPC says so in the last record of its stream.
+                    let response = held.http_client.await.expect("HTTP client");
+                    let response = String::from_utf8_lossy(&response);
+                    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+                    let batches = held.grpc_client.await.expect("gRPC client");
+                    let last = batches.last().and_then(|batch| batch.body.as_ref());
+                    let Some(proto::row_batch::Body::Terminal(terminal)) = last else {
+                        panic!("expected a Terminal record, got {last:?}");
+                    };
+                    assert!(
+                        matches!(
+                            terminal.body,
+                            Some(
+                                proto::terminal_envelope::Body::Error(_)
+                                    | proto::terminal_envelope::Body::Reason(_)
+                            )
+                        ),
+                        "{terminal:?}"
+                    );
+                    listeners_end(&service).await;
+                });
+        });
     }
 
     // ==============================================================================================

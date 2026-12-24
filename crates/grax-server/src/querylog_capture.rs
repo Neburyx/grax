@@ -45,12 +45,20 @@ pub(crate) const TARGET_ACCESS: &str = "grax_server::access";
 /// 16a so the capture is ready for it).
 pub(crate) const TARGET_WRITE_OUTCOME: &str = "grax_server::write_outcome";
 
+/// The listeners' own target.
+pub(crate) const TARGET_LISTENER: &str = "grax_server::listener";
+
 /// The synthetic captured-event key under which the originating `target` is recorded (Phase 5 Slice
 /// 16a). No real observability event carries a field of this name, so it never collides.
 pub(crate) const TARGET_KEY: &str = "__target";
 
-/// The three observability targets this subscriber keeps.
-const CAPTURED_TARGETS: [&str; 3] = [TARGET_QUERYLOG, TARGET_ACCESS, TARGET_WRITE_OUTCOME];
+/// The targets this subscriber keeps.
+const CAPTURED_TARGETS: [&str; 4] = [
+    TARGET_QUERYLOG,
+    TARGET_ACCESS,
+    TARGET_WRITE_OUTCOME,
+    TARGET_LISTENER,
+];
 const BOOTSTRAP_TARGET_PREFIX: &str = "grax_server::bootstrap";
 
 /// One captured event's fields (`field name -> rendered value`), including the synthetic

@@ -1588,7 +1588,6 @@ impl ExecutionService {
         self.writer.write_record()
     }
 
-    #[cfg(test)]
     pub(crate) fn hosted_options(&self) -> Option<HostedOptions> {
         self.hosted
     }

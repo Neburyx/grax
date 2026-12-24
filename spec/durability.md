@@ -164,7 +164,7 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   without the Grax initialization, which `open` rejects (as not a Grax store, or as lacking its
   schema); or a complete store (ended after the initialization commit was durable). `destroy` removes
   a directory only if the engine can read its family inventory and it is exactly the Grax families
-  plus the engine's own `default` family (24 plus `default`); it refuses anything else, and `create`
+  plus the engine's own `default` family (25 plus `default`); it refuses anything else, and `create`
   never adopts any of them. Only a directory confirmed to be the leftover of an interrupted create
   (empty, or engine files without the Grax initialization, as described above) that `destroy`
   refuses is **deleted by hand**; Grax writes no marker file in it. A refusal because the store is
@@ -545,14 +545,16 @@ Scheduler pause, cache builds and reset and effect-consumer quiescence remain th
   offline backup + free-space preflight**, then runs **registered, journaled,
   `(from,to,state,watermark,generation)`, bounded, crash-resumable** steps. Unknown/downgrade refuses
   clearly.
-  - **Current boundary:** schema version **4** keeps the version 2 layout (no `in_pair` or
+  - **Current boundary:** schema version **5** adds the `stat_index_value_count` family, which holds
+    one entry count for each indexed value of a generation. It otherwise keeps what version 4 holds.
+    **A store created before schema version 5 cannot be opened and no migration exists: create a new
+    store and load the data again.** Version 4 keeps the version 2 layout (no `in_pair` or
     `node_total_degree` table) and, as version 3 introduced, records which storage engine created
     the database in the `storage_engine` metadata key (`rocksdb`, as plain UTF-8 text, written in
     the same commit that initialises the database). Version 4 counts the edges ever created in the
     `stat_edges_created` metadata key, which the degree bound reads in place of the edge-id
-    allocator, and drops the unused `stat_max_degree_upper_bound` key. **A store created before
-    schema version 4 cannot be opened and no migration exists: create a new store and load the data
-    again.** A database of an older schema is never opened interchangeably: `open`
+    allocator, and drops the unused `stat_max_degree_upper_bound` key. A database of an older schema
+    is never opened interchangeably: `open`
     returns **`MigrationRequired`**, whose diagnostic names the engine and schema this build expects
     and the target kind, schema and recorded engine it found. A build that expects an older schema
     likewise rejects a newer database. `open` also rejects, with the same diagnostic, a database whose

@@ -135,7 +135,7 @@ fn generation_rows(rows: &StoreRows, target: &Target) -> StoreRows {
     rows.iter()
         .filter_map(|(family, rows)| {
             let ours = |row: &[u8]| match *family {
-                "prop_index" => row.starts_with(&key),
+                "prop_index" | "stat_index_value_count" => row.starts_with(&key),
                 "index_catalog" | "stat_index_entry_count" | "stat_index_distinct_count" => {
                     row == key
                 }

@@ -28,6 +28,7 @@
 //! `meta` values of a fresh store and of the metadata script are those it stored. Rows that
 //! changed on purpose since then are written by hand: the schema value, the engine name, the
 //! created-edge counter and the degree-baseline anchor, and the removed upper-bound row is absent.
+//! `stat_index_value_count` is a family that build did not have.
 //!
 //! redb stored native integers little-endian, so for these, parity with it is claimed for the
 //! values only, and their big-endian bytes are pinned here: the keys of `nodes`, `edges`,
@@ -72,7 +73,7 @@ const COMPOSITE_KEY: &str =
 const PROP_INDEX_KEY: &str = "ordering::ordering_prop_index_frozen_bytes_are_the_persisted_keys";
 
 /// The column families besides `default`: name, key pin, value pin.
-pub const FAMILIES: [(&str, &str, &str); 24] = [
+pub const FAMILIES: [(&str, &str, &str); 25] = [
     ("meta", TEXT_KEY, "META_NAMES"),
     ("nodes", INTEGER_KEY, "NODE_EMPTY; records"),
     ("edges", INTEGER_KEY, "EDGE_PLAIN; records"),
@@ -125,6 +126,11 @@ pub const FAMILIES: [(&str, &str, &str); 24] = [
         "fixtures::samples; index_rows",
     ),
     ("index_jobs", INTEGER_KEY, "index_rows"),
+    (
+        "stat_index_value_count",
+        "ordering::ordering_value_count_keys_follow_value_order; index_rows",
+        "fixtures::samples; index_rows",
+    ),
 ];
 
 /// The engine's own family and the pin that it stays empty.
@@ -181,7 +187,7 @@ pub const JOB: u32 = 0x4A4B_4C01;
 /// The `meta` rows of a new store, all 8-byte big-endian counters but the engine name. The `uuid`
 /// row is the creating handle's database id and is added by the store.
 pub const FRESH_META: [(&str, &[u8]); 13] = [
-    ("schema_version", &[0, 0, 0, 0, 0, 0, 0, 4]),
+    ("schema_version", &[0, 0, 0, 0, 0, 0, 0, 5]),
     ("storage_engine", b"rocksdb"),
     ("commit_seq", &[0; 8]),
     ("next_node_id", &[0; 8]),

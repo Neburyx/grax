@@ -371,8 +371,9 @@ fn family_digest(product: &SnapshotRead, f: &Fixture, family: CfId) -> String {
         ),
         _ => {
             let stored = rows(lease, family);
-            // Four families can be traversed but not counted; the other thirteen must agree.
+            // Five families can be traversed but not counted; the other thirteen must agree.
             let uncountable = [
+                CfId::StatIndexValueCount,
                 CfId::Meta,
                 CfId::PropIndex,
                 CfId::IndexCatalog,
@@ -677,7 +678,7 @@ fn observe(db: &Database, product: &SnapshotRead, f: &Fixture) -> Observed {
     out
 }
 
-const CHANGED: [CfId; 20] = [
+const CHANGED: [CfId; 21] = [
     CfId::Meta,
     CfId::Nodes,
     CfId::Edges,
@@ -698,6 +699,7 @@ const CHANGED: [CfId; 20] = [
     CfId::StatIndexEntryCount,
     CfId::StatIndexDistinctCount,
     CfId::IndexJobs,
+    CfId::StatIndexValueCount,
 ];
 
 /// Runs `call` and returns its result, asserting it opened exactly one lease.
@@ -2178,6 +2180,8 @@ fn a_property_index_cursor_charges_4096_plus_its_endpoints_until_it_finishes() {
         (Bound::Included(&lo[..]), Bound::Excluded(&hi[..]), 16),
         (Bound::Excluded(&lo[..]), Bound::Unbounded, 8),
         (Bound::Unbounded, Bound::Unbounded, 0),
+        // The engine's bound for an included end is one byte longer.
+        (Bound::Included(&lo[..]), Bound::Included(&hi[..]), 17),
     ];
     for (start, end, endpoint) in cases {
         let required = CURSOR_CHARGE + endpoint;
@@ -2313,6 +2317,15 @@ fn a_local_property_index_cursor_charges_its_endpoints_until_the_wrapper_drops()
         "{refused:?}"
     );
     assert_eq!(short.in_use_by(MemoryOwner::Query), 0);
+    let included = local
+        .prop_index_cursor(
+            Bound::Included(&lo[..]),
+            Bound::Included(&hi[..]),
+            Some(&governor),
+        )
+        .unwrap();
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), required + 1);
+    drop(included);
     drop(write);
     owned.close().unwrap();
 }

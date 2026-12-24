@@ -55,7 +55,7 @@ pub(super) const SESSION_BLIND_PUT: [CfId; 12] = [
 pub(super) const SESSION_BLIND_DELETE: [CfId; 2] = [CfId::IndexByDefinition, CfId::IndexJobs];
 
 /// The families a mutation batch supports (the other seven fail closed).
-pub(super) const BATCH_FAMILIES: [CfId; 17] = [
+pub(super) const BATCH_FAMILIES: [CfId; 18] = [
     CfId::Meta,
     CfId::Nodes,
     CfId::Edges,
@@ -73,10 +73,11 @@ pub(super) const BATCH_FAMILIES: [CfId; 17] = [
     CfId::StatIndexEntryCount,
     CfId::StatIndexDistinctCount,
     CfId::IndexJobs,
+    CfId::StatIndexValueCount,
 ];
 
 /// The families a core-only batch does not open.
-pub(super) const BATCH_EXTENDED: [CfId; 8] = [
+pub(super) const BATCH_EXTENDED: [CfId; 9] = [
     CfId::LabelIndex,
     CfId::StatLabelCount,
     CfId::IndexByDefinition,
@@ -85,9 +86,10 @@ pub(super) const BATCH_EXTENDED: [CfId; 8] = [
     CfId::StatIndexEntryCount,
     CfId::StatIndexDistinctCount,
     CfId::IndexJobs,
+    CfId::StatIndexValueCount,
 ];
 
-/// The families a local read cannot point-read (the other nineteen can).
+/// The families a local read cannot point-read (the other twenty can).
 pub(super) const LOCAL_POINT_UNSUPPORTED: [CfId; 5] = [
     CfId::OutAdj,
     CfId::InAdj,
@@ -118,7 +120,7 @@ pub(super) const BATCH_TRAVERSAL: [CfId; 7] = [
 ];
 
 /// The families a snapshot traversal supports (the other seven fail closed).
-pub(super) const SNAPSHOT_TRAVERSAL: [CfId; 17] = [
+pub(super) const SNAPSHOT_TRAVERSAL: [CfId; 18] = [
     CfId::Meta,
     CfId::Nodes,
     CfId::Edges,
@@ -136,6 +138,7 @@ pub(super) const SNAPSHOT_TRAVERSAL: [CfId; 17] = [
     CfId::IndexCatalog,
     CfId::PropIndex,
     CfId::IndexJobs,
+    CfId::StatIndexValueCount,
 ];
 
 /// The families a snapshot can count (the other ten fail closed).
@@ -495,7 +498,7 @@ pub(super) fn job_record() -> JobRecord {
     }
 }
 
-/// One row for each of the 24 families, in inventory order: real record, catalog and job
+/// One row for each of the 25 families, in inventory order: real record, catalog and job
 /// encodings for the four postcard families and the composite-key helpers for the rest.
 pub(super) fn samples() -> Vec<Sample> {
     let bytes = |value: &[u8]| Owned::Bytes(value.to_vec());
@@ -616,11 +619,16 @@ pub(super) fn samples() -> Vec<Sample> {
             Owned::U32(0x7172_7374),
             bytes(&record::encode(&job_record()).unwrap()),
         ),
+        Sample::new(
+            CfId::StatIndexValueCount,
+            Owned::Bytes([&tables::k_gen(4, 3)[..], b"order-key"].concat()),
+            Owned::U64(18),
+        ),
     ]
 }
 
 /// Writes every sample through the write path, the session's twelve families through the session
-/// and the remaining twelve through a mutation batch, and commits once. Returns the commit
+/// and the remaining thirteen through a mutation batch, and commits once. Returns the commit
 /// sequence.
 pub(super) fn write_all_samples(owner: &RocksDatabaseOwner) -> u64 {
     let session = owner.begin_write().unwrap();

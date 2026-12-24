@@ -5449,6 +5449,7 @@ impl<'db> WriteTxn<'db> {
                 order_key,
                 node.get(),
                 ValueCheck::Whole,
+                Removal::Write,
             )
         })?;
         self.charge(cost)?;
@@ -6090,6 +6091,21 @@ fn batch_apply_prop_index_insert(
         k_gen(index_id, generation),
     )?;
     cost.add(1, 8);
+    let value_key = k_value_count(index_id, generation, order_key_bytes);
+    let count = match batch_value_row(tables, &value_key)? {
+        ValueRow::Absent => 1,
+        ValueRow::Count(count) => count
+            .checked_add(1)
+            .ok_or_else(|| damaged_value_count(index_id, generation))?,
+        ValueRow::Damaged => return Err(damaged_value_count(index_id, generation)),
+    };
+    tables.blind_put(
+        CfId::StatIndexValueCount,
+        LogicalValue::Bytes(&value_key),
+        LogicalValue::U64(count),
+    )?;
+    // The row's key and value together are as long as the entry's key.
+    cost.add(1, key.len() as u64);
     if is_new_value {
         batch_stat_inc_gen(
             tables,
@@ -6113,6 +6129,15 @@ enum ValueCheck {
     After,
 }
 
+/// What a removal does with a count that is not there or cannot be read.
+#[derive(Debug, Clone, Copy)]
+enum Removal {
+    /// An ordinary write: refuse rather than guess.
+    Write,
+    /// Cleanup of a generation: take the count as already gone and go on.
+    Cleanup,
+}
+
 fn batch_apply_prop_index_remove(
     tables: &mut impl MutationBatch,
     index_id: u32,
@@ -6120,6 +6145,7 @@ fn batch_apply_prop_index_remove(
     order_key_bytes: &[u8],
     node: u64,
     check: ValueCheck,
+    removal: Removal,
 ) -> Result<WriteCost, StorageError> {
     let mut cost = WriteCost::default();
     let key = k_prop_index(index_id, generation, order_key_bytes, node);
@@ -6136,6 +6162,24 @@ fn batch_apply_prop_index_remove(
         k_gen(index_id, generation),
     )?;
     cost.add(1, 8);
+    let value_key = k_value_count(index_id, generation, order_key_bytes);
+    let left = match (batch_value_row(tables, &value_key)?, removal) {
+        (ValueRow::Count(count), _) => count - 1,
+        (ValueRow::Absent | ValueRow::Damaged, Removal::Cleanup) => 0,
+        (ValueRow::Absent | ValueRow::Damaged, Removal::Write) => {
+            return Err(damaged_value_count(index_id, generation));
+        }
+    };
+    if left == 0 {
+        tables.blind_delete(CfId::StatIndexValueCount, LogicalValue::Bytes(&value_key))?;
+    } else {
+        tables.blind_put(
+            CfId::StatIndexValueCount,
+            LogicalValue::Bytes(&value_key),
+            LogicalValue::U64(left),
+        )?;
+    }
+    cost.add(1, key.len() as u64);
     let now_empty = match check {
         ValueCheck::Held => false,
         ValueCheck::Whole => {
@@ -6201,6 +6245,40 @@ fn batch_stat_dec_gen(
     } else {
         tables.blind_put(family, LogicalValue::Bytes(&key), LogicalValue::U64(next))
     }
+}
+
+/// The key of a value's entry count: a `prop_index` key without the node.
+fn k_value_count(index_id: u32, generation: u32, order_key_bytes: &[u8]) -> Vec<u8> {
+    [&k_gen(index_id, generation)[..], order_key_bytes].concat()
+}
+
+/// The stored entry count of a value.
+enum ValueRow {
+    Absent,
+    /// Never zero.
+    Count(u64),
+    /// Not eight bytes, or zero.
+    Damaged,
+}
+
+/// Read as bytes, not decoded by the adapter: damage found here concerns one value and must not
+/// mark the store unusable.
+fn batch_value_row(tables: &impl MutationBatch, key: &[u8]) -> Result<ValueRow, StorageError> {
+    let Some(guard) = tables.point_get(CfId::StatIndexValueCount, LogicalValue::Bytes(key))? else {
+        return Ok(ValueRow::Absent);
+    };
+    Ok(
+        match <[u8; 8]>::try_from(guard.as_bytes()).map(u64::from_be_bytes) {
+            Ok(count) if count > 0 => ValueRow::Count(count),
+            _ => ValueRow::Damaged,
+        },
+    )
+}
+
+fn damaged_value_count(index_id: u32, generation: u32) -> StorageError {
+    StorageError::Corrupt(format!(
+        "stat_index_value_count is missing or damaged in index {index_id}, generation {generation}"
+    ))
 }
 
 fn batch_apply_set_index_catalog(
@@ -6321,6 +6399,7 @@ fn batch_maintain_prop_index_entry(
                 &enc,
                 node,
                 ValueCheck::Whole,
+                Removal::Write,
             )?);
         }
     }
@@ -7608,7 +7687,7 @@ fn scan_generation_prefix_neutral(
     let room = budget.staging_room();
     let more = walk(&mut |key| {
         // The least a removal can cost; the caller prices the keys exactly and cuts back.
-        let cost = key.len() as u64 + PROP_INDEX_ENTRY_MIN_FIXED_BYTES;
+        let cost = 2 * key.len() as u64 + PROP_INDEX_ENTRY_MIN_FIXED_BYTES;
         let held = size_of::<Vec<u8>>() + key.len();
         let fits = count == 0
             || (spent.saturating_add(cost) <= byte_room && staged.saturating_add(held) <= room);
@@ -7659,7 +7738,7 @@ fn list_drop_segment(
     let (recording, finishing) = drop_segment_routes(row, job)?;
     let mut least = recording;
     least.bytes = least.bytes.min(finishing.bytes);
-    let (scan_entries, scan_room) = budget.plan_for(batch_size, least, 2);
+    let (scan_entries, scan_room) = budget.plan_for(batch_size, least, 3);
     let mut list = scan_generation_prefix_neutral(
         tables,
         job.index_id.get(),
@@ -7937,8 +8016,9 @@ fn run_create_segment(
         };
         match order_key::encode(value) {
             Ok(enc) => {
-                // The entry key is `8 + enc + 8` bytes, known before anything is written.
-                let cost = enc.len() as u64 + 16 + PROP_INDEX_ENTRY_FIXED_BYTES;
+                // The entry key is `8 + enc + 8` bytes and its value's count as many, both known
+                // before anything is written.
+                let cost = 2 * (enc.len() as u64 + 16) + PROP_INDEX_ENTRY_FIXED_BYTES;
                 // The first entry is always taken, so a segment always makes progress and is
                 // charged exactly. A later one that would not fit waits for the next segment, with
                 // the watermark left at the last node handled.
@@ -8119,9 +8199,10 @@ fn drop_segment_routes(
 
 /// Prices removing each prefix of `keys` (in key order, the first `limit`), one pass, and hands
 /// `visit` the length, the cost, and the cost with what closes the last value: a removal writes the
-/// entry and entry-count update, and a value's last entry also the distinct-count update, so equal
-/// values share one (priced as the end of its value when the next key is unseen). `visit` returns
-/// `false` to stop. Returns the closed cost of the last prefix visited.
+/// entry, the value's count and the entry-count update, and a value's last entry also the
+/// distinct-count update, so equal values share one (priced as the end of its value when the next
+/// key is unseen). `visit` returns `false` to stop. Returns the closed cost of the last prefix
+/// visited.
 fn for_each_prefix_cost(
     keys: &[Vec<u8>],
     limit: usize,
@@ -8136,7 +8217,7 @@ fn for_each_prefix_cost(
         if previous.is_some_and(|prior| prior != order_key_bytes) {
             running.add(1, 8);
         }
-        running.add(2, key.len() as u64 + 8);
+        running.add(3, 2 * key.len() as u64 + 8);
         previous = Some(order_key_bytes);
         closed = running;
         let ends = match keys.get(n) {
@@ -8302,6 +8383,7 @@ fn run_drop_segment(
             } else {
                 ValueCheck::After
             },
+            Removal::Cleanup,
         )?)?;
         removed += 1;
     }

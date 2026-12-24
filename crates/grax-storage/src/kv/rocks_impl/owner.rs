@@ -1196,7 +1196,7 @@ mod tests {
                         expected,
                         compatibility,
                     } => {
-                        assert_eq!((*found, *expected), (4, SCHEMA_VERSION as u64));
+                        assert_eq!((*found, *expected), (5, SCHEMA_VERSION as u64));
                         assert_eq!(
                             **compatibility,
                             CompatibilityMismatch {
@@ -1259,7 +1259,7 @@ mod tests {
         fabricate_store(&path, None, Some("extra_family"));
         let mut listed_before = listed_families(&path).unwrap();
         listed_before.sort();
-        assert_eq!(listed_before.len(), 26);
+        assert_eq!(listed_before.len(), 27);
 
         // Byte-for-byte: the native open, which writes housekeeping files, is never reached.
         assert_rejected_open_is_inert(&path, tree_contents, |error| {
@@ -1445,7 +1445,7 @@ mod tests {
         drop(second);
 
         let listed = listed_families(&path).unwrap();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert!(is_complete_family_set(&listed));
         let native =
             open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
@@ -1548,7 +1548,7 @@ mod tests {
         assert_eq!(meta.keys().collect::<Vec<_>>(), expected);
 
         assert_eq!(tables::M_STORAGE_ENGINE, "storage_engine");
-        assert_eq!(meta[tables::M_SCHEMA_VERSION], 4u64.to_be_bytes());
+        assert_eq!(meta[tables::M_SCHEMA_VERSION], 5u64.to_be_bytes());
         assert_eq!(meta[tables::M_STORAGE_ENGINE], b"rocksdb");
         assert_eq!(meta[tables::M_COMMIT_SEQ], 0u64.to_be_bytes());
         let uuid = &meta[tables::M_UUID];
@@ -1573,9 +1573,9 @@ mod tests {
         set_meta(&path, tables::M_STORAGE_ENGINE, Some(b"redb"));
         assert_identity_rejection(
             &expect_err(Database::open(&path).map(drop)),
-            4,
+            5,
             RecordedEngine::Recorded(EngineIdentity::Redb),
-            Some(4),
+            Some(5),
         );
     }
 
@@ -1602,7 +1602,7 @@ mod tests {
             );
             assert_eq!(
                 error.to_string(),
-                "migration required: on-disk schema 3, expected 4"
+                "migration required: on-disk schema 3, expected 5"
             );
         });
 

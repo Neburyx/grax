@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn all_24_families_round_trip_through_the_write_path_after_reopen() {
+    fn all_25_families_round_trip_through_the_write_path_after_reopen() {
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         assert_eq!(write_all_samples(&owner), 1);

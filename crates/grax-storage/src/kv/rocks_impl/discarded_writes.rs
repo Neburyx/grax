@@ -1,5 +1,5 @@
 //! A write session that is dropped without a terminal call, or rolled back, leaves every stored
-//! row as it was: all 24 families match the rows taken before the session began. The next session
+//! row as it was: all 25 families match the rows taken before the session began. The next session
 //! reads every key of the family back through one point seam (a batch where the family has one,
 //! else the local read) and, where the family has a cursor, one unbounded scan (the batch scan,
 //! else the local cursor). The other seams per family belong to the overlay matrix. Pending writes

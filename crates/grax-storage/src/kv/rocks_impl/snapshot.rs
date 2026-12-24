@@ -48,6 +48,7 @@ fn snapshot_traversal_supported(family: CfId) -> bool {
             | CfId::StatReltypeCount
             | CfId::IndexCatalog
             | CfId::IndexJobs
+            | CfId::StatIndexValueCount
     )
 }
 
@@ -390,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_point_reads_cover_all_24_families_after_reopen() {
+    fn snapshot_point_reads_cover_all_25_families_after_reopen() {
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         write_all_samples(&owner);
@@ -399,7 +400,7 @@ mod tests {
         let owner = reopen(&dir);
         let snapshot = owner.begin_read().unwrap();
         let all = samples();
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), 25);
         for sample in &all {
             let hit = snapshot
                 .point_get(sample.family, sample.key.logical())
@@ -466,8 +467,8 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_traversal_supports_exactly_seventeen_families_with_their_stored_shape() {
-        assert_eq!(SNAPSHOT_TRAVERSAL.len(), 17);
+    fn snapshot_traversal_supports_exactly_eighteen_families_with_their_stored_shape() {
+        assert_eq!(SNAPSHOT_TRAVERSAL.len(), 18);
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         write_all_samples(&owner);
@@ -760,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_family_accepts_all_24_families_and_names_a_family_the_store_lacks() {
+    fn validate_family_accepts_all_25_families_and_names_a_family_the_store_lacks() {
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         let snapshot = owner.begin_read().unwrap();

@@ -157,6 +157,21 @@ pub(super) fn keys(family: CfId, set: usize) -> Vec<Owned> {
         CfId::IndexCatalog | CfId::StatIndexEntryCount | CfId::StatIndexDistinctCount => PAIRS
             .map(|(index, generation)| bytes(&tables::k_gen(index, generation)))
             .to_vec(),
+        CfId::StatIndexValueCount => [
+            (1, 1, 5),
+            (1, 1, 300),
+            (1, 2, 5),
+            (1, 255, 5),
+            (1, 256, 5),
+            (255, 1, 5),
+            (256, 1, 5),
+            (65_536, 1, 5),
+        ]
+        .map(|(index, generation, value)| {
+            let order = order_key::encode(&Value::Int(value)).unwrap();
+            bytes(&[&tables::k_gen(index, generation)[..], &order].concat())
+        })
+        .to_vec(),
         // Sorted, the roles land so that live rows sit on both sides of each generation
         // boundary: tied order keys (nodes 1 and 256) in generations 1 and 2, a differing order
         // key in generation 2, and a pending insert in generation 256 right after a stored

@@ -1,5 +1,5 @@
 //! Ordering inventory and cases shared by the ordering evidence of every backend selection: the
-//! 24-family proof inventory, the fixed-width and `prop_index` key shapes with their semantic
+//! 25-family proof inventory, the fixed-width and variable-length key shapes with their semantic
 //! orders, and the byte-boundary cases. Nothing here depends on an engine, so each selection checks
 //! its persisted order against the same expectations.
 
@@ -128,7 +128,7 @@ pub(super) const FIXED_COMPOSITE_FAMILIES: [(CfId, FixedShape, &str); 10] = [
     ),
 ];
 
-pub(super) const EXPECTED_FAMILY_NAME_ORDER: [&str; 24] = [
+pub(super) const EXPECTED_FAMILY_NAME_ORDER: [&str; 25] = [
     "meta",
     "nodes",
     "edges",
@@ -153,6 +153,7 @@ pub(super) const EXPECTED_FAMILY_NAME_ORDER: [&str; 24] = [
     "stat_index_entry_count",
     "stat_index_distinct_count",
     "index_jobs",
+    "stat_index_value_count",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,6 +161,7 @@ pub(super) enum OrderingProof {
     ScalarText(ScalarTextKind),
     FixedComposite(FixedShape),
     VariablePropertyIndex,
+    VariableValueCount,
 }
 
 impl OrderingProof {
@@ -169,7 +171,7 @@ impl OrderingProof {
             Self::ScalarText(ScalarTextKind::U64) => Codec::U64,
             Self::ScalarText(ScalarTextKind::Utf8) => Codec::Utf8,
             Self::FixedComposite(shape) => shape.codec(),
-            Self::VariablePropertyIndex => Codec::Bytes,
+            Self::VariablePropertyIndex | Self::VariableValueCount => Codec::Bytes,
         }
     }
 }
@@ -207,6 +209,12 @@ pub(super) fn complete_ordering_proof_mapping() -> Vec<OrderingProofEntry> {
             expected_name: "prop_index",
             expected_codec: Codec::Bytes,
         }])
+        .chain([OrderingProofEntry {
+            family: CfId::StatIndexValueCount,
+            proof: OrderingProof::VariableValueCount,
+            expected_name: "stat_index_value_count",
+            expected_codec: Codec::Bytes,
+        }])
         .collect()
 }
 
@@ -224,6 +232,9 @@ pub(super) fn expected_ordering_proof(family: CfId) -> Option<OrderingProof> {
                 })
         })
         .or_else(|| (family == CfId::PropIndex).then_some(OrderingProof::VariablePropertyIndex))
+        .or_else(|| {
+            (family == CfId::StatIndexValueCount).then_some(OrderingProof::VariableValueCount)
+        })
 }
 
 pub(super) fn ordering_inventory_error(class: &str, detail: impl std::fmt::Display) -> String {
@@ -338,10 +349,10 @@ pub(super) fn validate_ordering_proof_mapping(
             format_args!("family={family:?}"),
         ));
     }
-    if inventory.len() != 24 {
+    if inventory.len() != 25 {
         return Err(ordering_inventory_error(
             "family-total-drift",
-            format_args!("expected=24, actual={}", inventory.len()),
+            format_args!("expected=25, actual={}", inventory.len()),
         ));
     }
     let scalar_count = mapping
@@ -354,13 +365,18 @@ pub(super) fn validate_ordering_proof_mapping(
         .count();
     let variable_count = mapping
         .iter()
-        .filter(|entry| matches!(entry.proof, OrderingProof::VariablePropertyIndex))
+        .filter(|entry| {
+            matches!(
+                entry.proof,
+                OrderingProof::VariablePropertyIndex | OrderingProof::VariableValueCount
+            )
+        })
         .count();
-    if (scalar_count, fixed_count, variable_count, mapping.len()) != (13, 10, 1, 24) {
+    if (scalar_count, fixed_count, variable_count, mapping.len()) != (13, 10, 2, 25) {
         return Err(ordering_inventory_error(
             "proof-group-arithmetic-drift",
             format_args!(
-                "expected=13+10+1=24, actual={scalar_count}+{fixed_count}+{variable_count}={}",
+                "expected=13+10+2=25, actual={scalar_count}+{fixed_count}+{variable_count}={}",
                 mapping.len()
             ),
         ));

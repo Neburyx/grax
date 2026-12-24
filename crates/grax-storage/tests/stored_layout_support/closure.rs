@@ -60,7 +60,7 @@ pub const ADJACENCY_SCRIPT: [&str; 11] = [
     "stat_reltype_count",
     "self_loop_degree",
 ];
-pub const LIFECYCLE_SCRIPT: [&str; 11] = [
+pub const LIFECYCLE_SCRIPT: [&str; 12] = [
     "meta",
     "nodes",
     "label_index",
@@ -72,8 +72,9 @@ pub const LIFECYCLE_SCRIPT: [&str; 11] = [
     "stat_index_entry_count",
     "stat_index_distinct_count",
     "index_jobs",
+    "stat_index_value_count",
 ];
-pub const ENTRY_SCRIPT: [&str; 11] = LIFECYCLE_SCRIPT;
+pub const ENTRY_SCRIPT: [&str; 12] = LIFECYCLE_SCRIPT;
 
 /// Whether `pin` names something: `module::item`, or the bare name of a vector, a helper or a
 /// script module of this guard. This catches a renamed or removed pin; whether the pin fits its

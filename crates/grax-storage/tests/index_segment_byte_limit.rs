@@ -20,9 +20,10 @@ fn reference(tag: &str, kind: Kind, values: &[Option<Value>]) -> StoreRows {
     fx.rows()
 }
 
-/// What one entry of the finished work costs beyond its key: its key length plus 16.
+/// What one entry of the finished work costs: its key twice (its value's count row is as long) plus
+/// 16.
 fn entry_cost(finished: &StoreRows) -> u64 {
-    family(finished, "prop_index")[0].0.len() as u64 + 16
+    family(finished, "prop_index")[0].0.len() as u64 * 2 + 16
 }
 
 fn bytes(log: &[(u64, u64)]) -> Vec<u64> {
@@ -165,7 +166,7 @@ fn a_limit_below_the_first_entry_refuses_and_changes_nothing() {
 
 #[test]
 fn nodes_without_the_property_cost_no_bytes_and_never_end_a_segment() {
-    // Seven values with five property-less nodes after each: 1200 bytes holds two entries.
+    // Seven values with five property-less nodes after each: 1850 bytes holds two entries.
     let mut values = Vec::new();
     for value in big_strings(7) {
         values.push(value);
@@ -174,13 +175,13 @@ fn nodes_without_the_property_cost_no_bytes_and_never_end_a_segment() {
     let expected = reference("bl-gap-ref", Kind::Backfill, &values);
     let fx = fixture(
         "bl-gap",
-        limits(DEFAULT_MUTATIONS, 1200),
+        limits(DEFAULT_MUTATIONS, 1850),
         values,
         Kind::Backfill,
     );
     let log = run_to_end(&fx, 512);
     assert_eq!(log.len(), 4, "{:?}", bytes(&log));
-    assert!(bytes(&log).iter().all(|&b| b <= 1200));
+    assert!(bytes(&log).iter().all(|&b| b <= 1850));
     assert_eq!(fx.status(), Some(JobStatus::Online));
     assert_same_work(&fx, &expected, "gaps");
 }

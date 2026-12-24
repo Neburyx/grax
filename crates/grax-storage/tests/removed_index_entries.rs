@@ -1,4 +1,4 @@
-//! What an index write skips when removed, not yet compacted entries lie near its value, counted
+//! What an index write or read skips when removed, not yet compacted entries lie near its value, counted
 //! by the engine for the calling thread. No time is measured.
 //!
 //! Each case prints one row per size. A `bounded` row is flat today and is held to that. A
@@ -458,7 +458,9 @@ fn insert_after_removals() {
                     held,
                     removed,
                     per: 1,
-                    verdict: Verdict::bounded_if(value == TOP),
+                    verdict: Verdict::bounded_if(
+                        value == TOP || matches!(data, Data::AllDifferent),
+                    ),
                 };
                 let node = count(row, &store, index, |db| {
                     db.create_node(vec![LABEL], props(value)).unwrap()

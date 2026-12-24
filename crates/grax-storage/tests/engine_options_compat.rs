@@ -49,6 +49,17 @@ fn previous(path: &Path, create: bool) -> Database {
     .unwrap()
 }
 
+/// An ordinary open lets the engine rewrite bottom-level files on its own, so what follows one is
+/// only about an old store while some old file of a family with large blocks of rows is still live.
+fn assert_old_data_live(db: &Database, old: &Files, at: &str) {
+    let live = live(db);
+    let mut kept = live.intersection(old);
+    assert!(
+        kept.any(|(family, _)| LARGE.contains(&family.as_str())),
+        "no old data file is live {at}: {live:?}"
+    );
+}
+
 fn assert_rows(db: &Database, expected: &Rows, at: &str) {
     assert!(db.store_rows_for_test().unwrap() == *expected, "rows {at}");
     db.verify_consistency_for_test().unwrap();
@@ -138,7 +149,9 @@ fn an_old_store_reads_and_mixes_with_the_designed_settings() {
 
     let db = Database::open(&path).unwrap();
     assert_rows(&db, &expected, "after a reopen");
+    assert_old_data_live(&db, &old, "before the backup");
     db.backup(backup.path()).unwrap();
+    assert_old_data_live(&db, &old, "before the close that the copy follows");
     drop(db);
     copy_database(&path, copy.path()).unwrap();
     for (store, at) in [

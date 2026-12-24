@@ -2,7 +2,10 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use super::{BootstrapConfigKey, BootstrapLogDestination, BootstrapLogFormat};
+use super::parser::{ExtendedSlot, SHUTDOWN_KEY_COUNT};
+use super::{
+    BootstrapConfigKey, BootstrapExtendedKey, BootstrapLogDestination, BootstrapLogFormat,
+};
 
 /// One already-captured override pair. Formatting never reveals either input string.
 #[derive(Clone, Copy)]
@@ -36,7 +39,7 @@ pub enum BootstrapOverrideSource {
 /// A closed captured-override failure class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BootstrapOverrideErrorKind {
-    /// The supplied name is not one of the seven overrideable schema-v1 keys.
+    /// The supplied name is not an overrideable schema-v1 key.
     NonAllowlistedKey,
     /// One declared source supplied the same key more than once.
     DuplicateKey,
@@ -49,6 +52,7 @@ pub enum BootstrapOverrideErrorKind {
 pub struct BootstrapOverrideError {
     source: BootstrapOverrideSource,
     key: Option<BootstrapConfigKey>,
+    extended_key: Option<BootstrapExtendedKey>,
     kind: BootstrapOverrideErrorKind,
 }
 
@@ -58,9 +62,15 @@ impl BootstrapOverrideError {
         self.source
     }
 
-    /// The known schema key, or `None` when an attacker-controlled name was rejected.
+    /// The known schema key, or `None` when an attacker-controlled name was rejected or the key is
+    /// an extended one; see [`Self::extended_key`].
     pub fn key(&self) -> Option<BootstrapConfigKey> {
         self.key
+    }
+
+    /// The extended key that failed, if one did.
+    pub fn extended_key(&self) -> Option<BootstrapExtendedKey> {
+        self.extended_key
     }
 
     /// The closed failure kind.
@@ -74,6 +84,7 @@ impl fmt::Debug for BootstrapOverrideError {
         f.debug_struct("BootstrapOverrideError")
             .field("source", &self.source)
             .field("key", &self.key)
+            .field("extended_key", &self.extended_key)
             .field("kind", &self.kind)
             .finish()
     }
@@ -94,12 +105,14 @@ impl std::error::Error for BootstrapOverrideError {}
 #[derive(Default)]
 pub(super) struct DecodedOverrides {
     pub(super) listen: Option<SocketAddr>,
+    pub(super) grpc_listen: Option<SocketAddr>,
     pub(super) database_path: Option<PathBuf>,
     pub(super) log_filter: Option<String>,
     pub(super) log_format: Option<BootstrapLogFormat>,
     pub(super) log_destination: Option<BootstrapLogDestination>,
     pub(super) default_deadline_ms: Option<u64>,
     pub(super) max_deadline_ms: Option<u64>,
+    pub(super) shutdown_ms: [Option<u64>; SHUTDOWN_KEY_COUNT],
 }
 
 pub(super) fn decode_overrides(
@@ -107,24 +120,46 @@ pub(super) fn decode_overrides(
     inputs: &[BootstrapOverride<'_>],
 ) -> Result<DecodedOverrides, BootstrapOverrideError> {
     let mut decoded = DecodedOverrides::default();
-    let mut seen = [false; 7];
+    let mut seen = [false; 12];
     for input in inputs {
         let (key, index) = override_key(input.key).ok_or(BootstrapOverrideError {
             source,
             key: None,
+            extended_key: None,
             kind: BootstrapOverrideErrorKind::NonAllowlistedKey,
         })?;
-        if std::mem::replace(&mut seen[index], true) {
-            return Err(BootstrapOverrideError {
-                source,
-                key: Some(key),
-                kind: BootstrapOverrideErrorKind::DuplicateKey,
-            });
-        }
-        let invalid = || BootstrapOverrideError {
+        let (schema_key, extended_key) = match key {
+            OverrideKey::Schema(key) => (Some(key), None),
+            OverrideKey::Extended(key) => (None, Some(key)),
+        };
+        let failure = |kind| BootstrapOverrideError {
             source,
-            key: Some(key),
-            kind: BootstrapOverrideErrorKind::InvalidType,
+            key: schema_key,
+            extended_key,
+            kind,
+        };
+        if std::mem::replace(&mut seen[index], true) {
+            return Err(failure(BootstrapOverrideErrorKind::DuplicateKey));
+        }
+        let invalid = || failure(BootstrapOverrideErrorKind::InvalidType);
+        let key = match key {
+            OverrideKey::Schema(key) => key,
+            OverrideKey::Extended(key) => {
+                match key.slot() {
+                    ExtendedSlot::GrpcListen => {
+                        decoded.grpc_listen = Some(input.value.parse().map_err(|_| invalid())?);
+                    }
+                    ExtendedSlot::Shutdown(place) => {
+                        decoded.shutdown_ms[place] =
+                            Some(input.value.parse().map_err(|_| invalid())?);
+                    }
+                    // Set in the file only, so no override name leads here.
+                    ExtendedSlot::CloseTimeLimit => {
+                        return Err(failure(BootstrapOverrideErrorKind::NonAllowlistedKey));
+                    }
+                }
+                continue;
+            }
         };
         match key {
             BootstrapConfigKey::ServerListen => {
@@ -160,8 +195,14 @@ pub(super) fn decode_overrides(
     Ok(decoded)
 }
 
-fn override_key(key: &str) -> Option<(BootstrapConfigKey, usize)> {
-    Some(match key {
+#[derive(Clone, Copy)]
+enum OverrideKey {
+    Schema(BootstrapConfigKey),
+    Extended(BootstrapExtendedKey),
+}
+
+fn override_key(key: &str) -> Option<(OverrideKey, usize)> {
+    let (key, index) = match key {
         "server.listen" => (BootstrapConfigKey::ServerListen, 0),
         "database.path" => (BootstrapConfigKey::DatabasePath, 1),
         "logging.filter" => (BootstrapConfigKey::LoggingFilter, 2),
@@ -169,8 +210,24 @@ fn override_key(key: &str) -> Option<(BootstrapConfigKey, usize)> {
         "logging.destination" => (BootstrapConfigKey::LoggingDestination, 4),
         "query.default_deadline_ms" => (BootstrapConfigKey::QueryDefaultDeadlineMs, 5),
         "query.max_deadline_ms" => (BootstrapConfigKey::QueryMaxDeadlineMs, 6),
+        "server.grpc_listen" => return extended(BootstrapExtendedKey::ServerGrpcListen, 7),
+        "shutdown.reader_drain_ms" => {
+            return extended(BootstrapExtendedKey::ShutdownReaderDrainMs, 8)
+        }
+        "shutdown.transport_join_ms" => {
+            return extended(BootstrapExtendedKey::ShutdownTransportJoinMs, 9)
+        }
+        "shutdown.runtime_teardown_ms" => {
+            return extended(BootstrapExtendedKey::ShutdownRuntimeTeardownMs, 10)
+        }
+        "shutdown.log_join_ms" => return extended(BootstrapExtendedKey::ShutdownLogJoinMs, 11),
         _ => return None,
-    })
+    };
+    Some((OverrideKey::Schema(key), index))
+}
+
+fn extended(key: BootstrapExtendedKey, index: usize) -> Option<(OverrideKey, usize)> {
+    Some((OverrideKey::Extended(key), index))
 }
 
 #[cfg(test)]

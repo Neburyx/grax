@@ -10,7 +10,7 @@ use grax::Database;
 use grax_storage::{CloseLimits, Database as Storage};
 
 use super::open_tests::{in_module_child, input, Captured, Fixture};
-use super::{run_host, ExitClass, HostInput, HostRun, HostStop};
+use super::{run_host, ExitClass, HostInput, HostRun};
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
 use crate::lifecycle::{DurableOp, FaultPoint};
@@ -34,16 +34,15 @@ fn input_with(
     let listen = "server.listen=127.0.0.1:0";
     let grpc = "server.grpc_listen=127.0.0.1:0";
     let arguments = ["logging.filter=warn", set, listen, grpc].map(|set| ["--set", set]);
-    let stop = HostStop::new();
-    stop.request();
-    HostInput::new(
+    let mut input = HostInput::new(
         arguments.concat().into_iter().map(Into::into).collect(),
         Vec::new(),
         Some(fixture.root.clone()),
         Box::new(output),
         Box::new(error),
-    )
-    .with_stop(stop)
+    );
+    input.probes.stop_when_served = true;
+    input
 }
 
 /// One run over a new database, made by `arm` into the case wanted.

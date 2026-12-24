@@ -32,7 +32,9 @@ fn serving(
 ) {
     let error = Captured::default();
     let stop = HostStop::new();
-    let input: HostInput = input(&fixture.root, arguments, &error).with_stop(stop.clone());
+    let mut input: HostInput = input(&fixture.root, arguments, &error).with_stop(stop.clone());
+    // The test raises the handle itself.
+    input.probes.stop_when_served = false;
     let run = thread::spawn(move || run_host(input));
     let until = Instant::now() + BOUND;
     let addresses = loop {

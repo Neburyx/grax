@@ -21,6 +21,8 @@ mod service_tests;
 mod serving_tests;
 #[cfg(unix)]
 mod signals;
+#[cfg(test)]
+mod start_tests;
 mod stop;
 #[cfg(test)]
 mod tests;
@@ -110,6 +112,9 @@ struct Probes {
     /// Runs in the host's own future once a failed start of the listeners is said.
     #[cfg(test)]
     stopping: Option<Box<dyn FnOnce() + Send>>,
+    /// Asks the run to stop once both listeners are bound.
+    #[cfg(test)]
+    stop_when_served: bool,
     /// Starts no service, which leaves the run on the route of a start that fails before one.
     #[cfg(test)]
     no_service: bool,
@@ -299,8 +304,13 @@ impl HostRun {
 /// over gRPC on `server.grpc_listen` until a stop is asked for, and shut it down.
 ///
 /// A stop is asked for through [`HostInput::with_stop`] or by a signal; with neither, the run does
-/// not end. Where the service listens is said in a required line for each, `event=listening`, with
-/// the real port. A second request changes nothing and is said once. After the shutdown, and the
+/// not end. A stop is not a failure when it comes while the run is still starting: the start goes
+/// no further and what was acquired is released. It is looked for before the database is opened,
+/// after it is, after the log is installed, after the service has started and after each address is
+/// bound; a call under way is not interrupted. Where it is seen before both addresses are bound,
+/// `event=stopping phase=startup` says so. Where the service listens is said in a required line for
+/// each, `event=listening`, with the real port. A second request changes nothing, and the shutdown
+/// of a service says so once. After the shutdown, and the
 /// late close where one ran, the error stream gets each step, each listener's and each log's end,
 /// each write the shutdown waited for with the id of its request, what became of the database and,
 /// last, `event=exit` with the class, the shutdown's result and the release. An address that cannot
@@ -401,7 +411,13 @@ pub fn run_host(input: HostInput) -> HostRun {
             probe();
         }
         let plan = configure(arguments, environment, invocation_directory.as_deref())?;
+        if stopped_in_start(&stop, &mut diagnostics) {
+            return Ok(None);
+        }
         let state = open::acquire(&plan, &mut holder, &mut probes)?;
+        if stopped_in_start(&stop, &mut diagnostics) {
+            return Ok(None);
+        }
         let governor = holder
             .governor()
             .expect("an acquired database has its facade");
@@ -411,13 +427,13 @@ pub fn run_host(input: HostInput) -> HostRun {
         diagnostics.startup_required_line("event=identity")?;
         diagnostics.startup_line(format_args!("database={state}"))?;
         report(&mut diagnostics, &plan)?;
-        Ok(plan)
+        Ok((!stopped_in_start(&stop, &mut diagnostics)).then_some(plan))
     })
     .unwrap_or_else(|location| Err(Failure::panicked(location)));
 
     // Outside the guard above, under which a panic in a task of the runtime would not be reported.
     let served = match started {
-        Ok(plan) => running::serve(
+        Ok(Some(plan)) => running::serve(
             &plan,
             &stop,
             &mut holder,
@@ -425,6 +441,8 @@ pub fn run_host(input: HostInput) -> HostRun {
             &mut diagnostics,
             &mut probes,
         ),
+        // Stopped during the start: what was acquired is released, as after any run.
+        Ok(None) => running::Served::NoService(Ok(())),
         Err(failure) => running::Served::NoService(Err(failure)),
     };
 
@@ -479,6 +497,17 @@ pub fn run_host(input: HostInput) -> HostRun {
         probe();
     }
     run
+}
+
+/// Whether a stop was asked for while the run is still starting, saying so where it was. The
+/// caller then goes no further with the start.
+fn stopped_in_start(stop: &HostStop, diagnostics: &mut Diagnostics) -> bool {
+    let requested = stop.is_requested();
+    if requested {
+        // A notice: the run ends the same way whether it can be said.
+        let _ = diagnostics.write(format_args!("event=stopping phase=startup"));
+    }
+    requested
 }
 
 /// Let go of what the run holds, in order: the scheduler is settled, then the log is closed, then

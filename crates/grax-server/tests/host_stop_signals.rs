@@ -143,7 +143,7 @@ fn signalled_run(signals: &[&'static str]) -> HostStop {
     let stop = HostStop::new();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let error = SignalsAtLine {
-        at: "database=created",
+        at: "protocol=grpc address=",
         signals: signals.to_vec(),
         stop: stop.clone(),
         seen: Arc::clone(&seen),

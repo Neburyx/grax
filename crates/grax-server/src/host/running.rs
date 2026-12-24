@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    logging, open, report, report_failure, serve, Diagnostics, ExitClass, Failure, HostRun,
-    HostStop, KeptService, Probes, StoppedService,
+    logging, open, report, report_failure, serve, stopped_in_start, Diagnostics, ExitClass,
+    Failure, HostRun, HostStop, KeptService, Probes, StoppedService,
 };
 use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::host_log::LogOutcome;
@@ -98,7 +98,15 @@ pub(super) fn serve(
             probe();
         }
         hand_over(started, log);
-        let listening = listen(plan, started, &mut listeners, diagnostics).await;
+        let listening = if stopped_in_start(stop_request, diagnostics) {
+            Ok(())
+        } else {
+            listen(plan, started, stop_request, &mut listeners, diagnostics).await
+        };
+        #[cfg(test)]
+        if probes.stop_when_served && listening.is_ok() {
+            stop_request.request();
+        }
         #[cfg(test)]
         if let Some(work) = probes.serving.take() {
             work(Arc::clone(started)).await;
@@ -167,10 +175,11 @@ pub(super) fn serve(
 }
 
 /// Bind the listeners, HTTP first, and say where each listens. Each is served whenever the host
-/// waits. One that was bound before a failure is stopped by the shutdown.
+/// waits. One that was bound before a failure or a stop is stopped by the shutdown.
 async fn listen(
     plan: &ValidatedBootstrapPlan,
     service: &Arc<ExecutionService>,
+    stop: &HostStop,
     listeners: &mut Listeners,
     diagnostics: &mut Diagnostics,
 ) -> Result<(), Failure> {
@@ -180,6 +189,9 @@ async fn listen(
         ListenerError::InvalidConfiguration => refused("http", "InvalidConfiguration"),
     })?;
     say_listening("http", &mut listeners.http, listener, diagnostics)?;
+    if stopped_in_start(stop, diagnostics) {
+        return Ok(());
+    }
     let bound = Listener::bind_grpc(Arc::clone(service), plan.grpc_config()).await;
     let listener = bound.map_err(|error| match error {
         GrpcListenerError::Io(error) => refused("grpc", format_args!("{:?}", error.kind())),

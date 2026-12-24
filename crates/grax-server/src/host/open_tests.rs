@@ -18,7 +18,7 @@ use grax_storage::{
 };
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-use super::{configure, open, run_host, ExitClass, HostInput, HostRun, HostStop, Probes};
+use super::{configure, open, run_host, ExitClass, HostInput, HostRun, Probes};
 use crate::{CloseDetail, ReleaseStatus, RetainedDatabase};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
@@ -30,7 +30,7 @@ const BOUND: Duration = Duration::from_secs(30);
 
 /// Which run of a test's loops this child is. Dropped at the end of the body, it checks that the
 /// loops made as many cases as the parent ran.
-struct Cases {
+pub(super) struct Cases {
     selected: usize,
     seen: usize,
     count: usize,
@@ -38,7 +38,7 @@ struct Cases {
 
 impl Cases {
     /// Whether the run that comes next is this child's.
-    fn take(&mut self) -> bool {
+    pub(super) fn take(&mut self) -> bool {
         let mine = self.seen == self.selected;
         self.seen += 1;
         mine
@@ -123,16 +123,15 @@ pub(super) fn input(directory: &Path, arguments: &[&str], error: &Captured) -> H
         "--set",
         "server.listen=127.0.0.1:0",
     ];
-    let stop = HostStop::new();
-    stop.request();
-    HostInput::new(
+    let mut input = HostInput::new(
         arguments.iter().chain(&listen).map(Into::into).collect(),
         Vec::new(),
         Some(directory.to_path_buf()),
         Box::new(io::sink()),
         Box::new(error.clone()),
-    )
-    .with_stop(stop)
+    );
+    input.probes.stop_when_served = true;
+    input
 }
 
 /// Run `body` in a bounded child of this test binary, as a contained panic goes through the process
@@ -155,6 +154,16 @@ pub(super) fn in_module_child(module: &str, test: &str, body: fn()) -> Option<St
 /// Run `body` in `count` such children, each taking one of the cases, so that no process opens a
 /// database twice. The parent gets what they all wrote.
 fn in_children(test: &str, count: usize, body: fn(&mut Cases)) -> Option<String> {
+    in_module_children("open_tests", test, count, body)
+}
+
+/// [`in_children`] for a test of another module of the host.
+pub(super) fn in_module_children(
+    module: &str,
+    test: &str,
+    count: usize,
+    body: fn(&mut Cases),
+) -> Option<String> {
     if let Some(selected) = std::env::var_os(CASE) {
         let selected = selected.to_str().unwrap().parse().unwrap();
         assert!(selected < count, "no case {selected}");
@@ -166,7 +175,7 @@ fn in_children(test: &str, count: usize, body: fn(&mut Cases)) -> Option<String>
         return None;
     }
     let bound = Instant::now() + TEST_BOUND;
-    let test = format!("open_tests::{test}");
+    let test = format!("{module}::{test}");
     Some((0..count).map(|case| child(&test, case, bound)).collect())
 }
 
@@ -655,7 +664,7 @@ fn a_failure_that_cannot_be_reported_keeps_its_class_and_closes_the_database() {
 }
 
 /// A fixture for one of the two routes: the database is made beforehand for a reopen.
-fn prepared(label: &str, existing: bool) -> Fixture {
+pub(super) fn prepared(label: &str, existing: bool) -> Fixture {
     let fixture = Fixture::new(label);
     if existing {
         drop(Storage::create(fixture.database()).unwrap());

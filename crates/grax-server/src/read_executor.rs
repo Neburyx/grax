@@ -668,6 +668,13 @@ impl DatabaseCell {
         Arc::strong_count(&self.inner.readers) - 1
     }
 
+    /// Run `read` on the database, which counts as no reader: `read` must not wait for the engine,
+    /// since a release waits for it. `None` once the cell is released.
+    pub(crate) fn peek<T>(&self, read: impl FnOnce(&Database) -> T) -> Option<T> {
+        let cell = self.inner.db.lock().unwrap_or_else(PoisonError::into_inner);
+        cell.as_ref().map(read)
+    }
+
     /// Clone the wrapped `Database` for a new task. Locks only to clone the `Option<Database>`
     /// (cheap `Arc` clone), releases the lock, then unwraps outside it. Panics if called after
     /// `release`. Only the service's start and tests call it, before anything can release; a reader,

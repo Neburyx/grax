@@ -95,12 +95,38 @@ impl Write for Captured {
     }
 }
 
+/// An error stream that asks the run to stop at the line of the last listener, compact or JSON.
+pub(super) struct StopAtListening<W>(pub(super) W, pub(super) HostStop);
+
+impl<W: Write> Write for StopAtListening<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let line = String::from_utf8_lossy(bytes);
+        if line.contains("listening") && line.contains("grpc") {
+            self.1.request();
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// What the log's line for a change of readiness holds.
+pub(super) const READINESS_CHANGED: &str = "readiness changed";
+
 impl Captured {
+    pub(super) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
     /// The lines written so far, without the prefix they all carry.
     pub(super) fn lines(&self) -> Vec<String> {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()
+            // The service's own events share the stream and arrive when its threads say.
+            .filter(|line| !line.contains(READINESS_CHANGED))
             .map(|line| {
                 let line = line
                     .strip_prefix("engine_identity=rocksdb ")
@@ -124,13 +150,12 @@ pub(super) fn input(directory: &Path, arguments: &[&str], error: &Captured) -> H
         "server.listen=127.0.0.1:0",
     ];
     let stop = HostStop::new();
-    stop.request();
     HostInput::new(
         arguments.iter().chain(&listen).map(Into::into).collect(),
         Vec::new(),
         Some(directory.to_path_buf()),
         Box::new(io::sink()),
-        Box::new(error.clone()),
+        Box::new(StopAtListening(error.clone(), stop.clone())),
     )
     .with_stop(stop)
 }

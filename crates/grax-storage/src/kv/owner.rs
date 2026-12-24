@@ -233,6 +233,11 @@ pub(crate) trait DatabaseOwner: Sized {
     fn store_file_signals(&self, store: &Path) -> crate::StoreFileSignals;
     /// Whether the latest native commit failed with an I/O status. Never calls the engine.
     fn latest_commit_failed_io(&self) -> bool;
+    /// An empty write that waits for no stall and is not logged; a recorded failure answers for
+    /// it. Records nothing.
+    fn can_accept_write(&self) -> crate::StoreWriteCheck;
+    /// The first entry of every family, read from the engine.
+    fn can_read(&self) -> crate::StoreReadCheck;
     /// Refuses a write once a failure has said the store can no longer write.
     fn admit_write(&self) -> Result<(), StorageError>;
     /// Runs maintenance, checking `limit` and `cancel` before each step and before each further

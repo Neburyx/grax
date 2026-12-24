@@ -10,7 +10,7 @@ use std::time::Duration;
 use grax::Database;
 use grax_storage::{CloseLimits, Database as Storage};
 
-use super::open_tests::{in_module_child, input, Captured, Fixture};
+use super::open_tests::{in_module_child, input, Captured, Fixture, StopAtListening};
 use super::{run_host, ExitClass, HostInput, HostRun, HostStop};
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
@@ -36,13 +36,12 @@ fn input_with(
     let grpc = "server.grpc_listen=127.0.0.1:0";
     let arguments = ["logging.filter=warn", set, listen, grpc].map(|set| ["--set", set]);
     let stop = HostStop::new();
-    stop.request();
     HostInput::new(
         arguments.concat().into_iter().map(Into::into).collect(),
         Vec::new(),
         Some(fixture.root.clone()),
         Box::new(output),
-        Box::new(error),
+        Box::new(StopAtListening(error, stop.clone())),
     )
     .with_stop(stop)
 }
@@ -378,6 +377,13 @@ fn twice_panicked() {
     let run = run_host(input);
     let lines = error.lines();
     assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{lines:?}");
+    for protocol in ["http", "grpc"] {
+        let start = format!("event=listening protocol={protocol} address=");
+        assert!(
+            lines.iter().any(|line| line.starts_with(&start)),
+            "{lines:?}"
+        );
+    }
     let report = run.shutdown_report().unwrap();
     assert_eq!(report.durable_work_settled(), Some(true));
     for step in [ShutdownStep::JoinLog, ShutdownStep::ReleaseBackend] {
@@ -447,6 +453,10 @@ fn with_a_stuck_log(before: ShutdownStep, recorded: ShutdownStep) {
     });
     let run = run_host(input);
     assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
+    // The stream keeps no line, so the listeners show in how they ended.
+    for ended in [run.http_outcome(), run.grpc_outcome()] {
+        assert!(ended.is_some(), "a listener was not bound");
+    }
     drop(release);
 }
 

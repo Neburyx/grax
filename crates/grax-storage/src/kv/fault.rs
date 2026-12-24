@@ -132,6 +132,12 @@ pub enum FigureProperty {
     LiveData,
     /// The engine's estimate of bytes awaiting compaction.
     PendingCompaction,
+    /// The bytes of the current version's table files.
+    LiveTableBytes,
+    /// The engine's estimate of the keys held.
+    EstimatedEntries,
+    /// The bytes of the memtables.
+    MemtableBytes,
     /// The compactions running.
     RunningCompactions,
     /// The flushes running.

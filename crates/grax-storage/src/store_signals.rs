@@ -11,6 +11,25 @@ use crate::Figure;
 pub struct StoreSignals {
     /// The engine's estimate of the bytes compaction has yet to rewrite, over every family.
     pub pending_compaction_bytes: Figure<u64>,
+    /// The engine's estimate of the keys held, memtables included, over every family: records,
+    /// indexes and counters alike, so it is no count of nodes or edges.
+    pub estimated_entries: Figure<u64>,
+    /// The engine's estimate of the bytes of live data in table files, over every family. It runs
+    /// low before compaction: of files that overlap, not all are counted.
+    pub estimated_live_bytes: Figure<u64>,
+    /// The bytes of the table files of the current version of every family.
+    pub live_table_bytes: Figure<u64>,
+    /// The bytes of every table file the engine still holds, over every family: the current ones
+    /// and those an older version keeps for a reader or a compaction.
+    pub total_table_bytes: Figure<u64>,
+    /// Table files and memtables of the twelve record, adjacency, index and counter families: the
+    /// backend's stored bytes, as [`crate::Database::lifecycle_measurements`] states them.
+    pub stored_bytes: Figure<u64>,
+    /// An estimate of the bytes a full compaction could free: the table bytes less the live data
+    /// estimate, each over the whole store, and zero if the latter is larger. It understates what
+    /// deletes can free until compaction has rewritten them, and it can overstate while files
+    /// overlap, as live data in some of them is left out.
+    pub reclaimable_estimate_bytes: Figure<u64>,
     /// Compactions running now.
     pub running_compactions: Figure<u64>,
     /// Flushes running now.

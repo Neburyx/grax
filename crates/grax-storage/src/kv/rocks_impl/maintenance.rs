@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use rocksdb::properties::{
-    PropName, ESTIMATE_LIVE_DATA_SIZE, ESTIMATE_PENDING_COMPACTION_BYTES, TOTAL_SST_FILES_SIZE,
+    PropName, CUR_SIZE_ALL_MEM_TABLES, ESTIMATE_LIVE_DATA_SIZE, ESTIMATE_NUM_KEYS,
+    ESTIMATE_PENDING_COMPACTION_BYTES, LIVE_SST_FILES_SIZE, TOTAL_SST_FILES_SIZE,
 };
 
 #[cfg(any(test, feature = "fault-injection"))]
@@ -16,18 +17,24 @@ use crate::{
     StorageError,
 };
 
-/// The engine properties a report sums over every family.
+/// The engine properties that are summed over families.
 #[derive(Clone, Copy, PartialEq)]
-enum Summed {
+pub(super) enum Summed {
     TableFiles,
+    LiveTableFiles,
     LiveData,
     PendingCompaction,
+    Entries,
+    Memtables,
 }
 
 impl Summed {
     fn engine(self) -> &'static PropName {
         match self {
             Self::TableFiles => TOTAL_SST_FILES_SIZE,
+            Self::LiveTableFiles => LIVE_SST_FILES_SIZE,
+            Self::Entries => ESTIMATE_NUM_KEYS,
+            Self::Memtables => CUR_SIZE_ALL_MEM_TABLES,
             Self::LiveData => ESTIMATE_LIVE_DATA_SIZE,
             Self::PendingCompaction => ESTIMATE_PENDING_COMPACTION_BYTES,
         }
@@ -45,30 +52,22 @@ fn armed_property(engine: &PropName) -> FigureProperty {
         FigureProperty::LiveData
     } else if engine == ESTIMATE_PENDING_COMPACTION_BYTES.as_c_str() {
         FigureProperty::PendingCompaction
+    } else if engine == LIVE_SST_FILES_SIZE.as_c_str() {
+        FigureProperty::LiveTableBytes
+    } else if engine == ESTIMATE_NUM_KEYS.as_c_str() {
+        FigureProperty::EstimatedEntries
+    } else if engine == CUR_SIZE_ALL_MEM_TABLES.as_c_str() {
+        FigureProperty::MemtableBytes
     } else {
         panic!("a figure is summed over a property that has no armed name")
     }
 }
 
 impl RocksDatabaseOwner {
-    /// Every figure, each read on its own. The reclaimable estimate is the table-file bytes minus
-    /// the estimate of live data, clamped at zero.
+    /// Every figure, each read on its own.
     pub(super) fn collect_maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
-        let reclaimable_estimate = match (
-            self.sum_over_families(Summed::TableFiles),
-            self.sum_over_families(Summed::LiveData),
-        ) {
-            (
-                Ok(MeasurementAvailability::Available(files)),
-                Ok(MeasurementAvailability::Available(live)),
-            ) => Ok(MeasurementAvailability::Available(
-                files.saturating_sub(live),
-            )),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            _ => Ok(MeasurementAvailability::Unavailable),
-        };
         let figures = MaintenanceFigures {
-            reclaimable_estimate,
+            reclaimable_estimate: self.reclaimable_figure(),
             pending_compaction: self.sum_over_families(Summed::PendingCompaction),
             disk_headroom: self.disk_headroom_figure(store),
         };
@@ -80,16 +79,34 @@ impl RocksDatabaseOwner {
         figures
     }
 
-    /// The pending-compaction figure a report states.
-    pub(super) fn pending_compaction_figure(&self) -> MaintenanceFigure {
-        self.sum_over_families(Summed::PendingCompaction)
+    /// The table-file bytes less the estimate of live data, each summed over every family first,
+    /// then clamped at zero.
+    pub(super) fn reclaimable_figure(&self) -> MaintenanceFigure {
+        match (
+            self.sum_over_families(Summed::TableFiles),
+            self.sum_over_families(Summed::LiveData),
+        ) {
+            (
+                Ok(MeasurementAvailability::Available(files)),
+                Ok(MeasurementAvailability::Available(live)),
+            ) => Ok(MeasurementAvailability::Available(
+                files.saturating_sub(live),
+            )),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            _ => Ok(MeasurementAvailability::Unavailable),
+        }
     }
 
-    /// One engine property summed over every family. A family the engine gives no value for makes
+    /// One engine property summed over every family.
+    pub(super) fn sum_over_families(&self, property: Summed) -> MaintenanceFigure {
+        self.sum_over(property, &CfId::ALL)
+    }
+
+    /// One engine property summed over `families`. A family the engine gives no value for makes
     /// the whole figure unavailable.
-    fn sum_over_families(&self, property: Summed) -> MaintenanceFigure {
+    pub(super) fn sum_over(&self, property: Summed, families: &[CfId]) -> MaintenanceFigure {
         let mut sum = 0u64;
-        for family in CfId::ALL {
+        for &family in families {
             let value = self.family_reading(property.engine(), family)?;
             let Some(value) = value else {
                 return Ok(MeasurementAvailability::Unavailable);

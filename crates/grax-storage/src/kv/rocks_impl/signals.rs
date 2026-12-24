@@ -14,9 +14,13 @@ use rocksdb::{
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::fault::FigureProperty;
 
-use super::{bound_family, figures::PropertySource, status::Site, RocksDatabaseOwner};
+use super::{
+    bound_family, figures::PropertySource, maintenance::Summed, owner::STORED_BYTES_FAMILIES,
+    status::Site, RocksDatabaseOwner,
+};
 use crate::{
     kv::{family::CfId, lifecycle::MeasurementAvailability},
+    maintenance::MaintenanceFigure,
     Availability, Figure, StorageError, StoreSignals,
 };
 
@@ -165,7 +169,22 @@ impl RocksDatabaseOwner {
         let [stall_delays, stall_stops] =
             self.report_totals([Counted::StallDelays, Counted::StallStops]);
         StoreSignals {
-            pending_compaction_bytes: self.pending_compaction_signal(),
+            pending_compaction_bytes: required(
+                self.sum_over_families(Summed::PendingCompaction),
+                "pending compaction estimate",
+            ),
+            estimated_entries: required(self.sum_over_families(Summed::Entries), "entry estimate"),
+            estimated_live_bytes: required(
+                self.sum_over_families(Summed::LiveData),
+                "live data estimate",
+            ),
+            live_table_bytes: required(
+                self.sum_over_families(Summed::LiveTableFiles),
+                "live table size",
+            ),
+            total_table_bytes: required(self.sum_over_families(Summed::TableFiles), "table size"),
+            stored_bytes: self.stored_bytes_signal(),
+            reclaimable_estimate_bytes: required(self.reclaimable_figure(), "reclaimable estimate"),
             running_compactions: one(NUM_RUNNING_COMPACTIONS),
             running_flushes: one(NUM_RUNNING_FLUSHES),
             keyspace_flushes,
@@ -213,11 +232,16 @@ impl RocksDatabaseOwner {
         self.engine_property(family, property)
     }
 
-    fn pending_compaction_signal(&self) -> Figure<u64> {
-        match self.pending_compaction_figure()? {
-            MeasurementAvailability::Available(bytes) => Ok(Availability::Available(bytes)),
-            MeasurementAvailability::Unavailable => Err(no_value("pending compaction estimate")),
-        }
+    /// The table files and memtables of the families whose bytes are the backend's stored bytes.
+    fn stored_bytes_signal(&self) -> Figure<u64> {
+        let sum = |property| match self.sum_over(property, &STORED_BYTES_FAMILIES)? {
+            MeasurementAvailability::Available(bytes) => Ok(bytes),
+            MeasurementAvailability::Unavailable => Err(no_value("stored size")),
+        };
+        sum(Summed::TableFiles)?
+            .checked_add(sum(Summed::Memtables)?)
+            .map(Availability::Available)
+            .ok_or(StorageError::CounterOverflow("stored bytes"))
     }
 
     /// One family's engine property `name`, as text.
@@ -304,6 +328,14 @@ fn armed_signal(property: &PropName) -> Option<FigureProperty> {
     .find_map(|(named, armed)| (named.as_c_str() == property.as_c_str()).then_some(armed))
 }
 
+/// A summed figure, with a family the engine gave no value for as an error.
+fn required(figure: MaintenanceFigure, what: &str) -> Figure<u64> {
+    match figure? {
+        MeasurementAvailability::Available(value) => Ok(Availability::Available(value)),
+        MeasurementAvailability::Unavailable => Err(no_value(what)),
+    }
+}
+
 fn no_value(what: &str) -> StorageError {
     StorageError::Io(format!("the engine reported no {what}"))
 }
@@ -312,14 +344,117 @@ fn no_value(what: &str) -> StorageError {
 mod tests {
     use std::cell::Cell;
 
+    use rocksdb::{BottommostLevelCompaction, CompactOptions};
+
     use super::*;
-    use crate::kv::rocks_impl::{fixtures::fresh_owner, scratch::ScratchDir};
+    use crate::kv::{
+        fault::{FaultPlan, FigureAnswer},
+        rocks_impl::{
+            fixtures::{fresh_owner, write_all_samples},
+            scratch::ScratchDir,
+        },
+    };
 
     fn value(figure: &Figure<u64>) -> u64 {
         match figure {
             Ok(Availability::Available(value)) => *value,
             other => panic!("expected a figure, got {other:?}"),
         }
+    }
+
+    /// The engine's own readings of `property` summed over `families`, taken without this code.
+    fn native(owner: &RocksDatabaseOwner, property: &str, families: &[CfId]) -> u64 {
+        families
+            .iter()
+            .map(|family| {
+                let handle = bound_family(&owner.inner, *family).unwrap();
+                owner
+                    .inner
+                    .property_int_value_cf(&handle, property)
+                    .unwrap()
+                    .unwrap()
+            })
+            .sum()
+    }
+
+    fn signals(owner: &RocksDatabaseOwner) -> StoreSignals {
+        owner.store_signals_from(&|family, property| owner.engine_property(family, property))
+    }
+
+    #[test]
+    fn each_size_figure_is_the_engine_property_it_names_summed_over_its_families() {
+        let dir = ScratchDir::new();
+        let owner = fresh_owner(&dir);
+        write_all_samples(&owner);
+        for family in CfId::ALL {
+            let handle = bound_family(&owner.inner, family).unwrap();
+            owner.inner.flush_cf(&handle).unwrap();
+        }
+        // An iterator keeps the files of its version after a compaction rewrites them.
+        let nodes = bound_family(&owner.inner, CfId::Nodes).unwrap();
+        let pinned = owner.inner.raw_iterator_cf(&nodes);
+        let mut rewrite = CompactOptions::default();
+        rewrite.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
+        owner
+            .inner
+            .compact_range_cf_opt(&nodes, None::<&[u8]>, None::<&[u8]>, &rewrite);
+        // Left in the memtables.
+        write_all_samples(&owner);
+        owner.settle_background_work_for_test().unwrap();
+
+        let all = &CfId::ALL[..];
+        let stored = &STORED_BYTES_FAMILIES[..];
+        let signals = signals(&owner);
+        for (figure, property) in [
+            (&signals.estimated_entries, "rocksdb.estimate-num-keys"),
+            (
+                &signals.estimated_live_bytes,
+                "rocksdb.estimate-live-data-size",
+            ),
+            (&signals.live_table_bytes, "rocksdb.live-sst-files-size"),
+            (&signals.total_table_bytes, "rocksdb.total-sst-files-size"),
+        ] {
+            assert_eq!(value(figure), native(&owner, property, all), "{property}");
+        }
+        let memtables = "rocksdb.cur-size-all-mem-tables";
+        let files = "rocksdb.total-sst-files-size";
+        assert_eq!(
+            value(&signals.stored_bytes),
+            native(&owner, files, stored) + native(&owner, memtables, stored)
+        );
+        // The store tells the plausible mistakes apart.
+        assert!(value(&signals.total_table_bytes) > value(&signals.live_table_bytes));
+        assert_ne!(
+            native(&owner, memtables, stored),
+            native(&owner, memtables, all)
+        );
+        drop(pinned);
+    }
+
+    #[test]
+    fn stored_bytes_add_the_twelve_families_and_no_other() {
+        let dir = ScratchDir::new();
+        let mut owner = fresh_owner(&dir);
+        let plan = FaultPlan::new();
+        for (index, family) in CfId::ALL.iter().enumerate() {
+            // A bit for each family of the twelve, and a large figure for each other one.
+            let bytes = STORED_BYTES_FAMILIES
+                .iter()
+                .position(|stored| stored == family)
+                .map_or(1_000_000, |bit| 1u64 << bit);
+            plan.arm_figure_answer(
+                FigureProperty::TableFiles,
+                index,
+                FigureAnswer::Bytes(bytes),
+            );
+            plan.arm_figure_answer(
+                FigureProperty::MemtableBytes,
+                index,
+                FigureAnswer::Bytes(bytes << 12),
+            );
+        }
+        owner.faults = Some(plan);
+        assert_eq!(value(&signals(&owner).stored_bytes), 0xFF_FFFF);
     }
 
     #[test]

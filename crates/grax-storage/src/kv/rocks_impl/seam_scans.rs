@@ -1347,7 +1347,7 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         (
             "signals.rs",
             "fn store_signals_from(",
-            "pending_compaction_bytes:self.pending_compaction_signal()",
+            "pending_compaction_bytes:required(self.sum_over_families(Summed::PendingCompaction),",
         ),
         (
             "signals.rs",
@@ -1376,11 +1376,6 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         ),
         (
             "signals.rs",
-            "fn pending_compaction_signal(",
-            "self.pending_compaction_figure()?",
-        ),
-        (
-            "signals.rs",
             "fn files_at_level(",
             "num_files_at_level(level)",
         ),
@@ -1390,6 +1385,15 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
             "fn files_at_level(",
             "self.family_text(family,property.as_c_str())",
         ),
+        ("signals.rs", "fn store_signals_from(", "estimated_entries:required(self.sum_over_families(Summed::Entries),"),
+        ("signals.rs", "fn store_signals_from(", "estimated_live_bytes:required(self.sum_over_families(Summed::LiveData),"),
+        ("signals.rs", "fn store_signals_from(", "live_table_bytes:required(self.sum_over_families(Summed::LiveTableFiles),"),
+        ("signals.rs", "fn store_signals_from(", "total_table_bytes:required(self.sum_over_families(Summed::TableFiles),"),
+        ("signals.rs", "fn store_signals_from(", "stored_bytes:self.stored_bytes_signal()"),
+        ("signals.rs", "fn store_signals_from(", "reclaimable_estimate_bytes:required(self.reclaimable_figure(),"),
+        ("signals.rs", "fn stored_bytes_signal(", "self.sum_over(property,&STORED_BYTES_FAMILIES)"),
+        ("maintenance.rs", "fn reclaimable_figure(", "files.saturating_sub(live)"),
+        ("maintenance.rs", "fn collect_maintenance_figures(", "reclaimable_estimate:self.reclaimable_figure()"),
         ("signals.rs", "fn files_at_level(", "level_count(property.as_str(),&text)"),
         (
             "signals.rs",
@@ -1415,11 +1419,6 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
             "signals.rs",
             "fn signal_property(",
             "self.engine_property(family,property)",
-        ),
-        (
-            "maintenance.rs",
-            "fn pending_compaction_figure(",
-            "self.sum_over_families(Summed::PendingCompaction)",
         ),
         (
             "owner.rs",

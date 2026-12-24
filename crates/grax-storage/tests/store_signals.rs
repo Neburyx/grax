@@ -155,6 +155,16 @@ fn a_running_flush_and_a_running_compaction_are_seen_under_load() {
         let deadline = Instant::now() + WAIT;
         while (flushes == 0 || compactions == 0) && Instant::now() < deadline {
             let signals = db.store_signals();
+            for figure in [
+                &signals.estimated_entries,
+                &signals.estimated_live_bytes,
+                &signals.live_table_bytes,
+                &signals.total_table_bytes,
+                &signals.stored_bytes,
+                &signals.reclaimable_estimate_bytes,
+            ] {
+                get(figure);
+            }
             flushes = flushes.max(get(&signals.running_flushes));
             compactions = compactions.max(get(&signals.running_compactions));
         }
@@ -184,6 +194,138 @@ fn pending_compaction_is_the_figure_maintenance_reports() {
         Ok(MeasurementAvailability::Available(325))
     ));
     assert_eq!(get(&db.store_signals().pending_compaction_bytes), 325);
+}
+
+/// The bytes of the table files in a store's directory.
+fn table_bytes_in(store: &std::path::Path) -> u64 {
+    std::fs::read_dir(store)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sst"))
+        .map(|entry| entry.metadata().unwrap().len())
+        .sum()
+}
+
+#[test]
+fn size_figures_agree_with_the_files_and_the_measurements_of_a_quiet_store() {
+    let target = TemporaryDatabaseTarget::reserve("signals-sizes").unwrap();
+    let db = Database::create(target.path()).unwrap();
+    // A new store holds only what its open wrote.
+    let created = db.store_signals();
+    let on_disk = table_bytes_in(target.path());
+    assert_eq!(get(&created.live_table_bytes), on_disk);
+    assert_eq!(get(&created.total_table_bytes), on_disk);
+    assert!(get(&created.estimated_live_bytes) <= on_disk);
+    let mut nodes = 0;
+    for compact in [false, false, true] {
+        for _ in 0..100 {
+            db.create_node(Vec::new(), PropMap::new()).unwrap();
+        }
+        if compact {
+            db.maintain().unwrap();
+        } else {
+            db.flush_for_test().unwrap();
+        }
+        db.settle_background_work_for_test().unwrap();
+        let signals = db.store_signals();
+        let on_disk = table_bytes_in(target.path());
+        assert_eq!(get(&signals.live_table_bytes), on_disk);
+        assert_eq!(get(&signals.total_table_bytes), on_disk);
+        assert!(get(&signals.estimated_live_bytes) <= on_disk);
+        // At least a row for each node.
+        nodes += 100;
+        assert!(get(&signals.estimated_entries) >= nodes);
+    }
+    // Rows left in the memtables, so stored bytes are not the table bytes alone.
+    db.create_node(Vec::new(), PropMap::new()).unwrap();
+    let signals = db.store_signals();
+    let measured = db.lifecycle_measurements().unwrap();
+    assert!(matches!(
+        measured.backend_stored_bytes,
+        MeasurementAvailability::Available(bytes) if bytes == get(&signals.stored_bytes)
+    ));
+    assert!(matches!(
+        measured.backend_live_bytes,
+        MeasurementAvailability::Available(bytes) if bytes == get(&signals.estimated_live_bytes)
+    ));
+}
+
+/// Arms every family with `rest`, and family zero with `first`.
+fn arm_families(plan: &FaultPlan, property: FigureProperty, first: u64, rest: u64) {
+    for family in 0..25 {
+        let bytes = if family == 0 { first } else { rest };
+        plan.arm_figure_answer(property, family, FigureAnswer::Bytes(bytes));
+    }
+}
+
+#[test]
+fn reclaimable_is_clamped_over_the_store_and_is_the_figure_maintenance_reports() {
+    let plan = FaultPlan::new();
+    let owned = temporary("signals-reclaimable", |path| {
+        Database::create_with_fault_plan_for_test(path, plan.clone())
+    });
+    let db = owned.handle();
+    // One family holds more live data than table bytes, so clamping each family would give 216.
+    arm_families(&plan, FigureProperty::TableFiles, 5, 10);
+    arm_families(&plan, FigureProperty::LiveData, 100, 1);
+    let report = db.maintain_with(MaintenanceLimits::default()).unwrap();
+    assert!(matches!(
+        report.reclaimable_estimate,
+        Ok(MeasurementAvailability::Available(121))
+    ));
+    assert_eq!(get(&db.store_signals().reclaimable_estimate_bytes), 121);
+
+    arm_families(&plan, FigureProperty::TableFiles, 1, 1);
+    assert_eq!(get(&db.store_signals().reclaimable_estimate_bytes), 0);
+}
+
+#[test]
+fn each_size_figure_is_unavailable_only_with_its_own_inputs() {
+    let plan = FaultPlan::new();
+    let owned = temporary("signals-missing", |path| {
+        Database::create_with_fault_plan_for_test(path, plan.clone())
+    });
+    let db = owned.handle();
+    // Entries, estimated live, live table, total table, stored, reclaimable.
+    let failed = |property| {
+        let nodes = 1;
+        plan.arm_figure_answer(property, nodes, FigureAnswer::Missing);
+        let signals = db.store_signals();
+        plan.arm_figure_answer(property, nodes, FigureAnswer::Bytes(0));
+        [
+            signals.estimated_entries,
+            signals.estimated_live_bytes,
+            signals.live_table_bytes,
+            signals.total_table_bytes,
+            signals.stored_bytes,
+            signals.reclaimable_estimate_bytes,
+        ]
+        .map(|figure| figure.is_err())
+    };
+    for (property, expected) in [
+        (
+            FigureProperty::EstimatedEntries,
+            [true, false, false, false, false, false],
+        ),
+        (
+            FigureProperty::LiveData,
+            [false, true, false, false, false, true],
+        ),
+        (
+            FigureProperty::LiveTableBytes,
+            [false, false, true, false, false, false],
+        ),
+        (
+            FigureProperty::TableFiles,
+            [false, false, false, true, true, true],
+        ),
+        (
+            FigureProperty::MemtableBytes,
+            [false, false, false, false, true, false],
+        ),
+    ] {
+        assert_eq!(failed(property), expected, "{property:?}");
+    }
 }
 
 /// The names of the live table files.
@@ -360,7 +502,9 @@ fn the_read_returns_while_the_write_lane_maintenance_and_every_read_slot_are_tak
     assert!(db.snapshot_read().is_err(), "every read slot is taken");
     let writer = db.begin_write().unwrap();
     assert!(db.write_lane_held());
-    assert_eq!(get(&db.store_signals().snapshot_count), 1);
+    let held = db.store_signals();
+    assert_eq!(get(&held.snapshot_count), 1);
+    get(&held.stored_bytes);
     drop((writer, reader));
 
     let hold = plan.arm_maintenance_pause(MaintenancePoint::ReadsClosed);

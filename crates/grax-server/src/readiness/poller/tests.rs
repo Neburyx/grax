@@ -1,4 +1,5 @@
 //! The two threads against polls that a test controls.
+#![cfg(test)]
 
 use std::future::Future;
 use std::pin::pin;

@@ -1,4 +1,5 @@
 //! Shutting a service down while a poll of its real store is slow, stuck or failing.
+#![cfg(test)]
 
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};

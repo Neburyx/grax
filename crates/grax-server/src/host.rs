@@ -28,7 +28,7 @@ use crate::bootstrap::{
 };
 use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
 use crate::panic_hook::{
-    install_sanitizing_panic_hook, take_stashed_location, ExecutionUnitPanicGuard,
+    install_sanitizing_panic_hook, take_stashed_location, ExecutionUnitPanicGuard, GraxThreadScope,
 };
 
 /// Everything the host takes from its process, captured by the caller.
@@ -46,6 +46,9 @@ pub struct HostInput {
     /// Runs inside the startup path, so a test can make it fail there.
     #[cfg(test)]
     startup_probe: Option<fn()>,
+    /// Runs outside every guard, just before the run returns.
+    #[cfg(test)]
+    unguarded_probe: Option<fn()>,
     probes: Probes,
 }
 
@@ -101,6 +104,8 @@ impl HostInput {
             signals: false,
             #[cfg(test)]
             startup_probe: None,
+            #[cfg(test)]
+            unguarded_probe: None,
             probes: Probes::default(),
         }
     }
@@ -224,19 +229,22 @@ impl HostRun {
 /// released, changes nothing. An interrupted write or flush is tried again, at most 16 times in a row
 /// without a byte written; no other returned error is retried.
 ///
-/// The first call installs the process panic hook that keeps a contained panic's payload off
-/// standard error. A hook installed later replaces it, and later runs then lose that protection and
-/// report the panic's location as unknown.
+/// The first call installs the process panic hook the server uses. A hook installed later replaces
+/// it: later runs then lose its protection and report a contained panic's location as unknown.
 ///
-/// Once installed, a panic on an index scheduler's thread, of any database in the process, does not
-/// reach a hook the embedding program installed earlier: only its thread and source location are
-/// written to standard error. Such a panic before the installation still reaches that hook.
+/// Once installed, a panic on a thread whose name starts with `grax-` (a reserved prefix), or on
+/// the calling thread during this call, writes only the thread and the source location to standard
+/// error and does not reach a hook installed earlier; a panic the server contains writes nothing
+/// there. Other threads are unaffected, and a runtime the caller builds is the caller's. A panic
+/// that does unwind out of this function still carries its payload.
 ///
 /// With [`HostInput::with_signals`], SIGINT and SIGTERM are registered right after the first line,
 /// and the thread that reads them is joined before this returns. A registration that fails ends the
 /// run as service refused. A run does not yet wait for a stop request.
 pub fn run_host(input: HostInput) -> HostRun {
     install_sanitizing_panic_hook();
+    // Declared first, so that it covers the drop of everything declared after it.
+    let _grax_thread = GraxThreadScope::new();
     let HostInput {
         arguments,
         environment,
@@ -248,6 +256,8 @@ pub fn run_host(input: HostInput) -> HostRun {
         signals,
         #[cfg(test)]
         startup_probe,
+        #[cfg(test)]
+        unguarded_probe,
         mut probes,
     } = input;
     #[cfg(not(unix))]
@@ -311,6 +321,10 @@ pub fn run_host(input: HostInput) -> HostRun {
         run.close_detail = release.closed.detail;
         run.retained = release.closed.retained;
         run.unrecognised = release.closed.unrecognised;
+    }
+    #[cfg(test)]
+    if let Some(probe) = unguarded_probe {
+        probe();
     }
     run
 }

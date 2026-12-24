@@ -53,12 +53,12 @@ of the report cannot be written, it exits with `4`, and after a panic during the
 failure while a refusal is being reported keeps the refusal's number. Diagnostics name keys, error
 kinds and, for a panic, the code location, never values, paths of yours or panic messages. The same entry point is available as
 `grax_server::run_host`; its first call installs the process panic hook the server uses, which
-keeps the message of a panic it contains off standard error. It does the same for a panic on an
-index scheduler's thread, of any database in the process, writing only the thread and the code
-location, and passes every other panic on. So once the
-hook is installed, by this entry or by starting a service, a scheduler panic does not reach a panic
-hook your program installed earlier; one before the installation still does. A process that replaces
-that hook afterwards loses the protection in later runs.
+keeps the message of a panic it contains off standard error. Once the hook is installed, by this
+entry or by starting a service, a panic on a thread whose name starts with `grax-` (reserved for
+Grax), or on the calling thread during `run_host`, writes only the thread and the code location to
+standard error and does not reach a panic hook your program installed earlier. Other threads are
+unaffected, and a runtime you build is yours. A process that replaces the hook afterwards loses the
+protection.
 
 ## Constructing a service
 

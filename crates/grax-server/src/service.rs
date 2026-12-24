@@ -1048,8 +1048,8 @@ impl ExecutionService {
             listener_control,
             hosted,
         });
-        // The process-global hook chains the host hook that existed before the first successful
-        // server start. `Once` inside the installer makes subsequent successful starts no-ops.
+        // The process-global hook chains the one installed before it, and redacts a panic on a
+        // thread named `grax-` something. `Once` makes later installations no-ops.
         install_sanitizing_panic_hook();
         Ok(service)
     }
@@ -1068,11 +1068,11 @@ impl ExecutionService {
     /// Consumes `db` by value (ruling #5 — the service owns it). A caller that needs to keep
     /// observing the database after starting passes a `db.clone()`.
     ///
-    /// The first successful start installs the process panic hook, if nothing has yet. Once it is
-    /// installed, a panic on an index scheduler's thread, of any database in the process, does not
-    /// reach a panic hook the embedding program installed earlier: only its thread and source
-    /// location are written to standard error. Such a panic before the installation still reaches
-    /// that hook.
+    /// The first successful start installs the process panic hook, if nothing has yet. Once the hook
+    /// is installed, a panic on a thread whose name starts with `grax-` (reserved for Grax) writes
+    /// only the thread and the code location to standard error and does not reach a panic hook the
+    /// embedding program installed earlier. Other threads are unaffected, and a runtime you build is
+    /// yours. Such a panic before the installation still reaches that hook.
     ///
     /// # Errors
     /// - `Error::Core(CoreError::AlreadyServing)` (code `AlreadyServing`) if a service is already

@@ -1,12 +1,13 @@
 //! The thread that turns SIGINT and SIGTERM into stop requests.
 
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::thread::{self, JoinHandle};
 
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
 
-use super::{contained, HostStop};
+use super::HostStop;
 
 /// Closes the signal iterator and joins its thread when dropped.
 pub(super) struct SignalThread {
@@ -21,9 +22,11 @@ pub(super) fn start(stop: HostStop) -> io::Result<SignalThread> {
     let thread = thread::Builder::new()
         .name("grax-signals".to_owned())
         .spawn(move || {
-            let _ = contained(|| {
+            serve(|| {
                 for _ in signals.forever() {
                     stop.request();
+                    #[cfg(test)]
+                    tests::panic_if_armed();
                 }
             });
             #[cfg(test)]
@@ -33,6 +36,14 @@ pub(super) fn start(stop: HostStop) -> io::Result<SignalThread> {
         handle,
         thread: Some(thread),
     })
+}
+
+/// Run the thread's work and contain its unwind. No guard: the panic hook reports it.
+fn serve(work: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(work)) {
+        // A payload may panic when dropped; the thread is ending.
+        std::mem::forget(payload);
+    }
 }
 
 impl Drop for SignalThread {
@@ -51,7 +62,7 @@ mod tests {
     use std::io::{self, Write};
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -64,6 +75,15 @@ mod tests {
     /// How long the thread stays after its iterator closed, so that a run that returns without
     /// joining it is caught.
     static LINGER_MS: AtomicU64 = AtomicU64::new(0);
+
+    /// Makes the thread panic at its next signal.
+    static ARMED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn panic_if_armed() {
+        if ARMED.load(Ordering::SeqCst) {
+            panic!("{}", crate::panic_hook::tests::MARKER);
+        }
+    }
 
     pub(super) fn linger() {
         std::thread::sleep(Duration::from_millis(LINGER_MS.load(Ordering::SeqCst)));
@@ -178,6 +198,39 @@ mod tests {
     #[test]
     fn the_signal_thread_is_joined_after_a_clean_run() {
         in_child("the_signal_thread_is_joined_after_a_clean_run", clean_run);
+    }
+
+    /// A signal reaches the thread `start` made, which then panics and ends.
+    fn serving_panics() {
+        use crate::panic_hook::tests::{earlier_calls, install_over_counter};
+
+        install_over_counter();
+        ARMED.store(true, Ordering::SeqCst);
+        let signals = super::start(HostStop::new()).expect("registered");
+        let status = Command::new("kill")
+            .args(["-s", "TERM", &std::process::id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(status.success(), "kill failed");
+        let thread = signals.thread.as_ref().expect("started");
+        let bound = Instant::now() + Duration::from_secs(10);
+        while !thread.is_finished() {
+            assert!(Instant::now() < bound, "the thread did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(earlier_calls(), 0);
+    }
+
+    #[test]
+    fn a_panic_on_the_signal_thread_writes_one_line() {
+        use crate::panic_hook::tests::{assert_one_line, in_child};
+
+        if let Some(lines) = in_child(
+            "host::signals::tests::a_panic_on_the_signal_thread_writes_one_line",
+            serving_panics,
+        ) {
+            assert_one_line(&lines, "grax-signals", "signals.rs");
+        }
     }
 
     fn refused_registration() {

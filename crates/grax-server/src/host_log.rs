@@ -421,6 +421,30 @@ mod tests {
         assert_eq!(monitor.record.load(Ordering::Relaxed), FAILED);
     }
 
+    fn closing_panics() {
+        use crate::panic_hook::tests::{install_over_counter, MARKER};
+
+        install_over_counter();
+        let closer = Closer::<(), ()>::start(|()| panic!("{MARKER}")).expect("start");
+        let mut closing = closer.hand(()).expect("handed over");
+        assert_eq!(
+            closing.wait(BOUND),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_panic_on_the_closing_thread_writes_one_line() {
+        use crate::panic_hook::tests::{assert_one_line, in_child};
+
+        if let Some(lines) = in_child(
+            "host_log::tests::a_panic_on_the_closing_thread_writes_one_line",
+            closing_panics,
+        ) {
+            assert_one_line(&lines, "grax-log-closer", "host_log.rs");
+        }
+    }
+
     #[test]
     fn a_closer_dropped_without_a_sink_ends() {
         let Closer { value, closing } = LogCloser::start().expect("start").closer;

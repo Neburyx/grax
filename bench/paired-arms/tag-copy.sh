@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
 # tag-copy.sh TREE
+# tag-copy.sh --main-hash
 #
 # Puts the paired driver, with the redb adapter, into a throwaway copy of the redb-final tree and
 # prints the hash of the driver source both builds share. TREE is made as a detached worktree of the
 # tag when it does not exist; otherwise it is an unpacked tag tree. Nothing is ever put on a branch.
+# With --main-hash it copies nothing and prints the same hash for this tree, which must agree.
 set -euo pipefail
 
 arms=$(cd "$(dirname "$0")" && pwd)
 bench=$(dirname "$arms")
-tree=${1:?usage: tag-copy.sh TREE}
-shared=(graxbench/src/bin/paired-driver.rs graxbench/src/paired/mod.rs)
+tree=${1:?usage: tag-copy.sh TREE|--main-hash}
+shared=(graxbench/src/bin/paired-driver.rs graxbench/src/paired/{mod,settings}.rs)
+
+if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi
+driver_source() {
+    echo "driver-source $(cd "$1" && cat "${shared[@]}" | "${hash[@]}" | cut -d' ' -f1)"
+}
+if [[ $tree == --main-hash ]]; then
+    driver_source "$bench"
+    exit
+fi
 
 if [[ ! -e $tree ]]; then
     git -C "$arms" worktree add --detach "$tree" redb-final
@@ -25,5 +36,4 @@ for file in "${shared[@]}"; do
 done
 cp "$arms/arm_tag.rs" "$tree/bench/paired-arms/arm.rs"
 
-if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi
-echo "driver-source $(cd "$tree/bench" && cat "${shared[@]}" | "${hash[@]}" | cut -d' ' -f1)"
+driver_source "$tree/bench"

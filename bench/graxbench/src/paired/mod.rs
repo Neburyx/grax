@@ -8,6 +8,10 @@ use grax_storage::Database;
 
 use crate::arm;
 
+pub mod settings;
+
+use settings::Requested;
+
 type Outcome<T> = Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +49,8 @@ impl Names {
 /// `observe` is called after the writes, after `maintain` and after the reopen.
 pub fn exercise(path: &Path, workload: Workload, mut observe: impl FnMut(&str)) -> Outcome<String> {
     let mut rows = format!("store_cache {}\n", workload.store_cache);
-    let mut database = arm::create(path, workload.store_cache)?;
+    let settings = Requested::defaults(workload.store_cache);
+    let mut database = arm::create(path, &settings)?;
     let names = {
         let write = database.begin_write()?;
         let names = Names {
@@ -85,7 +90,9 @@ pub fn exercise(path: &Path, workload: Workload, mut observe: impl FnMut(&str)) 
     observe("maintained");
 
     drop(database);
-    let database = arm::open(path, workload.store_cache)?;
+    let database = arm::open(path, &settings)?;
+    // Fails on a store that has other settings than those asked for.
+    arm::effective(&database, path, &settings)?;
     observe("reopened");
     dump(&database, &names, next, &mut rows)?;
     Ok(rows)
@@ -183,10 +190,10 @@ edge 2 2->1 type 0 props {PropKeyId(1): Int(2)}
 edge 3 3->1 type 0 props {PropKeyId(1): Int(3)}
 "#;
 
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Scratch {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let path = std::env::temp_dir().join(format!("paired-{name}-{}", std::process::id()));
             fs::create_dir(&path).unwrap();
             Scratch(path)

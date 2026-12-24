@@ -200,6 +200,7 @@ fn a_shutdown_during_a_cleanup_leaves_two_segments_and_a_new_scheduler_finishes(
     };
     assert_eq!(state(db, of), gone);
     assert_eq!(statistic_rows(db, of), 0);
+    assert_eq!(value_rows(db, of), 0);
     let removed = record(of, JobKind::Drop, JobStatus::Removed, Some(5));
     assert_eq!(job(db, cleanup), removed);
     assert_eq!(offered(db, of), None);

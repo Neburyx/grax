@@ -100,6 +100,12 @@ pub fn entry(index: u32, generation: u32, order_key: &[u8], node: u64) -> Row {
     row("prop_index", key, [])
 }
 
+/// Sets one indexed value's stored count: index, generation and order key; zero means no row.
+pub fn value_count(rows: &mut Rows, index: u32, generation: u32, order_key: &[u8], count: u64) {
+    let key = [&pair_of_ids(index, generation)[..], order_key].concat();
+    rows.count("stat_index_value_count", &key, count);
+}
+
 /// Sets a generation's entry and distinct-value statistics; zero means no row.
 pub fn statistics(rows: &mut Rows, index: u32, generation: u32, entries: u64, distinct: u64) {
     let key = pair_of_ids(index, generation);

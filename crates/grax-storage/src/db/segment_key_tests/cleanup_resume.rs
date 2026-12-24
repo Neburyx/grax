@@ -187,8 +187,9 @@ fn limits_that_remove_one_of_more_than(c: &Cleaning, whole: u64) -> WriteLimits 
     let reserves = || reserves_of(db, c.f.job, true);
     let key = c.entries[0].1.len() as u64;
     assert!(c.entries.iter().all(|e| e.1.len() as u64 == key));
-    // An entry of its own value writes its key, the entry count and the distinct count.
-    let entry = key + 16;
+    // An entry of its own value writes its key, its value's count (as long), the entry count and
+    // the distinct count.
+    let entry = 2 * key + 16;
     let limit = whole * entry + reserves()[1].1 + 4;
     // The reserve for recording progress is to take all of the limit but one entry.
     let error = "e".repeat((limit - entry - reserves()[0].1 - 4) as usize);

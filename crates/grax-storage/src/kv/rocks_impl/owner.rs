@@ -42,7 +42,7 @@ use super::{
 
 /// The families whose stored bytes make up the backend's stored-byte total, the same set the
 /// snapshot's stored-byte diagnostic answers for.
-const STORED_BYTES_FAMILIES: [CfId; 11] = [
+const STORED_BYTES_FAMILIES: [CfId; 12] = [
     CfId::Nodes,
     CfId::Edges,
     CfId::OutAdj,
@@ -54,6 +54,7 @@ const STORED_BYTES_FAMILIES: [CfId; 11] = [
     CfId::StatLabelCount,
     CfId::StatReltypeCount,
     CfId::PropIndex,
+    CfId::StatIndexValueCount,
 ];
 
 impl DatabaseOwner for RocksDatabaseOwner {
@@ -170,7 +171,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.collect_maintenance_figures(store)
     }
 
-    /// The engine's own figures: the stored bytes of the eleven record, adjacency, index and
+    /// The engine's own figures: the stored bytes of the twelve record, adjacency, index and
     /// counter families, an estimate of live data and the table-file count over every family, and the
     /// write-ahead-log bytes of the canonical store directory, observed last and exact for a quiet store.
     fn backend_measurements(
@@ -518,7 +519,7 @@ mod tests {
         },
         fixtures::{
             assert_layout_rejection, expect_err, fresh_owner, raw_default_put, raw_default_rows,
-            raw_delete, raw_put, raw_rows, write_all_samples,
+            raw_delete, raw_put, raw_rows, write_all_samples, STORED_BYTES,
         },
         rejection_fixtures::rocks_fingerprint,
         scratch::{fabricate_store, tree_contents, ScratchDir},
@@ -851,7 +852,8 @@ mod tests {
 
         let store = dir.store();
         let measured = owner.backend_measurements(&snapshot, &store).unwrap();
-        let expected_stored: u64 = STORED_BYTES_FAMILIES
+        // The test's own list, so that a family left out of the total is seen.
+        let expected_stored: u64 = STORED_BYTES
             .into_iter()
             .map(|family| snapshot.family_stored_bytes(family).unwrap())
             .sum();
@@ -1178,7 +1180,7 @@ mod tests {
                         expected,
                         compatibility,
                     } => {
-                        assert_eq!((*found, *expected), (4, SCHEMA_VERSION as u64));
+                        assert_eq!((*found, *expected), (5, SCHEMA_VERSION as u64));
                         assert_eq!(
                             **compatibility,
                             CompatibilityMismatch {
@@ -1241,7 +1243,7 @@ mod tests {
         fabricate_store(&path, None, Some("extra_family"));
         let mut listed_before = listed_families(&path).unwrap();
         listed_before.sort();
-        assert_eq!(listed_before.len(), 26);
+        assert_eq!(listed_before.len(), 27);
 
         // Byte-for-byte: the native open, which writes housekeeping files, is never reached.
         assert_rejected_open_is_inert(&path, tree_contents, |error| {
@@ -1427,7 +1429,7 @@ mod tests {
         drop(second);
 
         let listed = listed_families(&path).unwrap();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert!(is_complete_family_set(&listed));
         let native =
             open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
@@ -1530,7 +1532,7 @@ mod tests {
         assert_eq!(meta.keys().collect::<Vec<_>>(), expected);
 
         assert_eq!(tables::M_STORAGE_ENGINE, "storage_engine");
-        assert_eq!(meta[tables::M_SCHEMA_VERSION], 4u64.to_be_bytes());
+        assert_eq!(meta[tables::M_SCHEMA_VERSION], 5u64.to_be_bytes());
         assert_eq!(meta[tables::M_STORAGE_ENGINE], b"rocksdb");
         assert_eq!(meta[tables::M_COMMIT_SEQ], 0u64.to_be_bytes());
         let uuid = &meta[tables::M_UUID];
@@ -1555,9 +1557,9 @@ mod tests {
         set_meta(&path, tables::M_STORAGE_ENGINE, Some(b"redb"));
         assert_identity_rejection(
             &expect_err(Database::open(&path).map(drop)),
-            4,
+            5,
             RecordedEngine::Recorded(EngineIdentity::Redb),
-            Some(4),
+            Some(5),
         );
     }
 
@@ -1584,7 +1586,7 @@ mod tests {
             );
             assert_eq!(
                 error.to_string(),
-                "migration required: on-disk schema 3, expected 4"
+                "migration required: on-disk schema 3, expected 5"
             );
         });
 

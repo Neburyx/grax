@@ -213,15 +213,6 @@ fn check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal(
         "the adapter batch",
     );
 
-    let presence = region(
-        database,
-        "fn batch_prop_index_any(",
-        "fn batch_stat_dec_gen(",
-    );
-    assert_holds(presence, &["tables.traverse("], "batch_prop_index_any");
-    assert_free_of(presence, &ENGINE_ACCESS, "batch_prop_index_any");
-    assert_free_of(presence, &[".range("], "batch_prop_index_any");
-
     let ingest = region(database, "pub fn ingest<F, T>", "pub fn catalog(");
     let order = [
         "let flush_result = batch.counters.flush(&mut batch.tables);",
@@ -1137,7 +1128,7 @@ fn native_calls(text: &str) -> Vec<(&'static str, String)> {
 const TABLE_PROFILES: [&str; 5] = [
     "{matchfamily{Some(CfId::Nodes|CfId::Edges)=>TableProfile{bottommost:DBCompressionType::Zstd,block_size:POINT_BLOCK_BYTES,bloom_filter:true,skip_bottom_filters:true,},",
     "Some(CfId::OutAdj|CfId::InAdj|CfId::OutPair|CfId::LabelIndex)=>TableProfile{bottommost:DBCompressionType::Zstd,block_size:SCAN_BLOCK_BYTES,bloom_filter:false,skip_bottom_filters:false,},",
-    "Some(CfId::PropIndex)=>TableProfile{bottommost:DBCompressionType::Zstd,block_size:SCAN_BLOCK_BYTES,bloom_filter:true,skip_bottom_filters:false,},",
+    "Some(CfId::PropIndex|CfId::StatIndexValueCount)=>TableProfile{bottommost:DBCompressionType::Zstd,block_size:SCAN_BLOCK_BYTES,bloom_filter:true,skip_bottom_filters:false,},",
     "Some(CfId::Meta|CfId::LabelFwd|CfId::LabelRev|CfId::ReltypeFwd|CfId::ReltypeRev|CfId::PropkeyFwd|CfId::PropkeyRev|CfId::Degree|CfId::StatLabelCount|CfId::StatReltypeCount|CfId::SelfLoopDegree|CfId::IndexByDefinition|CfId::IndexCatalog|CfId::IndexNextGeneration|CfId::StatIndexEntryCount|CfId::StatIndexDistinctCount|CfId::IndexJobs,)=>TableProfile{bottommost:DBCompressionType::Lz4,block_size:SCAN_BLOCK_BYTES,bloom_filter:true,skip_bottom_filters:false,},",
     "None=>TableProfile{bottommost:DBCompressionType::Lz4,block_size:SCAN_BLOCK_BYTES,bloom_filter:false,skip_bottom_filters:false,},}}",
 ];
@@ -1556,8 +1547,8 @@ fn commit_path_guard_rejects_each_mutation() {
         ("definitions.rs", "options.set_optimize_filters_for_hits(profile.skip_bottom_filters);", "", "a family's options are not"),
         ("definitions.rs", "options.set_level_compaction_dynamic_level_bytes(true);", "", "a family's options are not"),
         ("definitions.rs", "Some(CfId::Nodes | CfId::Edges) => TableProfile {\n            bottommost: DBCompressionType::Zstd", "Some(CfId::Nodes | CfId::Edges) => TableProfile {\n            bottommost: DBCompressionType::Lz4", "designed table profiles"),
-        ("definitions.rs", "Some(CfId::PropIndex)", "Some(CfId::PropIndex | CfId::Degree)", "designed table profiles"),
-        ("definitions.rs", "bloom_filter: false,\n            skip_bottom_filters: false,\n        },\n        Some(CfId::PropIndex)", "bloom_filter: true,\n            skip_bottom_filters: false,\n        },\n        Some(CfId::PropIndex)", "designed table profiles"),
+        ("definitions.rs", "Some(CfId::PropIndex | CfId::StatIndexValueCount)", "Some(CfId::PropIndex | CfId::Degree)", "designed table profiles"),
+        ("definitions.rs", "bloom_filter: false,\n            skip_bottom_filters: false,\n        },\n        Some(CfId::PropIndex | CfId::StatIndexValueCount)", "bloom_filter: true,\n            skip_bottom_filters: false,\n        },\n        Some(CfId::PropIndex | CfId::StatIndexValueCount)", "designed table profiles"),
         ("definitions.rs", "const POINT_BLOCK_BYTES: usize = 16 * 1024;", "const POINT_BLOCK_BYTES: usize = 4 * 1024;", "designed table profiles"),
         ("definitions.rs", "const SCAN_BLOCK_BYTES: usize = 4 * 1024;", "const SCAN_BLOCK_BYTES: usize = 16 * 1024;", "designed table profiles"),
         ("owner.rs", "create_reserved(path, options.wal_flush_trigger_bytes, &resources)", "create_reserved(path, options.wal_flush_trigger_bytes, &definitions::default_resources())", "an opener does not build"),

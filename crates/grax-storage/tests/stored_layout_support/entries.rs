@@ -1,4 +1,4 @@
-//! Property-index entries and both statistics, through backfill, node writes and cleanup.
+//! Property-index entries, both statistics and the value counts, through backfill, node writes and cleanup.
 
 use std::collections::BTreeMap;
 
@@ -82,6 +82,7 @@ fn index_entries_and_statistics_follow_backfill_mutation_and_cleanup() {
     segment(&store, JOB);
     store.rows.add_all(&[one(first), one(second)]);
     statistics(&mut store.rows, i, g, 2, 1);
+    value_count(&mut store.rows, i, g, ORDER_ONE, 2);
     store.rows.alter_all(&[
         catalog(i, g, CATALOG_ONLINE_PAIR),
         job(JOB, JOB_ONLINE_PAIR),
@@ -93,6 +94,7 @@ fn index_entries_and_statistics_follow_backfill_mutation_and_cleanup() {
     create(&mut store, third, value, NODE_INDEXED_STR, 3);
     store.rows.add_all(std::slice::from_ref(&text));
     statistics(&mut store.rows, i, g, 3, 2);
+    value_count(&mut store.rows, i, g, ORDER_A_NUL, 1);
     store.check("inserted by a new node");
 
     store
@@ -102,12 +104,15 @@ fn index_entries_and_statistics_follow_backfill_mutation_and_cleanup() {
     store.rows.remove_all(&[one(first)]);
     store.rows.add_all(&[truth(first)]);
     statistics(&mut store.rows, i, g, 3, 3);
+    value_count(&mut store.rows, i, g, ORDER_ONE, 1);
+    value_count(&mut store.rows, i, g, ORDER_TRUE, 1);
     rewrite(&mut store, first, NODE_INDEXED_BOOL);
     store.check("value changed");
 
     store.db().remove_node_prop(NodeId(second), P).unwrap();
     store.rows.remove_all(&[one(second)]);
     statistics(&mut store.rows, i, g, 2, 2);
+    value_count(&mut store.rows, i, g, ORDER_ONE, 0);
     rewrite(&mut store, second, NODE_FIRST_LABEL);
     store.check("value removed");
 
@@ -118,6 +123,7 @@ fn index_entries_and_statistics_follow_backfill_mutation_and_cleanup() {
         label_row(LABEL, third),
     ]);
     statistics(&mut store.rows, i, g, 1, 1);
+    value_count(&mut store.rows, i, g, ORDER_A_NUL, 0);
     count_labelled(&mut store, 2);
     store.rows.commit(&[("stat_node_count", -1)]);
     store.check("node deleted");
@@ -127,6 +133,7 @@ fn index_entries_and_statistics_follow_backfill_mutation_and_cleanup() {
         .rows
         .remove_all(&[truth(first), label_row(LABEL, first)]);
     statistics(&mut store.rows, i, g, 0, 0);
+    value_count(&mut store.rows, i, g, ORDER_TRUE, 0);
     count_labelled(&mut store, 1);
     rewrite(&mut store, first, NODE_UNLABELLED_BOOL);
     store.check("label removed");
@@ -134,6 +141,7 @@ fn index_entries_and_statistics_follow_backfill_mutation_and_cleanup() {
     store.db().add_label(NodeId(first), L).unwrap();
     store.rows.add_all(&[truth(first), label_row(LABEL, first)]);
     statistics(&mut store.rows, i, g, 1, 1);
+    value_count(&mut store.rows, i, g, ORDER_TRUE, 1);
     count_labelled(&mut store, 2);
     rewrite(&mut store, first, NODE_INDEXED_BOOL);
     store.check("label added back");
@@ -151,6 +159,7 @@ fn index_entries_and_statistics_follow_backfill_mutation_and_cleanup() {
         .rows
         .remove_all(&[truth(first), catalog(i, g, CATALOG_DROPPING)]);
     statistics(&mut store.rows, i, g, 0, 0);
+    value_count(&mut store.rows, i, g, ORDER_TRUE, 0);
     store.rows.alter_all(&[job(cleanup, JOB_REMOVED_ONE)]);
     store.rows.commit(&[]);
     store.check("cleanup finished");

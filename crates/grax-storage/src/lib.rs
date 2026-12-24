@@ -1560,7 +1560,7 @@ fn snapshot_out_raw(
 /// finishes (exhaustion or first error) or the cursor drops, so a finished snapshot wrapper that is
 /// still alive holds no charge. A transaction-local cursor wrapper holds it until the wrapper
 /// drops, even after its traversal is exhausted. A property-index cursor adds the bytes of the
-/// endpoints it copies and owns (see [`charge_for`]). Native block-cache pages are not part of it:
+/// endpoints it copies and owns, one more for an included upper one (see [`charge_for`]). Native block-cache pages are not part of it:
 /// they are charged to the engine's shared cache, which the fixed store reservation covers.
 const NEIGHBOR_CURSOR_BYTES: usize = 4096;
 
@@ -1602,7 +1602,9 @@ fn reserve_endpoint_cursor(
 ) -> Result<Option<Reservation>, StorageError> {
     match governor {
         Some(g) => {
-            let bytes = charge_for(endpoint_len(lo), endpoint_len(hi), g)?;
+            // The engine's bound for an included end is that end and one more byte.
+            let widened = usize::from(matches!(hi, std::ops::Bound::Included(_)));
+            let bytes = charge_for(endpoint_len(lo), endpoint_len(hi) + widened, g)?;
             reserve_cursor(governor, bytes)
         }
         None => Ok(None),

@@ -169,7 +169,7 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   without the Grax initialization, which `open` rejects (as not a Grax store, or as lacking its
   schema); or a complete store (ended after the initialization commit was durable). `destroy` removes
   a directory only if the engine can read its family inventory and it is exactly the Grax families
-  plus the engine's own `default` family (24 plus `default`); it refuses anything else, and `create`
+  plus the engine's own `default` family (25 plus `default`); it refuses anything else, and `create`
   never adopts any of them. Only a directory confirmed to be the leftover of an interrupted create
   (empty, or engine files without the Grax initialization, as described above) that `destroy`
   refuses is **deleted by hand**; Grax writes no marker file in it. A refusal because the store is
@@ -254,8 +254,8 @@ reported open and refuses nothing; only backup's space preflight enforces.
   In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
   an earlier prefix).
 - **One job's own failure.** A segment of an index job that fails on that job's data (a row that
-  cannot be decoded, a missing row, node or job record, a damaged key, an entry count at its
-  maximum) commits nothing, and the scheduler goes on with the other jobs and with history pruning.
+  cannot be decoded, a missing row, node or job record, a damaged key, a damaged count of an indexed
+  value, an entry count at its maximum) commits nothing, and the scheduler goes on with the other jobs and with history pruning.
   The tick counts and backs off like a refused one. A resource refusal is noted and the rest of the
   work goes on; any other failure ends the tick, a corruption reported by the engine included.
   `IndexScheduler::failures` lists at most sixteen failing or
@@ -546,19 +546,32 @@ Scheduler pause, cache builds and reset and effect-consumer quiescence remain th
   - **History:** a measurement on redb, which RocksDB replaced, found the file at ~4× logical after
     in-place compaction, against ~1.06× layout framing. It does not describe the current engine, whose
     on-disk footprint is still to be measured.
+- **Reads after many deletes** — after many deletes, a read can be slower until the engine has
+  rewritten its files in the background, because it steps over the removed entries. Results stay
+  correct. A maintenance compaction (`Database::maintain` in the storage library; the server and the
+  REPL have no command for it) clears them, once no older read still needs them. Where it only moves
+  a table file to the bottom level, the removed entries in it are cleared in the background after a
+  later read has finished. Deletes not yet committed in your own transaction are stepped over too, so a
+  very large job is faster split into several transactions.
 - **Migration** — ordinary `open` returns **`MigrationRequired`** for an old supported Grax schema
   (never an automatic surprise). Explicit `grax migrate` / `open_with_migrate` requires a **verified
   offline backup + free-space preflight**, then runs **registered, journaled,
   `(from,to,state,watermark,generation)`, bounded, crash-resumable** steps. Unknown/downgrade refuses
   clearly.
-  - **Current boundary:** schema version **4** keeps the version 2 layout (no `in_pair` or
+  - **Current boundary:** schema version **5** adds the `stat_index_value_count` family, which holds
+    one entry count for each indexed value of a generation; an index write reads that count and
+    searches no range. A count that is lost leaves the index's total of different values wrong once
+    another entry of its value is added, and a later ordinary removal of that value is refused as
+    `Corrupt`; dropping and creating the index again rebuilds the counts. Version 5 otherwise keeps
+    what version 4 holds.
+    **A store created before schema version 5 cannot be opened and no migration exists: create a new
+    store and load the data again.** Version 4 keeps the version 2 layout (no `in_pair` or
     `node_total_degree` table) and, as version 3 introduced, records which storage engine created
     the database in the `storage_engine` metadata key (`rocksdb`, as plain UTF-8 text, written in
     the same commit that initialises the database). Version 4 counts the edges ever created in the
     `stat_edges_created` metadata key, which the degree bound reads in place of the edge-id
-    allocator, and drops the unused `stat_max_degree_upper_bound` key. **A store created before
-    schema version 4 cannot be opened and no migration exists: create a new store and load the data
-    again.** A database of an older schema is never opened interchangeably: `open`
+    allocator, and drops the unused `stat_max_degree_upper_bound` key. A database of an older schema
+    is never opened interchangeably: `open`
     returns **`MigrationRequired`**, whose diagnostic names the engine and schema this build expects
     and the target kind, schema and recorded engine it found. A build that expects an older schema
     likewise rejects a newer database. `open` also rejects, with the same diagnostic, a database whose

@@ -60,7 +60,7 @@ pub use grax_storage::JobKind;
 pub use grax_storage::{CloseError, CloseLimits, CloseReport};
 pub use grax_storage::{
     MemoryPressure, PressureKind, PressureSignal, PressureState, SchedulerObservation, StallSignal,
-    StorageHealth, StorageHealthState, Unverified,
+    StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck, Unverified,
 };
 /// Scheduler configuration and lifecycle state, plus the bounded-write caps ([`WriteLimits`])
 /// applied to every explicit [`WriteTxn`], for the in-process database facade.

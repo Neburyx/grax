@@ -43,6 +43,7 @@ pub(super) fn read_guard(
     handle: &impl AsColumnFamilyRef,
     key: &[u8],
 ) -> Result<Option<RocksValueGuard>, StorageError> {
+    latch.forced_read()?;
     Ok(txn
         .get_cf(handle, key)
         .map_err(|error| latch.engine_status(&error, Site::Read))?
@@ -126,6 +127,7 @@ impl PointRead for RocksLocalRead<'_> {
                 "local read family {family:?} is outside the explicit point-read boundary"
             )));
         }
+        self.owner.latch.forced_read()?;
         let handle = self.owner.family_handle(family)?;
         let _live = self.live.enter();
         let value = self

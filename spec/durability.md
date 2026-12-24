@@ -68,7 +68,8 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   eligible dirty families with them, so old log files can be retired. It does not bound the replay at open, and one commit can
   exceed it. It is an open option and is not stored in the database.
 - **Recovery of the write-ahead log is strict.** Every open that can replay the log requests the
-  engine's absolute-consistency recovery mode. A clean close does not flush when the log is enabled,
+  engine's absolute-consistency recovery mode. A clean close does not flush when the log is enabled
+  (unless a write check has passed on the handle, §4),
   so acknowledged commits may require log replay after a clean close. A truncated or malformed log
   record that the engine detects makes the open fail (as `StorageError::Corrupt`, without the
   engine's text) instead of being skipped. A process killed while a record was half-written can
@@ -105,7 +106,7 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   engine's own commit returns an I/O error is **not demonstrated**: no test here can produce one, and
   it is carried to a later file-system or device-level fault harness. A create that is ended at the fixed points
   tested leaves one of the states section 4 lists; a kill inside the engine's own create is not shown. A full-store flush at close is not provided, so recovery after a clean close may
-  still replay the log.
+  still replay the log (the flush after a passed write check, §4, is a side effect of that call).
 
 ## 3. ACID for the declared model (ADR-018)
 
@@ -144,7 +145,11 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   then a limit check and an informational reading of the disk's free bytes, whose failure or
   absence is a field of the report and never refuses the close, then a last limit check. A close
   starts no memtable flush: what is acknowledged is in the synced log, and a reopen replays it (a
-  flush already running can finish during the wait). Paused background work makes the wait fail,
+  flush already running can finish during the wait). The one exception is a handle on which
+  `Database::can_accept_write` has passed (§7): its destruction flushes every family, inside the
+  destruction step, which is not interrupted. That flush can have to wait for compaction, and the
+  destruction waits with it; this also applies to a handle dropped after a close that ran out of
+  time. Paused background work makes the wait fail,
   which is an error at that step with the handle returned. A step that has begun is not interrupted, so a close can overrun its limit by
   one step. The last step is the destruction of the handle: the engine closes, then the path lock is
   released. The report's elapsed time includes that destruction, which is not interrupted, and
@@ -184,7 +189,8 @@ loss or a crash at an arbitrary point.
 | `maintain`, `maintain_with` | an open store; reads stay admitted while the call waits for the write lane, then existing reads are drained against the same deadline and new reads are refused until the run ends | `MaintenanceLimits` (the defaults for `maintain`, caller-supplied for `maintain_with`), checked between steps, at most eight passes; the observations after a stop are unbounded | `maintain` returns `MaintenanceOutcome` (`WorkPerformed` or `AlreadyAtFixedPoint`) or a `StorageError`; `maintain_with` returns a `MaintenanceReport` (a stopped run names its pass, family and stage), or `MaintenanceError::Busy` or `Storage` |
 
 A close that goes ahead syncs the log, waits for background work to finish, and destroys the handle. It starts no memtable flush (a flush already running may finish during the wait), so the first
-open after it may replay the log. `open_reported` shows that: its `log_bytes_before_open` is the
+open after it may replay the log. The exception is a handle on which a write check has passed (§4,
+§7), whose destruction flushes every family. `open_reported` shows that: its `log_bytes_before_open` is the
 log in front of the native open, and its `elapsed` is the time of the native open attempt alone, its directory recheck and option construction included. Both are
 observations and the budget is a comparison: `log_bytes_before_open` is a proxy for what replay may
 have to read and not a measure of it, replay's own volume is not reported by the engine, and an open
@@ -639,6 +645,22 @@ retention is the engine's own, unchanged.
 
 None of this is a claim about power loss, a device that drops synced bytes, or damage to table files
 or `CURRENT`.
+
+**Asking the store whether it works.** Two calls ask the engine about an open store. Neither takes the
+write lane, both can wait with no limit, and passing promises nothing about the next call.
+
+- `Database::can_accept_write` sends an empty write that waits for no stall and is not logged. It
+  changes no data but can carry out pending engine work. It
+  answers passed, stalled or refused, and records nothing. A store with a recorded failure answers
+  from the record. After it has passed once, destroying the handle flushes every family, and can
+  wait for compaction to do so (§4).
+- `Database::can_read` reads the first entry of every column family without filling a cache. In
+  one family it steps over at most 1,000 stored entries without a visible row (deletions, and the
+  versions they cover), then takes the family as readable.
+  **Passing does not prove that every row can be read.** The engine can answer from memory, its
+  block cache or a file it already holds open, and a bad block or a single bad file elsewhere is not
+  detected: those requests fail with their own error. No real engine read failure that is not
+  corruption has been produced in a test.
 
 ## 8. Provisional constants
 

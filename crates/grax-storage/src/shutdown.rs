@@ -50,9 +50,10 @@ pub enum CloseStep {
     Entry,
     /// The sync of the write-ahead log, which makes every acknowledged commit durable.
     SyncLog,
-    /// The wait for the engine's outstanding flush and compaction jobs. A close starts no flush of
+    /// The wait for the engine's outstanding flush and compaction jobs. This step starts no flush of
     /// the in-memory tables, and the log is what recovery replays, but a flush that is already
-    /// running can finish during the wait. If the engine's background work is paused the wait
+    /// running can finish during the wait. (The destruction that follows a close does flush after a
+    /// passed write check; see [`Database::can_accept_write`](crate::Database::can_accept_write).) If the engine's background work is paused the wait
     /// fails instead of waiting out the limit, which is a `Storage` error at this step with the
     /// handle returned.
     WaitBackground,

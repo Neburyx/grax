@@ -343,7 +343,7 @@ pub(super) const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 =
     crate::RecoveryConfig::DEFAULT_WAL_FLUSH_TRIGGER_BYTES;
 
 /// The options every open that replays the write-ahead log starts from. A clean close does not
-/// flush when the log is enabled, so acknowledged commits may require log replay after a clean
+/// flush when the log is enabled (unless an unlogged write check passed on the handle), so acknowledged commits may require log replay after a clean
 /// close; under strict consistency a truncated or malformed log record the engine detects fails the open
 /// instead of being skipped, so replay never continues past a damaged record.
 ///

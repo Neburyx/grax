@@ -154,6 +154,14 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.latch.commit_failed_io()
     }
 
+    fn can_accept_write(&self) -> crate::StoreWriteCheck {
+        self.native_can_accept_write()
+    }
+
+    fn can_read(&self) -> crate::StoreReadCheck {
+        self.native_can_read()
+    }
+
     fn storage_health(&self) -> crate::StorageHealth {
         self.health_from(&|family, property| self.engine_property(family, property))
     }

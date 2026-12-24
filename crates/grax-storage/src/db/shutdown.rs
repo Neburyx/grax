@@ -70,8 +70,9 @@ impl Database {
     /// steps are: the sync of the write-ahead log, then the wait for the
     /// engine's outstanding flush and compaction jobs, which is given the time left of the limit.
     /// A wait that runs out of time is a spent limit at that step, any other failure is the step's
-    /// error, which includes paused background work. No memtable flush is started: recovery replays
-    /// the log, though a flush already running can finish during the wait. Then the free bytes of
+    /// error, which includes paused background work. No memtable flush is started by these steps: recovery
+    /// replays the log, though a flush already running can finish during the wait. After a passed
+    /// [`can_accept_write`](Self::can_accept_write) the destruction of the handle flushes. Then the free bytes of
     /// the disk are read, after a limit check of their own. The reading is informational: a
     /// reading that fails or is unavailable is a field of the report and never refuses the close.
     /// The limit is checked a last time. After that nothing can refuse: the handle is destroyed, which closes the engine and

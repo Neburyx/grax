@@ -40,7 +40,9 @@ config_version = 1
 close_time_limit_ms = 30000
 ```
 
-It exits with `0` when the configuration is valid and `2` when it is refused. A database path that
+It exits with `0` when the configuration is valid and the database was opened or created and
+released, and with `2` when the configuration is refused. The gRPC address and the `shutdown.*`
+settings are so far only validated and reported. A database path that
 holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
 source data, as there is no migration tool.
 
@@ -49,7 +51,9 @@ which with `database=opened` or `database=created`, and closes it again. A datab
 opened or created exits with `3`, or with `4` when the refusal is a resource limit or the memory
 settings. The line of a refusal names what was detected where that is known: the engine, the layout
 finding, and in `detected_schema` the schema number the store holds. A database that another process
-or handle holds also exits with `3`, with `detail=lock_conflict`; its holder is not disturbed. It
+or handle holds also exits with `3`, with `detail=lock_conflict`; its holder is not disturbed.
+While another process is still creating a database, the refusal can name another detail; the start
+can be tried again. It
 exits with `7` when the close does not release the database, and also when settling the scheduler
 panicked before it succeeded or the scheduler had itself panicked, even though the database was then
 released. If the scheduler cannot be started, or a line of the report cannot be written, it also

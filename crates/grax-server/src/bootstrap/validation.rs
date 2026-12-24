@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::{GrpcConfig, HttpConfig, ListenerError, ServerConfig};
 
-use super::path::classify_database_path;
+use super::path::{classify_database_path, resolve_backup_root};
 use super::{
     parse_bootstrap_file_layer, resolve_bootstrap_layers, BootstrapConfigError, BootstrapConfigKey,
     BootstrapExtendedKey, BootstrapLoggingError, BootstrapOverride, BootstrapOverrideError,
@@ -215,7 +215,7 @@ pub(crate) fn classify_bootstrap(
         ),
     };
 
-    let candidate = resolve_bootstrap_layers(file.as_ref(), environment, cli)
+    let mut candidate = resolve_bootstrap_layers(file.as_ref(), environment, cli)
         .map_err(BootstrapValidationError::Override)?;
     let config = candidate.config();
     let database_path =
@@ -225,6 +225,19 @@ pub(crate) fn classify_bootstrap(
                 database_target: refusal.target,
             }
         })?;
+    let backup_root = config
+        .backup_root
+        .as_deref()
+        .map(|configured| {
+            resolve_backup_root(configured, &path_context, database_path.as_path()).ok_or_else(
+                || {
+                    BootstrapValidationError::SelectedFile(
+                        BootstrapConfigError::unusable_backup_root(),
+                    )
+                },
+            )
+        })
+        .transpose()?;
     validate_bootstrap_listener(config.listen()).map_err(BootstrapValidationError::Listener)?;
     validate_bootstrap_listener(config.grpc_listen).map_err(BootstrapValidationError::Listener)?;
     let tracing_config = config
@@ -244,6 +257,10 @@ pub(crate) fn classify_bootstrap(
     }
     if !(MIN_CLOSE_TIME_LIMIT..=MAX_CLOSE_TIME_LIMIT).contains(&config.close_time_limit) {
         return Err(BootstrapValidationError::DeadlinePolicy.into());
+    }
+
+    if let Some(root) = backup_root {
+        candidate.resolve_backup_root(root);
     }
 
     Ok(ValidatedBootstrapPlan {

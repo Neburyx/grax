@@ -18,9 +18,9 @@ const DIRECTORY: &str = "GRAX_TEST_HOST_DIRECTORY";
 const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 /// An interruption count no line rides out.
 const ALWAYS: u32 = u32::MAX;
-/// The lines of a clean run of an empty command line: the start, the database, fourteen settings,
+/// The lines of a clean run of an empty command line: the start, the database, fifteen settings,
 /// the digest and the release.
-const CLEAN_LINES: usize = 18;
+const CLEAN_LINES: usize = 19;
 /// The last line is written after the start: it is not one the start depends on.
 const STARTUP_LINES: usize = CLEAN_LINES - 1;
 /// What a run that acquired the database says after the report of its failure.

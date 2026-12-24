@@ -176,6 +176,7 @@ fn refused_directory() {
         text,
         "engine_identity=rocksdb event=starting\n\
 engine_identity=rocksdb event=failed exit=storage_refused detail=io error=Io \
+detected_kind=directory detected_engine=unobserved detected_schema=unobserved \
 open_phase=BeforeEngine\n"
     );
     assert_eq!(std::fs::read(path.join("secret_marker")).unwrap(), b"kept");

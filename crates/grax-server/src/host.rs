@@ -486,6 +486,17 @@ fn refused_bootstrap(refusal: BootstrapRefusal) -> Failure {
     }
 }
 
+/// What to do about a database this build cannot read.
+const REBUILD: &str = "\"rebuild from source data; there is no migration tool\"";
+
+fn target_kind_name(kind: DatabaseTargetKind) -> &'static str {
+    match kind {
+        DatabaseTargetKind::File => "file",
+        DatabaseTargetKind::Directory => "directory",
+        DatabaseTargetKind::Other => "other",
+    }
+}
+
 /// Name what a refused existing target is, from its shape alone. A database of an engine this build
 /// cannot open is refused by storage's class, as opening it would be.
 fn refused_target(error: BootstrapValidationError, target: &Path) -> Failure {
@@ -494,11 +505,7 @@ fn refused_target(error: BootstrapValidationError, target: &Path) -> Failure {
     let Ok(detected) = EngineIdentity::probe_target(target) else {
         return failure;
     };
-    let kind = detected.target_kind.map(|kind| match kind {
-        DatabaseTargetKind::File => "file",
-        DatabaseTargetKind::Directory => "directory",
-        DatabaseTargetKind::Other => "other",
-    });
+    let kind = detected.target_kind.map(target_kind_name);
     let engine = match detected.engine {
         RecordedEngine::FromShape(engine) => Some(engine),
         _ => None,
@@ -512,10 +519,7 @@ fn refused_target(error: BootstrapValidationError, target: &Path) -> Failure {
         failure.detail = "migration_required_rebuild";
         failure = failure
             .with_field("detected_schema", Some("unobserved"))
-            .with_field(
-                "guidance",
-                Some("\"rebuild from source data; there is no migration tool\""),
-            );
+            .with_field("guidance", Some(REBUILD));
     }
     failure
 }

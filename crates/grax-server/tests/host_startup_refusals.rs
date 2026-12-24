@@ -1,4 +1,4 @@
-//! Database targets the host refuses before any storage open, and what it leaves behind.
+//! Database targets the host refuses, before the storage open or by it, and what it leaves behind.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use grax_server::{run_host, ExitClass, HostInput};
+use grax_storage::{
+    closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, Database as Storage,
+    RefusedStore, StoreEdit,
+};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 /// A redb file by its header, written out here independently of the storage constant.
@@ -390,4 +394,203 @@ fn a_fifo_is_refused_without_being_opened() {
         );
         assert_eq!(snapshot(&fixture.root), before, "{attempt}");
     }
+}
+
+/// The default database of a fixture, which every case below puts something at.
+fn store(fixture: &Fixture) -> PathBuf {
+    fixture.root.join("grax.db")
+}
+
+/// A store holding one node, so that a comparison of its rows covers more than what a create
+/// writes.
+fn create_written(path: &Path) -> Storage {
+    let database = Storage::create(path).unwrap();
+    database
+        .create_node(Vec::new(), grax_core::PropMap::new())
+        .unwrap();
+    database
+}
+
+fn created(path: &Path) {
+    drop(create_written(path));
+}
+
+/// Run the host on the default database and require that storage refuses it with `line`.
+fn assert_refused(fixture: &Fixture, attempt: usize, line: &str) {
+    let error = Captured::default();
+    let run = run_host(HostInput::new(
+        Vec::new(),
+        Vec::new(),
+        Some(fixture.root.clone()),
+        Box::new(io::sink()),
+        Box::new(error.clone()),
+    ));
+    let text = String::from_utf8(error.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        run.exit_class(),
+        ExitClass::StorageRefused,
+        "{attempt}: {text}"
+    );
+    assert_eq!(run.close_status(), None, "{attempt}");
+    assert_eq!(
+        text,
+        format!(
+            "engine_identity=rocksdb event=starting\n\
+engine_identity=rocksdb event=failed exit=storage_refused {line}\n"
+        ),
+        "{attempt}"
+    );
+}
+
+/// Refused before the engine is opened: every byte under the fixture stays as it was.
+fn assert_bytes_kept(make: impl FnOnce(&Path), line: &str) {
+    let fixture = Fixture::new();
+    make(&store(&fixture));
+    let before = snapshot(&fixture.root);
+    for attempt in 0..2 {
+        assert_refused(&fixture, attempt, line);
+        assert_eq!(snapshot(&fixture.root), before, "{attempt}: {line}");
+    }
+}
+
+/// Refused after the engine is opened, which writes its own files: every row stays as it was.
+fn assert_rows_kept(make: impl FnOnce(&Path), line: &str) {
+    let fixture = Fixture::new();
+    let path = store(&fixture);
+    make(&path);
+    let before = Storage::closed_store_rows_for_test(&path).unwrap();
+    for attempt in 0..2 {
+        assert_refused(&fixture, attempt, line);
+        let after = Storage::closed_store_rows_for_test(&path).unwrap();
+        assert_eq!(after, before, "{attempt}: {line}");
+    }
+}
+
+const REBUILD: &str = "guidance=\"rebuild from source data; there is no migration tool\"";
+
+#[test]
+fn a_directory_that_is_not_a_database_keeps_its_bytes() {
+    let line = "detail=io error=Io detected_kind=directory detected_engine=unobserved \
+                detected_schema=unobserved open_phase=BeforeEngine";
+    assert_bytes_kept(
+        |path| {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("unrelated"), b"kept").unwrap();
+        },
+        line,
+    );
+    assert_bytes_kept(|path| std::fs::create_dir(path).unwrap(), line);
+}
+
+#[test]
+fn a_wrong_family_set_is_an_invalid_layout_and_keeps_its_bytes() {
+    for (shape, layout) in [
+        (RefusedStore::MissingFamily("index_jobs"), "missing"),
+        (RefusedStore::ExtraFamily("secret_marker"), "extra"),
+    ] {
+        assert_bytes_kept(
+            |path| fabricate_refused_store(path, shape).unwrap(),
+            &format!(
+                "detail=invalid_layout error=MigrationRequired detected_kind=directory \
+                 detected_engine=unobserved detected_schema=unobserved layout={layout} \
+                 open_phase=BeforeEngine"
+            ),
+        );
+    }
+}
+
+#[test]
+fn a_row_in_the_reserved_family_is_an_invalid_layout_and_keeps_every_row() {
+    let fixture = Fixture::new();
+    let path = store(&fixture);
+    created(&path);
+    mutate_closed_store(&path, StoreEdit::ReservedRow(b"secret_marker", b"kept")).unwrap();
+    let before = closed_store_fingerprint(&path).unwrap();
+    for attempt in 0..2 {
+        assert_refused(
+            &fixture,
+            attempt,
+            "detail=invalid_layout error=MigrationRequired detected_kind=directory \
+             detected_engine=unobserved detected_schema=unobserved layout=reserved_not_empty \
+             open_phase=AfterEngine",
+        );
+        assert_eq!(
+            closed_store_fingerprint(&path).unwrap(),
+            before,
+            "{attempt}"
+        );
+    }
+}
+
+/// The line of a store whose metadata was compared and found short of a readable database.
+fn rebuild(engine: &str, schema: &str) -> String {
+    format!(
+        "detail=migration_required_rebuild error=MigrationRequired detected_kind=directory \
+         detected_engine={engine} detected_schema={schema} {REBUILD} open_phase=AfterEngine"
+    )
+}
+
+#[test]
+fn a_store_with_no_engine_value_asks_for_a_rebuild() {
+    assert_rows_kept(
+        |path| {
+            created(path);
+            mutate_closed_store(path, StoreEdit::StoredEngine(None)).unwrap();
+        },
+        &rebuild("not_recorded", "4"),
+    );
+    // What a create interrupted before its commit leaves.
+    assert_rows_kept(
+        |path| fabricate_refused_store(path, RefusedStore::Uninitialized).unwrap(),
+        &rebuild("not_recorded", "unobserved"),
+    );
+}
+
+#[test]
+fn a_store_of_another_schema_asks_for_a_rebuild() {
+    assert_rows_kept(
+        |path| {
+            created(path);
+            mutate_closed_store(path, StoreEdit::RemoveSchemaVersion).unwrap();
+        },
+        &rebuild("rocksdb", "unobserved"),
+    );
+    assert_rows_kept(
+        |path| {
+            let database = create_written(path);
+            database.tamper_schema_version_for_test(999).unwrap();
+        },
+        &rebuild("rocksdb", "999"),
+    );
+}
+
+#[test]
+fn a_store_that_records_another_engine_is_a_wrong_identity() {
+    for (value, engine) in [
+        (b"redb".as_slice(), "redb"),
+        (b"secret_marker".as_slice(), "unrecognised"),
+    ] {
+        assert_rows_kept(
+            |path| {
+                created(path);
+                mutate_closed_store(path, StoreEdit::StoredEngine(Some(value))).unwrap();
+            },
+            &format!(
+                "detail=wrong_identity error=MigrationRequired detected_kind=directory \
+                 detected_engine={engine} detected_schema=4 open_phase=AfterEngine"
+            ),
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_schema_version_is_corruption() {
+    assert_rows_kept(
+        |path| {
+            created(path);
+            Storage::plant_malformed_schema_version_for_test(path).unwrap();
+        },
+        "detail=corruption error=Corrupt detected_kind=directory detected_engine=rocksdb \
+         detected_schema=unobserved open_phase=AfterEngine",
+    );
 }

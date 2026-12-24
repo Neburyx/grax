@@ -13,8 +13,8 @@ JSON/protobuf parity guarantee.
 
 ## The `grax-server` binary
 
-The binary reads its configuration, validates it, reports it on standard error and exits. It does
-**not** open a database or serve yet.
+The binary reads its configuration, validates it, opens or creates the database, reports on
+standard error, closes the database and exits. It does **not** serve yet.
 
 ```sh
 grax-server [--config <file>] [--set <key>=<value>]...
@@ -46,12 +46,15 @@ source data, as there is no migration tool.
 
 A valid configuration opens the database at `database.path`, or creates it where there is none,
 says which with `database=opened` or `database=created`, and closes it again. A database that cannot
-be opened or created exits with `3`. It exits with `7` when the close does not release the database,
+be opened or created exits with `3`, or with `4` when the refusal is a resource limit or the memory
+settings. The line of a refusal names what was detected where that is known: the engine, the layout
+finding, and in `detected_schema` the schema number the store holds. It exits with `7` when the close does not release the database,
 and also when settling the scheduler panicked before it succeeded or the scheduler had itself
 panicked, even though the database was then released. If the scheduler cannot be started, or a line
-of the report cannot be written, it exits with `4`, and after a panic during the start with `6`; a
+of the report cannot be written, it also exits with `4`, and after a panic during the start with `6`; a
 failure while a refusal is being reported keeps the refusal's number. Diagnostics name keys, error
-kinds and, for a panic, the code location, never values, paths of yours or panic messages. The same entry point is available as
+kinds, what was detected of a refused database and, for a panic, the code location, never your
+configuration values or paths, stored data or panic messages. The same entry point is available as
 `grax_server::run_host`; its first call installs the process panic hook the server uses, which
 keeps the message of a panic it contains off standard error. It does the same for a panic on an
 index scheduler's thread, of any database in the process, writing only the thread and the code

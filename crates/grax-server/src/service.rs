@@ -725,13 +725,13 @@ impl ExecutionService {
         // A hosted service keeps track of what must finish before anything is closed; its steps
         // run whatever an earlier step left unfinished.
         let durable = write_record.clone().map(|record| {
-            Arc::new(DurableWork::new(
+            DurableWork::new(
                 lifecycle.clone(),
                 service_db_cell.clone(),
                 service_guard.clone(),
                 writer_lane.clone(),
                 record,
-            ))
+            )
         });
         let (commits, scheduler, readers) = (durable.clone(), durable.clone(), durable.clone());
         let (writer, log) = (durable.clone(), durable.clone());
@@ -1141,6 +1141,10 @@ impl ExecutionService {
     /// Its shutdown also closes the database, within `options.close_limits`, and reports what became
     /// of it in [`ShutdownReport::release_status`](crate::ShutdownReport::release_status). Drop every
     /// clone of `db` before shutting down: the close needs the only one.
+    ///
+    /// The shutdown also seals the database for good, on every clone, a retained one included. A new
+    /// compaction or backup is refused as cancelled, a compaction that has not yet closed reads ends
+    /// the same way when it gets there, and no index-building tick starts, until a new open.
     ///
     /// Installs the panic hook as `start` does.
     ///

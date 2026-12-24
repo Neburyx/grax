@@ -17,6 +17,8 @@ pub use load::{
 
 pub mod diff;
 pub mod index_run;
+#[path = "paired/second/mod.rs"]
+pub mod second_workload;
 
 use std::time::Duration;
 

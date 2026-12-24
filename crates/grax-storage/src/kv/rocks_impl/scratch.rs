@@ -7,8 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rocksdb::ColumnFamilyDescriptor;
 
+use crate::kv::family::CfId;
+
 use super::definitions::{
-    default_resources, family_names, recovery_options, NativeDb, DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+    column_family_name, default_resources, family_names, recovery_options, NativeDb,
+    DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -75,7 +78,13 @@ pub(super) fn fabricate_store(path: &Path, skip: Option<&str>, extra: Option<&st
         .filter(|name| Some(*name) != skip)
         .map(str::to_owned)
         .chain(extra.map(str::to_owned))
-        .map(|name| ColumnFamilyDescriptor::new(name, resources.family_options()))
+        .map(|name| {
+            // A name that is no Grax family, `default` included, takes the settings of `default`.
+            let family = CfId::ALL
+                .into_iter()
+                .find(|id| column_family_name(*id) == name);
+            ColumnFamilyDescriptor::new(name, resources.family_options(family))
+        })
         .collect();
     drop(NativeDb::open_cf_descriptors(&options, path, descriptors).unwrap());
 }

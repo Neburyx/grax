@@ -13,6 +13,8 @@
 //! `--report-every N` prints running throughput and per-commit latency every N commits, so decay
 //! within one arm is observed directly instead of being read off a sweep of transaction size. One
 //! `session().run()` is one auto-commit transaction, so `--arms` is rows per statement.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax::{params, NodeId, Value};

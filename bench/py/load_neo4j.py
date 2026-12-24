@@ -1,5 +1,7 @@
 """Load the shared dataset into Neo4j over Bolt, in phases shaped to match the Grax loader.
 
+The output names no storage engine and is not for comparisons or published figures.
+
 Node phase (`--node-mode`):
   * `stmt`   -- one single-row `CREATE` per node, `--batch` statements per EXPLICIT transaction.
                 The direct counterpart of Grax's `--node-mode stmt`.

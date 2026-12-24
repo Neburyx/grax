@@ -49,6 +49,8 @@ def render_markdown(document):
     lines = [
         "# Grax benchmark report",
         "",
+        "The output names no storage engine and is not for comparisons or published figures.",
+        "",
         "Generated from the sealed structured artifact. Measurement placeholders are forbidden.",
         "",
         "## Measurements",

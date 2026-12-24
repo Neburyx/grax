@@ -18,6 +18,8 @@
 //! incoming lookup per sample. Each direction reports the shared `Stats` shape (p50, p90, p99).
 //!
 //! Usage: `pair-probe --db PATH [--samples N] [--ceiling-mib N] [--cache-mib N] [--out FILE]`.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax::EdgeId;

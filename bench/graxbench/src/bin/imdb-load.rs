@@ -24,6 +24,8 @@
 //! Every phase boundary samples the physical-write counters of the volume named by `--device`
 //! (`/proc/self/io` and `/proc/diskstats`, Linux only). A counter that cannot be read fails the run before
 //! any report is published; a write-amplification result is never built from a missing counter.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax::{Database, NodeId, PropKeyId, PropMap, RelTypeId, Value};

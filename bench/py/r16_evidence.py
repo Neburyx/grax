@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Validate and assemble the three frozen R16 metric-cell handoffs."""
+"""Validate and assemble the three frozen R16 metric-cell handoffs.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 from __future__ import annotations
 

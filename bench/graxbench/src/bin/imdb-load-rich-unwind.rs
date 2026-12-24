@@ -18,6 +18,8 @@
 //!   endpoint kinds; this loader checks it.
 //!
 //! On physical-write counters, see `run`.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 use grax::{params, Database, Value};
 use grax_storage::IndexState;

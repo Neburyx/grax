@@ -6,6 +6,8 @@
 //!
 //! Two dialects are measured for the key-seeded workloads: `literal` — `cap.a3.index_seek.inline_literal_equality`; it also pays a full parse/bind/plan per operation.
 //! `param` — `cap.a3.index_seek.parameterized`; it is measured at a reduced operation count rather than quietly omitted.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax::Value;

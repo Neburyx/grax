@@ -15,7 +15,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 tree=${1:?usage: tag-check.sh TREE}
 : "${CARGO_TARGET_DIR:?name a build folder for the tag copy}"
 [[ $tree == /* ]] || { echo "tag-check.sh: $tree is not an absolute path" >&2; exit 1; }
-shared=(projection.rs mapping.rs)
+shared=(projection.rs mapping.rs observe.rs)
 
 if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi
 source_hash() { (cd "$1" && cat "${shared[@]}" | "${hash[@]}" | cut -d' ' -f1); }

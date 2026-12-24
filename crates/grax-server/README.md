@@ -261,6 +261,31 @@ involved.
 | `Stopped` | The clean terminal state after all shutdown barriers complete. |
 | `Failed` | The failed terminal state after all shutdown barrier attempts complete. |
 
+## Readiness
+
+`ExecutionService::readiness()` says whether the service should be given work: `ready`, `degraded`
+(ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds. It is
+not on the wire yet. Each change is logged as `readiness changed`; in a shutdown the last such line
+is the one that says the service is draining.
+
+The service polls its store about once a second. One thread of its own makes the engine calls and
+a second publishes the answer, which itself calls no engine:
+
+- **Freshness, 5 s.** A poll older than this no longer counts: a store that hangs makes the service
+  not ready. A recorded store failure stays.
+- **Hold, 10 s.** After an engine write stall or memory pressure clears, the service stays not ready
+  until it has been seen clear for this long. That time runs only while polls take less than about
+  half the freshness bound: slower ones can show a condition but not that it has gone.
+- **`memory_pressure` means the engine's memory is under pressure, or that it could not be read.**
+
+A passing poll does not prove that every row can be read or that the next write will succeed. The
+poll sends an empty write only when there is a reason for doubt; once one has passed, closing the
+database also flushes it, which can wait for compaction and lengthens the shutdown.
+
+Dropping a service that was not shut down can block for up to one second while a poll ends, so
+async callers should shut down first. After a drop during a stuck poll the database stays in use
+until the poll returns.
+
 ## Ordered shutdown
 
 ```rust
@@ -293,8 +318,9 @@ Cancellation during shutdown is cooperative — an in-progress durable commit is
 every registered writer-class entry has drained. For a service from `ExecutionService::start`,
 `DrainReaders` similarly drains reader registrations, with no timeout, and only after both drains
 does `ReleaseBackend` release the two remaining long-lived backend shares — never forcibly
-invalidating retained work, because by that point none remains to invalidate. A hosted service
-differs in both steps (below).
+invalidating retained work, because by that point none remains to invalidate. The one exception is a readiness
+poll that has not returned within 30 s: the shutdown then fails at `ReleaseBackend`, and the
+database stays in use until the poll returns. A hosted service differs in both steps (below).
 
 `ShutdownReport` exposes what a caller needs: `status()` (`Stopped` or `Failed` — `ShutdownStatus`
 has no other variant), `failed_step()` (the first failed step, or `None` for a clean run),
@@ -332,6 +358,8 @@ What a run that could not finish leaves:
 - **Reads still holding the database at the drain deadline:** `DrainReaders` is `TimedOut`. If they
   still hold it at the release step, the database is not closed and
   `take_retained_database()` hands the kept handle to the caller, once.
+- **A readiness poll still in the engine at the release step:** the database is not closed, as for
+  a read that still holds it.
 - **The database held elsewhere:** `release_status()` is `Refused`. Drop every other clone of the
   `Database` before shutting down.
 - **Durable work unfinished** (`durable_work_settled()` is `Some(false)`): no log is closed and the

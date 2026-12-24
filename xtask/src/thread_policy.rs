@@ -414,6 +414,8 @@ mod tests {
                 "grax-index-scheduler",
                 "grax-log-closer",
                 "grax-log-writer",
+                "grax-readiness",
+                "grax-readiness-probe",
                 "grax-signals",
                 "grax-stream-producer",
                 "grax-writer",

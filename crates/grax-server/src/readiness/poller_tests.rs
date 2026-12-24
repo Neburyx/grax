@@ -1,0 +1,465 @@
+//! The two threads against polls that a test controls.
+
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc, Arc,
+};
+use std::time::{Duration, Instant};
+
+use grax::{PressureState, SchedulerState, StallSignal, StorageHealthState};
+use grax_storage::StorageError;
+use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+
+use super::*;
+
+fn lifecycle() -> Lifecycle {
+    Lifecycle::new()
+}
+
+fn healthy() -> Polled {
+    Polled {
+        reading: Some(StorageReading {
+            health: StorageHealthState::Healthy,
+            stall: StallSignal::Clear,
+        }),
+        write_check: WriteCheckOutcome::Passed,
+        read_check: ReadCheckOutcome::Passed,
+        memory_pressure: Some(PressureState::Normal),
+    }
+}
+
+fn quiet() -> Option<Live> {
+    Some(Live {
+        recorded: None,
+        scheduler: SchedulerState::Running,
+        scheduler_ticks: Default::default(),
+    })
+}
+
+fn refused(cause: StorageError) -> StorageError {
+    StorageError::WriteRefused {
+        cause: Box::new(cause),
+    }
+}
+
+/// The first snapshot that satisfies `wanted`.
+fn wait_for(poller: &Poller, wanted: impl Fn(&ReadinessSnapshot) -> bool) -> ReadinessSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let snapshot = poller.snapshot();
+        if wanted(&snapshot) {
+            return snapshot;
+        }
+        assert!(Instant::now() < deadline, "{snapshot:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn readiness(snapshot: &ReadinessSnapshot) -> Readiness {
+    snapshot.evaluation.assessment.readiness
+}
+
+fn reasons(snapshot: &ReadinessSnapshot) -> &[Reason] {
+    &snapshot.evaluation.assessment.reasons
+}
+
+#[test]
+fn polls_are_much_closer_together_than_the_freshness_bound() {
+    assert_eq!(INTERVAL, Duration::from_secs(1));
+    assert!(INTERVAL * 5 <= Limits::default().freshness);
+}
+
+#[test]
+fn a_hung_poll_does_not_leave_the_last_answer_standing() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (release, held) = mpsc::channel::<()>();
+    let counted = Arc::clone(&polls);
+    let poller = Poller::new(lifecycle(), Duration::from_secs(10));
+    let started = Instant::now();
+    poller
+        .start(
+            move || {
+                if counted.fetch_add(1, Ordering::SeqCst) > 0 {
+                    let _ = held.recv();
+                }
+                Some(healthy())
+            },
+            quiet,
+        )
+        .unwrap();
+
+    let ready = wait_for(&poller, |s| readiness(s) == Readiness::Ready);
+    assert_eq!(poller.snapshot(), ready, "nothing changed");
+    let stale = wait_for(&poller, |s| readiness(s) == Readiness::NotReady);
+    assert!(started.elapsed() > Limits::default().freshness);
+    assert_eq!(reasons(&stale), [Reason::StorageUnknown]);
+    assert!(stale.generation > ready.generation);
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        2,
+        "no poll was started behind the hung one"
+    );
+
+    drop(release);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(polls.load(Ordering::SeqCst) <= 3, "no burst to catch up");
+    assert!(poller.join());
+    assert!(!poller.panicked());
+}
+
+#[test]
+fn a_late_poll_is_as_old_as_its_start_and_still_shows_a_condition() {
+    let poller = Poller::new(lifecycle(), Duration::from_secs(10));
+    let mut slow = true;
+    poller
+        .start(
+            move || {
+                if !std::mem::take(&mut slow) {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+                std::thread::sleep(Duration::from_millis(5_500));
+                let mut polled = healthy();
+                polled.reading = Some(StorageReading {
+                    health: StorageHealthState::Stalled,
+                    stall: StallSignal::Stalled,
+                });
+                Some(polled)
+            },
+            quiet,
+        )
+        .unwrap();
+
+    let late = wait_for(&poller, |s| reasons(s).contains(&Reason::Stalled));
+    assert_eq!(reasons(&late), [Reason::StorageUnknown, Reason::Stalled]);
+}
+
+#[test]
+fn a_recorded_failure_shows_while_the_first_poll_hangs() {
+    let (_release, held) = mpsc::channel::<()>();
+    let poller = Poller::new(lifecycle(), Duration::ZERO);
+    poller
+        .start(
+            move || {
+                let _ = held.recv();
+                None
+            },
+            || {
+                quiet().map(|live| Live {
+                    recorded: Some(refused(StorageError::Corrupt("x".to_owned()))),
+                    ..live
+                })
+            },
+        )
+        .unwrap();
+
+    let failed = wait_for(&poller, |s| reasons(s).contains(&Reason::StorageFailed));
+    assert_eq!(
+        failed.evaluation.assessment.health,
+        StorageHealthState::Failed
+    );
+}
+
+#[test]
+fn a_record_gives_the_health_its_cause_means_and_never_lowers_it() {
+    let health = |reading, error: StorageError| {
+        with_recorded(reading, Some(&error)).map(|reading| (reading.health, reading.stall))
+    };
+    assert_eq!(
+        health(None, refused(StorageError::WriteStopped)),
+        Some((StorageHealthState::WriteUnavailable, StallSignal::Unknown))
+    );
+    assert_eq!(
+        health(healthy().reading, refused(StorageError::NoSpace)),
+        Some((StorageHealthState::WriteUnavailable, StallSignal::Clear))
+    );
+    assert_eq!(
+        health(
+            healthy().reading,
+            refused(StorageError::Corrupt("x".to_owned()))
+        ),
+        Some((StorageHealthState::Failed, StallSignal::Clear))
+    );
+    let failed = Some(StorageReading {
+        health: StorageHealthState::Failed,
+        stall: StallSignal::Clear,
+    });
+    assert_eq!(
+        health(failed, refused(StorageError::NoSpace)),
+        Some((StorageHealthState::Failed, StallSignal::Clear))
+    );
+    assert_eq!(with_recorded(None, None), None);
+}
+
+#[test]
+fn the_write_check_is_asked_only_on_doubt_and_until_it_passes() {
+    let mut doubt = Doubt::default();
+    assert!(!doubt.asks(false, Some(0)));
+    assert!(doubt.asks(true, Some(0)), "the latest commit failed");
+    assert!(doubt.asks(false, None), "unread is not zero");
+    assert!(doubt.asks(false, Some(1)), "the count changed");
+
+    doubt.answered(Some(1), false);
+    assert!(doubt.asks(false, Some(0)), "it has not passed yet");
+    doubt.answered(Some(1), true);
+    assert!(!doubt.asks(false, Some(1)));
+    assert!(doubt.asks(false, Some(2)));
+}
+
+#[test]
+fn a_hold_counting_down_is_not_a_change_to_log() {
+    use crate::readiness::{Assessment, HeldCondition};
+
+    let evaluation = |held: Option<u64>| Evaluation {
+        assessment: Assessment {
+            readiness: Readiness::NotReady,
+            health: StorageHealthState::Healthy,
+            reasons: vec![Reason::Stalled],
+        },
+        held: held
+            .map(|seconds| HeldCondition {
+                reason: Reason::Stalled,
+                remaining: Duration::from_secs(seconds),
+            })
+            .into_iter()
+            .collect(),
+    };
+    assert_eq!(
+        LogKey::of(&evaluation(Some(9))),
+        LogKey::of(&evaluation(Some(3)))
+    );
+    assert_ne!(
+        LogKey::of(&evaluation(Some(9))),
+        LogKey::of(&evaluation(None)),
+        "active and held differ"
+    );
+}
+
+#[test]
+fn a_join_gives_up_on_a_stuck_poll_which_keeps_its_hold_on_the_database() {
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("readiness-stuck").unwrap(),
+    );
+    let database = grax::Database::create(authority.path().unwrap()).unwrap();
+    let guard = ActiveServiceGuardCell::new(Arc::new(database.try_claim_service(1).unwrap()));
+    let cell = DatabaseCell::new(database);
+    let (entered, in_poll) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let poller = Poller::new(lifecycle(), Duration::from_millis(200));
+    let (reading, claim) = (cell.clone(), guard);
+    let (running, ended) = mpsc::channel::<()>();
+    poller
+        .start(
+            move || {
+                let _running = &running;
+                let _database = reading.acquire(&claim);
+                entered.send(()).unwrap();
+                let _ = held.recv();
+                None
+            },
+            quiet,
+        )
+        .unwrap();
+    in_poll.recv().unwrap();
+
+    let started = Instant::now();
+    assert!(!poller.join());
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert_eq!(cell.reader_shares(), 1);
+
+    let again = Instant::now();
+    poller.join();
+    assert!(
+        again.elapsed() < Duration::from_millis(200),
+        "the limit counts from the first stop"
+    );
+    let dropped = Instant::now();
+    drop(poller);
+    assert!(
+        dropped.elapsed() < DROP_GRACE / 2,
+        "a join that gave up is not repeated"
+    );
+    // With the cell emptied the poll holds the last handle, so the database has closed by the time
+    // its thread ends, and not while the test process exits.
+    cell.release();
+    release.send(()).unwrap();
+    assert_eq!(
+        ended.recv_timeout(Duration::from_secs(10)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn a_drop_waits_out_a_sound_poll_and_not_an_old_one() {
+    for (length, waited) in [(200, true), (30_000, false)] {
+        let held = Arc::new(());
+        let inside = Arc::clone(&held);
+        let (entered, in_poll) = mpsc::channel();
+        let poller = Poller::new(lifecycle(), Duration::from_secs(60));
+        poller
+            .start(
+                move || {
+                    let _share = &inside;
+                    entered.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(length));
+                    None
+                },
+                quiet,
+            )
+            .unwrap();
+        in_poll.recv().unwrap();
+        if !waited {
+            std::thread::sleep(DROP_GRACE);
+        }
+
+        let started = Instant::now();
+        drop(poller);
+        if waited {
+            assert_eq!(Arc::strong_count(&held), 1, "the poll has let go");
+        } else {
+            assert!(started.elapsed() < DROP_GRACE);
+        }
+    }
+}
+
+#[test]
+fn a_drop_with_no_poll_under_way_returns_at_once() {
+    let poller = Poller::new(lifecycle(), Duration::from_secs(10));
+    poller.start(|| Some(healthy()), quiet).unwrap();
+    wait_for(&poller, |s| readiness(s) == Readiness::Ready);
+    std::thread::sleep(Duration::from_millis(100));
+
+    let started = Instant::now();
+    drop(poller);
+    assert!(started.elapsed() < DROP_GRACE / 2);
+}
+
+#[test]
+fn a_drop_stops_waiting_a_second_after_the_poll_began() {
+    let (entered, in_poll) = mpsc::channel();
+    let (_release, held) = mpsc::channel::<()>();
+    let poller = Poller::new(lifecycle(), Duration::from_secs(60));
+    poller
+        .start(
+            move || {
+                entered.send(()).unwrap();
+                let _ = held.recv();
+                None
+            },
+            quiet,
+        )
+        .unwrap();
+    in_poll.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let started = Instant::now();
+    drop(poller);
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(400), "{waited:?}");
+    assert!(waited < Duration::from_millis(950), "{waited:?}");
+}
+
+/// A store that answers what a test sets.
+#[derive(Default)]
+struct Answers {
+    commit_failed: AtomicBool,
+    write_refused: AtomicBool,
+    write_stalled: AtomicBool,
+    pressure_unread: AtomicBool,
+}
+
+impl PolledStore for Arc<Answers> {
+    fn health(&self) -> (StorageHealthState, StallSignal, Option<u64>) {
+        (StorageHealthState::Healthy, StallSignal::Clear, Some(0))
+    }
+    fn latest_commit_failed_io(&self) -> bool {
+        self.commit_failed.load(Ordering::SeqCst)
+    }
+    fn can_accept_write(&self) -> StoreWriteCheck {
+        if self.write_refused.load(Ordering::SeqCst) {
+            StoreWriteCheck::Refused(StorageError::NoSpace)
+        } else if self.write_stalled.load(Ordering::SeqCst) {
+            StoreWriteCheck::Stalled
+        } else {
+            StoreWriteCheck::Passed
+        }
+    }
+    fn can_read(&self) -> StoreReadCheck {
+        StoreReadCheck::Passed
+    }
+    fn pressure(&self) -> Option<PressureState> {
+        (!self.pressure_unread.load(Ordering::SeqCst)).then_some(PressureState::Normal)
+    }
+}
+
+fn polling(answers: &Arc<Answers>) -> Arc<Poller> {
+    let store = Arc::clone(answers);
+    let mut doubt = Doubt::default();
+    let poller = Poller::new(lifecycle(), Duration::from_secs(10));
+    poller
+        .start(move || Some(poll(&store, &mut doubt)), quiet)
+        .unwrap();
+    poller
+}
+
+#[test]
+fn a_failed_commit_and_a_refused_write_check_show_until_a_check_passes() {
+    let answers = Arc::new(Answers::default());
+    answers.commit_failed.store(true, Ordering::SeqCst);
+    answers.write_refused.store(true, Ordering::SeqCst);
+    let poller = polling(&answers);
+    let failing = wait_for(&poller, |s| reasons(s).contains(&Reason::WriteCheckFailing));
+    assert_eq!(readiness(&failing), Readiness::NotReady);
+
+    // The commit is no longer the latest, but the check has not passed yet.
+    answers.commit_failed.store(false, Ordering::SeqCst);
+    answers.write_refused.store(false, Ordering::SeqCst);
+    wait_for(&poller, |s| readiness(s) == Readiness::Ready);
+}
+
+#[test]
+fn memory_pressure_that_cannot_be_read_is_not_ready() {
+    let answers = Arc::new(Answers::default());
+    answers.pressure_unread.store(true, Ordering::SeqCst);
+    let poller = polling(&answers);
+    wait_for(&poller, |s| reasons(s) == [Reason::MemoryPressure]);
+}
+
+#[test]
+fn a_stall_holds_between_polls_and_ends_after_the_hold_time() {
+    let answers = Arc::new(Answers::default());
+    answers.commit_failed.store(true, Ordering::SeqCst);
+    answers.write_stalled.store(true, Ordering::SeqCst);
+    let poller = polling(&answers);
+    wait_for(&poller, |s| reasons(s) == [Reason::Stalled]);
+
+    answers.commit_failed.store(false, Ordering::SeqCst);
+    answers.write_stalled.store(false, Ordering::SeqCst);
+    let cleared = Instant::now();
+    let held = wait_for(&poller, |s| !s.evaluation.held.is_empty());
+    assert_eq!(readiness(&held), Readiness::NotReady);
+    assert!(held.evaluation.held[0].remaining > Duration::ZERO);
+
+    wait_for(&poller, |s| readiness(s) == Readiness::Ready);
+    let hold = Limits::default().hold;
+    assert!(cleared.elapsed() >= hold - INTERVAL);
+    assert!(cleared.elapsed() < hold + Limits::default().freshness);
+}
+
+#[test]
+fn a_thread_that_panicked_is_reported_by_the_join() {
+    let (entered, in_poll) = mpsc::channel();
+    let poller = Poller::new(lifecycle(), Duration::from_secs(10));
+    poller
+        .start(
+            move || {
+                entered.send(()).unwrap();
+                panic!("a planted poll failure")
+            },
+            quiet,
+        )
+        .unwrap();
+    in_poll.recv().unwrap();
+
+    poller.join();
+    assert!(poller.panicked());
+}

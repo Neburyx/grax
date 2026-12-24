@@ -2,15 +2,19 @@
 //!
 //! [`assess`] answers for observations taken as current, and [`assess_over_time`] for observations of
 //! a given age, holding the conditions that come and go. Both are pure functions: they read no
-//! engine, clock or lock.
+//! engine, clock or lock. A running service takes the observations itself and answers with a
+//! [`ReadinessSnapshot`].
 
 use grax::{PressureState, SchedulerObservation, SchedulerState, StallSignal, StorageHealthState};
 
 use crate::ServiceState;
 
 mod hold;
+mod poller;
 
 pub use hold::{assess_over_time, Evaluation, HeldCondition, Holds, Limits};
+pub(crate) use poller::Poller;
+pub use poller::ReadinessSnapshot;
 
 /// What the policy is asked about.
 #[derive(Clone, Copy, Debug)]

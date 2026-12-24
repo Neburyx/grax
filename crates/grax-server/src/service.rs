@@ -35,6 +35,7 @@ use grax_storage::{IndexState, JobKind, StorageError};
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
 use crate::host_log::{HostLog, HostedLogs};
+use crate::hosted::ShutdownDeadlines;
 use crate::hosted::{
     DurableWork, HostedOptions, LateCloseStatus, LateCloser, ReaderDrain, Release,
 };
@@ -52,6 +53,7 @@ use crate::read_executor::TestHook;
 use crate::read_executor::{
     ActiveServiceGuardCell, AdminRead, DatabaseCell, ReadTerminalAuthority, ServerReadExecutor,
 };
+use crate::readiness::{Poller, ReadinessSnapshot};
 use crate::resolver::ResolvedStatementOutcome;
 #[cfg(test)]
 use crate::writer::WriterHook;
@@ -484,6 +486,13 @@ impl std::error::Error for ServerAdminError {
 /// read executor's own — releasing the claim while this service and its introspection remain fully
 /// allocated and readable. Last-share `Drop` remains only the fallback for a path that never runs the
 /// default coordinator (e.g. a construction error, or the `#[cfg(test)]` injected-coordinator seam).
+///
+/// # Dropping without a shutdown
+///
+/// Each service polls its store on threads of its own. Dropping a service that was not shut down
+/// can block the dropping thread for up to one second, while a poll under way ends, so async
+/// callers should call [`shutdown`](crate::shutdown) first. A poll older than that is not waited
+/// for: the database then stays in use until it returns.
 pub struct ExecutionService {
     /// The owned facade database wrapped in an explicitly releasable cell (Q26). D7 slot 9 (Q27)
     /// will release this clone before the active-service claim; `scheduler_id()` uses the cached
@@ -540,6 +549,9 @@ pub struct ExecutionService {
     _log_controller: Arc<Mutex<BoundedLogController>>,
     /// For a hosted service, what closes that controller and the host's log at shutdown.
     hosted_logs: Option<Arc<HostedLogs>>,
+    /// Watches the store and keeps the answer to whether this service is ready. The shutdown steps
+    /// share it, to stop and join it.
+    poller: Arc<Poller>,
     /// The service's one explicit shutdown owner (Phase 5 Slice 20.2-S3a): the S2 coordinator that
     /// drives the real, now-complete nine-step D7 shutdown (Phase 5 Slice 20.2-S3s) — every action slot
     /// has landed, live or deliberately permanent-no-op. [`ExecutionService::shutdown`] (Phase 5 Slice
@@ -696,6 +708,7 @@ impl ExecutionService {
         write_record: Option<Arc<WriteRecord>>,
         hosted: Option<HostedOptions>,
         hosted_logs: Option<Arc<HostedLogs>>,
+        poller: Arc<Poller>,
     ) -> ShutdownCoordinator {
         let drain = hosted.map(|options| {
             Arc::new(ReaderDrain::new(
@@ -724,6 +737,7 @@ impl ExecutionService {
                 read_db_cell.clone(),
                 read_guard.clone(),
                 options.close_limits,
+                Arc::clone(&poller),
             ))
         });
         let late_close = durable
@@ -742,6 +756,7 @@ impl ExecutionService {
         let close_admission_record = write_record.clone();
         let finish_commits_lifecycle = lifecycle.clone();
         let drain_readers_lifecycle = lifecycle.clone();
+        let stopping_poller = Arc::clone(&poller);
         let shutdown_actions = ShutdownActions::new(
             Box::new(move || match listener_control.signal_stop() {
                 Ok(SignalStopOutcome::Signalled | SignalStopOutcome::AlreadyStopped) => Ok(()),
@@ -752,6 +767,8 @@ impl ExecutionService {
             // same state/lock as the sole D5 fence. Do not add a second admission authority here. A
             // hosted service turns its write record on, which needs the seal.
             Box::new(move || {
+                // No poll starts from here on, and the draining answer is logged.
+                stopping_poller.stop_for_shutdown();
                 if let Some(record) = &close_admission_record {
                     record.turn_on_if_sealed(&close_admission_lifecycle);
                 }
@@ -848,13 +865,23 @@ impl ExecutionService {
             // db.is_serving() stays true during the db-clone teardown, clearing only when the last
             // Arc<Guard> drops. A hosted service closes the database between the two (`Release`).
             Box::new(move || {
+                // A hosted release ends the poller itself, once the durable work is done.
                 if let Some(release) = &close {
                     return release.run();
                 }
+                let ended = poller.join();
                 read_db_cell.release();
                 service_db_cell.release();
                 read_guard.release();
                 service_guard.release();
+                if !ended {
+                    return Err(ShutdownActionError::new(
+                        "a readiness poll still holds the database",
+                    ));
+                }
+                if poller.panicked() {
+                    return Err(ShutdownActionError::new("a readiness thread panicked"));
+                }
                 Ok(())
             }), // ReleaseBackend
         );
@@ -956,6 +983,11 @@ impl ExecutionService {
         let service_db_cell = DatabaseCell::new(db);
         let service_db_for_slot9 = service_db_cell.clone();
         let write_record = hosted.is_some().then(|| writer.write_record());
+        let join_limit = hosted.map_or_else(
+            || ShutdownDeadlines::default().reader_drain,
+            |options| options.deadlines.reader_drain,
+        );
+        let poller = Poller::new(lifecycle.clone(), join_limit);
         let shutdown_coordinator = Self::default_shutdown_coordinator(
             lifecycle,
             listener_control.clone(),
@@ -969,7 +1001,11 @@ impl ExecutionService {
             write_record,
             hosted,
             hosted_logs.clone(),
+            Arc::clone(&poller),
         );
+        poller
+            .watch(read_executor.db_cell(), read_executor.guard_cell())
+            .map_err(|e| grax::Error::Storage(grax_storage::StorageError::Io(e.to_string())))?;
         Self::finish_start(
             hosted_logs,
             service_db_cell,
@@ -983,6 +1019,7 @@ impl ExecutionService {
             shutdown_coordinator,
             listener_control,
             hosted,
+            poller,
         )
     }
 
@@ -1022,6 +1059,7 @@ impl ExecutionService {
         shutdown_coordinator: ShutdownCoordinator,
         listener_control: StopListeners,
         hosted: Option<HostedOptions>,
+        poller: Arc<Poller>,
     ) -> grax::Result<Arc<ExecutionService>> {
         let query_registry =
             QueryRegistry::for_service(&config).map_err(grax::Error::InvalidServerConfig)?;
@@ -1043,6 +1081,7 @@ impl ExecutionService {
             writer,
             _log_controller: log_controller,
             hosted_logs,
+            poller,
             shutdown_coordinator,
             lifecycle,
             listener_control,
@@ -1403,6 +1442,8 @@ impl ExecutionService {
             shutdown_coordinator,
             listener_control,
             None,
+            // Not started: the caller's coordinator has no step that ends one.
+            Poller::new(Lifecycle::new(), std::time::Duration::ZERO),
         )
     }
 
@@ -1510,6 +1551,17 @@ impl ExecutionService {
     /// every call — never a cached or independently stored copy.
     pub fn state(&self) -> ServiceState {
         ServiceState::from(self.lifecycle.state())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poller(&self) -> &Poller {
+        &self.poller
+    }
+
+    /// Whether this service should be given work, as of now. It reads what the service's own polls
+    /// of the store have seen and calls no engine, so it never blocks on one.
+    pub fn readiness(&self) -> ReadinessSnapshot {
+        self.poller.snapshot()
     }
 
     /// The service's one shutdown coordinator (Phase 5 Slice 20.2-S3a). Tests use it directly to
@@ -5110,6 +5162,8 @@ mod phase5_tests {
         let output_baseline = governor.in_use_by(MemoryOwner::OutputChannel);
         let active_baseline = service.active_reads();
         let queue_baseline = service.read_queue_depth();
+        // A poll holds a share of its own, so none may run while shares are counted.
+        service.poller.join();
         let guard_strong_baseline = service.read_executor.guard_cell().strong_count();
         assert_eq!(active_baseline, 0);
         assert_eq!(queue_baseline, 0);
@@ -5413,6 +5467,8 @@ mod phase5_tests {
         let output_baseline = governor.in_use_by(MemoryOwner::OutputChannel);
         let active_baseline = service.active_reads();
         let queue_baseline = service.read_queue_depth();
+        // A poll holds a share of its own, so none may run while shares are counted.
+        service.poller.join();
         let guard_strong_baseline = service.read_executor.guard_cell().strong_count();
         assert_eq!(active_baseline, 0);
         assert_eq!(queue_baseline, 0);

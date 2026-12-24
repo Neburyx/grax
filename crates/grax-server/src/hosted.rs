@@ -19,6 +19,7 @@ use crate::lifecycle::{
 };
 use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
+use crate::readiness::Poller;
 use crate::writer::{WriteRecord, WriterLane, WritesAtShutdown};
 
 const MIN_DEADLINE: Duration = Duration::from_millis(1);
@@ -409,6 +410,8 @@ pub(crate) struct Release {
     read_db: DatabaseCell,
     read_guard: ActiveServiceGuardCell,
     limits: CloseLimits,
+    /// Ended before the database is taken, so that no poll is under way during the close.
+    poller: Arc<Poller>,
     outcome: Mutex<Closed>,
 }
 
@@ -427,12 +430,14 @@ impl Release {
         read_db: DatabaseCell,
         read_guard: ActiveServiceGuardCell,
         limits: CloseLimits,
+        poller: Arc<Poller>,
     ) -> Self {
         Release {
             durable,
             read_db,
             read_guard,
             limits,
+            poller,
             outcome: Mutex::new(Closed {
                 status: ReleaseStatus::NotCompleted,
                 detail: None,
@@ -471,6 +476,7 @@ impl Release {
         if !self.durable.settled() {
             return Err(ShutdownActionError::new("durable work is unfinished"));
         }
+        self.poller.join();
         let _guards = GuardsLast([&self.read_guard, &self.durable.guard]);
         let (read_db, read_readers) = self.read_db.take();
         // The close needs the only handle.
@@ -491,7 +497,11 @@ impl Release {
         *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = closed;
         #[cfg(test)]
         self.durable.lifecycle.durable_fault_point(DurableOp::Close);
-        detail.map_or(Ok(()), |detail| Err(ShutdownActionError::close(detail)))
+        detail.map_or(Ok(()), |detail| Err(ShutdownActionError::close(detail)))?;
+        if self.poller.panicked() {
+            return Err(ShutdownActionError::new("a readiness thread panicked"));
+        }
+        Ok(())
     }
 }
 
@@ -553,6 +563,7 @@ pub struct LateClose {
     release_status: ReleaseStatus,
     close_detail: Option<CloseDetail>,
     writes: Option<WritesAtShutdown>,
+    readiness_panicked: bool,
 }
 
 impl LateClose {
@@ -574,6 +585,11 @@ impl LateClose {
     /// Why the database did not close, or `None` if it did.
     pub fn close_detail(&self) -> Option<CloseDetail> {
         self.close_detail
+    }
+
+    /// Whether a thread that watched the store's readiness had panicked.
+    pub fn readiness_panicked(&self) -> bool {
+        self.readiness_panicked
     }
 
     /// The writes the shutdown waited for, read again once the work had finished, or `None` if
@@ -667,6 +683,7 @@ impl LateCloser {
             release_status,
             close_detail,
             writes,
+            readiness_panicked: self.release.poller.panicked(),
         };
         *done = Some(late.clone());
         LateCloseStatus::Ran(late)

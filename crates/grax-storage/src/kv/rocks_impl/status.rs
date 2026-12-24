@@ -162,6 +162,9 @@ impl WriteLatch {
 
     pub(super) fn classify(&self, kind: &ErrorKind, message: &str, site: Site) -> StorageError {
         let failure = classify(kind, message, site);
+        if site.is_commit() && *kind == ErrorKind::IOError {
+            self.note_commit_io_failure();
+        }
         // A checkpoint flushes the source and then copies, so a full device there may be the
         // destination's and says nothing about the source.
         if !(site == Site::Checkpoint && matches!(failure, StorageError::NoSpace)) {

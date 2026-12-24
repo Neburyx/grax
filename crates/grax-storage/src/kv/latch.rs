@@ -1,7 +1,11 @@
-//! What an open store remembers once a failure says it can no longer write. Only a new open clears
-//! it.
+//! What an open store remembers of failed writes: a failure that says it can no longer write, kept
+//! until a new open, and whether the engine answered a commit with an I/O error, kept until a commit
+//! succeeds or a new open.
 
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
 
 use crate::StorageError;
 
@@ -11,6 +15,9 @@ pub(crate) struct WriteLatch {
     unusable: OnceLock<StorageError>,
     /// The first report that further writes cannot succeed.
     degraded: OnceLock<StorageError>,
+    /// Set by a commit the engine answered with an I/O status, cleared by one that succeeded.
+    /// It refuses nothing.
+    commit_failed_io: AtomicBool,
 }
 
 impl WriteLatch {
@@ -28,6 +35,18 @@ impl WriteLatch {
         };
         // Losing to an earlier failure of the same severity is the intent.
         let _ = slot.set(error.clone());
+    }
+
+    pub(crate) fn note_commit_io_failure(&self) {
+        self.commit_failed_io.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn commit_succeeded(&self) {
+        self.commit_failed_io.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn commit_failed_io(&self) -> bool {
+        self.commit_failed_io.load(Ordering::Acquire)
     }
 
     /// The recorded failure that refuses writes, the more severe of the two.

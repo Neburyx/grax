@@ -150,6 +150,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.engine_memory_from(&|family, property| self.engine_property(family, property))
     }
 
+    fn latest_commit_failed_io(&self) -> bool {
+        self.latch.commit_failed_io()
+    }
+
     fn storage_health(&self) -> crate::StorageHealth {
         self.health_from(&|family, property| self.engine_property(family, property))
     }

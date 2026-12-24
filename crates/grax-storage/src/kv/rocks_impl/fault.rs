@@ -309,9 +309,11 @@ impl RocksDatabaseOwner {
         // A budget rejects only a length above what remains, so the charge must never be zero: the
         // pending batch has a positive size even for the smallest commit.
         if plan.check_no_space_budget(txn.get_writebatch().size_in_bytes() as u64) {
-            let full = StorageError::NoSpace;
-            self.latch.record(&full);
-            return Err(full);
+            return Err(self.latch.classify(
+                &ErrorKind::IOError,
+                "IO error: No space left on device",
+                Site::Commit,
+            ));
         }
         if plan.check_intermittent_failure() {
             return Err(StorageError::Io(

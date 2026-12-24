@@ -164,6 +164,7 @@ impl WriteSession for RocksWriteSession<'_> {
             error: latch.engine_status(&error, Site::Commit),
             outcome: CommitOutcome::Unknown,
         })?;
+        latch.commit_succeeded();
         #[cfg(any(test, feature = "fault-injection"))]
         self.owner.after_commit().map_err(|error| CommitError {
             error,

@@ -302,6 +302,7 @@ impl RocksDatabaseOwner {
         self.before_commit(&txn)?;
         txn.commit()
             .map_err(|error| self.latch.engine_status(&error, Site::Commit))?;
+        self.latch.commit_succeeded();
         #[cfg(any(test, feature = "fault-injection"))]
         self.open_record_step(OpenRecordStep::BeforeFlush)?;
         self.inner
@@ -385,7 +386,9 @@ impl InitializationSession for RocksInitializationSession<'_> {
         self.owner.before_commit(&self.txn)?;
         self.txn
             .commit()
-            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))
+            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))?;
+        self.owner.latch.commit_succeeded();
+        Ok(())
     }
 }
 

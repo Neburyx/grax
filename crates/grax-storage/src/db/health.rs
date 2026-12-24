@@ -18,6 +18,14 @@ impl Database {
         self.core.owner.admit_write().err()
     }
 
+    /// Whether the engine answered the latest commit with an I/O error, whatever that error
+    /// became. A commit that succeeds clears it, a refused or otherwise failed write leaves it,
+    /// and a new open starts without it. Never calls the engine.
+    #[must_use]
+    pub fn latest_commit_failed_io(&self) -> bool {
+        self.core.owner.latest_commit_failed_io()
+    }
+
     /// The store's condition now: the engine's stall and background-failure figures, and the
     /// failure the store has recorded. It writes nothing, takes no write lane and never fails.
     ///

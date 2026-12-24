@@ -93,7 +93,7 @@ pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
 pub use scheduler::{
     FailureSubject, IndexScheduler, RowKey, SchedulerConfig, SchedulerFailure, SchedulerFailures,
-    SchedulerJoinError, SchedulerState,
+    SchedulerJoinError, SchedulerObservation, SchedulerState,
 };
 pub use shutdown::{Alive, CloseCause, CloseError, CloseLimits, CloseReport, CloseStep};
 pub use stats::StoreGraphStats;

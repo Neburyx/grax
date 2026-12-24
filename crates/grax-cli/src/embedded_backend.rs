@@ -1290,7 +1290,7 @@ mod tests {
         );
         assert_eq!(
             write_json,
-            "{\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"rows\",\"columns\":[],\"rows\":[[]],\
+            "{\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"rows\",\"columns\":[],\"rows\":[[]],\
              \"stats\":{\"rows_returned\":1}}}",
             "a write's JSON must keep its landed byte-exact envelope"
         );
@@ -1305,9 +1305,9 @@ mod tests {
         );
         assert_eq!(
             write_ndjson,
-            "{\"kind\":\"header\",\"format_version\":2,\"columns\":[]}\n\
+            "{\"kind\":\"header\",\"format_version\":3,\"columns\":[]}\n\
              {\"kind\":\"row\",\"values\":[]}\n\
-             {\"kind\":\"terminal\",\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\
+             {\"kind\":\"terminal\",\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\
              \"body\":{\"kind\":\"clean\",\"stats\":{\"rows_returned\":1}}}\n",
             "a write's NDJSON must keep its landed byte-exact three-record framing, each record \
              newline-terminated"
@@ -1347,7 +1347,7 @@ mod tests {
         );
         assert_eq!(
             ddl_json,
-            "{\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"ddl\",\"job_id\":1,\"index_id\":1,\
+            "{\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"ddl\",\"job_id\":1,\"index_id\":1,\
              \"generation\":0,\"state\":\"building\"}}",
             "index DDL's JSON must keep its landed byte-exact envelope"
         );
@@ -1366,7 +1366,7 @@ mod tests {
         );
         assert_eq!(
             ddl_ndjson,
-            "{\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"ddl\",\"job_id\":2,\"index_id\":2,\
+            "{\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"ddl\",\"job_id\":2,\"index_id\":2,\
              \"generation\":0,\"state\":\"building\"}}",
             "index DDL's NDJSON must be the identical, non-newline-terminated JSON document"
         );

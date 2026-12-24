@@ -19,7 +19,7 @@ import {
 import { type Change, FLAT, HEALTH, JOB, OVER_U64, object, SCHEMA, U64 } from './text.ts';
 
 const versioned = (members: Change, change: Change = {}) =>
-  object({ format_version: '2', ...members, ...change });
+  object({ format_version: '3', ...members, ...change });
 const refuses = (decode: (text: string) => unknown, text: string, kind: WireErrorKind) =>
   expect(() => decode(text)).toThrow(new WireError(kind));
 const without = (members: Change, decode: (text: string) => unknown) => {
@@ -104,8 +104,8 @@ describe('health', () => {
     for (const rest of ['', ',"x":0', ',"entries":1,"entries":1']) {
       refuses(decodeHealth, nested(`{"format_version":1${rest}}`), 'version-mismatch');
     }
-    refuses(decodeHealth, nested('{"format_version":2}'), 'missing-member');
-    refuses(decodeHealth, nested('{"format_version":2,"entries":[],"x":0}'), 'unknown-member');
+    refuses(decodeHealth, nested('{"format_version":3}'), 'missing-member');
+    refuses(decodeHealth, nested('{"format_version":3,"entries":[],"x":0}'), 'unknown-member');
   });
 
   it('reports a newer advertisement before any fault of a health field, not before an unknown one', () => {
@@ -190,7 +190,7 @@ describe('control', () => {
     refuses(decodeCancelResponse, versioned({ cancelled: 'true' }), 'unknown-member');
     refuses(decodeCancelResponse, '{"format_version":1,"x":0}', 'version-mismatch');
     refuses(decodeCancelResponse, '{}', 'missing-member');
-    refuses(decodeCancelResponse, '{"format_version":2,"format_version":2}', 'duplicate-key');
+    refuses(decodeCancelResponse, '{"format_version":3,"format_version":3}', 'duplicate-key');
   });
 
   it('takes a deadline with exactly its members', () => {
@@ -258,7 +258,7 @@ describe('index documents', () => {
     for (const name of Object.keys(descriptor)) {
       refuses(decodeIndexList, list({ [name]: undefined }), 'missing-member');
     }
-    refuses(decodeIndexList, list({ format_version: '2' }), 'unknown-member');
+    refuses(decodeIndexList, list({ format_version: '3' }), 'unknown-member');
     refuses(decodeIndexList, list({ state: '"removed"' }), 'invalid-member');
     const twice = list({}).replace('"label":', '"label":"l","label":');
     refuses(decodeIndexList, twice, 'duplicate-key');

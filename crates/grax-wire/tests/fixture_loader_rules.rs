@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 type Entry = (String, FixtureFamily, FixtureEncoding, String);
 
 fn corpus_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/v2")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/v3")
 }
 
 /// Copied from `grax-testkit/src/fixtures.rs:27-40`, returning the
@@ -207,7 +207,7 @@ fn corpus_directory_is_the_testkit_pinned_directory() {
     let testkit_dir = crate_dir.join("../grax-testkit");
     let source = std::fs::read_to_string(testkit_dir.join("src/fixtures.rs"))
         .expect("read grax-testkit/src/fixtures.rs");
-    let pinned = "/../grax-wire/fixtures/v2";
+    let pinned = "/../grax-wire/fixtures/v3";
     assert!(
         source.contains(&format!(
             "concat!(env!(\"CARGO_MANIFEST_DIR\"), \"{pinned}\")"

@@ -34,7 +34,7 @@ fn version_shapes() {
     assert_ne!(stamp(WireVersion(1)), WIRE_VERSION);
     // phase5_gate.rs:612, administration.rs:20: `CURRENT` and the root const agree.
     assert_eq!(stamp(WIRE_VERSION), WireVersion::CURRENT);
-    assert_eq!(WIRE_VERSION, WireVersion(2));
+    assert_eq!(WIRE_VERSION, WireVersion(3));
     // evidence.rs:14,40: the module path.
     let by_path: grax_wire::version::WireVersion = grax_wire::version::WIRE_VERSION;
     assert_eq!(by_path, WIRE_VERSION);
@@ -43,13 +43,13 @@ fn version_shapes() {
     let proto_field: u32 = WIRE_VERSION.0;
     assert_eq!(next, proto_field + 1);
     // plan_rendering.rs:120 (`"Segment 0:"`, a literal the member scan keeps): the `0:` form.
-    let WireVersion { 0: two } = WIRE_VERSION;
-    assert_eq!(two, 2);
+    let WireVersion { 0: current } = WIRE_VERSION;
+    assert_eq!(current, 3);
     // phase5_gate.rs:7207: `.0` inside `json!`.
     let body = serde_json::json!({ "format_version": WIRE_VERSION.0 });
-    assert_eq!(body.to_string(), r#"{"format_version":2}"#);
+    assert_eq!(body.to_string(), r#"{"format_version":3}"#);
     // evidence.rs:40: the wire shape is a bare JSON number.
-    assert_eq!(to_json(&WIRE_VERSION).unwrap(), "2");
+    assert_eq!(to_json(&WIRE_VERSION).unwrap(), "3");
     assert_eq!(from_json::<WireVersion>("1").unwrap(), WireVersion(1));
     // remote_backend.rs:4069-4070,4231: a future version encodes as its full `u32`.
     assert_eq!(to_json(&WireVersion(u32::MAX)).unwrap(), "4294967295");
@@ -90,7 +90,7 @@ fn size_constant_shapes() {
     );
     assert!(router(MIN_RESPONSE_BYTES - 1) < MIN_RESPONSE_BYTES);
     // spec :370: the minimal committed acknowledgement fits within the floor.
-    let committed = r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}"#;
+    let committed = r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}"#;
     assert!(committed.len() < MIN_RESPONSE_BYTES);
 
     // phase5_gate.rs:677,984-992; local_open_dispatch.rs:6279 (`cell::` path).
@@ -299,7 +299,7 @@ fn wire_error_code_shapes() {
     let encoded = serde_json::to_vec(&well_formed_failure(WireErrorCode::Busy)).unwrap();
     assert_eq!(
         std::str::from_utf8(&encoded).unwrap(),
-        r#"{"format_version":2,"code":"BUSY"}"#
+        r#"{"format_version":3,"code":"BUSY"}"#
     );
     let decoded: ErrorEnvelope = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(decoded, well_formed_failure(WireErrorCode::Busy));

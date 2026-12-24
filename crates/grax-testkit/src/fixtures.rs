@@ -22,7 +22,7 @@ use grax_wire::fixtures::{FixtureCase, FixtureEncoding, FixtureFamily};
 
 /// Pinned sibling path to `grax-wire`'s own generated corpus (Stage S3a-g, Stories 1-4).
 pub const GRAX_WIRE_FIXTURE_DIR: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../grax-wire/fixtures/v2");
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../grax-wire/fixtures/v3");
 
 fn parse_family(name: &str) -> FixtureFamily {
     match name {

@@ -245,6 +245,7 @@ fn unused_port() -> u16 {
 }
 
 fn start_server(db: &Path, port: u16) -> ChildGuard {
+    let log = temp_file("server", "log");
     let child = Command::new(env!("CARGO_BIN_EXE_grax-serve"))
         .args([
             "--db",
@@ -259,10 +260,10 @@ fn start_server(db: &Path, port: u16) -> ChildGuard {
             "2",
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(&log.0).expect("create server log"))
         .spawn()
         .expect("spawn real HTTP server");
-    let guard = ChildGuard(child);
+    let mut guard = ChildGuard(child);
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -270,7 +271,11 @@ fn start_server(db: &Path, port: u16) -> ChildGuard {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("real HTTP server did not bind");
+    let state = guard.0.try_wait();
+    panic!(
+        "real HTTP server did not bind; exit state (None is still running): {state:?}\nerror output:\n{}",
+        String::from_utf8_lossy(&std::fs::read(&log.0).unwrap_or_default())
+    );
 }
 
 fn fake_http_once(body: &'static str) -> (u16, JoinHandle<()>) {

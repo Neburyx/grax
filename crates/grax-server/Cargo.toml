@@ -48,6 +48,8 @@ tonic-prost.workspace = true
 tokio-stream.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+# The host's SIGINT and SIGTERM, read on a thread of its own.
+signal-hook.workspace = true
 # S3a-f: safe, effective-identity filesystem permission preflight (`faccessat` semantics) without
 # opening the database target or consulting argument/environment/current-directory configuration.
 rustix.workspace = true

@@ -14,6 +14,9 @@ use grax_server::{
 };
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
+const CASE: &str = "GRAX_TEST_EXIT_CASE";
+const DIRECTORY: &str = "GRAX_TEST_EXIT_DIRECTORY";
+
 /// The keys in the order they are reported, each with a valid value. `config_version` has none: only
 /// a file sets it.
 const KEYS: [(&str, Option<&str>); 14] = [
@@ -35,7 +38,8 @@ const KEYS: [(&str, Option<&str>); 14] = [
 
 struct Fixture {
     root: PathBuf,
-    cleanup: TemporaryCleanupAuthority,
+    /// Absent in a child, which borrows the directory of its parent.
+    cleanup: Option<TemporaryCleanupAuthority>,
 }
 
 impl Fixture {
@@ -51,15 +55,96 @@ impl Fixture {
         let root = cleanup.path().unwrap().parent().unwrap().join("fixture");
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
-        Self { root, cleanup }
+        Self {
+            root,
+            cleanup: Some(cleanup),
+        }
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        let Some(cleanup) = &mut self.cleanup else {
+            return;
+        };
         let _ = std::fs::remove_dir_all(&self.root);
-        let _ = self.cleanup.checked_cleanup();
+        let _ = cleanup.checked_cleanup();
     }
+}
+
+/// Which run of a test's loops this child is. Dropped at the end of the body, it checks that the
+/// loops made as many cases as the parent ran.
+struct Cases {
+    selected: usize,
+    seen: usize,
+    count: usize,
+}
+
+impl Cases {
+    /// Whether the run that comes next is this child's.
+    fn take(&mut self) -> bool {
+        let mine = self.seen == self.selected;
+        self.seen += 1;
+        mine
+    }
+}
+
+impl Drop for Cases {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_eq!(self.seen, self.count, "the cases the parent ran");
+        }
+    }
+}
+
+/// In a child, the fixture of its parent and the case it takes. The parent runs the `count`
+/// children one after another over one fixture, so that no process opens a database twice.
+fn in_children(test: &str, count: usize) -> Option<(Fixture, Cases)> {
+    if let Some(selected) = std::env::var_os(CASE) {
+        let selected = selected.to_str().unwrap().parse().unwrap();
+        assert!(selected < count, "no case {selected}");
+        let fixture = Fixture {
+            root: std::env::var_os(DIRECTORY).unwrap().into(),
+            cleanup: None,
+        };
+        let cases = Cases {
+            selected,
+            seen: 0,
+            count,
+        };
+        return Some((fixture, cases));
+    }
+    let fixture = Fixture::new();
+    let test_bound = Instant::now() + Duration::from_secs(150);
+    for case in 0..count {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CASE, case.to_string())
+            .env(DIRECTORY, &fixture.root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bound = test_bound.min(Instant::now() + Duration::from_secs(60));
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= bound {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child of case {case} did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "case {case}: {shown}");
+        assert!(shown.contains("1 passed"), "the test did not run: {shown}");
+        assert!(!shown.contains("secret_marker"), "case {case}: {shown}");
+    }
+    None
 }
 
 #[derive(Clone, Default)]
@@ -237,9 +322,15 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
 
 #[test]
 fn each_environment_name_sets_its_own_key() {
-    let fixture = Fixture::new();
+    let Some((fixture, mut cases)) = in_children("each_environment_name_sets_its_own_key", 12)
+    else {
+        return;
+    };
     for (key, value) in KEYS {
         let Some(value) = value else { continue };
+        if !cases.take() {
+            continue;
+        }
         // Every variable is the key in capitals with the dot as an underscore.
         let variable = format!("GRAX_{}", key.to_ascii_uppercase().replace('.', "_"));
         let outcome = run(&fixture, &[], &[(&variable, value)]);
@@ -509,30 +600,44 @@ fn accepted_values_never_appear() {
 
 #[test]
 fn relative_paths_are_taken_from_the_captured_directory_and_the_selected_file() {
-    let fixture = Fixture::new();
-    let config = fixture.root.join("conf");
-    std::fs::create_dir_all(config.join("data")).unwrap();
-    std::fs::write(
-        config.join("grax.toml"),
-        "config_version = 1\n[database]\npath = \"data/db\"\n",
-    )
-    .unwrap();
-    let arguments = ["--config", "conf/grax.toml"];
-    let outcome = run(&fixture, &arguments, &[]);
-    assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
+    let Some((fixture, mut cases)) = in_children(
+        "relative_paths_are_taken_from_the_captured_directory_and_the_selected_file",
+        2,
+    ) else {
+        return;
+    };
+    if cases.take() {
+        let config = fixture.root.join("conf");
+        std::fs::create_dir_all(config.join("data")).unwrap();
+        std::fs::write(
+            config.join("grax.toml"),
+            "config_version = 1\n[database]\npath = \"data/db\"\n",
+        )
+        .unwrap();
+        let arguments = ["--config", "conf/grax.toml"];
+        let outcome = run(&fixture, &arguments, &[]);
+        assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
 
-    // The same database path is not taken from the invocation directory.
-    std::fs::rename(config.join("data"), fixture.root.join("data")).unwrap();
-    run(&fixture, &arguments, &[]).assert_refused("detail=database_path error=InvalidParent");
+        // The same database path is not taken from the invocation directory.
+        std::fs::rename(config.join("data"), fixture.root.join("data")).unwrap();
+        run(&fixture, &arguments, &[]).assert_refused("detail=database_path error=InvalidParent");
+    }
 
     // With no file selected it is.
-    let outcome = run(&fixture, &["--set", "database.path=data/db"], &[]);
-    assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
+    if cases.take() {
+        let outcome = run(&fixture, &["--set", "database.path=data/db"], &[]);
+        assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
+    }
 }
 
 #[test]
 fn a_missing_invocation_directory_refuses_only_what_needs_one() {
-    let fixture = Fixture::new();
+    let Some((fixture, mut cases)) = in_children(
+        "a_missing_invocation_directory_refuses_only_what_needs_one",
+        2,
+    ) else {
+        return;
+    };
     let file = fixture.root.join("grax.toml");
     std::fs::write(&file, "config_version = 1\n").unwrap();
     let set = |path: PathBuf| {
@@ -541,25 +646,29 @@ fn a_missing_invocation_directory_refuses_only_what_needs_one() {
         vec![OsString::from("--set"), pair]
     };
 
-    host(Vec::new(), Vec::new(), None)
-        .assert_refused("detail=database_path error=InvalidResolutionBase");
-    host(
-        vec!["--config".into(), "grax.toml".into()],
-        Vec::new(),
-        None,
-    )
-    .assert_refused("detail=invocation_directory error=NotFound");
-    host(
-        vec!["--config".into(), "grax.toml".into()],
-        Vec::new(),
-        Some("relative".into()),
-    )
-    .assert_refused("detail=invocation_directory error=NotFound");
+    if cases.take() {
+        host(Vec::new(), Vec::new(), None)
+            .assert_refused("detail=database_path error=InvalidResolutionBase");
+        host(
+            vec!["--config".into(), "grax.toml".into()],
+            Vec::new(),
+            None,
+        )
+        .assert_refused("detail=invocation_directory error=NotFound");
+        host(
+            vec!["--config".into(), "grax.toml".into()],
+            Vec::new(),
+            Some("relative".into()),
+        )
+        .assert_refused("detail=invocation_directory error=NotFound");
 
-    let absolute = host(set(fixture.root.join("db")), Vec::new(), None);
-    assert_eq!(absolute.class, ExitClass::Clean, "{}", absolute.error);
-    let selected = host(vec!["--config".into(), file.into()], Vec::new(), None);
-    assert_eq!(selected.class, ExitClass::Clean, "{}", selected.error);
+        let absolute = host(set(fixture.root.join("db")), Vec::new(), None);
+        assert_eq!(absolute.class, ExitClass::Clean, "{}", absolute.error);
+    }
+    if cases.take() {
+        let selected = host(vec!["--config".into(), file.into()], Vec::new(), None);
+        assert_eq!(selected.class, ExitClass::Clean, "{}", selected.error);
+    }
 }
 
 /// Run the built binary in the fixture, without the host's variables of this process, and end it if

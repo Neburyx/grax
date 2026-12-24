@@ -30,7 +30,9 @@
 //! wiring carries its own narrow, individually justified `#[allow(dead_code)]`.
 
 use crate::host_log::{HostedLogs, LogOutcomes};
-use crate::hosted::{CloseDetail, DurableWork, Release, ReleaseStatus, RetainedDatabase};
+use crate::hosted::{
+    CloseDetail, DurableWork, LateCloseStatus, LateCloser, Release, ReleaseStatus, RetainedDatabase,
+};
 use crate::writer::{WriteRecord, WritesAtShutdown};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -318,6 +320,12 @@ pub(crate) enum DurableOp {
     Writer,
     /// After the release step's close, before the serving claim's shares go.
     Close,
+    /// In a late close, before its wait for readers.
+    LateDrain,
+    /// In a late close, before it closes the logs.
+    LateLogs,
+    /// In a late close, before it releases the database.
+    LateRelease,
 }
 
 #[cfg(test)]
@@ -1129,6 +1137,8 @@ struct ShutdownRun {
     release_status: Option<ReleaseStatus>,
     /// Set for a hosted service.
     logs: Option<Arc<HostedLogs>>,
+    /// Set for a hosted service. It closes what unfinished work left open.
+    late_close: Option<Arc<LateCloser>>,
     /// Read from them as the result is published.
     log_outcomes: Option<LogOutcomes>,
     /// Steps that ended with their own durable work not done.
@@ -1223,6 +1233,7 @@ impl ShutdownCoordinator {
                     release: None,
                     release_status: None,
                     logs: None,
+                    late_close: None,
                     log_outcomes: None,
                     missed: Vec::new(),
                     durable_work_settled: None,
@@ -1257,6 +1268,24 @@ impl ShutdownCoordinator {
     /// Track the logs of a hosted service.
     pub(crate) fn track_logs(&self, logs: Arc<HostedLogs>) {
         lock_run(&self.inner).logs = Some(logs);
+    }
+
+    /// Give a hosted service its close for after unfinished work.
+    pub(crate) fn track_late_close(&self, late_close: Arc<LateCloser>) {
+        lock_run(&self.inner).late_close = Some(late_close);
+    }
+
+    /// Run the late close if the published result left durable work unfinished.
+    pub(crate) fn close_after_settlement(&self) -> LateCloseStatus {
+        let late_close = {
+            let run = lock_run(&self.inner);
+            // Set only as the result is published.
+            if run.durable_work_settled != Some(false) {
+                return LateCloseStatus::NotDue;
+            }
+            run.late_close.clone()
+        };
+        late_close.map_or(LateCloseStatus::NotDue, |late_close| late_close.run())
     }
 
     /// Whether shutdown has been started.
@@ -1843,7 +1872,7 @@ pub(crate) fn dispose_payload(payload: Box<dyn Any + Send>) {
 
 /// Run a core operation, containing any unwind. Returns `true` on clean completion, `false` if it
 /// panicked (the payload is safely disposed).
-fn isolate<F: FnOnce()>(f: F) -> bool {
+pub(crate) fn isolate<F: FnOnce()>(f: F) -> bool {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(()) => true,
         Err(payload) => {

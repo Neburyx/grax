@@ -17,7 +17,7 @@ use super::{
     codec_error,
     definitions::NativeTxn,
     read::{read_guard, RocksLocalRead, RocksValueGuard},
-    status::{engine_status, Site},
+    status::Site,
     traversal::LiveReads,
     RocksDatabaseOwner,
 };
@@ -113,7 +113,7 @@ impl WriteSession for RocksWriteSession<'_> {
         self.staged.check_fault()?;
         self.txn
             .put_cf(&handle, key.as_bytes(), value.as_bytes())
-            .map_err(|error| engine_status(&error, Site::Write))?;
+            .map_err(|error| self.owner.latch.engine_status(&error, Site::Write))?;
         self.staged.record();
         Ok(())
     }
@@ -131,7 +131,7 @@ impl WriteSession for RocksWriteSession<'_> {
         self.staged.check_fault()?;
         self.txn
             .delete_cf(&handle, key.as_bytes())
-            .map_err(|error| engine_status(&error, Site::Write))?;
+            .map_err(|error| self.owner.latch.engine_status(&error, Site::Write))?;
         self.staged.record();
         Ok(())
     }
@@ -194,7 +194,7 @@ impl PointRead for RocksWriteSession<'_> {
         }
         let key = family.descriptor().key.encode(key).map_err(codec_error)?;
         let handle = self.owner.family_handle(family)?;
-        read_guard(&self.txn, &handle, key.as_bytes())
+        read_guard(&self.owner.latch, &self.txn, &handle, key.as_bytes())
     }
 
     fn inspect_point<T>(

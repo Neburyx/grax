@@ -4,18 +4,18 @@
 
 use rocksdb::{ErrorKind, WaitForCompactOptions};
 
-use super::{
-    status::{classify, engine_status, Site},
-    RocksDatabaseOwner,
+use super::{status::Site, RocksDatabaseOwner};
+use crate::{
+    kv::{latch::WriteLatch, owner::WaitFailure},
+    StorageError,
 };
-use crate::{kv::owner::WaitFailure, StorageError};
 
 impl RocksDatabaseOwner {
     /// Syncs the write-ahead log, so every acknowledged commit is on disk.
     pub(super) fn native_sync_log(&self) -> Result<(), StorageError> {
         self.inner
             .flush_wal(true)
-            .map_err(|error| engine_status(&error, Site::LogSync))
+            .map_err(|error| self.latch.engine_status(&error, Site::LogSync))
     }
 
     /// Waits for the outstanding flush and compaction jobs, for at most `timeout_micros`. A zero
@@ -27,16 +27,20 @@ impl RocksDatabaseOwner {
         options.set_timeout(timeout_micros);
         self.inner
             .wait_for_compact(&options)
-            .map_err(|error| wait_failure_of_kind(error.kind(), error.as_ref()))
+            .map_err(|error| wait_failure_of_kind(&self.latch, error.kind(), error.as_ref()))
     }
 }
 
 /// What a failed wait for background work is: the engine's timed-out status is the wait running out
 /// of time, and any other status is a failure classified as a compaction failure is.
-pub(super) fn wait_failure_of_kind(kind: ErrorKind, message: &str) -> WaitFailure {
+pub(super) fn wait_failure_of_kind(
+    latch: &WriteLatch,
+    kind: ErrorKind,
+    message: &str,
+) -> WaitFailure {
     match kind {
         ErrorKind::TimedOut => WaitFailure::TimedOut,
-        other => WaitFailure::Other(classify(&other, message, Site::Compact)),
+        other => WaitFailure::Other(latch.classify(&other, message, Site::Compact)),
     }
 }
 
@@ -49,10 +53,12 @@ mod tests {
     #[test]
     fn only_a_timed_out_status_is_a_wait_that_ran_out_of_time() {
         const SENTINEL: &str = "SECRET-engine-detail-9d2e";
+        let latch = WriteLatch::default();
         assert!(matches!(
-            wait_failure_of_kind(ErrorKind::TimedOut, SENTINEL),
+            wait_failure_of_kind(&latch, ErrorKind::TimedOut, SENTINEL),
             WaitFailure::TimedOut
         ));
+        assert!(latch.admit_write().is_ok(), "a timeout records nothing");
         for kind in [
             ErrorKind::NotFound,
             ErrorKind::Corruption,
@@ -71,7 +77,7 @@ mod tests {
             ErrorKind::Unknown,
         ] {
             let label = format!("{kind:?}");
-            match wait_failure_of_kind(kind, SENTINEL) {
+            match wait_failure_of_kind(&latch, kind, SENTINEL) {
                 WaitFailure::Other(error) => {
                     assert!(!error.to_string().contains(SENTINEL), "{label}: {error}");
                 }
@@ -79,11 +85,15 @@ mod tests {
             }
         }
         assert!(matches!(
-            wait_failure_of_kind(ErrorKind::Corruption, SENTINEL),
+            wait_failure_of_kind(&latch, ErrorKind::Corruption, SENTINEL),
             WaitFailure::Other(StorageError::Corrupt(_))
         ));
         assert!(matches!(
-            wait_failure_of_kind(ErrorKind::IOError, "IO error: No space left on device"),
+            wait_failure_of_kind(
+                &latch,
+                ErrorKind::IOError,
+                "IO error: No space left on device"
+            ),
             WaitFailure::Other(StorageError::NoSpace)
         ));
     }

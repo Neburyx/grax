@@ -2,10 +2,8 @@
 //! family sets each of them may traverse.
 
 #[cfg(any(test, feature = "fault-injection"))]
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::{cell::Cell, marker::PhantomData, ops::Bound, rc::Rc};
 
 use rocksdb::{AsColumnFamilyRef, DBAccess, DBRawIteratorWithThreadMode};
@@ -14,16 +12,13 @@ use crate::{
     kv::{
         codec::Codec,
         family::CfId,
+        latch::WriteLatch,
         traversal::{BorrowingCursor, TraversalBound, TraversalBounds, TraversalEntry},
     },
     StorageError,
 };
 
-use super::{
-    codec_error,
-    definitions::NativeTxn,
-    status::{engine_status, Site},
-};
+use super::{codec_error, definitions::NativeTxn, status::Site};
 
 /// The batch can traverse these, and only these; the four extended ones are absent from a
 /// core-only batch.
@@ -148,11 +143,18 @@ pub(super) struct Scan {
     position: Position,
     end: Bound<Vec<u8>>,
     unit_values: bool,
+    /// Where a failure of the iterator is recorded: the scan has no owner to reach it through.
+    latch: Arc<WriteLatch>,
 }
 
 impl Scan {
-    pub(super) fn new(family: CfId, bounds: TraversalBounds<'_>) -> Result<Self, StorageError> {
+    pub(super) fn new(
+        family: CfId,
+        bounds: TraversalBounds<'_>,
+        latch: Arc<WriteLatch>,
+    ) -> Result<Self, StorageError> {
         Ok(Self {
+            latch,
             #[cfg(test)]
             family,
             position: Position::Start(encode_bound(family, bounds.start)?),
@@ -201,7 +203,7 @@ impl Scan {
         if !iter.valid() {
             self.position = Position::Done;
             iter.status()
-                .map_err(|error| engine_status(&error, Site::Read))?;
+                .map_err(|error| self.latch.engine_status(&error, Site::Read))?;
             return Ok(false);
         }
         if !self.within_end(iter) {
@@ -252,16 +254,14 @@ impl<'a> RocksBorrowingTraversal<'a> {
         txn: &'a NativeTxn<'a>,
         live: &'a LiveReads,
         handle: &impl AsColumnFamilyRef,
-        family: CfId,
-        bounds: TraversalBounds<'_>,
-    ) -> Result<Self, StorageError> {
-        let scan = Scan::new(family, bounds)?;
-        Ok(Self {
+        scan: Scan,
+    ) -> Self {
+        Self {
             iter: txn.raw_iterator_cf(handle),
             scan,
             _live: live.enter(),
             _not_send: PhantomData,
-        })
+        }
     }
 
     pub(crate) fn next_decoded<T>(

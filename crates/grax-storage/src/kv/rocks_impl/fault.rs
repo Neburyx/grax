@@ -37,10 +37,7 @@ use super::definitions::{create_native, create_reserved_around, StoreResources};
 use super::owner::RunControl;
 #[cfg(any(test, feature = "fault-injection"))]
 use super::{
-    definitions::NativeTxn,
-    shutdown::wait_failure_of_kind,
-    status::{classify, Site},
-    RocksDatabaseOwner,
+    definitions::NativeTxn, shutdown::wait_failure_of_kind, status::Site, RocksDatabaseOwner,
 };
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::owner::StoreOptions;
@@ -105,7 +102,7 @@ impl RocksDatabaseOwner {
             .as_ref()
             .and_then(|plan| plan.take_step_failure(step))
         {
-            Some((kind, message)) => Err(classify(&engine_kind(kind), &message, site)),
+            Some((kind, message)) => Err(self.latch.classify(&engine_kind(kind), &message, site)),
             None => result,
         }
     }
@@ -124,7 +121,7 @@ impl RocksDatabaseOwner {
         let handles: Vec<_> = handles.iter().collect();
         self.inner
             .flush_cfs_opt(&handles, &FlushOptions::default())
-            .map_err(|error| classify(&error.kind(), error.as_ref(), Site::Flush))
+            .map_err(|error| self.latch.engine_status(&error, Site::Flush))
     }
 
     /// Does what the plan armed for this step of the open's record.
@@ -140,11 +137,9 @@ impl RocksDatabaseOwner {
                     OpenRecordStep::BeforeWrite => Site::Write,
                     OpenRecordStep::BeforeFlush | OpenRecordStep::AfterFlush => Site::Flush,
                 };
-                Err(classify(
-                    &ErrorKind::IOError,
-                    "injected open record failure",
-                    site,
-                ))
+                Err(self
+                    .latch
+                    .classify(&ErrorKind::IOError, "injected open record failure", site))
             }
             Some(OpenRecordAction::Abort(marker)) => {
                 publish_marker(&marker, step)?;
@@ -284,7 +279,7 @@ impl RocksDatabaseOwner {
             panic!("injected panic before the close's log sync");
         }
         if plan.take_close_sync_failure() {
-            return Err(classify(
+            return Err(self.latch.classify(
                 &ErrorKind::IOError,
                 "injected log sync failure",
                 Site::LogSync,
@@ -304,6 +299,7 @@ impl RocksDatabaseOwner {
         }
         match plan.take_close_wait_status() {
             Some(kind) => Err(wait_failure_of_kind(
+                &self.latch,
                 engine_kind(kind),
                 "injected wait status",
             )),

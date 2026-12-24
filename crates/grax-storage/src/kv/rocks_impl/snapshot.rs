@@ -2,6 +2,8 @@
 //! native snapshot. Stored-byte diagnostics read the live engine's size properties and are not
 //! snapshot-scoped, and family validation checks the database handle, not the snapshot.
 
+use std::sync::Arc;
+
 use rocksdb::properties::{CUR_SIZE_ALL_MEM_TABLES, TOTAL_SST_FILES_SIZE};
 
 use crate::{
@@ -20,7 +22,7 @@ use super::{
     bound_family, codec_error,
     lease::{LeasedIter, RocksSnapshotHandle},
     read::RocksValueGuard,
-    status::{engine_status, Site},
+    status::Site,
     traversal::Scan,
     RocksDatabaseOwner,
 };
@@ -103,7 +105,7 @@ impl RocksSnapshot<()> {
     /// Takes one native snapshot of `owner`'s database.
     pub(super) fn begin(owner: &RocksDatabaseOwner) -> Self {
         Self::new(
-            RocksSnapshotHandle::register(&owner.inner, &owner.leases),
+            RocksSnapshotHandle::register(&owner.inner, &owner.leases, &owner.latch),
             (),
         )
     }
@@ -241,7 +243,7 @@ impl<R: Clone + Send + 'static> SnapshotTraversal for RocksSnapshot<R> {
                 family.descriptor().name
             )));
         }
-        let scan = Scan::new(family, bounds)?;
+        let scan = Scan::new(family, bounds, Arc::clone(self.handle().latch()))?;
         let iter = LeasedIter::open(self.handle(), family)?;
         Ok(RocksTraversal {
             iter: Some(iter),
@@ -277,7 +279,7 @@ impl<R> SnapshotDiagnostics for RocksSnapshot<R> {
         let family_handle = bound_family(db, family)?;
         let property = |name: &rocksdb::properties::PropName| {
             db.property_int_value_cf(&family_handle, name.as_c_str())
-                .map_err(|error| engine_status(&error, Site::Measure))?
+                .map_err(|error| self.handle().latch().engine_status(&error, Site::Measure))?
                 .ok_or_else(|| {
                     StorageError::Io(format!(
                         "the engine reported no {} for column family {}",

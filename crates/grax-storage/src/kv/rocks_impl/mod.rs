@@ -17,6 +17,8 @@ mod fault;
 mod figures;
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
+mod latch_tests;
 mod lease;
 mod lifecycle;
 mod maintenance;
@@ -61,7 +63,7 @@ pub(crate) use read::RocksLocalRead;
 #[cfg(test)]
 pub(crate) use read::RocksValueGuard;
 pub(crate) use snapshot::{RocksSnapshot, RocksTraversal};
-use status::{engine_status, Site};
+use status::Site;
 pub(crate) use traversal::RocksBorrowingTraversal;
 pub(crate) use write::RocksWriteSession;
 
@@ -72,7 +74,8 @@ pub(crate) struct RocksDatabaseOwner {
     /// The cache and write-buffer manager the engine was opened with.
     resources: definitions::StoreResources,
     leases: Arc<LeaseRegistry>,
-    latch: WriteLatch,
+    /// Shared with what reads the engine without holding the owner: leases and scans.
+    latch: Arc<WriteLatch>,
     /// Writes refused because a cursor or read was live on the session, over every session.
     #[cfg(any(test, feature = "fault-injection"))]
     refused_writes: Arc<std::sync::atomic::AtomicU64>,
@@ -243,7 +246,7 @@ impl RocksDatabaseOwner {
             inner: Arc::new(inner),
             resources,
             leases: Arc::default(),
-            latch: WriteLatch::default(),
+            latch: Arc::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             refused_writes: Arc::default(),
             #[cfg(any(test, feature = "fault-injection"))]
@@ -281,23 +284,23 @@ impl RocksDatabaseOwner {
         let txn = self.native_txn();
         let Some(value) = txn
             .get_cf(&meta, key)
-            .map_err(|error| engine_status(&error, Site::Read))?
+            .map_err(|error| self.latch.engine_status(&error, Site::Read))?
         else {
             return Ok(());
         };
         txn.put_cf(&meta, key, value)
-            .map_err(|error| engine_status(&error, Site::Write))?;
+            .map_err(|error| self.latch.engine_status(&error, Site::Write))?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.open_record_step(OpenRecordStep::BeforeWrite)?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.before_commit(&txn)?;
         txn.commit()
-            .map_err(|error| engine_status(&error, Site::Commit))?;
+            .map_err(|error| self.latch.engine_status(&error, Site::Commit))?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.open_record_step(OpenRecordStep::BeforeFlush)?;
         self.inner
             .flush_cf(&meta)
-            .map_err(|error| engine_status(&error, Site::Flush))?;
+            .map_err(|error| self.latch.engine_status(&error, Site::Flush))?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.open_record_step(OpenRecordStep::AfterFlush)?;
         Ok(())
@@ -362,7 +365,7 @@ impl InitializationSession for RocksInitializationSession<'_> {
                 let handle = self.owner.family_handle(family)?;
                 self.txn
                     .put_cf(&handle, key.as_bytes(), value.as_bytes())
-                    .map_err(|error| engine_status(&error, Site::Write))
+                    .map_err(|error| self.owner.latch.engine_status(&error, Site::Write))
             }
             _ => Err(StorageError::Codec(format!(
                 "initialization logical put is unsupported for family {}",
@@ -376,7 +379,7 @@ impl InitializationSession for RocksInitializationSession<'_> {
         self.owner.before_commit(&self.txn)?;
         self.txn
             .commit()
-            .map_err(|error| engine_status(&error, Site::InitCommit))
+            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))
     }
 }
 

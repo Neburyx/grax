@@ -15,4 +15,12 @@ impl Database {
     pub fn write_refusal(&self) -> Option<StorageError> {
         self.core.owner.admit_write().err()
     }
+
+    /// Whether a writer, a maintenance run or a backup holds the write lane now. Never calls the
+    /// engine, and answers on a store that refuses writes (introspection/tests).
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[must_use]
+    pub fn write_lane_held(&self) -> bool {
+        self.core.gate.permit_held()
+    }
 }

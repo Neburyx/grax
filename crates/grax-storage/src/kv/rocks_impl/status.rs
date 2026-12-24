@@ -157,15 +157,16 @@ pub(super) fn engine_status(error: &rocksdb::Error, site: Site) -> StorageError 
 /// The classification of a status raised while a store is held, which the store's latch records.
 impl WriteLatch {
     pub(super) fn engine_status(&self, error: &rocksdb::Error, site: Site) -> StorageError {
-        let failure = engine_status(error, site);
-        self.record(&failure);
-        failure
+        self.classify(&error.kind(), error.as_ref(), site)
     }
 
-    #[cfg(any(test, feature = "fault-injection"))]
     pub(super) fn classify(&self, kind: &ErrorKind, message: &str, site: Site) -> StorageError {
         let failure = classify(kind, message, site);
-        self.record(&failure);
+        // A checkpoint flushes the source and then copies, so a full device there may be the
+        // destination's and says nothing about the source.
+        if !(site == Site::Checkpoint && matches!(failure, StorageError::NoSpace)) {
+            self.record(&failure);
+        }
         failure
     }
 }
@@ -848,5 +849,21 @@ mod tests {
                 if text == "engine-reported corruption in the reserved layout"),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn a_full_device_at_the_checkpoint_is_not_recorded_against_the_store() {
+        const FULL: &str = "IO error: No space left on device";
+        let latch = WriteLatch::default();
+        let error = latch.classify(&ErrorKind::IOError, FULL, Site::Checkpoint);
+        assert!(matches!(error, StorageError::NoSpace), "{error:?}");
+        assert!(latch.admit_write().is_ok());
+
+        latch.classify(&ErrorKind::IOError, FULL, Site::Flush);
+        assert!(latch.admit_write().is_err());
+
+        let latch = WriteLatch::default();
+        latch.classify(&ErrorKind::Corruption, "Corruption: x", Site::Checkpoint);
+        assert!(latch.admit_write().is_err());
     }
 }

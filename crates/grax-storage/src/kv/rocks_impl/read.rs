@@ -1,7 +1,7 @@
 //! Transaction-local reads: the point-read boundary of the local reader and its borrowing
 //! traversal.
 
-use std::{marker::PhantomData, rc::Rc};
+use std::{marker::PhantomData, rc::Rc, sync::Arc};
 
 use rocksdb::AsColumnFamilyRef;
 
@@ -9,6 +9,7 @@ use crate::{
     kv::{
         codec::LogicalValue,
         family::CfId,
+        latch::WriteLatch,
         point::{PointRead, ValueGuard},
         traversal::TraversalBounds,
     },
@@ -18,9 +19,10 @@ use crate::{
 use super::{
     codec_error,
     definitions::NativeTxn,
-    status::{engine_status, Site},
+    status::Site,
     traversal::{
-        local_traversal_supported, unsupported_borrowing_family, LiveReads, RocksBorrowingTraversal,
+        local_traversal_supported, unsupported_borrowing_family, LiveReads,
+        RocksBorrowingTraversal, Scan,
     },
     RocksDatabaseOwner,
 };
@@ -36,13 +38,14 @@ impl ValueGuard for RocksValueGuard {
 
 /// One stored value as seen by `txn`, its own pending writes included.
 pub(super) fn read_guard(
+    latch: &WriteLatch,
     txn: &NativeTxn<'_>,
     handle: &impl AsColumnFamilyRef,
     key: &[u8],
 ) -> Result<Option<RocksValueGuard>, StorageError> {
     Ok(txn
         .get_cf(handle, key)
-        .map_err(|error| engine_status(&error, Site::Read))?
+        .map_err(|error| latch.engine_status(&error, Site::Read))?
         .map(RocksValueGuard))
 }
 
@@ -87,7 +90,10 @@ impl<'txn> RocksLocalRead<'txn> {
             return Err(unsupported_borrowing_family(family));
         }
         let handle = self.owner.family_handle(family)?;
-        RocksBorrowingTraversal::open(self.txn, self.live, &handle, family, bounds)
+        let scan = Scan::new(family, bounds, Arc::clone(&self.owner.latch))?;
+        Ok(RocksBorrowingTraversal::open(
+            self.txn, self.live, &handle, scan,
+        ))
     }
 }
 
@@ -125,7 +131,7 @@ impl PointRead for RocksLocalRead<'_> {
         let value = self
             .txn
             .get_pinned_cf(&handle, key.as_bytes())
-            .map_err(|error| engine_status(&error, Site::Read))?;
+            .map_err(|error| self.owner.latch.engine_status(&error, Site::Read))?;
         inspect(value.as_deref())
     }
 }

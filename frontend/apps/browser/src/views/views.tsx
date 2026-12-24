@@ -18,9 +18,12 @@ interface Props {
   lines: Lines;
   view: View;
   onView: (view: View) => void;
+  /** The first column of the table's page. */
+  from: number;
+  onFrom: (from: number) => void;
 }
 
-export function Views({ id, table, count, lines, view, onView }: Props) {
+export function Views({ id, table, count, lines, view, onView, from, onFrom }: Props) {
   /** Either arrow goes to the other of the two, which is chosen at once. */
   const turn = (event: KeyboardEvent<HTMLDivElement>) => {
     // With a key held that gives an arrow another meaning, it keeps it.
@@ -51,7 +54,7 @@ export function Views({ id, table, count, lines, view, onView }: Props) {
       </div>
       <div role="tabpanel" id={`view-${id}`} aria-labelledby={`tab-${id}-${view}`}>
         {view === 'table' ? (
-          <TableView id={id} table={table} count={count} />
+          <TableView id={id} table={table} count={count} from={from} onFrom={onFrom} />
         ) : (
           <JsonView id={id} {...lines} />
         )}

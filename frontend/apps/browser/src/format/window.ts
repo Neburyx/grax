@@ -11,3 +11,11 @@ export function drawn(scrolled: number, count: number): [number, number] {
   const first = Math.max(0, Math.min(Math.floor(scrolled / HEIGHT), last - 1) - EXTRA);
   return [first, last];
 }
+
+/** No more columns of a table than this are drawn at once. */
+export const COLUMNS = 100;
+
+/** The page of columns that starts at `from`: its first and the one past its last. */
+export function page(from: number, total: number): [number, number] {
+  return [from, Math.min(total, from + COLUMNS)];
+}

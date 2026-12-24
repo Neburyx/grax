@@ -576,25 +576,92 @@ test('each kind of value has its cell in the table, which the tabs exchange for 
   expect(sent).toHaveLength(2);
 });
 
-test('of more columns than are drawn the first hundred are, and that is said', async ({
+test('columns are shown a hundred at a time, and the rows stay where they were', async ({
   page,
+  database,
   app: { sent },
 }) => {
-  const columns = Array.from({ length: 101 }, (_, n) => `${n} AS c${n}`);
-  await write(page, `CREATE (:${label()}) RETURN ${columns.join(', ')}`);
+  const name = label();
+  await fill(database, name, 50);
+  const columns = Array.from({ length: 250 }, (_, n) => `${n} AS c${n}`);
+  await write(page, `MATCH (n:${name}) SET n.seen = 1 RETURN ${columns.join(', ')}`);
   await run(page).click();
   await ended(page, 'Saved');
-  await expect(cards(page).locator('.count.columns')).toHaveText('Columns 1–100 of 101');
-  await expect(grid(page, 1).locator('thead th')).toHaveCount(101);
-  await expect(grid(page, 1).locator('thead th').last()).toHaveText('c99');
-  await expect(rows(page, 1).locator('td')).toHaveCount(100);
-  await expect(grid(page, 1).locator('table')).toHaveAttribute('aria-colcount', '102');
-  // The columns keep their widths, and the box scrolls across them.
-  expect(await grid(page, 1).evaluate((element) => element.scrollWidth)).toBe(64 + 100 * 200);
-  await picture(page, 'columns', [
-    ['.count.columns', '--text-2'],
+  const box = grid(page, 1);
+  const [previous, next] = ['Previous', 'Next'].map((way) =>
+    button(page, `${way} columns of result 1`),
+  ) as [Locator, Locator];
+  /** The page from `first` to `last`: its label, its names and the cells of one row. */
+  const shows = async (first: number, last: number) => {
+    await expect(cards(page).locator('.columns')).toHaveText(`Columns ${first}–${last} of 250`);
+    const across = Array.from({ length: last - first + 1 }, (_, n) => `${first - 1 + n}`);
+    await expect(box.locator('thead th')).toHaveText(['Row', ...across.map((n) => `c${n}`)]);
+    await expect(rows(page, 1).first().locator('td')).toHaveText(across);
+    await expect(rows(page, 1).first().locator('td').first()).toHaveAttribute(
+      'aria-colindex',
+      `${first + 1}`,
+    );
+  };
+  const scrolled = () => box.evaluate((element) => [element.scrollLeft, element.scrollTop]);
+  /** The row numbers stand at the box's left edge, and the names over what is scrolled under them. */
+  const held = async () => {
+    const edge = (await box.boundingBox())?.x ?? Number.NaN;
+    const number = await rows(page, 1).nth(12).locator('th').boundingBox();
+    expect(Math.abs((number?.x ?? Number.NaN) - edge)).toBeLessThan(2);
+    const onTop = await box.evaluate((element) => {
+      const { left, top } = element.getBoundingClientRect();
+      return document.elementFromPoint(left + 20, top + 15)?.closest('thead') !== null;
+    });
+    expect(onTop).toBe(true);
+  };
+
+  await shows(1, 100);
+  await expect(box.locator('table')).toHaveAttribute('aria-colcount', '251');
+  await expect(previous).toHaveAttribute('aria-disabled', 'true');
+  await expect(next).toHaveAttribute('aria-disabled', 'false');
+  await box.evaluate((element) => element.scrollTo(5_000, 600));
+  await expect(rows(page, 1).first()).toHaveAttribute('aria-rowindex', '10');
+  await held();
+  await picture(page, 'columns-sideways', [
+    ['.grid tbody th .cell', '--text-2'],
     ['.grid td .cell', '--text'],
   ]);
+  // By the keyboard, to the last page and no further.
+  await box.evaluate((element) => element.scrollTo(5_000, 600));
+  await next.focus();
+  await page.keyboard.press('Enter');
+  await shows(101, 200);
+  expect(await scrolled()).toEqual([0, 600]);
+  await page.keyboard.press('Enter');
+  await shows(201, 250);
+  await expect(next).toHaveAttribute('aria-disabled', 'true');
+  await expect(next).toBeFocused();
+  await page.keyboard.press('Enter');
+  await shows(201, 250);
+  expect(await scrolled()).toEqual([0, 600]);
+  expect(await heights(page, 1)).toEqual([30]);
+  // The last column, by the keys that scroll the box.
+  await box.focus();
+  for (let n = 0; n < 250; n++) await page.keyboard.press('ArrowRight');
+  await expect(box.locator('thead th').last()).toBeInViewport();
+  await held();
+  await picture(page, 'columns', [
+    ['.columns', '--text-2'],
+    ['.pager button[aria-disabled="false"]', '--text'],
+    ['.grid td .cell', '--text'],
+  ]);
+  // The page is the result's: a change of tab and a fold keep it.
+  await tab(page, 1, 'JSON').click();
+  await tab(page, 1, 'Table').click();
+  await shows(201, 250);
+  await button(page, 'Fold result 1').click();
+  await button(page, 'Unfold result 1').click();
+  await shows(201, 250);
+  await previous.click();
+  await shows(101, 200);
+  await previous.click();
+  await shows(1, 100);
+  await expect(previous).toHaveAttribute('aria-disabled', 'true');
   expect(sent).toHaveLength(1);
 });
 
@@ -823,6 +890,8 @@ test('a read shows its rows and how many, and one with none says so', async ({
   await ended(page, 'Complete');
   await expect(cards(page).locator('.count')).toHaveText('3 rows');
   await expect(rows(page, 1)).toHaveText(['17', '27', '37']);
+  // One column: nothing to turn.
+  await expect(page.locator('.pager')).toHaveCount(0);
   await tab(page, 1, 'JSON').click();
   await expect(json(page, 1).locator('.line')).toHaveText([
     '{"columns":["expr"],"rows":[',

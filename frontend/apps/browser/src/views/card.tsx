@@ -62,6 +62,7 @@ export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props)
   const [folded, setFolded] = useState(false);
   /** Kept while the result is folded. */
   const [view, setView] = useState<View>('table');
+  const [column, setColumn] = useState(0);
   const card = useRef<HTMLElement>(null);
   /** The card goes, and the focus to the one after it, else before it, else to Run. */
   const close = () => {
@@ -101,6 +102,8 @@ export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props)
             lines={lines}
             view={view}
             onView={setView}
+            from={column}
+            onFrom={setColumn}
           />
         ) : (
           <JsonView id={id} {...lines} />

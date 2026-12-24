@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { bounded, unsaid } from '../src/format/text.ts';
-import { drawn, HEIGHT } from '../src/format/window.ts';
+import { drawn, HEIGHT, page } from '../src/format/window.ts';
 
 describe('the lines of a list that are drawn', () => {
   it.each([
@@ -34,5 +34,17 @@ describe('what says that a text goes on', () => {
     [1_234, '… 1,234 more characters'],
   ])('counts %i', (more, said) => {
     expect(unsaid(more)).toBe(said);
+  });
+});
+
+describe('a page of columns', () => {
+  it.each([
+    ['all of a hundred', 0, 100, [0, 100]],
+    ['the first of one more', 0, 101, [0, 100]],
+    ['the last of one more', 100, 101, [100, 101]],
+    ['one in the middle', 100, 250, [100, 200]],
+    ['a short last one', 200, 250, [200, 250]],
+  ])('is %s', (_, from, total, columns) => {
+    expect(page(from, total)).toEqual(columns);
   });
 });

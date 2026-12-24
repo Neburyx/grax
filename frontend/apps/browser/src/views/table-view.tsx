@@ -3,13 +3,11 @@ import type { Cell } from '@grax/wire';
 import { memo, useLayoutEffect, useRef, useState } from 'react';
 import type { Table } from '../format/json.ts';
 import { cellText } from '../format/value.ts';
-import { drawn, HEIGHT } from '../format/window.ts';
+import { COLUMNS, drawn, HEIGHT, page } from '../format/window.ts';
 import { DbJson, DbText } from './db-text.tsx';
 
 /** A cell or a column's name draws no more than this. */
 const CELL = 1_000;
-/** No more columns than this are drawn. */
-const COLUMNS = 100;
 /** The widths of the column of row numbers and of each other one, as the styles have them. */
 const NUMBER = 64;
 const WIDTH = 200;
@@ -25,17 +23,25 @@ function Value({ cell }: { cell: Cell }) {
   );
 }
 
-/** Drawn once while it stays in the page: a row that has arrived does not change. */
-const Row = memo(function Row({ row, at, across }: { row: Cell[]; at: number; across: number }) {
+interface RowProps {
+  row: Cell[];
+  at: number;
+  /** The first column drawn and the one past the last. */
+  start: number;
+  end: number;
+}
+
+/** Drawn once while it stays in the page and its columns do: a row that has arrived is as it was. */
+const Row = memo(function Row({ row, at, start, end }: RowProps) {
   return (
     // The first row is the header's.
     <tr aria-rowindex={at + 2}>
-      <th scope="row">
+      <th scope="row" aria-colindex={1}>
         <div className="cell">{at + 1}</div>
       </th>
-      {row.slice(0, across).map((cell, n) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: the cells of one row never move.
-        <td key={n}>
+      {row.slice(start, end).map((cell, n) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: a cell is known by its column.
+        <td key={start + n} aria-colindex={start + n + 2}>
           <Value cell={cell} />
         </td>
       ))}
@@ -43,10 +49,21 @@ const Row = memo(function Row({ row, at, across }: { row: Cell[]; at: number; ac
   );
 });
 
-export function TableView({ id, table, count }: { id: number; table: Table; count: number }) {
+interface Props {
+  id: number;
+  table: Table;
+  count: number;
+  /** The first column of the page shown. */
+  from: number;
+  onFrom: (from: number) => void;
+}
+
+export function TableView({ id, table, count, from, onFrom }: Props) {
   const { columns, rows } = table;
-  const across = Math.min(columns.length, COLUMNS);
+  const [start, end] = page(from, columns.length);
+  const across = end - start;
   const [scrolled, setScrolled] = useState(0);
+  const box = useRef<HTMLElement>(null);
   const whole = useRef<HTMLTableElement>(null);
   const above = useRef<HTMLTableCellElement>(null);
   const below = useRef<HTMLTableCellElement>(null);
@@ -57,14 +74,41 @@ export function TableView({ id, table, count }: { id: number; table: Table; coun
     if (above.current) above.current.style.height = `${first * HEIGHT}px`;
     if (below.current) below.current.style.height = `${(count - last) * HEIGHT}px`;
   }, [across, count, first, last]);
+  /** Another page is read from its left edge; the rows stay where they are. */
+  const turn = (to: number) => {
+    if (to < 0 || to >= columns.length) return;
+    if (box.current) box.current.scrollLeft = 0;
+    onFrom(to);
+  };
+  const said = (n: number) => n.toLocaleString('en-US');
   return (
     <>
-      {across < columns.length && (
-        <div className="count columns">
-          Columns 1–{across} of {columns.length.toLocaleString('en-US')}
+      {columns.length > COLUMNS && (
+        <div className="pager">
+          <button
+            type="button"
+            aria-label={`Previous columns of result ${id}`}
+            // Not `disabled`, which would drop the focus at an end.
+            aria-disabled={start === 0}
+            onClick={() => turn(start - COLUMNS)}
+          >
+            Previous
+          </button>
+          <div className="count columns">
+            Columns {said(start + 1)}–{said(end)} of {said(columns.length)}
+          </div>
+          <button
+            type="button"
+            aria-label={`Next columns of result ${id}`}
+            aria-disabled={end === columns.length}
+            onClick={() => turn(start + COLUMNS)}
+          >
+            Next
+          </button>
         </div>
       )}
       <section
+        ref={box}
         className="grid"
         // biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls is scrolled by keys too.
         tabIndex={0}
@@ -74,19 +118,19 @@ export function TableView({ id, table, count }: { id: number; table: Table; coun
         <table ref={whole} aria-rowcount={count + 1} aria-colcount={columns.length + 1}>
           <colgroup>
             <col className="number" />
-            {columns.slice(0, across).map((_, n) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: the columns of one result never move.
-              <col key={n} />
+            {columns.slice(start, end).map((_, n) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: a column is known by its place.
+              <col key={start + n} />
             ))}
           </colgroup>
           <thead>
             <tr aria-rowindex={1}>
-              <th scope="col">
+              <th scope="col" aria-colindex={1}>
                 <div className="cell">Row</div>
               </th>
-              {columns.slice(0, across).map((column, n) => (
+              {columns.slice(start, end).map((column, n) => (
                 // biome-ignore lint/suspicious/noArrayIndexKey: two columns may have one name.
-                <th scope="col" key={n}>
+                <th scope="col" key={start + n} aria-colindex={start + n + 2}>
                   <div className="cell">
                     <DbText text={column} limit={CELL} />
                   </div>
@@ -102,7 +146,7 @@ export function TableView({ id, table, count }: { id: number; table: Table; coun
             </tr>
             {rows.slice(first, last).map((row, n) => (
               // biome-ignore lint/suspicious/noArrayIndexKey: a row is known by its place.
-              <Row key={first + n} row={row} at={first + n} across={across} />
+              <Row key={first + n} row={row} at={first + n} start={start} end={end} />
             ))}
             {/* biome-ignore lint/a11y/noAriaHiddenOnFocusable: a row is not focusable. */}
             <tr aria-hidden="true">

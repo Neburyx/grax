@@ -148,7 +148,7 @@ export const REQUIRED_CASES: Record<string, number> = {
   'e2e/stop.spec.ts': 2,
   'e2e/stream.spec.ts': 3,
   'apps/browser/test/controller.test.ts': 24,
-  'apps/browser/test/drawn.test.ts': 14,
+  'apps/browser/test/drawn.test.ts': 19,
   'apps/browser/test/json.test.ts': 21,
   'apps/browser/test/statement.test.ts': 30,
   'apps/browser/test/value.test.ts': 64,

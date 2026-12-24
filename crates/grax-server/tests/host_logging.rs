@@ -390,11 +390,13 @@ fn a_run_logs_each_change_of_readiness_and_its_draining_last() {
                 .filter(|line| line.contains("readiness changed"))
                 .map(readiness_fields)
                 .collect();
-            assert_eq!(changes.len(), 2, "{text}");
-            assert_eq!(changes[0], ["ready", "healthy", "", ""], "{text}");
+            // A slow first poll adds a line before these.
             assert_eq!(
-                changes[1],
-                ["not_ready", "healthy", "draining", ""],
+                changes[changes.len().saturating_sub(2)..],
+                [
+                    ["ready", "healthy", "", ""],
+                    ["not_ready", "healthy", "draining", ""],
+                ],
                 "{text}"
             );
         },

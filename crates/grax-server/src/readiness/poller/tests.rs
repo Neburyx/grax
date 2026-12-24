@@ -355,12 +355,15 @@ fn a_drop_stops_waiting_a_second_after_the_poll_began() {
         )
         .unwrap();
     in_poll.recv().unwrap();
-    let began = poller.shared.state().polling_since.unwrap();
+    // The poll reads as begun a while ago: a drop waits for what is left of the grace.
+    let began = Instant::now() - Duration::from_millis(700);
+    poller.shared.state().polling_since = Some(began);
 
+    let dropped = Instant::now();
     drop(poller);
-    let waited = began.elapsed();
-    assert!(waited >= DROP_GRACE, "{waited:?}");
-    assert!(waited < Duration::from_secs(10), "{waited:?}");
+    let waited = dropped.elapsed();
+    assert!(began.elapsed() >= DROP_GRACE, "{waited:?}");
+    assert!(waited < DROP_GRACE, "{waited:?}");
 }
 
 /// A store that answers what a test sets.

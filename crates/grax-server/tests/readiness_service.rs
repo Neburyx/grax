@@ -49,7 +49,8 @@ fn a_store_whose_every_read_fails_is_neither_healthy_nor_ready() {
 
 const CHILD_STORE: &str = "GRAX_TEST_READINESS_CHILD_STORE";
 
-/// The child's half of the test below: it commits until the log cannot grow, then asks the service.
+/// The child's half of the test below: a commit too large for the log fails, then it asks the
+/// service.
 #[test]
 fn log_limit_child_entrypoint() {
     let Some(path) = std::env::var_os(CHILD_STORE) else {
@@ -61,7 +62,13 @@ fn log_limit_child_entrypoint() {
     wait_for(&service, Readiness::Ready);
 
     let value = PropMap::from([(PropKeyId(1), Value::Str("x".repeat(32 * 1024)))]);
-    let failed = (0..1_000).find_map(|_| storage.create_node(Vec::new(), value.clone()).err());
+    // One transaction larger than the limit: the engine starts a new log before many small commits
+    // could fill one, and the log takes a commit before anything else does.
+    let writer = storage.begin_write().unwrap();
+    for _ in 0..400 {
+        writer.create_node(Vec::new(), value.clone()).unwrap();
+    }
+    let failed = writer.commit().err();
     assert!(matches!(failed, Some(StorageError::Io(_))), "{failed:?}");
     assert!(
         storage.write_refusal().is_none(),

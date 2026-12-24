@@ -172,6 +172,7 @@ pub const ROWS: &[Row] = &[
         "seeded_mixed_operations",
         "seeded_mixed_operations_matches_reference",
     ),
+    state_row("held_views", "held_views_matches_reference"),
     header_row("open", "open_matches_reference"),
     header_row("create", "create_matches_reference"),
     error_row!("create_over_database"),

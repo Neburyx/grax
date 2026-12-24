@@ -1,1 +1,2 @@
 # Files recorded later from the redb-final tag: one `file <digest> <path>` line each.
+file fnv1a64:c811561a2d1358ed state/held_views.json

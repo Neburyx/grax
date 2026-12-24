@@ -96,6 +96,11 @@ fn seeded_mixed_operations_matches_reference() {
 }
 
 #[test]
+fn held_views_matches_reference() {
+    check("held_views", state::held_views());
+}
+
+#[test]
 fn an_altered_value_fails_the_comparison() {
     let row = reference::row("state", "chain");
     let produced = state::chain();

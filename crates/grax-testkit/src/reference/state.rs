@@ -18,7 +18,10 @@ use grax_storage::{
 use super::{quote, render_props};
 use crate::{datasets, TemporaryDatabaseTarget};
 
+mod held_views;
 mod mutated;
+
+pub use held_views::held_views;
 
 pub use mutated::{
     all_value_types, dictionary_names, index_build_failed_and_reclaimed, index_dropped_and_rebuilt,
@@ -129,7 +132,15 @@ fn presence(found: bool) -> &'static str {
 
 /// Every line comes from one snapshot. Database identity and physical sizes are left out.
 pub fn dump_state(db: &Database, probes: &Probes) -> Result<Vec<String>, StorageError> {
-    let view = db.snapshot_read()?;
+    dump_view(db, &db.snapshot_read()?, probes)
+}
+
+/// [`dump_state`] of a view the caller holds. It opens none.
+fn dump_view(
+    db: &Database,
+    view: &SnapshotRead,
+    probes: &Probes,
+) -> Result<Vec<String>, StorageError> {
     let database = db.database_id();
     let nodes: Vec<u64> = view.all_nodes_cursor(None)?.collect::<Result<_, _>>()?;
 
@@ -163,7 +174,7 @@ pub fn dump_state(db: &Database, probes: &Probes) -> Result<Vec<String>, Storage
             )),
             None => lines.push(format!("node {node} absent")),
         }
-        dump_adjacency(&view, node, &types, &mut lines)?;
+        dump_adjacency(view, node, &types, &mut lines)?;
     }
     for &edge in &edges {
         match view.edge(EdgeId(edge), database)? {
@@ -198,7 +209,7 @@ pub fn dump_state(db: &Database, probes: &Probes) -> Result<Vec<String>, Storage
         let found = view.node(NodeId(node), database)?.is_some();
         lines.push(format!("node {node} {}", presence(found)));
         if node < end {
-            dump_adjacency(&view, node, &types, &mut lines)?;
+            dump_adjacency(view, node, &types, &mut lines)?;
         }
     }
     let end = edges.last().map_or(0, |e| e + 1);
@@ -208,8 +219,8 @@ pub fn dump_state(db: &Database, probes: &Probes) -> Result<Vec<String>, Storage
     }
 
     let mut reservation = db.governor().try_reserve(MemoryOwner::Query, 0)?;
-    dump_dictionary(&view, &mut reservation, &mut lines)?;
-    dump_indexes(&view, &mut reservation, &mut lines)?;
+    dump_dictionary(view, &mut reservation, &mut lines)?;
+    dump_indexes(view, &mut reservation, &mut lines)?;
     Ok(lines)
 }
 

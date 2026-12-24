@@ -318,4 +318,81 @@ mod failed_close {
         );
         second.checked_cleanup().unwrap();
     }
+
+    /// An output that, once told the process may be killed, lets the stuck flush end.
+    struct Releases {
+        store: PathBuf,
+        said: String,
+        held: Vec<std::fs::File>,
+    }
+
+    impl OutputSink for Releases {
+        fn write_line_out(&mut self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn write_line_err(&mut self, text: &str) {
+            self.said.push_str(text);
+            self.said.push('\n');
+            if !text.contains("may be killed") {
+                return;
+            }
+            for entry in std::fs::read_dir(&self.store).unwrap() {
+                let entry = entry.unwrap();
+                if std::os::unix::fs::FileTypeExt::is_fifo(&entry.file_type().unwrap()) {
+                    let pipe = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(entry.path())
+                        .unwrap();
+                    self.held.push(pipe);
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
+        }
+
+        fn write_err_raw(&mut self, _: &str) {}
+    }
+
+    /// The destruction of the handle does not return until the output is told, so this test ends
+    /// only if it is told first. It takes the close's whole default limit.
+    #[test]
+    fn a_close_out_of_time_says_the_process_may_be_killed_before_it_destroys_the_handle() {
+        let authority = store("close-out-of-time");
+        let path = authority.path().unwrap();
+        let block = Between(Some(|| {
+            let pipes = block_table_files(&path);
+            for pipe in &pipes {
+                std::fs::remove_dir(pipe).unwrap();
+            }
+            let made = std::process::Command::new("mkfifo")
+                .args(&pipes)
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }));
+        let mut reader = BufReader::new(Cursor::new(b"CREATE (n:Kept);\n".to_vec()).chain(block));
+        let mut out = Releases {
+            store: path.clone(),
+            said: String::new(),
+            held: Vec::new(),
+        };
+        let code = execute_piped(
+            TargetSpec::Open(path.clone()),
+            &mut reader,
+            &mut out,
+            &tap(),
+        );
+        drop(reader);
+        assert_eq!(code, ExitCode::FAILURE, "{}", out.said);
+        assert!(
+            out.said.contains("the committed data is safe"),
+            "{}",
+            out.said
+        );
+        assert!(out.said.contains("kill -9"), "{}", out.said);
+        drop(out);
+        assert_eq!(nodes(&path), 1, "the commit is kept");
+        authority.checked_cleanup().unwrap();
+    }
 }

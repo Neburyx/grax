@@ -33,7 +33,9 @@ The command line overrides the environment, which overrides the file.
 `storage.close_time_limit_ms`, how long a database close may take before it is refused, is set in
 the configuration file only: 30000 by default, from 1000 to 3600000. A close first writes the data
 still held in memory to the database's table files, so it takes longer the more unsaved data there
-is. If the time runs out, the close is reported as not completed and no commit is lost.
+is. If the time runs out, the close is reported as not completed and no commit is lost. The process
+exit that follows can still wait for a disk operation that is stuck; no commit is at risk and the
+process may be killed.
 
 ```toml
 config_version = 1

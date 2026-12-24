@@ -6,7 +6,7 @@
 mod close_support;
 mod commit_matrix;
 
-use close_support::{close_within_bound, refused, vector, OWNERS};
+use close_support::{close_with_within_bound, close_within_bound, refused, vector, OWNERS};
 use commit_matrix::Rows;
 use grax_core::PropMap;
 use grax_storage::{
@@ -276,7 +276,7 @@ fn a_flush_that_runs_past_the_limit_is_a_spent_limit_at_the_wait() {
     let limits = CloseLimits {
         time_limit: Duration::from_secs(2),
     };
-    let error = refused(db.close_with(limits));
+    let error = refused(close_with_within_bound(db, limits));
     assert!(
         matches!(
             error.cause(),
@@ -303,4 +303,82 @@ fn a_flush_that_runs_past_the_limit_is_a_spent_limit_at_the_wait() {
     let db = Database::open(target.path()).unwrap();
     assert_eq!(state(&db), before);
     closes_and_frees(&mut target, db, &before);
+}
+
+const STUCK_ENTRY: &str = "a_stuck_close_child_entrypoint";
+const STUCK_DB: &str = "GRAX_STUCK_CLOSE_DB";
+
+/// Commits three nodes, closes with a flush that cannot finish, says what it committed, then
+/// destroys the handle, which does not return.
+#[test]
+fn a_stuck_close_child_entrypoint() {
+    let Ok(path) = std::env::var(STUCK_DB) else {
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    let db = Database::create(&path).unwrap();
+    let nodes: Vec<String> = (0..3)
+        .map(|_| {
+            db.create_node(vec![], PropMap::new())
+                .unwrap()
+                .0
+                .to_string()
+        })
+        .collect();
+    let made = std::process::Command::new("mkfifo")
+        .args(next_table_files(&path))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let limits = CloseLimits {
+        time_limit: Duration::from_secs(2),
+    };
+    let error = refused(db.close_with(limits));
+    assert!(matches!(
+        error.cause(),
+        CloseCause::LimitSpent(CloseStep::WaitBackground)
+    ));
+    let said = path.with_extension("said");
+    std::fs::write(path.with_extension("saying"), nodes.join(" ")).unwrap();
+    std::fs::rename(path.with_extension("saying"), said).unwrap();
+    drop(error.into_database());
+}
+
+/// A process stuck destroying the handle of a close that ran out of time loses nothing when it is
+/// killed.
+#[test]
+fn killing_a_process_stuck_after_a_timed_out_close_keeps_every_commit() {
+    let mut target = TemporaryDatabaseTarget::reserve("close-stuck-killed").unwrap();
+    let said = target.path().with_extension("said");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", STUCK_ENTRY, "--nocapture"])
+        .env(STUCK_DB, target.path())
+        .spawn()
+        .unwrap();
+    let began = std::time::Instant::now();
+    while !said.exists() && began.elapsed() < Duration::from_secs(60) {
+        assert!(child.try_wait().unwrap().is_none(), "the child ended early");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Time enough for the drop to return, if it were going to.
+    thread::sleep(Duration::from_secs(1));
+    let still_running = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(still_running, "the handle's destruction is held up");
+    let nodes = std::fs::read_to_string(&said).unwrap();
+    std::fs::remove_file(said).unwrap();
+    for entry in std::fs::read_dir(target.path()).unwrap() {
+        let entry = entry.unwrap();
+        if std::os::unix::fs::FileTypeExt::is_fifo(&entry.file_type().unwrap()) {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let db = Database::open(target.path()).unwrap();
+    for id in nodes.split(' ') {
+        let id = grax_core::NodeId(id.parse().unwrap());
+        assert!(db.node(id).unwrap().is_some(), "{id:?}");
+    }
+    drop(db);
+    target.cleanup().unwrap();
 }

@@ -146,12 +146,28 @@ fn visit_target<R>(
 }
 
 /// Close what a target owns once nothing borrows it. A remote target owns no database.
-fn close_target(target: PreparedTarget) -> Result<(), Box<dyn std::fmt::Display>> {
+fn close_target(target: PreparedTarget) -> Result<(), embedded_backend::CloseFailure> {
     match target {
-        PreparedTarget::Embedded(database) => database
-            .close()
-            .map_err(|error| Box::new(error) as Box<dyn std::fmt::Display>),
+        PreparedTarget::Embedded(database) => database.close(),
         PreparedTarget::Remote(_) => Ok(()),
+    }
+}
+
+/// Report a failed close, while its handle is still held: destroying the handle can block for as
+/// long as the engine's job is stuck, so what the user needs to know then is said first.
+fn report_unclosed(
+    prefix: &str,
+    failure: &embedded_backend::CloseFailure,
+    out: &mut dyn OutputSink,
+) {
+    out.write_line_err(&format!("{prefix}: {failure}"));
+    if failure.ran_out_of_time() {
+        // An interactive session handles Ctrl-C itself, and no statement is running to cancel.
+        out.write_line_err(&format!(
+            "note: the committed data is safe. If this process does not go on or exit, it may be \
+             killed; where Ctrl-C does not end it, use `kill -9 {}`",
+            std::process::id()
+        ));
     }
 }
 
@@ -159,8 +175,8 @@ fn close_target(target: PreparedTarget) -> Result<(), Box<dyn std::fmt::Display>
 /// whether there was one is returned.
 fn close_abandoned(target: PreparedTarget, out: &mut dyn OutputSink) -> bool {
     let closed = close_target(target);
-    if let Err(error) = &closed {
-        out.write_line_err(&format!("error: failed to close the database: {error}"));
+    if let Err(failure) = &closed {
+        report_unclosed("error: failed to close the database", failure, out);
     }
     closed.is_err()
 }
@@ -212,10 +228,12 @@ fn run_switching_loop(
                 };
             }
             TargetResult::Switch(candidate) => {
-                if let Err(error) = close_target(visited) {
-                    out.write_line_err(&format!(
-                        "warning: failed to close the departing database: {error}"
-                    ));
+                if let Err(failure) = close_target(visited) {
+                    report_unclosed(
+                        "warning: failed to close the departing database",
+                        &failure,
+                        out,
+                    );
                     departed_unclosed = true;
                 }
                 target = candidate;

@@ -25,18 +25,22 @@ const contrast = (one: number[], other: number[]) => {
   const [low = 0, high = 0] = [luminance(one), luminance(other)].sort((a, b) => a - b);
   return (high + 0.05) / (low + 0.05);
 };
+/** The colours of a theme: the first block of the tokens is light, the second dark. */
+function colours(block: number) {
+  const css = read('apps/browser/src/styles/tokens.css');
+  const body = [...css.matchAll(/:root[^{]*\{([^}]*)\}/g)][block]?.[1] ?? '';
+  return (name: string) => {
+    const hex = new RegExp(`${name}: #([0-9a-f]{6});`).exec(body)?.[1] ?? '';
+    expect(hex, name).not.toBe('');
+    return [0, 2, 4].map((at) => Number.parseInt(hex.slice(at, at + 2), 16));
+  };
+}
 
 it.each([
   ['light', 0],
   ['dark', 1],
 ])('can be read in the %s theme, on the surface and under the selection', (_, block) => {
-  const css = read('apps/browser/src/styles/tokens.css');
-  const body = [...css.matchAll(/:root[^{]*\{([^}]*)\}/g)][block]?.[1] ?? '';
-  const colour = (name: string) => {
-    const hex = new RegExp(`${name}: #([0-9a-f]{6});`).exec(body)?.[1] ?? '';
-    expect(hex, name).not.toBe('');
-    return [0, 2, 4].map((at) => Number.parseInt(hex.slice(at, at + 2), 16));
-  };
+  const colour = colours(block);
   const theme = read('packages/language/src/theme.ts');
   const strength = Number(/var\(--accent\) (\d+)%/.exec(theme)?.[1]) / 100;
   const surface = colour('--surface');
@@ -46,5 +50,32 @@ it.each([
   for (const name of [...names, '--tok-parameter', '--tok-mark']) {
     expect(contrast(colour(name), surface), name).toBeGreaterThanOrEqual(4.5);
     expect(contrast(colour(name), selected), `${name} selected`).toBeGreaterThanOrEqual(4.5);
+  }
+});
+
+/** Each pair of the design notes that a mark, a box or the line under a table is drawn in. */
+const PAIRS: [on: string, behind: string, needs: number][] = [
+  ['--accent-text', '--surface', 4.5],
+  ...['--ok', '--warn', '--fail', '--unk'].flatMap((tone): [string, string, number][] => [
+    [tone, '--surface', 4.5],
+    [tone, `${tone}-bg`, 4.5],
+    ['--text', `${tone}-bg`, 4.5],
+  ]),
+  ...['--warn', '--fail', '--unk'].map((tone): [string, string, number] => [
+    `${tone}-line`,
+    '--surface',
+    3,
+  ]),
+];
+
+it.each([
+  ['light', 0],
+  ['dark', 1],
+])('can tell how a result ended in the %s theme', (_, block) => {
+  const colour = colours(block);
+  for (const [on, behind, needs] of PAIRS) {
+    expect(contrast(colour(on), colour(behind)), `${on} on ${behind}`).toBeGreaterThanOrEqual(
+      needs,
+    );
   }
 });

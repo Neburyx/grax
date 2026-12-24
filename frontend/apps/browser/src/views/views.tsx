@@ -2,6 +2,7 @@
 import type { KeyboardEvent } from 'react';
 import type { Lines, Table } from '../format/json.ts';
 import { JsonView } from './json-view.tsx';
+import type { Tone } from './mark.tsx';
 import { TableView } from './table-view.tsx';
 
 export type View = 'table' | 'json';
@@ -21,9 +22,12 @@ interface Props {
   /** The first column of the table's page. */
   from: number;
   onFrom: (from: number) => void;
+  /** The tone of the line under a table that is not the whole answer. */
+  short?: Tone;
 }
 
-export function Views({ id, table, count, lines, view, onView, from, onFrom }: Props) {
+export function Views(props: Props) {
+  const { id, table, count, lines, view, onView, from, onFrom, short } = props;
   /** Either arrow goes to the other of the two, which is chosen at once. */
   const turn = (event: KeyboardEvent<HTMLDivElement>) => {
     // With a key held that gives an arrow another meaning, it keeps it.
@@ -54,7 +58,14 @@ export function Views({ id, table, count, lines, view, onView, from, onFrom }: P
       </div>
       <div role="tabpanel" id={`view-${id}`} aria-labelledby={`tab-${id}-${view}`}>
         {view === 'table' ? (
-          <TableView id={id} table={table} count={count} from={from} onFrom={onFrom} />
+          <TableView
+            id={id}
+            table={table}
+            count={count}
+            from={from}
+            onFrom={onFrom}
+            short={short}
+          />
         ) : (
           <JsonView id={id} {...lines} />
         )}

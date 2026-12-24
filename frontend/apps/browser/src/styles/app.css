@@ -158,6 +158,96 @@ dialog .actions {
   font-size: 13px;
 }
 
+/* The end mark: how a result finished. The shape carries it, the colour repeats it. */
+.end {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--tone);
+}
+
+.end svg {
+  width: 30px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.end .f {
+  fill: currentColor;
+  stroke: none;
+}
+
+.end .go {
+  animation: go 1.2s linear infinite;
+}
+
+@keyframes go {
+  from {
+    transform: translateX(-14px);
+  }
+
+  to {
+    transform: translateX(2px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .end .go {
+    animation: none;
+  }
+}
+
+.t-run {
+  --tone: var(--accent-text);
+}
+
+.t-ok {
+  --tone: var(--ok);
+  --tone-bg: var(--ok-bg);
+  --tone-line: var(--ok);
+}
+
+.t-warn {
+  --tone: var(--warn);
+  --tone-bg: var(--warn-bg);
+  --tone-line: var(--warn-line);
+}
+
+.t-fail {
+  --tone: var(--fail);
+  --tone-bg: var(--fail-bg);
+  --tone-line: var(--fail-line);
+}
+
+.t-unk {
+  --tone: var(--unk);
+  --tone-bg: var(--unk-bg);
+  --tone-line: var(--unk-line);
+}
+
+/* What must be known before the rows are read: above every view of them. */
+.box {
+  margin-top: 6px;
+  padding: 4px 12px 6px;
+  border-left: 4px solid var(--tone-line);
+  background: var(--tone-bg);
+}
+
+/* In sight however far the table is scrolled sideways. */
+.stops {
+  position: sticky;
+  left: 0;
+  padding: 0 8px;
+  border-top: 2px dashed var(--tone-line);
+  color: var(--tone);
+  font-weight: 600;
+}
+
 .count {
   margin-top: 6px;
   color: var(--text-2);

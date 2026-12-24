@@ -16,6 +16,18 @@
   --tok-number: #8a4b08;
   --tok-parameter: #8a2f72;
   --tok-mark: #a3262a;
+  --accent-text: #46568b;
+  --ok: #295c3d;
+  --ok-bg: #eaf5ee;
+  --warn: #7a4b00;
+  --warn-bg: #fdf3dc;
+  --warn-line: #c27a17;
+  --fail: #992933;
+  --fail-bg: #fbecee;
+  --fail-line: #c6303e;
+  --unk: #6b2a78;
+  --unk-bg: #f6ebf9;
+  --unk-line: #8e3fa0;
   color-scheme: light;
 }
 
@@ -35,6 +47,18 @@
     --tok-number: #f0b679;
     --tok-parameter: #eba3d3;
     --tok-mark: #ff9b9b;
+    --accent-text: #b3bef0;
+    --ok: #8fd3a8;
+    --ok-bg: #1c2f25;
+    --warn: #f2be73;
+    --warn-bg: #342a1a;
+    --warn-line: #c98a35;
+    --fail: #f6a9b0;
+    --fail-bg: #3b2126;
+    --fail-line: #db6470;
+    --unk: #e0aeee;
+    --unk-bg: #35223c;
+    --unk-line: #b06cc4;
     color-scheme: dark;
   }
 }

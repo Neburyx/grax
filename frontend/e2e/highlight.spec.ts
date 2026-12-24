@@ -141,10 +141,14 @@ test('a string that reads from the right is drawn and moved through by itself', 
   expect(await clipboard(page, 'copy')).toBe(text.slice(10, 12));
   const letters = await span(page, 10, 12);
   const marked = () => page.locator('.cm-selectionBackground').first().boundingBox();
-  await expect
-    .poll(async () => Math.abs(((await marked())?.x ?? 0) - letters.left))
-    .toBeLessThan(2);
-  expect(Math.abs(((await marked())?.width ?? 0) - (letters.right - letters.left))).toBeLessThan(2);
+  // Both edges at once: the box is drawn a frame after the press, and after the first press alone
+  // it already begins where it will.
+  const off = async () => {
+    const box = await marked();
+    if (!box) return Number.POSITIVE_INFINITY;
+    return Math.max(Math.abs(box.x - letters.left), Math.abs(box.x + box.width - letters.right));
+  };
+  await expect.poll(off).toBeLessThan(2);
 });
 
 test('a string that began above the view is still a string', async ({ page, app: _ }) => {

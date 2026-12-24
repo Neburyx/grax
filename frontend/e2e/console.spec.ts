@@ -8,7 +8,7 @@ import { type Cell, decodeHealth, encodeQueryHandle, encodeRequest } from '@grax
 import { expect, type Locator, type Page } from '@playwright/test';
 import { APP, OUTPUT } from '../scripts/outputs.ts';
 import { closing } from './closing.ts';
-import { editor, lines, paste, readable } from './editor-page.ts';
+import { editor, lines, paste, readable, token } from './editor-page.ts';
 import { holding } from './holding.ts';
 import { OCCUPANTS, occupy } from './occupy.ts';
 import { withServer } from './served.ts';
@@ -147,6 +147,32 @@ async function ended(page: Page, mark: string, ...said: string[]) {
   await expect(card.locator('p')).toHaveText(said);
 }
 
+/**
+ * The newest card's mark in the colour of a token, and its sentences in a box of a tone, or in none.
+ */
+async function toned(page: Page, mark: string, box?: 'ok' | 'warn' | 'fail' | 'unk') {
+  const card = cards(page).first();
+  await expect(card.locator('h2 .end')).toHaveCSS('color', await token(page, mark));
+  await expect(card.locator('h2 svg')).toHaveAttribute('aria-hidden', 'true');
+  if (!box) return expect(card.locator('.box')).toHaveCount(0);
+  await expect(card.locator('.box')).toHaveCSS(
+    'background-color',
+    await token(page, `--${box}-bg`),
+  );
+  const line = box === 'ok' ? '--ok' : `--${box}-line`;
+  await expect(card.locator('.box')).toHaveCSS('border-left-color', await token(page, line));
+}
+/** The line under the newest card's table, scrolled to. */
+async function stops(page: Page, tone: 'warn' | 'unk') {
+  const card = cards(page).first();
+  await card.locator('.grid').evaluate((box) => box.scrollTo(0, box.scrollHeight));
+  const line = card.locator('.stops');
+  await expect(line).toHaveText('Rows stop here');
+  await expect(line).toBeInViewport();
+  await expect(line).toHaveCSS('border-top-style', 'dashed');
+  await expect(line).toHaveCSS('border-top-color', await token(page, `--${tone}-line`));
+}
+
 /** The buttons of an ended card that has nothing to fold. */
 const ENDED = ['Put in editor', 'Close'];
 const NONE = 'The statement completed with no rows to show.';
@@ -177,6 +203,7 @@ async function folds(page: Page, mark: string, ...said: string[]) {
   await expect(unfold).toHaveAttribute('aria-expanded', 'false');
   await expect(json(page, 1)).toHaveCount(0);
   await ended(page, mark, ...said);
+  await expect(cards(page).locator('.box')).toBeVisible();
   await expect(cards(page).locator('.count')).toBeVisible();
   await unfold.press('Space');
   await expect(json(page, 1)).toBeVisible();
@@ -391,6 +418,8 @@ test('a statement that the server cancels is stopped, and said to have changed n
     await ended(page, 'Stopped', CANCELLED, UNCHANGED);
   });
   expect([sent.length, cancels.length]).toEqual([1, 1]);
+  await toned(page, '--warn', 'warn');
+  await expect(cards(page).locator('.stops')).toHaveCount(0);
   await picture(page, 'stopped', [
     ['.card h2', '--text'],
     ['.card p', '--text'],
@@ -1046,6 +1075,8 @@ test('more rows than are kept are said, the last kept one is reached, and few ar
   const statement = `MATCH (n:${name}) SET n.seen = 1 RETURN 0 AS v${'x'.repeat(1_200)}`;
   await write(page, statement);
   await run(page).click();
+  // Much is made and sent: the end is longer in coming than the other cases wait.
+  await expect(cards(page).first().getByRole('heading')).toHaveText('Saved', { timeout: 60_000 });
   await ended(
     page,
     'Saved',
@@ -1073,8 +1104,14 @@ test('more rows than are kept are said, the last kept one is reached, and few ar
   expect(await rows(page, 1).count()).toBeLessThan(40);
   expect(await heights(page, 1)).toEqual([30]);
   // The header and 10,000 rows.
-  expect(await table.evaluate((element) => element.scrollHeight)).toBe(10_001 * 30);
+  expect(await table.locator('table').evaluate((element) => element.scrollHeight)).toBe(
+    10_001 * 30,
+  );
+  // Saved, and yet not every row is here: the box and the line say so.
+  await toned(page, '--ok', 'warn');
+  await stops(page, 'warn');
   await picture(page, 'rows-table', [
+    ['.stops', '--warn'],
     ['.grid thead th .cell', '--text'],
     ['.grid tbody th .cell', '--text-2'],
     ['.grid td .cell', '--text'],
@@ -1166,10 +1203,15 @@ test('a write whose answer is too large is said to be committed, without details
   const columns = Array.from({ length: 12 }, (_, n) => `b.v AS c${n}`).join(', ');
   await write(page, `MATCH (b:${name}) SET b.seen = 1 RETURN ${columns}`);
   await run(page).click();
+  // Much is made and sent: the end is longer in coming than the other cases wait.
+  await expect(cards(page).first().getByRole('heading')).toHaveText('Saved, no details', {
+    timeout: 60_000,
+  });
   await ended(page, 'Saved, no details', COMMITTED);
   await expect(cards(page).getByRole('region')).toHaveCount(0);
   expect(await ask(database, `MATCH (n:${name}) RETURN n.seen`)).toContain('"values":[1]');
   expect(sent).toHaveLength(1);
+  await toned(page, '--ok', 'ok');
   await picture(page, 'committed', SHOWN);
 });
 
@@ -1185,6 +1227,9 @@ test('a read shows its rows and how many, and one with none says so', async ({
   await ended(page, 'Complete');
   await expect(cards(page).locator('.count')).toHaveText('3 rows');
   await expect(rows(page, 1)).toHaveText(['17', '27', '37']);
+  // A whole answer has no box and no line.
+  await toned(page, '--ok');
+  await expect(cards(page).locator('.stops')).toHaveCount(0);
   // One column: nothing to turn.
   await expect(page.locator('.pager')).toHaveCount(0);
   await tab(page, 1, 'JSON').click();
@@ -1271,6 +1316,8 @@ withServer('rows that came stay after a stop, and may not be all', async ({ page
     await stop(page, 1).click();
     // Not a read-only run, so a stop with no end from the server leaves the outcome unknown.
     await ended(page, 'Outcome unknown', GAVE_UP, 'Rows may be missing.', UNKNOWN);
+    await toned(page, '--unk', 'unk');
+    await stops(page, 'unk');
     await tab(page, 1, 'JSON').click();
     await expect(json(page, 1).locator('.line')).toHaveText([HEADER, '[7],', '[7]', ']}']);
     await expect(cards(page).locator('.count')).toHaveText('2 rows');
@@ -1288,9 +1335,14 @@ test('a read of more rows than a result keeps is cut, and said to be', async ({
   await fill(database, name, 10_001);
   await write(page, `MATCH (n:${name}) RETURN 7`);
   await run(page).click();
+  // Much is made and sent: the end is longer in coming than the other cases wait.
+  await expect(cards(page).first().getByRole('heading')).toHaveText('Cut', { timeout: 60_000 });
   await ended(page, 'Cut', 'Cut at 10,000 rows. There may be more rows.', KEEPS);
   await expect(cards(page).locator('.count')).toHaveText('10,000 rows');
+  await toned(page, '--warn', 'warn');
+  await stops(page, 'warn');
   await tab(page, 1, 'JSON').click();
+  await toned(page, '--warn', 'warn');
   const box = json(page, 1);
   await box.focus();
   await page.keyboard.press('End');
@@ -1302,6 +1354,56 @@ test('a read of more rows than a result keeps is cut, and said to be', async ({
   await picture(page, 'cut', SHOWN);
   await folds(page, 'Cut', 'Cut at 10,000 rows. There may be more rows.', KEEPS);
   expect(sent).toHaveLength(1);
+});
+
+test('a read of more bytes than a result keeps is cut, and said to be', async ({
+  page,
+  database,
+  app: _,
+}) => {
+  // Fifty megabytes are sent.
+  test.setTimeout(90_000);
+  const name = label();
+  await fill(database, name, 6_000);
+  await write(page, `MATCH (n:${name}) RETURN '${'x'.repeat(10_000)}' AS v`);
+  await run(page).click();
+  // Much is made and sent: the end is longer in coming than the other cases wait.
+  await expect(cards(page).first().getByRole('heading')).toHaveText('Cut', { timeout: 60_000 });
+  await ended(page, 'Cut', 'Cut at 50 MiB. There may be more rows.', KEEPS);
+  await expect(cards(page).locator('.count')).toHaveText(/^5,\d{3} rows$/);
+  await toned(page, '--warn', 'warn');
+  await stops(page, 'warn');
+});
+
+test('rows and then an error are an answer that ended early', async ({
+  page,
+  database,
+  app: { between },
+}) => {
+  const name = label();
+  await fill(database, name, 2);
+  // The server is not seen to fail after a row: its terminal is altered on the way.
+  const message = 'The operation encountered an incompatible value type.';
+  between.alter(
+    '"kind":"clean","stats":{"rows_returned":2}',
+    `"kind":"error","code":"TYPE_ERROR","message":"${message}"`,
+  );
+  await write(page, `MATCH (n:${name}) RETURN 7`);
+  await run(page).click();
+  await ended(page, 'Ended early', `${message} (TYPE_ERROR)`, 'Rows may be missing.');
+  await expect(rows(page, 1)).toHaveText(['17', '27']);
+  await toned(page, '--warn', 'warn');
+  await stops(page, 'warn');
+  await picture(page, 'early', [
+    ['.card h2 .end', '--warn'],
+    ['.card p', '--text'],
+    ['.stops', '--warn'],
+  ]);
+  await tab(page, 1, 'JSON').click();
+  await folds(page, 'Ended early', `${message} (TYPE_ERROR)`, 'Rows may be missing.');
+  // The line is under the table still.
+  await tab(page, 1, 'Table').click();
+  await stops(page, 'warn');
 });
 
 test('a statement is put back whole in the editor, not run, and the draft can be had again', async ({
@@ -1391,6 +1493,7 @@ test('the console is pictured, and what it says can be read', async ({
   between.set('hold');
   await write(page, "MATCH (p:Person {name: 'Ada'}) RETURN p");
   await run(page).click();
+  await toned(page, '--accent-text');
   await picture(page, 'running', [
     ['.card h2', '--text'],
     ['.card button', '--text'],
@@ -1424,15 +1527,22 @@ test('the console is pictured, and what it says can be read', async ({
   await write(page, `CREATE (:${label()})`);
   await run(page).click();
   await ended(page, 'Saved', NONE);
+  await toned(page, '--ok');
   await picture(page, 'saved', said);
   await write(page, 'MATCH (');
   await run(page).click();
   await expect(cards(page).first().getByRole('heading')).toHaveText('Failed');
+  await toned(page, '--fail', 'fail');
   await picture(page, 'failed', said);
   between.set('break');
   await write(page, `CREATE (:${label()})`);
   await run(page).click();
   await ended(page, 'Outcome unknown', 'The connection to the server broke.', UNKNOWN);
+  await toned(page, '--unk', 'unk');
+  // The shape says the end too, and not the colour alone.
+  const drawing = (name: string) =>
+    page.getByRole('heading', { name, exact: true }).first().locator('svg').innerHTML();
+  expect(await drawing('Outcome unknown')).not.toBe(await drawing('Complete'));
   await picture(page, 'unknown', said);
   await write(page, 'PROFILE MATCH (n) RETURN n');
   await run(page).click();

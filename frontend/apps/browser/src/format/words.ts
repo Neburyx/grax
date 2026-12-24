@@ -9,10 +9,24 @@ import type {
 } from '@grax/wire';
 import { PRODUCT } from '../name.ts';
 
+/** The end, by name. */
+export type Mark =
+  | 'Running'
+  | 'Complete'
+  | 'Saved'
+  | 'Saved, no details'
+  | 'Cut'
+  | 'Stopped'
+  | 'Time limit reached'
+  | 'Failed'
+  | 'Ended early'
+  | 'Outcome unknown';
+
 export interface Words {
-  /** The end, by name. */
-  mark: string;
+  mark: Exclude<Mark, 'Running'>;
   said: string[];
+  /** A whole answer of which not every row is kept. */
+  partial?: true;
 }
 
 /** What was sent with the statement, as far as the words turn on it. */
@@ -24,7 +38,7 @@ export interface Sent {
 const NONE = 'The statement completed with no rows to show.';
 const VERSIONS = 'This server and this page speak different wire versions. Reload the page.';
 
-const MARKS: Record<RunResult['state'], string> = {
+const MARKS: Record<RunResult['state'], Words['mark']> = {
   complete: 'Complete',
   cut: 'Cut',
   committed: 'Saved, no details',
@@ -176,7 +190,11 @@ export function words(result: RunResult, sent: Sent, rows: number): Words {
     // The client's own words say when the refusal may be of a second copy.
     if (result.text) said.push('The statement was refused or may already have run.');
   }
-  if (saved) return { mark: 'Saved', said };
   const early = result.state === 'failed' && rows > 0;
-  return { mark: early ? 'Ended early' : MARKS[result.state], said };
+  const mark = saved ? 'Saved' : early ? 'Ended early' : MARKS[result.state];
+  const dropped = result.kind === 'response' && result.rowsDropped > 0;
+  // A statement that returns nothing has no table to lack a row.
+  const body = dropped ? result.response.body : undefined;
+  const partial = body !== undefined && 'columns' in body && body.columns.length > 0;
+  return { mark, said, ...(partial && { partial: true }) };
 }

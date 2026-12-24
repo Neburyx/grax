@@ -4,6 +4,7 @@ import { bounded } from '../format/text.ts';
 import type { Entry } from '../state/controller.ts';
 import { DbStatement, DbText } from './db-text.tsx';
 import { JsonView } from './json-view.tsx';
+import { boxOf, EndMark } from './mark.tsx';
 import { type View, Views } from './views.tsx';
 
 /** A statement or a sentence draws no more than this. */
@@ -83,19 +84,26 @@ export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props)
     onClose(id);
   };
   const mark = end?.mark ?? 'Running';
+  const box = end && boxOf(end.mark, end.partial);
   return (
     <article ref={card} className="card" tabIndex={-1} aria-label={`Result ${id}, ${mark}`}>
       <pre>
         <DbStatement text={statement} limit={DRAWN} />
       </pre>
       <div role="status">
-        <h2>{mark}</h2>
+        <h2>
+          <EndMark mark={mark} />
+        </h2>
         {!end && stopping && <p>Stopping. Waiting for the answer.</p>}
-        {end?.said.map((sentence) => (
-          <p key={sentence}>
-            <DbText text={sentence} limit={DRAWN} />
-          </p>
-        ))}
+        {end && end.said.length > 0 && (
+          <div className={box && `box t-${box}`}>
+            {end.said.map((sentence) => (
+              <p key={sentence}>
+                <DbText text={sentence} limit={DRAWN} />
+              </p>
+            ))}
+          </div>
+        )}
       </div>
       {/* Not in the status, which would read it out each time it grows. */}
       {count !== undefined && (
@@ -115,6 +123,8 @@ export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props)
             onView={setView}
             from={column}
             onFrom={setColumn}
+            // A box of a tone other than a finished answer's: there are rows that are not here.
+            short={box === 'ok' ? undefined : box}
           />
         ) : (
           // A plan's line has no cell of a table to be read whole by.

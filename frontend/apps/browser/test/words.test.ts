@@ -152,7 +152,9 @@ describe('the words for an end', () => {
       ['Nothing was sent. Reload the page.'],
     ],
   ])('says it of %s', (_, end, mark, said) => {
-    expect(words(end, AUTO, 0)).toEqual({ mark, said });
+    // An answer with rows dropped is whole in its mark and not in its rows.
+    const partial = said[0]?.startsWith('Only the first') ? { partial: true } : {};
+    expect(words(end, AUTO, 0)).toStrictEqual({ mark, said, ...partial });
   });
 
   const lost = result({ kind: 'failure', failure: 'network', state: 'unknown' });

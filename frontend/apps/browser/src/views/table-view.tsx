@@ -7,6 +7,7 @@ import { COLUMNS, drawn, HEIGHT, moved, type Place, page } from '../format/windo
 import { DbText, DrawnJson, DrawnText } from './db-text.tsx';
 import { Details } from './details.tsx';
 import { keepFocus } from './keep-focus.ts';
+import type { Tone } from './mark.tsx';
 
 /** The widths of the column of row numbers and of each other one, as the styles have them. */
 const NUMBER = 64;
@@ -64,9 +65,10 @@ interface Props {
   /** The first column of the page shown. */
   from: number;
   onFrom: (from: number) => void;
+  short?: Tone;
 }
 
-export function TableView({ id, table, count, from, onFrom }: Props) {
+export function TableView({ id, table, count, from, onFrom, short }: Props) {
   const { columns, rows } = table;
   const [start, end] = page(from, columns.length);
   const across = end - start;
@@ -262,6 +264,8 @@ export function TableView({ id, table, count, from, onFrom }: Props) {
             </tr>
           </tbody>
         </table>
+        {/* Not a row of the table: its rows are counted, and moved through by keys. */}
+        {short && <div className={`stops t-${short}`}>Rows stop here</div>}
       </section>
       {open && shown && (
         <Details

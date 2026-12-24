@@ -152,12 +152,12 @@ fn a_step_that_fails_after_earlier_steps_did_work_still_leaves_the_store_whole()
     // third family (which holds none), so the steps before it, for meta and nodes, ran: both have a
     // table file and the failing step added none. A compaction step's preliminary flush is atomic
     // across the families holding rows, so with only these two holding data the written set is the
-    // same whichever of the two steps wrote it. A flush at skip 24 is the first flush of the
+    // same whichever of the two steps wrote it. A flush at skip 25 is the first flush of the
     // second pass. The store starts with no table file.
     for (step, skip, operation) in [
         (Compaction, 2, "compaction"),
         (Flush, 2, "flush"),
-        (Flush, 24, "flush"),
+        (Flush, 25, "flush"),
     ] {
         let plan = FaultPlan::new();
         let store = create("maintenance-failure-later", &plan);
@@ -191,16 +191,16 @@ fn an_armed_skip_spans_a_completed_run_and_fires_at_the_expected_step_of_the_nex
     let plan = FaultPlan::new();
     let store = create("maintenance-failure-across", &plan);
     let db = store.owned.handle();
-    // Settle the store: a run at the fixed point is one pass, 24 flush steps and 24 compaction
+    // Settle the store: a run at the fixed point is one pass, 25 flush steps and 25 compaction
     // steps.
     db.maintain_with(zero()).unwrap();
     assert_eq!(
         db.maintain_with(zero()).unwrap().end,
         Completed(MaintenanceOutcome::AlreadyAtFixedPoint)
     );
-    // Skip 25: the 24 flushes of the next run pass, then the first flush (meta) of the run after
+    // Skip 26: the 25 flushes of the next run pass, then the first flush (meta) of the run after
     // it, and the second (nodes) fails.
-    plan.arm_maintenance_step_failure(MaintenanceStep::Flush, 25, FaultStatusKind::Io, "IO error");
+    plan.arm_maintenance_step_failure(MaintenanceStep::Flush, 26, FaultStatusKind::Io, "IO error");
     assert_eq!(
         db.maintain_with(zero()).unwrap().end,
         Completed(MaintenanceOutcome::AlreadyAtFixedPoint)

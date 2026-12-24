@@ -371,8 +371,9 @@ fn family_digest(product: &SnapshotRead, f: &Fixture, family: CfId) -> String {
         ),
         _ => {
             let stored = rows(lease, family);
-            // Four families can be traversed but not counted; the other thirteen must agree.
+            // Five families can be traversed but not counted; the other thirteen must agree.
             let uncountable = [
+                CfId::StatIndexValueCount,
                 CfId::Meta,
                 CfId::PropIndex,
                 CfId::IndexCatalog,
@@ -677,7 +678,7 @@ fn observe(db: &Database, product: &SnapshotRead, f: &Fixture) -> Observed {
     out
 }
 
-const CHANGED: [CfId; 20] = [
+const CHANGED: [CfId; 21] = [
     CfId::Meta,
     CfId::Nodes,
     CfId::Edges,
@@ -698,6 +699,7 @@ const CHANGED: [CfId; 20] = [
     CfId::StatIndexEntryCount,
     CfId::StatIndexDistinctCount,
     CfId::IndexJobs,
+    CfId::StatIndexValueCount,
 ];
 
 /// Runs `call` and returns its result, asserting it opened exactly one lease.
@@ -1028,7 +1030,7 @@ fn pins(f: &Fixture) -> Vec<(&'static str, String, String)> {
         ("likes id", "None", "Some(RelTypeId(1))"),
         ("definition", "[Some((IndexId(0), Generation(0))), Some((IndexId(1), Generation(0)))]", "[Some((IndexId(0), Generation(0))), Some((IndexId(1), Generation(0)))]"),
         ("index_next_generation", "[Some([0, 0, 0, 1]), Some([0, 0, 0, 1])]", "[Some([0, 0, 0, 1]), Some([0, 0, 0, 1])]"),
-        ("space", "SpaceReport { node_records: 51, edge_records: 36, b_adjacency: 168, e_pair_index: 84, degree_counters: 125, label_index: 36, stats_meta: 330, prop_index: 84 }", "SpaceReport { node_records: 85, edge_records: 48, b_adjacency: 224, e_pair_index: 112, degree_counters: 168, label_index: 60, stats_meta: 342, prop_index: 280 }"),
+        ("space", "SpaceReport { node_records: 51, edge_records: 36, b_adjacency: 168, e_pair_index: 84, degree_counters: 125, label_index: 36, stats_meta: 330, prop_index: 168 }", "SpaceReport { node_records: 85, edge_records: 48, b_adjacency: 224, e_pair_index: 112, degree_counters: 168, label_index: 60, stats_meta: 342, prop_index: 560 }"),
         ("avg_degree", "1.0", "0.8"),
         ("max_degree", "6", "10"),
         ("admin", "None", "Some(1)"),
@@ -2178,6 +2180,8 @@ fn a_property_index_cursor_charges_4096_plus_its_endpoints_until_it_finishes() {
         (Bound::Included(&lo[..]), Bound::Excluded(&hi[..]), 16),
         (Bound::Excluded(&lo[..]), Bound::Unbounded, 8),
         (Bound::Unbounded, Bound::Unbounded, 0),
+        // The engine's bound for an included end is one byte longer.
+        (Bound::Included(&lo[..]), Bound::Included(&hi[..]), 17),
     ];
     for (start, end, endpoint) in cases {
         let required = CURSOR_CHARGE + endpoint;
@@ -2313,6 +2317,15 @@ fn a_local_property_index_cursor_charges_its_endpoints_until_the_wrapper_drops()
         "{refused:?}"
     );
     assert_eq!(short.in_use_by(MemoryOwner::Query), 0);
+    let included = local
+        .prop_index_cursor(
+            Bound::Included(&lo[..]),
+            Bound::Included(&hi[..]),
+            Some(&governor),
+        )
+        .unwrap();
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), required + 1);
+    drop(included);
     drop(write);
     owned.close().unwrap();
 }

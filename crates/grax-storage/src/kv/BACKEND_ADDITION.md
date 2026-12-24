@@ -158,7 +158,7 @@ it names the alias only in expression position.
 
 ### Neutral data types
 
-`CfId` (24 persisted families), `FamilyDescriptor`, `Codec`, `LogicalValue` and the engine-error
+`CfId` (25 persisted families), `FamilyDescriptor`, `Codec`, `LogicalValue` and the engine-error
 translation into `StorageError` are plain data and functions, not traits or aliases, so the table does
 not check them. The backend keeps its own layout and translation in `kv/rocks_impl/`: column-family
 names (sourced from the same descriptors) and error translation. Integer keys are big-endian bytes,

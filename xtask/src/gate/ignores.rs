@@ -33,7 +33,14 @@ pub fn expected_ignored(leg: RuntimeLeg) -> Vec<&'static str> {
 
 fn run_by_hand(leg: RuntimeLeg) -> &'static [&'static str] {
     match leg {
-        RuntimeLeg::Workspace => &[CHECKED_CORPUS_WRITER, EVIDENCE_PROBE],
+        RuntimeLeg::Workspace => &[
+            CHECKED_CORPUS_WRITER,
+            EVIDENCE_PROBE,
+            REPLAY_IMDB_EDGE_BY_EDGE,
+            REPLAY_IMDB_BULK,
+            REPLAY_GRAXBENCH_EDGE_BY_EDGE,
+            REPLAY_GRAXBENCH_BULK,
+        ],
         RuntimeLeg::Bench => &[BENCH_NEO4J_DIFFERENTIAL],
         RuntimeLeg::Query | RuntimeLeg::ControlTest => &[],
     }
@@ -44,6 +51,16 @@ const CHECKED_CORPUS_WRITER: &str = "grax-wire::fixture_corpus regenerate_checke
 
 /// The memory evidence probe: run by hand, with its opt-in variables, on a supervised host.
 const EVIDENCE_PROBE: &str = "grax-storage::workload_evidence evidence_probe";
+
+/// The four cases of the frozen-workload replay: run once by hand, each building a store of
+/// 1,628,665 nodes.
+const REPLAY_IMDB_EDGE_BY_EDGE: &str =
+    "grax-storage::frozen_replay replay_frozen_prefix_imdb_edge_by_edge";
+const REPLAY_IMDB_BULK: &str = "grax-storage::frozen_replay replay_frozen_prefix_imdb_bulk_ingest";
+const REPLAY_GRAXBENCH_EDGE_BY_EDGE: &str =
+    "grax-storage::frozen_replay replay_frozen_prefix_graxbench_edge_by_edge";
+const REPLAY_GRAXBENCH_BULK: &str =
+    "grax-storage::frozen_replay replay_frozen_prefix_graxbench_bulk_ingest";
 
 /// The differential against a live Neo4j server, which the bench leg does not have.
 pub const BENCH_NEO4J_DIFFERENTIAL: &str =
@@ -299,13 +316,17 @@ mod tests {
             run_by_hand(RuntimeLeg::Workspace),
             [
                 "grax-wire::fixture_corpus regenerate_checked_corpus",
-                EVIDENCE_PROBE
+                EVIDENCE_PROBE,
+                REPLAY_IMDB_EDGE_BY_EDGE,
+                REPLAY_IMDB_BULK,
+                REPLAY_GRAXBENCH_EDGE_BY_EDGE,
+                REPLAY_GRAXBENCH_BULK,
             ]
         );
         assert_eq!(run_by_hand(RuntimeLeg::Bench), [BENCH_NEO4J_DIFFERENTIAL]);
         assert!(run_by_hand(RuntimeLeg::Query).is_empty());
         assert!(run_by_hand(RuntimeLeg::ControlTest).is_empty());
-        // Together the legs hold the three run by hand and every entry of the two named lists, each
+        // Together the legs hold the seven run by hand and every entry of the two named lists, each
         // in one leg and once.
         let mut all = Vec::new();
         for leg in RuntimeLeg::ALL {
@@ -315,7 +336,7 @@ mod tests {
         }
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(unique.len(), all.len());
-        assert_eq!(all.len(), 3 + COPY_CONTRACT.len() + OPEN_DIFFERENCES.len());
+        assert_eq!(all.len(), 7 + COPY_CONTRACT.len() + OPEN_DIFFERENCES.len());
         assert!(expected_ignored(RuntimeLeg::ControlTest).is_empty());
     }
 
@@ -398,7 +419,7 @@ mod tests {
                 } else if reason.starts_with(DEFECT_REASON) {
                     "open difference"
                 } else {
-                    // Only the two recorded by identity below may give any other reason.
+                    // Only those recorded by identity below may give any other reason.
                     "run by hand"
                 };
                 marked.push((owner.to_owned(), name, list));
@@ -420,6 +441,10 @@ mod tests {
                 CHECKED_CORPUS_WRITER,
                 EVIDENCE_PROBE,
                 BENCH_NEO4J_DIFFERENTIAL,
+                REPLAY_IMDB_EDGE_BY_EDGE,
+                REPLAY_IMDB_BULK,
+                REPLAY_GRAXBENCH_EDGE_BY_EDGE,
+                REPLAY_GRAXBENCH_BULK,
             ],
             "run by hand",
         ));

@@ -203,6 +203,10 @@ impl Scan {
             self.position = Position::Done;
             return Err(error);
         }
+        if let Err(error) = self.latch.forced_read() {
+            self.position = Position::Done;
+            return Err(error);
+        }
         match std::mem::replace(&mut self.position, Position::Running) {
             Position::Done => {
                 self.position = Position::Done;

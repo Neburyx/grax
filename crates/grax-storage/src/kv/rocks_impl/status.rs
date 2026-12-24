@@ -166,6 +166,15 @@ impl WriteLatch {
         self.classify(&error.kind(), error.as_ref(), site)
     }
 
+    /// Asked by every read before it goes to the engine: fails while a test forces reads to.
+    pub(super) fn forced_read(&self) -> Result<(), StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if self.read_failure_forced() {
+            return Err(self.classify(&ErrorKind::IOError, "IO error: forced", Site::Read));
+        }
+        Ok(())
+    }
+
     pub(super) fn classify(&self, kind: &ErrorKind, message: &str, site: Site) -> StorageError {
         let failure = classify(kind, message, site);
         if site.is_commit() && *kind == ErrorKind::IOError {

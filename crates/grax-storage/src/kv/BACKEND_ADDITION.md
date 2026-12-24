@@ -232,10 +232,10 @@ call). The armed status replaces that result and is classified at the step's own
 status of that kind would be. Its count is of steps of the armed kind, across the passes of a run
 and across runs, and it fires once.
 
-The figures of a maintenance report are consulted per family: an armed answer replaces the engine's
-reading of one of the three summed properties at one family (a value, no value, or a failed
-reading), and a separate answer replaces the disk headroom. Answers persist until replaced; a
-reading with none is the engine's.
+The summed figures, of a maintenance report and of the store's signals, are consulted per family:
+an armed answer replaces the engine's reading of one of the six summed properties at one family (a
+value, no value, or a failed reading), and a separate answer replaces the disk headroom. Answers
+persist until replaced; a reading with none is the engine's.
 
 The one-shot commit failure holds one slot with two forms: a payload returned verbatim, or a neutral status
 kind with a message that the backend classifies as it would a real status at its commit. A later arm of

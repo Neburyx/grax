@@ -4,6 +4,7 @@ use std::path::Path;
 
 use std::time::Instant;
 
+use grax_core::CancellationToken;
 use rocksdb::{properties::ESTIMATE_LIVE_DATA_SIZE, WaitForCompactOptions};
 
 use crate::{
@@ -107,21 +108,26 @@ impl DatabaseOwner for RocksDatabaseOwner {
     }
 
     /// Flushes and compacts every family until a pass leaves the table-file layout as it found
-    /// it, in at most eight passes. A flush error, and a compaction failure the engine records as
-    /// a background error, are returned, and win over a stop. Refused while a snapshot lease is
-    /// alive, before the limit is looked at.
+    /// it, in at most eight passes. A failure of a step this run started (a flush error, or a
+    /// compaction failure the engine records as a background error) is returned and wins over a
+    /// stop. A stop before a compaction does not ask the engine for background errors. Refused
+    /// while a snapshot lease is alive, before the limit is looked at.
     ///
-    /// The limit is checked before each step, the first one included, and so before each pass
-    /// after the first. A run that stops reports the pass, the family and the kind of step it did
-    /// not start, and whether the table files changed since it began; the step that was running is
-    /// finished first.
+    /// The limit and the token are checked before each step, the first one included, and so before
+    /// each pass after the first; a step is not interrupted. A run that stops reports the pass, the
+    /// family and the kind of step it did not start, and whether the table files changed since it
+    /// began; the step that was running is finished first.
     ///
     /// `AlreadyAtFixedPoint` here means that a flush and a manual compaction pass of every family
     /// completed with no recorded background error and no change in the live table-file list. It
     /// is weaker than a proof that nothing was left to compact: the engine can decline or abort a
     /// manual compaction without recording an error, and the pinned binding does not expose the
     /// status of a compaction call.
-    fn maintain_until(&self, limit: Option<Instant>) -> Result<RunEnd, StorageError> {
+    fn maintain_until(
+        &self,
+        limit: Option<Instant>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<RunEnd, StorageError> {
         if self.leases.live() > 0 {
             return Err(StorageError::Busy {
                 reason: "maintenance requires that no snapshot lease is alive".to_owned(),
@@ -129,13 +135,13 @@ impl DatabaseOwner for RocksDatabaseOwner {
         }
         #[cfg(any(test, feature = "fault-injection"))]
         self.pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::InRun);
-        let mut control = RunControl::new(limit);
-        // A run whose limit has already run out stops before its first step even when the files
-        // cannot be listed: the stop is kept, and whether the files changed is then unknown. A run
-        // with time left that cannot list them fails, before any step.
+        let mut control = RunControl::new(limit).cancelled_by(cancel);
+        // A run that may not start a step, its limit spent or its token cancelled, stops before its
+        // first one even when the files cannot be listed: the stop is kept, and whether the files
+        // changed is then unknown. Any other run that cannot list them fails, before any step.
         let baseline = match self.table_files() {
             Ok(files) => Some(files),
-            Err(_) if control.is_expired() => None,
+            Err(_) if control.must_stop() => None,
             Err(error) => return Err(error),
         };
         let outcome = maintain_to_fixed_point(|| self.maintenance_pass(&mut control))?;
@@ -282,10 +288,11 @@ fn layout_rejection(finding: LayoutFinding) -> StorageError {
 /// A step a run did not start: the pass, the family and the kind of step.
 type Stop = (u32, CfId, RunStage);
 
-/// What a run carries from one pass to the next: its limit, the pass it is in, and where it
-/// stopped.
+/// What a run carries from one pass to the next: its limit and token, the pass it is in, and
+/// where it stopped.
 pub(super) struct RunControl {
     limit: Option<Instant>,
+    cancel: Option<CancellationToken>,
     pass: u32,
     stop: Option<Stop>,
 }
@@ -294,35 +301,50 @@ impl RunControl {
     fn new(limit: Option<Instant>) -> Self {
         Self {
             limit,
+            cancel: None,
             pass: 0,
             stop: None,
         }
     }
 
-    /// Makes the limit run out now.
-    #[cfg(any(test, feature = "fault-injection"))]
-    pub(super) fn run_out(&mut self) {
-        self.limit = Some(Instant::now());
+    /// The run also stops once `cancel`, if any, is cancelled.
+    fn cancelled_by(mut self, cancel: Option<&CancellationToken>) -> Self {
+        self.cancel = cancel.cloned();
+        self
     }
 
-    /// Whether the limit has run out.
-    fn is_expired(&self) -> bool {
+    /// Makes the run stop at its next check: cancels its token if it has one, and otherwise makes
+    /// the limit run out now.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) fn run_out(&mut self) {
+        match &self.cancel {
+            Some(cancel) => cancel.cancel(),
+            None => self.limit = Some(Instant::now()),
+        }
+    }
+
+    /// Whether the limit has run out or the token is cancelled.
+    fn must_stop(&self) -> bool {
         self.limit.is_some_and(|limit| Instant::now() >= limit)
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
 
     /// Whether the step may start. A step that may not is recorded as where the run stopped.
     fn admit(&mut self, family: CfId, stage: RunStage) -> bool {
-        let expired = self.is_expired();
-        if expired {
+        let stopped = self.must_stop();
+        if stopped {
             self.stop = Some((self.pass, family, stage));
         }
-        !expired
+        !stopped
     }
 }
 
-/// Begins a pass: numbers it and checks the limit for the pass's first step before the table files
-/// are listed, so a run whose limit has run out stops even when the listing would fail. Returns
-/// the listing, or `None` when the run stopped.
+/// Begins a pass: numbers it and checks the limit and the token for the pass's first step before
+/// the table files are listed, so a run that must stop does so even when the listing would fail.
+/// Returns the listing, or `None` when the run stopped.
 fn start_pass<T>(
     control: &mut RunControl,
     inventory: impl FnOnce() -> Result<T, StorageError>,
@@ -355,9 +377,9 @@ fn stopped_at(
 
 impl RocksDatabaseOwner {
     /// One flush step and one compaction step of every family, in the order of the families, each
-    /// started only if the run's limit allows it. A pass that stops returns `false`. Whether the
-    /// pass changed anything is read from the engine's table-file list before and after, never
-    /// assumed. A step that fails ends the pass with its error.
+    /// started only if the run's limit and token allow it. A pass that stops returns `false`.
+    /// Whether the pass changed anything is read from the engine's table-file list before and
+    /// after, never assumed. A step that fails ends the pass with its error.
     fn maintenance_pass(&self, control: &mut RunControl) -> Result<bool, StorageError> {
         let Some(before) = start_pass(control, || self.table_files())? else {
             return Ok(false);
@@ -367,6 +389,8 @@ impl RocksDatabaseOwner {
                 return Ok(false);
             }
             self.flush_step(family)?;
+            #[cfg(any(test, feature = "fault-injection"))]
+            self.pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::BetweenSteps);
             if !self.admit_step(control, family, RunStage::Compaction) {
                 return Ok(false);
             }
@@ -375,8 +399,8 @@ impl RocksDatabaseOwner {
         Ok(before != self.table_files()?)
     }
 
-    /// Checks the limit before a step. A test can arm the run to run out right after a step of a
-    /// kind has passed this check, so the step runs and the next check stops.
+    /// Checks the limit and the token before a step. A test can arm the run to run out right after
+    /// a step of a kind has passed this check, so the step runs and the next check stops.
     fn admit_step(&self, control: &mut RunControl, family: CfId, stage: RunStage) -> bool {
         let admitted = control.admit(family, stage);
         #[cfg(any(test, feature = "fault-injection"))]
@@ -744,14 +768,14 @@ mod tests {
         let snapshot = owner.begin_read().unwrap();
         // The public path refuses earlier, so only the owner shows that a live lease beats a limit
         // that has already run out.
-        let outcome = owner.maintain_until(Some(Instant::now()));
+        let outcome = owner.maintain_until(Some(Instant::now()), None);
         assert!(
             matches!(outcome, Err(StorageError::Busy { .. })),
             "{outcome:?}"
         );
         drop(snapshot);
         assert!(matches!(
-            owner.maintain_until(Some(Instant::now())).unwrap(),
+            owner.maintain_until(Some(Instant::now()), None).unwrap(),
             RunEnd::Stopped(_)
         ));
     }
@@ -791,6 +815,26 @@ mod tests {
         // All eight passes may run; a limit that runs out in the eighth stops nothing either.
         let (outcome, stop) = stub_run(8, 8);
         assert_eq!((outcome, stop), (MaintenanceOutcome::WorkPerformed, None));
+    }
+
+    #[test]
+    fn a_token_cancelled_in_the_last_step_of_a_changing_pass_stops_the_next_pass() {
+        let token = CancellationToken::new();
+        let mut control = RunControl::new(None).cancelled_by(Some(&token));
+        maintain_to_fixed_point(|| {
+            control.pass += 1;
+            for family in CfId::ALL {
+                for stage in [RunStage::Flush, RunStage::Compaction] {
+                    if !control.admit(family, stage) {
+                        return Ok(false);
+                    }
+                }
+            }
+            token.cancel();
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(control.stop, Some((2, CfId::Meta, RunStage::Flush)));
     }
 
     #[test]

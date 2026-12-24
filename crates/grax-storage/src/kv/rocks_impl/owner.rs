@@ -245,6 +245,12 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.native_sync_log()
     }
 
+    fn request_flush(&self) -> Result<(), StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.close_flush_hook()?;
+        self.native_request_flush()
+    }
+
     fn wait_background(&self, timeout_micros: u64) -> Result<(), WaitFailure> {
         #[cfg(any(test, feature = "fault-injection"))]
         self.close_wait_hook()?;

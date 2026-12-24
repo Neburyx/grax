@@ -339,6 +339,28 @@ pub struct IndexScheduler {
     reservation: Mutex<Option<Reservation>>,
 }
 
+/// How the next scheduler start on a thread fails.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulerStartFault {
+    /// The start returns an I/O error once it has its claim and reservation.
+    Fail,
+    /// The start panics once its worker runs.
+    Panic,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static NEXT_START_FAULT: std::cell::Cell<Option<SchedulerStartFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Make the next scheduler start on the calling thread fail as `fault` says. Later ones are whole.
+#[cfg(any(test, feature = "fault-injection"))]
+pub fn arm_scheduler_start_fault_for_test(fault: SchedulerStartFault) {
+    NEXT_START_FAULT.set(Some(fault));
+}
+
 impl IndexScheduler {
     /// Spawn with [`SchedulerConfig::default`].
     pub fn spawn(db: Arc<Database>) -> Result<Self, StorageError> {
@@ -367,6 +389,10 @@ impl IndexScheduler {
                 reason: "the scheduler segment size must be at least one entry",
             });
         }
+        #[cfg(any(test, feature = "fault-injection"))]
+        let fault = NEXT_START_FAULT.take();
+        #[cfg(any(test, feature = "fault-injection"))]
+        let inject_spawn_failure = inject_spawn_failure || fault == Some(SchedulerStartFault::Fail);
         let shared = Arc::new(SchedulerShared::new());
 
         // Step 1: claim the singleton BEFORE reserving or spawning (race-free at the storage seam).
@@ -413,7 +439,14 @@ impl IndexScheduler {
         };
 
         match build() {
-            Ok(sched) => Ok(sched),
+            Ok(sched) => {
+                // Unwinding drops the scheduler, which has to give back everything it holds.
+                #[cfg(any(test, feature = "fault-injection"))]
+                if fault == Some(SchedulerStartFault::Panic) {
+                    panic!("injected scheduler start panic");
+                }
+                Ok(sched)
+            }
             Err(e) => {
                 // Release the singleton claim (and let the local reservation, if any, drop) so no
                 // claim, thread, or reservation remains after a failed start.
@@ -1285,6 +1318,39 @@ mod phase5_tests {
         signal.notify();
         waiter.join().unwrap();
         assert!(returned.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn an_armed_start_fault_fires_once_and_leaves_nothing_held() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("armed-start").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        let held = db.governor().in_use();
+        for fault in [SchedulerStartFault::Fail, SchedulerStartFault::Panic] {
+            arm_scheduler_start_fault_for_test(fault);
+            let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                IndexScheduler::spawn(db.clone()).map(drop)
+            }));
+            match (fault, started) {
+                (SchedulerStartFault::Fail, Ok(Err(StorageError::Io(message)))) => {
+                    assert!(message.contains("injected"), "{message}");
+                }
+                (SchedulerStartFault::Panic, Err(payload)) => assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"injected scheduler start panic")
+                ),
+                (_, other) => panic!("{fault:?}: {other:?}"),
+            }
+            assert_eq!(db.governor().in_use(), held, "{fault:?}");
+            IndexScheduler::spawn(db.clone())
+                .unwrap_or_else(|error| panic!("{fault:?} a second start: {error}"))
+                .close();
+            assert_eq!(db.governor().in_use(), held, "{fault:?}");
+        }
     }
 
     /// A failure *after* the singleton claim is taken (an injected thread-start failure) releases the

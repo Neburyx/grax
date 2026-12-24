@@ -3612,6 +3612,84 @@ mod phase5_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn resent_write_is_refused_after_newer_reads_and_a_long_wait() {
+        let db = TemporaryDatabase::create("resent-write");
+        let baseline_nodes = db.storage().node_count().expect("baseline node count");
+        let config = ServerConfig {
+            max_retained_queries: 4,
+            ..ServerConfig::default()
+        };
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            config,
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let app = router(Arc::clone(&service), 1_000_000);
+        let send = |id: u8, statement: &str, mode: WireExecutionMode| {
+            let request = WireRequest {
+                query_handle: WireQueryHandle::from_bytes([id; 16]),
+                requested_deadline: None,
+                statement: statement.to_owned(),
+                params: BTreeMap::new(),
+                mode,
+                framing: WireFramingPreference::Json,
+                format_version: WIRE_VERSION,
+            };
+            let app = app.clone();
+            let service = Arc::clone(&service);
+            let body = to_json(&request).expect("encode query");
+            async move {
+                let response = app
+                    .oneshot(json_post("/query", body))
+                    .await
+                    .expect("query route");
+                // The lane retires the handle explicitly, with the last owner's drop as the fallback;
+                // either can follow the response.
+                let handle = QueryHandle::from_wire(WireQueryHandle::from_bytes([id; 16]));
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while service.query_state_for_test(&handle)
+                        == crate::query_registry::QueryEntryState::Active
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("query retires");
+                response.status()
+            }
+        };
+        let create = "CREATE (:ResentWrite)";
+        let node_count = || db.storage().node_count().expect("node count") - baseline_nodes;
+
+        assert_eq!(
+            send(1, create, WireExecutionMode::Write).await,
+            StatusCode::OK
+        );
+        for read in 2..10 {
+            assert_eq!(
+                send(read, "RETURN 1 AS n", WireExecutionMode::Read).await,
+                StatusCode::OK
+            );
+        }
+        crate::query_registry::advance_system_clock_for_test(Duration::from_secs(305));
+        assert_eq!(
+            send(1, create, WireExecutionMode::Write).await,
+            http_status_for(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(node_count(), 1);
+
+        // Past the window the handle is forgotten, which shows the refusal above was the window's.
+        crate::query_registry::advance_system_clock_for_test(Duration::from_secs(55));
+        assert_eq!(
+            send(1, create, WireExecutionMode::Write).await,
+            StatusCode::OK
+        );
+        assert_eq!(node_count(), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn requested_deadline_http_adapter_validates_before_registration() {
         let db = TemporaryDatabase::create("deadline-policy");
         let service = ExecutionService::start_with_test_hooks(

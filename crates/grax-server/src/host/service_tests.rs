@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -110,7 +111,10 @@ in_a_child!(a_run_starts_the_service_and_stops_it_cleanly, clean_run);
 fn clean_run() {
     let fixture = Fixture::new("clean");
     let (run, lines) = run(&fixture, |input| {
-        serving(input, |service| async move { commit(&service, 2).await });
+        serving(input, |service| async move {
+            assert_eq!(service.backup_root(), None);
+            commit(&service, 2).await;
+        });
     });
     assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
     let report = run.shutdown_report().expect("a service was stopped");
@@ -126,6 +130,44 @@ fn clean_run() {
     assert!(run.late_close().is_none());
     ends_with(&lines, &["event=database_close status=released"]);
     assert_holds(&fixture, 2);
+}
+
+in_a_child!(the_configured_backup_root_reaches_the_service, rooted_run);
+
+fn rooted_run() {
+    let fixture = Fixture::new("backup-root");
+    let root = fixture.root.join("backups");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        fixture.root.join("grax.toml"),
+        "config_version = 1\n[storage]\nbackup_root = \"backups\"\n",
+    )
+    .unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    let kept = Arc::clone(&seen);
+    let error = Captured::default();
+    let mut input = input(&fixture.root, &["--config", "grax.toml"], &error);
+    serving(&mut input, |service| async move {
+        let other = PathBuf::from("other");
+        assert_eq!(service.adopt_backup_root(other.clone()), Err(other));
+        *kept.lock().unwrap() = service.backup_root().map(Path::to_path_buf);
+    });
+
+    let run = run_host(input);
+
+    assert_eq!(run.exit_class(), ExitClass::Clean, "{:?}", error.lines());
+    assert_eq!(seen.lock().unwrap().take(), Some(root));
+}
+
+#[test]
+fn a_service_not_started_hosted_takes_no_backup_root() {
+    let fixture = Fixture::new("unhosted-root");
+    let database = Database::create(fixture.database()).unwrap();
+    let service = ExecutionService::start(database, Default::default()).unwrap();
+    let root = fixture.root.clone();
+
+    assert_eq!(service.adopt_backup_root(root.clone()), Err(root));
+    assert_eq!(service.backup_root(), None);
 }
 
 in_a_child!(a_refused_service_start_closes_the_database, refused_start);

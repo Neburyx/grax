@@ -101,6 +101,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
         Ok(RocksWriteSession::begin(self))
     }
 
+    fn admit_write(&self) -> Result<(), StorageError> {
+        self.latch.admit_write()
+    }
+
     /// Flushes and compacts every family until a pass leaves the table-file layout as it found
     /// it, in at most eight passes. A flush error, and a compaction failure the engine records as
     /// a background error, are returned, and win over a stop. Refused while a snapshot lease is

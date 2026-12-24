@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rocksdb::ErrorKind;
 
-use crate::StorageError;
+use crate::{kv::latch::WriteLatch, StorageError};
 
 /// Where in the adapter the failing engine call sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +152,22 @@ impl<'a> Site<'a> {
 
 pub(super) fn engine_status(error: &rocksdb::Error, site: Site) -> StorageError {
     classify(&error.kind(), error.as_ref(), site)
+}
+
+/// The classification of a status raised while a store is held, which the store's latch records.
+impl WriteLatch {
+    pub(super) fn engine_status(&self, error: &rocksdb::Error, site: Site) -> StorageError {
+        let failure = engine_status(error, site);
+        self.record(&failure);
+        failure
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) fn classify(&self, kind: &ErrorKind, message: &str, site: Site) -> StorageError {
+        let failure = classify(kind, message, site);
+        self.record(&failure);
+        failure
+    }
 }
 
 /// The engine's text for a full device sits at the subcode position, right after the status type

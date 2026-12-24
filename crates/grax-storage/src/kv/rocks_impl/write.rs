@@ -140,25 +140,28 @@ impl WriteSession for RocksWriteSession<'_> {
     /// Nothing is applied when the stored counter is malformed or at its maximum.
     fn commit(self) -> Result<u64, CommitError> {
         let meta = self.owner.family_handle(CfId::Meta)?;
+        let latch = &self.owner.latch;
         let current = self
             .txn
             .get_for_update_cf(&meta, tables::M_COMMIT_SEQ, true)
-            .map_err(|error| engine_status(&error, Site::Write))?
+            .map_err(|error| latch.engine_status(&error, Site::Write))?
             .map(|bytes| decode_commit_seq(&bytes))
             .transpose()?
             .unwrap_or(0);
-        let next = current
-            .checked_add(1)
-            .ok_or(StorageError::CommitSequenceExhausted)?;
+        let next = current.checked_add(1).ok_or_else(|| {
+            let exhausted = StorageError::CommitSequenceExhausted;
+            latch.record(&exhausted);
+            exhausted
+        })?;
         self.txn
             .put_cf(&meta, tables::M_COMMIT_SEQ, next.to_be_bytes())
-            .map_err(|error| engine_status(&error, Site::Write))?;
+            .map_err(|error| latch.engine_status(&error, Site::Write))?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.owner.before_commit(&self.txn)?;
         // Every error of the engine's own commit leaves the outcome unknown: one status covers both
         // the validation, which writes nothing, and the write after it.
         self.txn.commit().map_err(|error| CommitError {
-            error: engine_status(&error, Site::Commit),
+            error: latch.engine_status(&error, Site::Commit),
             outcome: CommitOutcome::Unknown,
         })?;
         #[cfg(any(test, feature = "fault-injection"))]
@@ -579,6 +582,8 @@ mod tests {
             error,
             StorageError::Corrupt(reason) if reason == "meta[commit_seq] not 8 bytes"
         ));
+        // Grax's own check on one row says nothing about the store.
+        assert!(owner.admit_write().is_ok());
         assert_eq!(
             raw_get(&owner.inner, CfId::Nodes, &1u64.to_be_bytes()),
             None
@@ -610,6 +615,11 @@ mod tests {
         let error = expect_err(session.commit());
         assert!(matches!(error, StorageError::CommitSequenceExhausted));
         assert_eq!(error.code(), grax_core::ErrorCode::CapacityError);
+        assert!(matches!(
+            owner.admit_write(),
+            Err(StorageError::WriteRefused { cause })
+                if matches!(*cause, StorageError::CommitSequenceExhausted)
+        ));
         assert_eq!(
             raw_get(&owner.inner, CfId::Nodes, &1u64.to_be_bytes()),
             None

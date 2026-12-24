@@ -248,13 +248,17 @@ impl RocksDatabaseOwner {
             Some(CommitFailure::Status { kind, message }) => {
                 // Always at the commit site, also when the plan is consumed by the initialization
                 // commit, so the guarded call at both commit sites stays as it is.
-                return Err(classify(&engine_kind(kind), &message, Site::Commit));
+                return Err(self
+                    .latch
+                    .classify(&engine_kind(kind), &message, Site::Commit));
             }
         }
         // A budget rejects only a length above what remains, so the charge must never be zero: the
         // pending batch has a positive size even for the smallest commit.
         if plan.check_no_space_budget(txn.get_writebatch().size_in_bytes() as u64) {
-            return Err(StorageError::NoSpace);
+            let full = StorageError::NoSpace;
+            self.latch.record(&full);
+            return Err(full);
         }
         if plan.check_intermittent_failure() {
             return Err(StorageError::Io(

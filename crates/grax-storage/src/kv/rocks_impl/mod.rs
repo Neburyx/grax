@@ -42,7 +42,7 @@ use std::{path::Path, sync::Arc};
 
 use rocksdb::{BoundColumnFamily, OptimisticTransactionOptions, WriteOptions};
 
-use crate::StorageError;
+use crate::{kv::latch::WriteLatch, StorageError};
 
 #[cfg(any(test, feature = "fault-injection"))]
 use super::fault::OpenRecordStep;
@@ -72,6 +72,7 @@ pub(crate) struct RocksDatabaseOwner {
     /// The cache and write-buffer manager the engine was opened with.
     resources: definitions::StoreResources,
     leases: Arc<LeaseRegistry>,
+    latch: WriteLatch,
     /// Writes refused because a cursor or read was live on the session, over every session.
     #[cfg(any(test, feature = "fault-injection"))]
     refused_writes: Arc<std::sync::atomic::AtomicU64>,
@@ -234,6 +235,7 @@ impl RocksDatabaseOwner {
             inner: Arc::new(inner),
             resources,
             leases: Arc::default(),
+            latch: WriteLatch::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             refused_writes: Arc::default(),
             #[cfg(any(test, feature = "fault-injection"))]

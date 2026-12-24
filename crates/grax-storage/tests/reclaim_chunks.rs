@@ -530,6 +530,50 @@ fn a_refused_admission_after_a_skip_is_what_the_call_returns() {
     );
 }
 
+/// The failure that latches the store arrives between two chunks: what the first confirmed is kept,
+/// and the refused chunk changed nothing.
+#[test]
+fn a_refusal_between_chunks_keeps_what_was_confirmed() {
+    let (owned, plan, all) = planned("reclaim-latched");
+    let db = owned.handle();
+    let armed = plan.clone();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let (seen, in_the_gap) = mpsc::channel();
+    in_gap(db, 1, move |db| {
+        armed.arm_next_commit_failure_with_status(
+            FaultStatusKind::Io,
+            "IO error: No space left on device: planted",
+        );
+        let failed = db.create_node(vec![], Default::default());
+        assert!(matches!(failed, Err(StorageError::NoSpace)), "{failed:?}");
+        // A cancelled wait must not hide the refusal.
+        token.cancel();
+        seen.send(db.commit_seq().unwrap()).unwrap();
+    });
+
+    let result = db.reclaim_failed_generations_controlled_for_test(&cancel);
+
+    let Err(StorageError::PartialCompletion {
+        done: MaintenanceProgress::Reclaimed(ids),
+        outcome: CommitOutcome::Definite,
+        cause,
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert!(
+        matches!(&*cause, StorageError::WriteRefused { cause }
+            if matches!(**cause, StorageError::NoSpace)),
+        "{cause:?}"
+    );
+    assert_eq!(db.commit_seq().unwrap(), in_the_gap.try_recv().unwrap());
+    retired(db, &ids, &all[..1]);
+    assert_eq!(states(db, all), [Gone, Left, Left]);
+    assert_eq!(staged(db), 0);
+    owned.close().unwrap();
+}
+
 #[test]
 fn a_cancellation_after_a_skip_and_a_commit_is_what_the_call_returns() {
     let cause = stopped_after_a_skip("reclaim-skip-cancel", |_, cancel| cancel.cancel());

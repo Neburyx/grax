@@ -2221,7 +2221,11 @@ impl Database {
     /// writes (read-your-own-writes, ADR-065); `commit_seq` advances by one at commit. This is the
     /// uncancelled/no-deadline embedded convenience wrapper over the one controlled write machinery
     /// (an inert control context) — there is no second gate or bypass path.
+    ///
+    /// Once a failure has said the store can no longer write, this and every other write entrance
+    /// answer [`StorageError::WriteRefused`] until the store is reopened.
     pub fn begin_write(&self) -> Result<WriteTxn<'_>, StorageError> {
+        self.core.owner.admit_write()?;
         let permit = self
             .core
             .gate
@@ -2232,7 +2236,9 @@ impl Database {
     /// Begin an explicit write transaction that is cancellable and/or deadline-bounded *while waiting
     /// for the shared write lane* (Phase 5 Slice 03, ADR-025/037/049). A cancelled token or expired
     /// deadline observed before the permit is acquired fails with typed [`StorageError::Cancelled`] /
-    /// [`StorageError::DeadlineExceeded`] and never mutates. The same token/deadline is re-checked
+    /// [`StorageError::DeadlineExceeded`] and never mutates, except that once the store can no longer
+    /// write the answer is [`StorageError::WriteRefused`], whatever the token or deadline says. The
+    /// same token/deadline is re-checked
     /// **once**, immediately before durable commit begins in [`WriteTxn::commit`]; once the durable
     /// commit/fsync starts it is never interrupted or reinterpreted (a durable success is never turned
     /// into cancellation/timeout). Uses the identical permit and commit machinery as [`begin_write`],
@@ -2254,6 +2260,7 @@ impl Database {
         cancel: &CancellationToken,
         deadline: Option<Deadline>,
     ) -> Result<WriteTxn<'_>, StorageError> {
+        self.core.owner.admit_write()?;
         let permit = self
             .core
             .gate
@@ -2298,6 +2305,7 @@ impl Database {
                 cap: self.core.governor.cap(),
             }));
         }
+        self.core.owner.admit_write()?;
         let permit = self
             .core
             .gate
@@ -2330,6 +2338,8 @@ impl Database {
                 "injected store begin_write failure (test)".to_string(),
             ));
         }
+        // The latch may have been set while this writer waited for the permit.
+        self.core.owner.admit_write()?;
         let session = self.core.owner.begin_write()?;
         let reg_id = self.core.txn_registry.register(TxnKind::Write, 0)?;
         Ok(WriteTxn {
@@ -2823,7 +2833,9 @@ impl Database {
     /// ([`WriteLimits::max_write_mutations`], [`WriteLimits::max_write_bytes`]) ask for, with the
     /// write lane released between them. Each is read again in the transaction that retires it: one
     /// that is no longer `Failed`, or whose job record is gone, is left alone. One that fails after
-    /// the listing waits for the next call. With nothing to retire no write transaction is opened.
+    /// the listing waits for the next call. With nothing to retire no write transaction is opened,
+    /// but once the store can no longer write the call is refused with
+    /// [`StorageError::WriteRefused`] before anything is read, whatever there is to retire.
     ///
     /// A generation whose own writes do not fit a limit is left `Failed`, with no job id taken for
     /// it, and the others are still retired. Once the whole list has been gone through, the call
@@ -2887,6 +2899,8 @@ impl Database {
         &self,
         cancel: Option<&CancellationToken>,
     ) -> Result<Vec<IndexJobId>, StorageError> {
+        // Before the candidates are read, so a failed store answers with the refusal.
+        self.core.owner.admit_write()?;
         let mut slot = None;
         match self.reclaim_failed_generations_inner(cancel, Some(&mut slot), None) {
             Ok(ids) => Ok(ids.map_or_else(Vec::new, |ids| ids.items)),
@@ -3071,7 +3085,8 @@ impl Database {
     /// wait for the next call. The result counts the rows this call deleted. Under limits that admit
     /// not even one deletion, the first deletion a call attempts refuses it with
     /// [`StorageError::WriteTooLarge`], nothing deleted; a call that finds nothing to delete still
-    /// returns `Ok(0)`.
+    /// returns `Ok(0)`, unless the store can no longer write, when it is refused with
+    /// [`StorageError::WriteRefused`] before anything is read.
     /// A cheap read-only pre-check skips opening a write transaction on a tick where the bound
     /// already holds, which is the common case once a database is caught up.
     ///
@@ -3112,6 +3127,8 @@ impl Database {
 
     /// The public call, with `cancel` on every wait for the write lane.
     fn prune_reporting(&self, cancel: Option<&CancellationToken>) -> Result<u64, StorageError> {
+        // Before the candidates are read, as for reclamation.
+        self.core.owner.admit_write()?;
         let mut slot = None;
         self.prune_in_chunks(cancel, Some(&mut slot), None)
             .map_err(|stop| {

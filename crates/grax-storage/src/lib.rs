@@ -123,6 +123,7 @@ use grax_core::{
 /// |---|---|
 /// | request-scoped | `Io`, `Codec`, `UnsupportedFile`, `MigrationRequired`, `TargetExists`, `MissingEndpoint`, `MissingNode`, `MissingEdge`, `NodeHasEdges`, `CounterOverflow`, `DatabaseBusy`, `Busy`, `BulkIngestActive`, `Cancelled`, `DeadlineExceeded`, `SchedulerAlreadyRunning`, `MemoryConfigInvalid`, `WriteTooLarge`, `InvalidArgument`, `IndexEncodingError`, `IndexAlreadyExists`, `IndexNotFound`, `IndexJobNotFound`, `Resource` |
 /// | store-degraded | `NoSpace`, `BackgroundFailure`, `WriteStopped`, `CommitSequenceExhausted` |
+/// | the class of its cause | `WriteRefused` |
 /// | by origin: store-unusable if the storage engine reported it, possibly one record only if a check Grax makes on its own rows did | `Corrupt` |
 ///
 /// `PartialCompletion` is in the class of its cause.
@@ -263,8 +264,8 @@ pub enum StorageError {
     IndexJobNotFound { job_id: IndexJobId },
     #[error(transparent)]
     Resource(#[from] grax_core::ResourceLimit),
-    /// The storage device has no space left. Store-degraded: writes keep failing until space is
-    /// freed.
+    /// The storage device has no space left. Store-degraded: writes on this handle are refused until
+    /// the store is reopened, and space must be freed first.
     #[error("the storage device has no space left")]
     NoSpace,
     /// A flush or compaction failed in the engine. The payload names the operation.
@@ -278,6 +279,13 @@ pub enum StorageError {
     /// before it stages the new counter value, so nothing is applied.
     #[error("the commit sequence counter is exhausted; no further commit can succeed")]
     CommitSequenceExhausted,
+    /// A write refused because an earlier failure, `cause`, said the store can no longer write. The
+    /// refused transaction, or the refused chunk of a maintenance call, did not reach the engine.
+    /// Only reopening the store admits writes again, though after
+    /// [`StorageError::CommitSequenceExhausted`] the admitted write's commit fails the same way.
+    /// `cause` is never itself `WriteRefused`, and [`StorageError::code`] gives its code.
+    #[error("writes are refused after an earlier failure: {cause}")]
+    WriteRefused { cause: Box<StorageError> },
 }
 
 /// The work a failed maintenance call had confirmed.
@@ -378,7 +386,8 @@ impl StorageError {
     /// is by discriminant only, per [`grax_core::ErrorCode`]'s own contract.
     pub const fn code(&self) -> grax_core::ErrorCode {
         match self {
-            StorageError::PartialCompletion { cause, .. } => cause.code(),
+            StorageError::PartialCompletion { cause, .. }
+            | StorageError::WriteRefused { cause } => cause.code(),
             StorageError::Io(_) => grax_core::ErrorCode::IoError,
             StorageError::Codec(_) => grax_core::ErrorCode::CodecError,
             StorageError::Corrupt(_) => grax_core::ErrorCode::Corruption,

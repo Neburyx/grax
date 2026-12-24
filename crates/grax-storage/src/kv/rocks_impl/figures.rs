@@ -9,11 +9,7 @@ use rocksdb::properties::{
     ESTIMATE_TABLE_READERS_MEM, SIZE_ALL_MEM_TABLES,
 };
 
-use super::{
-    definitions::family_names,
-    status::{engine_status, Site},
-    RocksDatabaseOwner,
-};
+use super::{definitions::family_names, status::Site, RocksDatabaseOwner};
 use crate::{Availability, Figure, StorageError};
 
 /// Reads one integer property of one family by name: `None` when the engine reports no value.
@@ -39,7 +35,7 @@ impl RocksDatabaseOwner {
             .ok_or_else(|| StorageError::Io(format!("column family {family} is not open")))?;
         self.inner
             .property_int_value_cf(&handle, property.as_c_str())
-            .map_err(|error| engine_status(&error, Site::Measure))
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))
     }
 
     /// The capacity every family's cache reports, checked against the configured budget.

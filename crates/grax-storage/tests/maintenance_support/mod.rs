@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use grax_core::{CancellationToken, Deadline, NodeId, PropKeyId, PropMap, Value};
+use grax_core::{NodeId, PropKeyId, PropMap, Value};
 use grax_storage::{
     Database, FaultPlan, LiveTableFile, MaintenanceError, MaintenanceLimits, StorageError,
 };
@@ -211,14 +211,9 @@ pub fn files_of(db: &Database, family: &str) -> usize {
     names(db).iter().filter(|(name, _)| name == family).count()
 }
 
-/// The write lane is free: a bounded acquisition succeeds at once and is rolled back. A leaked
-/// permit would make it fail, not hang.
+/// The write lane is free. Read from the gate, so it holds for a store that refuses writes.
 pub fn assert_lane_free(db: &Database) {
-    let deadline = Deadline::after(Duration::from_secs(5));
-    let txn = db
-        .begin_write_controlled(&CancellationToken::new(), Some(deadline))
-        .unwrap();
-    txn.rollback();
+    assert!(!db.write_lane_held());
     assert_eq!(db.write_waiter_count(), 0);
 }
 

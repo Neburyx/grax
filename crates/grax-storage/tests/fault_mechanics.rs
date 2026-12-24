@@ -101,7 +101,15 @@ fn a_status_arm_is_spent_after_one_commit_and_a_later_arm_replaces_either_form()
     plan.arm_next_commit_failure_with_status(FaultStatusKind::Corruption, "Corruption: x");
     let error = commit_node(db).expect_err("the armed status must fail the commit");
     assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
-    commit_node(db).expect("the status arm is spent after one commit");
+    let refused = commit_node(db).expect_err("a corrupt store refuses the next write");
+    assert!(
+        matches!(refused, StorageError::WriteRefused { .. }),
+        "{refused:?}"
+    );
+    drop(owned);
+    let reopened = create(&target("mechanics-status-reopen"), &plan)
+        .expect("the status arm is spent after one commit");
+    let db = reopened.handle();
 
     // The two forms share one slot: the later arm wins, whichever form came first.
     plan.arm_next_commit_failure_with_payload("replaced payload");
@@ -132,8 +140,12 @@ fn a_status_arm_is_spent_after_one_commit_and_a_later_arm_replaces_either_form()
     plan.arm_next_commit_failure_with_status(FaultStatusKind::Corruption, "second status");
     let error = commit_node(db).expect_err("the second status replaced the first");
     assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
-    commit_node(db).expect("the replaced status never fires");
-    drop(owned);
+    let refused = commit_node(db).expect_err("a corrupt store refuses the next write");
+    assert!(
+        matches!(refused, StorageError::WriteRefused { .. }),
+        "{refused:?}"
+    );
+    drop(reopened);
 
     // A consumed status stays spent when the same plan is attached to a fresh store.
     let fresh = target("mechanics-status-fresh");
@@ -168,6 +180,11 @@ fn zero_no_space_budget_rejects_a_commit_that_writes() {
     plan.arm_no_space_after_bytes(0);
     let refused = commit_node(owned.handle()).expect_err("a zero budget must reject the commit");
     assert!(matches!(refused, StorageError::NoSpace), "{refused:?}");
+    let next = commit_node(owned.handle()).expect_err("a full device refuses the next write");
+    assert!(
+        matches!(next, StorageError::WriteRefused { .. }),
+        "{next:?}"
+    );
     assert_eq!(refused.code(), ErrorCode::IoError);
     drop(owned);
 

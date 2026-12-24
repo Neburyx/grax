@@ -90,6 +90,7 @@ fn a_wait_that_times_out_is_a_spent_limit_and_any_other_status_is_the_steps_erro
         CloseCause::LimitSpent(CloseStep::WaitBackground)
     ));
     let db = retained(&target, error, &before);
+    assert!(db.write_refusal().is_none(), "a timeout records nothing");
 
     plan.arm_close_wait_status(FaultStatusKind::Io);
     let error = refused(close_within_bound(db));
@@ -101,6 +102,10 @@ fn a_wait_that_times_out_is_a_spent_limit_and_any_other_status_is_the_steps_erro
         }
     ));
     let db = retained(&target, error, &before);
+    assert!(refuses_writes_for(&db, |cause| matches!(
+        cause,
+        StorageError::BackgroundFailure(_)
+    )));
 
     plan.arm_close_wait_status(FaultStatusKind::Corruption);
     let error = refused(close_within_bound(db));
@@ -112,7 +117,15 @@ fn a_wait_that_times_out_is_a_spent_limit_and_any_other_status_is_the_steps_erro
         }
     ));
     let db = retained(&target, error, &before);
+    assert!(refuses_writes_for(&db, |cause| matches!(
+        cause,
+        StorageError::Corrupt(_)
+    )));
     closes_and_frees(&mut target, db, &before);
+}
+
+fn refuses_writes_for(db: &Database, expected: fn(&StorageError) -> bool) -> bool {
+    matches!(db.write_refusal(), Some(StorageError::WriteRefused { cause }) if expected(&cause))
 }
 
 #[test]

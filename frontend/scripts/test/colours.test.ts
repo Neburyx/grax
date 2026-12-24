@@ -56,6 +56,9 @@ it.each([
 /** Each pair of the design notes that a mark, a box or the line under a table is drawn in. */
 const PAIRS: [on: string, behind: string, needs: number][] = [
   ['--accent-text', '--surface', 4.5],
+  // The line that says "Read-only", and the outline and knob of the switch that is off.
+  ['--accent-text', '--accent-soft', 4.5],
+  ['--control', '--surface', 3],
   ...['--ok', '--warn', '--fail', '--unk'].flatMap((tone): [string, string, number][] => [
     [tone, '--surface', 4.5],
     [tone, `${tone}-bg`, 4.5],

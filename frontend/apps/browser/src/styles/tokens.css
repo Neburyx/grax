@@ -6,6 +6,7 @@
   --surface: #ffffff;
   --hover: #edeff5;
   --line: #dde1e8;
+  --control: #838b99;
   --text: #252932;
   --text-2: #525b6a;
   --accent: #5264a7;
@@ -17,6 +18,7 @@
   --tok-parameter: #8a2f72;
   --tok-mark: #a3262a;
   --accent-text: #46568b;
+  --accent-soft: #eaedf7;
   --ok: #295c3d;
   --ok-bg: #eaf5ee;
   --warn: #7a4b00;
@@ -37,6 +39,7 @@
     --surface: #1b1e25;
     --hover: #2a2f3a;
     --line: #333a47;
+    --control: #7f899b;
     --text: #e7eaf0;
     --text-2: #abb4c3;
     --accent: #5b6db3;
@@ -48,6 +51,7 @@
     --tok-parameter: #eba3d3;
     --tok-mark: #ff9b9b;
     --accent-text: #b3bef0;
+    --accent-soft: #2a3150;
     --ok: #8fd3a8;
     --ok-bg: #1c2f25;
     --warn: #f2be73;

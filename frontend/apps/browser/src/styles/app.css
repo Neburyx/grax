@@ -52,6 +52,20 @@ main {
   background: var(--surface);
 }
 
+.stale {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 2px solid var(--warn-line);
+  background: var(--warn-bg);
+}
+
+.stale p {
+  flex: 1;
+  margin: 0;
+}
+
 /* There before it says anything, so that what it comes to say is announced. */
 .notice {
   margin: 0;
@@ -99,6 +113,65 @@ button[aria-disabled="true"] {
   background: var(--surface);
   color: var(--text-2);
   cursor: default;
+}
+
+/* A switch says it is on by where its knob is, the colour and the weight repeating it. */
+button.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border-color: transparent;
+}
+
+button.switch:hover {
+  background: var(--hover);
+}
+
+.switch i {
+  position: relative;
+  width: 30px;
+  height: 18px;
+  border: 1px solid var(--control);
+  border-radius: 9px;
+}
+
+.switch i::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--control);
+}
+
+button.switch[aria-checked="true"] {
+  font-weight: 600;
+}
+
+.switch[aria-checked="true"] i {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.switch[aria-checked="true"] i::after {
+  left: 14px;
+  background: var(--on-accent);
+}
+
+.lock:not(:empty) {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+/* On the line of the end mark, at its right. */
+.card .tag {
+  float: right;
+  color: var(--accent-text);
+  font-weight: 600;
 }
 
 button:focus-visible {

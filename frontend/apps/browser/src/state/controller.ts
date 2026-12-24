@@ -1,8 +1,8 @@
 /** The runs of the page: it starts and stops them, keeps their rows and publishes what there is. */
-import { type createClient, DEFAULT_DEADLINE_MS, RunRefused, type RunResult } from '@grax/client';
+import { type createClient, RunRefused, type RunResult } from '@grax/client';
 import { type Cell, type Plan, WireError } from '@grax/wire';
 import type { Table } from '../format/json.ts';
-import { type Sent, type Words, words } from '../format/words.ts';
+import { VERSIONS, type Words, words } from '../format/words.ts';
 
 /** The most results the page keeps. */
 export const KEPT = 10;
@@ -12,8 +12,8 @@ const PLACES = 3;
 export const CAP = 150 * 1024 * 1024;
 const TRIMMED =
   'The oldest streamed results were removed. This page keeps at most 150 MiB of streamed result data.';
-/** How every statement is sent: the client asks for its default deadline where none is given. */
-const SENT: Sent = { mode: 'auto', deadlineMs: DEFAULT_DEADLINE_MS };
+/** Where the switch "Read-only" is kept, for the tab. */
+const READ_ONLY = 'read-only';
 /** Said while every place is taken. */
 export const FULL =
   'Three runs still take up the places for requests, the most this page allows. Wait, or stop a running one.';
@@ -21,6 +21,8 @@ export const FULL =
 export interface Entry {
   id: number;
   statement: string;
+  /** It was sent in read mode. */
+  readOnly?: true;
   /** How it ended; none while it runs. */
   end?: Words;
   /** Its columns and rows, if it has any rows. */
@@ -42,6 +44,10 @@ export interface Snapshot {
   refused: string;
   /** Said once a result has been let go. */
   removed: string;
+  /** Whether the next run is sent in read mode. */
+  readOnly: boolean;
+  /** The server speaks another wire version: nothing more is sent until the page is loaded again. */
+  stale: boolean;
 }
 
 /** What there is to show of a whole answer, and nothing else of it. */
@@ -63,12 +69,32 @@ interface Stream {
 const streamed = ({ table }: Stream) =>
   table.rows.length > 0 ? { table, count: table.rows.length } : {};
 
+/** The storage of the tab. Asking for it can throw, as using it can. */
+type Kept = () => Pick<Storage, 'getItem' | 'setItem'> | undefined;
+
+/** Off where nothing is kept, and where the storage is not to be had. */
+function kept(storage: Kept): boolean {
+  try {
+    return storage()?.getItem(READ_ONLY) === 'on';
+  } catch {
+    return false;
+  }
+}
+
 /** `frame` calls what it is given before the page is next drawn. */
 export function createController(
   { start }: Pick<ReturnType<typeof createClient>, 'start'>,
   frame: (draw: () => void) => void,
+  storage: Kept = () => undefined,
 ) {
-  let shown: Snapshot = { entries: [], full: false, refused: '', removed: '' };
+  let shown: Snapshot = {
+    entries: [],
+    full: false,
+    refused: '',
+    removed: '',
+    readOnly: kept(storage),
+    stale: false,
+  };
   let ids = 0;
   /**
    * The runs that are not released, a removed or ended one too. A run gives up its place here only
@@ -145,6 +171,12 @@ export function createController(
   const change = (id: number, to: (entry: Entry) => Entry) =>
     publish({ entries: shown.entries.map((entry) => (entry.id === id ? to(entry) : entry)) });
 
+  /** What the answer to its cancel said of a result, once, if the result is still there. */
+  const outdated = (entry: Entry): Entry =>
+    !entry.end || entry.end.said.includes(VERSIONS)
+      ? entry
+      : { ...entry, end: { ...entry.end, said: [...entry.end.said, VERSIONS] } };
+
   return {
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -153,13 +185,13 @@ export function createController(
       };
     },
     get: () => shown,
-    /** Sends the statement, once, as it is. While every place is taken nothing is sent. */
+    /** Sends the statement, once, as it is. Not while every place is taken, nor once stale. */
     run(statement: string) {
-      if (places >= PLACES) return;
+      if (shown.stale || places >= PLACES) return;
       let made: ReturnType<typeof start>;
       const id = ids + 1;
       try {
-        made = start({ statement, mode: SENT.mode }, sinkOf(id));
+        made = start({ statement, mode: shown.readOnly ? 'read' : 'auto' }, sinkOf(id));
       } catch (error) {
         if (error instanceof RunRefused) publish({ refused: FULL });
         else if (error instanceof WireError) {
@@ -170,7 +202,8 @@ export function createController(
       places++;
       ids = id;
       stops.set(id, made.stop);
-      const entries: Entry[] = [{ id, statement }, ...shown.entries];
+      const first: Entry = { id, statement, ...(made.mode === 'read' && { readOnly: true }) };
+      const entries: Entry[] = [first, ...shown.entries];
       // The oldest that has ended goes: with three places at most, there is always one.
       const over = entries.length > KEPT;
       if (over) {
@@ -184,17 +217,31 @@ export function createController(
       void made.done.then((result) => {
         stops.delete(id);
         const stream = streams.get(id);
-        const end = words(result, SENT, stream?.table.rows.length ?? 0);
+        const end = words(result, made, stream?.table.rows.length ?? 0);
         fresh.delete(id);
         const content = stream ? streamed(stream) : contentOf(result);
         // A header alone is nothing to keep, and its bytes are not to count.
         if (stream?.table.rows.length === 0) streams.delete(id);
-        change(id, () => ({ id, statement, end, ...content }));
+        const entries = shown.entries.map((entry) =>
+          entry.id === id ? { ...first, end, ...content } : entry,
+        );
+        publish({ entries, stale: shown.stale || result.kind === 'version-mismatch' });
       });
-      void made.released.then(() => {
+      void made.released.then(({ cancel }) => {
         places--;
-        publish({});
+        if (cancel !== 'version-mismatch') return publish({});
+        const entries = shown.entries.map((entry) => (entry.id === id ? outdated(entry) : entry));
+        publish({ entries, stale: true });
       });
+    },
+    /** Holds for the runs that follow; one already sent stays as it was. */
+    setReadOnly(readOnly: boolean) {
+      try {
+        storage()?.setItem(READ_ONLY, readOnly ? 'on' : 'off');
+      } catch {
+        // Not kept: the switch still holds while the page does.
+      }
+      publish({ readOnly });
     },
     /** Asks once to stop the run, which ends as the server and the client then say. */
     stop(id: number) {

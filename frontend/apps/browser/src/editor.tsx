@@ -57,6 +57,11 @@ interface Props {
   onRun: (statement: string) => void;
   /** Whether every place for a run is taken: then neither runs another. */
   busy: boolean;
+  /** Whether nothing more is sent until the page is loaded again. */
+  stale: boolean;
+  /** Whether the next run is sent in read mode. */
+  readOnly: boolean;
+  onReadOnly: (readOnly: boolean) => void;
   /** Holds, while there is an editor, what puts a statement in the place of its text. */
   puts: RefObject<((statement: string) => void) | null>;
 }
@@ -65,7 +70,7 @@ interface Props {
  * The editor lives in a shadow root: there its styles are adopted sheets, which the content policy
  * allows, where in the document they would be a `<style>` element, which it refuses.
  */
-export function Editor({ onReady, onLong, onRun, busy, puts }: Props) {
+export function Editor({ onReady, onLong, onRun, busy, stale, readOnly, onReadOnly, puts }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView>(null);
   const run = () => {
@@ -113,13 +118,18 @@ export function Editor({ onReady, onLong, onRun, busy, puts }: Props) {
   return (
     <>
       <div ref={host} />
+      {/* There before it says anything, so that what it comes to say is announced. */}
+      <p className="notice lock" role="status">
+        {readOnly ? 'Read-only: the server refuses any change.' : ''}
+      </p>
       <div className="actions">
         {/* Never `disabled`, which would take the focus from a button that has it. */}
         <button
           type="button"
           className="run"
-          aria-disabled={busy}
-          aria-describedby={busy ? 'busy' : undefined}
+          aria-disabled={busy || stale}
+          // Of the two reasons it takes no press, the one that no waiting ends.
+          aria-describedby={stale ? 'stale' : busy ? 'busy' : undefined}
           // The second click of a pair, and a held key, are not another wish to run.
           onClick={({ detail }) => {
             if (detail <= 1) run();
@@ -130,8 +140,22 @@ export function Editor({ onReady, onLong, onRun, busy, puts }: Props) {
         >
           Run
         </button>
+        <button
+          type="button"
+          className="switch"
+          role="switch"
+          aria-checked={readOnly}
+          onClick={() => onReadOnly(!readOnly)}
+          // A held key does not turn it on and off in turn.
+          onKeyDown={(event) => {
+            if (event.repeat && event.key === 'Enter') event.preventDefault();
+          }}
+        >
+          <i />
+          Read-only
+        </button>
         <p id="busy" role="status">
-          {busy ? FULL : ''}
+          {busy && !stale ? FULL : ''}
         </p>
       </div>
     </>

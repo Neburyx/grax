@@ -6,10 +6,10 @@ import { CAP, createController, KEPT } from '../src/state/controller.ts';
 type Start = ReturnType<typeof createClient>['start'];
 
 /** A client whose runs end, and are released, when the test says. */
-function fake() {
+function fake(storage?: Parameters<typeof createController>[2]) {
   const sent: Parameters<Start>[0][] = [];
   const ends: ((result: RunResult) => void)[] = [];
-  const releases: (() => void)[] = [];
+  const releases: ((released?: object) => void)[] = [];
   const sinks: Parameters<Start>[1][] = [];
   /** What is to run before the next drawing. */
   const frames: (() => void)[] = [];
@@ -23,13 +23,18 @@ function fake() {
       sinks.push(sink);
       const run = sent.length;
       const done = new Promise<RunResult>((resolve) => ends.push(resolve));
-      const released = new Promise<object>((resolve) => releases.push(() => resolve({})));
+      const released = new Promise<object>((resolve) =>
+        releases.push((given = {}) => resolve(given)),
+      );
       const stop = () => asked.push(`stop ${run}`);
       const close = () => asked.push(`close ${run}`);
-      return { done, released, stop, close } as unknown as ReturnType<Start>;
+      // As the client's: a read is sent no deadline, every other mode the client's default.
+      const { mode } = input;
+      const timed = mode === 'read' ? {} : { deadlineMs: 20_000 };
+      return { mode, ...timed, done, released, stop, close } as unknown as ReturnType<Start>;
     },
   };
-  const controller = createController(client, (draw) => frames.push(draw));
+  const controller = createController(client, (draw) => frames.push(draw), storage);
   /** Ends a run, the newest if none is named, and keeps its place. */
   const give = async (result: RunResult, run = sent.length) => {
     ends[run - 1]?.(result);
@@ -39,8 +44,8 @@ function fake() {
     const result = { kind: 'failure', failure: 'network', status: null, state: 'unknown' };
     return give(result as RunResult, run);
   };
-  const release = async (run = sent.length) => {
-    releases[run - 1]?.();
+  const release = async (run = sent.length, released?: object) => {
+    releases[run - 1]?.(released);
     await Promise.resolve();
   };
   const end = async (run = sent.length) => {
@@ -454,5 +459,148 @@ describe('closing a result', () => {
     await run(2);
     await run(3);
     expect([ids(made), made.controller.get().removed]).toEqual([[3, 2], '']);
+  });
+});
+
+/** A storage of a tab, holding what it is given. */
+function tab(held: Record<string, string> = {}) {
+  const storage = {
+    getItem: (key: string) => held[key] ?? null,
+    setItem: (key: string, value: string) => {
+      held[key] = value;
+    },
+  };
+  return { held, storage: () => storage };
+}
+
+const refusal = () => {
+  throw new Error('denied');
+};
+
+describe('read-only', () => {
+  it('is off in a new tab, holds for the runs that follow and is kept for the tab', async () => {
+    const { held, storage } = tab();
+    const { controller, sent, end } = fake(storage);
+    expect(controller.get().readOnly).toBe(false);
+    controller.run('a');
+    controller.setReadOnly(true);
+    controller.run('b');
+    expect(sent.map(({ mode }) => mode)).toEqual(['auto', 'read']);
+    expect(controller.get()).toMatchObject({ readOnly: true });
+    // Each result says how it was run, whatever the switch says by now.
+    controller.setReadOnly(false);
+    await end(1);
+    await end(2);
+    expect(controller.get().entries.map(({ id, readOnly }) => [id, readOnly])).toEqual([
+      [2, true],
+      [1, undefined],
+    ]);
+    controller.setReadOnly(true);
+    expect(fake(storage).controller.get().readOnly).toBe(true);
+    controller.setReadOnly(false);
+    expect(fake(storage).controller.get().readOnly).toBe(false);
+    expect(Object.keys(held)).toHaveLength(1);
+  });
+
+  it('is off where something else than what it keeps is stored', () => {
+    expect(fake(tab({ 'read-only': 'yes' }).storage).controller.get().readOnly).toBe(false);
+  });
+
+  it.each([
+    ['there is none', () => undefined],
+    ['asking for it throws', refusal],
+    ['using it throws', () => ({ getItem: refusal, setItem: refusal })],
+  ])('is off, and can still be turned on, where %s', (_, storage) => {
+    const { controller, sent } = fake(storage);
+    expect(controller.get().readOnly).toBe(false);
+    controller.setReadOnly(true);
+    controller.run('a');
+    expect(controller.get().readOnly).toBe(true);
+    expect(sent).toEqual([{ statement: 'a', mode: 'read' }]);
+  });
+
+  it('words the end of a read by the mode it was sent in, with no deadline asked for', async () => {
+    const { controller, give } = fake();
+    controller.setReadOnly(true);
+    controller.run('a');
+    const end = { body: { kind: 'reason', reason: 'deadline' }, lone: true };
+    await give({ kind: 'terminal', end, state: 'deadline', status: 200 } as unknown as RunResult);
+    // Outside read mode this end would go on to say that nothing was changed.
+    expect(controller.get().entries[0]?.end?.said).toEqual([
+      'The server ended the answer at the time limit.',
+    ]);
+  });
+});
+
+describe('a run is sent once', () => {
+  it('for each call, and for nothing that happens to it afterwards', async () => {
+    const { controller, sent, sinks, give, release, frames } = fake();
+    controller.run('a');
+    sinks[0]?.header(['x'], 1);
+    sinks[0]?.rows([[{ type: 'int' as const, value: 1 }]], [1]);
+    frames.shift()?.();
+    await give({ kind: 'failure', failure: 'network', status: null, state: 'unknown' } as never);
+    await release();
+    controller.stop(1);
+    controller.setReadOnly(true);
+    controller.close(1);
+    expect(sent).toHaveLength(1);
+    controller.run('a');
+    expect(sent).toHaveLength(2);
+  });
+});
+
+describe('once the server speaks another wire version', () => {
+  const SENTENCE = 'This server and this page speak different wire versions. Reload the page.';
+  const MISMATCH = { cancel: 'version-mismatch' };
+  const mismatch = { kind: 'version-mismatch', source: 'answer', state: 'unknown', status: 200 };
+  const complete = { kind: 'stream', state: 'complete', end: { body: { kind: 'clean' } } };
+  const said = (controller: ReturnType<typeof createController>) =>
+    controller.get().entries.map(({ end }) => end?.said.filter((each) => each === SENTENCE).length);
+
+  it('sends nothing more, however it was learned from an answer', async () => {
+    const { controller, sent, give, release } = fake();
+    expect(controller.get().stale).toBe(false);
+    controller.run('a');
+    await give(mismatch as unknown as RunResult);
+    expect(controller.get().stale).toBe(true);
+    controller.run('b');
+    await release();
+    controller.run('b');
+    expect(sent).toHaveLength(1);
+    expect(said(controller)).toEqual([1]);
+  });
+
+  it.each([
+    ['gave up', { kind: 'failure', failure: 'stopped', status: null, state: 'unknown' }],
+    ['completed', complete],
+  ])('says it once of a run that %s, learned from its cancel', async (_, result) => {
+    const { controller, sent, give, release } = fake();
+    controller.run('a');
+    controller.stop(1);
+    await give(result as unknown as RunResult);
+    expect(controller.get().stale).toBe(false);
+    await release(1, MISMATCH);
+    expect(controller.get()).toMatchObject({ stale: true, full: false });
+    expect(said(controller)).toEqual([1]);
+    controller.run('b');
+    expect(sent).toHaveLength(1);
+  });
+
+  it('does not say it twice of a result whose answer said it', async () => {
+    const { controller, give, release } = fake();
+    controller.run('a');
+    await give(mismatch as unknown as RunResult);
+    await release(1, MISMATCH);
+    expect(said(controller)).toEqual([1]);
+  });
+
+  it('is stale still for the cancel of a result that is gone', async () => {
+    const { controller, give, release } = fake();
+    controller.run('a');
+    await give(complete as unknown as RunResult);
+    controller.close(1);
+    await release(1, MISMATCH);
+    expect(controller.get()).toMatchObject({ stale: true, entries: [] });
   });
 });

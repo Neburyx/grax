@@ -14,6 +14,7 @@ const AT = 'The server ended the answer at the time limit.';
 const ASKED = `${AT} The page asked for 20 s.`;
 const MISSING = 'Rows may be missing.';
 const REFUSED = 'The statement was refused or may already have run.';
+const READ_REFUSES = 'This run was read-only: a statement that changes data is refused.';
 
 /** A read is sent no deadline. */
 const READ: Sent = { mode: 'read' };
@@ -233,6 +234,10 @@ const terminal = (kind: 'stream' | 'terminal', body: object, effectiveDeadline?:
   end({ kind, end: { body, lone: kind === 'terminal', effectiveDeadline } });
 const stateOf = (ran: RunEnd, sent: Sent) => classify(sent.mode, ran).state;
 
+/** What a read adds to the code a refused change has, whichever way the code came. */
+const readOnly = (body: object, column: 0 | 1) =>
+  'code' in body && body.code === 'INVALID_QUERY' && column === 0 ? [READ_REFUSES] : [];
+
 /**
  * An end that says one sentence of its own, in every way there is to get it: as a refusal or a lone
  * terminal, and after a header, which only a read has sent, with rows and with none.
@@ -244,16 +249,22 @@ function server(refusal: RunEnd | undefined, body: object, sentence: (column: 0 
       const doubt = 'code' in body && body.code === 'INVALID_ARGUMENT' && column === 1;
       expect(of(ran, sent)).toEqual({
         mark: MARKS[state],
-        said: [sentence(column), ...ADDED[state][column], ...(doubt ? [REFUSED] : [])],
+        said: [
+          sentence(column),
+          ...readOnly(body, column),
+          ...ADDED[state][column],
+          ...(doubt ? [REFUSED] : []),
+        ],
       });
     }
     // Its verdict is a read's whatever was sent, and it says nothing of what was not changed.
     const stream = terminal('stream', body);
     const state = stateOf(stream, sent);
-    expect(of(stream, sent)).toEqual({ mark: MARKS[state], said: [sentence(column)] });
+    const said = [sentence(column), ...readOnly(body, column)];
+    expect(of(stream, sent)).toEqual({ mark: MARKS[state], said });
     expect(of(stream, sent, 2)).toEqual({
       mark: state === 'failed' ? 'Ended early' : MARKS[state],
-      said: [sentence(column), MISSING],
+      said: [...said, MISSING],
     });
   }
 }
@@ -335,6 +346,13 @@ const BODIES: Record<ResponseBody['kind'], [body: object, mark: string, said: st
 };
 
 describe('the words for every end', () => {
+  it('for a profile sent read-only, which changed nothing', () => {
+    expect(words(response(plan({})), READ, 0).said).toEqual([
+      'The statement ran. It was sent read-only, so it changed nothing.',
+    ]);
+    expect(words(response(plan(null)), READ, 0).said).toEqual(['Plan only, nothing ran.']);
+  });
+
   it.each(Object.entries(CODES))('for the code %s', (code, sentence) => {
     const refusal = end({ kind: 'refused', error: { code, message: 'No.' } });
     server(refusal, { kind: 'error', code, message: 'No.' }, () => sentence);

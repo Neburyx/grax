@@ -36,7 +36,9 @@ export interface Sent {
 }
 
 const NONE = 'The statement completed with no rows to show.';
-const VERSIONS = 'This server and this page speak different wire versions. Reload the page.';
+/** Said beside the code a refused change has, which other statements get too: not as the cause. */
+const READ_REFUSES = 'This run was read-only: a statement that changes data is refused.';
+export const VERSIONS = 'This server and this page speak different wire versions. Reload the page.';
 
 const MARKS: Record<RunResult['state'], Words['mark']> = {
   complete: 'Complete',
@@ -97,17 +99,18 @@ function coded(code: ErrorCode, message: string, deadline: string): string {
 }
 
 /** Of an answer that came whole. */
-function answered(body: ResponseBody, rowsDropped: number): string[] {
+function answered(body: ResponseBody, rowsDropped: number, mode: StatementMode): string[] {
   switch (body.kind) {
     case 'committed':
       return ['The statement committed. The server could not return its result details.'];
     case 'ddl':
       return [`Index job ${body.jobId}: ${body.state}.`];
     case 'plan':
+      if (!body.plan.segments.some(({ profile }) => profile)) return ['Plan only, nothing ran.'];
       return [
-        body.plan.segments.some(({ profile }) => profile)
-          ? 'The statement ran; any changes it made were committed.'
-          : 'Plan only, nothing ran.',
+        mode === 'read'
+          ? 'The statement ran. It was sent read-only, so it changed nothing.'
+          : 'The statement ran; any changes it made were committed.',
       ];
     case 'rows':
     case 'write': {
@@ -141,7 +144,7 @@ function closed(body: TerminalBody, deadline: string, rows: number): string[] {
 function ended(result: RunResult, sent: Sent, rows: number): string[] {
   switch (result.kind) {
     case 'response':
-      return answered(result.response.body, result.rowsDropped);
+      return answered(result.response.body, result.rowsDropped, sent.mode);
     case 'cut': {
       const limit = result.limit === 'rows' ? '10,000 rows' : '50 MiB';
       return [`Cut at ${limit}. There may be more rows.`, KEEPS];
@@ -175,10 +178,18 @@ function undone(result: RunResult, { mode }: Sent): boolean {
   return !(result.kind === 'failure' && result.neverSent);
 }
 
+/** The server's code for what it refused, where it gave one. */
+function codeOf(result: RunResult): ErrorCode | undefined {
+  if (result.kind === 'refused') return result.error.code;
+  if (result.kind !== 'stream' && result.kind !== 'terminal') return;
+  return result.end.body.kind === 'error' ? result.end.body.code : undefined;
+}
+
 /** `rows` is how many the page was given as the answer came; two ends can differ only in that. */
 export function words(result: RunResult, sent: Sent, rows: number): Words {
   const saved = result.kind === 'response' && ['write', 'ddl'].includes(result.response.body.kind);
   const said = ended(result, sent, rows);
+  if (sent.mode === 'read' && codeOf(result) === 'INVALID_QUERY') said.push(READ_REFUSES);
   if (rows > 0 && result.state !== 'complete' && result.state !== 'cut') {
     said.push('Rows may be missing.');
   }

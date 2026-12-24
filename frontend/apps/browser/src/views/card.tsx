@@ -69,7 +69,7 @@ function useLines({ table, plan, count = 0, end }: Entry): Lines | undefined {
 
 /** Drawn again only when its entry changes, which keeps its view where it was scrolled to. */
 export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props) {
-  const { id, statement, end, table, count, stopping = false } = entry;
+  const { id, statement, readOnly, end, table, count, stopping = false } = entry;
   const lines = useLines(entry);
   const [folded, setFolded] = useState(false);
   /** Kept while the result is folded. */
@@ -90,6 +90,7 @@ export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props)
       <pre>
         <DbStatement text={statement} limit={DRAWN} />
       </pre>
+      {readOnly && <span className="tag">Read-only</span>}
       <div role="status">
         <h2>
           <EndMark mark={mark} />

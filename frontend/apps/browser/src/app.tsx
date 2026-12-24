@@ -5,6 +5,7 @@ import type { Controller } from './state/controller.ts';
 import { profiles } from './state/profile.ts';
 import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
+import { Stale } from './views/stale.tsx';
 
 /** The page says it is ready while it has an editor. */
 function mark(ready: boolean) {
@@ -20,8 +21,10 @@ export function App({ controller }: { controller: Controller }) {
   // Stable: the editor is made again, and its text lost, when this changes.
   const ask = useCallback(
     (statement: string) => {
-      if (controller.get().full) return;
-      if (profiles(statement)) setAsked({ statement });
+      const { full, stale, readOnly } = controller.get();
+      if (full || stale) return;
+      // Read mode can write nothing, so there is nothing to ask about.
+      if (!readOnly && profiles(statement)) setAsked({ statement });
       else controller.run(statement);
     },
     [controller],
@@ -38,8 +41,18 @@ export function App({ controller }: { controller: Controller }) {
         <span className="brand">{PRODUCT}</span>
       </nav>
       <main>
+        {shown.stale && <Stale />}
         <section className="top" aria-label="Editor">
-          <Editor onReady={mark} onLong={setLong} onRun={ask} busy={shown.full} puts={puts} />
+          <Editor
+            onReady={mark}
+            onLong={setLong}
+            onRun={ask}
+            busy={shown.full}
+            stale={shown.stale}
+            readOnly={shown.readOnly}
+            onReadOnly={controller.setReadOnly}
+            puts={puts}
+          />
           <p className="notice" id="long" role="status">
             {long ? 'Highlighting is off above 100,000 characters.' : ''}
           </p>

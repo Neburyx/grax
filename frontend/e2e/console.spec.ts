@@ -21,16 +21,16 @@ import { staticServer } from './static-server.ts';
 async function relay(database: string) {
   /** `hold-until-cancel` holds as `hold` does, until the page asks for a cancel. */
   let how: 'pass' | 'hold' | 'hold-until-cancel' | 'break' = 'pass';
-  const held: (() => void)[] = [];
-  /** A text of every answer from now on, and what stands in its place. */
-  let altered: [string, string] | undefined;
+  const held: { pass: () => void; cut: () => void }[] = [];
+  /** A text of every answer from now on, or of one path's, and what stands in its place. */
+  let altered: { texts: [string, string]; path: string | undefined } | undefined;
   const server = createServer(async (incoming, answer) => {
     const parts: Buffer[] = [];
     for await (const part of incoming) parts.push(part as Buffer);
     if (how === 'hold-until-cancel' && incoming.url === '/query/cancel') {
       // At once, and here: the page gives the answer only so long after it has asked.
       how = 'pass';
-      for (const pass of held.splice(0)) pass();
+      for (const { pass } of held.splice(0)) pass();
     }
     const from = await fetch(`${database}${incoming.url}`, {
       method: incoming.method ?? 'GET',
@@ -38,16 +38,18 @@ async function relay(database: string) {
       ...(incoming.method === 'POST' && { body: Buffer.concat(parts) }),
     });
     const given = Buffer.from(await from.arrayBuffer());
-    const body = altered ? Buffer.from(given.toString().replace(...altered)) : given;
+    const changed =
+      altered && (altered.path ?? incoming.url) === incoming.url ? altered : undefined;
+    const body = changed ? Buffer.from(given.toString().replace(...changed.texts)) : given;
     const headers = { 'content-type': from.headers.get('content-type') ?? '' };
-    if (how === 'break') {
-      // Begun, so that the browser does not send it again by itself, and never finished.
+    // Begun, so that the browser does not send it again by itself, and never finished.
+    const cut = () => {
       answer.writeHead(from.status, headers).write(body.subarray(0, 1), () => answer.destroy());
-      return;
-    }
+    };
     const pass = () => answer.writeHead(from.status, headers).end(body);
-    if (how === 'pass') pass();
-    else held.push(pass);
+    if (how === 'break') cut();
+    else if (how === 'pass') pass();
+    else held.push({ pass, cut });
   });
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   return {
@@ -55,12 +57,16 @@ async function relay(database: string) {
     set: (next: typeof how) => {
       how = next;
     },
-    alter: (from: string, to: string) => {
-      altered = [from, to];
+    alter: (from: string, to: string, path?: string) => {
+      altered = { texts: [from, to], path };
     },
     held: () => held.length,
     release: () => {
-      for (const pass of held.splice(0)) pass();
+      for (const { pass } of held.splice(0)) pass();
+    },
+    /** Breaks off what is held. */
+    cut: () => {
+      for (const { cut } of held.splice(0)) cut();
     },
     close: () => {
       server.closeAllConnections();
@@ -1432,6 +1438,195 @@ test('a statement is put back whole in the editor, not run, and the draft can be
   await ended(page, 'Saved');
   expect(sent.map((each) => each.statement)).toEqual([statement, statement]);
 });
+
+const readOnly = (page: Page) => page.getByRole('switch', { name: 'Read-only' });
+const SAYS_READ_ONLY = 'Read-only: the server refuses any change.';
+const INVALID = 'The query is not valid for this operation. (INVALID_QUERY)';
+const READ_REFUSES = 'This run was read-only: a statement that changes data is refused.';
+
+test('read-only is off in a new tab, and on it sends every run to be read only', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  const name = label();
+  const line = page.locator('.lock');
+  await expect(readOnly(page)).toHaveAttribute('aria-checked', 'false');
+  await expect(line).toHaveText('');
+  await readOnly(page).press('Space');
+  await expect(readOnly(page)).toHaveAttribute('aria-checked', 'true');
+  await expect(line).toHaveText(SAYS_READ_ONLY);
+  await write(page, `CREATE (:${name})`);
+  await run(page).click();
+  const card = cards(page).first();
+  await expect(card.getByRole('heading')).toHaveText('Failed');
+  await expect(card.locator('.tag')).toHaveText('Read-only');
+  await expect(card.locator('p')).toHaveText([INVALID, READ_REFUSES]);
+  expect(await stored(database, name)).toBe(0);
+  // It asks nothing before a PROFILE, which can change nothing now.
+  await write(page, `PROFILE MATCH (n:${name}) RETURN n`);
+  await run(page).click();
+  await ended(page, 'Complete', 'The statement ran. It was sent read-only, so it changed nothing.');
+  await expect(dialog(page)).toHaveCount(0);
+  expect(sent.map(({ mode }) => mode)).toEqual(['read', 'read']);
+  expect(sent.map((body) => body.requested_deadline ?? null)).toEqual([null, null]);
+  await picture(page, 'readonly', [
+    ['.lock', '--accent-text'],
+    ['.card .tag', '--accent-text'],
+    ['.switch', '--text'],
+  ]);
+
+  await page.reload();
+  await expect(readOnly(page)).toHaveAttribute('aria-checked', 'true');
+  await expect(line).toHaveText(SAYS_READ_ONLY);
+  const other = await page.context().newPage();
+  await other.goto(page.url());
+  await expect(readOnly(other)).toHaveAttribute('aria-checked', 'false');
+  await other.close();
+  // Held down, it turns off once; what runs then may write again.
+  await readOnly(page).focus();
+  for (let again = 0; again < 4; again++) await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await expect(readOnly(page)).toHaveAttribute('aria-checked', 'false');
+  await expect(line).toHaveText('');
+  await write(page, `CREATE (:${name})`);
+  await run(page).click();
+  await ended(page, 'Saved', NONE);
+  await expect(cards(page).first().locator('.tag')).toHaveCount(0);
+  expect(sent.at(-1)?.mode).toBe('auto');
+});
+
+test('an unknown outcome is offered nothing that runs it again', async ({
+  page,
+  app: { between, sent },
+}) => {
+  between.set('break');
+  await write(page, `CREATE (:${label()})`);
+  await run(page).click();
+  await ended(page, 'Outcome unknown', 'The connection to the server broke.', UNKNOWN);
+  await expect(cards(page).getByRole('button')).toHaveText(ENDED);
+  await button(page, 'Put in editor: result 1').click();
+  await button(page, 'Close result 1').click();
+  await expect(cards(page)).toHaveCount(0);
+  expect(sent).toHaveLength(1);
+});
+
+const [OURS, THEIRS] = ['"format_version":2', '"format_version":3'];
+const VERSIONS = 'This server and this page speak different wire versions. Reload the page.';
+const panel = (page: Page) => page.getByRole('alert');
+const PANEL =
+  'Reload this page. The server and this page speak different wire versions. Reloading clears the editor, the results and the history of this page.';
+
+test('an answer in another version asks for a reload, and nothing more is sent', async ({
+  page,
+  app: { between, sent },
+}) => {
+  await write(page, `CREATE (:${label()})`);
+  await run(page).click();
+  await ended(page, 'Saved', NONE);
+  await expect(panel(page)).toHaveCount(0);
+  between.alter(OURS, THEIRS);
+  const statement = `CREATE (:${label()})`;
+  await write(page, statement);
+  await run(page).click();
+  await expect(panel(page).locator('p')).toHaveText(PANEL);
+  await ended(page, 'Outcome unknown', VERSIONS, UNKNOWN);
+  // The focus is left where the press put it.
+  await expect(run(page)).toBeFocused();
+  await expect(run(page)).toHaveAttribute('aria-disabled', 'true');
+  await expect(run(page)).toHaveAccessibleDescription(PANEL);
+  await expect(page.locator('#busy')).toHaveText('');
+  // The library's click waits for a button that says it can be pressed.
+  await run(page).click({ force: true });
+  await editor(page).press('ControlOrMeta+Enter');
+  await write(page, 'PROFILE MATCH (n) RETURN n');
+  await editor(page).press('ControlOrMeta+Enter');
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(cards(page)).toHaveCount(2);
+  // What was there is read and used as before.
+  await button(page, 'Put in editor: result 2').click();
+  expect(await lines(page)).toBe(statement);
+  expect(sent).toHaveLength(2);
+  await picture(page, 'reload', [
+    ['.stale p', '--text'],
+    ['.stale button', '--text'],
+    ['.top button.run', '--text-2'],
+  ]);
+  await panel(page).getByRole('button', { name: 'Reload' }).click();
+  await expect(panel(page)).toHaveCount(0);
+  await expect(cards(page)).toHaveCount(0);
+  await expect(page.locator('html[data-ready]')).toHaveCount(1);
+  // Nothing is left of the text: the line that shows is the one of an empty editor.
+  expect(await lines(page)).toBe('Write a statement');
+});
+
+test('a page that goes stale while PROFILE is asked about sends nothing', async ({
+  page,
+  app: { between, sent },
+}) => {
+  between.set('hold');
+  between.alter(OURS, THEIRS);
+  await write(page, `CREATE (:${label()})`);
+  await run(page).click();
+  await expect.poll(between.held).toBe(1);
+  await write(page, 'PROFILE MATCH (n:None) RETURN n');
+  await run(page).click();
+  await expect(dialog(page)).toBeVisible();
+  between.release();
+  // Behind the dialog, where it is not yet to be found by its role.
+  await expect(page.locator('.stale')).toBeVisible();
+  await dialog(page).getByRole('button', { name: 'Run and measure' }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(cards(page)).toHaveCount(1);
+  expect(sent).toHaveLength(1);
+});
+
+for (const [how, mark, ...said] of [
+  ['release', 'Saved', NONE],
+  ['cut', 'Outcome unknown', 'The connection to the server broke.', UNKNOWN],
+] as const) {
+  test(`a write on its way when the page goes stale still ends as ${mark}`, async ({
+    page,
+    app: { between },
+  }) => {
+    between.set('hold');
+    await write(page, `CREATE (:${label()})`);
+    await run(page).click();
+    await expect.poll(between.held).toBe(1);
+    between.set('pass');
+    between.alter(OURS, THEIRS);
+    await write(page, 'MATCH (n:None) RETURN n');
+    await run(page).click();
+    await expect(panel(page)).toBeVisible();
+    between[how]();
+    const card = cards(page).last();
+    await expect(card.getByRole('heading')).toHaveText(mark);
+    await expect(card.locator('p')).toHaveText(said);
+    await expect(panel(page)).toBeInViewport();
+  });
+}
+
+for (const [how, mark, ...said] of [
+  ['hold-until-cancel', 'Saved', NONE, VERSIONS],
+  ['hold', 'Outcome unknown', GAVE_UP, UNKNOWN, VERSIONS],
+] as const) {
+  test(`a cancel answered in another version is said of a result that is ${mark}`, async ({
+    page,
+    app: { between },
+  }) => {
+    between.set(how);
+    between.alter(OURS, THEIRS, '/query/cancel');
+    await write(page, `CREATE (:${label()})`);
+    await run(page).click();
+    await expect.poll(between.held).toBe(1);
+    // Only the statement is held: the cancel is answered.
+    if (how === 'hold') between.set('pass');
+    await stop(page, 1).click();
+    await ended(page, mark, ...said);
+    await expect(panel(page)).toBeVisible();
+    await expect(run(page)).toHaveAttribute('aria-disabled', 'true');
+  });
+}
 
 test('a closed result is gone, and the focus stays among what is left', async ({
   page,

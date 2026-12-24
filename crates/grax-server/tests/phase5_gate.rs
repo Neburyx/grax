@@ -764,6 +764,11 @@ mod phase5_gate {
             ErrorCode::ResponseBufferOverflow.public_message()
         );
 
+        // The producer holds its database share until just before it returns its permit.
+        assert!(
+            wait_until(|| svc.active_reads() == 0),
+            "the abandoned read ends its producer"
+        );
         drop(svc);
     }
 
@@ -4514,6 +4519,11 @@ mod phase5_gate {
             ErrorCode::ResponseBufferOverflow.public_message()
         );
 
+        // The producer holds its database share until just before it returns its permit.
+        assert!(
+            wait_until(|| svc.active_reads() == 0),
+            "the abandoned read ends its producer"
+        );
         drop(svc);
     }
 
@@ -7407,6 +7417,11 @@ mod phase5_gate {
                 !has_terminal,
                 "the stream terminated with a Status, never a clean/partial Terminal"
             );
+            // The producer holds its database share until just before it returns its permit.
+            assert!(
+                wait_until(|| svc.active_reads() == 0),
+                "the abandoned read ends its producer"
+            );
             drop(svc);
         }
 
@@ -7759,6 +7774,11 @@ mod phase5_gate {
                 }
             }
         }
+        // The producer holds its database share until just before it returns its permit.
+        assert!(
+            wait_until(|| svc.active_reads() == 0),
+            "the abandoned read ends its producer"
+        );
         drop(svc);
     }
 

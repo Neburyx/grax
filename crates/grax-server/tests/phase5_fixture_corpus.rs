@@ -93,6 +93,19 @@ mod phase5_fixture_corpus {
         }
     }
 
+    /// Waits, with a bound, until no read producer holds an execution permit. A producer releases its
+    /// database share just before its permit, so an abandoned read is finished with the database then.
+    fn wait_for_reads_to_end(service: &ExecutionService) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while service.active_reads() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the abandoned read ends its producer"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     fn next_query_handle() -> WireQueryHandle {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut bytes = [0; 16];
@@ -554,6 +567,7 @@ mod phase5_fixture_corpus {
             }) => {}
             other => panic!("expected a malformed, missing-terminal read, got {other:?}"),
         }
+        wait_for_reads_to_end(&service);
     }
 
     // ============================================================================================
@@ -691,6 +705,7 @@ mod phase5_fixture_corpus {
             }) => {}
             other => panic!("expected a malformed, missing-terminal read, got {other:?}"),
         }
+        wait_for_reads_to_end(&service);
     }
 
     /// A real gRPC syntax-error, folded through the SAME canonical consumer (`consume_proto_failure`),

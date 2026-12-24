@@ -3,6 +3,7 @@
 //! One thread makes the engine calls of a poll, one poll at a time. A second asks for the polls and
 //! publishes the answer, so that a call which hangs stops neither.
 
+use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -15,10 +16,11 @@ use grax::{
     Database, PressureState, SchedulerObservation, SchedulerState, StallSignal, StorageHealthState,
 };
 use grax_storage::{StorageError, StoreReadCheck, StoreWriteCheck};
+use tokio::sync::watch;
 
 use super::{
-    assess_over_time, Evaluation, Holds, Limits, Observation, ReadCheckOutcome, Readiness, Reason,
-    StorageReading, WriteCheckOutcome,
+    assess_over_time, health_name, Evaluation, Holds, Limits, Observation, ReadCheckOutcome,
+    Readiness, Reason, StorageReading, WriteCheckOutcome,
 };
 use crate::{
     lifecycle::Lifecycle,
@@ -72,7 +74,19 @@ struct Live {
 
 enum Event {
     Polled(Polled, Duration),
+    /// No further poll will come.
+    ProbeEnded,
     Stop,
+}
+
+/// Says that the thread that makes the polls has ended, also when it unwinds.
+struct ProbeEnds(Sender<Event>);
+
+impl Drop for ProbeEnds {
+    fn drop(&mut self) {
+        // Nobody listens once the publisher has ended.
+        let _ = self.0.send(Event::ProbeEnded);
+    }
 }
 
 #[derive(Default)]
@@ -319,6 +333,8 @@ pub(crate) struct Poller {
     gave_up: AtomicBool,
     threads: Mutex<Option<Threads>>,
     panicked: AtomicBool,
+    /// Closed once the first poll is published, or none can come.
+    first: OnceLock<watch::Receiver<()>>,
 }
 
 impl Poller {
@@ -339,6 +355,7 @@ impl Poller {
             gave_up: AtomicBool::new(false),
             threads: Mutex::new(None),
             panicked: AtomicBool::new(false),
+            first: OnceLock::new(),
         })
     }
 
@@ -373,6 +390,7 @@ impl Poller {
             .name("grax-readiness-probe".to_owned())
             .spawn(move || {
                 let _running = probing;
+                let ends = ProbeEnds(results);
                 for () in asked {
                     shared.state().polling_since = Some(Instant::now());
                     if shared.stopped.load(Ordering::SeqCst) {
@@ -382,17 +400,19 @@ impl Poller {
                     let polled = probe();
                     shared.state().polling_since = None;
                     let Some(polled) = polled else { break };
-                    if results.send(Event::Polled(polled, taken_at)).is_err() {
+                    if ends.0.send(Event::Polled(polled, taken_at)).is_err() {
                         break;
                     }
                 }
             })?;
+        let (seen, first) = watch::channel(());
+        let _ = self.first.set(first);
         let shared = Arc::clone(&self.shared);
         let watch_thread = std::thread::Builder::new()
             .name("grax-readiness".to_owned())
             .spawn(move || {
                 let _running = running;
-                publish(&shared, &received, &ask, &mut live);
+                publish(&shared, &received, &ask, &mut live, seen);
             })?;
 
         *self.threads.lock().unwrap_or_else(PoisonError::into_inner) = Some(Threads {
@@ -401,6 +421,17 @@ impl Poller {
             handles: [probe_thread, watch_thread],
         });
         Ok(())
+    }
+
+    /// Ends once the first poll is part of the answer, or once none can come.
+    pub(crate) fn first_observation(&self) -> impl Future<Output = ()> {
+        let first = self.first.get().cloned();
+        async move {
+            if let Some(mut first) = first {
+                // Nothing is ever sent: the wait ends when the sender is dropped.
+                let _ = first.changed().await;
+            }
+        }
     }
 
     pub(crate) fn snapshot(&self) -> ReadinessSnapshot {
@@ -481,7 +512,9 @@ fn publish(
     events: &Receiver<Event>,
     ask: &Sender<()>,
     live: &mut impl FnMut() -> Option<Live>,
+    first: watch::Sender<()>,
 ) {
+    let mut first = Some(first);
     let mut next = Instant::now();
     let mut outstanding = false;
     loop {
@@ -495,11 +528,14 @@ fn publish(
             next.saturating_duration_since(Instant::now())
         };
         let mut stop = false;
+        let mut observed = false;
         match events.recv_timeout(wait) {
             Ok(Event::Polled(polled, taken_at)) => {
                 outstanding = false;
                 shared.state().polled = Some((polled, taken_at));
+                observed = true;
             }
+            Ok(Event::ProbeEnded) => observed = true,
             Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => stop = true,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -507,6 +543,9 @@ fn publish(
             shared.state().live = Some(seen);
         }
         shared.publish_change(false);
+        if observed {
+            drop(first.take());
+        }
         if stop {
             return;
         }
@@ -537,21 +576,9 @@ impl LogKey {
             let names: Vec<_> = reasons.iter().map(|reason| reason.as_str()).collect();
             names.join(",")
         };
-        let readiness = match self.readiness {
-            Readiness::Ready => "ready",
-            Readiness::Degraded => "degraded",
-            Readiness::NotReady => "not_ready",
-        };
-        let health = match self.health {
-            StorageHealthState::Healthy => "healthy",
-            StorageHealthState::Stalled => "stalled",
-            StorageHealthState::WriteUnavailable => "write_unavailable",
-            StorageHealthState::Failed => "failed",
-            _ => "unknown",
-        };
         tracing::info!(
-            readiness,
-            health,
+            readiness = self.readiness.as_str(),
+            health = health_name(self.health),
             reasons = %list(&self.reasons),
             held = %list(&self.held),
             "readiness changed"

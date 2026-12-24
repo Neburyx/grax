@@ -15,7 +15,7 @@ use crate::{ExecutionService, ReleaseStatus, ShutdownStatus, ShutdownStep};
 
 const SECRET: &str = "SECRET_READINESS_PAYLOAD";
 /// What a run ends with once a readiness thread has panicked.
-const AFTER_PANIC: ExitClass = ExitClass::ShutdownStepFailed;
+pub(super) const AFTER_PANIC: ExitClass = ExitClass::ShutdownStepFailed;
 
 /// A run whose first poll panics. `arm` acts on the service before it is shut down.
 fn panicked_run(label: &str, arm: fn(&ExecutionService)) -> (HostRun, Vec<String>) {

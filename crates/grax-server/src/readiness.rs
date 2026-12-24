@@ -65,6 +65,28 @@ pub enum Readiness {
     NotReady,
 }
 
+impl Readiness {
+    /// How the lines of the server name it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Readiness::Ready => "ready",
+            Readiness::Degraded => "degraded",
+            Readiness::NotReady => "not_ready",
+        }
+    }
+}
+
+/// How the lines of the server name a store's health.
+pub(crate) fn health_name(health: StorageHealthState) -> &'static str {
+    match health {
+        StorageHealthState::Healthy => "healthy",
+        StorageHealthState::Stalled => "stalled",
+        StorageHealthState::WriteUnavailable => "write_unavailable",
+        StorageHealthState::Failed => "failed",
+        _ => "unknown",
+    }
+}
+
 /// One condition that holds. A lesser value is more severe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]

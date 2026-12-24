@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    logging, open, report_failure, serve, Diagnostics, ExitClass, Failure, HostRun, HostStop,
-    KeptService, Probes, StoppedService,
+    logging, open, report_failure, serve, startup, Diagnostics, ExitClass, Failure, HostRun,
+    HostStop, KeptService, Probes, StoppedService,
 };
 use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::host_log::LogOutcome;
@@ -98,7 +98,10 @@ pub(super) fn serve(
             probe();
         }
         hand_over(started, log);
-        let listening = listen(plan, started, &mut listeners, diagnostics).await;
+        let listening = match startup::consult(started, stop_request, diagnostics).await {
+            Ok(true) => listen(plan, started, &mut listeners, diagnostics).await,
+            found => found.map(|_| ()),
+        };
         #[cfg(test)]
         if let Some(work) = probes.serving.take() {
             work(Arc::clone(started)).await;

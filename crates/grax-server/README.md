@@ -54,9 +54,16 @@ exits with `3`, naming it and leaving it untouched: rebuild the database from it
 there is no migration tool.
 
 A valid configuration opens the database at `database.path`, or creates it where there is none,
-says which with `database=opened` or `database=created`, starts the service over it and listens,
-HTTP first. For each it writes `event=listening`, with the protocol, the address and the real port,
-to the log and to standard error. An address that cannot be bound exits with `5`. A signal stops
+says which with `database=opened` or `database=created` and starts the service over it. Before it
+listens it waits, at most 5 seconds, for the first check of the store, and writes one line to the
+log and to standard error: `event=readiness`, with `readiness` (`ready`, `degraded` or
+`not_ready`), `health` and `reasons` (`none`, or names separated by commas). A store whose health is
+`failed` is not served: no address is bound, the service is shut down and the exit is `3`. In every
+other case the server serves, also when it is not ready or the check has not ended. A signal during
+the wait ends it, and nothing is bound; the line is still written, and may then say
+`health=unknown` because the check had not ended. It listens HTTP first. For each listener it writes
+`event=listening`, with the protocol, the address and the real port, to the log and to standard
+error. An address that cannot be bound exits with `5`. A signal stops
 it; a second one changes nothing and is said once. The shutdown waits for requests still being
 served at most `shutdown.transport_join_ms`, and one that outlasts it makes the exit `7`. Each step
 of the shutdown and how each listener ended are then written to standard error. If the thread that

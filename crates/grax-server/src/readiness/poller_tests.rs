@@ -1,9 +1,12 @@
 //! The two threads against polls that a test controls.
 
+use std::future::Future;
+use std::pin::pin;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc, Arc,
 };
+use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
 use grax::{PressureState, SchedulerState, StallSignal, StorageHealthState};
@@ -462,4 +465,90 @@ fn a_thread_that_panicked_is_reported_by_the_join() {
 
     poller.join();
     assert!(poller.panicked());
+}
+
+/// Polled by hand: a unit test builds no runtime.
+fn ends_within(future: impl Future<Output = ()>, limit: Duration) -> bool {
+    let mut future = pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    let deadline = Instant::now() + limit;
+    while future.as_mut().poll(&mut context).is_pending() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+#[test]
+fn the_first_observation_ends_once_a_poll_is_part_of_the_answer() {
+    let (release, held) = mpsc::channel::<()>();
+    let poller = Poller::new(lifecycle(), Duration::from_secs(10));
+    poller
+        .start(
+            move || {
+                let _ = held.recv_timeout(Duration::from_secs(30));
+                Some(healthy())
+            },
+            quiet,
+        )
+        .unwrap();
+
+    let early = poller.first_observation();
+    assert!(!ends_within(early, Duration::from_millis(1_500)));
+    drop(release);
+    assert!(ends_within(
+        poller.first_observation(),
+        Duration::from_secs(20)
+    ));
+    assert_eq!(readiness(&poller.snapshot()), Readiness::Ready);
+    assert!(poller.join());
+}
+
+#[test]
+fn the_first_observation_ends_when_no_poll_can_come() {
+    let poller = Poller::new(lifecycle(), Duration::from_secs(10));
+    poller.start(|| panic!("injected"), quiet).unwrap();
+
+    assert!(ends_within(
+        poller.first_observation(),
+        Duration::from_secs(20)
+    ));
+    assert_eq!(reasons(&poller.snapshot())[0], Reason::StorageUnknown);
+    assert!(poller.join());
+    assert!(poller.panicked());
+}
+
+#[test]
+fn the_first_observation_ends_only_once_the_live_values_are_stored_too() {
+    let polled = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&polled);
+    let poller = Poller::new(lifecycle(), Duration::from_secs(10));
+    poller
+        .start(
+            move || {
+                done.store(true, Ordering::SeqCst);
+                Some(healthy())
+            },
+            move || {
+                if !polled.load(Ordering::SeqCst) {
+                    return None;
+                }
+                // Slow to arrive: a wait that ended before it would not see it.
+                std::thread::sleep(Duration::from_millis(500));
+                quiet().map(|live| Live {
+                    scheduler: SchedulerState::Panicked,
+                    ..live
+                })
+            },
+        )
+        .unwrap();
+
+    assert!(ends_within(
+        poller.first_observation(),
+        Duration::from_secs(20)
+    ));
+    assert_eq!(reasons(&poller.snapshot()), [Reason::SchedulerStopped]);
+    assert!(poller.join());
 }

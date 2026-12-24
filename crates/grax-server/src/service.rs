@@ -1558,6 +1558,12 @@ impl ExecutionService {
         &self.poller
     }
 
+    /// Ends once [`readiness`](Self::readiness) rests on a first poll of the store, or once none
+    /// can come.
+    pub(crate) fn first_observation(&self) -> impl std::future::Future<Output = ()> {
+        self.poller.first_observation()
+    }
+
     /// Whether this service should be given work, as of now. It reads what the service's own polls
     /// of the store have seen and calls no engine, so it never blocks on one.
     pub fn readiness(&self) -> ReadinessSnapshot {

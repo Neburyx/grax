@@ -150,6 +150,24 @@ button {
   stroke-linejoin: round;
 }
 
+.empty ul {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.empty li {
+  margin-top: 6px;
+}
+
+.empty button {
+  height: auto;
+  min-height: 30px;
+  padding: 5px 10px;
+  font: 12px / 1.45 var(--mono);
+  text-align: left;
+}
+
 button.run {
   border-color: var(--accent);
   background: var(--accent);
@@ -272,7 +290,8 @@ dialog .actions {
 .card pre .statement {
   display: block;
   max-height: 60px;
-  /* Clear of the ring, which is drawn inwards. */
+  /* Clear of the ring, which is drawn inwards; the text stays in line with what is above it. */
+  margin: 0 -4px;
   padding: 0 4px;
   overflow: auto;
 }

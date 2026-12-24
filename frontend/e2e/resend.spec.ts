@@ -1,7 +1,9 @@
 /**
  * A write is stored at most once and is never said to have failed, though the browser sends a
- * statement again by itself when a connection that it has used before is reset. No wait here is for
- * the machine to be quick: each is for something seen, or for a time that must at least have passed.
+ * statement again by itself when a connection that it has used before is reset. Each wait is for
+ * something seen, or for a time that must at least have passed. The cases still have upper bounds
+ * that a slow machine can miss, and then fail: a reset must reach the browser before the client
+ * gives the run up, 25 s after it was sent, or 65 s under the raised limit.
  */
 import { randomUUID } from 'node:crypto';
 import { expect, type Page } from '@playwright/test';
@@ -17,6 +19,12 @@ const SEEN = { timeout: 60_000 };
 /** A server forgets no handle sooner than this after its statement has ended, and then some. */
 const PAST_30_S = 31_000;
 const UNKNOWN = 'Outcome unknown';
+/** What a card says of a resent write that the server refused for its handle. */
+const REFUSAL = [
+  /\(INVALID_ARGUMENT\)$/,
+  'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.',
+  'The statement was refused or may already have run.',
+];
 
 const test = withServer.extend<{ network: Awaited<ReturnType<typeof resendProxy>> }>({
   network: async ({ page, database }, use) => {
@@ -90,6 +98,7 @@ test('reset after the commit: sent again, refused, and the outcome unknown', asy
   await expect(card(page).getByRole('heading')).toHaveText(UNKNOWN, SEEN);
   const [, again] = await sent(page, network, 2);
   expect(again?.answer?.body).toEqual(REFUSED);
+  await expect(card(page).locator('p')).toHaveText(REFUSAL);
   await storedOnce(database, label, 'once', SEEN.timeout);
 });
 
@@ -171,5 +180,6 @@ test('a raised limit, reset after 30 s: sent again and still refused', async ({
   await expect(card(page).getByRole('heading')).toHaveText(UNKNOWN, SEEN);
   const [, again] = await sent(page, network, 2);
   expect(again?.answer?.body).toEqual(REFUSED);
+  await expect(card(page).locator('p')).toHaveText(REFUSAL);
   await storedOnce(database, label, 'once', SEEN.timeout);
 });

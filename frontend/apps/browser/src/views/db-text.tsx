@@ -60,10 +60,6 @@ export function DrawnText({ shown, more }: Shown) {
  * A line of JSON, left to right, with each string isolated: letters of a right-to-left script in
  * one value move nothing of the next.
  */
-export function DbJson({ text, limit }: Props) {
-  return <DrawnJson {...bounded(text, limit)} />;
-}
-
 export function DrawnJson({ shown, more }: Shown) {
   return (
     <span dir="ltr">

@@ -7,6 +7,9 @@ A pnpm workspace with one application and three packages:
   or as JSON, and plans as JSON. A `PROFILE` is asked about before it is sent. A result can be folded or closed, and its statement put
   back in the editor. It keeps 10 results, and no more than 150 MiB of streamed
   rows.
+  It has a read-only switch, a time limit for one run, a request to reload where the server speaks
+  another wire version, a view of a long value in parts, a light and a dark theme, and statements to
+  start from.
   The editor colours a statement, marks control characters, leaves the text as typed and has undo.
 - `packages/language` (`@grax/language`): the editor's look and its colouring.
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.

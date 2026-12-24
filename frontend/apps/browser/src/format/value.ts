@@ -12,10 +12,11 @@ export interface CellText {
 /**
  * A string that would be taken for something else if it were drawn as it is: nothing, or another
  * kind of value; one that begins as a quoted string or a value that holds others does, however far
- * off its end; one with white space at an end or a break inside.
+ * off its end; one with white space at an end or a break inside; one in which an escape is typed, which
+ * would be taken for a character that cannot be seen.
  */
 const MISTAKEN =
-  /^$|^(?:null|true|false|NaN|-?Infinity|-?\d[\d.eE+-]*)$|^\s|\s$|[\n\r\t]|^["[{(]|^(?:bytes|path) /i;
+  /^$|^(?:null|true|false|NaN|-?Infinity|-?\d[\d.eE+-]*)$|^\s|\s$|[\n\r\t]|^["[{(]|^(?:bytes|path) |\\u[\da-f]{4}/i;
 /** A key, a label or a type that needs no quotes. */
 const NAME = /^[A-Za-z_]\w*$/;
 

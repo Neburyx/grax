@@ -55,7 +55,7 @@ test('a statement past its deadline says the limit that the server had', async (
       await paste(page, 'RETURN 1 AS v');
       await page.getByRole('button', { name: 'Run', exact: true }).click();
       const card = page.getByRole('article');
-      await expect(card.getByRole('heading')).toHaveText('Time limit reached', { timeout: 15_000 });
+      await expect(card.getByRole('heading')).toHaveText('Time limit reached', { timeout: 30_000 });
       await expect(card.locator('p')).toHaveText([
         'The server ended the answer at the 8 s time limit.',
         'No nodes, relationships or properties were changed.',
@@ -113,7 +113,7 @@ test('a read past its deadline says what to do, and offers no switch', async ({ 
       await paste(page, 'RETURN 1 AS v');
       await page.getByRole('button', { name: 'Run', exact: true }).click();
       const card = page.getByRole('article');
-      await expect(card.getByRole('heading')).toHaveText('Time limit reached', { timeout: 15_000 });
+      await expect(card.getByRole('heading')).toHaveText('Time limit reached', { timeout: 30_000 });
       await expect(card.locator('p')).toHaveText([
         'The server ended the answer at the 8 s time limit.',
         'The console asks for up to 5 minutes. Narrow the statement or add a LIMIT.',

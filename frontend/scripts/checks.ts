@@ -134,7 +134,7 @@ const projectOf = (path: string): TestProject => {
 export const REQUIRED_CASES: Record<string, number> = {
   'e2e/admission.spec.ts': 1,
   'e2e/app.spec.ts': 1,
-  'e2e/console.spec.ts': 41,
+  'e2e/console.spec.ts': 47,
   'e2e/deadline.spec.ts': 2,
   'e2e/editor.spec.ts': 11,
   'e2e/keyboard.spec.ts': 4,
@@ -156,7 +156,7 @@ export const REQUIRED_CASES: Record<string, number> = {
   'apps/browser/test/drawn.test.ts': 19,
   'apps/browser/test/json.test.ts': 24,
   'apps/browser/test/statement.test.ts': 30,
-  'apps/browser/test/value.test.ts': 67,
+  'apps/browser/test/value.test.ts': 68,
   'apps/browser/test/words.test.ts': 109,
   'packages/client/test/cancel.test.ts': 41,
   'packages/client/test/client.test.ts': 90,

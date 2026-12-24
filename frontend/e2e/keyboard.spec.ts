@@ -62,9 +62,10 @@ async function checked(page: Page, state: string) {
     expect(found, `${state}, ${colorScheme}`).toEqual([]);
     // Only a contrast is left undecided, and only for one of these reasons.
     const unsure = incomplete.flatMap(({ id, nodes }) =>
-      nodes
-        .map(({ any }) => `${id}: ${any.map(({ data }) => data?.messageKey).join()}`)
-        .filter((said) => !UNSURE.has(said)),
+      nodes.flatMap(({ any, target }) => {
+        const said = `${id}: ${any.map(({ data }) => data?.messageKey).join()}`;
+        return UNSURE.has(said) ? [] : [`${said} at ${target.join(' ')}`];
+      }),
     );
     expect(unsure, `${state}, ${colorScheme}: left undecided`).toEqual([]);
   }
@@ -419,7 +420,8 @@ test('a statement is a Tab stop only while it has more than it shows', async ({
   const taller = () => statement.evaluate((box) => box.scrollHeight > box.clientHeight);
   expect(await taller()).toBe(false);
   await expect(statement).not.toHaveAttribute('tabindex');
-  await page.setViewportSize({ width: 800, height: 900 });
+  // Far narrower than the text needs, so that no difference of fonts keeps it in three lines.
+  await page.setViewportSize({ width: 500, height: 900 });
   await expect.poll(taller).toBe(true);
   await expect(statement).toHaveAttribute('tabindex', '0');
   await page.setViewportSize({ width: 1440, height: 900 });

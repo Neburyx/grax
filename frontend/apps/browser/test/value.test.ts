@@ -157,3 +157,11 @@ describe('a cell as it is drawn', () => {
     expect(cellShown([long], 0)).toEqual({ shown: long.slice(0, CELL), more: 5, quoted: false });
   });
 });
+
+describe('a string in which an escape is typed', () => {
+  it('is quoted, and so told from the character that cannot be seen', () => {
+    expect(cellText('a\\u202Eb')).toEqual({ text: '"a\\\\u202Eb"', quoted: true });
+    expect(cellText('a\u202eb')).toEqual({ text: 'a\u202eb', quoted: false });
+    expect(cellText('a\\u20')).toEqual({ text: 'a\\u20', quoted: false });
+  });
+});

@@ -15,7 +15,7 @@ const Line = memo(function Line({ draw, at, onWhole }: LineProps) {
   return (
     <div className="line" data-line={at}>
       {/* Before the text, which runs on far past the box's edge. */}
-      {onWhole && more > 0 && (
+      {more > 0 && (
         <button type="button" aria-label={`Whole line ${at + 1}`} onClick={() => onWhole(at)}>
           Whole line
         </button>
@@ -28,17 +28,10 @@ const Line = memo(function Line({ draw, at, onWhole }: LineProps) {
 interface LineProps {
   draw: Lines['draw'];
   at: number;
-  /** Given where a line that is cut has no other way to be read whole. */
-  onWhole?: (at: number) => void;
+  onWhole: (at: number) => void;
 }
 
-export function JsonView({
-  id,
-  count,
-  spell,
-  draw,
-  opens,
-}: { id: number; opens?: boolean } & Lines) {
+export function JsonView({ id, count, spell, draw }: { id: number } & Lines) {
   const [scrolled, setScrolled] = useState(0);
   /** The line whose details are shown. */
   const [open, setOpen] = useState<number>();
@@ -82,7 +75,7 @@ export function JsonView({
         <div ref={whole}>
           <div ref={block}>
             {Array.from({ length: last - first }, (_, n) => first + n).map((at) => (
-              <Line key={at} draw={draw} at={at} onWhole={opens ? show : undefined} />
+              <Line key={at} draw={draw} at={at} onWhole={show} />
             ))}
           </div>
         </div>

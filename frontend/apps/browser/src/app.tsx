@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Editor } from './editor.tsx';
 import { PRODUCT } from './name.ts';
 import type { Controller } from './state/controller.ts';
@@ -7,6 +7,13 @@ import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
 import { Stale } from './views/stale.tsx';
 import { ThemeButton } from './views/theme-button.tsx';
+
+/** What the empty page offers: each reads, and needs nothing that a database may not hold. */
+const STARTS = [
+  'MATCH (n) RETURN n LIMIT 25',
+  'MATCH (a)-[r]->(b) RETURN a, r, b LIMIT 25',
+  'MATCH (n) RETURN count(*)',
+];
 
 /** The page says it is ready while it has an editor. */
 function mark(ready: boolean) {
@@ -32,6 +39,17 @@ export function App({ controller }: { controller: Controller }) {
   );
   const puts = useRef<(statement: string) => void>(null);
   const put = useCallback((statement: string) => puts.current?.(statement), []);
+  const feed = useRef<HTMLElement>(null);
+  /** The newest result that has been brought into sight. */
+  const seen = useRef(0);
+  const newest = shown.entries[0]?.id ?? 0;
+  // A new result is at the top, where a reader further down would not know of it. Only a new one:
+  // closing the newest moves nothing.
+  useLayoutEffect(() => {
+    if (newest <= seen.current) return;
+    seen.current = newest;
+    if (feed.current) feed.current.scrollTop = 0;
+  }, [newest]);
   const answer = (statement: string | undefined) => {
     setAsked(undefined);
     if (statement !== undefined) controller.run(statement);
@@ -64,11 +82,32 @@ export function App({ controller }: { controller: Controller }) {
             {shown.refused}
           </p>
         </section>
-        <section className="feed" aria-label="Results">
+        <section ref={feed} className="feed" aria-label="Results">
+          <p className="removed" role="status">
+            {shown.removed}
+          </p>
           {shown.entries.length === 0 && (
             <div className="empty">
               <h1>No results yet</h1>
-              <p>Write a statement above and press Run.</p>
+              <p>Write a statement above and press Run. Or start from one of these:</p>
+              <ul>
+                {STARTS.map((statement) => (
+                  <li key={statement}>
+                    <button
+                      type="button"
+                      // As "Put in editor" does: the second of a pair is not another step to undo.
+                      onMouseDown={(event) => {
+                        if (event.detail > 1) event.preventDefault();
+                      }}
+                      onClick={({ detail }) => {
+                        if (detail <= 1) put(statement);
+                      }}
+                    >
+                      {statement}
+                    </button>
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
           {shown.entries.map((entry) => (
@@ -82,9 +121,6 @@ export function App({ controller }: { controller: Controller }) {
               onPut={put}
             />
           ))}
-          <p className="removed" role="status">
-            {shown.removed}
-          </p>
         </section>
       </main>
       <ConfirmProfile asked={asked} answer={answer} />

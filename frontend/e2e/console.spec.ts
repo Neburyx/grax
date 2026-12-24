@@ -304,7 +304,9 @@ test('PROFILE is sent only after a yes, and EXPLAIN says that nothing ran', asyn
   await run(page).click();
   await dialog(page).getByRole('button', { name: 'Run and measure' }).dblclick();
   await ended(page, 'Complete', 'The statement ran; any changes it made were committed.');
-  expect(sent.slice(1)).toMatchObject([{ statement, mode: 'auto' }]);
+  expect(sent.slice(1)).toMatchObject([
+    { statement, mode: 'auto', requested_deadline: { timeout_ms: 20_000 } },
+  ]);
   expect(await stored(database, name)).toBe(1);
   // Opened from the button, the dialog gives the focus back to it.
   await run(page).click();
@@ -555,6 +557,13 @@ test('each kind of value has its cell in the table, which the tabs exchange for 
     '-Infinity',
     '-0.0',
   ]);
+  // And in the JSON view, as the wire tags what no number spells.
+  await tab(page, 1, 'JSON').click();
+  const tagged = (text: string) => `{"$grax":"f64","v":"${text}"}`;
+  await expect(json(page, 1).locator('.line').nth(1)).toContainText(
+    ['nan', 'inf', '-inf', '-0'].map(tagged).join(','),
+  );
+  await tab(page, 1, 'Table').click();
 
   const markup = '<img src=x onerror=alert(1)>\u202e';
   const long = `${'\u05d0\u{1f600}e\u0301\u0301\u0301'.repeat(400)}`;
@@ -1797,4 +1806,166 @@ test('the console is pictured, and what it says can be read', async ({
     ['dialog p', '--text'],
     ['dialog button.run', '--on-accent'],
   ]);
+});
+
+test('each end that a result can come to is drawn unlike the others', async ({
+  page,
+  database,
+  app: { between },
+}) => {
+  const name = label();
+  await fill(database, name, 10_001);
+  /** Answers the next statement with a document of this shape, in the page's version. */
+  const answer = (document: (handle: string) => object) =>
+    page.context().route(
+      '**/query',
+      (route) => {
+        const { format_version, query_handle } = route.request().postDataJSON();
+        const body = JSON.stringify({ format_version, ...document(query_handle) });
+        return route.fulfill({ contentType: 'application/json', body });
+      },
+      { times: 1 },
+    );
+  const ends = async (statement: string, mark: string) => {
+    await write(page, statement);
+    await run(page).click();
+    await expect(cards(page).first().getByRole('heading')).toHaveText(mark);
+  };
+  await ends('RETURN 1', 'Complete');
+  await ends('MATCH (', 'Failed');
+  await ends(`MATCH (n:${name}) RETURN 7`, 'Cut');
+  await answer(() => ({
+    code: 'CANCELLED',
+    message: 'The operation was cancelled before commit.',
+  }));
+  await ends('RETURN 2', 'Stopped');
+  await answer(() => ({
+    code: 'DEADLINE_EXCEEDED',
+    message: 'The operation deadline expired before commit.',
+  }));
+  await ends('RETURN 3', 'Time limit reached');
+  await answer((handle) => ({ handle, effective_deadline: null, body: { kind: 'committed' } }));
+  await ends('RETURN 4', 'Saved, no details');
+  between.set('break');
+  await ends(`CREATE (:${label()})`, 'Outcome unknown');
+
+  const drawn = await cards(page)
+    .locator('h2 .end')
+    .evaluateAll((marks) =>
+      marks.map((mark) => [
+        mark.textContent,
+        `${getComputedStyle(mark).color} ${mark.querySelector('svg')?.innerHTML}`,
+      ]),
+    );
+  expect(drawn).toHaveLength(7);
+  expect(new Set(drawn.map(([said]) => said)).size).toBe(7);
+  expect(new Set(drawn.map(([, look]) => look)).size).toBe(7);
+});
+
+test('a new result is brought into sight, by the button and by the keys', async ({
+  page,
+  app: { sent },
+}) => {
+  const feed = page.locator('.feed');
+  const top = () => feed.evaluate((box) => box.scrollTop);
+  const complete = async (count: number) => {
+    await expect(cards(page)).toHaveCount(count);
+    await expect(cards(page).first().getByRole('heading')).toHaveText('Complete');
+  };
+  await write(page, 'RETURN 0');
+  for (let count = 1; count <= 6; count++) {
+    await run(page).click();
+    await complete(count);
+  }
+  for (const [n, press] of [
+    () => run(page).click(),
+    () => editor(page).press('ControlOrMeta+Enter'),
+  ].entries()) {
+    await feed.evaluate((box) => box.scrollTo(0, box.scrollHeight));
+    expect(await top()).toBeGreaterThan(0);
+    await press();
+    await complete(7 + n);
+    expect(await top()).toBe(0);
+    await expect(cards(page).first()).toBeInViewport();
+  }
+  // Closing the newest is no new result. The focus, which goes to the card after it, may scroll to
+  // it; the page itself puts the feed nowhere, which is seen by what it sets.
+  await feed.evaluate((box) => {
+    const own = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    Object.defineProperty(box, 'scrollTop', {
+      get: () => own?.get?.call(box),
+      set: (to: number) => {
+        box.setAttribute('data-put', '');
+        own?.set?.call(box, to);
+      },
+    });
+  });
+  await button(page, 'Close result 8').click();
+  await expect(cards(page)).toHaveCount(7);
+  await expect(feed).not.toHaveAttribute('data-put');
+  // And the next new one is put at the top, as this watch sees.
+  await run(page).click();
+  await complete(8);
+  await expect(feed).toHaveAttribute('data-put', '');
+  expect(sent).toHaveLength(9);
+});
+
+test('the oldest result is let go past ten, said above the others, the focus handed on', async ({
+  page,
+  app: { sent },
+}) => {
+  const removed = page.locator('.removed');
+  await write(page, 'RETURN 0');
+  for (let count = 1; count <= 10; count++) {
+    await run(page).click();
+    await expect(cards(page)).toHaveCount(count);
+  }
+  await expect(removed).toHaveText('');
+  // The focus stays on the oldest card, as it would where a result goes while being read.
+  const oldest = page.getByRole('article', { name: /^Result 1,/ });
+  await oldest.focus();
+  // A press while Run refuses would start nothing.
+  await expect(run(page)).toHaveAttribute('aria-disabled', 'false');
+  await run(page).evaluate((element: HTMLElement) => element.click());
+  await expect(removed).toHaveText('The oldest result was removed. This page keeps 10.');
+  await expect(oldest).toHaveCount(0);
+  await expect(cards(page)).toHaveCount(10);
+  await expect(page.getByRole('article', { name: /^Result 2,/ })).toBeFocused();
+  await expect(page.locator('.feed > :first-child')).toHaveClass('removed');
+  expect(sent).toHaveLength(11);
+});
+
+test('the empty page offers statements, which are put in the editor and run by none', async ({
+  page,
+  app: { sent },
+}) => {
+  const starts = page.locator('.empty button');
+  await expect(starts).toHaveCount(3);
+  const offered = await starts.allTextContents();
+  await starts.nth(1).press('Enter');
+  await expect(editor(page)).toBeFocused();
+  expect(await lines(page)).toBe(offered[1]);
+  await starts.nth(0).click();
+  expect(await lines(page)).toBe(offered[0]);
+  expect(sent).toHaveLength(0);
+  // Each of them is a statement that the server takes.
+  for (const [n, statement] of offered.entries()) {
+    await write(page, statement);
+    await run(page).click();
+    await expect(cards(page)).toHaveCount(n + 1);
+    await expect(cards(page).first().getByRole('heading')).toHaveText('Complete');
+  }
+});
+
+test('a line of a table’s JSON that is cut is read whole', async ({ page, app: { sent } }) => {
+  await write(page, `RETURN '${'x'.repeat(12_000)}END' AS long`);
+  await run(page).click();
+  await expect(cards(page).first().getByRole('heading')).toHaveText('Complete');
+  await tab(page, 1, 'JSON').click();
+  const whole = json(page, 1).getByRole('button', { name: 'Whole line 2' });
+  await whole.press('Enter');
+  await expect(details(page, 1).locator('pre')).toContainText('xxxEND');
+  await page.keyboard.press('Escape');
+  await expect(whole).toBeFocused();
+  expect(sent).toHaveLength(1);
 });

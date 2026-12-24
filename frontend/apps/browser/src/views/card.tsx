@@ -10,6 +10,13 @@ import { type View, Views } from './views.tsx';
 /** A statement or a sentence draws no more than this. */
 const DRAWN = 1_000;
 
+/** The focus goes to the card after this one, else to the one before it, else to Run. */
+function leave(card: HTMLElement) {
+  const near = [card.nextElementSibling, card.previousElementSibling];
+  const next = near.find((each) => each?.matches('article'));
+  ((next ?? document.querySelector('.run')) as HTMLElement | null)?.focus();
+}
+
 /** Gone with the run's end; the focus, if it had it, stays with the card. */
 function Stop({ id, stopping, onStop, card }: StopProps) {
   const button = useRef<HTMLButtonElement>(null);
@@ -83,11 +90,15 @@ export const Card = memo(function Card(props: Props) {
   const [view, setView] = useState<View>('table');
   const [column, setColumn] = useState(0);
   const card = useRef<HTMLElement>(null);
-  /** The card goes, and the focus to the one after it, else before it, else to Run. */
+  // Let go to keep within a bound, it may hold the focus, which would be lost with it.
+  useLayoutEffect(() => {
+    const element = card.current;
+    return () => {
+      if (element?.contains(document.activeElement)) leave(element);
+    };
+  }, []);
   const close = () => {
-    const near = [card.current?.nextElementSibling, card.current?.previousElementSibling];
-    const next = near.find((each) => each?.matches('article'));
-    ((next ?? document.querySelector('.run')) as HTMLElement | null)?.focus();
+    if (card.current) leave(card.current);
     onClose(id);
   };
   const mark = end?.mark ?? 'Running';
@@ -135,8 +146,7 @@ export const Card = memo(function Card(props: Props) {
             short={box === 'ok' ? undefined : box}
           />
         ) : (
-          // A plan's line has no cell of a table to be read whole by.
-          <JsonView id={id} {...lines} opens />
+          <JsonView id={id} {...lines} />
         ))}
       {!end && <Stop id={id} stopping={stopping} onStop={onStop} card={card} />}
       {end && (

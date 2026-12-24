@@ -42,6 +42,9 @@ criterion.workspace = true
 # grax-traverse/control-test): unifies `fault-injection` on for this crate's own `tests/*.rs`
 # integration targets under `cargo nextest run --workspace`, with no xtask/CI wiring needed.
 grax-storage = { path = ".", default-features = false, features = ["fault-injection"] }
+# The frozen logical workload, replayed on this crate by its tests. It lives in the excluded spikes
+# workspace and depends on no storage engine.
+rocksdb-spike-workload = { path = "../../spikes/rocksdb-spike/workload" }
 
 [[bench]]
 name = "phase1_perf"

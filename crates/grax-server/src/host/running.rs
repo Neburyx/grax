@@ -9,8 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    logging, open, report, report_failure, serve, startup, stopped_in_start, Diagnostics,
-    ExitClass, Failure, HostRun, HostStop, KeptService, Probes, StoppedService,
+    logging, open, report, report_failure, serve, startup_readiness, startup_report,
+    stopped_in_start, Diagnostics, ExitClass, Failure, HostRun, HostStop, KeptService, Probes,
+    StoppedService,
 };
 use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::host_log::LogOutcome;
@@ -94,26 +95,30 @@ pub(super) fn serve(
         let started = start(plan, holder)?;
         let started = service.insert(started);
         let open = holder.open_report.take();
-        let database = startup::Database { state, open };
+        let database = startup_report::Database { state, open };
         holder.let_go();
         #[cfg(any(test, feature = "host-selectors"))]
         if let Some(probe) = probes.before_handover.take() {
             probe();
         }
         hand_over(started, log);
-        let listening = if stopped_in_start(stop_request, diagnostics) {
-            Ok(())
-        } else {
-            let listeners = &mut listeners;
-            listen(
-                plan,
-                &database,
-                started,
-                stop_request,
-                listeners,
-                diagnostics,
-            )
-            .await
+        // The store is looked at before anything is bound.
+        let consulted = startup_readiness::consult(started, stop_request, diagnostics).await;
+        let listening = match consulted {
+            Err(refusal) => Err(refusal),
+            Ok(()) if stopped_in_start(stop_request, diagnostics) => Ok(()),
+            Ok(()) => {
+                let listeners = &mut listeners;
+                listen(
+                    plan,
+                    &database,
+                    started,
+                    stop_request,
+                    listeners,
+                    diagnostics,
+                )
+                .await
+            }
         };
         #[cfg(test)]
         if probes.stop_when_served && listening.is_ok() {
@@ -191,7 +196,7 @@ pub(super) fn serve(
 /// the shutdown.
 async fn listen(
     plan: &ValidatedBootstrapPlan,
-    database: &startup::Database,
+    database: &startup_report::Database,
     service: &Arc<ExecutionService>,
     stop: &HostStop,
     listeners: &mut Listeners,
@@ -215,7 +220,7 @@ async fn listen(
     })?;
     let grpc = listener.bound_addr();
     say_listening("grpc", &mut listeners.grpc, listener, diagnostics)?;
-    diagnostics.startup_required_line(&startup::line(database, plan, http, grpc))
+    diagnostics.startup_required_line(&startup_report::line(database, plan, http, grpc))
 }
 
 fn refused(protocol: &str, error: impl fmt::Display) -> Failure {

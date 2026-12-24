@@ -40,7 +40,7 @@ pub use db::{
     RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
-pub use health::{StallSignal, StorageHealth, StorageHealthState};
+pub use health::{StallSignal, StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::fault::FaultSite;

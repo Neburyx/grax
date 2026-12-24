@@ -184,6 +184,8 @@ impl Outcome {
     fn lines(&self) -> Vec<&str> {
         self.error
             .lines()
+            // The service's own events share the stream and arrive when its threads say.
+            .filter(|line| !line.contains("readiness changed"))
             .map(|line| {
                 // The required line carries the run's id, in either format.
                 if line.starts_with(r#"{"engine_identity":"rocksdb","run_id":""#) {
@@ -192,6 +194,11 @@ impl Outcome {
                     }
                     if line.contains(r#""event":"startup_report""#) {
                         return "event=startup_report in json";
+                    }
+                    if line.contains(r#""event":"readiness""#) {
+                        let fields = r#"","event":"readiness","readiness":"ready","health":"healthy","reasons":"none"}"#;
+                        assert!(line.ends_with(fields), "{line}");
+                        return READY;
                     }
                     assert!(line.ends_with(r#"","event":"identity"}"#), "{line}");
                     return "event=identity";
@@ -274,11 +281,20 @@ fn host_as_given(
     // Only a log on standard output puts anything there: the identity, said on both streams.
     let shown = output.text();
     let identity = |line: &str| {
-        let said = ["event=identity", "listening", "startup_report"];
+        let said = [
+            "event=identity",
+            "event=readiness",
+            "listening",
+            "startup_report",
+        ];
         let required = said.iter().any(|said| line.contains(said));
         required && error.text().contains(line)
     };
-    assert!(shown.lines().all(identity), "{shown}");
+    let events = |line: &str| line.contains("readiness changed");
+    assert!(
+        shown.lines().all(|line| events(line) || identity(line)),
+        "{shown}"
+    );
     Outcome {
         class: run.exit_class(),
         error: error.text(),
@@ -348,13 +364,15 @@ fn startup_and_close(outcome: &Outcome) -> Vec<&str> {
 }
 
 const CLOSED: &str = "event=database_close status=released";
+/// What a run over a sound store says before it binds.
+const READY: &str = "event=readiness readiness=ready health=healthy reasons=none";
 
-/// The last two lines of a clean run: the digest, then the release.
+/// The last lines of a clean run beside its serving: the digest, the readiness, then the release.
 fn assert_ends_clean(outcome: &Outcome, digest: &str, context: &str) {
     let lines = startup_and_close(outcome);
     assert_eq!(
-        lines[lines.len() - 2..],
-        [summary(digest).as_str(), CLOSED],
+        lines[lines.len() - 3..],
+        [summary(digest).as_str(), READY, CLOSED],
         "{context}"
     );
 }
@@ -395,6 +413,7 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
         format!("event=setting key={key} source={source}")
     }));
     expected.push(summary(&digest));
+    expected.push(READY.to_owned());
     expected.push(CLOSED.to_owned());
     assert_eq!(outcome.class, ExitClass::Clean);
     assert_eq!(startup_and_close(&outcome), expected);

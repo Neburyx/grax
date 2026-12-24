@@ -27,14 +27,14 @@ const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 /// An interruption count no line rides out.
 const ALWAYS: u32 = u32::MAX;
 /// The lines of a clean run of an empty command line: the start, the identity, the database,
-/// fifteen settings, the digest, two addresses, nine shutdown steps, two listeners, two
-/// logs, the writes, the release, the result and the startup report.
-const CLEAN_LINES: usize = 38;
+/// fifteen settings, the digest, the readiness, two addresses, nine shutdown steps, two listeners,
+/// two logs, the writes, the release, the result and the startup report.
+const CLEAN_LINES: usize = 39;
 /// What stands for the id of a run in the lines kept here: one run's differs from another's.
 const ID: &str = "00000000000000000000000000000000";
-/// The lines before anything is served. The address lines, which end the start too, are followed by
-/// the shutdown's lines when they fail and have their own test in the host.
-const STARTUP_LINES: usize = CLEAN_LINES - 19;
+/// The lines before anything is served. The readiness and address lines, which end the start too,
+/// are followed by the shutdown's lines when they fail and have their own tests in the host.
+const STARTUP_LINES: usize = CLEAN_LINES - 20;
 /// What a run that acquired the database says after the report of its failure.
 const RELEASED: &str = "engine_identity=rocksdb event=database_close status=released\n";
 
@@ -364,8 +364,16 @@ fn host_taking(
     }
     let stop = grax_server::HostStop::new();
     let listen = stop::ANY_PORTS;
+    // The runs count the calls on a stream, and the readiness events arrive when the service's
+    // threads say.
+    let quiet = ["--set", "logging.filter=info,grax_server::readiness=off"];
     let input = HostInput::new(
-        arguments.iter().chain(&listen).map(Into::into).collect(),
+        arguments
+            .iter()
+            .chain(&listen)
+            .chain(&quiet)
+            .map(Into::into)
+            .collect(),
         Vec::new(),
         Some(directory.clone()),
         stream(&[], &released),

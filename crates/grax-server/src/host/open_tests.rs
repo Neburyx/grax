@@ -95,12 +95,21 @@ impl Write for Captured {
     }
 }
 
+/// What the log's line for a change of readiness holds.
+pub(super) const READINESS_CHANGED: &str = "readiness changed";
+
 impl Captured {
+    pub(super) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
     /// The lines written so far, without the prefix they all carry.
     pub(super) fn lines(&self) -> Vec<String> {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()
+            // The service's own events share the stream and arrive when its threads say.
+            .filter(|line| !line.contains(READINESS_CHANGED))
             .map(|line| {
                 let line = line
                     .strip_prefix("engine_identity=rocksdb ")

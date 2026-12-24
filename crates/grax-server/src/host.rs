@@ -8,6 +8,8 @@ mod open;
 mod open_tests;
 #[cfg(test)]
 mod panic_tests;
+#[cfg(test)]
+mod readiness_panic_tests;
 mod report;
 #[cfg(test)]
 mod report_tests;
@@ -27,7 +29,10 @@ mod serving_tests;
 mod signals;
 #[cfg(test)]
 mod start_tests;
-mod startup;
+mod startup_readiness;
+#[cfg(test)]
+mod startup_readiness_tests;
+mod startup_report;
 mod stop;
 #[cfg(test)]
 mod tests;
@@ -185,7 +190,8 @@ pub enum ExitClass {
     Clean,
     /// The arguments, environment, file or resolved configuration were refused.
     ConfigurationInvalid,
-    /// The database could not be opened or created.
+    /// The database could not be opened or created, or its store was found failed before anything
+    /// was bound.
     StorageRefused,
     /// The service could not be started.
     ServiceRefused,
@@ -375,6 +381,10 @@ impl HostRun {
 /// and the thread that reads them is joined before this returns. A registration that fails ends the
 /// run as service refused. If the thread that reads the signals panics, later signals are swallowed
 /// without a word, and the process must then be killed.
+///
+/// Before it binds, the run waits at most 5 s for the service's first check of the store and writes
+/// one `event=readiness` line. A store found failed is refused, with nothing bound. A stop asked for
+/// by then ends the wait, and nothing is bound.
 pub fn run_host(input: HostInput) -> HostRun {
     install_sanitizing_panic_hook();
     // Declared first, so that it covers the drop of everything declared after it.

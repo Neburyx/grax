@@ -18,6 +18,9 @@ pub(crate) struct WriteLatch {
     /// Set by a commit the engine answered with an I/O status, cleared by one that succeeded.
     /// It refuses nothing.
     commit_failed_io: AtomicBool,
+    /// Set by a test to make every read fail.
+    #[cfg(any(test, feature = "fault-injection"))]
+    forced_read_failure: AtomicBool,
 }
 
 impl WriteLatch {
@@ -47,6 +50,16 @@ impl WriteLatch {
 
     pub(crate) fn commit_failed_io(&self) -> bool {
         self.commit_failed_io.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn force_read_failures(&self, fail: bool) {
+        self.forced_read_failure.store(fail, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn read_failure_forced(&self) -> bool {
+        self.forced_read_failure.load(Ordering::Acquire)
     }
 
     /// The recorded failure that refuses writes, the more severe of the two.

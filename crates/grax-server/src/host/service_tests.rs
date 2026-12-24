@@ -392,6 +392,13 @@ fn twice_panicked() {
     let run = run_host(input);
     let lines = error.lines();
     assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{lines:?}");
+    for protocol in ["http", "grpc"] {
+        let start = format!("event=listening protocol={protocol} address=");
+        assert!(
+            lines.iter().any(|line| line.starts_with(&start)),
+            "{lines:?}"
+        );
+    }
     let report = run.shutdown_report().unwrap();
     assert_eq!(report.durable_work_settled(), Some(true));
     for step in [ShutdownStep::JoinLog, ShutdownStep::ReleaseBackend] {
@@ -468,6 +475,10 @@ fn with_a_stuck_log(before: ShutdownStep, recorded: ShutdownStep) {
     });
     let run = run_host(input);
     assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
+    // The stream keeps no line, so the listeners show in how they ended.
+    for ended in [run.http_outcome(), run.grpc_outcome()] {
+        assert!(ended.is_some(), "a listener was not bound");
+    }
     drop(release);
 }
 

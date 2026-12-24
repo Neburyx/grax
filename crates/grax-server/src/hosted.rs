@@ -19,6 +19,7 @@ use crate::lifecycle::{
 };
 use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
+use crate::readiness::Poller;
 use crate::writer::{WriteRecord, WriterLane, WritesAtShutdown};
 
 const MIN_DEADLINE: Duration = Duration::from_millis(1);
@@ -33,7 +34,8 @@ const REASON_LOG_JOIN: &str = "the log join deadline must be between 1 ms and 1 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ShutdownDeadlines {
-    /// The wait for in-flight reads to let go of the database. Default 30 s.
+    /// The wait for in-flight reads to let go of the database. It also bounds the wait for a
+    /// readiness poll still in the engine, counted from when admission closed. Default 30 s.
     pub reader_drain: Duration,
     /// The wait for the listeners to stop. Default 30 s.
     pub transport_join: Duration,
@@ -101,8 +103,8 @@ impl DurableWork {
         guard: ActiveServiceGuardCell,
         writer: WriterLane,
         record: Arc<WriteRecord>,
-    ) -> Self {
-        DurableWork {
+    ) -> Arc<Self> {
+        let work = Arc::new(DurableWork {
             lifecycle,
             db,
             guard,
@@ -113,18 +115,37 @@ impl DurableWork {
             scheduler_joined: AtomicBool::new(false),
             writer_joined: AtomicBool::new(false),
             finishing: Mutex::new(()),
+        });
+        // Weak: the lifecycle can outlive the service and must not keep its database open.
+        let weak = Arc::downgrade(&work);
+        work.lifecycle.on_first_seal(move || {
+            if let Some(work) = weak.upgrade() {
+                work.seal_storage();
+            }
+        });
+        work
+    }
+
+    /// Seal the database, so that no scheduler tick, compaction or backup starts on it any more.
+    /// Only a hosted service does: an embedded caller goes on using its database.
+    fn seal_storage(&self) {
+        // Empty only once the database is released, when there is nothing left to seal.
+        if let Some((db, _share)) = self.db.acquire(&self.guard) {
+            db.seal_for_shutdown();
         }
     }
 
     /// Seal admission, turn the write record on and cancel registered work, each if still
-    /// missing. Nothing is cancelled unless the first two are done. False if a token panicked.
+    /// missing. Nothing is cancelled unless the first two are done. False if the storage seal or a
+    /// token panicked.
     pub(crate) fn seal(&self) -> bool {
+        let mut sealed = true;
         if !self.lifecycle.admission_sealed() {
-            self.lifecycle.seal_admission();
+            sealed = self.lifecycle.seal_admission();
         }
         self.record.turn_on_if_sealed(&self.lifecycle);
         if self.cancelled.load(Ordering::SeqCst) {
-            return true;
+            return sealed;
         }
         #[cfg(test)]
         self.lifecycle.durable_fault_point(DurableOp::Cancel);
@@ -132,7 +153,7 @@ impl DurableWork {
         #[cfg(test)]
         self.lifecycle.durable_ran(DurableOp::Cancel);
         self.cancelled.store(true, Ordering::SeqCst);
-        clean
+        clean && sealed
     }
 
     /// Whether the work `step` is there to do has been done, or `None` if it has none of this kind.
@@ -254,7 +275,8 @@ pub enum CloseDetail {
         /// An index scheduler was registered.
         scheduler_registered: bool,
     },
-    /// Reads of the service had not let go of the database, so no close was tried.
+    /// Reads of the service, or a readiness poll, had not let go of the database, so no close was
+    /// tried.
     ReadersOutstanding,
     /// The close's time limit was spent at or before `step`.
     LimitSpent { step: CloseStep },
@@ -409,6 +431,8 @@ pub(crate) struct Release {
     read_db: DatabaseCell,
     read_guard: ActiveServiceGuardCell,
     limits: CloseLimits,
+    /// Ended before the database is taken, so that no poll is under way during the close.
+    poller: Arc<Poller>,
     outcome: Mutex<Closed>,
 }
 
@@ -427,12 +451,14 @@ impl Release {
         read_db: DatabaseCell,
         read_guard: ActiveServiceGuardCell,
         limits: CloseLimits,
+        poller: Arc<Poller>,
     ) -> Self {
         Release {
             durable,
             read_db,
             read_guard,
             limits,
+            poller,
             outcome: Mutex::new(Closed {
                 status: ReleaseStatus::NotCompleted,
                 detail: None,
@@ -471,6 +497,7 @@ impl Release {
         if !self.durable.settled() {
             return Err(ShutdownActionError::new("durable work is unfinished"));
         }
+        self.poller.join();
         let _guards = GuardsLast([&self.read_guard, &self.durable.guard]);
         let (read_db, read_readers) = self.read_db.take();
         // The close needs the only handle.
@@ -491,7 +518,11 @@ impl Release {
         *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = closed;
         #[cfg(test)]
         self.durable.lifecycle.durable_fault_point(DurableOp::Close);
-        detail.map_or(Ok(()), |detail| Err(ShutdownActionError::close(detail)))
+        detail.map_or(Ok(()), |detail| Err(ShutdownActionError::close(detail)))?;
+        if self.poller.panicked() {
+            return Err(ShutdownActionError::new("a readiness thread panicked"));
+        }
+        Ok(())
     }
 }
 
@@ -553,6 +584,7 @@ pub struct LateClose {
     release_status: ReleaseStatus,
     close_detail: Option<CloseDetail>,
     writes: Option<WritesAtShutdown>,
+    readiness_panicked: bool,
 }
 
 impl LateClose {
@@ -574,6 +606,11 @@ impl LateClose {
     /// Why the database did not close, or `None` if it did.
     pub fn close_detail(&self) -> Option<CloseDetail> {
         self.close_detail
+    }
+
+    /// Whether a thread that watched the store's readiness had panicked.
+    pub fn readiness_panicked(&self) -> bool {
+        self.readiness_panicked
     }
 
     /// The writes the shutdown waited for, read again once the work had finished, or `None` if
@@ -667,6 +704,7 @@ impl LateCloser {
             release_status,
             close_detail,
             writes,
+            readiness_panicked: self.release.poller.panicked(),
         };
         *done = Some(late.clone());
         LateCloseStatus::Ran(late)
@@ -737,7 +775,7 @@ mod tests {
     use grax::log::{BoundedLogController, LogConfig, LogSink};
     use grax::Database;
     use grax_core::{ActiveServiceClaim, MemoryGovernor, MemoryOwner};
-    use grax_storage::{path_is_claimed_for_test, CloseFaultPoint};
+    use grax_storage::{path_is_claimed_for_test, CloseFaultPoint, IndexScheduler, StorageError};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::collections::HashMap;
     use std::future::Future;
@@ -1623,6 +1661,123 @@ mod tests {
                 assert_eq!(statuses, [WriteStatus::Failed, WriteStatus::Committed]);
                 assert_eq!(writes.unpublished(), 0);
             }
+        });
+    }
+
+    /// A handle of its own to the service's storage. Drop it before the release.
+    fn storage_of(run: &Run) -> grax_storage::Database {
+        run.service.db_cell().clone_db().storage().clone()
+    }
+
+    fn assert_sealed(storage: &grax_storage::Database) {
+        let refused = storage.maintain();
+        assert!(
+            matches!(refused, Err(StorageError::Cancelled)),
+            "not sealed"
+        );
+    }
+
+    #[test]
+    fn a_hosted_shutdown_seals_the_storage_and_an_accepted_index_build_still_commits() {
+        bounded(|| {
+            let mut run = Run::new("sealed-ticks");
+            let runtime = runtime();
+            let held = run.held_commit();
+            let service = Arc::clone(&run.service);
+            let mut index: Pin<Box<dyn Future<Output = Result<(), String>>>> =
+                Box::pin(async move {
+                    let mut lane = None;
+                    service
+                        .execute_query(
+                            QueryMode::Write,
+                            "CREATE INDEX ON :L(name)".to_owned(),
+                            HashMap::new(),
+                            None,
+                            &mut lane,
+                        )
+                        .await
+                        .map(drop)
+                        .map_err(|error| format!("{error:?}"))
+                });
+            assert!(poll_once(&mut index).is_pending());
+            // After the seal and before anything is cancelled.
+            let cancel = run.hold(DurableOp::Cancel, false);
+
+            let shutdown = shut_down(&run.service);
+            cancel.wait_until_arrived();
+            let storage = storage_of(&run);
+            assert_sealed(&storage);
+            run.release.0.release_blocked_commit();
+            runtime.block_on(held).expect("the held commit");
+            // It commits with no tick able to start: no accepted write waits for one.
+            runtime.block_on(index).expect("the queued index");
+
+            // The seal binds every scheduler of the database. A second can only be spawned once
+            // the service's own, the one a database allows, is gone.
+            let db = run.service.db_cell().clone_db();
+            db.begin_shutdown();
+            db.join().expect("the service's scheduler");
+            drop(db);
+            // Work that is due, whatever the service's scheduler left.
+            storage.create_index_named("L", "other").expect("a new job");
+            let second = IndexScheduler::spawn(Arc::new(storage.clone())).expect("spawn");
+            let watchdog = Instant::now() + BOUND;
+            while second.parks() == 0 && second.segments_started() == 0 {
+                assert!(Instant::now() < watchdog, "the worker did nothing");
+                std::thread::yield_now();
+            }
+            assert_eq!(second.segments_started(), 0, "a tick started");
+            second.begin_shutdown();
+            second.join().expect("the second scheduler");
+            drop(second);
+            drop(storage);
+            cancel.open();
+
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+            assert_eq!(report.step_outcomes(), steps_except(&[]));
+            assert_eq!(report.release_status(), Some(RELEASED));
+        });
+    }
+
+    #[test]
+    fn a_seal_that_fails_first_is_made_on_the_recovery_route() {
+        bounded(|| {
+            let mut run = Run::new("sealed-late");
+            run.fail(DurableOp::Seal);
+            let commits = run.hold(DurableOp::Commits, false);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            let storage = storage_of(&run);
+            assert_sealed(&storage);
+            drop(storage);
+            commits.open();
+
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+            assert_eq!(
+                report.step_outcomes(),
+                steps_except(&[(ShutdownStep::CloseAdmission, PANICKED)])
+            );
+            assert_eq!(report.release_status(), Some(RELEASED));
+        });
+    }
+
+    #[test]
+    fn an_embedded_shutdown_leaves_the_database_unsealed() {
+        bounded(|| {
+            let cleanup = temporary("unsealed");
+            let db = Database::create(cleanup.path().expect("reserved path")).expect("create");
+            let service =
+                ExecutionService::start(db.clone(), ServerConfig::default()).expect("start");
+
+            shut_down(&service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+
+            db.storage().maintain().expect("still compacts");
+            drop(db);
+            drop(service);
+            drop(Scratch(cleanup));
         });
     }
 

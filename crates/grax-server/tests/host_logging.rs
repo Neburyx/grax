@@ -190,6 +190,8 @@ fn lines(written: &Mutex<Vec<u8>>) -> Vec<String> {
     let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();
     assert!(!text.contains(SECRET), "{text}");
     text.lines()
+        // The service's own events share the stream and arrive when its threads say.
+        .filter(|line| !line.contains("readiness changed"))
         .map(|line| {
             let line = line.strip_prefix("engine_identity=rocksdb ").unwrap();
             // Past the id of the run, on a required line.
@@ -365,10 +367,51 @@ fn a_log_to_standard_output_uses_the_output_stream() {
         assert_eq!(on_output.load(Ordering::SeqCst), 1);
         assert_eq!(on_error.load(Ordering::SeqCst), 0);
         let logged = lines(&written);
-        assert_eq!(logged.len(), 4, "{logged:?}");
+        assert_eq!(logged.len(), 5, "{logged:?}");
         assert_eq!(logged[0], "event=identity");
-        assert!(logged[1].starts_with("event=listening "), "{logged:?}");
+        assert!(logged[1].starts_with("event=readiness "), "{logged:?}");
+        assert!(logged[2].starts_with("event=listening "), "{logged:?}");
     });
+}
+
+/// The fields of a `readiness changed` line in the JSON format.
+fn readiness_fields(line: &str) -> [String; 4] {
+    ["readiness", "health", "reasons", "held"].map(|name| {
+        let marker = format!("\"{name}\":\"");
+        let from = line.find(&marker).expect(line) + marker.len();
+        line[from..].split('"').next().unwrap().to_owned()
+    })
+}
+
+#[test]
+fn a_run_logs_each_change_of_readiness_and_its_draining_last() {
+    in_children(
+        "a_run_logs_each_change_of_readiness_and_its_draining_last",
+        1,
+        |_| {
+            let fixture = Fixture::new();
+            let (output, _) = stream(None, counted().0);
+            let (error, written) = stream(None, counted().0);
+            let arguments = ["--set", "logging.format=json"];
+            let run = run(&fixture, &arguments, output, error);
+            assert_eq!(run.exit_class(), ExitClass::Clean);
+            let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+            let changes: Vec<_> = text
+                .lines()
+                .filter(|line| line.contains("readiness changed"))
+                .map(readiness_fields)
+                .collect();
+            // A slow first poll adds a line before these.
+            assert_eq!(
+                changes[changes.len().saturating_sub(2)..],
+                [
+                    ["ready", "healthy", "", ""],
+                    ["not_ready", "healthy", "draining", ""],
+                ],
+                "{text}"
+            );
+        },
+    );
 }
 
 /// The id in a required line of either format.
@@ -411,7 +454,10 @@ fn the_identity_reaches_the_log_and_standard_error_whatever_the_filter() {
             let identity: Vec<_> = error
                 .lines()
                 .filter(|line| line.contains("run_id"))
-                .filter(|line| !line.contains("listening") && !line.contains("startup_report"))
+                .filter(|line| {
+                    let said = ["listening", "readiness", "startup_report"];
+                    !said.iter().any(|said| line.contains(said))
+                })
                 .collect();
             assert_eq!(identity.len(), 1, "{error}");
             let id = run_id(identity[0]);
@@ -425,9 +471,10 @@ fn the_identity_reaches_the_log_and_standard_error_whatever_the_filter() {
             assert_eq!(error.lines().nth(1), Some(expected.as_str()), "{error}");
             if destination == "stdout" {
                 let logged: Vec<_> = output.lines().collect();
-                assert_eq!(logged.len(), 4, "{output}");
+                assert_eq!(logged.len(), 5, "{output}");
                 assert_eq!(logged[0], expected);
-                assert!(logged[1].contains("listening"), "{output}");
+                assert!(logged[1].contains("readiness"), "{output}");
+                assert!(logged[2].contains("listening"), "{output}");
             } else {
                 assert_eq!(output, "");
             }

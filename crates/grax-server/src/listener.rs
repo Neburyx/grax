@@ -39,9 +39,11 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::net::TcpListener;
 
+use crate::grpc::{spawn_grpc_listener, GrpcConfig, GrpcListenerError};
 use crate::http::{router_with_request_limit, DEFAULT_MAX_REQUEST_BYTES};
 use crate::ExecutionService;
 
@@ -139,13 +141,130 @@ impl std::error::Error for ListenerError {
 /// separate (S3i's `StopListeners` publishes the request, this wrapper only observes the spawned HTTP
 /// task's own terminal result). Its real, live caller (Phase 5 Slice 20.2-S3t) is
 /// `crate::runtime_bridge::shutdown_and_join`.
-pub(crate) struct HttpListenerJoin(tokio::task::JoinHandle<Result<(), ListenerError>>);
+pub(crate) struct HttpListenerJoin {
+    handle: tokio::task::JoinHandle<Result<(), ListenerError>>,
+    addr: SocketAddr,
+}
 
 impl HttpListenerJoin {
-    /// Await the spawned HTTP serve task's completion. Does only `self.0.await` — no stop signaling,
+    /// Await the spawned HTTP serve task's completion. Does only `self.handle.await` — no stop signaling,
     /// coordinator call, lifecycle mutation, retry, abort, detach, or runtime creation.
     pub(crate) async fn join(self) -> Result<Result<(), ListenerError>, tokio::task::JoinError> {
-        self.0.await
+        self.handle.await
+    }
+
+    fn into_parts(
+        self,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), ListenerError>>,
+        SocketAddr,
+    ) {
+        (self.handle, self.addr)
+    }
+}
+
+/// How a [`Listener`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ListenerOutcome {
+    /// The service's shutdown stopped it and its accepted work finished.
+    Stopped,
+    /// The transport failed while serving. The error is logged.
+    TransportError,
+    /// The serving task panicked.
+    Panicked,
+    /// The serving task was cancelled before it finished, as when its runtime goes away.
+    Cancelled,
+    /// It had not finished by the deadline. It is no longer watched, but was not stopped.
+    TimedOut,
+}
+
+/// One HTTP or gRPC server running on the caller's Tokio runtime.
+///
+/// It stops when its service's shutdown asks it to, never because it is waited on. Dropping it
+/// leaves it running.
+#[derive(Debug)]
+pub struct Listener {
+    task: ListenerTask,
+    addr: SocketAddr,
+    outcome: Option<ListenerOutcome>,
+}
+
+#[derive(Debug)]
+enum ListenerTask {
+    Http(tokio::task::JoinHandle<Result<(), ListenerError>>),
+    Grpc(tokio::task::JoinHandle<Result<(), GrpcListenerError>>),
+}
+
+impl Listener {
+    fn new(task: ListenerTask, addr: SocketAddr) -> Self {
+        Listener {
+            task,
+            addr,
+            outcome: None,
+        }
+    }
+
+    /// Bind an HTTP listener and start serving `service` on it, as [`crate::serve_http`] does.
+    pub async fn bind_http(
+        service: Arc<ExecutionService>,
+        cfg: HttpConfig,
+    ) -> Result<Listener, ListenerError> {
+        let (handle, addr) = spawn_http_listener(service, cfg).await?.into_parts();
+        Ok(Listener::new(ListenerTask::Http(handle), addr))
+    }
+
+    /// Bind a gRPC listener and start serving `service` on it, as [`crate::serve_grpc`] does.
+    pub async fn bind_grpc(
+        service: Arc<ExecutionService>,
+        cfg: GrpcConfig,
+    ) -> Result<Listener, GrpcListenerError> {
+        let (handle, addr) = spawn_grpc_listener(service, cfg).await?.into_parts();
+        Ok(Listener::new(ListenerTask::Grpc(handle), addr))
+    }
+
+    /// The bound address, with the real port where port 0 was asked for.
+    pub fn bound_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Wait for the server to end. Dropping the wait loses nothing, and later calls give the same
+    /// answer.
+    pub async fn completed(&mut self) -> ListenerOutcome {
+        if let Some(outcome) = self.outcome {
+            return outcome;
+        }
+        let outcome = match &mut self.task {
+            ListenerTask::Http(handle) => outcome_of(handle.await),
+            ListenerTask::Grpc(handle) => outcome_of(handle.await),
+        };
+        self.outcome = Some(outcome);
+        outcome
+    }
+
+    /// Wait for the server to end, but not past `deadline`. A server that has already ended reports
+    /// how, however late the call. Past the deadline it is left to finish on its own.
+    ///
+    /// The runtime must have its timer enabled.
+    pub async fn join_until(mut self, deadline: Instant) -> ListenerOutcome {
+        // The timeout polls the server before it looks at the clock.
+        tokio::time::timeout_at(deadline.into(), self.completed())
+            .await
+            .unwrap_or(ListenerOutcome::TimedOut)
+    }
+}
+
+fn outcome_of<E: std::fmt::Display>(
+    joined: Result<Result<(), E>, tokio::task::JoinError>,
+) -> ListenerOutcome {
+    match joined {
+        Ok(Ok(())) => ListenerOutcome::Stopped,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "a listener stopped serving");
+            ListenerOutcome::TransportError
+        }
+        Err(join) if join.is_panic() => ListenerOutcome::Panicked,
+        Err(_) => ListenerOutcome::Cancelled,
     }
 }
 
@@ -318,15 +437,14 @@ pub async fn serve_http(
 /// triggers the subscribe itself. This guarantees the S3i receiver is registered before
 /// `spawn_http_listener` returns, so an immediate `signal_stop()` call from the caller (with no
 /// intervening runtime poll) always finds a live receiver instead of racing it.
-#[allow(dead_code)] // a future host/startup owner spawns this; the S3t bridge itself only joins already-spawned handles
 pub(crate) async fn spawn_http_listener(
     service: Arc<ExecutionService>,
     cfg: HttpConfig,
 ) -> Result<HttpListenerJoin, ListenerError> {
-    let (listener, _addr) = bind_listener(&cfg).await?;
+    let (listener, addr) = bind_listener(&cfg).await?;
     let graceful = build_http_graceful(listener, service, &cfg); // subscribe + router build run HERE, synchronously
     let handle = tokio::spawn(graceful);
-    Ok(HttpListenerJoin(handle))
+    Ok(HttpListenerJoin { handle, addr })
 }
 
 /// The test-visible form of [`spawn_http_listener`] (Slice 20.2-S3j): identical bind-then-
@@ -341,10 +459,10 @@ async fn spawn_http_listener_with_stop_observer(
     cfg: HttpConfig,
     stop_observed: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<HttpListenerJoin, ListenerError> {
-    let (listener, _addr) = bind_listener(&cfg).await?;
+    let (listener, addr) = bind_listener(&cfg).await?;
     let graceful = build_http_graceful_observed(listener, service, &cfg, stop_observed); // subscribe runs HERE, synchronously
     let handle = tokio::spawn(graceful);
-    Ok(HttpListenerJoin(handle))
+    Ok(HttpListenerJoin { handle, addr })
 }
 
 #[cfg(test)]
@@ -408,6 +526,78 @@ mod phase5_tests {
         fn drop(&mut self) {
             self.0.open();
         }
+    }
+
+    fn listener_running(
+        task: impl std::future::Future<Output = Result<(), ListenerError>> + Send + 'static,
+    ) -> Listener {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        Listener::new(ListenerTask::Http(tokio::spawn(task)), addr)
+    }
+
+    fn long_from_now() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_way_a_listener_ends_has_its_own_outcome() {
+        let aborted = listener_running(std::future::pending());
+        let ListenerTask::Http(handle) = &aborted.task else {
+            unreachable!("built as HTTP")
+        };
+        // Before the task has had its first poll: nothing has yielded since the spawn.
+        handle.abort();
+
+        for (mut listener, expected) in [
+            (listener_running(async { Ok(()) }), ListenerOutcome::Stopped),
+            (
+                listener_running(async {
+                    Err(ListenerError::Io(std::io::Error::other("accept failed")))
+                }),
+                ListenerOutcome::TransportError,
+            ),
+            (
+                listener_running(async { panic!("a listener panics") }),
+                ListenerOutcome::Panicked,
+            ),
+            (aborted, ListenerOutcome::Cancelled),
+        ] {
+            assert_eq!(listener.completed().await, expected);
+            assert_eq!(listener.completed().await, expected, "asked again");
+            assert_eq!(listener.join_until(long_from_now()).await, expected);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dropped_wait_can_be_resumed() {
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let mut listener = listener_running(async move {
+            let _ = ended.await;
+            Ok(())
+        });
+        tokio::select! {
+            biased;
+            outcome = listener.completed() => panic!("ended early: {outcome:?}"),
+            () = std::future::ready(()) => {}
+        }
+        end.send(()).expect("still serving");
+        assert_eq!(listener.completed().await, ListenerOutcome::Stopped);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_finished_listener_is_not_reported_as_late() {
+        let past = Instant::now();
+        let finished = listener_running(async { Ok(()) });
+        let ListenerTask::Http(handle) = &finished.task else {
+            unreachable!("built as HTTP")
+        };
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(finished.join_until(past).await, ListenerOutcome::Stopped);
+
+        let pending = listener_running(std::future::pending());
+        assert_eq!(pending.join_until(past).await, ListenerOutcome::TimedOut);
     }
 
     /// The raw HTTP/1.1 bytes for one `POST /query` executing a trivial literal read
@@ -675,7 +865,7 @@ mod phase5_tests {
         // Causal, retry-free: direct state inspection under a known held request, not a timeout-based
         // guess. `.0` is visible here because `tests` is a descendant of the defining module.
         assert!(
-            !join.0.is_finished(),
+            !join.handle.is_finished(),
             "the join must remain incomplete while the admitted request is held"
         );
 

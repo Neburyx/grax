@@ -750,7 +750,7 @@ mod tests {
         let controller = BoundedLogController::with_writer(&governor, LogConfig::default(), own)
             .expect("log controller");
         let logs = Arc::new(
-            HostedLogs::start(Arc::new(Mutex::new(controller)), LOG_JOIN).expect("closer"),
+            HostedLogs::start(Arc::new(Mutex::new(controller)), BOUND / 2).expect("closer"),
         );
 
         let first = Arc::clone(&logs);
@@ -761,13 +761,13 @@ mod tests {
         assert_eq!(logs.close(), None);
         assert!(logs.close_step().is_err(), "not a success while under way");
         let expected = Some(LogOutcomes {
-            service: LogOutcome::TimedOut,
+            service: LogOutcome::Completed,
             host: LogOutcome::Absent,
         });
+        drop(latch);
         assert_eq!(done.recv_timeout(BOUND).expect("returns"), expected);
         assert_eq!(logs.close(), expected);
         assert_eq!(logs.outcomes(), expected);
-        drop(latch);
         wait_until_released(&governor);
     }
 

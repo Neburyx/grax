@@ -98,7 +98,9 @@ pub use grpc::{
 // The real loopback-default HTTP listener (Phase 5 Slice 14f). Re-exported from the crate root — like
 // `router`/`ExecutionService` — so the external `tests/phase5_gate.rs` integration-test crate can bind
 // a real socket and drive `serve_http` directly.
-pub use listener::{bind_listener, serve_http, HttpConfig, ListenerError};
+pub use listener::{
+    bind_listener, serve_http, HttpConfig, Listener, ListenerError, ListenerOutcome,
+};
 // Only the consumer-facing handle + its typed error are public. `ServerReadExecutor` +
 // `ServerReadMessage` stay crate-private so reads enter ONLY through `ExecutionService::execute_read`
 // (never bypassing the service lifecycle or the Slice 10b admission gate).

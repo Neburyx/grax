@@ -812,6 +812,7 @@ impl ExecutionService {
                 if let Some(durable) = &log {
                     let _ = durable.join_writer();
                     if !durable.settled() {
+                        // Defensive: the earlier steps leave no way to get here with work unfinished.
                         return Err(ShutdownActionError::new("durable work is unfinished"));
                     }
                 }

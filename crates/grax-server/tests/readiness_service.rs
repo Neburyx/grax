@@ -82,8 +82,9 @@ fn a_store_that_stops_taking_writes_fails_the_write_check() {
         TemporaryDatabaseTarget::reserve("readiness-writes").unwrap(),
     );
     let output = Command::new("sh")
-        // `XFSZ` is ignored, so that the write fails instead of the signal ending the process.
-        .args(["-c", "trap '' XFSZ; ulimit -f 1024; exec \"$0\" \"$@\""])
+        // `XFSZ` is ignored, so that the write fails instead of the signal ending the process. The
+        // limit leaves room for the profile an instrumented build writes, or coverage is lost.
+        .args(["-c", "trap '' XFSZ; ulimit -f 8192; exec \"$0\" \"$@\""])
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", "log_limit_child_entrypoint", "--nocapture"])
         .env(CHILD_STORE, authority.path().unwrap())

@@ -1,11 +1,24 @@
 /** What a card says of how a run ended. It says no more than is known. */
 import type { RunResult } from '@grax/client';
-import type { ErrorCode, TerminalReason } from '@grax/wire';
+import type {
+  ErrorCode,
+  ResponseBody,
+  StatementMode,
+  TerminalBody,
+  TerminalReason,
+} from '@grax/wire';
+import { PRODUCT } from '../name.ts';
 
 export interface Words {
   /** The end, by name. */
   mark: string;
   said: string[];
+}
+
+/** What was sent with the statement, as far as the words turn on it. */
+export interface Sent {
+  mode: StatementMode;
+  deadlineMs?: number;
 }
 
 const NONE = 'The statement completed with no rows to show.';
@@ -30,6 +43,23 @@ const REASONS: Record<TerminalReason, string> = {
   commit_critical: 'The server ended the answer while a commit was under way.',
 };
 
+const KEEPS = `${PRODUCT} keeps at most 10,000 rows or 50 MiB of a result in this page. The page stopped receiving rows and requested cancellation. Add a LIMIT, or count and group in the statement.`;
+
+/** A time in seconds, as much of a second as there is. */
+function seconds(ms: bigint): string {
+  const rest = `${ms % 1000n}`.padStart(3, '0').replace(/0+$/, '');
+  return `${ms / 1000n}${rest && `.${rest}`} s`;
+}
+
+/** The server's figure where it gave one; what the page asked for is not the limit it had. */
+function limited({ deadlineMs }: Sent, effective: bigint | undefined): string {
+  if (effective !== undefined) {
+    return `The server ended the answer at the ${seconds(effective)} time limit.`;
+  }
+  if (deadlineMs === undefined) return REASONS.deadline;
+  return `${REASONS.deadline} The page asked for ${seconds(BigInt(deadlineMs))}.`;
+}
+
 type Failure = Extract<RunResult, { kind: 'failure' }>['failure'];
 
 const FAILURES: Record<Failure, string> = {
@@ -46,52 +76,71 @@ const FAILURES: Record<Failure, string> = {
 };
 
 /** The server's fixed message, or the sentence of the reason that the code stands for. */
-function coded(code: ErrorCode, message: string): string {
+function coded(code: ErrorCode, message: string, deadline: string): string {
   if (code === 'CANCELLED') return REASONS.cancelled;
-  if (code === 'DEADLINE_EXCEEDED') return REASONS.deadline;
+  if (code === 'DEADLINE_EXCEEDED') return deadline;
   return `${message} (${code})`;
 }
 
-function ended(result: RunResult, rows: number): string[] {
-  switch (result.kind) {
-    case 'response': {
-      const { body } = result.response;
-      if (body.kind === 'committed') {
-        return ['The statement committed. The server could not return its result details.'];
-      }
-      if (body.kind === 'ddl') return [`Index job ${body.jobId}: ${body.state}.`];
-      if (body.kind !== 'plan') {
-        // A statement that returns nothing answers with no column, and a row of nothing for each.
-        if (body.columns.length === 0 || body.rows.length === 0) {
-          return [NONE];
-        }
-        const said: string[] = [];
-        if (result.rowsDropped > 0) {
-          const more = result.rowsDropped.toLocaleString('en-US');
-          const are = result.rowsDropped === 1 ? 'is' : 'are';
-          said.push(`Only the first 10,000 rows are shown; ${more} more ${are} not.`);
-          if (body.kind === 'write') said.push('The write was saved.');
-        }
-        return said;
-      }
+/** Of an answer that came whole. */
+function answered(body: ResponseBody, rowsDropped: number): string[] {
+  switch (body.kind) {
+    case 'committed':
+      return ['The statement committed. The server could not return its result details.'];
+    case 'ddl':
+      return [`Index job ${body.jobId}: ${body.state}.`];
+    case 'plan':
       return [
         body.plan.segments.some(({ profile }) => profile)
           ? 'The statement ran; any changes it made were committed.'
           : 'Plan only, nothing ran.',
       ];
+    case 'rows':
+    case 'write': {
+      // A statement that returns nothing answers with no column, and a row of nothing for each.
+      if (body.columns.length === 0 || body.rows.length === 0) return [NONE];
+      if (rowsDropped === 0) return [];
+      const more = rowsDropped.toLocaleString('en-US');
+      const are = rowsDropped === 1 ? 'is' : 'are';
+      const dropped = `Only the first 10,000 rows are shown; ${more} more ${are} not.`;
+      return body.kind === 'write' ? [dropped, 'The write was saved.'] : [dropped];
     }
+    default:
+      return body satisfies never;
+  }
+}
+
+/** Of a terminal, which ends a stream or is all there is of an answer. */
+function closed(body: TerminalBody, deadline: string, rows: number): string[] {
+  switch (body.kind) {
+    case 'clean':
+      return rows === 0 ? [NONE] : [];
+    case 'reason':
+      return [body.reason === 'deadline' ? deadline : REASONS[body.reason]];
+    case 'error':
+      return [coded(body.code, body.message, deadline)];
+    default:
+      return body satisfies never;
+  }
+}
+
+function ended(result: RunResult, sent: Sent, rows: number): string[] {
+  switch (result.kind) {
+    case 'response':
+      return answered(result.response.body, result.rowsDropped);
     case 'cut': {
       const limit = result.limit === 'rows' ? '10,000 rows' : '50 MiB';
-      return [`Cut at ${limit}. There may be more rows.`];
+      return [`Cut at ${limit}. There may be more rows.`, KEEPS];
     }
     case 'stream':
     case 'terminal': {
-      const { body } = result.end;
-      if (body.kind === 'clean') return rows === 0 ? [NONE] : [];
-      return [body.kind === 'reason' ? REASONS[body.reason] : coded(body.code, body.message)];
+      const { body, effectiveDeadline } = result.end;
+      return closed(body, limited(sent, effectiveDeadline?.timeoutMs), rows);
     }
-    case 'refused':
-      return [coded(result.error.code, result.error.message)];
+    case 'refused': {
+      const { code, message } = result.error;
+      return [coded(code, message, limited(sent, undefined))];
+    }
     case 'version-mismatch':
       return [VERSIONS];
     case 'failure':
@@ -101,17 +150,25 @@ function ended(result: RunResult, rows: number): string[] {
   }
 }
 
+/**
+ * Whether an end that is not `unknown` proves that nothing was changed: outside read mode it does
+ * for a statement that was sent and did not answer with a stream, which only a read does.
+ */
+function undone(result: RunResult, { mode }: Sent): boolean {
+  if (mode === 'read' || !['failed', 'stopped', 'deadline'].includes(result.state)) return false;
+  if (result.kind === 'stream') return false;
+  if (result.kind === 'version-mismatch' && result.source === 'terminal') return result.end.lone;
+  return !(result.kind === 'failure' && result.neverSent);
+}
+
 /** `rows` is how many the page was given as the answer came; two ends can differ only in that. */
-export function words(result: RunResult, rows: number): Words {
+export function words(result: RunResult, sent: Sent, rows: number): Words {
   const saved = result.kind === 'response' && ['write', 'ddl'].includes(result.response.body.kind);
-  const said = ended(result, rows);
+  const said = ended(result, sent, rows);
   if (rows > 0 && result.state !== 'complete' && result.state !== 'cut') {
     said.push('Rows may be missing.');
   }
-  // The server's own word that it stopped the statement: then it committed nothing.
-  if (result.state === 'stopped' && (result.kind === 'terminal' || result.kind === 'refused')) {
-    said.push('No nodes, relationships or properties were changed.');
-  }
+  if (undone(result, sent)) said.push('No nodes, relationships or properties were changed.');
   if (result.state === 'unknown') {
     said.push(
       'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.',
@@ -119,5 +176,7 @@ export function words(result: RunResult, rows: number): Words {
     // The client's own words say when the refusal may be of a second copy.
     if (result.text) said.push('The statement was refused or may already have run.');
   }
-  return { mark: saved ? 'Saved' : MARKS[result.state], said };
+  if (saved) return { mark: 'Saved', said };
+  const early = result.state === 'failed' && rows > 0;
+  return { mark: early ? 'Ended early' : MARKS[result.state], said };
 }

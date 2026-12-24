@@ -1,12 +1,23 @@
-import type { RunResult } from '@grax/client';
+import { classify, type Failure, type RunEnd, type RunResult, type State } from '@grax/client';
+import type { ErrorCode, ResponseBody, TerminalReason } from '@grax/wire';
 import { describe, expect, it } from 'vitest';
-import { words } from '../src/format/words.ts';
+import { type Sent, words } from '../src/format/words.ts';
 
 const UNKNOWN =
   'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.';
 
 const CANCELLED = 'The server ended the answer because the statement was cancelled.';
 const UNCHANGED = 'No nodes, relationships or properties were changed.';
+const KEEPS =
+  'Grax keeps at most 10,000 rows or 50 MiB of a result in this page. The page stopped receiving rows and requested cancellation. Add a LIMIT, or count and group in the statement.';
+const AT = 'The server ended the answer at the time limit.';
+const ASKED = `${AT} The page asked for 20 s.`;
+const MISSING = 'Rows may be missing.';
+const REFUSED = 'The statement was refused or may already have run.';
+
+/** A read is sent no deadline. */
+const READ: Sent = { mode: 'read' };
+const AUTO: Sent = { mode: 'auto', deadlineMs: 20_000 };
 
 const response = (body: object, state = 'complete', rowsDropped = 0) =>
   ({ kind: 'response', response: { body }, rowsDropped, state }) as unknown as RunResult;
@@ -65,13 +76,13 @@ describe('the words for an end', () => {
       'a cut by rows',
       result({ kind: 'cut', limit: 'rows', state: 'cut' }),
       'Cut',
-      ['Cut at 10,000 rows. There may be more rows.'],
+      ['Cut at 10,000 rows. There may be more rows.', KEEPS],
     ],
     [
       'a cut by bytes',
       result({ kind: 'cut', limit: 'bytes', state: 'cut' }),
       'Cut',
-      ['Cut at 50 MiB. There may be more rows.'],
+      ['Cut at 50 MiB. There may be more rows.', KEEPS],
     ],
     ['a clean stream with no row', stream({ kind: 'clean' }, 'complete'), 'Complete', [NONE]],
     [
@@ -109,13 +120,13 @@ describe('the words for an end', () => {
       'a deadline as a code',
       stream({ kind: 'error', code: 'DEADLINE_EXCEEDED', message: 'x' }, 'deadline'),
       'Time limit reached',
-      ['The server ended the answer at the time limit.'],
+      [ASKED],
     ],
     [
       'a refusal',
       result({ kind: 'refused', error: { code: 'SYNTAX_ERROR', message: 'No.' }, state: 'failed' }),
       'Failed',
-      ['No. (SYNTAX_ERROR)'],
+      ['No. (SYNTAX_ERROR)', UNCHANGED],
     ],
     [
       'a second copy refused',
@@ -141,19 +152,18 @@ describe('the words for an end', () => {
       ['Nothing was sent. Reload the page.'],
     ],
   ])('says it of %s', (_, end, mark, said) => {
-    expect(words(end, 0)).toEqual({ mark, said });
+    expect(words(end, AUTO, 0)).toEqual({ mark, said });
   });
 
   const lost = result({ kind: 'failure', failure: 'network', state: 'unknown' });
   const terminated = stream({ kind: 'reason', reason: 'administrative_termination' }, 'stopped');
-  const MISSING = 'Rows may be missing.';
 
   it.each<[string, RunResult, string[]]>([
     ['a clean stream', stream({ kind: 'clean' }, 'complete'), []],
     [
       'a cut',
       result({ kind: 'cut', limit: 'rows', state: 'cut' }),
-      ['Cut at 10,000 rows. There may be more rows.'],
+      ['Cut at 10,000 rows. There may be more rows.', KEEPS],
     ],
     [
       'a termination',
@@ -162,7 +172,7 @@ describe('the words for an end', () => {
     ],
     ['a connection lost', lost, ['The connection to the server broke.', MISSING, UNKNOWN]],
   ])('says it of %s after rows have come', (_, end, said) => {
-    expect(words(end, 2).said).toEqual(said);
+    expect(words(end, AUTO, 2).said).toEqual(said);
   });
 
   it.each([
@@ -175,8 +185,265 @@ describe('the words for an end', () => {
     ['sink', 'The page could not take the rows.'],
     ['closed', 'The page closed the request.'],
   ])('says of a failure %s what it was, and of a write that it is not known', (failure, said) => {
-    const of = (state: string) => words(result({ kind: 'failure', failure, state }), 0);
-    expect(of('unknown')).toEqual({ mark: 'Outcome unknown', said: [said, UNKNOWN] });
-    expect(of('failed')).toEqual({ mark: 'Failed', said: [said] });
+    const of = (state: string, sent: Sent) =>
+      words(result({ kind: 'failure', failure, state }), sent, 0);
+    expect(of('unknown', AUTO)).toEqual({ mark: 'Outcome unknown', said: [said, UNKNOWN] });
+    expect(of('failed', READ)).toEqual({ mark: 'Failed', said: [said] });
+  });
+});
+
+/*
+ * Every end there is, of a read and of another statement, with and without rows. Which state each
+ * has is the client's own verdict, so no pair is written down that cannot be; the words are written
+ * out. A list typed by its kinds does not compile once a kind is new.
+ */
+
+const MARKS: Record<State, string> = {
+  complete: 'Complete',
+  cut: 'Cut',
+  committed: 'Saved, no details',
+  stopped: 'Stopped',
+  deadline: 'Time limit reached',
+  failed: 'Failed',
+  unknown: 'Outcome unknown',
+};
+
+/** What the state adds, after a read and after another statement. */
+const ADDED: Record<State, [read: string[], other: string[]]> = {
+  complete: [[], []],
+  cut: [[], []],
+  committed: [[], []],
+  stopped: [[], [UNCHANGED]],
+  deadline: [[], [UNCHANGED]],
+  failed: [[], [UNCHANGED]],
+  unknown: [[], [UNKNOWN]],
+};
+
+const MODES = [
+  [READ, 0],
+  [AUTO, 1],
+] as const;
+
+const end = (rest: object) => ({ status: 200, ...rest }) as unknown as RunEnd;
+const of = (ran: RunEnd, sent: Sent, rows = 0) =>
+  words({ ...ran, ...classify(sent.mode, ran) } as RunResult, sent, rows);
+const terminal = (kind: 'stream' | 'terminal', body: object, effectiveDeadline?: object) =>
+  end({ kind, end: { body, lone: kind === 'terminal', effectiveDeadline } });
+const stateOf = (ran: RunEnd, sent: Sent) => classify(sent.mode, ran).state;
+
+/**
+ * An end that says one sentence of its own, in every way there is to get it: as a refusal or a lone
+ * terminal, and after a header, which only a read has sent, with rows and with none.
+ */
+function server(refusal: RunEnd | undefined, body: object, sentence: (column: 0 | 1) => string) {
+  for (const [sent, column] of MODES) {
+    for (const ran of [...(refusal ? [refusal] : []), terminal('terminal', body)]) {
+      const state = stateOf(ran, sent);
+      const doubt = 'code' in body && body.code === 'INVALID_ARGUMENT' && column === 1;
+      expect(of(ran, sent)).toEqual({
+        mark: MARKS[state],
+        said: [sentence(column), ...ADDED[state][column], ...(doubt ? [REFUSED] : [])],
+      });
+    }
+    // Its verdict is a read's whatever was sent, and it says nothing of what was not changed.
+    const stream = terminal('stream', body);
+    const state = stateOf(stream, sent);
+    expect(of(stream, sent)).toEqual({ mark: MARKS[state], said: [sentence(column)] });
+    expect(of(stream, sent, 2)).toEqual({
+      mark: state === 'failed' ? 'Ended early' : MARKS[state],
+      said: [sentence(column), MISSING],
+    });
+  }
+}
+
+const no = (code: string) => `No. (${code})`;
+/** `DEADLINE_EXCEEDED` is said by what was sent, below. */
+const CODES: Record<Exclude<ErrorCode, 'DEADLINE_EXCEEDED'>, string> = {
+  SYNTAX_ERROR: no('SYNTAX_ERROR'),
+  UNSUPPORTED_STATEMENT: no('UNSUPPORTED_STATEMENT'),
+  UNSUPPORTED_VERSION: no('UNSUPPORTED_VERSION'),
+  UNDEFINED_VARIABLE: no('UNDEFINED_VARIABLE'),
+  UNKNOWN_FUNCTION: no('UNKNOWN_FUNCTION'),
+  INVALID_QUERY: no('INVALID_QUERY'),
+  REQUEST_TOO_LARGE: no('REQUEST_TOO_LARGE'),
+  UNKNOWN_PARAMETER: no('UNKNOWN_PARAMETER'),
+  TYPE_ERROR: no('TYPE_ERROR'),
+  DDL_REQUIRES_AUTO_COMMIT: no('DDL_REQUIRES_AUTO_COMMIT'),
+  WRITE_TOO_LARGE: no('WRITE_TOO_LARGE'),
+  ARITHMETIC_OVERFLOW: no('ARITHMETIC_OVERFLOW'),
+  NODE_NOT_FOUND: no('NODE_NOT_FOUND'),
+  MISSING_ENDPOINT: no('MISSING_ENDPOINT'),
+  INDEX_ENCODING_ERROR: no('INDEX_ENCODING_ERROR'),
+  INDEX_ALREADY_EXISTS: no('INDEX_ALREADY_EXISTS'),
+  INDEX_NOT_FOUND: no('INDEX_NOT_FOUND'),
+  EDGE_NOT_FOUND: no('EDGE_NOT_FOUND'),
+  NODE_HAS_EDGES: no('NODE_HAS_EDGES'),
+  CANCELLED,
+  INVALID_ARGUMENT: no('INVALID_ARGUMENT'),
+  BUSY: no('BUSY'),
+  IO_ERROR: no('IO_ERROR'),
+  CORRUPTION: no('CORRUPTION'),
+  INTERNAL_ERROR: no('INTERNAL_ERROR'),
+  CODEC_ERROR: no('CODEC_ERROR'),
+  CAPACITY_ERROR: no('CAPACITY_ERROR'),
+  RESOURCE_LIMIT: no('RESOURCE_LIMIT'),
+  RESPONSE_BUFFER_OVERFLOW: no('RESPONSE_BUFFER_OVERFLOW'),
+  DATABASE_BUSY: no('DATABASE_BUSY'),
+  SCHEDULER_ALREADY_RUNNING: no('SCHEDULER_ALREADY_RUNNING'),
+  SCHEDULER_PANICKED: no('SCHEDULER_PANICKED'),
+  SCHEDULER_STOPPED: no('SCHEDULER_STOPPED'),
+  ALREADY_SERVING: no('ALREADY_SERVING'),
+  INVALID_CONFIGURATION: no('INVALID_CONFIGURATION'),
+  UNSUPPORTED_FILE: no('UNSUPPORTED_FILE'),
+  MIGRATION_REQUIRED: no('MIGRATION_REQUIRED'),
+  INDEX_JOB_NOT_FOUND: no('INDEX_JOB_NOT_FOUND'),
+};
+
+const REASONS: Record<Exclude<TerminalReason, 'deadline'>, string> = {
+  cancelled: CANCELLED,
+  administrative_termination:
+    'The server ended the answer because an administrator terminated the statement.',
+  disconnect: 'The server ended the answer because the connection was lost.',
+  commit_critical: 'The server ended the answer while a commit was under way.',
+};
+
+const FAILURES: Record<Failure, string> = {
+  network: 'The connection to the server broke.',
+  malformed: "The server's answer could not be read.",
+  'too-large': 'The server sent more than the page accepts.',
+  aborted: 'The request was abandoned.',
+  stopped:
+    'Stopped waiting for the answer. The page asked the server to cancel; the statement may still be running there.',
+  overdue: 'No complete answer came in time.',
+  worker: "The page's background task stopped. Reload the page.",
+  sink: 'The page could not take the rows.',
+  closed: 'The page closed the request.',
+};
+
+const BODIES: Record<ResponseBody['kind'], [body: object, mark: string, said: string[]]> = {
+  rows: [table('rows'), 'Complete', []],
+  write: [table('write'), 'Saved', []],
+  ddl: [{ kind: 'ddl', jobId: 7, state: 'building' }, 'Saved', ['Index job 7: building.']],
+  plan: [plan(null), 'Complete', ['Plan only, nothing ran.']],
+  committed: [
+    { kind: 'committed' },
+    'Saved, no details',
+    ['The statement committed. The server could not return its result details.'],
+  ],
+};
+
+describe('the words for every end', () => {
+  it.each(Object.entries(CODES))('for the code %s', (code, sentence) => {
+    const refusal = end({ kind: 'refused', error: { code, message: 'No.' } });
+    server(refusal, { kind: 'error', code, message: 'No.' }, () => sentence);
+  });
+
+  it('for the code of the time limit', () => {
+    const code = 'DEADLINE_EXCEEDED';
+    const refusal = end({ kind: 'refused', error: { code, message: 'No.' } });
+    server(refusal, { kind: 'error', code, message: 'No.' }, (column) => [AT, ASKED][column] ?? '');
+  });
+
+  it.each(Object.entries(REASONS))('for the reason %s', (reason, sentence) => {
+    server(undefined, { kind: 'reason', reason }, () => sentence);
+  });
+
+  it('for the reason of the time limit', () => {
+    const body = { kind: 'reason', reason: 'deadline' };
+    server(undefined, body, (column) => [AT, ASKED][column] ?? '');
+  });
+
+  // The other two kinds of a terminal body are the codes and the reasons above.
+  it('says a clean stream has no rows only when none came', () => {
+    for (const [sent] of MODES) {
+      const ran = terminal('stream', { kind: 'clean' });
+      expect(of(ran, sent)).toEqual({ mark: 'Complete', said: [NONE] });
+      expect(of(ran, sent, 2)).toEqual({ mark: 'Complete', said: [] });
+    }
+  });
+
+  it.each(Object.entries(FAILURES))('for the failure %s', (failure, sentence) => {
+    for (const [sent, column] of MODES) {
+      const ran = end({ kind: 'failure', failure });
+      const state = stateOf(ran, sent);
+      for (const rows of [0, 2]) {
+        expect(of(ran, sent, rows)).toEqual({
+          mark: rows && state === 'failed' ? 'Ended early' : MARKS[state],
+          said: [sentence, ...(rows ? [MISSING] : []), ...ADDED[state][column]],
+        });
+      }
+      // Nothing sent is nothing changed, and is not said twice.
+      expect(of(end({ kind: 'failure', failure, neverSent: true }), sent)).toEqual({
+        mark: 'Failed',
+        said: ['Nothing was sent. Reload the page.'],
+      });
+    }
+  });
+
+  const VERSIONS = 'This server and this page speak different wire versions. Reload the page.';
+  const version = { kind: 'error', code: 'UNSUPPORTED_VERSION', message: 'No.' };
+  const SOURCES: Record<
+    Extract<RunEnd, { kind: 'version-mismatch' }>['source'],
+    [rest: object, read: string[], other: string[]][]
+  > = {
+    answer: [[{}, [], [UNKNOWN]]],
+    refusal: [[{}, [], [UNCHANGED]]],
+    terminal: [
+      [{ end: { body: version, lone: true } }, [], [UNCHANGED]],
+      // After a header, which only a read sends.
+      [{ end: { body: version, lone: false } }, [], []],
+    ],
+  };
+  it.each(Object.entries(SOURCES))('for another version, from the %s', (source, cases) => {
+    for (const [rest, ...added] of cases) {
+      for (const [sent, column] of MODES) {
+        const ran = end({ kind: 'version-mismatch', source, ...rest });
+        expect(of(ran, sent)).toEqual({
+          mark: MARKS[stateOf(ran, sent)],
+          said: [VERSIONS, ...(added[column] ?? [])],
+        });
+      }
+    }
+  });
+
+  it.each(Object.values(BODIES))('for a whole answer: %o', (body, mark, said) => {
+    for (const [sent] of MODES) {
+      const ran = end({ kind: 'response', response: { body }, rowsDropped: 0 });
+      expect(of(ran, sent)).toEqual({ mark, said });
+    }
+  });
+
+  const CUTS: Record<Extract<RunEnd, { kind: 'cut' }>['limit'], string> = {
+    rows: 'Cut at 10,000 rows. There may be more rows.',
+    bytes: 'Cut at 50 MiB. There may be more rows.',
+  };
+  it.each(Object.entries(CUTS))('for a cut at the limit of %s', (limit, sentence) => {
+    for (const [sent] of MODES) {
+      for (const rows of [0, 2]) {
+        const ran = end({ kind: 'cut', limit });
+        expect(of(ran, sent, rows)).toEqual({ mark: 'Cut', said: [sentence, KEEPS] });
+      }
+    }
+  });
+
+  const limit = (timeoutMs: bigint, clamped = false) => ({ timeoutMs, clamped });
+  const at = (time: string) => `The server ended the answer at the ${time} time limit.`;
+  it.each<[string, object | null, Sent, string]>([
+    ['the one asked for', limit(20_000n), AUTO, at('20 s')],
+    ['one clamped', limit(1_500n, true), AUTO, at('1.5 s')],
+    ['one raised', limit(300_000n), AUTO, at('300 s')],
+    ['one with a part of a second', limit(1_050n, true), AUTO, at('1.05 s')],
+    ['one of a read, which asked for none', limit(5_000n), READ, at('5 s')],
+    ['none reported', null, AUTO, ASKED],
+    ['none reported nor asked for', null, READ, AT],
+  ])('says the time limit: %s', (_, effective, sent, sentence) => {
+    const bodies = [
+      { kind: 'reason', reason: 'deadline' },
+      { kind: 'error', code: 'DEADLINE_EXCEEDED', message: 'No.' },
+    ];
+    for (const body of bodies) {
+      const ran = terminal('terminal', body, effective ?? undefined);
+      expect(of(ran, sent).said[0]).toBe(sentence);
+    }
   });
 });

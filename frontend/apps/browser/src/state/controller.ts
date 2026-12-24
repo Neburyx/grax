@@ -1,8 +1,8 @@
 /** The runs of the page: it starts and stops them, keeps their rows and publishes what there is. */
-import { type createClient, RunRefused, type RunResult } from '@grax/client';
+import { type createClient, DEFAULT_DEADLINE_MS, RunRefused, type RunResult } from '@grax/client';
 import { type Cell, type Plan, WireError } from '@grax/wire';
 import type { Table } from '../format/json.ts';
-import { type Words, words } from '../format/words.ts';
+import { type Sent, type Words, words } from '../format/words.ts';
 
 /** The most results the page keeps. */
 export const KEPT = 10;
@@ -12,6 +12,8 @@ const PLACES = 3;
 export const CAP = 150 * 1024 * 1024;
 const TRIMMED =
   'The oldest streamed results were removed. This page keeps at most 150 MiB of streamed result data.';
+/** How every statement is sent: the client asks for its default deadline where none is given. */
+const SENT: Sent = { mode: 'auto', deadlineMs: DEFAULT_DEADLINE_MS };
 /** Said while every place is taken. */
 export const FULL =
   'Three runs still take up the places for requests, the most this page allows. Wait, or stop a running one.';
@@ -157,7 +159,7 @@ export function createController(
       let made: ReturnType<typeof start>;
       const id = ids + 1;
       try {
-        made = start({ statement, mode: 'auto' }, sinkOf(id));
+        made = start({ statement, mode: SENT.mode }, sinkOf(id));
       } catch (error) {
         if (error instanceof RunRefused) publish({ refused: FULL });
         else if (error instanceof WireError) {
@@ -182,7 +184,7 @@ export function createController(
       void made.done.then((result) => {
         stops.delete(id);
         const stream = streams.get(id);
-        const end = words(result, stream?.table.rows.length ?? 0);
+        const end = words(result, SENT, stream?.table.rows.length ?? 0);
         fresh.delete(id);
         const content = stream ? streamed(stream) : contentOf(result);
         // A header alone is nothing to keep, and its bytes are not to count.

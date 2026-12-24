@@ -146,6 +146,12 @@ describe('a cell as it is drawn', () => {
     expect(cellShown(['y'], 0).shown).toBe('y');
   });
 
+  it('is cut before a character that the limit would halve, and keeps the rest whole', () => {
+    const row = [`${'x'.repeat(CELL - 1)}\u{1f600}y`];
+    const { shown, more } = cellShown(row, 0);
+    expect({ shown, more }).toEqual({ shown: 'x'.repeat(CELL - 1), more: 3 });
+  });
+
   it('is its beginning and how much more there is', () => {
     const long = 'x'.repeat(CELL + 5);
     expect(cellShown([long], 0)).toEqual({ shown: long.slice(0, CELL), more: 5, quoted: false });

@@ -61,6 +61,17 @@ describe('the controller', () => {
     expect(controller.get()).toMatchObject({ full: false, entries: [{ id: 1 }] });
   });
 
+  it('words the end by what was sent, the deadline that the client asks for among it', async () => {
+    const { controller, give } = fake();
+    controller.run('a');
+    const end = { body: { kind: 'reason', reason: 'deadline' }, lone: true };
+    await give({ kind: 'terminal', end, state: 'deadline', status: 200 } as unknown as RunResult);
+    expect(controller.get().entries[0]?.end?.said).toEqual([
+      'The server ended the answer at the time limit. The page asked for 20 s.',
+      'No nodes, relationships or properties were changed.',
+    ]);
+  });
+
   it('runs three at once and sends no fourth until one is released', async () => {
     const { controller, sent, answer, release } = fake();
     for (const statement of ['a', 'a', 'b']) controller.run(statement);

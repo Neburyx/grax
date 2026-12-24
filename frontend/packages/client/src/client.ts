@@ -260,7 +260,7 @@ function accepts(run: Live, data: FromWorker): boolean {
 }
 
 /** The deadline sent where none is asked for, and the least that may be asked for. */
-const DEADLINE = 20_000;
+export const DEFAULT_DEADLINE_MS = 20_000;
 /** The server's own maximum. */
 const MAX_DEADLINE = 300_000;
 
@@ -269,8 +269,8 @@ function deadlineOf(mode: StatementMode, asked: unknown): number | undefined {
   if (mode === 'read') {
     if (asked === undefined) return;
   } else {
-    const sent = asked === undefined ? DEADLINE : (asked as number);
-    if (Number.isInteger(sent) && sent >= DEADLINE && sent <= MAX_DEADLINE) return sent;
+    const sent = asked === undefined ? DEFAULT_DEADLINE_MS : (asked as number);
+    if (Number.isInteger(sent) && sent >= DEFAULT_DEADLINE_MS && sent <= MAX_DEADLINE) return sent;
   }
   throw new WireError('invalid-member');
 }

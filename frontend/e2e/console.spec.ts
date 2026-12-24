@@ -156,6 +156,8 @@ const GAVE_UP =
   'Stopped waiting for the answer. The page asked the server to cancel; the statement may still be running there.';
 const CANCELLED = 'The server ended the answer because the statement was cancelled.';
 const UNCHANGED = 'No nodes, relationships or properties were changed.';
+const KEEPS =
+  'Grax keeps at most 10,000 rows or 50 MiB of a result in this page. The page stopped receiving rows and requested cancellation. Add a LIMIT, or count and group in the statement.';
 const FULL =
   'Three runs still take up the places for requests, the most this page allows. Wait, or stop a running one.';
 
@@ -225,7 +227,7 @@ test('a statement the server refuses is said with its message, and markup stays 
   await write(page, statement);
   await editor(page).press('ControlOrMeta+Enter');
   await expect(cards(page).getByRole('heading')).toHaveText('Failed');
-  await expect(cards(page).locator('p')).toHaveText(/\(SYNTAX_ERROR\)$/);
+  await expect(cards(page).locator('p')).toHaveText([/\(SYNTAX_ERROR\)$/, UNCHANGED]);
   await expect(cards(page).locator('pre')).toHaveText(
     "MATCH ( \\u202E '<img src=x onerror=alert(1)>\\u202E'",
   );
@@ -1286,7 +1288,7 @@ test('a read of more rows than a result keeps is cut, and said to be', async ({
   await fill(database, name, 10_001);
   await write(page, `MATCH (n:${name}) RETURN 7`);
   await run(page).click();
-  await ended(page, 'Cut', 'Cut at 10,000 rows. There may be more rows.');
+  await ended(page, 'Cut', 'Cut at 10,000 rows. There may be more rows.', KEEPS);
   await expect(cards(page).locator('.count')).toHaveText('10,000 rows');
   await tab(page, 1, 'JSON').click();
   const box = json(page, 1);
@@ -1298,7 +1300,7 @@ test('a read of more rows than a result keeps is cut, and said to be', async ({
   await expect(lines.nth(-2)).toHaveText('[7]');
   expect(await lines.count()).toBeLessThan(40);
   await picture(page, 'cut', SHOWN);
-  await folds(page, 'Cut', 'Cut at 10,000 rows. There may be more rows.');
+  await folds(page, 'Cut', 'Cut at 10,000 rows. There may be more rows.', KEEPS);
   expect(sent).toHaveLength(1);
 });
 

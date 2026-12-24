@@ -1,7 +1,7 @@
 /** The editor and the screen under the content policy, by computed styles and by use. */
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
 import { APP, HARNESS, OUTPUT } from '../scripts/outputs.ts';
 import {
   contrast,
@@ -107,6 +107,9 @@ test('the editor takes text and gives it back', async ({ page, app: _ }) => {
 test('the editor shows its focus and gives it up by Tab', async ({ page, app: _ }) => {
   const ring = () => style(page, '.cm-editor', 'outline-style');
   expect(await ring()).toBe('none');
+  // The rail, with the theme's button, comes first.
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: /^Use (dark|light) theme$/ })).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(editor(page)).toBeFocused();
   // The library marks its focus a moment after the browser gives it.
@@ -253,4 +256,93 @@ test('the screen is pictured in both themes, wide and narrow', async ({ page, ap
   await paste(page, `${STATEMENT}\n`.repeat(900));
   await expect(page.locator('#long')).not.toHaveText('');
   await picture('long');
+});
+
+const themes = (page: Page) => page.getByRole('navigation').getByRole('button');
+const ground = (page: Page) => style(page, 'body', 'background-color');
+const IN_BOTH: [string, string][] = [
+  ['.rail button', '--text-2'],
+  ['.tok-keyword', '--tok-keyword'],
+  ['.tok-string', '--tok-string'],
+  ...EMPTY.slice(0, 1),
+];
+
+test('the theme follows the system until one is chosen for the tab', async ({ page, app }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  const light = await ground(page);
+  await expect(themes(page)).toHaveAccessibleName('Use dark theme');
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const dark = await ground(page);
+  expect(dark).not.toBe(light);
+  await expect(themes(page)).toHaveAccessibleName('Use light theme');
+  await page.emulateMedia({ colorScheme: 'light' });
+  await editor(page).click();
+  await paste(page, "RETURN 'a'");
+
+  // By both keys, with its ring, which can be seen in both.
+  await themes(page).focus();
+  for (const [key, drawn, scheme] of [
+    ['Enter', dark, 'light'],
+    ['Space', light, 'dark'],
+    ['Enter', dark, 'light'],
+  ] as const) {
+    // The system's scheme says the opposite of what is chosen.
+    await page.emulateMedia({ colorScheme: scheme });
+    await page.keyboard.press(key);
+    expect(await ground(page)).toBe(drawn);
+    await readable(page, IN_BOTH);
+    // Its picture and its word are both inside it, and so inside its ring.
+    expect(await themes(page).evaluate((button) => button.scrollHeight - button.clientHeight)).toBe(
+      0,
+    );
+    expect(await style(page, '.rail button', 'outline-style')).toBe('solid');
+    const [ring, behind] = await painted(page, '.rail button', 'outline-color');
+    expect(contrast(ring, behind)).toBeGreaterThanOrEqual(3);
+    const folder = join(OUTPUT, 'screenshots');
+    mkdirSync(folder, { recursive: true });
+    const chosen = scheme === 'light' ? 'dark' : 'light';
+    for (const width of [1440, 800]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.screenshot({ path: join(folder, `theme-${chosen}-${width}.png`) });
+    }
+  }
+
+  // Held, the key repeats, and the theme changes once.
+  for (let again = 0; again < 4; again++) {
+    await page.keyboard.down('Enter');
+    expect(await ground(page)).toBe(light);
+  }
+  await page.keyboard.up('Enter');
+  await page.keyboard.press('Enter');
+
+  await page.reload();
+  await expect(page.locator('html[data-ready]')).toBeAttached();
+  expect(await ground(page)).toBe(dark);
+  await expect(themes(page)).toHaveAccessibleName('Use light theme');
+  // A tab of its own has made no choice.
+  const other = await page.context().newPage();
+  await other.emulateMedia({ colorScheme: 'light' });
+  await other.goto(app.origin);
+  await expect(themes(other)).toHaveAccessibleName('Use dark theme');
+  expect(await ground(other)).toBe(light);
+  await other.close();
+});
+
+test('the theme can be chosen where the browser keeps nothing', async ({ page, app: _ }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'sessionStorage', {
+      get() {
+        throw new DOMException('refused', 'SecurityError');
+      },
+    });
+  });
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.reload();
+  await expect(page.locator('html[data-ready]')).toBeAttached();
+  const light = await ground(page);
+  await themes(page).click();
+  await expect(themes(page)).toHaveAccessibleName('Use light theme');
+  expect(await ground(page)).not.toBe(light);
+  await themes(page).click();
+  expect(await ground(page)).toBe(light);
 });

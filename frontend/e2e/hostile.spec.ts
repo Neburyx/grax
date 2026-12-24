@@ -266,18 +266,20 @@ test('a message of the server that is not one of its own is refused and nowhere'
   expect(await lines(page)).toBe(shown(ALL));
   await expect(card(page).locator('pre .statement')).toHaveText(shown(ALL));
   await inert();
+  // Its card, which keeps what was typed, is closed: "nowhere" is then the whole page.
+  await page.getByRole('button', { name: 'Close result 1' }).click();
+  await expect(page.getByRole('article')).toHaveCount(0);
   between.change('"message":"', `"message":"${inside(ALL)}`);
   await run(page, 'MATCH (', 'Outcome unknown');
   await expect(card(page).locator('p').first()).toHaveText(
     "The server's answer could not be read.",
   );
-  // The card of the refused statement, below, shows what was typed: only the new one is read.
-  await expect(card(page)).not.toContainText('pwned');
+  await expect(page.locator('body')).not.toContainText('pwned');
   await inert();
   // The state of an index job is one of the server's own words too.
   between.change('"state":"', `"state":"${inside(ALL)}`);
   await run(page, `CREATE INDEX ON :${label()}(p)`, 'Outcome unknown');
-  await expect(card(page)).not.toContainText('pwned');
+  await expect(page.locator('body')).not.toContainText('pwned');
   await inert();
 });
 

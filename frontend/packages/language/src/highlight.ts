@@ -23,8 +23,12 @@ const MARKS = {
 };
 
 interface Drawn {
-  all: DecorationSet;
-  /** Those that are drawn in a direction of their own. */
+  /** All but the strings. */
+  words: DecorationSet;
+  /**
+   * Drawn in a direction of their own, and each in one piece round what is set inside it, a
+   * control's escape among them: a piece that began after one would take its direction from there.
+   */
   strings: DecorationSet;
 }
 
@@ -33,14 +37,18 @@ function colours(doc: Text): Drawn {
   const found = doc.length > LIMIT ? [] : tokens(doc.toString());
   const set = (of: typeof found) =>
     Decoration.set(of.map(({ from, to, kind }) => MARKS[kind].range(from, to)));
-  return { all: set(found), strings: set(found.filter(({ kind }) => kind === 'string')) };
+  return {
+    words: set(found.filter(({ kind }) => kind !== 'string')),
+    strings: set(found.filter(({ kind }) => kind === 'string')),
+  };
 }
 
 const field = StateField.define<Drawn>({
   create: ({ doc }) => colours(doc),
   update: (drawn, change) => (change.docChanged ? colours(change.newDoc) : drawn),
   provide: (field) => [
-    EditorView.decorations.from(field, ({ all }) => all),
+    EditorView.decorations.from(field, ({ words }) => words),
+    EditorView.outerDecorations.from(field, ({ strings }) => strings),
     EditorView.bidiIsolatedRanges.from(field, ({ strings }) => strings),
   ],
 });

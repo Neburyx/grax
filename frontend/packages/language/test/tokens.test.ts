@@ -38,6 +38,12 @@ describe('the tokens', () => {
     expect(read(text)).toEqual(found);
   });
 
+  // A repeated group of a pattern runs out of stack long before this.
+  it.each(["'", '"'])('reads a string of five million escapes that begins with %s', (quote) => {
+    const text = `${quote}${'\\n'.repeat(5_000_000)}${quote}`;
+    expect(tokens(text)).toEqual([{ from: 0, to: text.length, kind: 'string' }]);
+  });
+
   it('reads a long string that never closes, escapes and all', () => {
     const text = `'${'\\a'.repeat(50_000)}`;
     expect(tokens(text)).toEqual([{ from: 0, to: text.length, kind: 'string' }]);

@@ -6,6 +6,7 @@ import { profiles } from './state/profile.ts';
 import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
 import { Stale } from './views/stale.tsx';
+import { ThemeButton } from './views/theme-button.tsx';
 
 /** The page says it is ready while it has an editor. */
 function mark(ready: boolean) {
@@ -39,6 +40,7 @@ export function App({ controller }: { controller: Controller }) {
     <div className="shell">
       <nav className="rail" aria-label="Main">
         <span className="brand">{PRODUCT}</span>
+        <ThemeButton />
       </nav>
       <main>
         {shown.stale && <Stale />}

@@ -41,6 +41,21 @@ describe('the parts of a long text', () => {
   });
 });
 
+describe('the strings of a line of JSON', () => {
+  it.each([
+    ['["a\\"b", "c\\\\"]', ['"a\\"b"', '"c\\\\"']],
+    ['["never closed, 1]', ['"never closed, 1]']],
+    ['"cut inside an escape\\', ['"cut inside an escape']],
+  ])('of %j are these', (line, strings) => {
+    expect(parts(line).flatMap(({ text, string }) => (string ? [text] : []))).toEqual(strings);
+  });
+
+  it('are found through five million escapes', () => {
+    const text = `"${'\\n'.repeat(5_000_000)}"`;
+    expect(parts(text)).toEqual([{ text, string: true }]);
+  });
+});
+
 describe('a cut in quoted text', () => {
   it.each([
     ['falls in a line break', 'abcde\\nfg', [0, 5, 9]],

@@ -392,7 +392,11 @@ test('three run at once and no press sends a fourth; a stop that gets no end is 
     await expect(card.getByRole('heading')).toHaveText('Saved');
   }
   // Ended, every card has its own two buttons, and none a Stop.
-  await expect(page.getByRole('button')).toHaveText(['Run', ...Array(3).fill(ENDED).flat()]);
+  await expect(page.getByRole('button')).toHaveText([
+    'Dark',
+    'Run',
+    ...Array(3).fill(ENDED).flat(),
+  ]);
 });
 
 test('a statement that ends for all that Stop was pressed says how it ended', async ({
@@ -445,7 +449,7 @@ test('an answer lost after the commit is an unknown outcome, sent once', async (
   expect(sent).toHaveLength(1);
   expect(await stored(database, name)).toBe(1);
   // Nothing on the page offers to run it again.
-  await expect(page.getByRole('button')).toHaveText(['Run', ...ENDED]);
+  await expect(page.getByRole('button')).toHaveText(['Dark', 'Run', ...ENDED]);
 });
 
 /** The JSON of a result, and its lines that are in the page. */
@@ -636,7 +640,9 @@ test('columns are shown a hundred at a time, and the rows stay where they were',
   ) as [Locator, Locator];
   /** The page from `first` to `last`: its label, its names and the cells of one row. */
   const shows = async (first: number, last: number) => {
-    await expect(cards(page).locator('.columns')).toHaveText(`Columns ${first}–${last} of 250`);
+    // A status, which a screen reader reads out when it changes.
+    const status = cards(page).getByRole('status').filter({ hasText: 'Columns' });
+    await expect(status).toHaveText(`Columns ${first}–${last} of 250`);
     const across = Array.from({ length: last - first + 1 }, (_, n) => `${first - 1 + n}`);
     await expect(box.locator('thead th')).toHaveText(['Row', ...across.map((n) => `c${n}`)]);
     await expect(rows(page, 1).first().locator('td')).toHaveText(across);

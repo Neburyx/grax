@@ -53,6 +53,18 @@ it.each([
   }
 });
 
+it('holds the two dark blocks equal, each a value for every colour of the light one', () => {
+  const css = read('apps/browser/src/styles/tokens.css');
+  const [light = [], bySystem = [], byChoice = []] = [
+    ...css.matchAll(/:root[^{]*\{([^}]*)\}/g),
+  ].map(([, body = '']) => Array.from(body.matchAll(/([\w-]+):\s*([^;]+);/g), (found) => found[0]));
+  const declared = (block: string[]) =>
+    block.map((line) => line.replace(/\s+/g, ' ')).filter((line) => !/^--(font|mono):/.test(line));
+  expect(declared(byChoice)).toEqual(declared(bySystem));
+  const names = (block: string[]) => declared(block).map((line) => line.split(':')[0]);
+  expect(names(bySystem)).toEqual(names(light));
+});
+
 /** Each pair of the design notes that a mark, a box or the line under a table is drawn in. */
 const PAIRS: [on: string, behind: string, needs: number][] = [
   ['--accent-text', '--surface', 4.5],

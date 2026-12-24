@@ -5,10 +5,13 @@ import { App } from './app.tsx';
 import { Boundary } from './boundary.tsx';
 import { PRODUCT } from './name.ts';
 import { createController } from './state/controller.ts';
+import { restore } from './state/theme.ts';
 import './styles/tokens.css';
 import './styles/app.css';
 
 document.title = PRODUCT;
+// Before the application is drawn. The page's own ground may show in the system's scheme first.
+restore();
 const root = document.getElementById('root');
 // Outside what is drawn: one client, and one worker, for the life of the page.
 const controller = createController(

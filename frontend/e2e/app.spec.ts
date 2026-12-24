@@ -18,8 +18,8 @@ test('the application loads under the policy and names itself', async ({ page })
     await expect(page).toHaveTitle(PRODUCT);
     await expect(page.getByRole('navigation', { name: 'Main' })).toContainText(PRODUCT);
     await expect(page.getByRole('heading', { name: 'No results yet' })).toBeVisible();
-    // One control beside the editor: the dialog's are not there until it is asked for.
-    await expect(page.getByRole('button')).toHaveText(['Run']);
+    // The theme's button and one beside the editor: the dialog's are not there until asked for.
+    await expect(page.getByRole('button')).toHaveText([/^(Dark|Light)$/, 'Run']);
     expect(loadProblems(server, await settled())).toEqual([]);
   });
 });

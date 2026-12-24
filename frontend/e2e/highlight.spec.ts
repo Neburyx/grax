@@ -22,7 +22,7 @@ test('each kind of token has its class and its colour, and there are no comments
   const pieces = (kind: string) => page.locator(`.tok-${kind}`);
   const words = ['match', 'WHERE', 'AND', 'TRUE', 'RETURN', 'LIMIT'];
   await expect(pieces('keyword')).toHaveText(words);
-  await expect(pieces('string')).toHaveText(["'Ada'", '"not"', "'", "'"]);
+  await expect(pieces('string')).toHaveText(["'Ada'", '"not"', "'\\u202E'"]);
   await expect(pieces('number')).toHaveText(['1.5e3', '25', '7']);
   await expect(pieces('parameter')).toHaveText(['$min']);
   for (const colorScheme of ['light', 'dark'] as const) {
@@ -91,6 +91,22 @@ const span = (page: Page, from: number, to: number) =>
       [from, to],
     );
 
+/** Where the cursor is drawn: in the frame after the one that moved it. */
+async function cursorAt(page: Page) {
+  await page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  );
+  return (await page.locator('.cm-cursor-primary').boundingBox())?.x ?? -1;
+}
+
+/** Where the text goes that is typed now, which is then taken out again. */
+async function typedAt(page: Page) {
+  await page.keyboard.type('#');
+  const at = (await lines(page)).indexOf('#');
+  await page.keyboard.press('ControlOrMeta+z');
+  return at;
+}
+
 test('a string that reads from the right is drawn and moved through by itself', async ({
   page,
   app: _,
@@ -103,29 +119,14 @@ test('a string that reads from the right is drawn and moved through by itself', 
   const comma = await span(page, 16, 17);
   expect(one.right).toBeLessThanOrEqual(comma.left + 0.5);
   expect(comma.right).toBeLessThanOrEqual(two.left + 0.5);
-  /** Where the text goes that is typed now, which is then taken out again. */
-  const place = async () => {
-    await page.keyboard.type('#');
-    const at = (await lines(page)).indexOf('#');
-    await page.keyboard.press('ControlOrMeta+z');
-    return at;
-  };
-  // Each press of the arrow moves the cursor to the right, and comes to another place in the text.
-  const drawnAt = async () => {
-    // The cursor is drawn in the frame after the one that moved it.
-    await page.evaluate(
-      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
-    );
-    return (await page.locator('.cm-cursor-primary').boundingBox())?.x ?? -1;
-  };
   await page.keyboard.press('Home');
   const places: number[] = [];
   let last = -1;
   for (let press = 0; press <= text.length; press++) {
-    const x = await drawnAt();
+    const x = await cursorAt(page);
     expect(x, `press ${press}`).toBeGreaterThan(last);
     last = x;
-    places.push(await place());
+    places.push(await typedAt(page));
     await page.keyboard.press('ArrowRight');
   }
   expect(new Set(places).size).toBe(text.length + 1);
@@ -134,7 +135,7 @@ test('a string that reads from the right is drawn and moved through by itself', 
   const box = await page.locator('.cm-line').first().boundingBox();
   const middle = (box?.y ?? 0) + (box?.height ?? 0) / 2;
   await page.mouse.click(letter.right - 1, middle);
-  expect(await place()).toBe(12);
+  expect(await typedAt(page)).toBe(12);
   // Two presses to the right go back over two letters, which are what is selected and marked.
   await page.keyboard.press('Shift+ArrowRight');
   await page.keyboard.press('Shift+ArrowRight');
@@ -228,3 +229,41 @@ test('typing over a selection that starts in a coloured word asks for no style',
   expect(await copied(page)).toBe('RETURN 1');
   // The case ends, as every one does, with no policy violation.
 });
+
+// A control before the first letter that reads from the right once cut the string's direction in two:
+// its end, the closing quote too, was drawn from the right.
+for (const before of ['', 'a']) {
+  const name = before ? 'after a letter' : 'at its start';
+  test(`a string with U+202E ${name} is drawn and moved through in order`, async ({
+    page,
+    app: _,
+  }) => {
+    const text = `'${before}\u202e\u05d0gpj.exe'`;
+    /** As it is drawn: the control is its escape, in one step of the cursor. */
+    const drawn = [...text].map((each) => (each === '\u202e' ? '\\u202E' : each));
+    const starts = drawn.map((_, at) => drawn.slice(0, at).join('').length);
+    await editor(page).click();
+    await paste(page, text);
+    await expect(page.locator('.cm-specialChar')).toHaveText('\\u202E');
+    let edge = -1;
+    for (const [at, each] of drawn.entries()) {
+      const { left } = await span(page, starts[at] ?? 0, (starts[at] ?? 0) + each.length);
+      expect(left, `character ${at}`).toBeGreaterThan(edge);
+      edge = left;
+    }
+    const places = [...starts, drawn.join('').length];
+    await page.keyboard.press('Home');
+    const xs: number[] = [];
+    for (const place of places) {
+      xs.push(await cursorAt(page));
+      expect(await typedAt(page)).toBe(place);
+      await page.keyboard.press('ArrowRight');
+    }
+    expect(xs).toEqual([...new Set(xs)].sort((a, b) => a - b));
+    await page.keyboard.press('End');
+    for (const x of xs.toReversed()) {
+      expect(await cursorAt(page)).toBeCloseTo(x, 0);
+      await page.keyboard.press('ArrowLeft');
+    }
+  });
+}

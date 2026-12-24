@@ -1,5 +1,5 @@
 /** A text as it may be drawn: what cannot be seen, or reorders what is around it, as its escape. */
-import { CONTROLS, tokens } from '@grax/language';
+import { CONTROLS, closing, tokens } from '@grax/language';
 
 export interface Piece {
   text: string;
@@ -49,9 +49,6 @@ export function unsaid(more: number): string {
   return `… ${more.toLocaleString('en-US')} more ${more === 1 ? 'character' : 'characters'}`;
 }
 
-/** A string as JSON spells it; its last quote may have been cut off. */
-const STRING = /"[^"\\]*(?:\\.[^"\\]*)*"?/g;
-
 export interface Part {
   text: string;
   string: boolean;
@@ -69,15 +66,21 @@ function apart(line: string, strings: { from: number; to: number }[]): Part[] {
   return found;
 }
 
-/** A line of JSON as its strings, keys among them, and what stands between them. */
-export const parts = (line: string) =>
-  apart(
-    line,
-    Array.from(line.matchAll(STRING), ({ 0: text, index }) => ({
-      from: index,
-      to: index + text.length,
-    })),
-  );
+/**
+ * A line of JSON as its strings, keys among them, and what stands between them. A string's last
+ * quote may have been cut off.
+ */
+export function parts(line: string): Part[] {
+  const strings: { from: number; to: number }[] = [];
+  for (let from = line.indexOf('"'); from >= 0; ) {
+    const end = closing(line, from);
+    // A backslash that a cut has left alone at the end is no part of the string.
+    const to = end > line.length ? line.length - 1 : end;
+    strings.push({ from, to });
+    from = line.indexOf('"', to);
+  }
+  return apart(line, strings);
+}
 
 /** A statement likewise, its strings as the editor colours them. */
 export const statementParts = (statement: string) =>

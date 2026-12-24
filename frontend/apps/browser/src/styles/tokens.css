@@ -1,4 +1,4 @@
-/* Colours and type, light and, by the system's scheme, dark. */
+/* Colours and type, light and dark: by the system's scheme, or as chosen for the tab. */
 :root {
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -33,8 +33,9 @@
   color-scheme: light;
 }
 
+/* The dark values twice, held equal by a test: the system's choice, unless one is made here. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --ground: #12151a;
     --surface: #1b1e25;
     --hover: #2a2f3a;
@@ -65,4 +66,36 @@
     --unk-line: #b06cc4;
     color-scheme: dark;
   }
+}
+
+:root[data-theme="dark"] {
+  --ground: #12151a;
+  --surface: #1b1e25;
+  --hover: #2a2f3a;
+  --line: #333a47;
+  --control: #7f899b;
+  --text: #e7eaf0;
+  --text-2: #abb4c3;
+  --accent: #5b6db3;
+  --on-accent: #ffffff;
+  --focus: #a3b1ee;
+  --tok-keyword: #b3bef0;
+  --tok-string: #8fd3a8;
+  --tok-number: #f0b679;
+  --tok-parameter: #eba3d3;
+  --tok-mark: #ff9b9b;
+  --accent-text: #b3bef0;
+  --accent-soft: #2a3150;
+  --ok: #8fd3a8;
+  --ok-bg: #1c2f25;
+  --warn: #f2be73;
+  --warn-bg: #342a1a;
+  --warn-line: #c98a35;
+  --fail: #f6a9b0;
+  --fail-bg: #3b2126;
+  --fail-line: #db6470;
+  --unk: #e0aeee;
+  --unk-bg: #35223c;
+  --unk-line: #b06cc4;
+  color-scheme: dark;
 }

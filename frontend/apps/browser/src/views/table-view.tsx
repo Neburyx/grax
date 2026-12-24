@@ -179,9 +179,10 @@ export function TableView({ id, table, count, from, onFrom, short }: Props) {
           >
             Previous
           </button>
-          <div className="count columns">
+          {/* An `output` is read out when it changes: the columns of another page. */}
+          <output className="count columns">
             Columns {said(start + 1)}–{said(end)} of {said(columns.length)}
-          </div>
+          </output>
           <button
             type="button"
             aria-label={`Next columns of result ${id}`}

@@ -6,7 +6,8 @@ use crate::StorageError;
 /// The store's condition, ordered so that the greater state takes precedence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StorageHealthState {
-    /// No stall was read and no failure is recorded. This does not say that a write will succeed.
+    /// No stall was read and no failure is recorded. This promises neither that a write nor that a
+    /// read will succeed.
     Healthy,
     /// The engine is delaying or stopping writes.
     Stalled,

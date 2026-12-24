@@ -42,6 +42,18 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   engine's commit itself therefore does not say whether the transaction is durable. The two public
   maintenance calls say so in the error they return (§5). A simulated failure, reported after a
   commit that did apply, is used only to test how such an error is reported.
+- **Writes refused after a store-level failure.** An open store remembers a failure that says it can
+  no longer write: engine-reported corruption, a full device, a flush or compaction that failed with
+  an I/O error where a caller received it (`BackgroundFailure`), a commit refused because the engine
+  had stopped writes for lack of space (`WriteStopped`), and an exhausted commit sequence. From then
+  on every new write transaction is refused with `StorageError::WriteRefused`, which carries that
+  failure, and only opening the database again clears it; one already open finishes or fails on its
+  own. A plain I/O error, a commit conflict, a full device reported
+  by the backup's checkpoint, and corruption found by Grax's own checks of stored rows do not latch.
+  A failure of the engine's own background work that reaches no caller in one of these forms is not
+  remembered, so a store can fail writes without refusing them. Reads, `maintain`, `backup` and
+  `close` are not refused on this ground, though each can still fail for its own reason.
+  `Database::write_refusal` returns the refusal a write would get, without calling the engine.
 - **Crash model precision** — the process-abort and `SIGKILL` tests exercise **process crashes**
   only. They are not a crash qualification, and **power-loss / device** durability is not verified: it
   rests on the engine's synced write-ahead log and on the operating system and device below it.
@@ -124,7 +136,9 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   long to add to the clock, or above 2^62 microseconds (itself accepted), is an I/O error. That
   figure is the API's conservative safety ceiling, and acceptance below it also depends on the
   clock's representable range. When nothing holds the database the close goes on in steps that can
-  still refuse and return the handle usable: a sync of the write-ahead log, then a wait for the
+  still refuse and return the handle. A storage failure at a step can leave that handle refusing
+  every write until the database is opened again (§2; `Database::write_refusal` says whether it
+  does), and dropping the handle frees the path. The steps are: a sync of the write-ahead log, then a wait for the
   engine's outstanding flush and compaction jobs that is given the time left of the limit (never
   open-ended; a wait that runs out of time is a spent limit, any other failure is the step's error),
   then a limit check and an informational reading of the disk's free bytes, whose failure or
@@ -515,7 +529,8 @@ Scheduler pause, cache builds and reset and effect-consumer quiescence remain th
     `BackgroundFailure("flush")` or `BackgroundFailure("compaction")` by step; every other status
     (`Busy`, `TryAgain`, `Incomplete` and the rest) is a generic I/O error. A failed step, injected or
     real, leaves the store consistent and reopenable, releases the lane and the maintenance claim, and
-    returns no report.
+    returns no report. A `Corrupt`, `NoSpace` or `BackgroundFailure` from a step also makes the open
+    store refuse later writes (§2).
   - **History:** a measurement on redb, which RocksDB replaced, found the file at ~4× logical after
     in-place compaction, against ~1.06× layout framing. It does not describe the current engine, whose
     on-disk footprint is still to be measured.

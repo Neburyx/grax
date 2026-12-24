@@ -8,7 +8,7 @@ use crate::Result;
 impl Database {
     /// The engine's stall and failure figures, and the failure the store has recorded. It writes
     /// nothing and never fails. A healthy answer means that no stall was read and no failure is
-    /// recorded, not that a write will succeed.
+    /// recorded. It promises neither that a write nor that a read will succeed.
     ///
     /// It can wait on the engine, so an async caller must run it on a blocking thread.
     #[must_use]

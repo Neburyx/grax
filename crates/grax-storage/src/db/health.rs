@@ -1,4 +1,4 @@
-//! What the store can say about its own condition without asking the engine.
+//! What the store can say about its own condition: the recorded refusal of writes, and its health.
 
 use super::Database;
 use crate::kv::owner::DatabaseOwner;
@@ -27,7 +27,8 @@ impl Database {
     }
 
     /// The store's condition now: the engine's stall and background-failure figures, and the
-    /// failure the store has recorded. It writes nothing, takes no write lane and never fails.
+    /// failure the store has recorded. It writes nothing, takes no write lane and never fails. A
+    /// healthy answer promises neither that a write nor that a read will succeed.
     ///
     /// It reads engine properties, which can wait on the engine's mutex, so an async caller must
     /// run it on a blocking thread.

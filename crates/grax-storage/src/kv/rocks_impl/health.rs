@@ -25,8 +25,8 @@ impl RocksDatabaseOwner {
     }
 }
 
-/// The stall signal and the count of failed background jobs. All three figures cover the whole
-/// engine, whichever family is asked.
+/// The stall signal and the count of failed background jobs. The two stall figures cover the whole
+/// engine, whichever family is asked; the count exists on the default family only.
 fn signals(read: PropertySource<'_>) -> (StallSignal, Option<u64>) {
     let read = |property| read(DEFAULT_COLUMN_FAMILY_NAME, property);
     let figure = |property| read(property).ok().flatten();

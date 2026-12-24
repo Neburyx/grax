@@ -13,6 +13,8 @@ mod hold;
 mod poller;
 
 pub use hold::{assess_over_time, Evaluation, HeldCondition, Holds, Limits};
+#[cfg(test)]
+pub(crate) use poller::plant_poll_hook;
 pub(crate) use poller::Poller;
 pub use poller::ReadinessSnapshot;
 

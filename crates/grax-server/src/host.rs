@@ -8,6 +8,8 @@ mod open;
 mod open_tests;
 #[cfg(test)]
 mod panic_tests;
+#[cfg(test)]
+mod readiness_panic_tests;
 mod running;
 mod serve;
 #[cfg(test)]

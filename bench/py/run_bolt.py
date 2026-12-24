@@ -1,5 +1,7 @@
 """Neo4j workload client over Bolt.
 
+The output names no storage engine and is not for comparisons or published figures.
+
 Uses ONE session per worker thread (the driver's own recommended shape) and consumes every result
 fully, so a lazily-streamed result cannot make Neo4j look faster by leaving work undone on the
 server -- the same completeness the Grax runs are held to, where `Session::run` materialises.

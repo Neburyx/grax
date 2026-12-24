@@ -3,6 +3,8 @@ Neo4j-side counterpart of `imdb-incremental-unwind.rs`'s `--arms` sweep, same st
 methodology, one connection throughout (this measures batch size, not concurrency -- see
 `write_concurrency_neo4j.py` for the concurrency sweep).
 
+The output names no storage engine and is not for comparisons or published figures.
+
 Statement, byte-identical to the Grax side:
     UNWIND $rows AS r MATCH (a:Person {nconst: r.a}) MATCH (b:Person {nconst: r.b})
     CREATE (a)-[:KNOWS]->(b)

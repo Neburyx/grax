@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Capture the frozen R16 EXPLAIN document through the real HTTP surface."""
+"""Capture the frozen R16 EXPLAIN document through the real HTTP surface.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 import argparse
 import base64

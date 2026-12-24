@@ -10,6 +10,8 @@
 //! - `eq_seek`     → point lookup through `Predicate::Eq` against a fully `Online` generation
 //! - `range_seek`  → a bounded sub-range through `Predicate::Range`
 //! - `prefix_seek` → `STARTS WITH` through `Predicate::Prefix`
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use grax_core::{LabelId, PropKeyId, Value};

@@ -12,6 +12,8 @@ real data are comparable. Schema matches the Grax side exactly:
 Relationship type is a pattern token in Cypher too (not a bindable value), so edges are bucketed by
 reltype as the file streams past and each bucket's own `UNWIND ... CREATE (p)-[:<TYPE> {...}]->(t)`
 statement flushes once it reaches `--batch` -- the same shape the Rust loader uses.
+
+The output names no storage engine and is not for comparisons or published figures.
 """
 import csv
 import json

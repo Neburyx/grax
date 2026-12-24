@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Produce R15's percentile-observation and same-transport 5x acceptance handoff."""
+"""Produce R15's percentile-observation and same-transport 5x acceptance handoff.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 from __future__ import annotations
 

@@ -518,6 +518,79 @@ test('more rows than are kept are said, the last kept one is reached, and few ar
   ]);
 });
 
+const COMMITTED = 'The statement committed. The server could not return its result details.';
+const SHOWN: [string, string][] = [
+  ['.card h2', '--text'],
+  ['.card p', '--text'],
+];
+
+test('a plan is shown as JSON, with its counters once it has run', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  const name = label();
+  // Markup and a mark that reorders, which the plan's arguments repeat.
+  const create = `CREATE (:${name} {v: '<img src=x>\u202e'})`;
+  await write(page, `EXPLAIN ${create}`);
+  await run(page).click();
+  await ended(page, 'Complete', 'Plan only, nothing ran.');
+  await expect(json(page, 1).locator('.line').nth(1)).toContainText('<img src=x>');
+  await expect(page.locator('.feed img')).toHaveCount(0);
+  const explained = await json(page, 1).locator('.line').allTextContents();
+  expect(JSON.parse(explained.join(''))).toHaveProperty('segments.0.name');
+  expect(explained.join('')).not.toContain('"profile"');
+  expect(await stored(database, name)).toBe(0);
+  await write(page, `PROFILE ${create}`);
+  await run(page).click();
+  await dialog(page).getByRole('button', { name: 'Run and measure' }).click();
+  await ended(page, 'Complete', 'The statement ran; any changes it made were committed.');
+  const profiled = await json(page, 2).locator('.line').allTextContents();
+  expect(JSON.parse(profiled.join(''))).toHaveProperty('segments.0.profile.work');
+  const operators = (lines: string[]) => lines.join('').match(/(?<="id":\d+,"name":)"\w+"/g);
+  expect(operators(explained)?.length).toBeGreaterThan(1);
+  expect(operators(profiled)).toEqual(operators(explained));
+  expect(await stored(database, name)).toBe(1);
+  expect(sent).toHaveLength(2);
+  await picture(page, 'plan', [['.line', '--text'], ...SHOWN]);
+});
+
+test('a new index is said with its job, and has nothing more to show', async ({
+  page,
+  app: { sent },
+}) => {
+  await write(page, `CREATE INDEX ON :${label()}(p)`);
+  await run(page).click();
+  const card = cards(page).first();
+  await expect(card.getByRole('heading')).toHaveText('Saved');
+  await expect(card.locator('p')).toHaveText([/^Index job \d+: (building|online)\.$/]);
+  await expect(card.getByRole('region')).toHaveCount(0);
+  expect(sent).toHaveLength(1);
+  await picture(page, 'index', SHOWN);
+});
+
+test('a write whose answer is too large is said to be committed, without details', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  // Ten megabytes are made, sent and refused as an answer.
+  test.setTimeout(90_000);
+  const name = label();
+  const value = 'x'.repeat(900 * 1024);
+  const seeded = await ask(database, `CREATE (:${name} {v: $v})`, new Map([['v', value]]));
+  expect(seeded).toContain('"kind":"write"');
+  // Twelve copies are over the server's bound on one answer.
+  const columns = Array.from({ length: 12 }, (_, n) => `b.v AS c${n}`).join(', ');
+  await write(page, `MATCH (b:${name}) SET b.seen = 1 RETURN ${columns}`);
+  await run(page).click();
+  await ended(page, 'Saved, no details', COMMITTED);
+  await expect(cards(page).getByRole('region')).toHaveCount(0);
+  expect(await ask(database, `MATCH (n:${name}) RETURN n.seen`)).toContain('"values":[1]');
+  expect(sent).toHaveLength(1);
+  await picture(page, 'committed', SHOWN);
+});
+
 test('the console is pictured, and what it says can be read', async ({
   page,
   app: { between },

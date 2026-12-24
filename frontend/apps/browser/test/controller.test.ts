@@ -193,6 +193,24 @@ describe('the controller', () => {
     expect(await of({ kind: 'failure', failure: 'network' })).toBeUndefined();
   });
 
+  it('keeps the plan of an answer that is one, and nothing of an index or a commit', async () => {
+    const { controller, give, release } = fake();
+    const of = async (body: object) => {
+      controller.run('a');
+      const response = { kind: 'response', response: { body }, rowsDropped: 0 };
+      await give({ state: 'complete', ...response } as unknown as RunResult);
+      await release();
+      const { table, plan } = controller.get().entries[0] ?? {};
+      return { table, plan };
+    };
+    const plan = { segments: [{ profile: null }] };
+    expect((await of({ kind: 'plan', plan })).plan).toBe(plan);
+    expect((await of({ kind: 'plan', plan })).table).toBeUndefined();
+    const none = { table: undefined, plan: undefined };
+    expect(await of({ kind: 'ddl', jobId: 1, state: 'building' })).toEqual(none);
+    expect(await of({ kind: 'committed' })).toEqual(none);
+  });
+
   it('passes on what it does not know', () => {
     const { controller, refuse } = fake();
     refuse(new TypeError('no'));

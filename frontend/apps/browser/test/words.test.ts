@@ -43,7 +43,12 @@ describe('the words for an end', () => {
       'Saved',
       [DROPPED, 'The write was saved.'],
     ],
-    ['an index', response({ kind: 'ddl' }), 'Saved', [NOT_SHOWN]],
+    [
+      'an index',
+      response({ kind: 'ddl', jobId: 7, state: 'building' }),
+      'Saved',
+      ['Index job 7: building.'],
+    ],
     ['a plan', response(plan(null)), 'Complete', ['Plan only, nothing ran.']],
     [
       'a profile',

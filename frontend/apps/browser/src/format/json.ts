@@ -1,5 +1,11 @@
-/** Result values spelled as the wire spells them, and a table of them as lines of JSON. */
-import type { Cell } from '@grax/wire';
+/** Result values spelled as the wire spells them; a table of them, and a plan, as lines of JSON. */
+import type { Cell, Plan, PlanNode } from '@grax/wire';
+
+/** Lines of JSON, each spelled when it is asked for or before. */
+export interface Lines {
+  count: number;
+  at: (n: number) => string;
+}
 
 export interface Table {
   columns: string[];
@@ -83,4 +89,56 @@ export function lineAt({ columns, rows }: Table, at: number): string {
   const row = rows[at - 1];
   if (!row) return ']}';
   return `${list(row.map(cellJson))}${at < rows.length ? ',' : ''}`;
+}
+
+/** An operator up to the list of its children. `profile` is absent from an explained one. */
+function operator({ id, name, args, profile }: PlanNode): string {
+  const members: [string, string][] = [
+    ['id', `${id}`],
+    ['name', JSON.stringify(name)],
+  ];
+  // Before the arguments, which have no bound: a line draws only its beginning.
+  if (profile) {
+    const { rows, work, timeCoarse } = profile;
+    members.push([
+      'profile',
+      object([
+        ['rows', `${rows}`],
+        ['work', `${work}`],
+        ['time_coarse', JSON.stringify(timeCoarse)],
+      ]),
+    ]);
+  }
+  const listed = args.map((arg) =>
+    object([
+      ['name', JSON.stringify(arg.name)],
+      ['value', JSON.stringify(arg.value)],
+    ]),
+  );
+  members.push(['args', list(listed)]);
+  // The object is left open: the children come last, so that they can run on.
+  return `${object(members).slice(0, -1)},"children":[`;
+}
+
+/**
+ * One line to open an operator, its children two spaces in under it, one line to close; a leaf is one
+ * line. As deep as the plan, which the decoder has bounded.
+ */
+export function planLines({ segments }: Plan): string[] {
+  const lines = ['{"segments":['];
+  const add = (nodes: PlanNode[], indent: string) => {
+    for (const [n, node] of nodes.entries()) {
+      const end = n < nodes.length - 1 ? ',' : '';
+      if (node.children.length === 0) {
+        lines.push(`${indent}${operator(node)}]}${end}`);
+        continue;
+      }
+      lines.push(`${indent}${operator(node)}`);
+      add(node.children, `${indent}  `);
+      lines.push(`${indent}]}${end}`);
+    }
+  };
+  add(segments, '  ');
+  lines.push(']}');
+  return lines;
 }

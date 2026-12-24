@@ -1,4 +1,5 @@
-import { memo, type RefObject, useLayoutEffect, useRef } from 'react';
+import { memo, type RefObject, useLayoutEffect, useMemo, useRef } from 'react';
+import { type Lines, lineAt, lineCount, planLines } from '../format/json.ts';
 import type { Entry } from '../state/controller.ts';
 import { DbStatement, DbText } from './db-text.tsx';
 import { JsonView } from './json-view.tsx';
@@ -40,11 +41,20 @@ interface StopProps {
   card: RefObject<HTMLElement | null>;
 }
 
+/** The lines of what an entry keeps, the same ones for as long as it keeps it. */
+function useLines({ table, plan }: Entry): Lines | undefined {
+  return useMemo(() => {
+    if (table) return { count: lineCount(table), at: (n: number) => lineAt(table, n) };
+    if (!plan) return;
+    const spelled = planLines(plan);
+    return { count: spelled.length, at: (n: number) => spelled[n] ?? '' };
+  }, [table, plan]);
+}
+
 /** Drawn again only when its entry changes, which keeps its view where it was scrolled to. */
-export const Card = memo(function Card({
-  entry: { id, statement, end, table, stopping = false },
-  onStop,
-}: Props) {
+export const Card = memo(function Card({ entry, onStop }: Props) {
+  const { id, statement, end, stopping = false } = entry;
+  const lines = useLines(entry);
   const card = useRef<HTMLElement>(null);
   const mark = end?.mark ?? 'Running';
   return (
@@ -61,7 +71,7 @@ export const Card = memo(function Card({
           </p>
         ))}
       </div>
-      {table && <JsonView id={id} table={table} />}
+      {lines && <JsonView id={id} lines={lines} />}
       {!end && <Stop id={id} stopping={stopping} onStop={onStop} card={card} />}
     </article>
   );

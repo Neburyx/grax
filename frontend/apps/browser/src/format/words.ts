@@ -59,7 +59,7 @@ function ended(result: RunResult): string[] {
       if (body.kind === 'committed') {
         return ['The statement committed. The server could not return its result details.'];
       }
-      if (body.kind === 'ddl') return [NOT_SHOWN];
+      if (body.kind === 'ddl') return [`Index job ${body.jobId}: ${body.state}.`];
       if (body.kind !== 'plan') {
         // A statement that returns nothing answers with no column, and a row of nothing for each.
         if (body.columns.length === 0 || body.rows.length === 0) {

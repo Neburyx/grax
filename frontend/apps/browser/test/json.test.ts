@@ -1,6 +1,6 @@
-import { type Cell, decodeCell } from '@grax/wire';
+import { type Cell, decodeCell, decodeResponse, type Plan, type PlanNode } from '@grax/wire';
 import { describe, expect, it } from 'vitest';
-import { cellJson, lineAt, lineCount } from '../src/format/json.ts';
+import { cellJson, lineAt, lineCount, planLines } from '../src/format/json.ts';
 
 const DB = '0123456789abcdef0123456789abcdef';
 const int = (value: number | bigint): Cell => ({ type: 'int', value });
@@ -62,5 +62,49 @@ describe('a value as JSON', () => {
         [null, true],
       ],
     });
+  });
+});
+
+describe('a plan as lines of JSON', () => {
+  /** What the decoder makes of the lines, put into an answer as its plan. */
+  const read = (lines: string[]) => {
+    const body = `{"kind":"plan","plan":${lines.join('\n')}}`;
+    const { body: found } = decodeResponse(`{"format_version":2,"body":${body}}`);
+    return found.kind === 'plan' ? found.plan : undefined;
+  };
+  const operator = (
+    name: string,
+    profile: PlanNode['profile'],
+    children: PlanNode[] = [],
+  ): PlanNode => ({ id: 18446744073709551615n, name, args: [], children, profile });
+  const counted = { rows: 9007199254740993n, work: 0n, timeCoarse: '12345678901234567890' };
+
+  it.each<[string, PlanNode['profile']]>([
+    ['explained', null],
+    ['profiled', counted],
+  ])('reads back as the plan it was, %s, with two segments and two children', (_, profile) => {
+    const scan = { ...operator('Scan', profile), args: [{ name: 'label', value: '"a"\n' }] };
+    const root = operator('Join', profile, [scan, operator('Seek', profile)]);
+    const plan: Plan = { segments: [root, operator('Project', profile)] };
+    expect(read(planLines(plan))).toEqual(plan);
+  });
+
+  it('has the counters within what a line draws, however long the arguments', () => {
+    const args = [{ name: 'clause', value: 'x'.repeat(20_000) }];
+    const lines = planLines({ segments: [{ ...operator('Scan', counted), args }] });
+    expect(lines[1]?.slice(0, 10_000)).toContain(
+      '"profile":{"rows":9007199254740993,"work":0,"time_coarse":"12345678901234567890"}',
+    );
+  });
+
+  it('has a line to open an operator, its children under it, and one to close', () => {
+    const plan: Plan = { segments: [operator('A', null, [operator('B', counted)])] };
+    expect(planLines(plan)).toEqual([
+      '{"segments":[',
+      '  {"id":18446744073709551615,"name":"A","args":[],"children":[',
+      '    {"id":18446744073709551615,"name":"B","profile":{"rows":9007199254740993,"work":0,"time_coarse":"12345678901234567890"},"args":[],"children":[]}',
+      '  ]}',
+      ']}',
+    ]);
   });
 });

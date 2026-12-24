@@ -50,8 +50,8 @@ export function App({ controller }: { controller: Controller }) {
             <div className="empty">
               <h1>No results yet</h1>
               <p>
-                Write a statement above and press Run. This build shows the rows of a statement that
-                writes; those of a read come later.
+                Write a statement above and press Run. This build shows plans and the rows of a
+                statement that writes; the rows of a read come later.
               </p>
             </div>
           )}

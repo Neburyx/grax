@@ -1,6 +1,6 @@
-/** A table as lines of JSON, of which only those in view are in the page. */
+/** Lines of JSON, of which only those in view are in the page. */
 import { memo, useLayoutEffect, useRef, useState } from 'react';
-import { lineAt, lineCount, type Table } from '../format/json.ts';
+import type { Lines } from '../format/json.ts';
 import { drawn, HEIGHT } from '../format/window.ts';
 import { DbJson } from './db-text.tsx';
 
@@ -8,19 +8,19 @@ import { DbJson } from './db-text.tsx';
 const LINE = 10_000;
 
 /** Spelled once, however often the list is scrolled while it stays in the page. */
-const Line = memo(function Line({ table, at }: { table: Table; at: number }) {
+const Line = memo(function Line({ lines, at }: { lines: Lines; at: number }) {
   return (
     <div className="line">
-      <DbJson text={lineAt(table, at)} limit={LINE} />
+      <DbJson text={lines.at(at)} limit={LINE} />
     </div>
   );
 });
 
-export function JsonView({ id, table }: { id: number; table: Table }) {
+export function JsonView({ id, lines }: { id: number; lines: Lines }) {
   const [scrolled, setScrolled] = useState(0);
   const whole = useRef<HTMLDivElement>(null);
   const block = useRef<HTMLDivElement>(null);
-  const count = lineCount(table);
+  const { count } = lines;
   const [first, last] = drawn(scrolled, count);
   // Set on the element by script: the content policy refuses a `style` attribute in markup.
   useLayoutEffect(() => {
@@ -38,7 +38,7 @@ export function JsonView({ id, table }: { id: number; table: Table }) {
       <div ref={whole}>
         <div ref={block}>
           {Array.from({ length: last - first }, (_, n) => first + n).map((at) => (
-            <Line key={at} table={table} at={at} />
+            <Line key={at} lines={lines} at={at} />
           ))}
         </div>
       </div>

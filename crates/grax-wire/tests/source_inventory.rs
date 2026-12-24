@@ -711,6 +711,9 @@ fn every_engine_allowance_is_used() {
 /// a listed spelling in another file.
 #[test]
 fn engine_allowance_covers_nothing_else() {
+    for (file, needle) in ENGINE_ALLOWANCE {
+        assert!([MEMBER, VALUE].contains(&needle), "{file}: {needle}");
+    }
     let (listed, _) = ENGINE_ALLOWANCE[0];
     let refused = vec![
         (listed.to_owned(), ENGINE_NEEDLES[0]),
@@ -744,4 +747,6 @@ fn engine_spelling_self_test() {
             ("second.rs".to_owned(), ENGINE_NEEDLES[3]),
         ]
     );
+    // No allowance names a planted file, so every hit passes through to the refusal.
+    assert_eq!(not_allowed(hits.clone()), hits);
 }

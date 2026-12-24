@@ -56,6 +56,9 @@ fn a_delayed_and_a_stopped_write_show_in_the_rate_and_the_flag() {
     let healthy = db.store_signals();
     assert!(!get(&healthy.write_stopped));
     assert_eq!(get(&healthy.delayed_write_rate), 0);
+    // Statistics are off here, as in production.
+    assert_eq!(get(&healthy.stall_delays), 0);
+    assert_eq!(get(&healthy.stall_stops), 0);
 
     // Three files against a slowdown trigger of three: writes are delayed, not stopped.
     db.set_level0_triggers_for_test("nodes", 2, 3, 30).unwrap();
@@ -63,12 +66,15 @@ fn a_delayed_and_a_stopped_write_show_in_the_rate_and_the_flag() {
     assert!(!get(&delayed.write_stopped));
     assert!(get(&delayed.delayed_write_rate) > 0);
     assert!(get(&delayed.pending_compaction_bytes) > 0);
+    assert!(get(&delayed.stall_delays) > 0);
+    assert_eq!(get(&delayed.stall_stops), 0);
 
     // The only family held is stopped, so no family is delayed.
     db.set_level0_triggers_for_test("nodes", 2, 3, 3).unwrap();
     let stopped = db.store_signals();
     assert!(get(&stopped.write_stopped));
     assert_eq!(get(&stopped.delayed_write_rate), 0);
+    assert!(get(&stopped.stall_stops) > 0);
 
     // A second family delayed while the first is stopped.
     db.set_level0_triggers_for_test("meta", 2, 3, 30).unwrap();

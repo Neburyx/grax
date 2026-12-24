@@ -1,7 +1,7 @@
 //! The store's work and backpressure figures on a real engine.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -184,6 +184,95 @@ fn pending_compaction_is_the_figure_maintenance_reports() {
         Ok(MeasurementAvailability::Available(325))
     ));
     assert_eq!(get(&db.store_signals().pending_compaction_bytes), 325);
+}
+
+/// The names of the live table files.
+fn files(db: &Database) -> BTreeSet<String> {
+    db.settle_background_work_for_test().unwrap();
+    let listed = db.live_table_files_for_test().unwrap();
+    listed.into_iter().map(|file| file.name).collect()
+}
+
+#[test]
+fn flushes_are_counted_once_for_each_family_a_flush_covers() {
+    let owned = temporary("signals-flushes", |path| Database::create(path));
+    let db = owned.handle();
+    // Statistics are off here, as in production.
+    let mut counted = get(&db.store_signals().keyspace_flushes);
+    // Below the engine's compaction trigger, so each new file is one family's flush.
+    for _ in 0..2 {
+        let before = files(db);
+        flushed_node(db);
+        let written = files(db).difference(&before).count() as u64;
+        assert!(written > 1, "the flush covers several families");
+        let now = get(&db.store_signals().keyspace_flushes);
+        assert_eq!(now, counted + written);
+        counted = now;
+    }
+}
+
+/// The table files in a closed store's directory.
+fn table_files_in(store: &std::path::Path) -> usize {
+    std::fs::read_dir(store)
+        .unwrap()
+        .filter(|entry| {
+            let path = entry.as_ref().unwrap().path();
+            path.extension().is_some_and(|extension| extension == "sst")
+        })
+        .count()
+}
+
+#[test]
+fn the_flush_that_replays_the_log_at_open_is_not_counted() {
+    let target = TemporaryDatabaseTarget::reserve("signals-recovery").unwrap();
+    let db = Database::create(target.path()).unwrap();
+    let at_create = table_files_in(target.path());
+    db.create_node(Vec::new(), PropMap::new()).unwrap();
+    drop(db);
+    assert_eq!(
+        table_files_in(target.path()),
+        at_create,
+        "the close flushed"
+    );
+
+    let db = Database::open(target.path()).unwrap();
+    db.settle_background_work_for_test().unwrap();
+    assert!(
+        table_files_in(target.path()) > at_create + 1,
+        "nothing replayed"
+    );
+    // Only the flush of the record the open writes, which covers one family.
+    assert_eq!(get(&db.store_signals().keyspace_flushes), 1);
+}
+
+#[test]
+fn each_report_count_is_summed_over_the_families_and_fails_on_its_own() {
+    let plan = FaultPlan::new();
+    let owned = temporary("signals-reports", |path| {
+        Database::create_with_fault_plan_for_test(path, plan.clone())
+    });
+    let db = owned.handle();
+    let counts = [
+        (FigureProperty::KeyspaceFlushes, 1),
+        (FigureProperty::StallDelays, 2),
+        (FigureProperty::StallStops, 3),
+    ];
+    for (property, times) in counts {
+        for family in 0..25 {
+            let value = FigureAnswer::Bytes(times * (family as u64 + 1));
+            plan.arm_figure_answer(property, family, value);
+        }
+    }
+    let signals = db.store_signals();
+    assert_eq!(get(&signals.keyspace_flushes), 325);
+    assert_eq!(get(&signals.stall_delays), 650);
+    assert_eq!(get(&signals.stall_stops), 975);
+
+    plan.arm_figure_answer(FigureProperty::StallDelays, 9, FigureAnswer::Missing);
+    let signals = db.store_signals();
+    assert!(signals.stall_delays.is_err());
+    assert_eq!(get(&signals.stall_stops), 975);
+    assert_eq!(get(&signals.keyspace_flushes), 325);
 }
 
 #[test]

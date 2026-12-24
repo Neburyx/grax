@@ -136,6 +136,12 @@ pub enum FigureProperty {
     RunningCompactions,
     /// The flushes running.
     RunningFlushes,
+    /// A family's flushes.
+    KeyspaceFlushes,
+    /// A family's write delays.
+    StallDelays,
+    /// A family's write stops.
+    StallStops,
     /// Whether writes are stopped.
     WriteStopped,
     /// The rate writes are delayed to.

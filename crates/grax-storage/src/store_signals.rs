@@ -15,11 +15,21 @@ pub struct StoreSignals {
     pub running_compactions: Figure<u64>,
     /// Flushes running now.
     pub running_flushes: Figure<u64>,
+    /// Flush attempts that ran since this open, failed ones and ones that wrote no file included,
+    /// counted once for each column family a flush covers: one flush of five families counts five.
+    /// It includes the flush an open makes for its own record and leaves out the recovery flush
+    /// that replays the log at open.
+    pub keyspace_flushes: Figure<u64>,
     /// Whether the engine has stopped writes.
     pub write_stopped: Figure<bool>,
     /// The rate, in bytes a second, the engine is delaying writes to. Zero when no family is
     /// delayed; it can be non-zero while another family has stopped writes.
     pub delayed_write_rate: Figure<u64>,
+    /// How often the engine has set a family to delay writes since this open, summed over the
+    /// families. One spell of delay can count more than once.
+    pub stall_delays: Figure<u64>,
+    /// How often the engine has set a family to stop writes since this open, on the same terms.
+    pub stall_stops: Figure<u64>,
     /// Table files at each level, level 0 first, summed over every family.
     pub level_files: [Figure<u64>; 7],
     /// The most level-0 table files any one family holds.

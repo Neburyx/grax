@@ -1388,7 +1388,28 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         (
             "signals.rs",
             "fn files_at_level(",
-            "property_value_cf(&handle,property.as_c_str())",
+            "self.family_text(family,property.as_c_str())",
+        ),
+        ("signals.rs", "fn files_at_level(", "level_count(property.as_str(),&text)"),
+        (
+            "signals.rs",
+            "fn family_text(",
+            "property_value_cf(&handle,name)",
+        ),
+        ("signals.rs", "fn store_signals_from(", "let[keyspace_flushes]=self.report_totals([Counted::Flushes]);"),
+        ("signals.rs", "fn store_signals_from(", "let[stall_delays,stall_stops]=self.report_totals([Counted::StallDelays,Counted::StallStops]);"),
+        ("signals.rs", "fn report_totals<", "lettext=self.family_text(family,counted[0].report());"),
+        ("signals.rs", "fn report_totals<", "counted.read(text.as_ref().map_err(Clone::clone)?)?"),
+        ("signals.rs", "fn report_totals<", "forfamilyinCfId::ALL{"),
+        (
+            "signals.rs",
+            "fn report(",
+            "Self::Flushes=>CFSTATS_NO_FILE_HISTOGRAM.as_c_str()",
+        ),
+        (
+            "signals.rs",
+            "fn report(",
+            "Self::StallDelays|Self::StallStops=>WRITE_STALL_STATS",
         ),
         (
             "signals.rs",
@@ -1569,7 +1590,7 @@ fn commit_path_guard_rejects_each_mutation() {
         ("figures.rs", "!= Some(configured)", "!= None", "not read from its named property"),
         ("owner.rs", "self.engine_memory_from(&|family, property| self.engine_property(family, property))", "self.engine_memory_from(&|_, _| Ok(Some(0)))", "not read from its named property"),
         ("signals.rs", "running_flushes: one(NUM_RUNNING_FLUSHES)", "running_flushes: one(NUM_RUNNING_COMPACTIONS)", "not read from its named property"),
-        ("signals.rs", ".property_value_cf(&handle, property.as_c_str())", ".property_value_cf(&handle, \"rocksdb.stats\")", "not read from its named property"),
+        ("signals.rs", ".property_value_cf(&handle, name)", ".property_value_cf(&handle, \"rocksdb.stats\")", "not read from its named property"),
         ("definitions.rs", "NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(&default_resources()))\n        .map_err", "other resources than the ones it was given"),
         ("definitions.rs", "Cache::new_lru_cache(options.cache_size)", "Cache::new_lru_cache(1 << 20)", "not sized from the options"),
         ("definitions.rs", "ColumnFamilyDescriptor::new(family_name(family), resources.family_options(family))", "ColumnFamilyDescriptor::new(family_name(family), Options::default())", "an opener does not build"),

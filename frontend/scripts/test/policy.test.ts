@@ -47,6 +47,7 @@ describe('install settings', () => {
   it.each([
     ['a script allowed', [], WORKSPACE_SETTINGS.replace('false\n', 'true\n'), true],
     ['another setting', [], `${WORKSPACE_SETTINGS}dangerouslyAllowAllBuilds: true\n`, true],
+    ['the old text', [], WORKSPACE_SETTINGS.replace('  - apps/*\n', ''), true],
     ['an .npmrc', ['.npmrc'], WORKSPACE_SETTINGS, true],
     ['a pnpmfile', ['packages/a/.pnpmfile.cjs'], WORKSPACE_SETTINGS, true],
     ['an untracked lock', [], WORKSPACE_SETTINGS, false],
@@ -322,5 +323,40 @@ describe('licences', () => {
     expect(licenceProblems([tool], false)).toHaveLength(1);
     expect(licenceProblems([licensed('GPL-3.0', 'lightningcss')], true)).toHaveLength(1);
     expect(licenceProblems([licensed('MPL-2.0', 'lightningcss-other')], true)).toHaveLength(1);
+  });
+});
+
+describe('the edges of applications', () => {
+  const app = (path: string, dependencies: Record<string, string>) => ({
+    path: `${path}/package.json`,
+    json: { name: '@grax/browser', dependencies },
+  });
+  const own = ['client', 'language', 'wire'].map((name) => ({
+    path: `packages/${name}/package.json`,
+    json: { name: `@grax/${name}` },
+  }));
+  const refused = (path: string, dependencies: Record<string, string>) =>
+    manifestProblems([...own, app(path, dependencies)]);
+
+  it('accepts what the application and the language package are built on', () => {
+    const local = { '@grax/client': 'workspace:*', '@grax/language': 'workspace:*' };
+    expect(refused('apps/browser', { ...local, react: '19.3.1' })).toEqual([]);
+    expect(refused('packages/language', { '@codemirror/view': '6.44.4' })).toEqual([]);
+  });
+
+  it.each([
+    ['packages/client', { '@grax/language': 'workspace:*' }],
+    ['packages/language', { react: '19.3.1' }],
+    ['packages/language', { '@grax/client': 'workspace:*' }],
+    ['apps/browser', { vite: '8.4.5' }],
+    ['apps/browser', { '@grax/browser': 'workspace:*' }],
+    ['apps/other', { react: '19.3.1' }],
+    ['tools/x', { react: '19.3.1' }],
+  ])('refuses in %s: %j', (path, dependencies) => {
+    expect(refused(path, dependencies)).toEqual([expect.stringContaining('may not depend on')]);
+  });
+
+  it('asks exact versions there too', () => {
+    expect(refused('apps/browser', { react: '^19.3.1' })).toHaveLength(1);
   });
 });

@@ -11,6 +11,10 @@ import {
   entryScript,
   FULL_SIZE,
   fullRecordProblems,
+  isCode,
+  isSource,
+  isTypeSource,
+  needsProject,
   scannedTestSources,
   specProblems,
   streamProblems,
@@ -99,7 +103,7 @@ async function install(): Promise<number> {
 function sourceFiles(): string[] {
   const files = workspaceFiles();
   refuse(unsupportedSources(files).map((path) => `unsupported source format: ${path}`));
-  return files.filter((path) => /\.([cm]?[jt]s|json|css|html)$/.test(path));
+  return files.filter(isSource);
 }
 
 /** Runs Biome on exactly these files and fails if it passed over any of them. */
@@ -119,7 +123,7 @@ function format(): number {
 async function lint(): Promise<number> {
   const files = sourceFiles();
   const count = biome(['lint', '--error-on-warnings'], files);
-  const code = files.filter((path) => /\.([cm]?[jt]s|html)$/.test(path));
+  const code = files.filter(isCode);
   refuse((await Promise.all(code.map((path) => boundaryBreaches(path, read(path))))).flat());
   return count;
 }
@@ -129,7 +133,7 @@ function types(): number {
   const projects = files.filter((path) => /(^|\/)tsconfig\.json$/.test(path)).map(dirname);
   refuse(
     files
-      .filter((path) => /^packages\/[^/]+\/package\.json$/.test(path))
+      .filter(needsProject)
       .filter((path) => !projects.includes(dirname(path)))
       .map((path) => `no TypeScript project for ${dirname(path)}`),
   );
@@ -139,7 +143,7 @@ function types(): number {
     const output = tool('tsc', ['--listFilesOnly', '-p', project]);
     for (const line of output.split('\n')) listed.add(relative(WORKSPACE, line));
   }
-  const sources = files.filter((path) => /\.[cm]?ts$/.test(path));
+  const sources = files.filter(isTypeSource);
   refuse(sources.filter((path) => !listed.has(path)).map((path) => `in no project: ${path}`));
   return sources.length;
 }

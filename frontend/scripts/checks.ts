@@ -5,13 +5,27 @@ const BUILT_FRONTEND = /^frontend\/(.*\/)?(dist|build|coverage|test-results|play
 const DISABLERS = new Set(['skip', 'skipIf', 'runIf', 'todo', 'only', 'fail', 'fails', 'fixme']);
 const TEST_APIS = ['it', 'test', 'describe', 'suite'];
 const HOOKS = ['beforeEach', 'afterEach'];
-const UNSUPPORTED = /\.([cm]?[jt]sx?|vue|svelte|astro|mdx)$/i;
-const SUPPORTED = /\.[cm]?[jt]s$/;
+const UNSUPPORTED =
+  /\.([cm]?[jt]sx?|vue|svelte|astro|mdx|css|scss|sass|less|styl|stylus|pcss|postcss|sss)$/i;
+const SUPPORTED = /\.([cm]?[jt]s|tsx|css)$/;
+/** A CSS Module, which imports in forms of its own; other style kinds are refused as they are. */
+const MODULE_SHEET = /\.module\.css$/i;
 
-/** Script files that the checks cannot read. */
+/** Scripts and style sheets that the checks cannot read. */
 export function unsupportedSources(paths: string[]): string[] {
-  return paths.filter((path) => UNSUPPORTED.test(path) && !SUPPORTED.test(path));
+  return paths.filter(
+    (path) => (UNSUPPORTED.test(path) && !SUPPORTED.test(path)) || MODULE_SHEET.test(path),
+  );
 }
+
+/** What format and lint read. */
+export const isSource = (path: string) => /\.([cm]?[jt]s|tsx|json|css|html)$/.test(path);
+/** What lint also holds to the boundaries between folders. */
+export const isCode = (path: string) => /\.([cm]?[jt]s|tsx|html|css)$/.test(path);
+/** What has to be in a TypeScript project. */
+export const isTypeSource = (path: string) => /\.([cm]?ts|tsx)$/.test(path);
+/** A manifest whose folder has to have a TypeScript project. */
+export const needsProject = (path: string) => /^(packages|apps)\/[^/]+\/package\.json$/.test(path);
 
 /** Tracked paths, relative to the repository root, that are built output. */
 export function trackedBuildOutput(paths: string[]): string[] {
@@ -155,10 +169,10 @@ export const REQUIRED_CASES: Record<string, number> = {
   'packages/wire/test/terminal.test.ts': 25,
   'scripts/test/altering.test.ts': 3,
   'scripts/test/big-stream.test.ts': 27,
-  'scripts/test/boundaries.test.ts': 61,
-  'scripts/test/checks.test.ts': 95,
+  'scripts/test/boundaries.test.ts': 151,
+  'scripts/test/checks.test.ts': 104,
   'scripts/test/closing.test.ts': 10,
-  'scripts/test/content.test.ts': 91,
+  'scripts/test/content.test.ts': 113,
   'scripts/test/dev-proxy.test.ts': 8,
   'scripts/test/fixtures/client-states.test.ts': 54,
   'scripts/test/fixtures/client-versions.test.ts': 14,
@@ -168,8 +182,8 @@ export const REQUIRED_CASES: Record<string, number> = {
   'scripts/test/holding.test.ts': 15,
   'scripts/test/load.test.ts': 37,
   'scripts/test/occupy.test.ts': 5,
-  'scripts/test/policy.test.ts': 80,
-  'scripts/test/provenance.test.ts': 19,
+  'scripts/test/policy.test.ts': 90,
+  'scripts/test/provenance.test.ts': 25,
   'scripts/test/server.test.ts': 40,
   'scripts/test/static-server.test.ts': 2,
   'test-page/test/show.test.ts': 55,

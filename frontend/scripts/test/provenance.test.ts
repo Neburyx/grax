@@ -149,8 +149,18 @@ describe('the record', () => {
     'packages/wire/test/corpus.ts',
     'vite.config.ts',
     '../crates/a.js',
+    'apps/x/test/a.ts',
+    'apps/x/vite.config.ts',
+    'apps/x/other.ts',
+    'apps/x/index.html.ts',
+    'apps/index.html',
   ])('refuses %s', (module) => {
     expect(shippedPackages(folder, [module]).refused).toHaveLength(1);
+  });
+
+  it('takes the sources and the page of an application', () => {
+    const modules = ['apps/x/index.html', 'apps/x/src/main.tsx', 'apps/x/src/deep/a.css'];
+    expect(shippedPackages(folder, modules).refused).toEqual([]);
   });
 
   it('refuses a package that only sits in a node_modules folder, or is not locked', () => {

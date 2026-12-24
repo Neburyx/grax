@@ -14,8 +14,8 @@ export const NOTICES = 'THIRD-PARTY-NOTICES.txt';
 export const RECORD = 'provenance.json';
 const HEADING = 'Third-party software in this build\n\n';
 const NONE = 'None.\n';
-/** The sources of the packages and of the test page, not its tests. */
-const PRODUCT = /^(packages\/[^/]+\/src\/|test-page\/(?!test\/))/;
+/** The sources of the packages, the applications and the test page, not their tests. */
+const PRODUCT = /^(packages\/[^/]+\/src\/|apps\/[^/]+\/(src\/|index\.html$)|test-page\/(?!test\/))/;
 const HELPERS = /^virtual:(vite|rolldown)\//;
 /** The style sheets Vite builds with no further package. */
 const STYLE = /\.(css|pcss|postcss)($|\?)/;

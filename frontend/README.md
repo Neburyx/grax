@@ -94,7 +94,8 @@ Stages so far: install, format, lint, types, unit, fixtures, build, size, licenc
 public npm registry about every locked package, so they need the network. `install` takes a Linux
 machine to have glibc: on one with musl it fails. The build holds the
 notices of what it ships in `THIRD-PARTY-NOTICES.txt`; `size` and `licences` read the last build. `build`
-also refuses inline code, `eval`, telemetry calls and external references in what it emits. `size`
+also refuses inline code, `eval`, telemetry calls and external references in what it emits; the one
+exception to inline code is `react-dom`'s probe `setAttribute('oninput', 'return;')`. `size`
 loads the built page from a server on 127.0.0.1 that sends the database server's page headers, allows
 requests for built files only (the page must set `data-ready` on its root element when its first
 work is done), fails on any policy violation (in workers too), and limits what was loaded to 1,048,576

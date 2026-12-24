@@ -13,6 +13,8 @@ mod drive;
 mod engine_log;
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+mod fixture_store;
 mod gate;
 mod identity;
 mod latency;

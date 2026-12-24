@@ -453,12 +453,12 @@ impl Fixture {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{super::second::Property, *};
 
     /// One of each kind of in side. Planted: 3 + 15 + 16 + 6 × 3 + 8 × 3 = 76 edges on
     /// 6 + 5 + 8 + 3 + 3 = 25 nodes. Completing: 3 + 5 + 4 + 2 × 3 + 3 × 3 = 27.
-    fn tiny() -> Shape {
+    pub fn tiny() -> Shape {
         let group = |degree, appended, out_nodes, in_side| Group {
             degree,
             appended,
@@ -481,7 +481,7 @@ mod tests {
         }
     }
 
-    fn made(shape: Shape) -> Fixture {
+    pub fn made(shape: Shape) -> Fixture {
         Fixture::new(shape, SEED).unwrap()
     }
 

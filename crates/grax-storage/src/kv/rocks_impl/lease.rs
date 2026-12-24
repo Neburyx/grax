@@ -40,7 +40,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) struct LeaseRegistry {
     live: AtomicUsize,
     /// Leases ever opened, released or not.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     opened: AtomicUsize,
     /// Leased snapshot iterators ever requested, whether or not the open succeeded. Transaction-local
     /// iterators are not counted.
@@ -55,7 +55,7 @@ impl LeaseRegistry {
         self.live.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     pub(super) fn opened(&self) -> usize {
         self.opened.load(Ordering::SeqCst)
     }
@@ -74,7 +74,7 @@ pub(super) struct Registration {
 impl Registration {
     fn new(registry: &Arc<LeaseRegistry>) -> Self {
         registry.live.fetch_add(1, Ordering::SeqCst);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-injection"))]
         registry.opened.fetch_add(1, Ordering::SeqCst);
         Self {
             registry: Arc::clone(registry),

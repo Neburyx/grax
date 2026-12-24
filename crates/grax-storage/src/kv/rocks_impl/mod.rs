@@ -208,6 +208,14 @@ pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
     }
 }
 
+#[cfg(any(test, feature = "fault-injection"))]
+impl RocksDatabaseOwner {
+    /// Read leases opened so far, released or not.
+    pub(crate) fn leases_opened_for_test(&self) -> u64 {
+        self.leases.opened() as u64
+    }
+}
+
 #[cfg(test)]
 impl RocksDatabaseOwner {
     /// Leased snapshot iterators requested so far (not transaction-local ones). Kept apart from the lease observation, whose equality

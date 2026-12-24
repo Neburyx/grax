@@ -65,6 +65,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
+mod health;
 mod resume;
 use resume::{Resume, ResumePositions};
 #[cfg(test)]
@@ -2179,6 +2180,13 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn lease_observation_for_test(&self) -> crate::kv::owner::LeaseObservation {
         self.core.owner.lease_observation_for_test()
+    }
+
+    /// Read leases opened so far, released or not, for tests that prove a refusal made no read.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn reads_opened_for_test(&self) -> u64 {
+        self.core.owner.leases_opened_for_test()
     }
 
     /// Leased snapshot iterators requested on the owner so far, for tests that prove a refusal came

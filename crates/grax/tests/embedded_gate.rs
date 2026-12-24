@@ -4759,6 +4759,24 @@ mod embedded_gate {
                 "{name}: {refusal:?}"
             );
             assert_eq!(refusal.code(), code, "{name}");
+            // A second schema change is turned away before it is planned, not as a failed DDL.
+            let refusal = db
+                .session()
+                .run_statement_controlled(
+                    &format!("CREATE INDEX ON :{name}(email)"),
+                    params! {},
+                    &grax::CancellationToken::new(),
+                    None,
+                )
+                .expect_err("the store can no longer write");
+            assert!(
+                matches!(
+                    &refusal,
+                    grax::Error::Storage(StorageError::WriteRefused { .. })
+                ),
+                "{name}: {refusal:?}"
+            );
+            assert_eq!(refusal.code(), code, "{name}");
             drop(owned);
 
             // After a reopen the failed DDL left no index and no job row.

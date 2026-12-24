@@ -746,7 +746,8 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// A resource refusal of any step is noted and the sweep carries on with the rest, as it does past a
 /// segment that failed on its own job's data ([`is_job_error`]), a catalog row or job record that
 /// cannot be read and a generation whose own records cannot be, which are left as they are; any
-/// other error ends it.
+/// other error ends it. That includes a refusal of writes ([`StorageError::WriteRefused`]),
+/// whatever its cause, so a store that no longer takes writes records no job error.
 /// `position` is where the next sweep must begin: the start
 /// of the batch being consumed, then the key after the last one examined; a sweep that ends early
 /// leaves it at the first job it did not finish, and a complete one resets it.

@@ -30,6 +30,8 @@
 //! lands in slice 5.2b). The facade is cloneable and every clone shares exactly one index scheduler;
 //! the final clone shuts it down and joins it without an async runtime.
 
+mod health;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -582,7 +584,9 @@ impl Database {
     ///
     /// A storage refusal is [`DatabaseCloseError::Storage`] and gives the storage handle back.
     /// The scheduler stays stopped. Close that handle again, or build a new facade over it with
-    /// [`Database::from_storage`], which shares the same serving claim.
+    /// [`Database::from_storage`], which shares the same serving claim. A storage failure at a close
+    /// step can leave the handle refusing every write until a new open (see
+    /// [`grax_storage::Database::write_refusal`]); dropping it frees the path.
     pub fn close_with(
         self,
         limits: CloseLimits,
@@ -624,7 +628,9 @@ impl Database {
     }
 }
 
-/// Why [`Database::close_with`] did not close. Each variant gives a usable handle back.
+/// Why [`Database::close_with`] did not close. Each variant gives a handle back. After a storage
+/// failure at a close step, the handle of [`DatabaseCloseError::Storage`] can refuse every write
+/// until a new open; ask its `write_refusal`. Dropping it frees the path.
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum DatabaseCloseError {

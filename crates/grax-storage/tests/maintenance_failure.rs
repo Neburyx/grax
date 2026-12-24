@@ -122,6 +122,20 @@ fn each_injected_status_at_each_step_is_the_classified_outcome_and_leaves_the_st
         // A failed run returns no report, so no figure was read for it.
         assert_eq!(db.maintenance_figure_reads_for_test(), figure_reads);
         assert_live_handle_recovered(db, &rows);
+        // A status about the store is remembered; a status about this call alone is not.
+        let remembered = match db.write_refusal() {
+            None => None,
+            Some(StorageError::WriteRefused { cause }) => Some(cause.to_string()),
+            Some(other) => panic!("not a refusal: {other:?}"),
+        };
+        let store_level = !matches!(error, StorageError::Io(_));
+        assert_eq!(
+            remembered,
+            store_level.then(|| error.to_string()),
+            "{:?} {:?}",
+            case.step,
+            case.kind
+        );
 
         // The failure was one-shot: the next run is admitted (the claim was released) and ends.
         db.maintain_with(zero()).unwrap();

@@ -66,6 +66,7 @@ rows! {
     create_then_read: create_then_read_matches_reference;
     set_remove_then_read: set_remove_then_read_matches_reference;
     delete_detach_then_read: delete_detach_then_read_matches_reference;
+    order_by_mixed: order_by_mixed_matches_reference;
 }
 
 // ---- running statements ----
@@ -385,6 +386,56 @@ fn parameters() -> Vec<String> {
             ("skip", Value::Int(1)),
         ],
     );
+    session.finish()
+}
+
+/// One property holding every kind of value, or nothing, ordered both ways with a unique second
+/// key.
+fn order_by_mixed() -> Vec<String> {
+    let mut session = Session::social();
+    let values = [
+        Some(Value::Bool(true)),
+        Some(Value::Bool(false)),
+        Some(Value::Int(3)),
+        Some(Value::Int(-1)),
+        Some(Value::Int(2)),
+        Some(Value::Float(2.0)),
+        Some(Value::Float(2.5)),
+        Some(Value::Float(-0.0)),
+        Some(Value::Int(0)),
+        Some(Value::Float(f64::NAN)),
+        Some(Value::Float(f64::INFINITY)),
+        Some(Value::Float(f64::NEG_INFINITY)),
+        Some(text("b")),
+        Some(text("a")),
+        Some(text("")),
+        Some(Value::List(vec![Value::Int(1), Value::Int(2)])),
+        Some(Value::List(vec![Value::Int(0)])),
+        None,
+        None,
+    ];
+    let count = values.len();
+    for (id, value) in (0..).zip(values) {
+        let mut params = HashMap::from([("id".to_owned(), Value::Int(id))]);
+        let src = match value {
+            Some(value) => {
+                params.insert("v".to_owned(), value);
+                "CREATE (:Mixed {id: $id, v: $v})"
+            }
+            None => "CREATE (:Mixed {id: $id})",
+        };
+        session
+            .execute(src, &params)
+            .unwrap_or_else(|failure| panic!("setup {src}: {:?}", failure.code));
+    }
+    session.run("MATCH (m:Mixed) RETURN m.id, m.v ORDER BY m.v, m.id");
+    session.run("MATCH (m:Mixed) RETURN m.id, m.v ORDER BY m.v DESC, m.id");
+    let rows = session
+        .lines
+        .iter()
+        .filter(|l| l.starts_with("row "))
+        .count();
+    assert_eq!(rows, 2 * count, "{:?}", session.lines);
     session.finish()
 }
 

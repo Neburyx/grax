@@ -21,8 +21,8 @@ use crate::{
     kv::{
         family::CfId,
         fault::{
-            CloseFaultPoint, CommitFailure, CreateAction, CreateStep, FaultPlan, FaultStatusKind,
-            MaintenancePoint, MaintenanceStep, OpenRecordAction, OpenRecordStep,
+            CloseFaultPoint, CommitFailure, CreateAction, CreateStep, FaultPlan, FaultSite,
+            FaultStatusKind, MaintenancePoint, MaintenanceStep, OpenRecordAction, OpenRecordStep,
         },
         lifecycle::DatabaseTarget,
         owner::{RunStage, WaitFailure},
@@ -37,10 +37,7 @@ use super::definitions::{create_native, create_reserved_around, StoreResources};
 use super::owner::RunControl;
 #[cfg(any(test, feature = "fault-injection"))]
 use super::{
-    definitions::NativeTxn,
-    shutdown::wait_failure_of_kind,
-    status::{classify, Site},
-    RocksDatabaseOwner,
+    definitions::NativeTxn, shutdown::wait_failure_of_kind, status::Site, RocksDatabaseOwner,
 };
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::owner::StoreOptions;
@@ -105,7 +102,7 @@ impl RocksDatabaseOwner {
             .as_ref()
             .and_then(|plan| plan.take_step_failure(step))
         {
-            Some((kind, message)) => Err(classify(&engine_kind(kind), &message, site)),
+            Some((kind, message)) => Err(self.latch.classify(&engine_kind(kind), &message, site)),
             None => result,
         }
     }
@@ -113,6 +110,64 @@ impl RocksDatabaseOwner {
     /// Hands an already opened owner `plan`, before the open writes its record.
     pub(crate) fn attach_fault_plan_for_test(&mut self, plan: FaultPlan) {
         self.faults = Some(plan);
+    }
+
+    /// Reports a status of `kind` at `site` as the engine would, through the store's latch.
+    pub(crate) fn report_status_for_test(
+        &self,
+        kind: FaultStatusKind,
+        message: &str,
+        site: FaultSite,
+    ) -> StorageError {
+        let site = match site {
+            FaultSite::Commit => Site::Commit,
+            FaultSite::Write => Site::Write,
+            FaultSite::Read => Site::Read,
+            FaultSite::Measure => Site::Measure,
+            FaultSite::Checkpoint => Site::Checkpoint,
+            FaultSite::LogSync => Site::LogSync,
+            FaultSite::Flush => Site::Flush,
+            FaultSite::Compaction => Site::Compact,
+        };
+        self.latch.classify(&engine_kind(kind), message, site)
+    }
+
+    /// Makes [`DatabaseOwner::storage_health`](crate::kv::owner::DatabaseOwner::storage_health)
+    /// report `signal` in place of the engine's stall figures; `None` reads the engine again.
+    pub(crate) fn force_stall_signal_for_test(&self, signal: Option<crate::StallSignal>) {
+        *self
+            .forced_stall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = signal;
+    }
+
+    /// Changes the level-0 file counts at which one family compacts, delays writes and stops them.
+    pub(crate) fn set_level0_triggers_for_test(
+        &self,
+        family: &str,
+        compaction: u32,
+        slowdown: u32,
+        stop: u32,
+    ) -> Result<(), StorageError> {
+        let handle = self
+            .inner
+            .cf_handle(family)
+            .ok_or_else(|| StorageError::Io(format!("column family {family} is not open")))?;
+        let (compaction, slowdown, stop) = (
+            compaction.to_string(),
+            slowdown.to_string(),
+            stop.to_string(),
+        );
+        self.inner
+            .set_options_cf(
+                &handle,
+                &[
+                    ("level0_file_num_compaction_trigger", compaction.as_str()),
+                    ("level0_slowdown_writes_trigger", slowdown.as_str()),
+                    ("level0_stop_writes_trigger", stop.as_str()),
+                ],
+            )
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))
     }
 
     /// Flushes every family that holds unflushed rows, as one atomic flush.
@@ -124,7 +179,7 @@ impl RocksDatabaseOwner {
         let handles: Vec<_> = handles.iter().collect();
         self.inner
             .flush_cfs_opt(&handles, &FlushOptions::default())
-            .map_err(|error| classify(&error.kind(), error.as_ref(), Site::Flush))
+            .map_err(|error| self.latch.engine_status(&error, Site::Flush))
     }
 
     /// Does what the plan armed for this step of the open's record.
@@ -140,11 +195,9 @@ impl RocksDatabaseOwner {
                     OpenRecordStep::BeforeWrite => Site::Write,
                     OpenRecordStep::BeforeFlush | OpenRecordStep::AfterFlush => Site::Flush,
                 };
-                Err(classify(
-                    &ErrorKind::IOError,
-                    "injected open record failure",
-                    site,
-                ))
+                Err(self
+                    .latch
+                    .classify(&ErrorKind::IOError, "injected open record failure", site))
             }
             Some(OpenRecordAction::Abort(marker)) => {
                 publish_marker(&marker, step)?;
@@ -248,13 +301,19 @@ impl RocksDatabaseOwner {
             Some(CommitFailure::Status { kind, message }) => {
                 // Always at the commit site, also when the plan is consumed by the initialization
                 // commit, so the guarded call at both commit sites stays as it is.
-                return Err(classify(&engine_kind(kind), &message, Site::Commit));
+                return Err(self
+                    .latch
+                    .classify(&engine_kind(kind), &message, Site::Commit));
             }
         }
         // A budget rejects only a length above what remains, so the charge must never be zero: the
         // pending batch has a positive size even for the smallest commit.
         if plan.check_no_space_budget(txn.get_writebatch().size_in_bytes() as u64) {
-            return Err(StorageError::NoSpace);
+            return Err(self.latch.classify(
+                &ErrorKind::IOError,
+                "IO error: No space left on device",
+                Site::Commit,
+            ));
         }
         if plan.check_intermittent_failure() {
             return Err(StorageError::Io(
@@ -280,7 +339,7 @@ impl RocksDatabaseOwner {
             panic!("injected panic before the close's log sync");
         }
         if plan.take_close_sync_failure() {
-            return Err(classify(
+            return Err(self.latch.classify(
                 &ErrorKind::IOError,
                 "injected log sync failure",
                 Site::LogSync,
@@ -300,6 +359,7 @@ impl RocksDatabaseOwner {
         }
         match plan.take_close_wait_status() {
             Some(kind) => Err(wait_failure_of_kind(
+                &self.latch,
                 engine_kind(kind),
                 "injected wait status",
             )),

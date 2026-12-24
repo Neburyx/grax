@@ -117,6 +117,7 @@ fn a_limit_that_runs_out_after_a_step_stops_before_the_next_step() {
         // A stopped run still reads its figures, once.
         assert_eq!(db.maintenance_figure_reads_for_test(), figure_reads + 1);
         assert_live_handle_recovered(db, &rows);
+        assert!(db.write_refusal().is_none());
         // The stop was one-shot and left the store whole: the next run does the rest.
         let next = db.maintain_with(generous()).unwrap();
         assert!(matches!(next.end, MaintenanceEnd::Completed(_)), "{next:?}");
@@ -358,6 +359,7 @@ fn a_run_with_time_left_fails_when_the_files_cannot_be_listed_before_it_starts()
     // Before any step: nothing was written.
     assert!(names(db).is_empty());
     assert_live_handle_recovered(db, &rows);
+    assert!(db.write_refusal().is_none());
     assert_reopened_whole(store, &rows);
 }
 

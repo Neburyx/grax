@@ -575,7 +575,7 @@ fn range_keys(owner: &RocksDatabaseOwner, family: CfId, start: End, end: End) ->
     } else {
         let handle = owner.inner.cf_handle(column_family_name(family)).unwrap();
         let mut iter = owner.inner.raw_iterator_cf(&handle);
-        let mut scan = Scan::new(family, bounds).unwrap();
+        let mut scan = Scan::new(family, bounds, std::sync::Arc::default()).unwrap();
         while let Some(entry) = scan.step(&mut iter).unwrap() {
             keys.push(entry.key().to_vec());
         }

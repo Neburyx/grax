@@ -16,8 +16,12 @@
 #![forbid(unsafe_code)]
 
 use crate::kv::lifecycle::DatabaseTarget;
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::lifecycle::{DatabaseLifecycle, SelectedDatabaseLifecycle};
 use crate::StorageError;
 use std::collections::HashMap;
+#[cfg(any(test, feature = "fault-injection"))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -77,6 +81,19 @@ impl PathLock {
     }
 }
 
+/// Whether a live database of this process holds `path`, resolved as an open resolves it. It takes
+/// no claim and touches nothing under the path.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub fn path_is_claimed_for_test(path: &Path) -> Result<bool, StorageError> {
+    let target = SelectedDatabaseLifecycle::resolve_target(path)?;
+    let claimed = registry()
+        .lock()
+        .unwrap()
+        .contains_key(target.lock_identity());
+    Ok(claimed)
+}
+
 impl Drop for PathLock {
     fn drop(&mut self) {
         registry().lock().unwrap().remove(&self.canonical);
@@ -86,7 +103,6 @@ impl Drop for PathLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kv::lifecycle::{DatabaseLifecycle, SelectedDatabaseLifecycle};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
@@ -112,6 +128,34 @@ mod tests {
         assert!(c.is_ok());
         drop(c);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claim_is_reported_under_every_name_of_the_path_and_taken_by_none() {
+        use std::os::unix::fs::symlink;
+
+        let parent = temp_path("claimed-parent");
+        let alias_parent = temp_path("claimed-parent-alias");
+        std::fs::create_dir(&parent).unwrap();
+        symlink(&parent, &alias_parent).unwrap();
+        let path = parent.join("database.graxdb");
+        let alias = alias_parent.join("database.graxdb");
+
+        assert!(!path_is_claimed_for_test(&path).unwrap());
+        assert!(!path.exists(), "asking creates nothing");
+        let held =
+            PathLock::acquire(&SelectedDatabaseLifecycle::resolve_target(&path).unwrap()).unwrap();
+        for name in [&path, &alias] {
+            assert!(path_is_claimed_for_test(name).unwrap());
+        }
+        drop(held);
+        // Asking took no claim of its own.
+        assert!(!path_is_claimed_for_test(&alias).unwrap());
+        assert!(!path_is_claimed_for_test(&path).unwrap());
+
+        std::fs::remove_file(alias_parent).unwrap();
+        std::fs::remove_dir(parent).unwrap();
     }
 
     #[cfg(unix)]

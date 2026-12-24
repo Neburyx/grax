@@ -837,11 +837,12 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// leaves it at the first job it did not finish, and a complete one resets it.
 ///
 /// A `Failed` generation whose reclamation does not fit the write limits by itself makes each tick
-/// that gets as far as it, and that no other failure or shutdown ends, a refused one, for as long
-/// as it is `Failed` and its job record is present: the failure count grows, the base wait doubles
-/// up to its ceiling (the jitter added to each wait can make it a quarter longer), and neither the
-/// idle count nor the completed wake is published. The sweep still drives the other jobs unless a
-/// failure that ends the tick or a shutdown stops it, and a new wake still cuts the wait short.
+/// that gets as far as it, and that no other failure, pause or shutdown ends, a refused one, for as
+/// long as it is `Failed` and its job record is present: the failure count grows, the base wait
+/// doubles up to its ceiling (the jitter added to each wait can make it a quarter longer), and
+/// neither the idle count nor the completed wake is published. The sweep still drives the other
+/// jobs unless a failure that ends the tick, a pause or a shutdown stops it, and a new wake still
+/// cuts the wait short.
 ///
 /// What is left undone is recorded in `shared.failures`.
 fn run_tick(

@@ -240,11 +240,11 @@ reported open and refuses nothing; only backup's space preflight enforces.
   failure that stops the call earlier (a refused or cancelled wait, a read or commit error) is
   returned instead. The generation is retired by a call made after the store is reopened with limits
   that admit it. While it can still be listed (`Failed`, its job record present), every scheduler
-  tick whose reclamation gets as far as it, and that no other failure or shutdown ends, is a refused
-  tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added to each
-  wait can make it a quarter longer), and neither the idle count nor the completed wake is
-  published. The rest of the tick's work still runs unless a failure that ends the tick or a
-  shutdown stops it, and a new wake cuts the wait short.
+  tick whose reclamation gets as far as it, and that no other failure, pause or shutdown ends, is a
+  refused tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added
+  to each wait can make it a quarter longer), and neither the idle count nor the completed wake is
+  published. The rest of the tick's work still runs unless a failure that ends the tick, a pause or
+  a shutdown stops it, and a new wake cuts the wait short.
   In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
   an earlier prefix).
 - **One job's own failure.** A segment of an index job that fails on that job's data (a row that
@@ -517,15 +517,17 @@ the write lane.
     cursors are not disturbed. The engine's checkpoint call cannot be interrupted; the time limit
     is checked between steps.
   - *Bounds.* The waits for the index scheduler's tick and then for the lane end together, at most
-    30 s after the call began, and the whole call takes at most 1 h by default (`BackupLimits`). One
-    backup of a database runs at a time; a second is refused as `Busy`. The total limit is checked
-    between steps, so the call can run past it: the engine's checkpoint cannot be interrupted, and
-    publication and cleanup, once begun, are completed or rolled back and not abandoned. A limit
-    that runs out after publication does not undo it. `Database::backup_with_cancel` takes a
-    `CancellationToken` that ends both waits and is read wherever the total limit is checked,
-    returning `Cancelled` with the same cleanup. It does not interrupt the checkpoint. The token is
-    last read just before publication begins (validation of the staging directory and the rename);
-    cancelling after that has no effect, and the published backup stays.
+    30 s after the call began, and the whole call takes at most 1 h by default (`BackupLimits`). A
+    bound that has already passed refuses the call with `DeadlineExceeded` even when the lane is
+    free, so a zero `lane_wait` always refuses. One backup of a database runs at a time; a second is
+    refused as `Busy`. The total limit is checked between steps, so the call can run past it: the
+    engine's checkpoint cannot be interrupted, and publication and cleanup, once begun, are
+    completed or rolled back and not abandoned. A limit that runs out after publication does not
+    undo it. `Database::backup_with_cancel` takes a `CancellationToken` that ends both waits and is
+    read wherever the total limit is checked, returning `Cancelled` with the same cleanup. It does
+    not interrupt the checkpoint. The token is last read just before publication begins (validation
+    of the staging directory and the rename); cancelling after that has no effect, and the published
+    backup stays.
   - *Space.* Before anything is created the free space is compared with an estimate, plus a
     margin of the larger of 1/32 of that estimate and 1 MiB, applied to each comparison
     independently. On either device the estimate is the engine's memtable bytes summed over every
@@ -712,7 +714,7 @@ or `CURRENT`.
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |
 | `max_write_batch_size` | `32` | server plain-write coalescing; `1` disables (ADR-087) |
-| `maintenance_drain_timeout` | `30s` | **Partly available**: `MaintenanceLimits::drain_timeout` bounds the wait for the write lane and then the wait for open reads to end, one deadline counted from entry (see §6); zero waits for neither, and a bound too large to represent is unlimited. `Busy` on timeout |
+| `maintenance_drain_timeout` | `30s` | **Partly available**: `MaintenanceLimits::drain_timeout` bounds the wait for the index scheduler's running tick, then for the write lane, then for open reads to end, one deadline counted from entry (see §6); zero waits for none of them, and a bound too large to represent is unlimited. `Busy` on timeout |
 | `close_time_limit` | `30s` | `CloseLimits::time_limit`: refuses a close whose limit has passed; checked before the close's steps, never inside one (see §4) |
 | `reopen_budget_elapsed` | `60s` | `RecoveryBudget::max_elapsed`: reported against the native open time, never enforced (see §4) |
 | `reopen_budget_log_bytes` | `536_870_912` (512 MiB) | `RecoveryBudget::max_log_bytes`: reported against the log bytes before the open, never enforced; the default is the log flush trigger |

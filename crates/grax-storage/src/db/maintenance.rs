@@ -187,10 +187,11 @@ impl Database {
     /// [`maintain_with`](Self::maintain_with) that `stop` can end. Before the run begins the token
     /// is read at entry, in the wait for the scheduler, in the wait for the write lane, once the
     /// lane is held, in the wait for the open reads and once they have drained; a cancelled call is
-    /// [`StorageError::Cancelled`] and holds nothing. Cancelling ends any of these waits at once,
-    /// without a time bound too. Once the run has begun the token is read before each engine step,
-    /// never inside one: the step in hand finishes, no later one starts and the call returns a
-    /// report whose end is [`MaintenanceEnd::Stopped`], as for a run limit.
+    /// [`StorageError::Cancelled`] and holds nothing, unless the database was sealed after it
+    /// refused reads. Cancelling ends any of these waits at once, without a time bound too. Once
+    /// the run has begun the token is read before each engine step, never inside one: the step in
+    /// hand finishes, no later one starts and the call returns a report whose end is
+    /// [`MaintenanceEnd::Stopped`], as for a run limit.
     pub fn maintain_with_cancel(
         &self,
         limits: MaintenanceLimits,

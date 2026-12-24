@@ -41,9 +41,10 @@ impl Database {
             .backup_with_cancel(destination, limits, stop)?)
     }
 
-    /// Seals the database for shutdown: no index work, compaction or backup starts after this, and
-    /// reads a compaction has already refused stay refused. There is no way back but a new open.
-    /// See [`grax_storage::Database::seal_for_shutdown`].
+    /// Seals the database for shutdown: no index-scheduler tick, compaction or backup starts after
+    /// this; a tick or backup already running is not stopped. Reads a compaction has already
+    /// refused stay refused. There is no way back but a new open. See
+    /// [`grax_storage::Database::seal_for_shutdown`].
     pub fn seal_for_shutdown(&self) {
         self.inner.storage.seal_for_shutdown();
     }

@@ -211,10 +211,10 @@ pub enum StorageError {
     DatabaseBusy { path: std::path::PathBuf },
     /// A transient refusal that the storage layer never retries. Producers: refused admission to
     /// the write lane; read admission at the open-transaction cap or while maintenance runs;
-    /// maintenance refused by another run, a write lane not acquired within its bound, a full write
-    /// queue or an open read (the test-only exclusive route also while the handle is shared); and an
-    /// engine commit refused as a write
-    /// conflict or because it could not validate conflicts for lack of history.
+    /// maintenance refused by another run, an index scheduler that did not pause within the bound,
+    /// a write lane not acquired within its bound, a full write queue or an open read (the
+    /// test-only exclusive route also while the handle is shared); and an engine commit refused as
+    /// a write conflict or because it could not validate conflicts for lack of history.
     #[error("busy: {reason}")]
     Busy { reason: String },
     /// A nested [`WriteTxn::ingest`] call, or a transaction-local read attempted through
@@ -227,11 +227,13 @@ pub enum StorageError {
     /// permanent transaction-invalidating failure.
     #[error("a bulk ingest is already active on this transaction; retry after it completes")]
     BulkIngestActive,
-    /// A controlled write's [`grax_core::CancellationToken`] was cancelled before it acquired the
-    /// shared write lane (Phase 5 Slice 03, ADR-037). Distinct typed variant so callers need not parse
-    /// strings; never converted to [`StorageError::Io`]. Cancellation is a *pre-commit* boundary — a
-    /// write already inside durable commit is never turned into this (durability.md §2, ADR-049).
-    #[error("write cancelled before commit")]
+    /// The call was cancelled before it took effect: its [`grax_core::CancellationToken`] was
+    /// cancelled, or the database sealed for shutdown, before a controlled write acquired the
+    /// shared write lane, before a compaction's run began or before a backup was published (Phase 5
+    /// Slice 03, ADR-037). Distinct typed variant so callers need not parse strings; never
+    /// converted to [`StorageError::Io`]. For a write, cancellation is a *pre-commit* boundary —
+    /// one already inside durable commit is never turned into this (durability.md §2, ADR-049).
+    #[error("cancelled before it took effect")]
     Cancelled,
     /// A controlled write's [`grax_core::Deadline`] expired before it acquired the shared write lane
     /// (Phase 5 Slice 03, ADR-049). The deadline bounds queueing + pre-commit only; it never

@@ -11,10 +11,11 @@ use crate::{
 /// What a maintenance run may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaintenanceLimits {
-    /// How long the run may wait, counted from its entry, for the write lane and then for the
-    /// reads already open to end; both waits end at the one deadline. Zero means do not wait: the
-    /// lane must be free, with nobody queued, and no read open, at that moment. A bound too large
-    /// to add to the entry instant is no bound: the waits are then unlimited.
+    /// How long the run may wait before it begins, counted from its entry: for the index
+    /// scheduler's running tick to end, then for the write lane, then for the reads already open to
+    /// end; all three waits end at the one deadline. Zero means do not wait: at that moment no tick
+    /// may be running, the lane must be free, with nobody queued, and no read may be open. A bound
+    /// too large to add to the entry instant is no bound: the waits are then unlimited.
     pub drain_timeout: Duration,
     /// How long the run itself may take, counted from the moment admission completed (so not
     /// from the call). `None` is no limit. The limit is checked before the run's first step and
@@ -106,7 +107,8 @@ pub enum CancellationBoundary {
 pub struct MaintenanceReport {
     pub end: MaintenanceEnd,
     /// From the instant the call began (the instant its deadline is counted from) until the run
-    /// began: the wait for the write lane and for open reads to end, never the run itself.
+    /// began: the waits for the index scheduler's running tick, for the write lane and for open
+    /// reads to end, never the run itself.
     pub waited: Duration,
     /// From the same instant until the figures were read, so the wait, the run and the figures. It
     /// does not include handing the lane back. When the run was stopped, by its limit or its

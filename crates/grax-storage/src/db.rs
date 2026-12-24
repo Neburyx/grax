@@ -2952,12 +2952,12 @@ impl Database {
     /// returns [`StorageError::WriteTooLarge`] for the first such generation. It is retired by a
     /// call made after the store is reopened with limits that admit it. While such a generation can
     /// still be listed (it is `Failed` and its job record is present), every scheduler tick whose
-    /// reclamation gets as far as it, and that no other failure or shutdown ends, is a refused
-    /// tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added to
-    /// each wait can make it a quarter longer), and neither the idle count nor the completed wake
-    /// is published. The rest of the tick's work, the cleanup jobs just created included, still
-    /// runs unless a failure that ends the tick (one that is not a single job's own) or a shutdown
-    /// stops it, and a new wake cuts the wait short.
+    /// reclamation gets as far as it, and that no other failure, pause or shutdown ends, is a
+    /// refused tick: the failure count grows, the base wait doubles up to its ceiling (the jitter
+    /// added to each wait can make it a quarter longer), and neither the idle count nor the
+    /// completed wake is published. The rest of the tick's work, the cleanup jobs just created
+    /// included, still runs unless a failure that ends the tick (one that is not a single job's
+    /// own), a pause or a shutdown stops it, and a new wake cuts the wait short.
     ///
     /// The lists are held under [`MemoryOwner::JobStaging`]: eight bytes for each listed generation
     /// and four for its new job id. If both do not fit, the call is refused whole with

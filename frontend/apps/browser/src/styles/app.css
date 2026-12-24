@@ -163,7 +163,18 @@ dialog .actions {
   color: var(--text-2);
 }
 
-.lines {
+.tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.tabs button[aria-selected="true"] {
+  border-color: var(--accent);
+  box-shadow: inset 0 -2px var(--accent);
+}
+
+.lines,
+.grid {
   max-height: 300px;
   margin-top: 8px;
   overflow: auto;
@@ -172,7 +183,8 @@ dialog .actions {
   font: 12px / 30px var(--mono);
 }
 
-.lines:focus-visible {
+.lines:focus-visible,
+.grid:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
@@ -181,6 +193,55 @@ dialog .actions {
   height: 30px;
   padding: 0 8px;
   white-space: pre;
+}
+
+/* Columns of set widths, and rows of 30px whatever they hold: which rows are in view is counted. */
+.grid table {
+  border-spacing: 0;
+  table-layout: fixed;
+}
+
+.grid col {
+  width: 200px;
+}
+
+.grid col.number {
+  width: 64px;
+}
+
+.grid th,
+.grid td {
+  padding: 0;
+  text-align: left;
+  font-weight: inherit;
+}
+
+.grid thead th {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  font-weight: 600;
+}
+
+.grid tbody th {
+  color: var(--text-2);
+}
+
+.cell {
+  height: 30px;
+  overflow: hidden;
+  padding: 0 8px;
+  box-shadow: inset 0 -1px var(--line);
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+/* A string that reads from the right is cut at its own end, and so keeps its beginning. */
+.cell > bdi,
+.cell.string bdi {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .more {

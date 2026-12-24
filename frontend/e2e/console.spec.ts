@@ -408,6 +408,17 @@ test('an answer lost after the commit is an unknown outcome, sent once', async (
 /** The JSON of a result, and its lines that are in the page. */
 const json = (page: Page, result: number) =>
   page.getByRole('region', { name: `Result ${result} as JSON` });
+const grid = (page: Page, result: number) =>
+  page.getByRole('region', { name: `Result ${result} as a table` });
+/** The rows of a result's table that are in the page. */
+const rows = (page: Page, result: number) => grid(page, result).locator('tbody tr[aria-rowindex]');
+const tab = (page: Page, result: number, name: 'Table' | 'JSON') =>
+  page.getByRole('tablist', { name: `View of result ${result}` }).getByRole('tab', { name });
+/** How tall each row in the page is. */
+const heights = (page: Page, result: number) =>
+  rows(page, result).evaluateAll((found) => [
+    ...new Set(found.map((row) => row.getBoundingClientRect().height)),
+  ]);
 
 test('the rows a write returns are shown as the wire spells them, and as text only', async ({
   page,
@@ -433,6 +444,7 @@ test('the rows a write returns are shown as the wire spells them, and as text on
   await write(page, `MATCH (n:${name}S) SET n.seen = true RETURN n.b, n.m`);
   await run(page).click();
   await ended(page, 'Saved');
+  await tab(page, 1, 'JSON').click();
   await expect(json(page, 1).locator('.line')).toHaveText([
     '{"columns":["n.b","n.m"],"rows":[',
     '[{"$grax":"bytes","v":"AP8="},{"$grax":"map","v":{"$grax":"x","<img src=y>":1}}]',
@@ -446,6 +458,7 @@ test('the rows a write returns are shown as the wire spells them, and as text on
   );
   await run(page).click();
   await ended(page, 'Saved');
+  await tab(page, 2, 'JSON').click();
   const row = json(page, 2).locator('.line').nth(1);
   await expect(row).toContainText('"props":{"v":{"$grax":"int","v":"9223372036854775807"}}');
   await expect(row).toContainText('{"$grax":"edge","v":{"db":"');
@@ -461,6 +474,130 @@ test('the rows a write returns are shown as the wire spells them, and as text on
   ]);
 });
 
+test('each kind of value has its cell in the table, which the tabs exchange for its JSON', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  const name = label();
+  const float = (text: string): Cell => ({ type: 'float', text });
+  // What no statement spells comes in by parameter.
+  const given = new Map<string, Cell>([
+    ['b', { type: 'bytes', value: new Uint8Array([0, 255]) }],
+    ['m', { type: 'map', entries: new Map<string, Cell>([['a b', { type: 'int', value: 1 }]]) }],
+    ['nan', float('nan')],
+    ['inf', float('inf')],
+    ['low', float('-inf')],
+    ['zero', float('-0')],
+  ]);
+  const kept = [...given.keys()];
+  const seeded = await ask(
+    database,
+    `CREATE (:${name}S {${kept.map((key) => `${key}: $${key}`).join(', ')}})`,
+    given,
+  );
+  expect(seeded).toContain('"kind":"write"');
+  await write(page, `MATCH (s:${name}S) SET s.seen = 1 RETURN ${kept.map((key) => `s.${key}`)}`);
+  await run(page).click();
+  await ended(page, 'Saved');
+  await expect(rows(page, 1).locator('td')).toHaveText([
+    'bytes AP8=',
+    '{"a b": 1}',
+    'NaN',
+    'Infinity',
+    '-Infinity',
+    '-0.0',
+  ]);
+
+  const markup = '<img src=x onerror=alert(1)>\u202e';
+  const long = `${'\u05d0\u{1f600}e\u0301\u0301\u0301'.repeat(400)}`;
+  await write(
+    page,
+    `CREATE (a:${name} {v: 9223372036854775807})-[r:T]->(b:${name}) RETURN a, r, 1.0, null, true, '', '1', 'x  y', 'p\\nq', [-0.0, 'x'], '${markup}', '${long}'`,
+  );
+  await run(page).click();
+  await ended(page, 'Saved');
+  const cells = rows(page, 2).locator('td .cell');
+  await expect(cells).toHaveText([
+    new RegExp(`^\\(\\d+:${name} \\{v: 9223372036854775807\\}\\)$`),
+    /^\[\d+:T \d+ → \d+\]$/,
+    '1.0',
+    'null',
+    'true',
+    '""',
+    '"1"',
+    'x  y',
+    '"p\\nq"',
+    '[-0.0, "x"]',
+    '<img src=x onerror=alert(1)>\\u202E',
+    /… [\d,]+ more characters$/,
+  ]);
+  // Both spaces are drawn, and no row is taller for what is in it.
+  await expect(cells.nth(7)).toHaveCSS('white-space', 'pre');
+  expect(await heights(page, 2)).toEqual([30]);
+  await expect(cells.nth(10).locator('.escaped')).toHaveText('\\u202E');
+  await expect(page.locator('.feed img')).toHaveCount(0);
+  await picture(page, 'table', [
+    ['[role="tab"]', '--text'],
+    ['.grid thead th .cell', '--text'],
+    ['.grid td .cell', '--text'],
+  ]);
+
+  // The far end of both, for the pictures.
+  for (const n of [1, 2]) await grid(page, n).evaluate((box) => box.scrollTo(box.scrollWidth, 0));
+  await picture(page, 'table-end', [['.grid td .cell', '--text']]);
+
+  // The tabs by keyboard: one stop for Tab, the arrows between them.
+  const [table, lines] = [tab(page, 2, 'Table'), tab(page, 2, 'JSON')];
+  await expect(table).toHaveAttribute('aria-selected', 'true');
+  await table.focus();
+  await page.keyboard.press('Shift+ArrowRight');
+  await expect(table).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowRight');
+  await expect(lines).toBeFocused();
+  await expect(lines).toHaveAttribute('aria-selected', 'true');
+  await expect(grid(page, 2)).toHaveCount(0);
+  await expect(json(page, 2).locator('.line').nth(1)).toContainText(
+    ',1.0,null,true,"","1","x  y","p\\nq",[{"$grax":"f64","v":"-0"},"x"],',
+  );
+  await page.keyboard.press('Tab');
+  await expect(json(page, 2)).toBeFocused();
+  // The view a result was left in is the one it is unfolded to.
+  await button(page, 'Fold result 2').click();
+  await expect(lines).toHaveCount(0);
+  await button(page, 'Unfold result 2').click();
+  await expect(json(page, 2)).toBeVisible();
+  await lines.focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect(table).toBeFocused();
+  await expect(grid(page, 2)).toBeVisible();
+  // The other result has its own.
+  await expect(grid(page, 1)).toBeVisible();
+  expect(sent).toHaveLength(2);
+});
+
+test('of more columns than are drawn the first hundred are, and that is said', async ({
+  page,
+  app: { sent },
+}) => {
+  const columns = Array.from({ length: 101 }, (_, n) => `${n} AS c${n}`);
+  await write(page, `CREATE (:${label()}) RETURN ${columns.join(', ')}`);
+  await run(page).click();
+  await ended(page, 'Saved');
+  await expect(cards(page).locator('.count.columns')).toHaveText('Columns 1–100 of 101');
+  await expect(grid(page, 1).locator('thead th')).toHaveCount(101);
+  await expect(grid(page, 1).locator('thead th').last()).toHaveText('c99');
+  await expect(rows(page, 1).locator('td')).toHaveCount(100);
+  await expect(grid(page, 1).locator('table')).toHaveAttribute('aria-colcount', '102');
+  // The columns keep their widths, and the box scrolls across them.
+  expect(await grid(page, 1).evaluate((element) => element.scrollWidth)).toBe(64 + 100 * 200);
+  await picture(page, 'columns', [
+    ['.count.columns', '--text-2'],
+    ['.grid td .cell', '--text'],
+  ]);
+  expect(sent).toHaveLength(1);
+});
+
 /** Where on the screen each of these characters stands. */
 const lefts = (line: Locator, marks: string[]) =>
   line.evaluate((element, wanted) => {
@@ -469,7 +606,8 @@ const lefts = (line: Locator, marks: string[]) =>
     for (let node = texts.nextNode(); node; node = texts.nextNode()) {
       for (const [n, mark] of wanted.entries()) {
         const at = node.textContent?.indexOf(mark) ?? -1;
-        if (at < 0) continue;
+        // Where it stands first: a line may hold it again further on.
+        if (at < 0 || !Number.isNaN(found[n])) continue;
         const range = document.createRange();
         range.setStart(node, at);
         range.setEnd(node, at + 1);
@@ -483,17 +621,53 @@ test('letters that read from the right move nothing of the values beside them', 
   page,
   app: { sent },
 }) => {
-  await write(page, `CREATE (:${label()}) RETURN '\u05d0\u05d1', 1, '\u05d2\u05d3'`);
+  const [a, b] = ['\u05d0\u05d1', '\u05d2\u05d3'];
+  await write(page, `CREATE (:${label()}) RETURN '${a}', 1, '${b}', ['${a}', 1, '${b}']`);
   await run(page).click();
   await ended(page, 'Saved');
+  const cells = rows(page, 1).locator('td');
+  await expect(cells).toHaveText([a ?? '', '1', b ?? '', `["${a}", 1, "${b}"]`]);
+  // The two plain columns, from one to the next.
+  const [one = 0] = await lefts(cells.nth(0), ['\u05d0']);
+  const [two = 0] = await lefts(cells.nth(2), ['\u05d2']);
+  expect(one).toBeLessThan(two);
+  const listed = cells.nth(3);
+  await tab(page, 1, 'JSON').click();
   const row = json(page, 1).locator('.line').nth(1);
-  await expect(row).toHaveText('["\u05d0\u05d1",1,"\u05d2\u05d3"]');
-  // In the row and in the card's statement.
-  for (const drawn of [row, cards(page).locator('pre')]) {
+  await expect(row).toHaveText(`["${a}",1,"${b}",["${a}",1,"${b}"]]`);
+  // In the JSON row and in the card's statement, then in the table's list.
+  const measure = async (drawn: Locator) => {
     const [first = 0, between = 0, last = 0] = await lefts(drawn, ['\u05d0', '1,', '\u05d2']);
     expect(first).toBeLessThan(between);
     expect(between).toBeLessThan(last);
+  };
+  await measure(row);
+  await measure(cards(page).locator('pre'));
+  await tab(page, 1, 'Table').click();
+  await measure(listed);
+  expect(sent).toHaveLength(1);
+});
+
+test('a long string that reads from the right is cut at its end, not at its beginning', async ({
+  page,
+  app: { sent },
+}) => {
+  // Its first letter is nowhere else in it. With a break in it, it is drawn in quotes.
+  // Not ending in a space, so that the first of the two is drawn as it is.
+  const long = `\u05e9${'\u05d0\u05d1 '.repeat(100)}\u05d0`;
+  await write(page, `CREATE (:${label()}) RETURN '${long}', '${long}\\n'`);
+  await run(page).click();
+  await ended(page, 'Saved');
+  const cells = rows(page, 1).locator('td .cell');
+  await expect(cells).toHaveText([long, JSON.stringify(`${long}\n`)]);
+  for (const cell of [cells.nth(0), cells.nth(1)]) {
+    const [first = 0] = await lefts(cell, ['\u05e9']);
+    const box = await cell.boundingBox();
+    expect(first).toBeGreaterThan(box?.x ?? Number.NaN);
+    expect(first).toBeLessThan((box?.x ?? 0) + (box?.width ?? 0));
   }
+  expect(await heights(page, 1)).toEqual([30]);
+  await picture(page, 'table-rtl', [['.grid td .cell', '--text']]);
   expect(sent).toHaveLength(1);
 });
 
@@ -524,6 +698,26 @@ test('more rows than are kept are said, the last kept one is reached, and few ar
   );
   // Said under the statement's box, not at the end of what scrolls in it.
   await expect(cards(page).locator('pre .more')).toBeInViewport();
+  // The table: its last row by the keyboard, few rows in the page, each 30px.
+  const table = grid(page, 1);
+  expect(await rows(page, 1).count()).toBeLessThan(40);
+  await table.focus();
+  await page.keyboard.press('End');
+  await expect(rows(page, 1).last()).toHaveAttribute('aria-rowindex', '10001');
+  await expect(rows(page, 1).last()).toBeInViewport();
+  await expect(rows(page, 1).last()).toHaveText('100000');
+  await expect(table.locator('thead th').last()).toBeInViewport();
+  await expect(table.locator('table')).toHaveAttribute('aria-rowcount', '10001');
+  expect(await rows(page, 1).count()).toBeLessThan(40);
+  expect(await heights(page, 1)).toEqual([30]);
+  // The header and 10,000 rows.
+  expect(await table.evaluate((element) => element.scrollHeight)).toBe(10_001 * 30);
+  await picture(page, 'rows-table', [
+    ['.grid thead th .cell', '--text'],
+    ['.grid tbody th .cell', '--text-2'],
+    ['.grid td .cell', '--text'],
+  ]);
+  await tab(page, 1, 'JSON').click();
   const box = json(page, 1);
   const lines = box.locator('.line');
   await expect(lines.first()).toContainText('{"columns":["vxxx');
@@ -628,6 +822,8 @@ test('a read shows its rows and how many, and one with none says so', async ({
   await run(page).click();
   await ended(page, 'Complete');
   await expect(cards(page).locator('.count')).toHaveText('3 rows');
+  await expect(rows(page, 1)).toHaveText(['17', '27', '37']);
+  await tab(page, 1, 'JSON').click();
   await expect(json(page, 1).locator('.line')).toHaveText([
     '{"columns":["expr"],"rows":[',
     '[7],',
@@ -685,6 +881,8 @@ withServer(
   async ({ page, database }) => {
     await partway(page, database, async (between) => {
       await ended(page, 'Running');
+      await expect(rows(page, 1)).toHaveText(['17', '27']);
+      await tab(page, 1, 'JSON').click();
       const lines = json(page, 1).locator('.line');
       // No closing line while there may be more.
       await expect(lines).toHaveText([HEADER, '[7],', '[7],']);
@@ -692,8 +890,12 @@ withServer(
         ['.line', '--text'],
         ['.count', '--text-2'],
       ]);
+      // The row that comes comes into the table that is shown.
+      await tab(page, 1, 'Table').click();
       for (const handle of between.held()) between.release(handle);
       await ended(page, 'Complete');
+      await expect(rows(page, 1)).toHaveText(['17', '27', '37']);
+      await tab(page, 1, 'JSON').click();
       await expect(lines).toHaveText([HEADER, '[7],', '[7],', '[7]', ']}']);
       await expect(cards(page).locator('.count')).toHaveText('3 rows');
     });
@@ -705,6 +907,7 @@ withServer('rows that came stay after a stop, and may not be all', async ({ page
     await stop(page, 1).click();
     // Not a read-only run, so a stop with no end from the server leaves the outcome unknown.
     await ended(page, 'Outcome unknown', GAVE_UP, 'Rows may be missing.', UNKNOWN);
+    await tab(page, 1, 'JSON').click();
     await expect(json(page, 1).locator('.line')).toHaveText([HEADER, '[7],', '[7]', ']}']);
     await expect(cards(page).locator('.count')).toHaveText('2 rows');
     await folds(page, 'Outcome unknown', GAVE_UP, 'Rows may be missing.', UNKNOWN);
@@ -723,6 +926,7 @@ test('a read of more rows than a result keeps is cut, and said to be', async ({
   await run(page).click();
   await ended(page, 'Cut', 'Cut at 10,000 rows. There may be more rows.');
   await expect(cards(page).locator('.count')).toHaveText('10,000 rows');
+  await tab(page, 1, 'JSON').click();
   const box = json(page, 1);
   await box.focus();
   await page.keyboard.press('End');
@@ -784,7 +988,7 @@ test('a closed result is gone, and the focus stays among what is left', async ({
   await picture(page, 'folded', [
     ['.card h2', '--text'],
     ['.tools button', '--text'],
-    ['.line', '--text'],
+    ['.grid td .cell', '--text'],
   ]);
   // Every card as tall as the next, so that one that moves up puts its buttons where these were.
   await button(page, 'Unfold result 4').click();

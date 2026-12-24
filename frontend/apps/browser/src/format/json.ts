@@ -23,6 +23,8 @@ const tagged = (tag: string, payload: string) =>
 const members = (values: Map<string, Cell>) =>
   object(Array.from(values, ([name, value]) => [name, cellJson(value)]));
 const strings = (values: string[]) => list(values.map((value) => JSON.stringify(value)));
+export const base64 = (bytes: Uint8Array) =>
+  btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(''));
 
 /** As deep as the value, which the decoder has bounded. No number passes through a `Number`. */
 export function cellJson(cell: Cell): string {
@@ -36,10 +38,7 @@ export function cellJson(cell: Cell): string {
         ? tagged('f64', `"${cell.text}"`)
         : cell.text;
     case 'bytes':
-      return tagged(
-        'bytes',
-        `"${btoa(Array.from(cell.value, (b) => String.fromCharCode(b)).join(''))}"`,
-      );
+      return tagged('bytes', `"${base64(cell.value)}"`);
     case 'map': {
       const reserved = [...cell.entries.keys()].some((name) => name.startsWith('$grax'));
       return reserved ? tagged('map', members(cell.entries)) : members(cell.entries);

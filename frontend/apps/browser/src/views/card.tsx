@@ -3,6 +3,7 @@ import { type Lines, lineAt, lineCount, planLines } from '../format/json.ts';
 import type { Entry } from '../state/controller.ts';
 import { DbStatement, DbText } from './db-text.tsx';
 import { JsonView } from './json-view.tsx';
+import { type View, Views } from './views.tsx';
 
 /** A statement or a sentence draws no more than this. */
 const DRAWN = 1_000;
@@ -56,9 +57,11 @@ function useLines({ table, plan, count = 0, end }: Entry): Lines | undefined {
 
 /** Drawn again only when its entry changes, which keeps its view where it was scrolled to. */
 export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props) {
-  const { id, statement, end, count, stopping = false } = entry;
+  const { id, statement, end, table, count, stopping = false } = entry;
   const lines = useLines(entry);
   const [folded, setFolded] = useState(false);
+  /** Kept while the result is folded. */
+  const [view, setView] = useState<View>('table');
   const card = useRef<HTMLElement>(null);
   /** The card goes, and the focus to the one after it, else before it, else to Run. */
   const close = () => {
@@ -88,7 +91,20 @@ export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props)
           {count.toLocaleString('en-US')} {count === 1 ? 'row' : 'rows'}
         </div>
       )}
-      {lines && !folded && <JsonView id={id} {...lines} />}
+      {lines &&
+        !folded &&
+        (table ? (
+          <Views
+            id={id}
+            table={table}
+            count={count ?? 0}
+            lines={lines}
+            view={view}
+            onView={setView}
+          />
+        ) : (
+          <JsonView id={id} {...lines} />
+        ))}
       {!end && <Stop id={id} stopping={stopping} onStop={onStop} card={card} />}
       {end && (
         <div className="tools">

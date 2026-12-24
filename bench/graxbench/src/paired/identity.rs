@@ -43,23 +43,34 @@ pub fn identify(read: &dyn Fn(&str) -> io::Result<String>, session: &str) -> Res
     })
 }
 
-/// Refuses two records as the halves of a pair unless machine, boot and session are the same and
-/// this reader knows every phase of both.
+/// Refuses two records as the halves of a pair unless they are of the two engines, of one machine,
+/// boot, session, cell, pair of commits and driver source, and this reader knows every phase of
+/// both.
 pub fn pair(first: &str, second: &str) -> Outcome<()> {
-    let half = |text| -> Outcome<Host> {
+    let half = |text| -> Outcome<(Record, Host)> {
         let record = Record::read(text)?;
         let kinds: Vec<_> = record.phases.iter().map(|phase| &*phase.kind).collect();
         record.require(&kinds)?;
-        Ok(record.host.ok_or("a record with no host identity")?)
+        let host = record.host.clone();
+        Ok((record, host.ok_or("a record with no host identity")?))
     };
-    let (first, second) = (half(first)?, half(second)?);
+    let ((one, first), (other, second)) = (half(first)?, half(second)?);
     let differing = [
         ("machine", first.machine != second.machine),
         ("boot", first.boot != second.boot),
         ("session", first.session != second.session),
+        ("cell", one.cell != other.cell),
+        ("commits", one.commits != other.commits),
+        (
+            "driver source",
+            one.driver_source_sha256 != other.driver_source_sha256,
+        ),
     ];
     match differing.iter().find(|(_, differs)| *differs) {
         Some((what, _)) => Err(format!("not a pair: the halves differ in {what}").into()),
+        None if one.build.engine == other.build.engine => {
+            Err("not a pair: both halves are of one engine".into())
+        }
         None => Ok(()),
     }
 }
@@ -141,7 +152,7 @@ pub(super) fn sha256_hex(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::record::Commits, *};
 
     /// `printf 'grax paired machine\n9f1c' | sha256sum`
     const MACHINE_9F1C: &str = "3e709175def0bc32e617246ca129a638d2680b3305dd04fbb242c9ea349b721d";
@@ -193,17 +204,41 @@ mod tests {
 
     #[test]
     fn halves_that_differ_in_any_part_are_no_pair() {
-        let line = |machine, boot, session| {
-            let mut record = crate::paired::record::tests::measured();
+        // A check's record of this arm, and its like of the other.
+        let record = |machine, boot, session| {
+            let mut record = crate::paired::record::tests::checked();
             record.host = Some(identify(&fixed(machine, boot), session).unwrap());
+            record
+        };
+        let theirs = |mut record: Record| {
+            let other = if record.build.engine == "redb" {
+                "rocksdb"
+            } else {
+                "redb"
+            };
+            record.build.engine = other.into();
             record.write().unwrap()
         };
-        let first = line("m", "b", "s");
+        let line = |machine, boot, session| theirs(record(machine, boot, session));
+        let first = record("m", "b", "s").write().unwrap();
         assert!(pair(&first, &line("m", "b", "s")).is_ok());
+        let mut cell = record("m", "b", "s");
+        cell.cell["name"] = "another".into();
+        let mut commits = record("m", "b", "s");
+        commits.commits = Some(Commits {
+            redb: "1".repeat(40),
+            rocksdb: "2".repeat(40),
+        });
+        let mut source = record("m", "b", "s");
+        source.driver_source_sha256 = Some("3".repeat(64));
         for (other, what) in [
             (line("n", "b", "s"), "machine"),
             (line("m", "c", "s"), "boot"),
             (line("m", "b", "t"), "session"),
+            (theirs(cell), "cell"),
+            (theirs(commits), "commits"),
+            (theirs(source), "driver source"),
+            (first.clone(), "one engine"),
         ] {
             let refused = pair(&first, &other).unwrap_err().to_string();
             assert!(refused.ends_with(what), "{refused}");
@@ -211,7 +246,8 @@ mod tests {
         let mut unhosted = crate::paired::record::tests::checked();
         unhosted.host = None;
         // The same host, with one phase in a version this reader does not know.
-        let mut unknown = Record::read(&first).unwrap();
+        let mut unknown =
+            Record::read(&crate::paired::record::tests::measured().write().unwrap()).unwrap();
         unknown.phases[0].version = 2;
         for other in [
             "not a record\n".into(),

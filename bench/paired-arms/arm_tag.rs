@@ -1,5 +1,9 @@
 //! The adapter of the `redb-final` tree: what differs between the two builds.
 
+// What the record calls this engine is a constant, so a build of this adapter must be of it.
+#[cfg(not(feature = "backend-redb"))]
+compile_error!("the redb adapter is built with the feature backend-redb");
+
 use std::{error::Error, path::Path, time::Duration};
 
 use grax_core::MemoryOwner;

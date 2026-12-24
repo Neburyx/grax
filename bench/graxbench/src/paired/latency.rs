@@ -13,12 +13,13 @@ const PARTS: u64 = 1 << PARTS_LOG2;
 const BUCKETS: usize = ((64 - PARTS_LOG2 + 1) as usize) << PARTS_LOG2;
 
 /// What a measuring run states of the commits of each `apply` phase.
-pub const COMMIT_FIGURES: [&str; 5] = [
+pub const COMMIT_FIGURES: [&str; 6] = [
     "commit_samples",
     "commit_p50_nanos",
     "commit_p95_nanos",
     "commit_p99_nanos",
     "commit_max_nanos",
+    "commit_total_nanos",
 ];
 
 fn bucket(value: u64) -> usize {
@@ -45,6 +46,7 @@ pub struct Histogram {
     counts: Box<[u64]>,
     samples: u64,
     max: u64,
+    total: u64,
 }
 
 impl Histogram {
@@ -53,12 +55,15 @@ impl Histogram {
             counts: vec![0; BUCKETS].into_boxed_slice(),
             samples: 0,
             max: 0,
+            total: 0,
         }
     }
 
     pub fn record(&mut self, taken: Duration) -> Result<(), &'static str> {
         let nanos =
             u64::try_from(taken.as_nanos()).map_err(|_| "longer than 64 bits of nanoseconds")?;
+        let total = self.total.checked_add(nanos);
+        self.total = total.ok_or("longer than 64 bits of nanoseconds")?;
         self.counts[bucket(nanos)] += 1;
         self.samples += 1;
         self.max = self.max.max(nanos);
@@ -84,6 +89,7 @@ impl Histogram {
             self.percentile(95),
             self.percentile(99),
             (self.samples > 0).then_some(self.max),
+            Some(self.total),
         ];
         COMMIT_FIGURES
             .into_iter()
@@ -141,20 +147,26 @@ mod tests {
     fn percentiles_are_the_nearest_rank_and_the_maximum_is_exact() {
         // Below 256 nanoseconds every value has its own bucket.
         let samples: Vec<u64> = (1..=200).collect();
-        assert_eq!(values(&of(&samples)), [200, 100, 190, 198, 200].map(Some));
-        assert_eq!(values(&of(&[7])), [1, 7, 7, 7, 7].map(Some));
+        assert_eq!(
+            values(&of(&samples)),
+            [200, 100, 190, 198, 200, 20100].map(Some)
+        );
+        assert_eq!(values(&of(&[7])), [1, 7, 7, 7, 7, 7].map(Some));
         // 101 samples: the ranks are 51, 96 and 100.
         let samples: Vec<u64> = (1..=101).rev().collect();
-        assert_eq!(values(&of(&samples)), [101, 51, 96, 100, 101].map(Some));
+        assert_eq!(
+            values(&of(&samples)),
+            [101, 51, 96, 100, 101, 5151].map(Some)
+        );
         // A bucket's top is given, but never above the maximum.
         assert_eq!(values(&of(&[1000]))[1], Some(1000));
         assert_eq!(values(&of(&[1000, 5000]))[1], Some(1003));
-        assert_eq!(values(&of(&[])), [Some(0), None, None, None, None]);
+        assert_eq!(values(&of(&[])), [Some(0), None, None, None, None, Some(0)]);
     }
 
     #[test]
     fn large_samples_are_within_a_hundredth_of_the_exact_percentiles() {
-        let mut samples: Vec<u64> = (0..10_000).map(|at| mix(at) >> (at % 50)).collect();
+        let mut samples: Vec<u64> = (0..10_000).map(|at| mix(at) >> (14 + at % 50)).collect();
         let found = values(&of(&samples));
         samples.sort_unstable();
         for (found, rank) in found[1..4].iter().zip([5000, 9500, 9900]) {
@@ -162,5 +174,6 @@ mod tests {
             assert!(found >= exact && found - exact <= exact / 100, "{rank}");
         }
         assert_eq!(found[4], samples.last().copied());
+        assert_eq!(found[5], Some(samples.iter().sum()));
     }
 }

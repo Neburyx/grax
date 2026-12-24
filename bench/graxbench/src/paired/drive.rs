@@ -495,8 +495,13 @@ pub struct Context<'a> {
 /// What one commit's time spans. An earlier comparison of these engines timed `commit` alone.
 const COMMIT_INTERVAL: &str =
     "from before begin_write to the return of commit, the edges prepared \
-     before it; not comparable with an earlier figure that timed commit() alone";
-const END_MEMORY_AT: &str = "after the last phase, before the close";
+     before it; not comparable with an earlier figure that timed commit() alone. \
+     commit_total_nanos is the sum of those times. foreground_nanos runs from before the first \
+     commit to the return of the last and also holds what lies between commits: the making of each \
+     one's input, and the readings and the other phases between apply phases";
+const END_MEMORY_AT: &str = "after the last phase, before the close; peak_resident_bytes, \
+     cgroup_peak_bytes and the cgroup_events figures after the close, so that they are the whole \
+     run's";
 /// The line a run writes when it has ended, and the one that lets it go on to its checks.
 const ENDED: &str = "ended";
 /// How far the wall clock's span of a close may lie from the monotonic one before it is taken to
@@ -746,6 +751,8 @@ pub fn drive(
         let mark = u64::try_from(mark.duration_since(UNIX_EPOCH)?.as_micros())?;
         let end = disk::sample(path, sources.read)?;
         let edges = from - cell.input.loaded;
+        // In place of the readings from before the close.
+        figures.extend(memory::after_close(sources.read)?);
         figures.extend(disk::figures(path, &started, &end, edges)?);
         figures.extend(disk::close_figures(path, &started, &before, &end, mark)?);
         judge_wall(&mut figures, wall, since(closing, closed)?);
@@ -1197,7 +1204,7 @@ pub(in crate::paired) mod tests {
         assert_eq!(record.phases[1].figures[LOOKUP_FIGURE], measured(32));
         // The commits took 4, 6 and 8.
         let commits = COMMIT_FIGURES.map(|name| record.phases[0].figures[name].clone());
-        assert_eq!(commits, [3, 6, 8, 8, 8].map(measured));
+        assert_eq!(commits, [3, 6, 8, 8, 8, 4 + 6 + 8].map(measured));
         assert_eq!(record.figures["peak_resident_bytes"], measured(9216));
         assert_eq!(record.figures["start_cgroup_peak_bytes"], measured(8192));
         assert_eq!(record.figures["start_cgroup_events_oom_kill"], measured(5));
@@ -1358,6 +1365,58 @@ pub(in crate::paired) mod tests {
         assert_eq!(refused.unwrap_err().to_string(), "no answer");
         assert_eq!(told, 1);
         assert_eq!(logs(), before + usize::from(arm::ARM == "rocksdb"));
+    }
+
+    #[test]
+    fn what_the_cgroup_counts_during_the_close_is_in_the_record() {
+        let scratch = Scratch::new("close-memory");
+        let cell = cell(false);
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        // The third reading of the process's counters is the one after the close.
+        let samples = std::cell::Cell::new(0);
+        let read = |file: &str| {
+            samples.set(samples.get() + u32::from(file == "/proc/self/io"));
+            let closed = samples.get() == 3;
+            match file {
+                "/proc/self/status" if closed => {
+                    Ok("VmHWM: 90 kB\nVmRSS: 30 kB\nRssAnon: 10 kB\nRssFile: 20 kB\n".into())
+                }
+                "/sys/fs/cgroup/a/memory.peak" if closed => Ok("16384\n".into()),
+                "/sys/fs/cgroup/a/memory.events" if closed => {
+                    Ok("low 1\nhigh 2\nmax 7\noom 4\noom_kill 5\n".into())
+                }
+                other => proc(other),
+            }
+        };
+        let sources = Sources {
+            clock: &mut || Duration::ZERO,
+            read: &read,
+        };
+        let commit = ours();
+        let context = Context {
+            commit: Some(&commit),
+            host: Some(Host {
+                machine: "m".into(),
+                boot: "b".into(),
+                session: "s".into(),
+            }),
+            filter: None,
+        };
+        let asked = asked_at(&path, &cell);
+        let (mode, ended) = (measuring(&cell), &mut || Ok(()));
+        let record = drive(&path, &asked, &expected, &mode, context, sources, ended).unwrap();
+        let held = [
+            ("cgroup_events_max", 7),
+            ("cgroup_peak_bytes", 16384),
+            ("peak_resident_bytes", 90 * 1024),
+            // What the process held is as it was after the last phase.
+            ("end_resident_bytes", 3 * 1024),
+            ("start_cgroup_events_max", 3),
+        ];
+        for (name, value) in held {
+            assert_eq!(record.figures[name], Figure::Measured { value }, "{name}");
+        }
     }
 
     #[test]

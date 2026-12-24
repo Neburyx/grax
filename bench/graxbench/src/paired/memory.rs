@@ -1,5 +1,6 @@
-//! The memory a run used, read after its last phase and before the store is reopened: the
-//! process's and its cgroup's figures from the host, the governor's and the engine's from the arm.
+//! The memory a run used, read before the store is reopened: the process's and its cgroup's figures
+//! from the host, the governor's and the engine's from the arm. The peaks and the cgroup's counts
+//! are read after the close, the rest after the last phase.
 
 use std::io;
 
@@ -110,6 +111,15 @@ pub fn host(read: &dyn Fn(&str) -> io::Result<String>) -> Figures {
         .into_iter()
         .map(|(name, read)| (name.to_owned(), Figure::from(read)))
         .collect()
+}
+
+/// The peaks and the cgroup's counts, read again once the store is closed, so that what the close
+/// used and what it ran into are in them.
+pub fn after_close(read: &dyn Fn(&str) -> io::Result<String>) -> Result<Figures, String> {
+    let mut figures = host(read);
+    figures.retain(|name, _| name == "peak_resident_bytes" || name.starts_with("cgroup_"));
+    require_read(&figures)?;
+    Ok(figures)
 }
 
 /// Refuses a figure that could not be read.

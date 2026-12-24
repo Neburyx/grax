@@ -20,7 +20,8 @@ const SETTLEMENT_PAUSE: Duration = Duration::from_secs(1);
 /// What the run holds. It lives outside every unwind boundary, so a panic loses nothing.
 #[derive(Default)]
 pub(super) struct Holder {
-    database: Option<(Database, CloseLimits)>,
+    /// The storage handle until the facade is built over it, then the facade.
+    database: Option<(RetainedDatabase, CloseLimits)>,
     /// What the open reported; `None` for a database this run created. It is for the startup
     /// report, which does not exist yet.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -28,10 +29,13 @@ pub(super) struct Holder {
 }
 
 /// Open the database at the validated path, or create it where there is none, and build the facade
-/// into `holder`. Says which of the two happened.
+/// into `holder`. Says which of the two happened. A failure or a panic leaves in `holder` whatever
+/// there is by then to close.
+#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
 pub(super) fn acquire(
     plan: &ValidatedBootstrapPlan,
     holder: &mut Holder,
+    probes: &mut Probes,
 ) -> Result<&'static str, Failure> {
     let path = plan.database_path().as_path();
     let limits = CloseLimits {
@@ -54,9 +58,22 @@ pub(super) fn acquire(
         let storage = Storage::create(path).map_err(|error| refused_storage(&error))?;
         (storage, "created")
     };
+    // The facade is given a share. One that fails or panics releases it and settles its own
+    // scheduler, and this one is still here to close.
+    holder.database = Some((RetainedDatabase::Storage(storage.clone()), limits));
+    #[cfg(test)]
+    if let Some(probe) = probes.before_construction.take() {
+        probe(&storage);
+    }
     let database = Database::from_storage(storage, SchedulerConfig::default())
         .map_err(|error| refused_construction(&error))?;
-    holder.database = Some((database, limits));
+    #[cfg(test)]
+    let probed = database.clone();
+    holder.database = Some((RetainedDatabase::Facade(database), limits));
+    #[cfg(test)]
+    if let Some(probe) = probes.after_construction.take() {
+        probe(&probed);
+    }
     Ok(state)
 }
 
@@ -146,17 +163,19 @@ impl Release {
     }
 }
 
-/// Settle the scheduler, then close what `holder` holds, and say so. Nothing is done if it holds
-/// nothing. It does not return, and closes nothing, until a settlement attempt has returned.
+/// What settling the scheduler took and found.
+#[derive(Default)]
+struct Settlement {
+    retried: bool,
+    worker_panicked: bool,
+}
+
+/// Settle the facade's scheduler. An attempt that unwinds is repeated; none but one that returns
+/// ends this.
 #[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
-pub(super) fn release(
-    holder: &mut Holder,
-    diagnostics: &mut Diagnostics,
-    probes: &mut Probes,
-) -> Option<Release> {
-    let (database, _) = holder.database.as_ref()?;
-    let mut settlement_retried = false;
-    let worker_panicked = loop {
+fn settle(database: &Database, diagnostics: &mut Diagnostics, probes: &mut Probes) -> Settlement {
+    let mut retried = false;
+    loop {
         let attempt = contained(|| {
             #[cfg(test)]
             if let Some(probe) = probes.settlement.as_mut() {
@@ -167,15 +186,35 @@ pub(super) fn release(
         });
         match attempt {
             // A join that returned, with a worker's panic too, has settled it.
-            Ok(panicked) => break panicked,
+            Ok(worker_panicked) => {
+                return Settlement {
+                    retried,
+                    worker_panicked,
+                }
+            }
             Err(_) => {
-                if !settlement_retried {
-                    settlement_retried = true;
+                if !retried {
+                    retried = true;
                     let _ = diagnostics.write(format_args!("event=settlement state=unconfirmed"));
                 }
                 thread::sleep(SETTLEMENT_PAUSE);
             }
         }
+    }
+}
+
+/// Close what `holder` holds, settling a facade's scheduler first, and say so. Nothing is done if it
+/// holds nothing. It does not return, and closes nothing, while a scheduler is unsettled.
+#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+pub(super) fn release(
+    holder: &mut Holder,
+    diagnostics: &mut Diagnostics,
+    probes: &mut Probes,
+) -> Option<Release> {
+    let settlement = match &holder.database.as_ref()?.0 {
+        RetainedDatabase::Facade(database) => settle(database, diagnostics, probes),
+        // A lone handle has no scheduler of the host's.
+        RetainedDatabase::Storage(_) => Settlement::default(),
     };
 
     let (database, limits) = holder.database.take()?;
@@ -187,7 +226,7 @@ pub(super) fn release(
         if let Some(probe) = probe {
             probe(limits);
         }
-        close_database(RetainedDatabase::Facade(database), limits)
+        close_database(database, limits)
     })
     .unwrap_or_else(|_| Closed {
         status: ReleaseStatus::NotCompleted,
@@ -197,8 +236,8 @@ pub(super) fn release(
     });
     let release = Release {
         closed,
-        settlement_retried,
-        worker_panicked,
+        settlement_retried: settlement.retried,
+        worker_panicked: settlement.worker_panicked,
     };
     // A notice: the class is decided by what happened, not by whether it can be said.
     let _ = diagnostics.write(format_args!("{}", release.line()));

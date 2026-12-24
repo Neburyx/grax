@@ -39,9 +39,19 @@ pub struct HostInput {
     probes: Probes,
 }
 
-/// Where a test can act on the release of the database. Empty outside tests.
+/// A test's one-time look at what the host holds.
+#[cfg(test)]
+type Probe<T> = Box<dyn FnOnce(&T) + Send>;
+
+/// Where a test can act on the database's acquisition and release. Empty outside tests.
 #[derive(Default)]
 struct Probes {
+    /// Runs with the storage handle held, before the facade is built over it.
+    #[cfg(test)]
+    before_construction: Option<Probe<grax_storage::Database>>,
+    /// Runs with the facade built and held.
+    #[cfg(test)]
+    after_construction: Option<Probe<grax::Database>>,
     /// Runs inside each attempt to settle the scheduler.
     #[cfg(test)]
     settlement: Option<Box<dyn FnMut() + Send>>,
@@ -205,7 +215,7 @@ pub fn run_host(input: HostInput) -> HostRun {
             probe();
         }
         let plan = configure(arguments, environment, invocation_directory.as_deref())?;
-        let state = open::acquire(&plan, &mut holder)?;
+        let state = open::acquire(&plan, &mut holder, &mut probes)?;
         diagnostics.startup_line(format_args!("database={state}"))?;
         report(&mut diagnostics, &plan)
     })

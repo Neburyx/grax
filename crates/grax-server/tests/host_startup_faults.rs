@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use grax_server::{run_host, ExitClass, HostInput};
+use grax_storage::{path_is_claimed_for_test, Database as Storage};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
@@ -214,6 +215,8 @@ impl Drop for Stream {
 }
 
 struct Outcome {
+    /// There was a database after the run, and it opened.
+    reopened: bool,
     class: ExitClass,
     lines: Vec<String>,
     writes: usize,
@@ -259,10 +262,17 @@ fn host_taking(
     let run = run_host(HostInput::new(
         arguments.iter().map(Into::into).collect(),
         Vec::new(),
-        Some(directory),
+        Some(directory.clone()),
         stream(&[], &released),
         stream(faults, &seen),
     ));
+    // With the run still alive, what it created is free to open; the next run deletes it.
+    let database = directory.join("grax.db");
+    let reopened = database.exists();
+    if reopened {
+        assert!(!path_is_claimed_for_test(&database).unwrap());
+        drop(Storage::open(&database).unwrap());
+    }
     assert_eq!(seen.released.load(Ordering::SeqCst), 1, "error stream");
     assert_eq!(released.released.load(Ordering::SeqCst), 1, "output stream");
     let lines = seen.lines.lock().unwrap().clone();
@@ -270,6 +280,7 @@ fn host_taking(
     Outcome {
         class: run.exit_class(),
         lines,
+        reopened,
         writes: seen.writes.load(Ordering::SeqCst),
         flushes: seen.flushes.load(Ordering::SeqCst),
     }
@@ -308,6 +319,7 @@ fn a_startup_line_that_returns_an_error_refuses_the_service() {
                     // The start stops there; one report of it follows, then the release of the
                     // database if it was acquired by then.
                     let released = usize::from(line > 0);
+                    assert_eq!(outcome.reopened, line > 0, "{fault:?} {line}");
                     assert_eq!(outcome.lines.len(), line + 2 + released, "{fault:?} {line}");
                     assert_eq!(
                         outcome.lines.get(line + 2).map(String::as_str),
@@ -405,6 +417,7 @@ fn a_startup_line_that_panics_ends_the_run_as_a_panic() {
                 let outcome = host(&[], &[(line, fault)], false);
                 assert_eq!(outcome.class, ExitClass::TaskPanicked, "{fault:?} {line}");
                 let released = usize::from(line > 0);
+                assert_eq!(outcome.reopened, line > 0, "{fault:?} {line}");
                 assert_eq!(outcome.lines.len(), line + 2 + released, "{fault:?} {line}");
                 assert_eq!(
                     outcome.lines.get(line + 2).map(String::as_str),
@@ -423,6 +436,29 @@ fn a_startup_line_that_panics_ends_the_run_as_a_panic() {
             }
         }
     });
+}
+
+#[test]
+fn a_release_line_that_cannot_be_written_leaves_the_run_clean() {
+    in_child(
+        "a_release_line_that_cannot_be_written_leaves_the_run_clean",
+        || {
+            for fault in ERRORS.into_iter().chain(PANICS) {
+                let outcome = host(&[], &[(CLEAN_LINES - 1, fault)], false);
+                // The start does not depend on it, and nothing is said after it.
+                assert_eq!(outcome.class, ExitClass::Clean, "{fault:?}");
+                assert_eq!(outcome.lines.len(), CLEAN_LINES, "{fault:?}");
+                let (writes, flushes) = fault.calls();
+                let others = CLEAN_LINES - 1;
+                assert_eq!(
+                    outcome.calls(),
+                    (others + writes, others + flushes),
+                    "{fault:?}"
+                );
+                assert!(outcome.reopened, "{fault:?}");
+            }
+        },
+    );
 }
 
 #[test]

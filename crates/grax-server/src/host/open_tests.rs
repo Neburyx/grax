@@ -1,19 +1,21 @@
-//! The host's release of its database, with its two hooks: what a settlement that unwinds leads to,
-//! and what the close is given.
+//! The host's ownership of its database, through its test hooks: what a settlement that unwinds
+//! leads to, what the close is given, and what a refused or panicking construction leaves to close.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use grax::Database;
+use grax_core::MemoryOwner;
 use grax_storage::{path_is_claimed_for_test, CloseLimits, Database as Storage};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-use super::{configure, open, run_host, ExitClass, HostInput, HostRun};
+use super::{configure, open, run_host, ExitClass, HostInput, HostRun, Probes};
 use crate::{CloseDetail, ReleaseStatus};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
@@ -269,7 +271,7 @@ fn open_report() {
         .unwrap_or_else(|_| panic!("the default configuration was refused"));
     for (state, reported) in [("created", false), ("opened", true)] {
         let mut holder = open::Holder::default();
-        let acquired = open::acquire(&plan, &mut holder)
+        let acquired = open::acquire(&plan, &mut holder, &mut Probes::default())
             .unwrap_or_else(|_| panic!("the database was not acquired"));
         assert_eq!(acquired, state);
         assert_eq!(holder.open_report.is_some(), reported, "{state}");
@@ -281,5 +283,186 @@ fn the_report_of_an_open_is_kept_and_a_create_has_none() {
     in_child(
         "the_report_of_an_open_is_kept_and_a_create_has_none",
         open_report,
+    );
+}
+
+/// What goes wrong around the construction of the facade.
+#[derive(Clone, Copy, Debug)]
+enum Trouble {
+    /// A scheduler is already registered on the database, so the construction is refused.
+    Refused,
+    /// The memory governor has no room left for the scheduler.
+    OutOfMemory,
+    PanicBefore,
+    PanicAfter,
+}
+
+/// An error stream on which the report of a failure errors or panics.
+struct ReportFails {
+    captured: Captured,
+    panics: bool,
+}
+
+impl Write for ReportFails {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if String::from_utf8_lossy(bytes).contains("event=failed") {
+            if self.panics {
+                panic!("{SECRET}");
+            }
+            return Err(io::Error::other(SECRET));
+        }
+        self.captured.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One run with `trouble`, over a new database or one that is there. `report_fails` says how the
+/// report of the failure goes wrong, if it does.
+fn troubled(trouble: Trouble, existing: bool, report_fails: Option<bool>) {
+    let context = format!("{trouble:?} existing={existing} report_fails={report_fails:?}");
+    let fixture = Fixture::new("troubled");
+    let mut identity = None;
+    if existing {
+        identity = Some(Storage::create(fixture.database()).unwrap().database_id());
+    }
+    let error = Captured::default();
+    let mut input = input(&fixture.root, &[], &error);
+    if let Some(panics) = report_fails {
+        input.error = Box::new(ReportFails {
+            captured: error.clone(),
+            panics,
+        });
+    }
+    let held = Arc::new(Mutex::new(None));
+    let other = Arc::new(Mutex::new(None::<Database>));
+    let (seen, first) = (held.clone(), other.clone());
+    let filled = Arc::new(Mutex::new(None));
+    let fill = filled.clone();
+    input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
+        *seen.lock().unwrap() = Some(storage.database_id());
+        match trouble {
+            Trouble::Refused => {
+                *first.lock().unwrap() =
+                    Some(Database::from_storage_for_test(storage.clone()).unwrap());
+            }
+            // Less is left than the scheduler reserves.
+            Trouble::OutOfMemory => {
+                let governor = storage.governor();
+                let room = governor.cap() - governor.in_use() - 100;
+                *fill.lock().unwrap() =
+                    Some(governor.try_reserve(MemoryOwner::Query, room).unwrap());
+            }
+            Trouble::PanicBefore => panic!("{SECRET}"),
+            Trouble::PanicAfter => {}
+        }
+    }));
+    if matches!(trouble, Trouble::PanicAfter) {
+        input.probes.after_construction = Some(Box::new(|_: &Database| panic!("{SECRET}")));
+    }
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = attempts.clone();
+    input.probes.settlement = Some(Box::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    // What caused the trouble is gone before the host closes its own.
+    let first = other.clone();
+    input.probes.close = Some(Box::new(move |_| {
+        drop(filled.lock().unwrap().take());
+        if let Some(database) = first.lock().unwrap().take() {
+            database.begin_shutdown();
+            database.join().unwrap();
+        }
+    }));
+
+    let mut run = run_host(input);
+    let (class, report) = match trouble {
+        Trouble::Refused => (
+            ExitClass::ServiceRefused,
+            "event=failed exit=service_refused detail=service error=SchedulerAlreadyRunning",
+        ),
+        Trouble::OutOfMemory => (
+            ExitClass::ServiceRefused,
+            "event=failed exit=service_refused detail=service error=Resource",
+        ),
+        Trouble::PanicBefore | Trouble::PanicAfter => (
+            ExitClass::TaskPanicked,
+            "event=failed exit=task_panicked detail=startup location=",
+        ),
+    };
+    assert_eq!(run.exit_class(), class, "{context}");
+    // Only a facade has a scheduler of the host's to settle.
+    let settlements = usize::from(matches!(trouble, Trouble::PanicAfter));
+    assert_eq!(attempts.load(Ordering::SeqCst), settlements, "{context}");
+    assert_eq!(
+        run.close_status(),
+        Some(ReleaseStatus::Released { overran: false }),
+        "{context}"
+    );
+    assert!(run.take_retained_database().is_none(), "{context}");
+    let lines = error.lines();
+    assert_eq!(lines[0], "event=starting", "{context}");
+    let rest = &lines[1..];
+    if report_fails.is_some() {
+        assert_eq!(rest, ["event=database_close status=released"], "{context}");
+    } else {
+        assert_eq!(rest.len(), 2, "{context}: {lines:?}");
+        assert!(rest[0].starts_with(report), "{context}: {lines:?}");
+        assert_eq!(rest[1], "event=database_close status=released", "{context}");
+    }
+
+    // The run is still alive, and the same database is free to open.
+    assert!(
+        !path_is_claimed_for_test(&fixture.database()).unwrap(),
+        "{context}"
+    );
+    let reopened = Storage::open(fixture.database()).unwrap().database_id();
+    assert_eq!(Some(reopened), *held.lock().unwrap(), "{context}");
+    if existing {
+        assert_eq!(Some(reopened), identity, "{context}");
+    }
+    drop(run);
+}
+
+const TROUBLES: [Trouble; 4] = [
+    Trouble::Refused,
+    Trouble::OutOfMemory,
+    Trouble::PanicBefore,
+    Trouble::PanicAfter,
+];
+
+fn construction_troubles() {
+    for trouble in TROUBLES {
+        for existing in [false, true] {
+            troubled(trouble, existing, None);
+        }
+    }
+}
+
+#[test]
+fn a_refused_or_panicking_construction_still_closes_the_database() {
+    in_child(
+        "a_refused_or_panicking_construction_still_closes_the_database",
+        construction_troubles,
+    );
+}
+
+fn troubles_with_no_report() {
+    for trouble in TROUBLES {
+        for existing in [false, true] {
+            for panics in [false, true] {
+                troubled(trouble, existing, Some(panics));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failure_that_cannot_be_reported_keeps_its_class_and_closes_the_database() {
+    in_child(
+        "a_failure_that_cannot_be_reported_keeps_its_class_and_closes_the_database",
+        troubles_with_no_report,
     );
 }

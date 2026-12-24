@@ -71,6 +71,9 @@ pub use kv::lifecycle::{
 pub use kv::lifecycle::{BackupProbe, BackupStep, SpaceCheck, StepHook};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
+pub use kv::owner::TableSettingsForTest;
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
 pub use lock::path_is_claimed_for_test;
 pub use lock::PathLock;
 pub use maintenance::{

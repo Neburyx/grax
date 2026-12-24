@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# The output names no storage engine and is not for comparisons or published figures.
 # Offline bulk load: `neo4j-admin database import full` over the shared CSVs, then start the server
 # and build the :Person(key) index. Both phases are timed separately and reported as JSON, mirroring
 # the Grax loader's own node/edge/index split.

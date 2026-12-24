@@ -742,6 +742,21 @@ retention is the engine's own, unchanged.
 None of this is a claim about power loss, a device that drops synced bytes, or damage to table files
 or `CURRENT`.
 
+**Asking the store whether it works.** Two calls ask the engine about an open store. Neither takes the
+write lane, both can wait with no limit, and passing promises nothing about the next call.
+
+- `Database::can_accept_write` sends an empty write that waits for no stall and is not logged. It
+  changes no data but can carry out pending engine work. It
+  answers passed, stalled or refused, and records nothing. A store with a recorded failure answers
+  from the record.
+- `Database::can_read` reads the first entry of every column family without filling a cache. In
+  one family it steps over at most 1,000 stored entries without a visible row (deletions, and the
+  versions they cover), then takes the family as readable.
+  **Passing does not prove that every row can be read.** The engine can answer from memory, its
+  block cache or a file it already holds open, and a bad block or a single bad file elsewhere is not
+  detected: those requests fail with their own error. No real engine read failure that is not
+  corruption has been produced in a test.
+
 ## 8. Provisional constants
 
 | Constant | Provisional default | Owner / notes |

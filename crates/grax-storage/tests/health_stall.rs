@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use grax_core::PropMap;
-use grax_storage::{Database, StallSignal, StorageHealthState};
+use grax_storage::{Database, StallSignal, StorageHealthState, StoreReadCheck, StoreWriteCheck};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 /// The engine's own triggers, restored before the store closes.
@@ -70,10 +70,16 @@ fn a_real_delayed_and_stopped_write_is_reported_until_compaction_clears_it() {
     assert_eq!(stopped.stall, StallSignal::Stalled);
     assert_eq!(stopped.state, StorageHealthState::Stalled);
     assert!(stopped.cause.is_none());
+    // The write check does not wait for the stall, and reads go on.
+    let check = db.can_accept_write();
+    assert!(matches!(check, StoreWriteCheck::Stalled), "{check:?}");
+    assert!(matches!(db.can_read(), StoreReadCheck::Passed));
 
     drop(held);
     wait_for(db, StallSignal::Clear);
     assert_eq!(db.storage_health().state, StorageHealthState::Healthy);
+    let check = db.can_accept_write();
+    assert!(matches!(check, StoreWriteCheck::Passed), "{check:?}");
     let (compaction, slowdown, stop) = DEFAULT_TRIGGERS;
     db.set_level0_triggers_for_test("nodes", compaction, slowdown, stop)
         .unwrap();

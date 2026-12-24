@@ -210,8 +210,10 @@ compared with the full cache capacity) and the resident-memory ceiling are **sof
   sample after each step. Off Linux the resident reading is a fixed injected figure, so those runs do
   not measure resident memory. A run at the default budget with real resident readings has not been
   made; a probe for it exists and has not been run. No timing is recorded.
-- **The server does not consume this state.** There is no endpoint, wire field, metric or readiness
-  policy for it; that is later work.
+- **The server consumes this state for readiness only.** Pressure, or a failure to read it, makes a
+  service not ready. After pressure it stays so until the state has been seen clear for 10 s; a
+  state that could not be read starts no such hold. No endpoint, wire field or metric carries it
+  yet.
 
 ## 5. Workloads (goals measured per workload)
 

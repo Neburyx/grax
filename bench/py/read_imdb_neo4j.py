@@ -2,6 +2,8 @@
 The Neo4j-side counterpart of `bench/graxbench/src/bin/imdb-read.rs`, same workload shapes so the
 two engines' read costs on identical data are comparable -- not a parity check (each engine samples
 its own probe keys independently), a load-profile comparison.
+
+The output names no storage engine and is not for comparisons or published figures.
 """
 import csv
 import json

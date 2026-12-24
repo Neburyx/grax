@@ -19,6 +19,8 @@
 //! `--edge-order sorted-by-dst` opts into the separately labeled locality order.
 //!
 //! The report goes to stdout and, with `--out`, to that file. Progress goes to stderr.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax_storage::MeasurementAvailability;
@@ -616,8 +618,8 @@ mod tests {
     /// Every caller's argument shape parses; `--out` is optional.
     #[test]
     fn caller_argument_shapes_parse() {
-        // bench/docker/entrypoint.sh: no --out.
-        let entrypoint = parse(&[
+        // A full load with no --out.
+        let no_out = parse(&[
             "--db",
             "/data/grax.db",
             "--nodes",
@@ -636,13 +638,13 @@ mod tests {
             "4096",
         ])
         .unwrap();
-        assert_eq!(entrypoint.out, None);
-        assert_eq!(entrypoint.edge_batch, 1_000_000);
-        assert_eq!(entrypoint.node_mode, NodeMode::Batch);
-        assert_eq!(entrypoint.edge_order, EdgeOrder::AsWritten);
+        assert_eq!(no_out.out, None);
+        assert_eq!(no_out.edge_batch, 1_000_000);
+        assert_eq!(no_out.node_mode, NodeMode::Batch);
+        assert_eq!(no_out.edge_order, EdgeOrder::AsWritten);
         let defaults = grax_storage::WriteLimits::default();
-        assert_eq!(entrypoint.max_mutations, defaults.max_write_mutations);
-        assert_eq!(entrypoint.max_write_mib, defaults.max_write_bytes >> 20);
+        assert_eq!(no_out.max_mutations, defaults.max_write_mutations);
+        assert_eq!(no_out.max_write_mib, defaults.max_write_bytes >> 20);
 
         // run-all.sh grax_load prefix, then L1, L2 and L6.
         let prefix = [

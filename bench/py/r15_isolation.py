@@ -1,4 +1,7 @@
-"""Fail-closed structural validator for Core-P6B-R15 orchestration ledgers."""
+"""Fail-closed structural validator for Core-P6B-R15 orchestration ledgers.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 import argparse
 import json

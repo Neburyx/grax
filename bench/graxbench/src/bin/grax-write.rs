@@ -14,6 +14,8 @@
 //!   `cap.a4.write.indexed_update_throughput`.
 //! * `relationship_create` — R16's frozen 1,000-row, two-correlated-anchor relationship create,
 //!   tracked by `cap.a1.relationship_create.two_anchor`.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax::{params, CancellationToken, Database, Value};

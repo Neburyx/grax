@@ -2,6 +2,8 @@
 `write_concurrency_http.py`, same statement, same dataset shape, so the two engines' numbers are
 comparable rather than merely similar-looking.
 
+The output names no storage engine and is not for comparisons or published figures.
+
 **One methodology difference from the Grax side, deliberate:** `write_concurrency_http.py` copies
 the whole database file fresh before each concurrency level, because Grax's copy-on-write B-tree
 write cost is sensitive to the tree's accumulated size/shape -- an earlier level's writes could

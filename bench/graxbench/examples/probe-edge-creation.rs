@@ -3,6 +3,8 @@
 //! comparison can even be: if no query-language form can link two existing nodes, then a
 //! statement-level edge load has no Grax counterpart and the honest comparison must be drawn at the
 //! batch/transaction level instead.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax::params;

@@ -1,5 +1,7 @@
 """Write workloads over a network transport: Neo4j/Bolt or Grax/HTTP.
 
+The output names no storage engine and is not for comparisons or published figures.
+
 Mirrors `grax-write.rs` leg for leg, so each engine is measured on the same three shapes:
 
   * `autocommit` -- one `CREATE` per durable commit (write LATENCY).

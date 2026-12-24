@@ -1,5 +1,7 @@
 """Grax workload client over the Phase-5 HTTP transport (`POST /query`, buffered JSON framing).
 
+The output names no storage engine and is not for comparisons or published figures.
+
 One persistent keep-alive connection per worker thread, mirroring run_bolt.py's session-per-thread
 shape, so neither side pays a per-operation connection setup the other avoids.
 

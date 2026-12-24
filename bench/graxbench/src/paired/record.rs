@@ -1,0 +1,792 @@
+//! The record of one run: what ran, where, with what, and what it found. Writing and reading apply
+//! the same rules, so a record that could not be written cannot be read either.
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{
+    disk,
+    drive::WritePath,
+    engine_log,
+    identity::{is_sha256, Host},
+    latency::COMMIT_FIGURES,
+    lookup::Observation,
+    memory::{self, Pressure, ENGINE_FIGURES},
+    second::Base,
+    settings::SettingRecord,
+    Outcome,
+};
+
+const VERSION: u32 = 1;
+/// The phase kinds this reader knows, each with its one version.
+const KINDS: [(&str, u32); 3] = [("apply", 1), ("maintain", 1), ("lookup", 1)];
+/// The figures a measuring run must have. What else a run acquires is added here with it.
+pub const RUN_FIGURES: [&str; 5] = [
+    "open_nanos",
+    "cgroup_file_bytes_before_open",
+    "resident_bytes",
+    "resident_file_bytes",
+    "cgroup_file_bytes",
+];
+/// A measuring run's two clocks, both from before the first commit, and two spans inside the longer
+/// one: `foreground` to the last commit's return, `end_to_end` unbroken to the close's return, the
+/// close itself, and the sampling between the last phase and the close.
+pub const CLOCK_FIGURES: [&str; 4] = [
+    "foreground_nanos",
+    "end_to_end_nanos",
+    "close_nanos",
+    "end_sampling_nanos",
+];
+/// What each lookup that was taken must have in a measuring run.
+pub const LOOKUP_FIGURE: &str = "p99_nanos";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    /// A record that holds no figure.
+    Check,
+    Measure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Figure {
+    Measured {
+        value: u64,
+    },
+    /// A figure that covers only part of what its name says, with what is missing. Only an
+    /// engine's accounting row may be one.
+    Partial {
+        value: u64,
+        reason: String,
+    },
+    Inapplicable {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+impl From<Result<u64, String>> for Figure {
+    fn from(read: Result<u64, String>) -> Self {
+        match read {
+            Ok(value) => Figure::Measured { value },
+            Err(reason) => Figure::Failed { reason },
+        }
+    }
+}
+
+pub type Figures = BTreeMap<String, Figure>;
+
+/// What the program says of its own build.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    pub engine: String,
+    /// The commit it was built from, when the build was told.
+    pub commit: Option<String>,
+    pub debug: bool,
+}
+
+/// The two commits of the comparison.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Commits {
+    pub redb: String,
+    pub rocksdb: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Environment {
+    pub os: String,
+    pub arch: String,
+    pub kernel: Option<String>,
+}
+
+/// Whether the sync filter binds the run, as its launcher reported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Filter {
+    pub installed: bool,
+    pub launcher_sha256: Option<String>,
+}
+
+/// The terms of the go-ahead, which the program reports and does not enforce.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Agreed {
+    pub repetitions: u32,
+    pub expected_minutes: u64,
+    pub disk_bytes: u64,
+    pub stop_conditions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmUp {
+    pub seed: u64,
+    pub count: u64,
+    pub distribution: String,
+}
+
+/// One phase. A kind or version a reader does not know is kept as it stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhaseRecord {
+    pub kind: String,
+    pub version: u32,
+    pub details: Value,
+    pub figures: Figures,
+    /// Read after an `apply` of a measuring run.
+    pub pressure: Option<Pressure>,
+}
+
+impl PhaseRecord {
+    pub fn new(
+        kind: &str,
+        details: &impl Serialize,
+        figures: Figures,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(PhaseRecord {
+            kind: kind.into(),
+            version: 1,
+            details: serde_json::to_value(details)?,
+            figures,
+            pressure: None,
+        })
+    }
+
+    fn known(&self) -> bool {
+        KINDS.contains(&(self.kind.as_str(), self.version))
+    }
+
+    fn details<T: DeserializeOwned>(&self) -> Result<T, String> {
+        T::deserialize(&self.details).map_err(|error| format!("a {} phase: {error}", self.kind))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyDetails {
+    pub write_path: WritePath,
+    pub edges_per_commit: u64,
+    pub end: u64,
+    /// The stream's commits once the phase ended.
+    pub commits: u64,
+    pub grouping: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintainDetails {}
+
+/// A lookup phase that ran.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakenLookup {
+    pub observation: Observation,
+    pub seed: u64,
+    pub count: u64,
+    pub distinct: u64,
+    pub distribution: String,
+    pub edges: u64,
+    pub digest: String,
+    /// What the reading cannot show.
+    pub limit: Option<String>,
+}
+
+/// A lookup phase that was not run.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkippedLookup {
+    pub observation: Observation,
+    pub seed: u64,
+    pub count: u64,
+    pub skipped: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub version: u32,
+    pub mode: RunMode,
+    /// How many finished runs stand behind the result this run belongs to, as the run file said.
+    pub runs: u32,
+    pub build: Build,
+    pub commits: Option<Commits>,
+    pub driver_source_sha256: Option<String>,
+    pub build_flags: Option<String>,
+    pub binary_sha256: String,
+    pub scope: String,
+    pub repetition: u32,
+    /// The workload, as the run stated it. Kept as written, so that what a later driver adds to a
+    /// cell does not make a stored record unreadable.
+    pub cell: Value,
+    pub host: Option<Host>,
+    pub environment: Environment,
+    pub filter: Option<Filter>,
+    pub agreed: Option<Agreed>,
+    pub settings: Vec<SettingRecord>,
+    pub warm_up: Option<WarmUp>,
+    /// The stream's commits in the base store.
+    pub base_commits: u64,
+    /// What a reopen found.
+    pub end: Base,
+    pub figures: Figures,
+    /// What a commit's time spans, when measuring.
+    pub commit_interval: Option<String>,
+    /// When the run's own memory figures and pressure were read.
+    pub end_memory_at: Option<String>,
+    /// Read with the memory figures, when measuring.
+    pub pressure: Option<Pressure>,
+    /// Between which points the bytes were counted, when measuring.
+    pub byte_window: Option<String>,
+    /// What the byte figures count and which of them compares two runs, when measuring.
+    pub byte_notes: Option<String>,
+    /// What the claim that nothing was left running at the end rests on, when measuring.
+    pub quiescence: Option<String>,
+    /// The hash of the kept copy of the engine's log, of an engine that has one.
+    pub engine_log_sha256: Option<String>,
+    pub phases: Vec<PhaseRecord>,
+}
+
+fn is_commit(text: &str) -> bool {
+    text.len() == 40
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What a measuring run must know of the programs it runs. All of it is known before the run starts,
+/// so it is refused then, and again in the record.
+pub fn measured_identity(
+    build: &Build,
+    binary_sha256: &str,
+    driver_source_sha256: Option<&str>,
+    build_flags: Option<&str>,
+    commits: Option<&Commits>,
+) -> Result<(), String> {
+    let commit = commits.map(|commits| {
+        if build.engine == "redb" {
+            &commits.redb
+        } else {
+            &commits.rocksdb
+        }
+    });
+    rules(&[
+        (is_sha256(binary_sha256), "no binary hash"),
+        (
+            driver_source_sha256.is_some_and(is_sha256),
+            "no driver source hash",
+        ),
+        (build_flags.is_some(), "no build flags"),
+        (
+            commits.is_some_and(|commits| is_commit(&commits.redb) && is_commit(&commits.rocksdb)),
+            "not both commits",
+        ),
+        (
+            build.commit.is_some() && build.commit.as_ref() == commit,
+            "the program was not built from its arm's commit",
+        ),
+    ])
+}
+
+fn read_whole(pressure: &Option<Pressure>) -> bool {
+    match pressure {
+        Some(Pressure::Read { unverified, .. }) => unverified.is_empty(),
+        Some(Pressure::Inapplicable(reason)) => !reason.is_empty(),
+        None => false,
+    }
+}
+
+/// Refuses a named figure that is missing or failed, or partial where the whole is needed.
+pub fn require_figures(figures: &Figures, names: &[&str]) -> Result<(), String> {
+    for name in names {
+        match figures.get(*name) {
+            Some(Figure::Measured { .. }) => {}
+            Some(Figure::Inapplicable { reason }) if !reason.is_empty() => {}
+            Some(Figure::Partial { reason, .. })
+                if name.starts_with("accounting_") && !reason.is_empty() => {}
+            found => return Err(format!("the figure {name} is required: {found:?}")),
+        }
+    }
+    Ok(())
+}
+
+fn rules(rules: &[(bool, &str)]) -> Result<(), String> {
+    match rules.iter().find(|(holds, _)| !holds) {
+        Some((_, reason)) => Err(format!("not a record: {reason}")),
+        None => Ok(()),
+    }
+}
+
+/// How far a publication has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reached {
+    HalfWritten,
+    Written,
+    Named,
+}
+
+/// The name a record is written under before it has its own.
+fn part(to: &Path) -> PathBuf {
+    let mut name = to.as_os_str().to_owned();
+    name.push(".part");
+    name.into()
+}
+
+/// Refuses, before a run, a place its record could not be published at.
+pub fn publishable(store: &Path, to: &Path) -> Result<(), String> {
+    engine_log::outside(store, to, "the file for the record")?;
+    for name in [to, &part(to)] {
+        match name.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("the file for the record: {error}")),
+            Ok(_) => return Err(format!("{}: exists", name.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Puts `text` at `to`, whole or not at all, and never over what is there: it is written under
+/// another name and then linked, which fails if `to` exists. Where flushes to disk are answered
+/// without running, this holds against a stopped process and not against a lost machine.
+pub fn publish(text: &str, to: &Path, reached: &mut dyn FnMut(Reached)) -> io::Result<()> {
+    let part = part(to);
+    let mut file = File::create_new(&part)?;
+    let (first, rest) = text.as_bytes().split_at(text.len() / 2);
+    file.write_all(first)?;
+    reached(Reached::HalfWritten);
+    file.write_all(rest)?;
+    file.sync_all()?;
+    reached(Reached::Written);
+    fs::hard_link(&part, to)?;
+    reached(Reached::Named);
+    fs::remove_file(&part)?;
+    File::open(engine_log::folder(to))?.sync_all()
+}
+
+impl Record {
+    pub fn write(&self) -> Outcome<String> {
+        self.check()?;
+        Ok(serde_json::to_string(self)? + "\n")
+    }
+
+    pub fn read(text: &str) -> Outcome<Record> {
+        let record: Record = serde_json::from_str(text)?;
+        record.check()?;
+        Ok(record)
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.runs == 0 {
+            return Err("no run stands behind the result".into());
+        }
+        let warm = self.cell["warm"].as_bool().ok_or("a cell with no warmth")?;
+        let disk_waits = self.cell["disk_waits"]
+            .as_bool()
+            .ok_or("a cell that does not say whether it has disk waits")?;
+        rules(&[
+            (self.version == VERSION, "another schema version"),
+            (
+                ["redb", "rocksdb"].contains(&self.build.engine.as_str()),
+                "no engine identity",
+            ),
+            (
+                self.filter.as_ref().is_none_or(|filter| {
+                    filter.installed != disk_waits
+                        && filter.installed
+                            == filter.launcher_sha256.as_deref().is_some_and(is_sha256)
+                        && (filter.installed || filter.launcher_sha256.is_none())
+                }),
+                "the filter state is not the cell's, or has no launcher hash",
+            ),
+            (!self.settings.is_empty(), "no settings"),
+            (
+                self.warm_up.is_some() == warm,
+                "the warm-up is not the cell's",
+            ),
+        ])?;
+        if self.mode == RunMode::Measure {
+            rules(&[
+                (self.host.is_some(), "no host identity"),
+                (self.filter.is_some(), "no filter state"),
+                (self.agreed.is_some(), "no agreed terms"),
+                (self.environment.kernel.is_some(), "no kernel release"),
+            ])?;
+            measured_identity(
+                &self.build,
+                &self.binary_sha256,
+                self.driver_source_sha256.as_deref(),
+                self.build_flags.as_deref(),
+                self.commits.as_ref(),
+            )?;
+            require_figures(&self.figures, &RUN_FIGURES)?;
+            require_figures(&self.figures, &memory::names().collect::<Vec<_>>())?;
+            require_figures(&self.figures, &disk::names().collect::<Vec<_>>())?;
+            require_figures(&self.figures, &CLOCK_FIGURES)?;
+            let left = |name| matches!(self.figures.get(name), Some(Figure::Inapplicable { .. }));
+            rules(&[
+                (
+                    disk_waits || disk::DEVICE.into_iter().all(left),
+                    "a device figure of a run without disk waits, which is its runner's to read",
+                ),
+                (self.quiescence.is_some(), "no statement of quiescence"),
+                (
+                    match self.build.engine.as_str() {
+                        "rocksdb" => self.engine_log_sha256.as_deref().is_some_and(is_sha256),
+                        _ => self.engine_log_sha256.is_none(),
+                    },
+                    "the engine's log is not kept, or one is named for an engine with none",
+                ),
+            ])?;
+            rules(&[
+                (
+                    self.build.engine != "rocksdb" || disk::adds_up(&self.figures),
+                    "the engine's bytes and the rest are not the bytes passed to write calls",
+                ),
+                (self.byte_window.is_some(), "no byte window"),
+                (self.byte_notes.is_some(), "no byte notes"),
+                (
+                    read_whole(&self.pressure),
+                    "the memory pressure was not read whole",
+                ),
+                (self.commit_interval.is_some(), "no commit interval"),
+                (self.end_memory_at.is_some(), "no memory reading point"),
+            ])?;
+        }
+        self.check_phases(warm)
+    }
+
+    fn check_phases(&self, warm: bool) -> Result<(), String> {
+        let listed = self.cell["phases"]
+            .as_array()
+            .ok_or("a cell with no phase list")?;
+        let same_kinds = listed
+            .iter()
+            .map(|phase| phase["kind"].as_str())
+            .eq(self.phases.iter().map(|phase| Some(phase.kind.as_str())));
+        rules(&[(same_kinds, "the phases are not the cell's")])?;
+        let measuring = self.mode == RunMode::Measure;
+        let figures = self
+            .phases
+            .iter()
+            .flat_map(|phase| phase.figures.values())
+            .chain(self.figures.values());
+        let pressures = self.pressure.is_some() || self.phases.iter().any(|p| p.pressure.is_some());
+        rules(&[(
+            measuring || (figures.count() == 0 && !pressures),
+            "a check record with a figure",
+        )])?;
+        for (phase, asked) in self.phases.iter().zip(listed).filter(|(p, _)| p.known()) {
+            // What the cell asked of the phase is what the phase says it did.
+            let asked = asked.as_object().ok_or("a phase that is no object")?;
+            if asked
+                .iter()
+                .any(|(key, value)| key != "kind" && phase.details.get(key) != Some(value))
+            {
+                return Err(format!("a {} phase other than the cell's", phase.kind));
+            }
+            match phase.kind.as_str() {
+                "apply" => {
+                    phase.details::<ApplyDetails>()?;
+                    if measuring {
+                        require_figures(&phase.figures, &COMMIT_FIGURES)?;
+                        require_figures(&phase.figures, &ENGINE_FIGURES)?;
+                        rules(&[(
+                            read_whole(&phase.pressure),
+                            "the memory pressure after an apply was not read whole",
+                        )])?;
+                    }
+                }
+                "maintain" => phase.details::<MaintainDetails>().map(|_| ())?,
+                _ => {
+                    if phase.details.get("skipped").is_some() {
+                        let skipped: SkippedLookup = phase.details()?;
+                        rules(&[(
+                            warm && skipped.observation == Observation::PostBurst,
+                            "a lookup skipped without reason",
+                        )])?;
+                    } else {
+                        let taken: TakenLookup = phase.details()?;
+                        let limited = warm && taken.observation == Observation::AfterCompaction;
+                        rules(&[(
+                            taken.limit.is_some() == limited,
+                            "a warmed lookup after maintenance states its limit, and no other",
+                        )])?;
+                        if measuring {
+                            require_figures(&phase.figures, &[LOOKUP_FIGURE])?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The kinds and versions of the phases this reader does not know.
+    pub fn unknown(&self) -> Vec<(&str, u32)> {
+        self.phases
+            .iter()
+            .filter(|phase| !phase.known())
+            .map(|phase| (phase.kind.as_str(), phase.version))
+            .collect()
+    }
+
+    /// Refuses the record as complete for a reader that needs these kinds: each must be there, and
+    /// in a version the reader knows. A lookup phase that was skipped as warmed satisfies it: a
+    /// reader that needs its readings looks at the phase.
+    pub fn require(&self, kinds: &[&str]) -> Result<(), String> {
+        let unknown = self.unknown();
+        for kind in kinds {
+            if unknown.iter().any(|(other, _)| other == kind) {
+                return Err(format!(
+                    "a {kind} phase of a version this reader does not know"
+                ));
+            }
+            if !self.phases.iter().any(|phase| phase.kind == *kind) {
+                return Err(format!("no {kind} phase"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(in crate::paired) mod tests {
+    use serde_json::json;
+
+    use super::{
+        super::{drive::tests::recorded, tests::Scratch},
+        *,
+    };
+    use crate::arm;
+
+    pub(in crate::paired) fn measured() -> Record {
+        recorded(false, true)
+    }
+
+    pub(in crate::paired) fn checked() -> Record {
+        recorded(false, false)
+    }
+
+    type Break = fn(&mut Record);
+
+    #[test]
+    fn a_record_round_trips() {
+        for record in [measured(), checked(), recorded(true, true)] {
+            let text = record.write().unwrap();
+            assert_eq!(Record::read(&text).unwrap(), record);
+            assert!(record.require(&["apply", "maintain", "lookup"]).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_run_under_our_filter_without_disk_waits_round_trips() {
+        let mut record = measured();
+        record.cell["disk_waits"] = json!(false);
+        record.filter = Some(Filter {
+            installed: true,
+            launcher_sha256: Some("1".repeat(64)),
+        });
+        // The device's figures are not this run's to take.
+        assert!(record.check().is_err());
+        disk::leave_device_to_runner(&mut record.figures);
+        let text = record.write().unwrap();
+        assert_eq!(Record::read(&text).unwrap(), record);
+    }
+
+    #[test]
+    fn a_record_is_not_published_over_what_is_there() {
+        let scratch = Scratch::new("publish");
+        let to = scratch.0.join("record");
+        publish("first\n", &to, &mut |_| {}).unwrap();
+        assert!(!part(&to).exists());
+        let refused = publish("second\n", &to, &mut |_| {}).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "first\n");
+    }
+
+    #[test]
+    fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
+        let breaks: [Break; 37] = [
+            |r| r.version = 2,
+            |r| r.build.engine = "other".into(),
+            |r| r.host = None,
+            |r| r.filter = None,
+            |r| r.filter.as_mut().unwrap().installed = true,
+            |r| r.filter.as_mut().unwrap().launcher_sha256 = Some("1".repeat(64)),
+            |r| r.cell["disk_waits"] = json!(false),
+            |r| {
+                // The cell and the filter agree, and no launcher is named.
+                r.cell["disk_waits"] = json!(false);
+                r.filter.as_mut().unwrap().installed = true;
+            },
+            |r| r.agreed = None,
+            |r| r.environment.kernel = None,
+            |r| r.binary_sha256.clear(),
+            |r| r.driver_source_sha256 = None,
+            |r| r.build_flags = None,
+            |r| r.commits = None,
+            |r| r.commits.as_mut().unwrap().redb.pop().map_or((), drop),
+            |r| r.commits.as_mut().unwrap().rocksdb.pop().map_or((), drop),
+            |r| r.build.commit = None,
+            |r| r.build.commit = Some("c".repeat(40)),
+            |r| {
+                let commits = r.commits.as_mut().unwrap();
+                std::mem::swap(&mut commits.redb, &mut commits.rocksdb);
+            },
+            |r| r.settings.clear(),
+            |r| r.pressure = None,
+            |r| r.phases[0].pressure = None,
+            |r| r.commit_interval = None,
+            |r| r.end_memory_at = None,
+            |r| r.byte_window = None,
+            |r| r.byte_notes = None,
+            |r| r.quiescence = None,
+            |r| r.runs = 0,
+            |r| r.engine_log_sha256 = (arm::ARM == "redb").then(|| "1".repeat(64)),
+            |r| r.pressure = Some(Pressure::Inapplicable(String::new())),
+            |r| {
+                r.pressure = Some(Pressure::Read {
+                    state: "normal".into(),
+                    signals: Vec::new(),
+                    unverified: vec!["cache: unread".into()],
+                });
+            },
+            |r| r.warm_up = recorded(true, false).warm_up,
+            |r| drop(r.phases.pop()),
+            |r| r.phases[0].details["end"] = json!(24),
+            |r| {
+                drop(
+                    r.phases[0]
+                        .details
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("grouping"),
+                )
+            },
+            |r| r.phases[1].details["limit"] = json!("none"),
+            |r| {
+                let details = json!({"observation": "post_burst", "seed": 7, "count": 12,
+                    "skipped": "warmed"});
+                r.phases[1].details = details;
+            },
+        ];
+        let record = measured();
+        for (at, change) in breaks.iter().enumerate() {
+            let mut broken = record.clone();
+            change(&mut broken);
+            assert!(broken.write().is_err(), "{at}: {broken:?}");
+            let text = serde_json::to_string(&broken).unwrap();
+            assert!(Record::read(&text).is_err(), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_required_figure_that_is_missing_or_failed_is_refused() {
+        let record = measured();
+        let failed = Figure::Failed {
+            reason: "unreadable".into(),
+        };
+        let inapplicable = |reason: &str| Figure::Inapplicable {
+            reason: reason.into(),
+        };
+        let run = RUN_FIGURES.into_iter().chain(memory::names());
+        let run = run.chain(disk::names()).chain(CLOCK_FIGURES);
+        let places = run.map(|name| (None, name));
+        let applied = COMMIT_FIGURES.into_iter().chain(ENGINE_FIGURES);
+        let applied = applied.map(|name| (Some(0), name));
+        let phases = applied.chain([(Some(1), LOOKUP_FIGURE)]);
+        for (phase, name) in places.chain(phases) {
+            let with = |figure: Option<Figure>| {
+                let mut changed = record.clone();
+                let figures = match phase {
+                    Some(at) => &mut changed.phases[at].figures,
+                    None => &mut changed.figures,
+                };
+                match figure {
+                    Some(figure) => figures.insert(name.into(), figure),
+                    None => figures.remove(name),
+                };
+                changed.check()
+            };
+            assert!(with(None).is_err(), "{name}");
+            assert!(with(Some(failed.clone())).is_err(), "{name}");
+            assert!(with(Some(inapplicable(""))).is_err(), "{name}");
+            // A part of the split cannot go missing from it, whatever the reason given.
+            let split = arm::ARM == "rocksdb"
+                && (disk::ENGINE.contains(&name) || name == "process_wchar_bytes");
+            assert_eq!(
+                with(Some(inapplicable("the engine has none"))).is_ok(),
+                !split,
+                "{name}"
+            );
+            if split {
+                let one_more = with(Some(Figure::Measured { value: u64::MAX }));
+                assert!(one_more.is_err(), "{name}");
+            }
+            // Only an accounting row may cover a part, and it says which.
+            let partial = |reason: &str| Figure::Partial {
+                value: 1,
+                reason: reason.into(),
+            };
+            let accounting = name.starts_with("accounting_");
+            assert_eq!(
+                with(Some(partial("table readers only"))).is_ok(),
+                accounting
+            );
+            assert!(with(Some(partial(""))).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_check_record_holds_no_figure() {
+        let figure = Figure::Measured { value: 1 };
+        let mut record = checked();
+        record.figures.insert("open_nanos".into(), figure.clone());
+        assert!(record.check().is_err());
+        let mut record = checked();
+        record.phases[1].figures.insert("any".into(), figure);
+        assert!(record.check().is_err());
+        let mut record = checked();
+        record.pressure = measured().pressure;
+        assert!(record.check().is_err());
+        let mut record = checked();
+        record.phases[0].pressure = measured().pressure;
+        assert!(record.check().is_err());
+    }
+
+    #[test]
+    fn a_new_phase_kind_leaves_a_stored_record_readable_and_is_never_taken_as_known() {
+        let mut record = measured();
+        // A later driver's cell and record: a new kind, and a known kind in a new version.
+        let added = json!({"kind": "scan", "depth": 2});
+        record.cell["phases"].as_array_mut().unwrap().push(added);
+        record.phases.push(PhaseRecord {
+            kind: "scan".into(),
+            version: 1,
+            details: json!({"rows": 3}),
+            figures: Figures::new(),
+            pressure: None,
+        });
+        record.phases[4].version = 2;
+        record.phases[4].details = json!({"other": true});
+        let read = Record::read(&record.write().unwrap()).unwrap();
+        assert_eq!(read, record);
+        assert_eq!(read.unknown(), [("maintain", 2), ("scan", 1)]);
+        assert!(read.require(&["apply", "lookup"]).is_ok());
+        for needed in ["scan", "maintain", "absent"] {
+            assert!(read.require(&[needed]).is_err(), "{needed}");
+        }
+    }
+}

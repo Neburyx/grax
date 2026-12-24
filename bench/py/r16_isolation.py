@@ -1,4 +1,7 @@
-"""Fail-closed validator for the canonical R16 reload/reopen lifecycle."""
+"""Fail-closed validator for the canonical R16 reload/reopen lifecycle.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 import argparse
 import json

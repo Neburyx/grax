@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Seal R16's real three-cell C4 acceptance handoff."""
+"""Seal R16's real three-cell C4 acceptance handoff.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 from __future__ import annotations
 

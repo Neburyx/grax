@@ -855,6 +855,7 @@ fn adapter_sources() -> Vec<(&'static str, String)> {
         "mod.rs",
         "write.rs",
         "batch.rs",
+        "checks.rs",
         "definitions.rs",
         "owner.rs",
         "lease.rs",
@@ -867,6 +868,7 @@ fn adapter_sources() -> Vec<(&'static str, String)> {
         "fault.rs",
         "figures.rs",
         "health.rs",
+        "signals.rs",
         "observe.rs",
         "status.rs",
         "checkpoint.rs",
@@ -1096,6 +1098,10 @@ const FORBIDDEN: [&str; 8] = [
     "WriteBatch",
 ];
 
+/// What the check for whether a write would be accepted may use of the above, and how often: its
+/// empty batch, imported and built, and its one unlogged write. No other source may.
+const WRITE_CHECK_ONLY: [(&str, usize); 2] = [("disable_wal", 1), ("WriteBatch", 2)];
+
 // The read-only and secondary opens are listed so that none is ever allowed: a crash (`SIGSEGV`) is
 // reported for them on a store whose logs the engine tracks, which every store here is.
 /// Every writing, opening and transaction-creating entry point of the pinned binding (rocksdb 0.25.0, database and
@@ -1215,8 +1221,18 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     let packed_body =
         |file: &str, header: &str| body(text(file), header).map(compact).unwrap_or_default();
     for needle in FORBIDDEN {
-        check! { findings, count(needle) == 0, "production code contains `{needle}`" }
+        let allowed = WRITE_CHECK_ONLY
+            .iter()
+            .find(|a| a.0 == needle)
+            .map_or(0, |a| a.1);
+        let in_check = files
+            .iter()
+            .position(|(n, _)| *n == "checks.rs")
+            .map_or(0, |at| packed[at].matches(needle).count());
+        check! { findings, in_check == allowed && count(needle) == allowed,
+        "production code contains `{needle}`" }
     }
+    let mut check_writes = 0;
     let (mut wrappers, mut opens, mut commits) = (0, 0, 0);
     // The one place a bare local transaction is committed: a feature-gated helper that plants a row
     // for tests, outside every commit boundary. Its body stays fully scanned; only its single
@@ -1277,6 +1293,9 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
                 && name == "open_cf_descriptors"
                 && before.ends_with("NativeDb::");
             (wrappers, opens) = (wrappers + usize::from(wrapper), opens + usize::from(open));
+            let checked =
+                *file == "checks.rs" && name == "write_opt" && before.ends_with("self.inner.");
+            check_writes += usize::from(checked);
             let fixture = *file == "rejection_fixtures.rs";
             let fixture_write = fixture
                 && matches!(name, "put" | "put_cf" | "delete_cf")
@@ -1285,9 +1304,10 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
                 fixture && name == "open_cf_descriptors" && before.ends_with("NativeDb::");
             fixture_writes += usize::from(fixture_write);
             fixture_opens += usize::from(fixture_open);
-            check! { findings, txn || wrapper || open || ctor || fixture_write || fixture_open, "{file}: native `{name}` outside the allowed forms" }
+            check! { findings, txn || wrapper || open || ctor || checked || fixture_write || fixture_open, "{file}: native `{name}` outside the allowed forms" }
         }
     }
+    check! { findings, check_writes == 1, "the write check is not one write" }
     check! { findings, wrappers == 4 && opens == 2, "the batch wrappers or the two openers changed" }
     check! { findings, fixture_writes == 4 && fixture_opens == 1, "the fixtures write or open beyond their forms" }
     check! { findings,
@@ -1380,6 +1400,97 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
             "owner.rs",
             "fn engine_memory(",
             "self.engine_memory_from(&|family,property|self.engine_property(family,property))",
+        ),
+        (
+            "signals.rs",
+            "fn store_signals_from(",
+            "source(DEFAULT_COLUMN_FAMILY_NAME,property)?",
+        ),
+        (
+            "signals.rs",
+            "fn store_signals_from(",
+            "pending_compaction_bytes:required(self.sum_over_families(Summed::PendingCompaction),",
+        ),
+        (
+            "signals.rs",
+            "fn store_signals_from(",
+            "running_compactions:one(NUM_RUNNING_COMPACTIONS)",
+        ),
+        (
+            "signals.rs",
+            "fn store_signals_from(",
+            "running_flushes:one(NUM_RUNNING_FLUSHES)",
+        ),
+        (
+            "signals.rs",
+            "fn store_signals_from(",
+            "letdelayed=one(ACTUAL_DELAYED_WRITE_RATE);letstopped=one(IS_WRITE_STOPPED);",
+        ),
+        (
+            "signals.rs",
+            "fn store_signals_from(",
+            "snapshot_count:one(NUM_SNAPSHOTS)",
+        ),
+        (
+            "signals.rs",
+            "fn store_signals_from(",
+            "oldest_snapshot_unix_seconds:one(OLDEST_SNAPSHOT_TIME)",
+        ),
+        (
+            "signals.rs",
+            "fn files_at_level(",
+            "num_files_at_level(level)",
+        ),
+        ("signals.rs", "fn files_at_level(", "CfId::ALL.into_iter()"),
+        (
+            "signals.rs",
+            "fn files_at_level(",
+            "self.family_text(family,property.as_c_str())",
+        ),
+        ("signals.rs", "fn store_signals_from(", "estimated_entries:required(self.sum_over_families(Summed::Entries),"),
+        ("signals.rs", "fn store_signals_from(", "estimated_live_bytes:required(self.sum_over_families(Summed::LiveData),"),
+        ("signals.rs", "fn store_signals_from(", "live_table_bytes:required(self.sum_over_families(Summed::LiveTableFiles),"),
+        ("signals.rs", "fn store_signals_from(", "total_table_bytes:required(self.sum_over_families(Summed::TableFiles),"),
+        ("signals.rs", "fn store_signals_from(", "stored_bytes:self.stored_bytes_signal()"),
+        ("signals.rs", "fn store_signals_from(", "reclaimable_estimate_bytes:required(self.reclaimable_figure(),"),
+        ("signals.rs", "fn stored_bytes_signal(", "self.sum_over(property,&STORED_BYTES_FAMILIES)"),
+        ("maintenance.rs", "fn reclaimable_figure(", "files.saturating_sub(live)"),
+        ("maintenance.rs", "fn collect_maintenance_figures(", "reclaimable_estimate:self.reclaimable_figure()"),
+        ("signals.rs", "fn collect_file_signals(", "measure_target_wal_bytes(&resolve_portable_target(store)?)"),
+        ("signals.rs", "fn collect_file_signals(", "database_physical_bytes(store)"),
+        ("signals.rs", "fn collect_file_signals(", "letfiles=self.inner.live_files()"),
+        ("signals.rs", "fn collect_file_signals(", "disk_free_bytes:free_space(self.disk_headroom_figure(store))"),
+        ("owner.rs", "fn store_file_signals(", "self.collect_file_signals(store)"),
+        ("signals.rs", "fn files_at_level(", "level_count(property.as_str(),&text)"),
+        (
+            "signals.rs",
+            "fn family_text(",
+            "property_value_cf(&handle,name)",
+        ),
+        ("signals.rs", "fn store_signals_from(", "let[keyspace_flushes]=self.report_totals([Counted::Flushes]);"),
+        ("signals.rs", "fn store_signals_from(", "let[stall_delays,stall_stops]=self.report_totals([Counted::StallDelays,Counted::StallStops]);"),
+        ("signals.rs", "fn report_totals<", "lettext=self.family_text(family,counted[0].report());"),
+        ("signals.rs", "fn report_totals<", "counted.read(text.as_ref().map_err(Clone::clone)?)?"),
+        ("signals.rs", "fn report_totals<", "forfamilyinCfId::ALL{"),
+        (
+            "signals.rs",
+            "fn report(",
+            "Self::Flushes=>CFSTATS_NO_FILE_HISTOGRAM.as_c_str()",
+        ),
+        (
+            "signals.rs",
+            "fn report(",
+            "Self::StallDelays|Self::StallStops=>WRITE_STALL_STATS",
+        ),
+        (
+            "signals.rs",
+            "fn signal_property(",
+            "self.engine_property(family,property)",
+        ),
+        (
+            "owner.rs",
+            "fn store_signals(",
+            "self.store_signals_from(&|family,property|self.signal_property(family,property))",
         ),
     ] {
         check! { findings,
@@ -1512,6 +1623,9 @@ fn commit_path_guard_rejects_each_mutation() {
         ("write.rs", "self.txn\n            .put_cf(&handle, key.as_bytes()", "self.owner.put_cf(&handle, key.as_bytes()", "native `put_cf`"),
         ("write.rs", "self.txn\n            .put_cf(&handle, key.as_bytes()", "self.owner.inner.put_cf_opt(&handle, key.as_bytes()", "put_cf_opt"),
         ("write.rs", "self.txn\n            .delete_cf(&handle, key.as_bytes())", "self.owner.inner.write_opt(batch)", "write_opt"),
+        ("checks.rs", "options.disable_wal(true);", "options.disable_wal(true);\n        options.disable_wal(true);", "disable_wal"),
+        ("checks.rs", "let mut options = WriteOptions::default();", "let spare = WriteBatch::default();\n        let mut options = WriteOptions::default();", "WriteBatch"),
+        ("checks.rs", "Ok(()) => StoreWriteCheck::Passed,", "Ok(()) => self.inner.write_opt(spare, &options),", "the write check is not one write"),
         ("write.rs", "self.txn\n            .delete_cf(&handle, key.as_bytes())", "self.owner.inner.write_without_wal(batch)", "write_without_wal"),
         ("write.rs", "self.txn\n            .delete_cf(&handle, key.as_bytes())", "self.put(&handle)", "write.rs: native `put`"),
         ("write.rs", "self.txn\n            .delete_cf(&handle, key.as_bytes())", "NativeDb::put(&self.owner.inner, key)", "native `put`"),
@@ -1544,6 +1658,8 @@ fn commit_path_guard_rejects_each_mutation() {
         ("figures.rs", "for family in family_names() {\n        let reported", "for family in family_names().take(1) {\n        let reported", "not read from its named property"),
         ("figures.rs", "!= Some(configured)", "!= None", "not read from its named property"),
         ("owner.rs", "self.engine_memory_from(&|family, property| self.engine_property(family, property))", "self.engine_memory_from(&|_, _| Ok(Some(0)))", "not read from its named property"),
+        ("signals.rs", "running_flushes: one(NUM_RUNNING_FLUSHES)", "running_flushes: one(NUM_RUNNING_COMPACTIONS)", "not read from its named property"),
+        ("signals.rs", ".property_value_cf(&handle, name)", ".property_value_cf(&handle, \"rocksdb.stats\")", "not read from its named property"),
         ("definitions.rs", "NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(&default_resources()))\n        .map_err", "other resources than the ones it was given"),
         ("definitions.rs", "Cache::new_lru_cache(options.cache_size)", "Cache::new_lru_cache(1 << 20)", "not sized from the options"),
         ("definitions.rs", "ColumnFamilyDescriptor::new(family_name(family), resources.family_options(family))", "ColumnFamilyDescriptor::new(family_name(family), Options::default())", "an opener does not build"),
@@ -1745,7 +1861,8 @@ fn production_text_refuses_a_test_only_field_it_cannot_delimit() {
 
 /// The only functions that may classify an engine status without recording it on a latch: they
 /// run where no open store is kept. Each entry is the file, the function and how many uses it has.
-const UNRECORDED_STATUSES: [(&str, &str, usize); 5] = [
+const UNRECORDED_STATUSES: [(&str, &str, usize); 6] = [
+    ("checks.rs", "fn refusal_of(", 1),
     ("definitions.rs", "fn create_reserved_around(", 1),
     ("definitions.rs", "fn open_native(", 2),
     ("lifecycle.rs", "fn validate_copy_source(", 1),

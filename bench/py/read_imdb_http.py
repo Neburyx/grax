@@ -4,6 +4,8 @@ set as `imdb-read.rs` (literal-interpolated, no `$params`) and `read_imdb_neo4j.
 transport-only comparison against the embedded run on identical data -- start `grax-serve` over the
 same database first (`bench/run-imdb.sh`'s HTTP read leg does this via `grax_serve_start`, or launch
 it directly, see `bench/run-imdb-http.sh`).
+
+The output names no storage engine and is not for comparisons or published figures.
 """
 import http.client
 import json
